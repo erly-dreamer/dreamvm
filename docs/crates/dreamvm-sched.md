@@ -2,7 +2,7 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
-Layer 7. `dreamvm-sched` is the runtime composition point between DREAM's
+`dreamvm-sched` is the runtime composition point between DREAM's
 process model and its optional BEAM engine. It owns runnable work, drives
 processes for bounded slots, folds asynchronous effects back into the owning
 process table, and coordinates sibling scheduler threads.
@@ -107,6 +107,15 @@ ets_registry -> code_server -> code_path -> modules
 Do not hold one of these locks while calling back into code that may acquire an
 earlier lock. In particular, slot code takes short-lived snapshots of module
 and init state rather than retaining guards through interpretation.
+
+None of these locks, nor the autoload registry, code-operation queue, init
+arguments, or the scheduler's own pending-apply map, panics on poison. Their
+critical sections are plain container work, so a poisoned guard is recovered
+with `PoisonError::into_inner` per the "Mutex poisoning" section of
+`resilience.md`. Every one of them is acquired by every scheduler, so
+resolving one with `unwrap` would re-raise a contained BIF or native-process
+panic on whichever scheduler thread arrived next, outside any `catch_unwind`,
+and turn one process-level `rust_panic` into a permanent VM-wide failure.
 
 Module-miss loading has a separate VM-wide flight mutex. It is never nested
 with the locks above and is released before code-path I/O, parsing, lowering,
@@ -601,6 +610,16 @@ same unified signal stream means an older fatal exit wins and the unfinished
 task replies `false`; a task-less code check returns `false` because there are
 no BEAM frames to inspect.
 
+That drain is the whole signal path for a Rust host or a fiber, so it applies
+the same conversion rules the interpreter's own drain does. A link-propagated
+exit is acted on only while the link is still active: a link that is gone, or
+one this process has already unlinked and is awaiting the ack for, makes the
+signal a no-op, which is what keeps a `kill` from walking back over a severed
+link. A trapped exit or monitor down whose relationship was established with
+EEP-76 `[priority]`, or an exit that arrived through an active priority alias,
+is inserted into the priority prefix rather than at the mailbox tail. A trapped
+exit also carries its sequence-trace token onto the converted message.
+
 The scheduler and native process owners enforce these optional resilience
 bounds:
 
@@ -651,8 +670,10 @@ links and monitors, unregisters names, clears migration state, cancels traps and
 timers, and closes owned ports, sockets, ETS tables, and native resources.
 Fiber destruction must occur on its pinned thread; a runtime owner must not
 drop a live scheduler with polled fibers from an arbitrary shutdown thread.
-Rustler finalizer admission enters `Stopping` with shutdown, rejects new
-allocations, and drains already-reserved payloads before idle. If abnormal
+Rustler finalizer admission enters its stopping state with shutdown, rejects
+new allocations, and drains already-reserved payloads before idle. That state
+belongs to the native resource domain in `dreamvm-resources`, which owns the
+lifecycle; this crate only drives the transition. If abnormal
 teardown leaves no scheduler, the final attachment performs ordinary Rust
 `Drop` under containment without invoking a custom callback off-scheduler.
 
@@ -748,6 +769,8 @@ The crate's integration suites cover, among other things:
   exits, and per-VM isolation.
 - Trace, profiling, statistics, system-monitor, process-info, and GC
   differential oracles.
+- Recovery of the shared environment locks after a panicking thread poisons
+  them, and priority and unlink handling in the task-less signal drain.
 
 Useful local commands:
 

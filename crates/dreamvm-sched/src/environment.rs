@@ -52,10 +52,12 @@ use crate::module_registry::ModuleRegistry;
 pub struct AtomicBootMode(AtomicU8);
 
 impl AtomicBootMode {
+    /// Seed the cell with the mode chosen at VM construction.
     pub fn new(mode: BootMode) -> Self {
         Self(AtomicU8::new(mode as u8))
     }
 
+    /// Read the current mode. `Relaxed`: see the ordering note on the type.
     pub fn get(&self) -> BootMode {
         match self.0.load(Ordering::Relaxed) {
             0 => BootMode::Interactive,
@@ -64,6 +66,8 @@ impl AtomicBootMode {
         }
     }
 
+    /// Overwrite the mode. Written once at boot, before any BEAM code runs;
+    /// `Relaxed` for the same reason the read is.
     pub fn set(&self, mode: BootMode) {
         self.0.store(mode as u8, Ordering::Relaxed);
     }
@@ -103,6 +107,7 @@ impl SharedHaltCell {
     /// range, so it can never collide with a real halt code.
     const UNSET: i64 = i64::MIN;
 
+    /// A cell with no halt requested.
     pub fn new() -> Self {
         Self(AtomicI64::new(Self::UNSET))
     }

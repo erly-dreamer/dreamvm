@@ -117,7 +117,7 @@ impl Scheduler {
             .env
             .ets_registry
             .write()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .handle_owner_exit(&hook.owner);
         for (heir_pid, msg) in transfers {
             if heir_pid
@@ -143,8 +143,8 @@ impl Scheduler {
     /// per pid. A no-op (empty entry) for a process that created no owner-down
     /// resource, so it is cheap on every exit branch.
     pub(super) fn cleanup_owned_resources(&mut self, pid: &DreamPid) {
-        self.env.autoload.lock().unwrap().discard_waiter(pid);
-        self.env.code_operations.lock().unwrap().cancel_caller(pid);
+        self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).discard_waiter(pid);
+        self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel_caller(pid);
         if let Some(owner) = self.kernel.table.resident_pid(pid) {
             self.env.resource_owner_registry.fire_owner_down(&owner);
         }

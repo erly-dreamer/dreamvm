@@ -68,14 +68,14 @@ impl Scheduler {
             .env
             .code_server
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .module_snapshot()
             .into_iter()
             .map(|m| (m.name, m.current_size_bytes.unwrap_or(0), m.old_size_bytes))
             .collect();
 
         let covered: HashSet<String> = modules.iter().map(|(n, _, _)| n.clone()).collect();
-        let dispatch = Arc::clone(self.env.modules.read().unwrap().dispatch_table());
+        let dispatch = Arc::clone(self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
         for (_, dm) in dispatch.iter() {
             let name = dm.name.atom().as_str().to_owned();
             if !covered.contains(&name) {
@@ -134,7 +134,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ets_snapshot()
             .len() as u64;
         SystemInfoShared::new(atoms, module_count, ets_tables, code_words)
@@ -270,7 +270,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ets_snapshot();
         tables
             .into_iter()

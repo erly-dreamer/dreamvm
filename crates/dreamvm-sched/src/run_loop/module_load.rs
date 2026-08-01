@@ -87,7 +87,7 @@ fn contain_preparation_panic(
 
 impl Scheduler {
     pub(crate) fn has_active_autoload(&self) -> bool {
-        self.env.autoload.lock().unwrap().has_active_flights()
+        self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_active_flights()
     }
 
     /// Join or lead the VM-wide load transaction for one module.
@@ -99,10 +99,10 @@ impl Scheduler {
         module: &AtomIndex,
         caller: &DreamPid,
     ) -> AutoloadRequest {
-        let in_dispatch = self.env.modules.read().unwrap().contains(module);
+        let in_dispatch = self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(module);
         let erl_atom = module.atom().clone();
         let (current_loaded, interception_ready) = {
-            let code_server = self.env.code_server.lock().unwrap();
+            let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 code_server.lookup_current(&erl_atom).is_some(),
                 code_server.module_nif_interception_ready(&erl_atom),
@@ -125,7 +125,7 @@ impl Scheduler {
             };
         }
 
-        let flight = match self.env.autoload.lock().unwrap().begin(module, caller) {
+        let flight = match self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).begin(module, caller) {
             BeginFlight::Leader(flight) => flight,
             BeginFlight::Waiting => return AutoloadRequest::Parked,
             BeginFlight::Deadlock => {
@@ -153,7 +153,7 @@ impl Scheduler {
         module: AtomIndex,
         flight: FlightId,
     ) -> Result<(), AutoloadFailure> {
-        let path = self.env.code_path.read().unwrap().clone();
+        let path = self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
         let tx = self.io.autoload_tx.clone();
@@ -198,7 +198,7 @@ impl Scheduler {
                 .env
                 .autoload
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .accepts_preparation(&prepared.module, prepared.flight);
             if !current {
                 continue;
@@ -231,7 +231,7 @@ impl Scheduler {
         // does not update diagnostics; commit revalidates and records because
         // policy or registrations may change while the hook is running.
         let import_precheck = self.check_autoload_candidate(&candidate);
-        let mut code_server = self.env.code_server.lock().unwrap();
+        let mut code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(current) = code_server.lookup_current(module.atom()) {
             let completion =
                 if code_server.module_nif_interception_ready(module.atom()) == Some(false) {
@@ -242,7 +242,7 @@ impl Scheduler {
                 } else {
                     match self.validate_autoload_candidate(&current) {
                         Ok(()) => {
-                            let mut modules = self.env.modules.write().unwrap();
+                            let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                             modules.register(current);
                             self.env
                                 .module_generation
@@ -274,7 +274,7 @@ impl Scheduler {
             self.env
                 .modules
                 .read()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .commit_etf_entries_for(&candidate);
         }
         drop(code_server);
@@ -316,7 +316,7 @@ impl Scheduler {
                     .env
                     .code_server
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .abort_staged_module(token);
                 self.finish_autoload_flight(&module, flight, AutoloadCompletion::Failed(error));
                 return;
@@ -335,7 +335,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .abort_staged_module(token);
             let error = format!(
                 "on_load function {}:{}/0 is not executable",
@@ -348,7 +348,7 @@ impl Scheduler {
         runner
             .local_parts(self.kernel.table.identity_domain())
             .expect("on-load runner must belong to this VM");
-        let installed = self.env.autoload.lock().unwrap().install_hook(
+        let installed = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).install_hook(
             &module,
             flight,
             runner.clone(),
@@ -360,7 +360,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .abort_staged_module(token);
             self.terminate_process_immediately(
                 &runner,
@@ -460,18 +460,18 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .abort_staged_module(token);
             return Err(error);
         }
-        let mut code_server = self.env.code_server.lock().unwrap();
+        let mut code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         code_server
             .commit_staged_module(token)
             .map_err(|error| error.to_string())?;
         // `commit_staged_module` performs NIF-interception bookkeeping. Keep
         // the code-server guard, but acquire the dispatch lock only after that
         // work returns so interception never runs while both locks are held.
-        let mut modules = self.env.modules.write().unwrap();
+        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for(&candidate);
         modules.register(candidate);
         self.env
@@ -485,7 +485,7 @@ impl Scheduler {
         &self,
         module: &erly_symbols::Atom,
     ) -> Result<(), String> {
-        let code_server = self.env.code_server.lock().unwrap();
+        let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if code_server.module_nif_interception_ready(module) == Some(false) {
             return Err(format!(
                 "module {} has current wrapper code without a committed native binding",
@@ -496,7 +496,7 @@ impl Scheduler {
             .lookup_current(module)
             .ok_or_else(|| format!("module {} stopped being current", module.as_str()))?;
         self.validate_autoload_candidate(&candidate)?;
-        let mut modules = self.env.modules.write().unwrap();
+        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.register(candidate);
         self.env
             .module_generation
@@ -518,7 +518,7 @@ impl Scheduler {
             .env
             .autoload
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(module, flight, completion);
         for waiter in waiters {
             self.wake_autoload_waiter(waiter);
@@ -532,7 +532,7 @@ impl Scheduler {
         completion: AutoloadCompletion,
         excluded: &DreamPid,
     ) {
-        let waiters = self.env.autoload.lock().unwrap().complete_except(
+        let waiters = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).complete_except(
             module,
             flight,
             completion,
@@ -553,7 +553,7 @@ impl Scheduler {
     }
 
     pub(super) fn apply_autoload_completion(&mut self, pid: &DreamPid) {
-        let completion = self.env.autoload.lock().unwrap().take_completion(pid);
+        let completion = self.env.autoload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_completion(pid);
         let Some((module, completion)) = completion else {
             return;
         };
@@ -596,7 +596,7 @@ impl Scheduler {
             .env
             .autoload
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .begin_hook_finalization(runner);
         let Some(finalization) = finalization else {
             return;
@@ -611,7 +611,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .abort_staged_module(finalization.token);
             match abort {
                 Ok(()) => AutoloadCompletion::Failed(format!("on_load {detail}")),
@@ -649,12 +649,12 @@ impl Scheduler {
         // `register_module` (boot preloads) is dispatchable even if it never
         // went through the code server, so short-circuit on it.
         // Read lock: held only for the boolean check, released immediately.
-        let in_dispatch = self.env.modules.read().unwrap().contains(module);
+        let in_dispatch = self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(module);
         let interception_ready = self
             .env
             .code_server
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .module_nif_interception_ready(module.atom());
         if in_dispatch && interception_ready != Some(false) {
             return Ok(true);
@@ -667,8 +667,8 @@ impl Scheduler {
             // Preserve the environment-wide order: code_server -> code_path
             // -> modules. Sibling schedulers may load or inspect code
             // concurrently, so reversing the first two can deadlock.
-            let mut server_guard = self.env.code_server.lock().unwrap();
-            let path_guard = self.env.code_path.read().unwrap();
+            let mut server_guard = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path_guard = self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let result = server_guard.ensure_loaded(
                 &erl_atom,
                 &path_guard,
@@ -681,7 +681,7 @@ impl Scheduler {
                 self.env
                     .modules
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .commit_etf_entries_for(&candidate);
             }
             result
@@ -692,7 +692,7 @@ impl Scheduler {
                 // Already in the code server. Ensure it's also in the dispatch
                 // table (it should be from a prior load, but mirror defensively).
                 let already_dm = {
-                    let code_server = self.env.code_server.lock().unwrap();
+                    let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if code_server.module_nif_interception_ready(&erl_atom) == Some(false) {
                         return Err(format!(
                             "module {} has current wrapper code without a committed native binding",
@@ -703,7 +703,7 @@ impl Scheduler {
                 };
                 // Read lock: held only for the boolean check, released before
                 // `register_module` acquires the write lock.
-                let not_in_dispatch = !self.env.modules.read().unwrap().contains(module);
+                let not_in_dispatch = !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(module);
                 if let Some(dm) = already_dm
                     && not_in_dispatch
                 {
@@ -725,7 +725,7 @@ impl Scheduler {
                     .env
                     .code_server
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .entry(&erl_atom)
                     .and_then(|entry| entry.info.as_ref())
                     .and_then(|info| info.on_load.as_ref())
@@ -740,7 +740,7 @@ impl Scheduler {
                             // The module is already in code_server.curr; now
                             // add it to the interpreter dispatch table.
                             let ok_dm = {
-                                let code_server = self.env.code_server.lock().unwrap();
+                                let code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 let module = code_server.lookup_current(&erl_atom);
                                 if let Some(module) = module.as_ref() {
                                     // The successful callback flip promotes
@@ -748,7 +748,7 @@ impl Scheduler {
                                     self.env
                                         .modules
                                         .read()
-                                        .unwrap()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .commit_etf_entries_for(module);
                                 }
                                 module
@@ -768,7 +768,7 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.env.code_server.lock().unwrap(),
+                                &mut self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                             );
                             Err(format!(
                                 "on_load for module {} failed: {}",
@@ -782,7 +782,7 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.env.code_server.lock().unwrap(),
+                                &mut self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                             );
                             Err(format!(
                                 "on_load for module {} crashed: {}",
@@ -797,7 +797,7 @@ impl Scheduler {
                         .env
                         .code_server
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .lookup_current(&erl_atom);
                     if let Some(dm) = noload_dm {
                         self.register_import_validated_module(&erl_atom, dm)?;
@@ -822,7 +822,7 @@ impl Scheduler {
                 PurgerState::new().finish_after_on_load(
                     module_name,
                     OnLoadResult::Fail(error.to_string()),
-                    &mut self.env.code_server.lock().unwrap(),
+                    &mut self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
                 Err(error.to_string())
             }
@@ -911,7 +911,7 @@ impl Scheduler {
             .env
             .code_server
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .lookup_current(module_name)
         {
             Some(dm) => dm,

@@ -834,7 +834,7 @@ impl ProcessKernel {
     pub fn off_vm_eval_pending_count(&self) -> usize {
         self.eval_pending
             .lock()
-            .expect("eval pending poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
 
@@ -846,7 +846,7 @@ impl ProcessKernel {
     ) -> Option<dreamvm_process::CompletionSender> {
         self.eval_pending
             .lock()
-            .expect("eval pending poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(alias)
     }
 
@@ -855,7 +855,7 @@ impl ProcessKernel {
     pub(crate) fn cancel_pending_eval(&self, alias: &DreamRef) {
         self.eval_pending
             .lock()
-            .expect("eval pending poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(alias);
     }
 
@@ -1693,7 +1693,7 @@ impl ProcessKernel {
                 let sender = self
                     .eval_pending
                     .lock()
-                    .expect("eval pending poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
                 if let Some(sender) = sender {
                     let local_target = match &dest {
@@ -1752,7 +1752,7 @@ impl ProcessKernel {
                 let sender = self
                     .eval_pending
                     .lock()
-                    .expect("eval pending poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
                 if let Some(sender) = sender {
                     if target.local_parts(self.table.identity_domain()).is_none() {
@@ -1770,7 +1770,7 @@ impl ProcessKernel {
             HostOp::CancelChannelAlias { alias } => {
                 self.eval_pending
                     .lock()
-                    .expect("eval pending poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
                 let _ = self.table.take_channel_alias(&alias);
             }
@@ -1778,7 +1778,7 @@ impl ProcessKernel {
             HostOp::Eval { alias, .. } => {
                 self.eval_pending
                     .lock()
-                    .expect("eval pending poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
             }
             HostOp::SpawnReply { .. }
@@ -2184,11 +2184,24 @@ impl ProcessKernel {
                         );
                         let mut deactivate_alias = false;
                         if let Some(process) = self.table.get_mut(pid) {
-                            process.push_with_token(message.clone(), None);
                             let rare = process.rare_mut();
+                            // DOWN is one-shot: the monitor and its EEP-76
+                            // priority mark leave together. `monitor(Target,
+                            // [priority])` puts the mark on the observer's own
+                            // half, and the DOWN it produces is inserted into
+                            // the priority prefix rather than at the mailbox
+                            // tail (OTP `erts_proc_sig_handle_monitor_down`).
                             rare.monitors_out.remove(&ref_id);
-                            rare.priority_monitors_out.remove(&ref_id);
+                            let priority = rare.priority_monitors_out.remove(&ref_id);
                             deactivate_alias = rare.alias_monitors_out.remove(&ref_id).is_some();
+                            if priority {
+                                process.push_priority_msg_token(
+                                    message.clone(),
+                                    dreamvm_process::MsgToken::Undefined,
+                                );
+                            } else {
+                                process.push_with_token(message.clone(), None);
+                            }
                         }
                         if deactivate_alias {
                             self.table.remove_alias(&ref_id);
@@ -2201,7 +2214,8 @@ impl ProcessKernel {
                     reason,
                     link_exit,
                     normal_kills,
-                    ..
+                    trace_token,
+                    priority: alias_priority,
                 } => {
                     if from.local_parts(self.table.identity_domain()).is_none() {
                         continue;
@@ -2217,26 +2231,51 @@ impl ProcessKernel {
                     } else {
                         ExitReason::Abnormal(reason.term_clone(&self.atom_table))
                     };
+                    // EEP-76 priority has two independent sources, and the
+                    // interpreter drain reads both: `alias_priority`, carried on
+                    // the signal for an `exit(PrioAlias, R, [priority])`, and the
+                    // receiver's own `priority_links` for a `link(Peer,
+                    // [priority])`. OTP reads the prio bit in the alias-exit and
+                    // link-exit branches of `erts_proc_sig_handle_exit`.
+                    let mut link_priority = false;
                     let died = {
-                        if link_exit
-                            && self
-                                .table
-                                .get_mut(pid)
-                                .map(|process| !process.rare_mut().links.remove(&from))
-                                .unwrap_or(true)
-                        {
-                            continue;
+                        if link_exit {
+                            // A link-propagated exit only applies while the link
+                            // is ACTIVE. OTP ignores and destroys the signal both
+                            // when the link is gone and when this process has
+                            // called `unlink` and is awaiting the ack: that is
+                            // the unlink-before-kill invariant, without which a
+                            // `kill` walking back over a severed link kills the
+                            // unlinker and cascades onto its other links.
+                            let Some(process) = self.table.get_mut(pid) else {
+                                continue;
+                            };
+                            let rare = process.rare_mut();
+                            let unlinking = rare.links_unlinking.contains_key(&from);
+                            let had_link = rare.links.remove(&from);
+                            link_priority = rare.priority_links.remove(&from);
+                            if !had_link || unlinking {
+                                // The peer is dead, so no UnlinkAck can ever
+                                // arrive; drop the in-flight bookkeeping too.
+                                rare.links_unlinking.remove(&from);
+                                continue;
+                            }
                         }
+                        let priority = link_priority || alias_priority;
                         let Some(process) = self.table.get_mut(pid) else {
                             break;
                         };
-                        SignalDispatch::deliver_exit_signal(
+                        SignalDispatch::deliver_exit_signal_with_token(
                             process,
                             &from,
                             reason,
                             link_exit,
                             normal_kills,
                             &self.atom_table,
+                            dreamvm_process::ExitEnvelope {
+                                trace_token,
+                                priority,
+                            },
                         )
                     };
                     if died {
@@ -3273,6 +3312,145 @@ mod tests {
                 .as_str(),
             assigned.as_str()
         );
+    }
+
+    /// EEP-76 priority delivery in the task-less drain: a `[priority]` link's
+    /// trapped `{'EXIT', ...}` and a `[priority]` monitor's `{'DOWN', ...}` go
+    /// into the priority prefix, ahead of ordinary mailbox traffic.
+    ///
+    /// A Rust host or fiber runs no bytecode, so nothing drives its signal
+    /// queue except this drain. It read neither priority source: not the
+    /// receiver's own `priority_links` (which it also never removed alongside
+    /// the link, leaving the set a superset of `links`), and not the
+    /// alias-exit flag on the signal, which it discarded with `..`. Both
+    /// messages therefore landed at the mailbox tail, behind whatever ordinary
+    /// traffic was already queued. OTP reads both in
+    /// `erts_proc_sig_handle_exit` and delivers to the priority prefix; the
+    /// interpreter's own drain has done the same all along.
+    #[test]
+    fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
+        let mut kernel = ProcessKernel::new();
+        let host = kernel.table.spawn(SpawnOpts::default());
+        let peer = kernel.table.spawn(SpawnOpts::default());
+        kernel.table.get_mut(&host).expect("host").flags.trap_exit = true;
+
+        // An ordinary message is already queued, so a tail enqueue is visibly
+        // wrong: the priority entries must land in front of it.
+        kernel
+            .table
+            .get_mut(&host)
+            .expect("host")
+            .push_with_nil_token(Term::int(1));
+
+        // A `[priority]` link and a `[priority]` monitor, both marked on the
+        // receiver's own half exactly as `link/2` and `monitor/3` do.
+        assert!(kernel.table.link(&host, &peer));
+        kernel.table.mark_link_priority(&host, &peer);
+        let mref = kernel.table.mint_ref();
+        kernel
+            .table
+            .monitor(&host, &peer, mref.clone())
+            .expect("monitor the peer");
+        kernel.table.mark_monitor_priority(&host, &mref);
+
+        let peer_snapshot = kernel.table.get(&peer).expect("peer").pid.clone();
+        let host_proc = kernel.table.get_mut(&host).expect("host");
+        host_proc.push_signal(dreamvm_process::Signal::Exit {
+            from: peer_snapshot.clone(),
+            reason: ExitReason::Abnormal(Term::int(7)),
+            link_exit: true,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        host_proc.push_signal(dreamvm_process::Signal::Down {
+            ref_id: mref.clone(),
+            object: dreamvm_process::MonitorObject::Pid(peer_snapshot),
+            reason: Term::int(8),
+        });
+
+        assert!(kernel.drain_native_process_signals(&host));
+
+        let host_proc = kernel
+            .table
+            .get_mut(&host)
+            .expect("host survives a trapped exit");
+        let messages: Vec<Term> = std::mem::take(&mut host_proc.inbox)
+            .drain_messages()
+            .collect();
+        assert_eq!(messages.len(), 3);
+        assert!(
+            matches!(messages[0].view(), ReprView::Tuple(t)
+                if matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT")),
+            "the priority EXIT must precede the already-queued ordinary message, got {:?}",
+            messages[0]
+        );
+        assert!(
+            matches!(messages[1].view(), ReprView::Tuple(t)
+                if matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")),
+            "the priority DOWN must follow the priority EXIT and precede ordinary traffic, got {:?}",
+            messages[1]
+        );
+        assert!(
+            matches!(messages[2].view(), ReprView::Int(1)),
+            "ordinary FIFO is untouched: the pre-existing message stays behind both"
+        );
+
+        // The marks leave with their relationships, keeping `priority_links` a
+        // subset of `links` and `priority_monitors_out` of `monitors_out`.
+        let rare = kernel
+            .table
+            .get(&host)
+            .expect("host")
+            .rare_opt()
+            .expect("host has rare state");
+        assert!(rare.priority_links.is_empty());
+        assert!(!rare.priority_monitors_out.contains(&mref));
+    }
+
+    /// A link-propagated exit arriving after this process called `unlink` and
+    /// while it awaits the ack is ignored and destroyed, not applied.
+    ///
+    /// OTP's `erts_proc_sig_handle_exit` treats a present-but-`unlinking` link
+    /// as no longer active, which is the unlink-before-kill invariant: without
+    /// it a `kill` walking back over the severed link kills the unlinker and
+    /// cascades onto every other process it is still linked to. The
+    /// interpreter's drain has always honoured it; the task-less drain checked
+    /// only whether the link was present.
+    #[test]
+    fn taskless_drain_ignores_a_link_exit_from_a_peer_being_unlinked() {
+        let mut kernel = ProcessKernel::new();
+        let host = kernel.table.spawn(SpawnOpts::default());
+        let peer = kernel.table.spawn(SpawnOpts::default());
+        assert!(kernel.table.link(&host, &peer));
+
+        let peer_snapshot = kernel.table.get(&peer).expect("peer").pid.clone();
+        let host_proc = kernel.table.get_mut(&host).expect("host");
+        // `unlink/1` severs the caller's half from its own view immediately and
+        // records the in-flight ack.
+        host_proc
+            .rare_mut()
+            .links_unlinking
+            .insert(peer_snapshot.clone(), 1);
+        host_proc.push_signal(dreamvm_process::Signal::Exit {
+            from: peer_snapshot,
+            reason: ExitReason::Kill,
+            link_exit: true,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+
+        assert!(kernel.drain_native_process_signals(&host));
+
+        let host_proc = kernel.table.get(&host).expect("the unlinker must survive");
+        assert_eq!(host_proc.inbox.message_len(), 0, "no EXIT message either");
+        let rare = host_proc.rare_opt().expect("host has rare state");
+        assert!(
+            rare.links_unlinking.is_empty(),
+            "the peer is dead, so the pending unlink ack can never arrive"
+        );
+        assert!(rare.links.is_empty());
     }
 
     #[test]

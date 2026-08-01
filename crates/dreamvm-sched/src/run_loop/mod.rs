@@ -362,7 +362,7 @@ impl Scheduler {
             .env
             .modules
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&error_logger_idx)
             .map(Arc::clone);
         let Some(module) = module_arc else {

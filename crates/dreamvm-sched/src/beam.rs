@@ -622,11 +622,11 @@ impl SlotContextCache {
         let module_generation = env
             .module_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let module_table = Arc::clone(env.modules.read().unwrap().dispatch_table());
+        let module_table = Arc::clone(env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
         let init_args_generation = env
             .init_args_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let init_args = Arc::clone(&*env.init_args.read().unwrap());
+        let init_args = Arc::clone(&*env.init_args.read().unwrap_or_else(std::sync::PoisonError::into_inner));
         Self {
             module_generation,
             module_table,
@@ -640,7 +640,7 @@ impl SlotContextCache {
             .module_generation
             .load(std::sync::atomic::Ordering::Acquire);
         if self.module_generation != generation {
-            self.module_table = Arc::clone(env.modules.read().unwrap().dispatch_table());
+            self.module_table = Arc::clone(env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
             self.module_generation = generation;
         }
         Arc::clone(&self.module_table)
@@ -651,7 +651,7 @@ impl SlotContextCache {
             .init_args_generation
             .load(std::sync::atomic::Ordering::Acquire);
         if self.init_args_generation != generation {
-            self.init_args = Arc::clone(&*env.init_args.read().unwrap());
+            self.init_args = Arc::clone(&*env.init_args.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             self.init_args_generation = generation;
         }
         Arc::clone(&self.init_args)
@@ -1225,7 +1225,7 @@ impl Scheduler {
             kernel.table.identity_domain().clone(),
         ));
         let slot_context_cache = SlotContextCache::new(&env);
-        let native_resource_domain = env.code_server.lock().unwrap().native_resource_domain();
+        let native_resource_domain = env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).native_resource_domain();
         native_resource_domain.bind_process_liveness(
             kernel.table.local_pid_domain(),
             kernel.table.live_set_handle(),
@@ -1834,7 +1834,7 @@ impl Scheduler {
     ///
     /// The shared environment stores this through interior mutability.
     pub fn set_init_args(&self, init_args: dreamvm_interp::InitArgs) {
-        let mut guard = self.env.init_args.write().unwrap();
+        let mut guard = self.env.init_args.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = std::sync::Arc::new(init_args);
         self.env
             .init_args_generation
@@ -1853,7 +1853,7 @@ impl Scheduler {
     pub fn init_args(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, std::sync::Arc<dreamvm_interp::InitArgs>> {
-        self.env.init_args.read().unwrap()
+        self.env.init_args.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Access the per-VM persistent-term store.
@@ -1871,17 +1871,17 @@ impl Scheduler {
     /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
     /// (`get_path`, `add_path*`) also operate on it.
     pub fn code_path_mut(&self) -> RwLockWriteGuard<'_, CodePath> {
-        self.env.code_path.write().expect("code_path lock")
+        self.env.code_path.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Read-only access to the runtime code search path.
     pub fn code_path(&self) -> RwLockReadGuard<'_, CodePath> {
-        self.env.code_path.read().unwrap()
+        self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Read-only access to the runtime code-server registry.
     pub fn code_server(&self) -> MutexGuard<'_, CodeServer> {
-        self.env.code_server.lock().unwrap()
+        self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// VM-local Rustler resource-finalizer domain.
@@ -1910,12 +1910,12 @@ impl Scheduler {
         self.env
             .code_server
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register_preloaded(module.name.clone());
         self.env
             .modules
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register_preloaded_metadata(module);
     }
 
@@ -2049,7 +2049,7 @@ impl Scheduler {
                 "loaded module breaks native imports"
             );
         }
-        let mut guard = self.env.modules.write().unwrap();
+        let mut guard = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if publish_etf_entries {
             // Public registration is initial assembly publication and has no
             // CodeServer producer, so it owns this successful flip.
@@ -2067,7 +2067,7 @@ impl Scheduler {
     /// `Arc`. The fiber tier's spawn path uses it to retrieve the synthetic
     /// `dreamvm_fiber:boot/1` module installed at construction.
     pub(crate) fn registered_module(&self, module: &AtomIndex) -> Option<Arc<DreamModule>> {
-        self.env.modules.read().unwrap().get(module).cloned()
+        self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(module).cloned()
     }
 
     /// Drop `module` from the cross-module dispatch table (mirror of
@@ -2082,7 +2082,7 @@ impl Scheduler {
     /// `ModuleRegistry::remove` for the in-flight-snapshot / live-frame safety
     /// argument.
     pub fn unregister_module(&mut self, module: &AtomIndex) {
-        let mut guard = self.env.modules.write().unwrap();
+        let mut guard = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = guard.contains(module);
         guard.remove(module);
         if changed {
@@ -2104,7 +2104,7 @@ impl Scheduler {
     /// `dreamvm_boot_driver` fixture, which `Scheduler::new` registers
     /// directly into the dispatch table (bypassing the code server).
     pub fn module_table(&self) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        Arc::clone(self.env.modules.read().unwrap().dispatch_table())
+        Arc::clone(self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table())
     }
 
     /// Report whether `module:function/arity` is currently callable.
@@ -3045,7 +3045,7 @@ impl Scheduler {
         self.env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .lookup(&table, &self.runtime_helper_pid, key)
             .is_ok_and(|objects| !matches!(objects.view(), ReprView::Nil))
     }
@@ -3183,7 +3183,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_by_name("logger")
             .is_some()
         {
@@ -3214,7 +3214,7 @@ impl Scheduler {
             .env
             .ets_registry
             .write()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .new_table(logger_term, opts, owner.clone())
         {
             Ok(tid) => tid,
@@ -3258,7 +3258,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(&tid_term, &owner, row);
         // Note: `logger_config:allow/1` uses `persistent_term:get({logger_config,
         // primary_key}, ?NOTICE)` (with default ?NOTICE = 5) before checking ETS.
@@ -3289,7 +3289,7 @@ impl Scheduler {
             .env
             .ets_registry
             .write()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .delete(&logger, &owner);
     }
 
@@ -3327,7 +3327,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_by_name("ac_tab")
             .is_some()
         {
@@ -3357,7 +3357,7 @@ impl Scheduler {
             .env
             .ets_registry
             .write()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .new_table(ac_tab_term, opts, owner.clone())
         {
             Ok(tid) => tid,
@@ -3382,7 +3382,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for app_key in [ca_key, pop_key] {
             let key_tuple = Term::tuple(vec![env.clone(), kernel.clone(), app_key]);
             let row = Term::tuple(vec![key_tuple, true_term.clone()]);
@@ -3514,7 +3514,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .module_snapshot()
                 .into_iter()
                 .map(|m| ModuleInfo {
@@ -3532,7 +3532,7 @@ impl Scheduler {
             // Snapshot the dispatch table (read lock, then release) rather than
             // holding the lock across the loop body -- the body only reads the
             // cloned Arc and does no further module-registry access.
-            let modules_snapshot = Arc::clone(self.env.modules.read().unwrap().dispatch_table());
+            let modules_snapshot = Arc::clone(self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).dispatch_table());
             for (_, dm) in modules_snapshot.iter() {
                 let name = dm.name.atom().as_str().to_owned();
                 if !covered.contains(&name) {
@@ -3552,7 +3552,7 @@ impl Scheduler {
             .env
             .ets_registry
             .read()
-            .expect("ets registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ets_snapshot()
             .into_iter()
             .map(|s| EtsTableInfo {
@@ -3924,7 +3924,7 @@ impl Scheduler {
             .env
             .modules
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&mod_idx)
             .map(Arc::clone);
         let dm = match dm_opt {
@@ -4561,6 +4561,51 @@ mod tests {
             priority: Some(ProcessPriority::High),
             ..Default::default()
         }
+    }
+
+    /// A contained panic that unwound while holding a shared environment lock
+    /// must not make the VM unusable for every scheduler that follows.
+    ///
+    /// The code server, module table, and code path are held by every
+    /// scheduler on the module-miss and code-loading paths. Resolving a
+    /// poisoned one with `unwrap` re-raised the original panic on whichever
+    /// scheduler thread arrived next, outside any `catch_unwind`, turning one
+    /// contained `rust_panic` into a permanent VM-wide failure. Their critical
+    /// sections are plain container work, so recovery is correct; see the
+    /// "Mutex poisoning" section of `docs/stewardship/resilience.md`.
+    #[test]
+    fn poisoned_environment_locks_still_serve_module_and_code_queries() {
+        let sched = make_scheduler_with_atom_table(AtomTable::default());
+        let env = Arc::clone(&sched.env);
+
+        for poison in [0usize, 1, 2] {
+            let env = Arc::clone(&env);
+            let panicked = std::thread::spawn(move || {
+                match poison {
+                    0 => {
+                        let _g = env.code_server.lock().unwrap();
+                        panic!("contained panic while holding the code server");
+                    }
+                    1 => {
+                        let _g = env.modules.write().unwrap();
+                        panic!("contained panic while holding the module table");
+                    }
+                    _ => {
+                        let _g = env.code_path.write().unwrap();
+                        panic!("contained panic while holding the code path");
+                    }
+                };
+            })
+            .join();
+            assert!(panicked.is_err(), "the helper thread must have panicked");
+        }
+
+        // Every reader still answers rather than re-raising the panic.
+        let missing = sched.atom_table().intern("nope").expect("atom capacity");
+        assert!(sched.registered_module(&missing).is_none());
+        let _dispatch = sched.module_table();
+        let _path = sched.code_path();
+        let _server = sched.code_server();
     }
 
     #[test]

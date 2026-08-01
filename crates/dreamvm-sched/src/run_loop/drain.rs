@@ -1059,7 +1059,7 @@ impl Scheduler {
             return (false_atom(), 0);
         };
         let old = {
-            let guard = self.env.code_server.lock().expect("code_server lock");
+            let guard = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
         };
         let Some(old) = old else {
@@ -3688,7 +3688,7 @@ impl Scheduler {
         function: erly_symbols::Atom,
         args: Vec<Term>,
     ) {
-        let reply = self.io.native_apply_pending.lock().unwrap().remove(&token);
+        let reply = self.io.native_apply_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
         let Some(reply) = reply else {
             // No pending sender: the native caller dropped the receiver before
             // the drain (or a duplicate token). Nothing to resume.
@@ -3727,7 +3727,7 @@ impl Scheduler {
     /// `(lambda function, env)` entry, so no new closure-entry machinery is
     /// introduced here.
     fn apply_host_apply_fun_native(&mut self, token: u64, fun: Term, args: Vec<Term>) {
-        let reply = self.io.native_apply_pending.lock().unwrap().remove(&token);
+        let reply = self.io.native_apply_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
         let Some(reply) = reply else {
             // No pending sender: the native caller dropped the receiver before
             // the drain (or a duplicate token). Nothing to resume.
@@ -3747,7 +3747,7 @@ impl Scheduler {
         // resolution needs the lambda's `MakeFun3` in the loaded module. Embedded
         // mode keeps the no-autoload contract (caller pre-loads).
         if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && !self.env.modules.read().unwrap().contains(&closure.module)
+            && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&closure.module)
         {
             let _ = self.ensure_module_loaded(&closure.module);
         }
@@ -3798,7 +3798,7 @@ impl Scheduler {
         // OTP's spawn path triggers `code:ensure_loaded` for an unloaded target).
         // Embedded mode keeps the no-autoload semantics (caller pre-loads).
         if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && !self.env.modules.read().unwrap().contains(&module_idx)
+            && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&module_idx)
         {
             let _ = self.ensure_module_loaded(&module_idx);
         }
@@ -3810,7 +3810,7 @@ impl Scheduler {
             .env
             .modules
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&module_idx)
             .map(Arc::clone);
         let resolvable = module_arc.as_ref().is_some_and(|m| {
@@ -8184,7 +8184,7 @@ impl Scheduler {
                     // (same gate as the `ModuleNotLoaded` dispatch handler).
                     if !native_target
                         && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-                        && !self.env.modules.read().unwrap().contains(&intent_module)
+                        && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&intent_module)
                     {
                         let _ = self.ensure_module_loaded(&intent_module);
                     }
@@ -8195,7 +8195,7 @@ impl Scheduler {
                         .env
                         .modules
                         .read()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&intent_module)
                         .map(Arc::clone);
                     let module: Arc<DreamModule> = if native_target {

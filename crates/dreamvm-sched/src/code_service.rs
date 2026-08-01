@@ -192,7 +192,7 @@ impl CodeService for SchedulerCodeService {
     fn submit(&self, caller: DreamPid, operation: CodeServiceOperation) -> TrapFuture {
         let (reply, receive) = tokio::sync::oneshot::channel();
         {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.push(
                 caller,
                 self.owner,
@@ -486,7 +486,7 @@ fn prepare_query(
 ) -> Option<PreparedCodeOperation> {
     match operation {
         CodeServiceOperation::AllAvailable => {
-            let server = code_server.lock().unwrap();
+            let server = code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut entries = Vec::new();
             let mut covered = HashSet::new();
             let mut reductions = 0u32;
@@ -541,7 +541,7 @@ fn prepare_query(
             )))
         }
         CodeServiceOperation::ModuleStatus(request) => {
-            let records = status_records(&code_server.lock().unwrap());
+            let records = status_records(&code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             let mut reductions = 0u32;
             let status = |module: &Atom, reductions: &mut u32| {
                 *reductions = reductions.saturating_add(1);
@@ -572,7 +572,7 @@ fn prepare_query(
             )))
         }
         CodeServiceOperation::ModifiedModules => {
-            let records = status_records(&code_server.lock().unwrap());
+            let records = status_records(&code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             let mut reductions = 0u32;
             let modified = records
                 .values()
@@ -680,7 +680,7 @@ fn prepare_query(
         }
         CodeServiceOperation::Which(module) => {
             let loaded = {
-                let server = code_server.lock().unwrap();
+                let server = code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 server.is_loaded(&module).then(|| {
                     server
                         .source_path(&module)
@@ -759,7 +759,7 @@ fn prepare_operation(
     match operation {
         CodeServiceOperation::EnsureLoaded(module) => {
             reductions = reductions.saturating_add(1);
-            if code_server.lock().unwrap().is_loaded(&module) {
+            if code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_loaded(&module) {
                 return Ok(PreparedCodeOperation::Reply(code_reply(
                     Ok(tuple(vec![atom("module"), Term::atom(module)])),
                     reductions,
@@ -845,7 +845,7 @@ fn prepare_operation(
             modules.dedup();
             for module in modules {
                 reductions = reductions.saturating_add(1);
-                if code_server.lock().unwrap().is_loaded(&module) {
+                if code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_loaded(&module) {
                     continue;
                 }
                 match resolved_candidate(module.clone(), &path, &atom_table, &bif_table) {
@@ -1033,7 +1033,7 @@ impl Scheduler {
             return;
         }
         let queued = {
-            let mut queue = self.env.code_operations.lock().unwrap();
+            let mut queue = self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let queued = queue.claim(self.id, Arc::clone(&self.io.sched_inbox_notify));
             // Another scheduler can own the active operation. Keep the VM-wide
             // pending bit set in that case so the owner continues draining its
@@ -1052,7 +1052,7 @@ impl Scheduler {
             self.env
                 .code_operations
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .complete(self.id, queued.id);
             return;
         }
@@ -1068,7 +1068,7 @@ impl Scheduler {
 
     fn submit_code_operation(&self, id: OperationId, operation: CodeServiceOperation) {
         let code_server = Arc::clone(&self.env.code_server);
-        let path = self.env.code_path.read().unwrap().clone();
+        let path = self.env.code_path.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
         let tx = self.io.code_operation_tx.clone();
@@ -1111,7 +1111,7 @@ impl Scheduler {
                 .env
                 .code_operations
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_cancelled(self.id, prepared.id)
             {
                 self.finish_code_operation_without_reply();
@@ -1134,7 +1134,7 @@ impl Scheduler {
                 stick,
                 reductions,
             } => {
-                let mut server = self.env.code_server.lock().unwrap();
+                let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 for module in modules {
                     if stick {
                         server.stick_module(module);
@@ -1150,7 +1150,7 @@ impl Scheduler {
                 prepend,
                 reductions,
             } => {
-                let mut code_path = self.env.code_path.write().unwrap();
+                let mut code_path = self.env.code_path.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if prepend {
                     code_path.add_patha(path);
                 } else {
@@ -1167,7 +1167,7 @@ impl Scheduler {
                 self.env
                     .code_path
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .replace_path(&application, path);
                 self.finish_code_operation(code_reply(Ok(atom("true")), reductions));
             }
@@ -1204,7 +1204,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_loaded(&prepared.module)
         {
             self.finish_code_operation(code_reply(
@@ -1217,7 +1217,7 @@ impl Scheduler {
             .env
             .code_server
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_sticky(&prepared.module)
         {
             self.finish_code_operation(code_reply(Ok(code_error("sticky_directory")), reductions));
@@ -1230,7 +1230,7 @@ impl Scheduler {
             ));
             return;
         }
-        let mut server = self.env.code_server.lock().unwrap();
+        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(kind, SingleLoadKind::Load) && !server.can_load(&prepared.module) {
             server.remove_old(&prepared.module);
         }
@@ -1245,7 +1245,7 @@ impl Scheduler {
             self.env
                 .modules
                 .read()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .commit_etf_entries_for(&prepared.candidate);
         }
         drop(server);
@@ -1311,7 +1311,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_loaded(&candidate.module)
         });
         let mut normal_diagnostics = HashMap::new();
@@ -1333,7 +1333,7 @@ impl Scheduler {
         // OTP uses `finish_loading(Normal, true)`: preflight the full normal
         // set, then publish it while holding the code-server and dispatch locks
         // so observers see either the old set or the complete new set.
-        let mut server = self.env.code_server.lock().unwrap();
+        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         normal.retain(|candidate| !server.is_loaded(&candidate.module));
         let finish_error_start = errors.len();
         let mut loadable = Vec::new();
@@ -1380,7 +1380,7 @@ impl Scheduler {
                     .expect("a batch-owned staged candidate remains current");
                 committed.push((module, candidate));
             }
-            let mut modules = self.env.modules.write().unwrap();
+            let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             modules.commit_etf_entries_for_modules(
                 committed.iter().map(|(_, candidate)| candidate.as_ref()),
             );
@@ -1411,7 +1411,7 @@ impl Scheduler {
     ) {
         while let Some(candidate) = remaining.pop_front() {
             let module = candidate.module.clone();
-            if self.env.code_server.lock().unwrap().is_loaded(&module) {
+            if self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_loaded(&module) {
                 continue;
             }
             if let Err(error) = self.check_code_candidate(&candidate.candidate) {
@@ -1421,7 +1421,7 @@ impl Scheduler {
                 ));
                 return;
             }
-            let mut server = self.env.code_server.lock().unwrap();
+            let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let staged = server.stage_module(
                 Arc::clone(&candidate.candidate),
                 candidate.info.clone(),
@@ -1431,7 +1431,7 @@ impl Scheduler {
                 self.env
                     .modules
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .commit_etf_entries_for(&candidate.candidate);
             }
             drop(server);
@@ -1475,7 +1475,7 @@ impl Scheduler {
     }
 
     fn install_atomic(&mut self, candidates: Vec<PreparedCandidate>, reductions: u32) {
-        let server = self.env.code_server.lock().unwrap();
+        let server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut errors = Vec::new();
         for candidate in &candidates {
             if server.is_sticky(&candidate.module) {
@@ -1504,7 +1504,7 @@ impl Scheduler {
                 }
             }
         }
-        let mut server = self.env.code_server.lock().unwrap();
+        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut final_errors = Vec::new();
         for candidate in &candidates {
             if server.is_sticky(&candidate.module) {
@@ -1528,7 +1528,7 @@ impl Scheduler {
             );
             server.set_loaded_filename(&candidate.module, candidate.source.clone());
         }
-        let mut modules = self.env.modules.write().unwrap();
+        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for_modules(
             candidates
                 .iter()
@@ -1556,7 +1556,7 @@ impl Scheduler {
         candidates: Vec<PreparedCandidate>,
         reductions: u32,
     ) {
-        let server = self.env.code_server.lock().unwrap();
+        let server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let not_purged = candidates
             .iter()
             .filter(|candidate| !server.can_load(&candidate.module))
@@ -1587,7 +1587,7 @@ impl Scheduler {
             }
         }
 
-        let mut server = self.env.code_server.lock().unwrap();
+        let mut server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let not_purged = candidates
             .iter()
             .filter(|candidate| !server.can_load(&candidate.module))
@@ -1612,7 +1612,7 @@ impl Scheduler {
             );
             server.set_loaded_filename(&candidate.module, candidate.source.clone());
         }
-        let mut modules = self.env.modules.write().unwrap();
+        let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for_modules(
             candidates
                 .iter()
@@ -1674,7 +1674,7 @@ impl Scheduler {
                     .env
                     .code_server
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .abort_staged_module(token);
                 self.fail_code_operation_hook(continuation, reductions);
                 return;
@@ -1702,7 +1702,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .abort_staged_module(token);
             self.fail_code_operation_hook(continuation, reductions);
             return;
@@ -1783,7 +1783,7 @@ impl Scheduler {
                         .env
                         .code_server
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .abort_staged_module(token);
                     Ok(failure)
                 };
@@ -1803,7 +1803,7 @@ impl Scheduler {
                         .env
                         .code_server
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .abort_staged_module(token);
                     errors.push((module, "on_load_failure"));
                 }
@@ -1822,7 +1822,7 @@ impl Scheduler {
                 .env
                 .code_operations
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_cancelled(self.id, active.id);
         if !cancelled {
             return;
@@ -1837,7 +1837,7 @@ impl Scheduler {
                 .env
                 .code_server
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .abort_staged_module(token);
             runner
                 .local_parts(self.kernel.table.identity_domain())
@@ -1847,7 +1847,7 @@ impl Scheduler {
         self.env
             .code_operations
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
     }
 
@@ -1864,7 +1864,7 @@ impl Scheduler {
         self.env
             .code_operations
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
         let _ = active.reply.send(reply);
         active.origin_notify.notify_one();
@@ -1879,7 +1879,7 @@ impl Scheduler {
         self.env
             .code_operations
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete(self.id, active.id);
     }
 }
