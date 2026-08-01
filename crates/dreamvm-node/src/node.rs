@@ -1398,7 +1398,7 @@ impl DreamNode {
     /// identity domain rejects the incarnation transition. Returns
     /// [`NodeCoordError::CustomEpmdModuleUnsupported`] or
     /// [`NodeCoordError::EpmdModuleCallbackFailed`] when a custom
-    /// `epmd_module` is configured (see [`Self::listen_via_epmd_module`]).
+    /// `epmd_module` is configured (see `Self::listen_via_epmd_module`).
     /// Otherwise returns [`NodeCoordError::Transport`] if the EPMD dialog,
     /// TCP bind, or (for a custom fixed port) the plain bind fails.
     ///
@@ -2440,7 +2440,7 @@ impl DreamNode {
     /// without an incarnation yet cannot begin one. Returns
     /// [`NodeCoordError::CustomEpmdModuleUnsupported`] or
     /// [`NodeCoordError::EpmdModuleCallbackFailed`] when a custom
-    /// `epmd_module` is configured (see [`Self::connect_via_epmd_module`]).
+    /// `epmd_module` is configured (see `Self::connect_via_epmd_module`).
     /// Otherwise returns [`NodeCoordError::Transport`] if EPMD lookup, DNS
     /// resolution of a fixed-port peer host, the TCP connect, or the dist
     /// handshake fails.

@@ -741,7 +741,7 @@ impl CodeServer {
     ///
     /// # Panics
     ///
-    /// Panics when [`crate::nif_interception::validate`] rejects the
+    /// Panics when `nif_interception::validate` rejects the
     /// binary's link-time NIF interception registry: a duplicate or missing
     /// function descriptor, a `#[bif]` in an intercepted module omitted from
     /// its declared surface, or two interceptions claiming the same module.
