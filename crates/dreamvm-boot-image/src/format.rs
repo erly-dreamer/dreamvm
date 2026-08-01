@@ -929,15 +929,19 @@ impl<'a> Cursor<'a> {
         Ok(count)
     }
 
-    fn string(&mut self, what: &'static str, maximum: usize) -> Result<String, FormatError> {
+    /// The borrowed text of a length-prefixed string field.
+    fn text(&mut self, what: &'static str, maximum: usize) -> Result<&'a str, FormatError> {
         let length = self.bounded_size(what, maximum)?;
         let bytes = self.fixed(length)?;
-        let value = std::str::from_utf8(bytes).map_err(|_| FormatError::InvalidUtf8(what))?;
-        Ok(value.to_owned())
+        std::str::from_utf8(bytes).map_err(|_| FormatError::InvalidUtf8(what))
+    }
+
+    fn string(&mut self, what: &'static str, maximum: usize) -> Result<String, FormatError> {
+        Ok(self.text(what, maximum)?.to_owned())
     }
 
     fn atom(&mut self, what: &'static str, maximum: usize) -> Result<Atom, FormatError> {
-        let value = self.string(what, maximum)?;
+        let value = self.text(what, maximum)?;
         Atom::from_utf8(value.as_bytes()).map_err(|_| FormatError::InvalidAtom(what))
     }
 
