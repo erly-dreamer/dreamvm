@@ -998,6 +998,15 @@ trigger.
   falls back to the default scope name. Sends originating from each scope's own
   registered resident pid do not need the guess.
 
+  Until this lands, the twelve tests are held out of the default nextest run
+  by the quarantine block in `.config/nextest.toml`, so parallel work on
+  unrelated subsystems has a green baseline. That filter is deleted in the same
+  commit as this work; if any of the twelve still fail afterwards they are new
+  bugs, not candidates for re-quarantining. Nothing ships before this lands, so
+  the exposure is to DREAM's own development rather than to any caller -- but
+  anyone touching pg, process groups, or the host runtime in the meantime
+  should treat the subsystem as broken, not merely untested.
+
   Rejected, with reasons, so they are not re-proposed: widening erly's
   `knows_local_pid` (reverts the original fix and reinstates the stranded-row
   hang); a speculative filter inside `PgHost`; and splitting `PgHost`'s
