@@ -17,6 +17,11 @@ use crate::view::{EventOutcome, LiveView, Params, Session, ViewCtx, ViewError, t
 /// Erased render-dynamics entry: assigns term + track_changes.
 pub type RenderDynamicsFn = fn(&Term, bool) -> Result<Dynamics, ViewError>;
 
+/// Erased `handle_info` entry: env, message term, assigns term. `None` means
+/// the message was outside the view's `Info` protocol and the assigns are
+/// unchanged, so the caller can hand its own term straight back.
+pub type HandleInfoFn = fn(&mut dyn EnvOps, &Term, &Term) -> Result<Option<OwnedTerm>, ViewError>;
+
 /// The term-in/term-out dispatch table for one registered view. It erases the
 /// concrete [`LiveView`] implementation so the registry can hold every view
 /// behind one type; the shims at the bottom of this file build the entries
@@ -40,8 +45,9 @@ pub struct ViewVtable {
         &Term,
     ) -> Result<(Option<OwnedTerm>, OwnedTerm), ViewError>,
     /// `handle_info/3`: decode the message, run the callback, return the
-    /// changed assigns.
-    pub handle_info: fn(&mut dyn EnvOps, &Term, &Term) -> Result<OwnedTerm, ViewError>,
+    /// changed assigns, or `None` when the message was outside the view's
+    /// `Info` protocol and the assigns are therefore unchanged.
+    pub handle_info: HandleInfoFn,
 }
 
 /// One registered view: its registry key and its erased dispatch table.
@@ -149,16 +155,20 @@ fn erased_handle_info<V: LiveView>(
     env: &mut dyn EnvOps,
     msg: &Term,
     assigns: &Term,
-) -> Result<OwnedTerm, ViewError> {
-    let mut decoded: V::Assigns = decode_assigns(assigns)?;
-    // An info message outside the declared protocol is dropped, mirroring
-    // the typed gen_server default: return the assigns unchanged.
+) -> Result<Option<OwnedTerm>, ViewError> {
+    // The message is decoded FIRST. An info message outside the declared
+    // protocol is dropped, mirroring the typed gen_server default, and a
+    // dropped message must not cost a decode and a re-encode of assigns it
+    // never touches: `None` tells the BIF to hand back the caller's own
+    // assigns term. A channel process that arms a timer, holds a monitor, or
+    // subscribes to a topic sees these on every unrelated signal.
     let Ok(info) = TermRef::new(msg).decode::<V::Info>() else {
-        return Ok(OwnedTerm::encode(&decoded));
+        return Ok(None);
     };
+    let mut decoded: V::Assigns = decode_assigns(assigns)?;
     let mut ctx = ViewCtx::new(env);
     V::handle_info(info, &mut decoded, &mut ctx)?;
-    Ok(OwnedTerm::encode(&decoded))
+    Ok(Some(OwnedTerm::encode(&decoded)))
 }
 
 fn decode_assigns<A: Decode>(assigns: &Term) -> Result<A, ViewError> {

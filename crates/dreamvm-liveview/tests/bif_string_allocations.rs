@@ -85,8 +85,13 @@ fn template_dispatch_borrows_the_view_key_without_a_decode_buffer() {
     let fields = result.as_tuple().expect("template tuple");
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[1].as_int(), Some(42));
+    // 6, not 7: `template/1` hands back the `heex!` statics as the
+    // `&'static [&'static str]` they already are. Collecting them into a
+    // `Vec<String>` first cost one allocation for the vector; the per-segment
+    // cost is unchanged either way, because the `String` a `to_owned` produces
+    // is exactly the `Vec<u8>` the encoder would have built anyway.
     assert_eq!(
-        allocations, 7,
+        allocations, 6,
         "template dispatch allocated {allocations} times"
     );
 }

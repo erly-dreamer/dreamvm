@@ -36,14 +36,13 @@ fn adapter_beam() -> Bytes {
 /// `{Statics :: [binary()], Fingerprint :: integer(), Root :: boolean()}`.
 /// stability: experimental
 #[bif(module = "dreamvm_liveview", name = "template", arity = 1, cost = 10)]
-fn template(view_key: &str) -> Result<(Vec<String>, i64, bool), Exception> {
+fn template(view_key: &str) -> Result<(&'static [&'static str], i64, bool), Exception> {
     let registration = view(view_key)?;
     let (statics, fingerprint, root) = (registration.vtable.template)();
-    Ok((
-        statics.iter().map(|text| (*text).to_owned()).collect(),
-        fingerprint,
-        root,
-    ))
+    // The statics are `heex!` output, so they are already `&'static str`.
+    // Encoding borrows them straight into the term binaries; collecting them
+    // into owned `String`s first would allocate once per segment for nothing.
+    Ok((statics, fingerprint, root))
 }
 
 /// `dreamvm_liveview:mount(ViewKey, Params, Session)` -> initial assigns map.
@@ -110,8 +109,9 @@ fn handle_event(
 }
 
 /// `dreamvm_liveview:handle_info(ViewKey, Msg, Assigns)` -> `NewAssigns`.
-/// A message outside the view's `Info` protocol returns the assigns
-/// unchanged (dropped, the typed-service default).
+/// A message outside the view's `Info` protocol returns the caller's own
+/// assigns term back, unchanged and uncopied (dropped, the typed-service
+/// default).
 /// stability: experimental
 #[bif(
     module = "dreamvm_liveview",
@@ -125,8 +125,14 @@ fn handle_info(
     view_key: &str,
     msg: Term,
     assigns: Term,
-) -> Result<OwnedTerm, Exception> {
+) -> Result<Term, Exception> {
     let registration = view(view_key)?;
-    (registration.vtable.handle_info)(env, &msg, &assigns)
-        .map_err(crate::view::ViewError::into_exception)
+    let changed = (registration.vtable.handle_info)(env, &msg, &assigns)
+        .map_err(crate::view::ViewError::into_exception)?;
+    // `None` is the dropped-message path: hand the caller's own term straight
+    // back rather than round-tripping it through a decode and an encode.
+    Ok(match changed {
+        Some(new_assigns) => dreamvm_native::bif::encode_return(new_assigns),
+        None => assigns,
+    })
 }

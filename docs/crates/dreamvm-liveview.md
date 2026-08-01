@@ -25,7 +25,13 @@ behaviour callbacks through. Design and the verified phoenix_live_view
   incoming BEAM term.
 - The view registry (inventory, `register_live_view!`) and the
   `dreamvm_liveview` BIF module: `template/1`, `mount/3`,
-  `render_dynamics/3`, `handle_event/4`, `handle_info/3`.
+  `render_dynamics/3`, `handle_event/4`, `handle_info/3`. `template/1` hands
+  back the `heex!` statics as the `&'static [&'static str]` they already are.
+  `handle_info/3` decodes the message before the assigns and returns the
+  caller's own assigns term unchanged for a message outside the view's `Info`
+  protocol, so a dropped signal costs no decode, no encode, and no copy;
+  the erased vtable entry says so in its type, returning
+  `Option<OwnedTerm>` where `None` is "unchanged".
 - The adapter module: committed Elixir source
   (`sources/dreamvm_liveview_adapter.ex`, `DreamVM.LiveView.Adapter`) plus
   the pinned-toolchain `.beam` fixture, exported as `ADAPTER_EX` /
@@ -74,6 +80,7 @@ allocations.
 encode directly into a process term without an intermediate detached owner.
 `tests/bif_string_allocations.rs` invokes the generated `template/1` shim and
 pins its allocation count so view-key decoding remains a borrowed `&str`
-instead of adding an owned buffer on every dispatch.
+instead of adding an owned buffer on every dispatch, and so the statics are
+not collected into an owned vector on the way out.
 `tests/event_payload_allocations.rs` verifies that derived event fields decode
 directly from flat and HAMT payload maps without an intermediate allocation.
