@@ -956,6 +956,59 @@ trigger.
 
 ## North star: erly NodeSubstrate convergence
 
+- **Move the pg host onto `DreamSubstrateTx`.** The one host still driven by a
+  Mode-A `erly_node_tokio::Node`, and the reason twelve tests fail today: three
+  in `dreamvm-bif-pg::host_bif_dispatch`, seven in `dreamvm-host-runtime`,
+  `dreamvm-node::pg_cross_node_convergence`, and
+  `dreamvm-acceptance::dynamic_member`. `PgHost::join` monitors each member
+  through its substrate, which the crate assumes is authoritative for member
+  liveness. That Node is not: the members are DREAM *scheduler* pids it has
+  never heard of. It was invisible while erly recorded monitors for unknown
+  local pids and never fired them; once erly began answering `noproc`
+  immediately, the DOWN routes into `on_member_monitor_down` and every member
+  is reaped the instant it joins.
+
+  Every risky assumption is checked, so the shape below is buildable rather
+  than a sketch:
+
+  - `PgHost<M>` is generic over `S: NodeSubstrate<Mailbox = M>` already;
+    `erly_pg_host_tokio::PgHost` is only the alias
+    `PgHost<erly_node_tokio::AsyncMailbox>`. DREAM wants
+    `erly_pg_host_core::PgHost<HostMailbox>`.
+  - `HostMailbox` is a phantom unit struct, so inbound arrives through
+    `handle_event`, whose surface is exactly `SubstrateEvent::{Message, Cast,
+    MonitorDown, NodeUp, NodeDown}`.
+  - `HostOp::Send` routes `SendDest::RemotePid` / `RemoteName` into the same
+    distribution queue as local traffic, so the cross-node discover /
+    local_data / update protocol needs no separate path.
+  - The `RustHost` seam (`inbound_tx` + `PendingMessageTracker`, as
+    `gen_supervisor_host` uses it) delivers a resident pid's mail to the task,
+    and `HostOp::Register` registers each scope name to its resident pid so a
+    peer's `REG_SEND` to `{Scope, Node}` lands.
+
+  What retires with it: the dedicated notification sink mailbox and the
+  `Ref -> (subscriber, scope)` map (notifications become direct sends to the
+  real DREAM subscriber pid), `enable_outbound_capture` /
+  `drain_captured_outbound`, `PgOutbound` and its coordinator re-emission, and
+  `recv_any_mailbox`. That is a per-turn drain and a hash lookup per
+  notification gone, so the convergence should pay for itself rather than cost.
+
+  It also closes a limitation `task.rs` documents today: a captured `ToPid`
+  send carries no originating scope, so multi-scope cross-node convergence
+  falls back to the default scope name. Sends originating from each scope's own
+  registered resident pid do not need the guess.
+
+  Rejected, with reasons, so they are not re-proposed: widening erly's
+  `knows_local_pid` (reverts the original fix and reinstates the stranded-row
+  hang); a speculative filter inside `PgHost`; and splitting `PgHost`'s
+  substrate parameter into separate protocol and liveness substrates -- that
+  reads as the right diagnosis, but once DREAM is on `DreamSubstrateTx` one
+  substrate is authoritative for both, so the split would mean passing the same
+  value twice forever. The documentation half of it is still owed: erly's
+  `PgHost` requires a substrate authoritative for member liveness, and that
+  requirement belongs in `erly-pg-host-core`'s scope doc, which is where it
+  should have been written down before anything depended on it.
+
 - Converge DREAM's VM substrate with erly's OTP service hosts on the
   `NodeSubstrate` seam after 1.0. ADR 0011,
   [`erly-boundary.md`](../stewardship/erly-boundary.md), and the
