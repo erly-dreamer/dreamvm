@@ -402,6 +402,23 @@ impl LocalCluster {
 
     /// Blocking twin of [`Self::start`] for callers outside an async runtime.
     ///
+    /// # Errors
+    ///
+    /// The configuration is validated first:
+    /// [`LocalClusterStartError::NoMembers`],
+    /// [`LocalClusterStartError::EmptyCookie`], and
+    /// [`LocalClusterStartError::DuplicateNode`] report a `config` that does
+    /// not describe a mesh. Startup then reports
+    /// [`LocalClusterStartError::TokioRuntime`] or
+    /// [`LocalClusterStartError::Epmd`] for the shared resources,
+    /// [`LocalClusterStartError::NodeBoot`] for a member that could not boot,
+    /// and [`LocalClusterStartError::Connect`] for a mesh edge that could not
+    /// be established. A member whose distribution control lane never
+    /// appeared, stopped, or timed out reports the matching
+    /// `DistributionControl*` variant.
+    ///
+    /// Any member already started is torn down before the error returns.
+    ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
@@ -508,6 +525,14 @@ impl LocalCluster {
     }
 
     /// The shared EPMD address used by every member.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cluster no longer holds its EPMD lease. A live
+    /// `LocalCluster` always does: the lease is acquired before any member
+    /// boots and is released only by [`Self::stop`] / [`Self::stop_blocking`],
+    /// which consume the cluster, by the rollback of a failed start, which
+    /// returns the error instead of a cluster, or by `Drop`.
     #[must_use]
     pub fn epmd_address(&self) -> SocketAddr {
         self.epmd
@@ -517,6 +542,10 @@ impl LocalCluster {
     }
 
     /// Whether this cluster owns or borrows the shared EPMD service.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same unreachable condition as [`Self::epmd_address`].
     #[must_use]
     pub fn epmd_ownership(&self) -> EpmdOwnership {
         self.epmd

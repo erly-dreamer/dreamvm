@@ -1,5 +1,7 @@
 # dreamvm-node
 
+Layer: 9 (see `crates/xtask/src/main.rs::layer_map`)
+
 `dreamvm-node` coordinates Erlang distribution for one DREAM VM. It owns the
 distributed node identity, listener, peer connections, and the routing lifecycle
 between `dreamvm-distribution` and DREAM's process model.

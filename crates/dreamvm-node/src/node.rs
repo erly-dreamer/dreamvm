@@ -718,6 +718,13 @@ impl DreamNode {
     /// coordinator starts idle with no peer connections. Call `connect` to
     /// establish a peer connection.
     ///
+    /// # Errors
+    ///
+    /// Returns [`NodeCoordError::InvalidNodeName`] when the dialer rejects
+    /// `local_name` or `cookie`. Construction validates both here rather than
+    /// deferring the failure to the first `connect`. This is the only failure
+    /// mode: nothing else in construction can fail, and no I/O is attempted.
+    ///
     /// # OTP citation
     ///
     /// `erts_find_or_insert_dist_node`: node identity is established once at

@@ -292,8 +292,8 @@ where
             }
         } else {
             // The batch ran out before the scheduler did, so there is more
-            // BEAM work queued -- and on the `epmd_module` dial path that
-            // work is what produces the callback reply `fut` awaits. Sleeping
+            // BEAM work queued. On the `epmd_module` dial path that work is
+            // what produces the callback reply `fut` awaits. Sleeping
             // here would quantise the dial to 256 reductions per millisecond.
             // Yield instead: the reactor gets its turn, then the next batch
             // runs immediately.

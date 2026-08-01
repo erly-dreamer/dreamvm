@@ -65,8 +65,8 @@ fn int_term(value: u16) -> Term {
 
 /// Build an OTP string (charlist) term: a proper list of byte-valued
 /// integers, matching how `inet_tcp_dist:splitnode/3` hands `Name` / `Host` to
-/// the callbacks. Node names and hostnames are ASCII/latin1, so a per-byte
-/// charlist is byte-faithful.
+/// the callbacks. Node names and hostnames are ASCII/latin1, so one list
+/// element per byte reproduces the input exactly.
 fn charlist_term(s: &str) -> Term {
     Term::List {
         elements: s.bytes().map(Term::SmallInteger).collect(),
