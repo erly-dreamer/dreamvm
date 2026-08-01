@@ -8,8 +8,9 @@
 //! `U+1F1E6` and heavy-heart `U+2764` (width 1 in glibc, not in
 //! `unicode-width`). No safe Rust wrapper exposes `wcwidth(3)`; `std`,
 //! `socket2`, and `rustix` have nothing for it. So this is narrowly scoped,
-//! audited FFI isolated to one module behind `#[allow(unsafe_code)]`. The rest
-//! of the crate stays safe under `unsafe_code = "deny"` (see `Cargo.toml`).
+//! audited FFI isolated to this module behind `#[allow(unsafe_code)]`. The
+//! rest of the crate stays safe under `unsafe_code = "deny"` (see
+//! `Cargo.toml`); `zlib_deflate_ffi` is the only other module that opens it.
 //!
 //! ## Locale
 //!

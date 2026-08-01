@@ -182,10 +182,10 @@ static TTY_RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
 ///
 /// `None` until a tty is actually put into raw mode; restoring when `None`
 /// (headless daemon, pipes, files, `-noshell`) is a no-op.
-static INITIAL_TTY_MODE: std::sync::OnceLock<Mutex<Option<(i32, Termios)>>> =
+static INITIAL_TTY_MODE: std::sync::OnceLock<Mutex<Option<(StdStream, Termios)>>> =
     std::sync::OnceLock::new();
 
-fn initial_tty_mode() -> &'static Mutex<Option<(i32, Termios)>> {
+fn initial_tty_mode() -> &'static Mutex<Option<(StdStream, Termios)>> {
     INITIAL_TTY_MODE.get_or_init(|| Mutex::new(None))
 }
 
@@ -204,8 +204,8 @@ pub fn force_restore_tty() {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    if let Some((fd, ref termios_cooked)) = snapshot {
-        let _ = termios::tcsetattr(std_borrowed_fd(fd), OptionalActions::Drain, termios_cooked);
+    if let Some((stream, ref termios_cooked)) = snapshot {
+        let _ = termios::tcsetattr(stream.borrowed(), OptionalActions::Drain, termios_cooked);
         // The kernel owns NL -> CR-NL again; the direct-to-stdout fast path
         // stops cooking. Mirrors `ShellState::force_close`.
         TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
@@ -291,6 +291,80 @@ fn onlcr(bytes: &[u8], raw: bool) -> std::borrow::Cow<'_, [u8]> {
 // ShellState -- the TTY handle resource
 // ---------------------------------------------------------------------------
 
+/// One of the three standard streams a TTY handle can be bound to.
+///
+/// `rustix::stdio` hands out a `BorrowedFd<'static>` for each of these
+/// without `unsafe`, which is why they are named rather than stored as raw
+/// descriptor numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StdStream {
+    In,
+    Out,
+    Err,
+}
+
+impl StdStream {
+    fn borrowed(self) -> BorrowedFd<'static> {
+        match self {
+            StdStream::In => rustix::stdio::stdin(),
+            StdStream::Out => rustix::stdio::stdout(),
+            StdStream::Err => rustix::stdio::stderr(),
+        }
+    }
+}
+
+/// A descriptor a [`ShellState`] reads from or writes to.
+///
+/// This used to be a bare `i32` plus a `match` that mapped 0/1/2 onto
+/// `rustix::stdio` and fell through to stdin (or stdout) for everything
+/// else. The fall-through was silent: a handle built on any other
+/// descriptor queried a completely different file, so `tty_init/2` reported
+/// on the *test runner's* stdout rather than on the descriptor it was given.
+/// That is why `tty_init_raw_on_non_tty_returns_enotsup` passed or failed
+/// depending on whether the runner's stdout happened to be a terminal.
+///
+/// Naming the two cases makes the accessors total. The crate cannot build a
+/// `BorrowedFd` from an `i32` without `unsafe`, so a non-standard descriptor
+/// is held as an `OwnedFd` -- which `File` converts into safely -- and
+/// borrowed from there.
+#[derive(Clone)]
+enum TtyFd {
+    /// One of the three standard streams. `tty_create/1` produces only these.
+    Std(StdStream),
+    /// A descriptor this handle owns and closes with the last `Arc`.
+    ///
+    /// `#[cfg(test)]` because `tty_create/1` names a standard stream and
+    /// nothing else reaches the constructor. Gating it is what keeps the
+    /// production shape honest: the compiler, not a comment, guarantees that
+    /// a live handle is always bound to a stream this crate can borrow for
+    /// `'static`, which is what the exit-path termios snapshot relies on.
+    #[cfg(test)]
+    Owned(Arc<std::os::fd::OwnedFd>),
+}
+
+impl TtyFd {
+    fn borrowed(&self) -> BorrowedFd<'_> {
+        match self {
+            TtyFd::Std(s) => s.borrowed(),
+            #[cfg(test)]
+            TtyFd::Owned(fd) => std::os::fd::AsFd::as_fd(fd.as_ref()),
+        }
+    }
+
+    /// The standard stream this descriptor names, if it is one.
+    ///
+    /// Used by the process-global cooked-termios snapshot, which has to
+    /// outlive the owning `ShellState` and so can only refer to a stream that
+    /// is borrowable for `'static`.
+    fn as_std(&self) -> Option<StdStream> {
+        match self {
+            TtyFd::Std(s) => Some(*s),
+            #[cfg(test)]
+            TtyFd::Owned(_) => None,
+        }
+    }
+}
+
 /// State for one TTY handle.
 ///
 /// `fd_in` / `fd_out` are the file descriptors used for reads and writes.
@@ -298,11 +372,11 @@ fn onlcr(bytes: &[u8], raw: bool) -> std::borrow::Cow<'_, [u8]> {
 /// `Drop` we attempt to restore it so the terminal returns to its prior
 /// mode even if DREAM exits unexpectedly.
 struct ShellState {
-    /// Raw fd for input (typically 0 for stdin). Read by the async
-    /// `read_nif` trap future via `tokio::io::unix::AsyncFd`.
-    fd_in: i32,
-    /// Raw fd for output (typically 1 for stdout).
-    fd_out: i32,
+    /// Descriptor for input (`stdin` for a handle from `tty_create/1`). Read
+    /// by the async `read_nif` trap future via `tokio::io::unix::AsyncFd`.
+    fd_in: TtyFd,
+    /// Descriptor for output (`stdout` or `stderr` from `tty_create/1`).
+    fd_out: TtyFd,
     /// Termios snapshot to restore on Drop. `None` while raw-mode has not
     /// yet been applied (created but not initialised).
     saved_termios: Mutex<Option<Termios>>,
@@ -311,7 +385,7 @@ struct ShellState {
 }
 
 impl ShellState {
-    fn new(fd_in: i32, fd_out: i32) -> Arc<Self> {
+    fn new(fd_in: TtyFd, fd_out: TtyFd) -> Arc<Self> {
         Arc::new(Self {
             fd_in,
             fd_out,
@@ -320,30 +394,40 @@ impl ShellState {
         })
     }
 
+    /// A handle bound to standard streams, as `tty_create/1` builds them.
+    fn on_std(fd_in: StdStream, fd_out: StdStream) -> Arc<Self> {
+        Self::new(TtyFd::Std(fd_in), TtyFd::Std(fd_out))
+    }
+
+    /// A handle that owns one descriptor and uses it for both directions.
+    ///
+    /// `tty_create/1` cannot reach this; it exists so tests can drive the
+    /// real syscall paths against a real non-terminal (a pipe, `/dev/null`,
+    /// a pty slave) instead of against whatever the runner's stdio happens
+    /// to be.
+    #[cfg(test)]
+    fn on_owned(fd: std::os::fd::OwnedFd) -> Arc<Self> {
+        let shared = Arc::new(fd);
+        Self::new(TtyFd::Owned(Arc::clone(&shared)), TtyFd::Owned(shared))
+    }
+
     fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<ShellState>())
     }
 
-    /// Borrow the input fd as a safe `BorrowedFd<'static>`. We hold the fd
-    /// as a raw int and convert via `std_borrowed_fd`, which routes the
-    /// three standard fds through `rustix::stdio` without requiring `unsafe`
-    /// (this crate `forbid(unsafe_code)`s). Using the fd stored at
-    /// `tty_create` time rather than re-reading the live process stdin on
-    /// each call makes `tty_is_open` deterministic: a resource opened on
-    /// fd 0 always polls fd 0, not whatever the ambient process stdin
-    /// happens to be at call time (which can differ under parallel test
-    /// load).
-    fn fd_in(&self) -> BorrowedFd<'static> {
-        std_borrowed_fd(self.fd_in)
+    /// Borrow the input fd. The descriptor stored at `tty_create` time is
+    /// used rather than the live process stdin, which makes `tty_is_open`
+    /// deterministic: a handle opened on stdin always polls stdin, not
+    /// whatever the ambient process stdin happens to be at call time (which
+    /// can differ under parallel test load).
+    fn fd_in(&self) -> BorrowedFd<'_> {
+        self.fd_in.borrowed()
     }
 
-    fn fd_out(&self) -> BorrowedFd<'static> {
-        match self.fd_out {
-            1 => rustix::stdio::stdout(),
-            2 => rustix::stdio::stderr(),
-            _ => rustix::stdio::stdout(),
-        }
+    /// Borrow the output fd.
+    fn fd_out(&self) -> BorrowedFd<'_> {
+        self.fd_out.borrowed()
     }
 }
 
@@ -428,16 +512,17 @@ where
 // fd-atom dispatch (stdin / stdout / stderr)
 // ---------------------------------------------------------------------------
 
-/// Map the OTP fd atom (`stdin` | `stdout` | `stderr`) to a raw fd.
+/// Map the OTP fd atom (`stdin` | `stdout` | `stderr`) to the input and
+/// output standard streams a handle on it uses.
 ///
 /// `prim_tty:tty_create/1` is called with one of these atoms by
 /// `prim_tty:init/1` (`{ofd, stdout}` in the options map).
-fn fd_atom_to_raw(t: &Term) -> Option<(i32, i32)> {
+fn fd_atom_to_streams(t: &Term) -> Option<(StdStream, StdStream)> {
     match t.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "stdin" => Some((0, 1)),
-            "stdout" => Some((0, 1)),
-            "stderr" => Some((0, 2)),
+            "stdin" => Some((StdStream::In, StdStream::Out)),
+            "stdout" => Some((StdStream::In, StdStream::Out)),
+            "stderr" => Some((StdStream::In, StdStream::Err)),
             _ => None,
         },
         _ => None,
@@ -456,10 +541,10 @@ fn fd_atom_to_raw(t: &Term) -> Option<(i32, i32)> {
 /// resource is opaque to Erlang; `tty_init/2` is the next step.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_create", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
-    let Some((fd_in, fd_out)) = fd_atom_to_raw(&ofd) else {
+    let Some((fd_in, fd_out)) = fd_atom_to_streams(&ofd) else {
         return Ok(err_tuple(atom_enotsup()));
     };
-    let state = ShellState::new(fd_in, fd_out).into_resource_ref();
+    let state = ShellState::on_std(fd_in, fd_out).into_resource_ref();
     Ok(ok_tuple(Term::resource(state)))
 }
 
@@ -558,9 +643,16 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
             // `ShellState` is gone (mirrors ERTS `erl_sys_initial_tty_mode`).
             // First raw-init wins: a later re-init on the same terminal does not
             // overwrite the original cooked snapshot with an already-raw one.
-            let mut initial = initial_tty_mode().lock().unwrap_or_else(|p| p.into_inner());
-            if initial.is_none() {
-                *initial = Some((state.fd_out, current.clone()));
+            // Only a standard stream can be recorded: the snapshot outlives
+            // this `ShellState` (it exists precisely for the exit paths that
+            // skip `Drop`), and an owned descriptor cannot be borrowed for
+            // `'static`. `tty_create/1` names only standard streams, so this
+            // records every handle the runtime can actually build.
+            if let Some(stream) = state.fd_out.as_std() {
+                let mut initial = initial_tty_mode().lock().unwrap_or_else(|p| p.into_inner());
+                if initial.is_none() {
+                    *initial = Some((stream, current.clone()));
+                }
             }
         }
 
@@ -772,7 +864,7 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let Ok(fd_in_raw) = with_state(tty, |s| Ok(s.fd_in)) else {
+    let Ok(fd_in) = with_state(tty, |s| Ok(s.fd_in.clone())) else {
         return;
     };
     let tty = OffHeapTerm::detach(tty);
@@ -785,7 +877,7 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     // `dreamvm-bif-inet::tcp`).
     let inbox = dreamvm_resources::native_message_inbox::current_or_fallback();
     handle.spawn(async move {
-        if await_readable(std_borrowed_fd(fd_in_raw)).await {
+        if await_readable(fd_in.borrowed()).await {
             let msg = Term::tuple(vec![
                 cached_atom!(SELECT, b"select"),
                 tty.as_term().clone(),
@@ -905,7 +997,7 @@ pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Ter
         _ => return Err(badarg()),
     };
 
-    let fd_in_raw = with_state(&tty, |state| Ok(state.fd_in))?;
+    let fd_in = with_state(&tty, |state| Ok(state.fd_in.clone()))?;
 
     // Serialize the flag check and read with the break handler's ownership
     // barrier. Without this guard, a read could observe `false`, get descheduled,
@@ -917,26 +1009,12 @@ pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Ter
         return Ok(ok_tuple(Term::binary(Vec::new())));
     }
 
-    let (result, rearm) = read_once(std_borrowed_fd(fd_in_raw), n_req);
+    let (result, rearm) = read_once(fd_in.borrowed(), n_req);
     drop(stdin_read_guard);
     if rearm {
         arm_select_watcher(&tty, &reader_ref);
     }
     Ok(result)
-}
-
-/// Resolve a safe `BorrowedFd<'static>` for a raw standard fd. The crate
-/// forbids `unsafe`, so we cannot construct a `BorrowedFd` from an
-/// arbitrary int; route the standard fds through `rustix::stdio`.
-/// Non-standard fds are not supported by `tty_create/1` and are
-/// defensively treated as stdin.
-fn std_borrowed_fd(fd_raw: i32) -> BorrowedFd<'static> {
-    match fd_raw {
-        0 => rustix::stdio::stdin(),
-        1 => rustix::stdio::stdout(),
-        2 => rustix::stdio::stderr(),
-        _ => rustix::stdio::stdin(),
-    }
 }
 
 /// One non-blocking `read(2)` in OTP's `read_nif` result shape. The
@@ -1561,8 +1639,8 @@ mod tests {
     /// `TERMINFO_DB` `OnceLock` because the lock pins the first-seen
     /// outcome for the whole test binary; using the helpers with an
     /// explicit `Database` keeps tests independent of env state and
-    /// avoids the `unsafe` `std::env::set_var` (forbidden in this
-    /// crate per `forbid(unsafe_code)`).
+    /// avoids the `unsafe` `std::env::set_var`, which this crate denies
+    /// outside its two audited FFI modules.
     ///
     /// Skips cleanly when the host does not have terminfo installed
     /// (CI minimal containers); the same path exercises in the
@@ -1726,25 +1804,22 @@ mod tests {
     /// harness under parallel load, causing `poll` to return POLLHUP; stdout
     /// (fd 1) is never HUP'd in a test runner context.
     ///
-    /// The `fd_in()` fix (using `std_borrowed_fd(self.fd_in)` instead of
-    /// hardwiring `rustix::stdio::stdin()`) is what makes this test deterministic:
-    /// the BIF now polls `std_borrowed_fd(1)` (stdout) as stored in the
-    /// resource, not the ambient process stdin (fd 0). Before the fix,
-    /// `fd_in()` ignored `self.fd_in` entirely and always polled fd 0.
+    /// Storing the stream the handle was built on, rather than reading the
+    /// live process stdin on each call, is what makes this test deterministic:
+    /// the BIF polls the stored stdout, not the ambient process stdin (fd 0).
     #[test]
     fn tty_is_open_stdin_atom_returns_true_for_live_resource() {
-        // Build a ShellState with fd_in=1 (stdout) directly so the test
+        // Build a ShellState on stdout for both directions so the test
         // is not subject to parallel-load fd-0 POLLHUP (see doc above).
-        let state = ShellState::new(1 /* fd_in = stdout */, 1 /* fd_out = stdout */);
+        let state = ShellState::on_std(StdStream::Out, StdStream::Out);
         let tty = Term::resource(state.into_resource_ref());
         let r = bif_prim_tty_tty_is_open_inner(tty, atom("stdin")).expect("BIF return");
         assert_eq!(r, atom_true());
     }
 
-    /// Direct proof of the `fd_in()` fix: the accessor returns the input fd
-    /// stored at `tty_create` time, not the live process stdin. Before the fix
-    /// `fd_in()` hardwired `rustix::stdio::stdin()` (raw fd 0) and ignored
-    /// `self.fd_in`; this pins the stored fd through to the accessor.
+    /// Direct proof that the accessor returns the input stream stored at
+    /// `tty_create` time, not the live process stdin. This pins the stored
+    /// stream through to the accessor.
     ///
     /// Uses fds 1 (stdout) and 2 (stderr): both always-open in a test process,
     /// never fd 0, so the assertion is deterministic and parallel-safe -- no
@@ -1756,14 +1831,14 @@ mod tests {
     fn fd_in_returns_stored_fd_not_process_stdin() {
         use std::os::fd::AsRawFd;
 
-        let state = ShellState::new(1 /* fd_in = stdout */, 1);
+        let state = ShellState::on_std(StdStream::Out, StdStream::Out);
         assert_eq!(
             state.fd_in().as_raw_fd(),
             1,
             "fd_in() must return the stored input fd (1), not process stdin (0)"
         );
 
-        let state = ShellState::new(2 /* fd_in = stderr */, 2);
+        let state = ShellState::on_std(StdStream::Err, StdStream::Err);
         assert_eq!(
             state.fd_in().as_raw_fd(),
             2,
@@ -2173,17 +2248,22 @@ mod tests {
     /// `{error, enotsup}` -- the raw-mode boot path needs a real
     /// terminal; over pipes `user_drv` traps this and retries with
     /// cooked input.
+    ///
+    /// The handle owns `/dev/null` outright, so `tcgetattr` is issued
+    /// against that descriptor. While the handle held a raw `i32` this test
+    /// was decided by the runner's own stdout instead: `/dev/null` matched
+    /// neither 1 nor 2, the accessor substituted `rustix::stdio::stdout()`,
+    /// and the assertion held only as long as that stdout was not itself a
+    /// terminal.
     #[test]
     fn tty_init_raw_on_non_tty_returns_enotsup() {
-        // /dev/null is open, writable, definitely not a tty. Wrap a
-        // synthetic ShellState around it so `tcgetattr` fails the same
-        // way the OTP NIF observes on a non-tty fd.
-        let dev_null_fd = std::fs::OpenOptions::new()
+        // /dev/null is open, writable, definitely not a tty, so `tcgetattr`
+        // fails the same way the OTP NIF observes on a non-tty fd.
+        let dev_null = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/null")
             .expect("open /dev/null");
-        let fd = std::os::fd::IntoRawFd::into_raw_fd(dev_null_fd);
-        let state = ShellState::new(fd, fd);
+        let state = ShellState::on_owned(std::os::fd::OwnedFd::from(dev_null));
         let tty = Term::resource(state.into_resource_ref());
 
         let entries = vec![
@@ -2199,6 +2279,37 @@ mod tests {
             panic!()
         };
         assert_eq!(a.atom().as_str(), "error");
+        assert_eq!(
+            elems[1],
+            atom("enotsup"),
+            "raw init on a non-terminal is `enotsup`"
+        );
+    }
+
+    /// The output accessor borrows the descriptor the handle was built on,
+    /// not a standard stream substituted for it.
+    ///
+    /// This is the assertion the old raw-`i32` shape could not make: with a
+    /// non-standard descriptor the accessor returned `stdout` and every
+    /// syscall in `tty_init/2`, `tty_is_open/2` and `tty_window_size/1`
+    /// silently addressed the wrong file.
+    #[test]
+    fn owned_fd_accessors_return_the_owned_descriptor() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+
+        let dev_null = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        let raw = dev_null.as_raw_fd();
+        let state = ShellState::on_owned(OwnedFd::from(dev_null));
+
+        assert_eq!(state.fd_out().as_raw_fd(), raw);
+        assert_eq!(state.fd_in().as_raw_fd(), raw);
+        assert!(
+            raw > 2,
+            "the point of the test is a descriptor outside the standard three"
+        );
     }
 
     /// `force_restore_tty` is the call wired into every VM exit path (halt,

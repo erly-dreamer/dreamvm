@@ -50,8 +50,8 @@ libz-sys = { version = "1", default-features = false }
 # Host `wcwidth(3)` + `setlocale(LC_CTYPE, "")` for the `prim_tty:wcwidth/1`
 # BIF, used only by `wcwidth_ffi.rs`. OTP's `wcwidth_nif` calls the system libc
 # `wcwidth` so column math matches the host's glibc tables; no safe Rust wrapper
-# exposes `wcwidth(3)`. Necessary-FFI unsafe per ADR 0021 (one audited module
-# behind `#[allow(unsafe_code)]`), NOT perf-unsafe (ADR 0009). Mirrors
+# exposes `wcwidth(3)`. Necessary-FFI unsafe per ADR 0021 (this module behind
+# `#[allow(unsafe_code)]`), NOT perf-unsafe (ADR 0009). Mirrors
 # `dreamvm-bif-inet`'s `raw_sockopt.rs` libc pattern.
 libc = "0.2"
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
@@ -111,7 +111,8 @@ harness = false
 # libz-sys dep comment above and ADR 0021). `forbid` cannot be overridden by a
 # module `#[allow]`, so -- exactly like `dreamvm-bif-inet` and `dreamvm-gc` --
 # inline the workspace lint set with `unsafe_code = "deny"`, then open it for the
-# single audited module with `#[allow(unsafe_code)]`. Keep in sync with
+# two audited modules (`zlib_deflate_ffi`, `wcwidth_ffi`) with
+# `#[allow(unsafe_code)]`. Keep in sync with
 # `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"

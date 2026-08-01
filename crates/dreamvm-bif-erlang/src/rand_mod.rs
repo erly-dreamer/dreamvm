@@ -2484,15 +2484,30 @@ pub fn bif_rand_uniform_real_0(caller: &Pid, table: &mut ProcessTable) -> Result
 // bytes / bytes_s (OTP 24+)
 // ---------------------------------------------------------------------------
 
-/// Read a `non_neg_integer()` term, else `None`.
-fn non_neg_usize(t: &Term) -> Option<usize> {
+/// Read the `N` argument of `rand:bytes/1` and `rand:bytes_s/2`.
+///
+/// A non-negative bignum satisfies OTP's head guard `is_integer(N), 0 =< N`
+/// just as a small integer does, but every DREAM small integer is i61-bounded,
+/// so a boxed one asks for at least 2^60 bytes: an allocation no host can
+/// serve. That is `system_limit`, the same shape `lists:duplicate/2` and
+/// `binary:copy/2` already take for a count past what can be built.
+///
+/// The previous reading kept only the low 64-bit limb of the bignum, so
+/// `rand:bytes((1 bsl 64) + 10)` silently returned ten bytes instead of
+/// failing.
+///
+/// Anything else -- a negative integer, a float, a non-number -- matches no
+/// `bytes_s/2` clause. Probed on the pinned OTP 29.0.1: `rand:bytes(-1)`,
+/// `rand:bytes(foo)` and `rand:bytes(1.0)` all raise `function_clause`.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `bytes_s/2`.
+fn non_neg_usize(t: &Term) -> Result<usize, Exception> {
     match t.view() {
-        ReprView::Int(i) if i >= 0 => Some(i as usize),
-        ReprView::BigInt(b) => b.to_biguint().and_then(|u| {
-            // Refuse absurd allocations; OTP would also run out of memory.
-            u.to_u64_digits().first().copied().map(|v| v as usize)
-        }),
-        _ => None,
+        ReprView::Int(i) if i >= 0 => Ok(i as usize),
+        ReprView::BigInt(b) if b.sign() != num_bigint::Sign::Minus => {
+            Err(Exception::system_limit_no_interner())
+        }
+        _ => Err(Exception::function_clause_no_interner()),
     }
 }
 
@@ -2501,7 +2516,7 @@ fn non_neg_usize(t: &Term) -> Option<usize> {
 /// OTP source: `lib/stdlib/src/rand.erl` `bytes_s/2` (line ~1593).
 #[bif(module = "rand", name = "bytes_s", arity = 2, cost = 5)]
 pub fn bif_rand_bytes_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
-    let n = non_neg_usize(&n).ok_or_else(Exception::badarg_no_interner)?;
+    let n = non_neg_usize(&n)?;
     let mut s = decode_state_tuple(&s_term)?;
     let bytes = s.bytes(n);
     Ok(Term::tuple(vec![
@@ -2526,7 +2541,7 @@ pub fn bif_rand_bytes_1(
     n: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let n = non_neg_usize(&n).ok_or_else(Exception::badarg_no_interner)?;
+    let n = non_neg_usize(&n)?;
     let mut s = read_state(caller, table);
     let bytes = s.bytes(n);
     write_state(caller, table, &s);
@@ -4154,6 +4169,59 @@ mod tests {
             panic!()
         };
         assert!(b.is_empty(), "bytes(0) must be <<>>");
+    }
+
+    /// A bignum `N` cannot be truncated into a smaller request.
+    ///
+    /// `to_u64_digits().first()` kept only the low limb, so
+    /// `rand:bytes((1 bsl 64) + 10)` produced a ten-byte binary and reported
+    /// success. A non-negative bignum passes OTP's `is_integer(N), 0 =< N`
+    /// guard and then asks for at least 2^60 bytes, which no host can
+    /// allocate: that is `system_limit`, the bound `lists:duplicate/2` and
+    /// `binary:copy/2` already use for a count that cannot be built.
+    #[test]
+    fn bytes_s_low_limb_bignum_is_not_truncated() {
+        let s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed123()).unwrap();
+        let n = Term::bigint(
+            "18446744073709551626"
+                .parse::<num_bigint::BigInt>()
+                .unwrap(),
+        );
+        let err = bif_rand_bytes_s_2_inner(n, s).expect_err("must not fabricate a 10-byte result");
+        assert_eq!(err.value, atom_named("system_limit"));
+    }
+
+    #[test]
+    fn bytes_s_positive_bignum_is_system_limit() {
+        let s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed123()).unwrap();
+        let n = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
+        let err = bif_rand_bytes_s_2_inner(n, s).expect_err("unbuildable count");
+        assert_eq!(err.value, atom_named("system_limit"));
+    }
+
+    /// Everything that fails OTP's head guard is `function_clause`, not
+    /// `badarg`: `bytes_s/2` has no fall-through clause. Probed on the pinned
+    /// OTP 29.0.1 for `-1`, `foo` and `1.0`.
+    #[test]
+    fn bytes_s_guard_failures_are_function_clause() {
+        for n in [
+            Term::int(-1),
+            atom_named("foo"),
+            Term::float(1.0),
+            Term::bigint(
+                "-4611686018427387904"
+                    .parse::<num_bigint::BigInt>()
+                    .unwrap(),
+            ),
+        ] {
+            let s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed123()).unwrap();
+            let err = bif_rand_bytes_s_2_inner(n.clone(), s).expect_err("guard failure");
+            assert_eq!(
+                err.value,
+                atom_named("function_clause"),
+                "rand:bytes_s({n:?}, S)"
+            );
+        }
     }
 
     // ---- jump/1 ----

@@ -110,7 +110,15 @@ OTP's file layout exactly:
   carries an explicit C workaround for it; `crc32_combine/3` needs no such
   shortcut. `erlang:decode_packet/3` requires a whole-byte binary subject --
   OTP guards `is_bitstring/1` and then byte alignment, so both `[]` and a
-  partial-byte bitstring are `badarg`.
+  partial-byte bitstring are `badarg`. `is_integer/1` is true for bignums, so
+  an argument guarded that way is *entered* rather than rejected, and what the
+  boxed case then meets is the argument's own bound: a `rand:bytes/1` count no
+  host can allocate is `system_limit`, an `io:get_chars/2,3` count reaches the
+  io server and stops at end of input, and a `unicode:characters_to_*`
+  codepoint is an out-of-range value reported through `{error, _, Rest}` rather
+  than a type error. A term that fails such a guard raises whatever the wrapper
+  raises -- `function_clause` for the `rand` and `io` heads, which carry no
+  fall-through clause -- never a synthesised `badarg`.
 - `process` owns process-table operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Its
   `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
@@ -278,6 +286,16 @@ terminal ownership, host CPU topology, and monotonic identity sources. Moving
 state behind `VmRegistries` is not a substitute for classifying its real
 ownership.
 
+A `prim_tty` handle names the descriptor it was built on as a value, not as a
+raw descriptor number. `tty_create/1` produces only the three standard streams,
+which is what lets the exit-path cooked-termios snapshot outlive the handle
+that recorded it. The accessors are total: nothing substitutes a standard
+stream for a descriptor it cannot otherwise name, so every `tcgetattr`,
+`tcsetattr`, `poll`, and `tcgetwinsize` addresses the descriptor the handle
+actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes --
+`true`, `false` for `ENOTTY` or `EINVAL`, and `ebadf` for any other errno --
+and raises `badarg` for an argument that names no stream at all.
+
 ### BEAM environment
 
 Each VM owns an `EnvStore`. `os:getenv`, `os:putenv`, and `os:unsetenv` read and
@@ -295,6 +313,13 @@ Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters
 cannot be compared directly with the current chunk. Unconsumed bytes remain in
 the resource for empty drain calls and dictionary recovery.
+
+`inflate/3` reads its `Options` after the stream work, matching the wrapper's
+evaluation order, so a stream failure is reported ahead of a malformed option
+list. `Options` must be a proper list; unrecognised entries are skipped, and
+`{exception_on_need_dict, false}` returns `{need_dictionary, Adler32, []}` as a
+value instead of raising it. A non-boolean value for that option reaches the
+wrapper's `case` and raises `{case_clause, Value}`.
 
 Inflate modes distinguish raw, zlib, gzip, and wrapper auto-detection.
 Auto-detection waits for two header bytes, selects gzip for `1f 8b`, and lets

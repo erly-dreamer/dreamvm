@@ -440,8 +440,8 @@ enum OutputEncoding {
 // `+fnl` under C.UTF-8 still yields `unicode` stdio; `+fnu` under C still
 // yields `latin1` stdio.
 //
-// `dreamvm-bif-erlang` is `#![forbid(unsafe_code)]`, so it cannot perform the
-// libc query itself. The daemon resolves the host codeset once at boot (via a
+// `dreamvm-bif-erlang` is `unsafe_code = "deny"` and opens `unsafe` only for
+// its two audited FFI modules, so it cannot perform the libc query itself. The daemon resolves the host codeset once at boot (via a
 // safe host probe -- `locale charmap`, which drives the same glibc
 // setlocale/nl_langinfo path) and installs the resolved default here, mirroring
 // how `dreamvm-bif-file::set_native_name_encoding` installs the `+fn*`-resolved
@@ -2213,11 +2213,7 @@ pub fn bif_io_get_chars_2(
     count: Term,
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
-    // Validate N: must be a non-negative integer (OTP guard).
-    match count.view() {
-        ReprView::Int(n) if n >= 0 => {}
-        _ => return Err(Exception::badarg_no_interner()),
-    }
+    check_get_chars_count(&count)?;
     let request_inner = Term::tuple(vec![
         term_atom("get_chars"),
         term_atom("unicode"),
@@ -2225,6 +2221,28 @@ pub fn bif_io_get_chars_2(
         count,
     ]);
     send_input_request(caller, table, request_inner)
+}
+
+/// Apply `io:get_chars/2,3`'s head guard `is_integer(N), N >= 0`.
+///
+/// A bignum satisfies `is_integer/1`, so the count travels to the io server
+/// unchanged and `io_lib:collect_chars/4` stops at end of input; nothing
+/// downstream needs it to fit a machine word. Anything else -- a negative
+/// integer, a float, a non-number -- matches no `get_chars` clause, so the
+/// failure is `function_clause` rather than `badarg`.
+///
+/// Probed on the pinned OTP 29.0.1 with an exhausted device:
+/// `io:get_chars(standard_io, '', 1 bsl 62)` is `eof`, and
+/// `io:get_chars(standard_io, '', -1)` raises `function_clause`.
+///
+/// OTP source: `lib/stdlib/src/io.erl`
+/// `get_chars(Io, Prompt, N) when is_integer(N), N >= 0`.
+fn check_get_chars_count(count: &Term) -> Result<(), Exception> {
+    match count.view() {
+        ReprView::Int(n) if n >= 0 => Ok(()),
+        ReprView::BigInt(b) if b.sign() != num_bigint::Sign::Minus => Ok(()),
+        _ => Err(Exception::function_clause_no_interner()),
+    }
 }
 
 /// `io:get_chars/3` -- read N characters from IoDevice, prompting with Prompt.
@@ -2244,11 +2262,7 @@ pub fn bif_io_get_chars_3(
     count: Term,
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
-    // Validate N: must be a non-negative integer.
-    match count.view() {
-        ReprView::Int(n) if n >= 0 => {}
-        _ => return Err(Exception::badarg_no_interner()),
-    }
+    check_get_chars_count(&count)?;
     let request_inner = Term::tuple(vec![
         term_atom("get_chars"),
         term_atom("unicode"),
@@ -2400,42 +2414,52 @@ pub fn bif_io_columns_1(
 // `bad_return`.
 //
 // The real OTP NIF (`erts/emulator/nifs/common/prim_tty_nif.c`) calls
-// the POSIX `isatty(3)` syscall; DREAM uses Rust's `std::io::IsTerminal`
-// which routes to the same syscall. Returns `true` | `false` | `ebadf`
-// per the OTP type spec (`isatty(stdin | stdout | stderr | tty()) ->
+// the POSIX `isatty(3)` syscall and reports its outcome three ways, per
+// the OTP type spec (`isatty(stdin | stdout | stderr | tty()) ->
 // boolean() | ebadf`).
 
 /// `prim_tty:isatty/1` -- query whether a file descriptor is a terminal.
 ///
-/// Accepts `stdin` / `stdout` / `stderr` atoms. Other values (a real
-/// tty handle resource) raise `ebadf` -- DREAM does not yet model
-/// tty handles.
+/// `stdin` / `stdout` / `stderr` answer `true` when the descriptor is a
+/// terminal, `false` when the query fails with `ENOTTY` or `EINVAL`, and the
+/// bare atom `ebadf` for any other errno -- a closed or otherwise invalid
+/// descriptor. Any other argument raises `badarg`.
+///
+/// Two details that a plain `IsTerminal` reading gets wrong, both taken from
+/// `isatty_nif` directly:
+///
+/// - The result is three-way, not two-way. `isatty(3)` is `tcgetattr` plus an
+///   errno test, and `std::io::IsTerminal` collapses every failure to `false`,
+///   so a closed descriptor reported `false` where OTP reports `ebadf`. This
+///   queries `tcgetattr` and reads the errno itself.
+/// - An unrecognised argument is `badarg`, not `ebadf`. OTP resolves it
+///   through `tty_get_fd`, which matches only the three atoms, and the NIF
+///   falls through to `enif_make_badarg`. `ebadf` is reserved for a
+///   descriptor that was named correctly and turned out to be unusable.
+///
+/// Probed on the pinned OTP 29.0.1: `prim_tty:isatty(bogus)`,
+/// `prim_tty:isatty(0)` and `prim_tty:isatty(<<>>)` all raise `badarg`.
 ///
 /// OTP source: `lib/kernel/src/prim_tty.erl:isatty/1` (NIF stub);
-/// `erts/emulator/nifs/common/prim_tty_nif.c::isatty_nif`.
+/// `erts/emulator/nifs/common/prim_tty_nif.c::isatty_nif` and `tty_get_fd`.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isatty(fd: Term) -> Result<Term, Exception> {
-    use std::io::IsTerminal;
-    let result = match fd.view() {
+    let borrowed = match fd.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "stdin" => std::io::stdin().is_terminal(),
-            "stdout" => std::io::stdout().is_terminal(),
-            "stderr" => std::io::stderr().is_terminal(),
-            _ => {
-                return Ok(Term::atom(
-                    erly_symbols::Atom::from_utf8(b"ebadf").expect("ebadf is valid atom"),
-                ));
-            }
+            "stdin" => rustix::stdio::stdin(),
+            "stdout" => rustix::stdio::stdout(),
+            "stderr" => rustix::stdio::stderr(),
+            _ => return Err(Exception::badarg_no_interner()),
         },
-        _ => {
-            return Ok(Term::atom(
-                erly_symbols::Atom::from_utf8(b"ebadf").expect("ebadf is valid atom"),
-            ));
-        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let result: &[u8] = match rustix::termios::tcgetattr(borrowed) {
+        Ok(_) => b"true",
+        Err(rustix::io::Errno::NOTTY | rustix::io::Errno::INVAL) => b"false",
+        Err(_) => b"ebadf",
     };
     Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(if result { b"true" } else { b"false" })
-            .expect("true/false is valid atom"),
+        erly_symbols::Atom::from_utf8(result).expect("isatty result is a valid atom"),
     ))
 }
 
@@ -3338,16 +3362,27 @@ mod phase4_iter_tests {
         assert!(s == "true" || s == "false" || s == "ebadf");
     }
 
+    /// An argument that is not one of the three stream atoms is `badarg`.
+    ///
+    /// `ebadf` was returned for these, which conflates "you named something
+    /// that is not a descriptor" with "the descriptor you named is
+    /// unusable". OTP resolves the argument through `tty_get_fd`, which
+    /// matches only `stdin` / `stdout` / `stderr`, and the NIF then falls
+    /// through to `enif_make_badarg`. Probed on the pinned OTP 29.0.1:
+    /// `prim_tty:isatty(bogus)`, `prim_tty:isatty(0)` and
+    /// `prim_tty:isatty(<<>>)` all raise `badarg`.
     #[test]
-    fn prim_tty_isatty_unknown_returns_ebadf() {
-        let r = bif_prim_tty_isatty_inner(atom("not_a_fd")).unwrap();
-        assert_eq!(r, atom("ebadf"));
+    fn prim_tty_isatty_unknown_atom_is_badarg() {
+        let err = bif_prim_tty_isatty_inner(atom("not_a_fd")).expect_err("badarg");
+        assert_eq!(err.value, atom("badarg"));
     }
 
     #[test]
-    fn prim_tty_isatty_non_atom_returns_ebadf() {
-        let r = bif_prim_tty_isatty_inner(Term::int(0)).unwrap();
-        assert_eq!(r, atom("ebadf"));
+    fn prim_tty_isatty_non_atom_is_badarg() {
+        for arg in [Term::int(0), Term::binary(Vec::new()), Term::nil()] {
+            let err = bif_prim_tty_isatty_inner(arg.clone()).expect_err("badarg");
+            assert_eq!(err.value, atom("badarg"), "prim_tty:isatty({arg:?})");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4390,20 +4425,73 @@ mod get_line_get_chars_tests {
         assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
-    // --- get_chars badarg on non-integer N -----------------------------------
+    // --- get_chars head guard `is_integer(N), N >= 0` ------------------------
+    //
+    // `io.erl` has a single `get_chars/3` clause carrying that guard and no
+    // fall-through, so a guard failure is `function_clause`. A bignum passes
+    // the guard, so it is not a failure at all: the count travels to the io
+    // server and `io_lib:collect_chars/4` stops at end of input. Probed on the
+    // pinned OTP 29.0.1 against an exhausted device --
+    //   io:get_chars(standard_io, '', 1 bsl 62) -> eof
+    //   io:get_chars(standard_io, '', -1)       -> function_clause
 
     #[test]
-    fn get_chars_2_non_integer_count_is_badarg() {
-        let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_get_chars_2_inner(&caller, atom("prompt"), atom("notanint"), &mut table);
-        assert!(r.is_err(), "non-integer count must raise badarg");
+    fn get_chars_guard_failures_are_function_clause() {
+        for count in [atom("notanint"), Term::int(-1), Term::float(1.0)] {
+            let (mut table, caller) = make_table_with_caller();
+            let err = bif_io_get_chars_2_inner(&caller, atom("prompt"), count.clone(), &mut table)
+                .expect_err("guard failure");
+            assert_eq!(
+                err.value,
+                atom("function_clause"),
+                "io:get_chars('prompt', {count:?})"
+            );
+
+            let (mut table, caller) = make_table_with_caller();
+            let err = bif_io_get_chars_3_inner(
+                &caller,
+                atom("standard_io"),
+                atom("prompt"),
+                count.clone(),
+                &mut table,
+            )
+            .expect_err("guard failure");
+            assert_eq!(err.value, atom("function_clause"));
+        }
     }
 
     #[test]
-    fn get_chars_2_negative_count_is_badarg() {
+    fn get_chars_negative_bignum_count_is_function_clause() {
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_get_chars_2_inner(&caller, atom("prompt"), Term::int(-1), &mut table);
-        assert!(r.is_err(), "negative count must raise badarg");
+        let count = Term::bigint(
+            "-4611686018427387904"
+                .parse::<num_bigint::BigInt>()
+                .unwrap(),
+        );
+        let err = bif_io_get_chars_2_inner(&caller, atom("prompt"), count, &mut table)
+            .expect_err("guard failure");
+        assert_eq!(err.value, atom("function_clause"));
+    }
+
+    #[test]
+    fn get_chars_non_negative_bignum_count_passes_the_guard() {
+        let count = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
+
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_chars_2_inner(&caller, atom("prompt"), count.clone(), &mut table)
+            .expect("a bignum satisfies is_integer(N), N >= 0");
+        assert_eq!(r, NativeOutcome::Return(atom("eof")));
+
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_chars_3_inner(
+            &caller,
+            atom("standard_io"),
+            atom("prompt"),
+            count,
+            &mut table,
+        )
+        .expect("a bignum satisfies is_integer(N), N >= 0");
+        assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
     // --- get_line with live local GL -> Trap + eof round-trip ----------------

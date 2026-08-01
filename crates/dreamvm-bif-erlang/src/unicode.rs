@@ -201,6 +201,19 @@ fn walk(term: &Term, enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
             }
             walk(tail, enc, w)
         }
+        // A bignum satisfies `is_integer/1` exactly as a small integer does, so
+        // OTP treats it as an out-of-range codepoint rather than a type error:
+        // the conversion stops and reports `{error, EncodedSoFar, Rest}` with
+        // the bignum at the head of `Rest`. Every DREAM small integer is
+        // i61-bounded and 0x10FFFF fits that, so a boxed integer here is always
+        // out of range and needs no further check. Probed on the pinned OTP
+        // 29.0.1: `unicode:characters_to_binary([1 bsl 62])` is
+        // `{error, <<>>, [4611686018427387904]}`, and the same for `-(1 bsl 62)`.
+        ReprView::BigInt(_) => Err(Stop {
+            is_error: true,
+            rest: term.clone(),
+            type_error: false,
+        }),
         // Any other leaf (atom, float, tuple, pid, ...) is a hard TYPE error:
         // OTP raises `badarg` here (not an errors-as-values `{error, ..}`).
         _ => Err(Stop {
@@ -928,6 +941,75 @@ mod tests {
                     Term::int(0x110000),
                     Term::cons(Term::int(b'b' as i64), Term::nil())
                 ),
+            ])
+        );
+    }
+
+    /// A bignum codepoint is a value error, not a type error.
+    ///
+    /// `is_integer/1` is true for a boxed integer, so OTP's chardata walk
+    /// treats it as an ordinary out-of-range codepoint and stops with
+    /// `{error, EncodedSoFar, Rest}`. Reading it as "not an integer" raised
+    /// `badarg` instead, which user code catching the error tuple could not
+    /// see. Every DREAM small integer is i61-bounded and 0x10FFFF fits that,
+    /// so a boxed codepoint is always out of range.
+    ///
+    /// OTP 29.0.1: `unicode:characters_to_binary([$a, 1 bsl 62, $b])`
+    /// -> `{error, <<"a">>, [4611686018427387904, $b]}`.
+    #[test]
+    fn characters_to_binary_bignum_codepoint_stays_error_value() {
+        let big = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
+        let input = Term::cons(
+            Term::int(b'a' as i64),
+            Term::cons(big.clone(), Term::cons(Term::int(b'b' as i64), Term::nil())),
+        );
+        let r =
+            bif_characters_to_binary_1_inner(input).expect("must be errors-as-values, not raise");
+        assert_eq!(
+            r,
+            Term::tuple(vec![
+                atom("error"),
+                bin(b"a"),
+                Term::cons(big, Term::cons(Term::int(b'b' as i64), Term::nil())),
+            ])
+        );
+    }
+
+    /// The negative side of the same guard: still a value error.
+    ///
+    /// OTP 29.0.1: `unicode:characters_to_binary([-(1 bsl 62)])`
+    /// -> `{error, <<>>, [-4611686018427387904]}`.
+    #[test]
+    fn characters_to_binary_negative_bignum_codepoint_stays_error_value() {
+        let big = Term::bigint(
+            "-4611686018427387904"
+                .parse::<num_bigint::BigInt>()
+                .unwrap(),
+        );
+        let input = Term::cons(big.clone(), Term::nil());
+        let r =
+            bif_characters_to_binary_1_inner(input).expect("must be errors-as-values, not raise");
+        assert_eq!(
+            r,
+            Term::tuple(vec![atom("error"), bin(b""), Term::cons(big, Term::nil())])
+        );
+    }
+
+    /// `characters_to_list/1` takes the same path.
+    ///
+    /// OTP 29.0.1: `unicode:characters_to_list([1 bsl 62])`
+    /// -> `{error, [], [4611686018427387904]}`.
+    #[test]
+    fn characters_to_list_bignum_codepoint_stays_error_value() {
+        let big = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
+        let input = Term::cons(big.clone(), Term::nil());
+        let r = bif_characters_to_list_1_inner(input).expect("must be errors-as-values, not raise");
+        assert_eq!(
+            r,
+            Term::tuple(vec![
+                atom("error"),
+                Term::nil(),
+                Term::cons(big, Term::nil())
             ])
         );
     }

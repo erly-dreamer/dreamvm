@@ -1160,16 +1160,107 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
     })
 }
 
-/// `zlib:inflate(Z, Data, Opts) -> Decompressed`
+/// `zlib:inflate(Z, Data, Opts) -> Decompressed | {need_dictionary, Adler32, []}`
 ///
-/// Extended inflate with options list. Currently only accepts `[]`; the
-/// `{exception_on_need_dict, boolean()}` option is accepted but ignored.
+/// `inflate/2` plus the `{exception_on_need_dict, boolean()}` option. The
+/// default, `true`, raises `error:{need_dictionary, Adler32}` exactly as
+/// `inflate/2` does; `false` returns the `{need_dictionary, Adler32, Output}`
+/// tuple as a value instead.
 ///
-/// OTP source: `erts/preloaded/src/zlib.erl` `inflate/3`.
+/// Evaluation order follows the wrapper's, which matters because both steps
+/// can fail: `Data` is enqueued and inflated first, and `Opts` is read only
+/// afterwards. A stream error therefore wins over a malformed option list.
+/// Probed on the pinned OTP 29.0.1:
+/// `zlib:inflate(Z, <<1,2,3,4,5,6>>, 42)` is `data_error`, not
+/// `function_clause`.
+///
+/// OTP source: `erts/preloaded/src/zlib.erl` `inflate/3` and
+/// `exception_on_need_dict/2`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "inflate", arity = 3, cost = 20)]
-pub fn bif_zlib_inflate_3(z: Term, data: Term, _opts: Term) -> Result<Term, Exception> {
-    // Ignore opts for now; delegate to inflate/2.
-    bif_zlib_inflate_2_inner(z, data)
+pub fn bif_zlib_inflate_3(z: Term, data: Term, opts: Term) -> Result<Term, Exception> {
+    let result = bif_zlib_inflate_2_inner(z, data);
+    // OTP's `dequeue_all_chunks/2` returns `{need_dictionary, Adler, Output}`
+    // as an ordinary value and lets `exception_on_need_dict/2` decide whether
+    // to raise it. DREAM's `inflate/2` raises it directly, so recover the
+    // adler here to reconstruct the value form.
+    let need_dict_adler = result.as_ref().err().and_then(need_dictionary_adler);
+    if need_dict_adler.is_none() && result.is_err() {
+        // Any other inflate failure propagates before `Opts` is looked at.
+        return result;
+    }
+    if exception_on_need_dict(&opts)? {
+        return result;
+    }
+    match need_dict_adler {
+        // OTP appends the output produced before `Z_NEED_DICT` fired. The
+        // signal is raised out of the stream header, before any payload byte
+        // has been expanded, so that output is always empty -- the same shape
+        // `safeInflate/2` already returns here. Probed on the pinned OTP
+        // 29.0.1: the tuple is `{need_dictionary, 147915399, []}`.
+        Some(adler) => Ok(Term::tuple(vec![
+            Term::atom(
+                erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom"),
+            ),
+            Term::int(adler as i64),
+            Term::nil(),
+        ])),
+        None => result,
+    }
+}
+
+/// Recover the `Adler32` from the `error:{need_dictionary, Adler32}` that
+/// `need_dictionary_error_2` builds, or `None` for any other exception.
+fn need_dictionary_adler(e: &Exception) -> Option<u32> {
+    let ReprView::Tuple(fields) = e.value.view() else {
+        return None;
+    };
+    let [tag, adler] = fields else { return None };
+    let ReprView::Atom(a) = tag.view() else {
+        return None;
+    };
+    if a.atom().as_str() != "need_dictionary" {
+        return None;
+    }
+    match adler.view() {
+        ReprView::Int(n) => u32::try_from(n).ok(),
+        _ => None,
+    }
+}
+
+/// OTP's `proplist_get_value(Opts, exception_on_need_dict, true)` followed by
+/// the `case` that consumes it.
+///
+/// The `proplist_get_value/3` clause heads match only `[]` and `[_|_]`, so a
+/// non-list `Opts` -- or an improper tail -- raises `function_clause`, and a
+/// list entry that is not a matching pair is skipped whatever its shape. The
+/// enclosing `case` has only `true` and `false` arms, so any other bound value
+/// raises `{case_clause, Value}`. Probed on the pinned OTP 29.0.1:
+/// `[bogus]` decompresses normally, `[a|b]` and `foo` raise `function_clause`,
+/// and `[{exception_on_need_dict, 42}]` raises `{case_clause, 42}`.
+///
+/// OTP source: `erts/preloaded/src/zlib.erl` `proplist_get_value/3`.
+fn exception_on_need_dict(opts: &Term) -> Result<bool, Exception> {
+    let mut cur: &Term = opts;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(true),
+            ReprView::Cons(head, tail) => {
+                if let ReprView::Tuple(fields) = head.view()
+                    && let [key, value] = fields
+                    && let ReprView::Atom(a) = key.view()
+                    && a.atom().as_str() == "exception_on_need_dict"
+                {
+                    return match value.view() {
+                        ReprView::Atom(v) if v.atom().as_str() == "true" => Ok(true),
+                        ReprView::Atom(v) if v.atom().as_str() == "false" => Ok(false),
+                        _ => Err(Exception::case_clause_no_interner(value.clone())),
+                    };
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::function_clause_no_interner()),
+        }
+    }
 }
 
 /// `zlib:safeInflate(Z, Data) -> {continue, Output} | {finished, Output}`
@@ -2434,6 +2525,156 @@ mod tests {
 
         bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // inflate/3 Options
+    // -----------------------------------------------------------------------
+    //
+    // `inflate/3` reads its option list through `proplist_get_value/3`, whose
+    // clause heads match only `[]` and `[_|_]`, and feeds the result to a
+    // `case` with only `true` and `false` arms. All three failure shapes below
+    // were probed on the pinned OTP 29.0.1.
+
+    fn atom_of(name: &[u8]) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid atom"))
+    }
+
+    fn opt_list(entries: Vec<Term>) -> Term {
+        entries
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, e| Term::cons(e, tail))
+    }
+
+    /// A ready-to-use inflate stream plus a valid zlib payload.
+    fn inflate_stream_and_payload() -> (Term, Term) {
+        let compressed = bif_zlib_compress_inner(Term::binary(b"hi".to_vec())).unwrap();
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
+        (z, compressed)
+    }
+
+    /// A non-list `Options` matches no `proplist_get_value/3` clause.
+    ///
+    /// OTP 29.0.1: `zlib:inflate(Z, Data, 42)` and `zlib:inflate(Z, Data, foo)`
+    /// both raise `function_clause`. The previous body ignored the argument
+    /// entirely and decompressed anyway.
+    #[test]
+    fn inflate_3_non_list_options_is_function_clause() {
+        for opts in [Term::int(42), atom_of(b"foo"), Term::binary(Vec::new())] {
+            let (z, data) = inflate_stream_and_payload();
+            let err = bif_zlib_inflate_3_inner(z, data, opts.clone()).expect_err("function_clause");
+            assert_eq!(err.value, atom_of(b"function_clause"), "opts = {opts:?}");
+        }
+    }
+
+    /// An improper tail fails the same way.
+    ///
+    /// OTP 29.0.1: `zlib:inflate(Z, Data, [a|b])` raises `function_clause`.
+    #[test]
+    fn inflate_3_improper_options_is_function_clause() {
+        let (z, data) = inflate_stream_and_payload();
+        let opts = Term::cons(atom_of(b"a"), atom_of(b"b"));
+        let err = bif_zlib_inflate_3_inner(z, data, opts).expect_err("function_clause");
+        assert_eq!(err.value, atom_of(b"function_clause"));
+    }
+
+    /// Entries that are not the looked-for pair are skipped, whatever shape
+    /// they have.
+    ///
+    /// OTP 29.0.1: `zlib:inflate(Z, Data, [bogus])` decompresses normally.
+    #[test]
+    fn inflate_3_unknown_options_are_ignored() {
+        let (z, data) = inflate_stream_and_payload();
+        let opts = opt_list(vec![atom_of(b"bogus"), Term::int(7)]);
+        let out = bif_zlib_inflate_3_inner(z, data, opts).expect("unknown options are skipped");
+        assert!(matches!(out.view(), ReprView::Binary(b) if b == b"hi"));
+    }
+
+    /// A non-boolean option value reaches the enclosing `case` unchanged.
+    ///
+    /// OTP 29.0.1: `zlib:inflate(Z, Data, [{exception_on_need_dict, 42}])`
+    /// raises `{case_clause, 42}`.
+    #[test]
+    fn inflate_3_non_boolean_option_is_case_clause() {
+        let (z, data) = inflate_stream_and_payload();
+        let opts = opt_list(vec![Term::tuple(vec![
+            atom_of(b"exception_on_need_dict"),
+            Term::int(42),
+        ])]);
+        let err = bif_zlib_inflate_3_inner(z, data, opts).expect_err("case_clause");
+        assert_eq!(
+            err.value,
+            Term::tuple(vec![atom_of(b"case_clause"), Term::int(42)])
+        );
+    }
+
+    /// `{exception_on_need_dict, false}` turns the raised
+    /// `{need_dictionary, Adler}` into the `{need_dictionary, Adler, Output}`
+    /// value form. The output is empty because `Z_NEED_DICT` fires out of the
+    /// stream header, before any payload byte is expanded.
+    ///
+    /// OTP 29.0.1 over a dictionary-compressed stream: the default raises
+    /// `error:{need_dictionary, 147915399}` and the option returns
+    /// `{need_dictionary, 147915399, []}`.
+    #[test]
+    fn inflate_3_exception_on_need_dict_false_returns_the_tuple() {
+        let dict = b"Content-Type: application/json\r\n";
+        let input = b"Content-Type: application/json\r\nContent-Length: 42\r\n";
+
+        let enc = bif_zlib_open_inner().unwrap();
+        bif_zlib_deflate_init_1_inner(enc.clone()).unwrap();
+        bif_zlib_deflate_set_dictionary_inner(enc.clone(), Term::binary(dict.to_vec())).unwrap();
+        let compressed = bif_zlib_deflate_3_inner(
+            enc.clone(),
+            Term::binary(input.to_vec()),
+            atom_of(b"finish"),
+        )
+        .unwrap();
+        bif_zlib_deflate_end_inner(enc.clone()).unwrap();
+        bif_zlib_close_inner(enc).unwrap();
+
+        // Default: the need_dictionary signal is raised.
+        let dec = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_1_inner(dec.clone()).unwrap();
+        let err = bif_zlib_inflate_3_inner(dec.clone(), compressed.clone(), Term::nil())
+            .expect_err("default raises");
+        let ReprView::Tuple(fields) = err.value.view() else {
+            panic!("expected {{need_dictionary, Adler}}, got {:?}", err.value);
+        };
+        assert_eq!(fields[0], atom_of(b"need_dictionary"));
+        let adler = fields[1].clone();
+        bif_zlib_close_inner(dec).unwrap();
+
+        // `false`: the same signal, as a value, with the empty output.
+        let dec = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_1_inner(dec.clone()).unwrap();
+        let opts = opt_list(vec![Term::tuple(vec![
+            atom_of(b"exception_on_need_dict"),
+            atom_of(b"false"),
+        ])]);
+        let got = bif_zlib_inflate_3_inner(dec.clone(), compressed, opts)
+            .expect("false returns the tuple as a value");
+        assert_eq!(
+            got,
+            Term::tuple(vec![atom_of(b"need_dictionary"), adler, Term::nil()])
+        );
+        bif_zlib_close_inner(dec).unwrap();
+    }
+
+    /// A stream error wins over a malformed option list: OTP inflates before
+    /// it reads `Options`.
+    ///
+    /// OTP 29.0.1: `zlib:inflate(Z, <<1,2,3,4,5,6>>, 42)` is `data_error`,
+    /// not `function_clause`.
+    #[test]
+    fn inflate_3_stream_error_precedes_option_validation() {
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
+        let err = bif_zlib_inflate_3_inner(z, Term::binary(vec![1, 2, 3, 4, 5, 6]), Term::int(42))
+            .expect_err("the stream fails first");
+        assert_eq!(err.value, atom_of(b"data_error"));
     }
 
     // -----------------------------------------------------------------------
