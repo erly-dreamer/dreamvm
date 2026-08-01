@@ -28,7 +28,7 @@
 //!                             worktree. `gen-zlib-oracle` remains the real
 //!                             (writing) regenerator)
 //!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml; full
-//!                             regenerator -- drives apply(erlang,'F',[Args]) per
+//!                             regenerator -- drives `apply(erlang,'F',[Args])` per
 //!                             entry. The aggregate sweep runs it in verify-only
 //!                             mode -- regenerate-in-memory + byte-compare, no
 //!                             write -- so it never dirties the worktree)
@@ -74,7 +74,7 @@
 //!                             byte. The aggregate sweep runs gc-oracle in verify-
 //!                             only mode)
 //!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml; full
-//!                             regenerator -- drives apply(lists,'F',[Args]) per
+//!                             regenerator -- drives `apply(lists,'F',[Args])` per
 //!                             entry. The aggregate sweep runs it in verify-only
 //!                             mode. The 10 ho_only entries are the curated
 //!                             carve-out -- their fun is not stored in the TOML)

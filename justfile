@@ -63,6 +63,13 @@ gate: _guard-cargo-target _agent-pool-cache-test
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p rustler --features serde --all-targets -- -D warnings
+    # Bin targets are doc-linted in their own pass, before the lib pass. Doing
+    # both in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
+    # bin renders to the same doc path as the `dreamvm` facade lib, and cargo
+    # warns about the collision. Splitting the passes silences that, and running
+    # the lib pass last leaves the facade crate's page on disk for anyone who
+    # browses the rendered output.
+    cargo --config 'build.rustdocflags=["-D","warnings"]' doc --workspace --bins --no-deps
     cargo --config 'build.rustdocflags=["-D","warnings"]' doc --workspace --lib --no-deps
     cargo --config 'build.rustdocflags=["-D","warnings"]' doc -p rustler --features serde --lib --no-deps
     cargo test -p rustler --test nif_ui

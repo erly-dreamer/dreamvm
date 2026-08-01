@@ -28,14 +28,14 @@
 //!
 //! | scenario                    | fixture            | flags / pattern                              |
 //! | --------------------------- | ------------------ | -------------------------------------------- |
-//! | call_guard_gate             | trace_matchspec    | [call] + guard `N>0`                         |
-//! | call_return_trace           | trace_matchspec    | [call] + `{return_trace}`                    |
-//! | call_message                | trace_matchspec    | [call] + `{message,matched}`                 |
-//! | procs                       | trace_o2_events    | [procs]                                      |
-//! | procs_timestamp             | trace_o2_events    | [procs, timestamp]                           |
-//! | procs_monotonic_ts          | trace_o2_events    | [procs, monotonic_timestamp]                 |
-//! | procs_strict_monotonic_ts   | trace_o2_events    | [procs, strict_monotonic_timestamp]          |
-//! | dbg_smoke                   | dbg_trace_smoke    | self-driving :dbg flow (return_trace+message)|
+//! | call_guard_gate             | trace_matchspec    | `[call]` + guard `N>0`                       |
+//! | call_return_trace           | trace_matchspec    | `[call]` + `{return_trace}`                  |
+//! | call_message                | trace_matchspec    | `[call]` + `{message,matched}`               |
+//! | procs                       | trace_o2_events    | `[procs]`                                    |
+//! | procs_timestamp             | trace_o2_events    | `[procs, timestamp]`                         |
+//! | procs_monotonic_ts          | trace_o2_events    | `[procs, monotonic_timestamp]`               |
+//! | procs_strict_monotonic_ts   | trace_o2_events    | `[procs, strict_monotonic_timestamp]`        |
+//! | dbg_smoke                   | dbg_trace_smoke    | self-driving :dbg flow (return_trace+message) |
 //!
 //! The scenario list is intentionally EXTENSIBLE: the capture escript is
 //! generated from a data-driven `scenarios()` clause set, and adding a new

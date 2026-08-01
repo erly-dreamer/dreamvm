@@ -481,6 +481,25 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
+        // Bin targets get their own pass, before the lib pass. Documenting both
+        // in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
+        // bin renders to the same doc path as the `dreamvm` facade lib, and
+        // cargo warns about the collision. Separate passes silence that, and
+        // running the lib pass last leaves the facade crate's page on disk for
+        // anyone who browses the rendered output. `--lib` alone left every bin
+        // target -- `xtask` included -- unlinted.
+        (
+            "strict rustdoc (bins)",
+            &[
+                "--config",
+                "build.rustdocflags=[\"-D\",\"warnings\"]",
+                "doc",
+                "--workspace",
+                "--bins",
+                "--no-deps",
+            ],
+            None,
+        ),
         (
             "strict rustdoc",
             &[

@@ -200,7 +200,7 @@ pub(crate) struct MatrixRow {
 
 /// Parse all stdlib-module table rows from the compat matrix markdown source.
 ///
-/// Extracts rows of the form `| \`module\` | status | … |`.
+/// Extracts rows of the form `` | `module` | status | … | ``.
 /// The Phoenix-stack table (rows like `| ETS for PubSub routing tables | … |`)
 /// uses requirement descriptions, not module names; those rows are skipped
 /// because the module name pattern requires the first cell to be a backtick-

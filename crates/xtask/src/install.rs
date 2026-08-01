@@ -42,7 +42,7 @@
 //! `~/.local/share/mise/installs/erlang/<otp_vsn>/releases/start_erl.data`)
 //! and `<release_vsn>` to the DREAM release version.
 //!
-//! ## releases/<vsn>/OTP_VERSION
+//! ## `releases/<vsn>/OTP_VERSION`
 //!
 //! `mix`, `kerl`, `mise`, and `asdf` read `$OTP_ROOT/releases/<major>/OTP_VERSION`
 //! to discover the OTP version.  The file contains the full OTP version string

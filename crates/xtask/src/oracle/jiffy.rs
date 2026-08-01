@@ -65,7 +65,8 @@ use super::{compile_term_formatter, mise_available, workspace_root};
 // ---------------------------------------------------------------------------
 
 /// The jiffy git tag this generator clones. Change deliberately (verify the
-/// SHA at https://github.com/davisp/jiffy/releases, regenerate, review the diff).
+/// SHA at <https://github.com/davisp/jiffy/releases>, regenerate, review the
+/// diff).
 ///
 /// Tag 2.0.1 SHA: b74c78357478237b6eae2c60df3938c71e0cee3e
 const JIFFY_PINNED_TAG: &str = "2.0.1";
