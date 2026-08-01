@@ -470,6 +470,7 @@ fn usage() {
 }
 
 fn cmd_preflight() -> Result<(), String> {
+    preflight::prepare_release_dependencies()?;
     preflight::check_release_prerequisites()?;
 
     // Each stage is (label, cargo args, optional RUSTFLAGS). The RUSTFLAGS

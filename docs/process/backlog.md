@@ -654,16 +654,6 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
-- Re-seed the Hex fixture cache as part of any Elixir bump. Bumping to 1.20.2
-  installed a fresh mise Elixir with no `.mix/archives`, so the Hex registry
-  cache went with it and `dream_plug_bandit_diff` failed on
-  `HEX_OFFLINE` with the tarball still sitting in `~/.hex/packages`: the
-  package cache and the registry cache are separate, and only the latter was
-  lost. `scripts/seed-hex-fixtures.sh` restores both, but nothing in
-  `just preflight` says so -- the justfile's `local.hex --if-missing` covers
-  only `acceptance/phoenix_app`, not the CLI fixture locks. Either widen that
-  precheck to the fixture locks or fail the stage with the seed command in
-  the message.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.

@@ -204,14 +204,15 @@ just gate
 just preflight
 ```
 
-`just gate` is required before each commit. `just preflight` first verifies its
-release prerequisites, then runs the full workspace build, nextest suite,
-doctests, Rust SDK consumer modes, launcher differential, and integrity checks.
-Run `mise install`, install `cargo-nextest`, and seed the offline Mix fixture
-cache once before the first preflight:
+`just gate` is required before each commit. `just preflight` prepares and
+verifies its release prerequisites, then runs the full workspace build,
+nextest suite, doctests, Rust SDK consumer modes, launcher differential, and
+integrity checks. A fresh checkout needs one toolchain setup command before
+the first preflight:
 
 ```console
-mise exec -- bash scripts/seed-hex-fixtures.sh
+mise install
+just preflight
 ```
 
 ## License

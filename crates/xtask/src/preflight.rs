@@ -22,6 +22,7 @@ const REQUIRED_TOOLS: &[(&str, &[&str])] = &[
         &["bin/elixir", "bin/elixirc", "bin/iex", "bin/mix"],
     ),
     ("gleam", &["gleam"]),
+    ("github:nextest-rs/nextest", &["cargo-nextest"]),
 ];
 
 const HEX_FIXTURE_ROOT: &str = "crates/dreamvm-cli/tests/fixtures";
@@ -35,6 +36,58 @@ struct HexPackage {
 
 type ToolPin = (&'static str, String, &'static [&'static str]);
 
+pub(crate) fn prepare_release_dependencies() -> Result<(), String> {
+    let root = workspace_root();
+    let elixir_root = command_stdout(&root, "mise", &["where", "elixir"])
+        .map(PathBuf::from)
+        .map_err(|error| {
+            format!(
+                "mise cannot locate the pinned Elixir installation before preflight setup: \
+                 {error}; run `mise install`"
+            )
+        })?;
+    let hex_home = hex_home()?;
+
+    if !release_dependencies_need_seed(&root, &elixir_root, &hex_home)? {
+        return Ok(());
+    }
+
+    eprintln!("preflight: preparing pinned Hex, rebar3, and locked fixture packages ...");
+    let script = root.join("scripts/seed-hex-fixtures.sh");
+    let status = Command::new("mise")
+        .args(["exec", "--", "bash"])
+        .arg(&script)
+        .current_dir(&root)
+        .status()
+        .map_err(|error| {
+            format!(
+                "could not run preflight dependency setup at {}: {error}",
+                script.display()
+            )
+        })?;
+    if !status.success() {
+        return Err(format!(
+            "preflight dependency setup at {} failed with exit {}; check the network connection \
+             and re-run `just preflight`",
+            script.display(),
+            status.code().unwrap_or(-1)
+        ));
+    }
+    eprintln!("preflight: fixture dependencies ready");
+    Ok(())
+}
+
+fn release_dependencies_need_seed(
+    root: &Path,
+    elixir_root: &Path,
+    hex_home: &Path,
+) -> Result<bool, String> {
+    Ok(find_pinned_rebar3(elixir_root).is_err()
+        || find_pinned_hex(elixir_root).is_err()
+        || !hex_registry_cache_path(hex_home).is_file()
+        || !missing_hex_packages(root, hex_home)?.is_empty())
+}
+
 pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     let root = workspace_root();
     let mut errors = Vec::new();
@@ -45,7 +98,7 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
         &root,
         "cargo",
         &["nextest", "--version"],
-        "cargo-nextest is required; install it with `cargo install cargo-nextest`",
+        "the mise-pinned cargo-nextest is required; run `mise install`",
         &mut errors,
     );
 
@@ -69,6 +122,7 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     }
     check_pinned_rebar3(&root, &mut errors);
     check_pinned_hex(&root, &mut errors);
+    check_hex_registry_cache(&mut errors);
     check_hex_fixture_cache(&root, &mut errors);
 
     #[cfg(unix)]
@@ -84,11 +138,11 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     if errors.is_empty() {
         #[cfg(unix)]
         eprintln!(
-            "preflight prerequisites: pinned Erlang, Elixir, Gleam, Hex, rebar3, lock-pinned Hex packages, cargo-nextest, and PTY support are available"
+            "preflight prerequisites: pinned Erlang, Elixir, Gleam, Hex, rebar3, the Hex registry cache, lock-pinned Hex packages, cargo-nextest, and PTY support are available"
         );
         #[cfg(not(unix))]
         eprintln!(
-            "preflight prerequisites: pinned Erlang, Elixir, Gleam, Hex, rebar3, lock-pinned Hex packages, and cargo-nextest are available"
+            "preflight prerequisites: pinned Erlang, Elixir, Gleam, Hex, rebar3, the Hex registry cache, lock-pinned Hex packages, and cargo-nextest are available"
         );
         Ok(())
     } else {
@@ -370,6 +424,23 @@ fn check_hex_fixture_cache(root: &Path, errors: &mut Vec<String>) {
     }
 }
 
+fn check_hex_registry_cache(errors: &mut Vec<String>) {
+    let hex_home = match hex_home() {
+        Ok(hex_home) => hex_home,
+        Err(error) => {
+            errors.push(error);
+            return;
+        }
+    };
+    let cache = hex_registry_cache_path(&hex_home);
+    if !cache.is_file() {
+        errors.push(format!(
+            "the local Hex registry cache is unavailable at {}; run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
+            cache.display()
+        ));
+    }
+}
+
 fn missing_hex_packages(root: &Path, hex_home: &Path) -> Result<Vec<HexPackage>, String> {
     Ok(required_hex_packages(root)?
         .into_iter()
@@ -386,6 +457,10 @@ fn hex_home() -> Result<PathBuf, String> {
         .ok_or_else(|| {
             "cannot locate the Hex cache because HOME and HEX_HOME are not set".to_owned()
         })
+}
+
+fn hex_registry_cache_path(hex_home: &Path) -> PathBuf {
+    hex_home.join("cache.ets")
 }
 
 fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
@@ -652,8 +727,9 @@ fn command_output(root: &Path, program: &str, args: &[&str]) -> Result<Output, S
 #[cfg(test)]
 mod tests {
     use super::{
-        HexPackage, find_pinned_hex, find_pinned_rebar3, hex_package_path, missing_hex_packages,
-        parse_hex_package, read_required_pins, required_hex_packages, verify_utf8_charmap,
+        HexPackage, find_pinned_hex, find_pinned_rebar3, hex_package_path, hex_registry_cache_path,
+        missing_hex_packages, parse_hex_package, read_required_pins,
+        release_dependencies_need_seed, required_hex_packages, verify_utf8_charmap,
     };
     use std::fs;
 
@@ -691,6 +767,23 @@ mod tests {
 
         let error = read_required_pins(&path).unwrap_err();
         assert!(error.contains("must pin `gleam`"), "{error}");
+    }
+
+    #[test]
+    fn the_release_nextest_pin_is_required() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mise.toml");
+        fs::write(
+            &path,
+            "[tools]\nerlang = \"29.0.1\"\nelixir = \"1.20.2-otp-29\"\ngleam = \"1.16.0\"\n",
+        )
+        .unwrap();
+
+        let error = read_required_pins(&path).unwrap_err();
+        assert!(
+            error.contains("must pin `github:nextest-rs/nextest`"),
+            "{error}"
+        );
     }
 
     fn hex_package(name: &str, version: &str) -> HexPackage {
@@ -837,5 +930,39 @@ mod tests {
         fs::create_dir_all(directory.path().join(".mix/elixir")).unwrap();
         let error = find_pinned_rebar3(directory.path()).unwrap_err();
         assert!(error.contains("expected exactly one rebar3"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_dependency_setup_is_needed_until_every_cache_is_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let elixir_root = root.path().join("elixir");
+        let hex_home = root.path().join("hex");
+        let fixtures = root
+            .path()
+            .join("crates/dreamvm-cli/tests/fixtures/example");
+        fs::create_dir_all(&fixtures).unwrap();
+        fs::write(
+            fixtures.join("mix.lock"),
+            "%{\n  \"telemetry\": {:hex, :telemetry, \"1.4.1\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n}\n",
+        )
+        .unwrap();
+
+        assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
+
+        install_rebar3(&elixir_root, "1-20-otp-29");
+        let hex_archive = elixir_root.join(".mix/archives/hex-2.5.1/hex-2.5.1/ebin");
+        fs::create_dir_all(&hex_archive).unwrap();
+        fs::write(hex_archive.join("Elixir.Hex.beam"), []).unwrap();
+        assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
+
+        let package = hex_package("telemetry", "1.4.1");
+        let package_path = hex_package_path(&hex_home, &package);
+        fs::create_dir_all(package_path.parent().unwrap()).unwrap();
+        fs::write(package_path, []).unwrap();
+        assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
+
+        fs::write(hex_registry_cache_path(&hex_home), []).unwrap();
+        assert!(!release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
     }
 }

@@ -95,9 +95,9 @@ gate: _guard-cargo-target _agent-pool-cache-test
 check: gate
     cargo test --workspace --lib --tests --quiet
 
-# Full local CI sweep. Required release dependencies are checked up front;
-# missing pinned language tools, cargo-nextest, or Unix PTY support fail rather
-# than silently reducing coverage.
+# Full local CI sweep. Missing lock-pinned Mix dependencies are prepared before
+# required release dependencies are checked; unavailable pinned tools or Unix
+# PTY support fail rather than silently reducing coverage.
 preflight: _guard-cargo-target
     cargo xtask preflight
 

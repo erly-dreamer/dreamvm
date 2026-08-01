@@ -57,6 +57,12 @@ gleam = "1.16.0"
 # points; see `justfile`.
 just = "1.51.0"
 
+# Parallel workspace test runner used by `just preflight`. The GitHub backend
+# installs nextest's verified release artifact without depending on a
+# pre-existing Cargo installation. Keep this exact pin aligned with the
+# nextest CLI assumptions documented in xtask's preflight stages.
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.138"
+
 # Host Rust toolchain. Pinned here AND in `rust-toolchain.toml`; the two
 # MUST match (see the header note on the RUSTUP_TOOLCHAIN override).
 # cranelift-jit sets the floor -- 0.133 requires rustc 1.94 -- so bump

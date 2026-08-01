@@ -316,9 +316,9 @@ This runs:
 - `cargo test --workspace --doc`
 - `cargo xtask check-layers`
 
-Plus the JIT-unsafe-feature path.  All must pass.  The test stage uses
-`cargo-nextest` (parallel, slow-timeout-bounded); install it with
-`cargo install cargo-nextest` if it is not already on PATH.
+Plus the JIT-unsafe-feature path.  All must pass.  The test stage uses the
+`mise.toml`-pinned `cargo-nextest` (parallel, slow-timeout-bounded), installed
+by `mise install` with the language toolchain.
 
 ### Step 8: Run acceptance (if infrastructure available)
 

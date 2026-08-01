@@ -69,8 +69,9 @@ jobs:
             "${{ github.workspace }}/../erly"
 
       # mise installs the pinned BEAM toolchain (Erlang / Elixir /
-      # Gleam) and just, all declared in mise.toml. The action runs
-      # `mise install` automatically (install: true is the default).
+      # Gleam), cargo-nextest, and just, all declared in mise.toml.
+      # The action runs `mise install` automatically (install: true is
+      # the default).
       - name: Install mise and pinned toolchain
         uses: jdx/mise-action@v2
 
@@ -86,17 +87,9 @@ jobs:
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      # The workspace test sweep includes hex-fixture differentials
-      # (dream_plug_bandit_diff) that provision their mix fixtures OFFLINE
-      # (HEX_OFFLINE=1) from the local hex cache -- a fresh runner must seed
-      # it once, online, from the committed mix.lock pins (deterministic:
-      # exact versions + checksums). See scripts/seed-hex-fixtures.sh.
-      - name: Seed the hex cache for the offline mix fixtures
-        run: mise exec -- bash scripts/seed-hex-fixtures.sh
-        working-directory: ${{ github.workspace }}
-
       # Full CI sweep: fmt-check, build, clippy -D warnings, test,
-      # check-layers. Delegates to cargo xtask preflight; see justfile.
+      # check-layers. Delegates to cargo xtask preflight, which seeds any
+      # missing lock-pinned Hex fixture dependencies before checking them.
       - name: Run just preflight
         run: mise exec -- just preflight
         working-directory: ${{ github.workspace }}

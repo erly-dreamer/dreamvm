@@ -50,19 +50,22 @@ session log in the plan.
 
 ## Environment
 
-- Run `mise install` for the Erlang, Elixir, and Gleam versions pinned in
-  `mise.toml`. Use `mise current` to inspect the active versions.
+- Run `mise install` for the Erlang, Elixir, Gleam, cargo-nextest, and other
+  tools pinned in `mise.toml`. Use `mise current` to inspect the active
+  versions.
 - Keep the erly checkout available at `../erly/`; DREAM uses path dependencies
   during development.
 - OTP source used for compatibility research lives at
   `~/github/erlang/otp/`. Verify behavior there rather than relying on memory.
-- Install `just` and `cargo-nextest`. The canonical checks are `just gate` for
-  routine commits and `just preflight` for a full local CI pass.
+- The canonical checks are `just gate` for routine commits and `just preflight`
+  for a full local CI pass.
 - `just preflight` is the strict release-validation path. It fails up front if
   a pinned language install, the offline Hex fixture cache, `cargo-nextest`, or
-  Unix PTY support is missing. Seed the fixture cache once, while online, with
-  `mise exec -- bash scripts/seed-hex-fixtures.sh`. Use
-  `cargo xtask check-preflight-prerequisites` to check only that environment.
+  Unix PTY support is missing. Before that strict check, it installs missing
+  Hex and rebar3 archives, prepares the Hex registry cache, and downloads
+  packages named by the committed fixture locks. Use
+  `cargo xtask check-preflight-prerequisites` for a read-only check of that
+  environment.
 - Verify that Cargo's target and temporary directories are on disk rather than
   the RAM-backed `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree
   isolation. The `just` recipes set `TMPDIR` automatically.

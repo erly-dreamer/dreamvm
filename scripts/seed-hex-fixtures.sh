@@ -7,7 +7,9 @@
 # automatically. Preflight reads the same set of locks and reports all missing
 # packages before it starts compiling the workspace.
 #
-# Run from the repo root via mise so the pinned toolchain resolves
+# `just preflight` runs this automatically when an archive, the Hex registry
+# cache, or a locked package is missing. To repair or refresh the cache
+# directly, run from the repo root via mise so the pinned toolchain resolves
 # (mise reads its config from the CALLER's cwd, not the fixture copy):
 #
 #   mise exec -- bash scripts/seed-hex-fixtures.sh

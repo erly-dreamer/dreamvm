@@ -86,11 +86,11 @@ conceptual.
 An optional local test may report that an external service or platform feature
 is unavailable. Release coverage may not quietly shrink.
 
-`just preflight` checks the pinned language toolchains, package caches,
-`cargo-nextest`, and PTY support before running the full suite, doctests, SDK
-consumer modes, launcher differential, and architecture checks. A missing
-prerequisite fails with setup guidance. Platform exclusions name what was not
-run.
+`just preflight` prepares the Hex registry and lock-derived package caches,
+then checks the pinned language toolchains, `cargo-nextest`, and PTY support
+before running the full suite, doctests, SDK consumer modes, launcher
+differential, and architecture checks. A missing prerequisite fails with setup
+guidance. Platform exclusions name what was not run.
 
 Acceptance work that exercises runtime invariants must run against a debug
 binary at least once so `debug_assert!` checks are present. An invariant whose

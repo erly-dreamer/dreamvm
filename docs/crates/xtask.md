@@ -176,20 +176,20 @@ Reporting + lifecycle:
   an external-EPMD shim, erts links, and OTP_VERSION). Requires
   a prior `cargo build --release -p dreamvm-cli`.
 - `preflight`: the full local CI sweep that `just preflight`
-  delegates to. Before starting the workspace sweep, it verifies the pinned
-  Erlang, Elixir, and Gleam installations, the Hex and rebar3 archives, every
-  package named by a committed CLI fixture lock, `cargo-nextest`, and Unix PTY
-  support. It only inspects the Hex cache; use
-  `mise exec -- bash scripts/seed-hex-fixtures.sh` for the one-time online
-  setup. It then runs
+  delegates to. Before starting the workspace sweep, it prepares missing Hex
+  and rebar3 archives, the Hex registry cache, and packages named by committed
+  CLI fixture locks, then verifies the pinned Erlang, Elixir, Gleam, and
+  cargo-nextest installations, the prepared caches, and Unix PTY support. It
+  then runs
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
   launcher differential, the JIT `unsafe-jit` stages, and the full `just gate`
   integrity set. Its "all required gates green" claim covers every gate `just
   gate` treats as mandatory; missing release prerequisites are errors, not
   skips.
-- `check-preflight-prerequisites`: run only the strict environment check used
-  at the start of `preflight`. Useful after setting up or changing a machine.
+- `check-preflight-prerequisites`: run only the strict, read-only environment
+  check used after `preflight` prepares dependencies. Useful after setting up
+  or changing a machine.
 
 ## Out of scope
 
@@ -227,9 +227,9 @@ Reporting + lifecycle:
   `check-compat-matrix`, `check-doc-style`,
   `check-fixture-provenance`) are wired into `just gate` AND
   `just preflight`, so a green preflight implies a green gate set.
-- `preflight` fails before the build when a required pinned language tool,
-  cargo-nextest, or Unix PTY facility is unavailable, and runs the ignored
-  pinned-launcher differential on Unix.
+- `preflight` prepares lock-derived Mix dependencies, fails before the build
+  when a required pinned tool or Unix PTY facility is unavailable, and runs
+  the ignored pinned-launcher differential on Unix.
 - The oracle commands drive the pinned OTP toolchain; `gen-all-oracles`
   is verification-only and leaves the worktree clean.
 - `gen-fixtures` records `.erl` and `.S` provenance and refreshes it on a

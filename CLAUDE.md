@@ -277,22 +277,22 @@ cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff \
 cargo xtask check-layers
 ```
 
-The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, and Gleam
-installs, Hex and rebar3, all packages pinned by CLI fixture locks,
-cargo-nextest, and Unix PTY support. Seed the offline fixture cache once with
-`mise exec -- bash scripts/seed-hex-fixtures.sh`. Required release coverage
-fails when a prerequisite is missing; it does not silently skip. The SDK stage
-covers the default, native-only, and feature-unified consumer modes. The
-launcher differential is Unix-only and reports that exclusion precisely
-elsewhere.
+The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, Gleam,
+and cargo-nextest installs, Hex and rebar3, all packages pinned by CLI fixture
+locks, and Unix PTY support. `just preflight` seeds missing Hex and rebar3
+archives and lock-pinned fixture packages before enforcing the checks, so a
+fresh checkout needs only `mise install`. Required release coverage fails when
+a prerequisite is missing; it does not silently skip. The SDK stage covers the
+default, native-only, and feature-unified consumer modes. The launcher
+differential is Unix-only and reports that exclusion precisely elsewhere.
 
 The test stage is `cargo-nextest`, not `cargo test`: nextest runs the
 workspace's many test binaries in parallel across cores and bounds hangs
 via the `.config/nextest.toml` slow-timeout, where `cargo test` runs them
 one at a time. Doctests stay on `cargo test --doc` (nextest's doctest
 support is gated behind an unbuilt experimental feature). cargo-nextest is
-a prerequisite: `cargo install cargo-nextest` (or `cargo binstall
-cargo-nextest`).
+pinned in `mise.toml` and installed by `mise install` with the other release
+tools.
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and oracle
