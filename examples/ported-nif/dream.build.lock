@@ -1555,6 +1555,7 @@ dependencies = [
  "erly-etf",
  "erly-ets-snapshot",
  "erly-symbols",
+ "indexmap",
  "num-bigint",
  "num-traits",
  "rustc-hash",
@@ -1571,6 +1572,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-resources",
  "dreamvm-term",
+ "dreamvm-timer",
  "erly-symbols",
 ]
 
@@ -1661,6 +1663,7 @@ dependencies = [
  "erly-symbols",
  "imbl",
  "smallvec",
+ "stacker",
  "thiserror",
  "tokio",
  "tracing",
@@ -1836,6 +1839,7 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "erly-epmd-host-tokio",
+ "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-node-tokio",
@@ -2596,9 +2600,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-erpc-host-core"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
+]
+
+[[package]]
 name = "erly-erpc-host-tokio"
 version = "0.1.0"
 dependencies = [
+ "erly-erpc-host-core",
  "erly-etf",
  "erly-node-substrate",
  "erly-node-tokio",
