@@ -1993,6 +1993,28 @@ impl Term {
         Term::from_boxed(Boxed::Tuple(elems.into()))
     }
 
+    /// Construct a tuple `Term` from an iterator of elements, with no
+    /// transient `Vec<Term>` heap allocation.
+    ///
+    /// [`Term::tuple`] takes an owned `Vec<Term>`, so a caller that already
+    /// holds the elements in some other container pays a malloc/free to route
+    /// them through a `Vec` (see [`Term::tuple2`] for the arity-2 form of the
+    /// same observation). This constructor builds the `SmallVec<[Term; 4]>`
+    /// store straight from the iterator: arities up to four stay inline and
+    /// allocate nothing, and wider arities take the single spill allocation
+    /// the tuple needs anyway.
+    ///
+    /// Reserve from the iterator's lower size hint, so pass an
+    /// [`ExactSizeIterator`] (a `drain` or an `into_iter`) when the arity is
+    /// known.
+    ///
+    /// Additive over [`Term::tuple`]; storage is the same `Boxed::Tuple`.
+    #[inline]
+    pub fn tuple_from_iter<I: IntoIterator<Item = Term>>(elems: I) -> Term {
+        let elems: tagged::TupleElems = elems.into_iter().collect();
+        Term::from_boxed(Boxed::Tuple(elems))
+    }
+
     /// Construct a 1-tuple `{A}` directly into the inline `TupleElems` store,
     /// with no transient `Vec<Term>` heap allocation.
     ///
