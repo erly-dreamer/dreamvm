@@ -287,6 +287,15 @@ pub trait BootContext {
     /// Handle a `primLoad` instruction: load the listed modules.
     ///
     /// Returns an error string if loading fails; otherwise `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// The error type is an implementor-defined diagnostic string; this
+    /// trait does not fix its wording. Returns `Err` when the implementor's
+    /// module-load path fails for any of `modules` (a missing BEAM file, a
+    /// bad chunk, a code-server rejection); the boot-script interpreter
+    /// treats a non-empty `Err` as fatal and stops processing further
+    /// instructions.
     fn prim_load(&mut self, modules: &[Atom]) -> Result<(), String>;
 
     /// Handle a `kernelProcess` instruction: record the kernel process entry.
@@ -295,6 +304,14 @@ pub trait BootContext {
     /// Handle an `apply` instruction: invoke MFA synchronously.
     ///
     /// Returns an error string if the apply fails; otherwise `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// The error type is an implementor-defined diagnostic string; this
+    /// trait does not fix its wording. Returns `Err` when the implementor's
+    /// synchronous MFA invocation fails (the target is undefined, or the
+    /// call raises); [`interpret_boot_script`] treats a non-empty `Err` as
+    /// fatal and stops processing further instructions.
     fn apply(&mut self, entry: &ApplyEntry) -> Result<(), String>;
 
     /// Handle a `progress` notification.

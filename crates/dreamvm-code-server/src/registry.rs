@@ -738,6 +738,16 @@ pub struct CodeServer {
 
 impl CodeServer {
     /// Create an empty code server.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`crate::nif_interception::validate`] rejects the
+    /// binary's link-time NIF interception registry: a duplicate or missing
+    /// function descriptor, a `#[bif]` in an intercepted module omitted from
+    /// its declared surface, or two interceptions claiming the same module.
+    /// These are linked-application configuration errors fixed at compile
+    /// time, not conditions an ordinary caller of `new()` can trigger or
+    /// recover from at runtime.
     pub fn new() -> Self {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
@@ -778,6 +788,12 @@ impl CodeServer {
     /// (`StickyDirectory`), already has a candidate awaiting an `on_load`
     /// decision (`PendingCandidate`), or has both callable slots occupied so
     /// the old generation must be purged first (`NotPurged`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `next_pending_generation`, a `u64` counter incremented once
+    /// per successful staging, overflows -- i.e. this code server has staged
+    /// more than `u64::MAX` module generations over its lifetime.
     pub fn stage_module(
         &mut self,
         module: Arc<DreamModule>,
@@ -842,6 +858,14 @@ impl CodeServer {
     /// candidate (`StaleCandidate`), the candidate is still running its NIF
     /// initialization callback (`NifLoadInFlight`), or its resource types
     /// collide with the VM's resource table (`ResourceType`).
+    ///
+    /// # Panics
+    ///
+    /// Does not panic under ordinary use. The internal
+    /// `entry.pending.take().expect("candidate was just observed")` is safe
+    /// by construction: this method holds `&mut self` for its whole body, so
+    /// nothing can clear `pending` between the `NoCandidate` check above and
+    /// the `take()` a few lines later.
     pub fn commit_staged_module(
         &mut self,
         token: StagedModuleToken,
@@ -952,6 +976,14 @@ impl CodeServer {
     /// Returns [`PendingModuleError::NoCandidate`] when the module has no
     /// staged candidate, or [`PendingModuleError::StaleCandidate`] when the
     /// token belongs to another code server or an earlier candidate.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic under ordinary use. The internal
+    /// `entry.pending.take().expect("candidate was just observed")` is safe
+    /// by construction: this method holds `&mut self` for its whole body, so
+    /// nothing can clear `pending` between the `NoCandidate` check above and
+    /// the `take()` a few lines later.
     pub fn abort_staged_module(
         &mut self,
         token: StagedModuleToken,
@@ -1006,6 +1038,18 @@ impl CodeServer {
     ///
     /// This mirrors OTP's `code_server` prepare-old path and its `not_purged`
     /// return when the old slot is occupied.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic under ordinary use. The internal
+    /// `self.commit_staged_module(token).expect(...)` covers the whole
+    /// [`PendingModuleError`] set, but only [`Self::stage_module`]'s own
+    /// freshly minted token is ever passed to it, with no NIF binding
+    /// attached yet, and no other call can run in between (this method
+    /// holds `&mut self` throughout): `NoCandidate` and `StaleCandidate`
+    /// cannot fire because nothing else touched the entry since staging, and
+    /// `NifLoadInFlight` / `ResourceType` cannot fire because `stage_module`
+    /// always sets the fresh candidate's `nif` field to `None`.
     pub fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult {
         let name = info.name.clone();
         let Ok(token) = self.stage_module(module, info, None) else {
@@ -1865,6 +1909,13 @@ impl Default for CodeServer {
 ///
 /// This mirrors OTP's `erts_code_purger` hard-purge path: after the per-process
 /// scan flags the holders, it sends each an exit signal.
+///
+/// # Panics
+///
+/// Never panics in practice: the internal
+/// `Atom::from_utf8(b"nonode@nohost").expect(...)` only fails if that fixed
+/// ASCII literal exceeded the atom table's 255-codepoint cap, which it does
+/// not.
 pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_term::Pid]) {
     use dreamvm_resources::cross_sched::CrossSchedSignal;
     use dreamvm_term::{OffHeapTerm, Pid, Term};
