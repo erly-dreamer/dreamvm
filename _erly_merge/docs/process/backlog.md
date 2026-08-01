@@ -473,6 +473,35 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   every rebase, while parallel waves are in flight, is the shape that
   cost four painful rebases last time.
 
+  **Closed 2026-08.** The shared corpus loader is in `reexports.rs`:
+  every workspace library's rustdoc JSON is parsed once up front, keyed
+  by underscored crate name, with a definition-path index so a `use`
+  whose target `paths` calls a workspace trait can be followed into the
+  defining crate and its items walked through the existing `type_refs`
+  machinery. Item ids are per-crate, so the bridge is the definition
+  path and the comparison space is the ledger key. Depth 1, written down
+  in the code and in `CONTRIBUTING.md`.
+
+  The 257 measured exactly, across 62 crates, and the level-1 result
+  reproduced the committed 16-line ledger with no extras and no misses
+  before the walk was enabled. The 105/152 split predicted here held:
+  the `NodeSubstrate` family was fixed with root `pub use`s across 13
+  crates (their scope docs synced in the same commit), and the 152
+  `Adapter` / `AsyncAdapter` lines are carried with per-crate reasons.
+  The exemption argument is the one the measurement suggested: those
+  crates re-export the trait as the bound on `XClient<A>` and never
+  author or hand back an adapter, and the caller already holds
+  `erly-erldist-blocking` / `erly-erldist-tokio` -- which name the whole
+  vocabulary at their own roots -- to construct the connection it passes
+  in. `erly-cprof-blocking`'s own lifecycle test is the evidence: it
+  authors an adapter and writes `use erly_erldist::{Adapter, DistEvent,
+  DistMessage};` rather than reaching for the crate's own re-export.
+
+  The third-party variant (`IfaceProvider::get_ifaces` ->
+  `Vec<if_addrs::Interface>`) is untouched and stays out: the corpus
+  holds workspace libraries only, so a trait defined outside it is never
+  walked, on the same terms as any other third-party type.
+
 - **`todo:pre-dates-the-gate` is checked against `main`'s tip, not the
   merge-base.** Any branch whose base predates a ledger change goes red
   reporting entries it did not touch. Two waves of the burn-down each
@@ -541,10 +570,12 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
 
   Phase 2 is also not enforceable by `check-reexports` as built: the
   `crate_id != 0` skip means the fields and variants of a foreign
-  re-exported type are never scanned. That is the **same loader** the
-  trait blind spot above needs, so the two land together, behind the
-  merge-driver. Phase 1 only adds `pub use` lines and cannot make the
-  gate louder, so it is free to go first.
+  re-exported type are never scanned. The loader that closes the trait
+  blind spot above has landed and is the one this needs, but it only
+  follows `use` targets that are *traits*; extending it to walk a
+  re-exported type's own fields and variants is the remaining piece.
+  Phase 1 only adds `pub use` lines and cannot make the gate louder, so
+  it was free to go first.
 
   **Phase 1 is done.** Sixteen names across ten crates, each verified by
   rebuilding the gate's surface walk and confirming it reproduces the

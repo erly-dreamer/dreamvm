@@ -50,6 +50,20 @@
 //!   parameters (`pub struct FleetSession<'a, A: erly_erldist::Adapter>`),
 //! - a public trait's supertraits (`pub trait Foo: erly_erldist::Adapter`).
 //!
+//! A crate that *re-exports* a foreign workspace trait owes the same
+//! names for that trait's own definition -- its method signatures,
+//! associated types and consts, generic parameters and supertraits.
+//! `pub use erly_erldist::AsyncAdapter;` hands the consumer an
+//! authoring surface, and nobody can write `impl AsyncAdapter for T`
+//! without spelling `EnqueueError`. None of those items live in the
+//! re-exporting crate's JSON, so seeing them at all needs the whole
+//! workspace corpus loaded up front; see [`Corpus`]. The walk stops at
+//! **depth 1**: a workspace trait mentioned by a re-exported trait's own
+//! definition is recorded as a name the crate owes, but its methods are
+//! not walked in turn. Whether such a re-export is a genuine authoring
+//! surface or only a bound the crate instantiates is a judgement the
+//! gate cannot make -- that is what the ledger's reasons are for.
+//!
 //! Trait-impl method signatures are deliberately *not* counted: their
 //! types come from the trait's own definition, and the consumer reaches
 //! them through the trait (`?`, `.into()`) without naming them.
@@ -57,8 +71,8 @@
 //! passes a concrete argument and never spells the bound. A *type's*
 //! parameters are different: `FleetSession<'_, A>` cannot be written
 //! down, stored in a struct, or wrapped in a helper without satisfying
-//! `A: Adapter`, and `erly-cluster-fanout`'s own doctest spells
-//! `erly_erldist::Adapter` in full for exactly that reason. `where`
+//! `A: Adapter`, which is why `erly-cluster-fanout`'s own doctest opens
+//! `use erly_cluster_fanout::{Adapter, FleetSession, Pool};`. `where`
 //! clauses stay out on both: rustdoc puts associated-type and lifetime
 //! predicates there too, and the inline-bound form is what the
 //! declarations in this workspace actually use.
@@ -200,35 +214,17 @@ pub fn check(write_baseline: bool) -> Result<(), String> {
 
     let toolchain = rustdoc_toolchain()?;
     let doc_dir = build_rustdoc_json(&root, &toolchain)?;
+    let corpus = Corpus::load(&doc_dir, &lib_crates)?;
 
     let mut gaps: Vec<Gap> = Vec::new();
     for underscored in lib_crates.keys() {
-        let json_path = doc_dir.join(format!("{underscored}.json"));
-        if !json_path.exists() {
-            // Skipping would read as "clean": the crate contributes no
-            // measured gaps, so every baseline line it owns goes stale and
-            // the gate instructs deleting entries that describe real gaps.
-            // A library that did not document is a broken run, not a
-            // partial result.
-            return Err(format!(
-                "no rustdoc JSON at {} for workspace library `{underscored}`.\n  \
-                 Every workspace library has to be measured -- skipping one would \
-                 make its baseline entries look stale and the gate would tell you \
-                 to delete them.\n  \
-                 Re-run the doc build to see why it produced nothing:\n    \
-                 RUSTDOCFLAGS='-Zunstable-options --output-format json' \
-                 cargo doc --workspace --no-deps --lib --all-features",
-                json_path.display()
-            ));
-        }
-        let text = std::fs::read_to_string(&json_path)
-            .map_err(|e| format!("cannot read {}: {e}", json_path.display()))?;
-        let doc: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("cannot parse {}: {e}", json_path.display()))?;
         let crate_name = &lib_crates[underscored];
-        gaps.extend(analyse_crate(crate_name, &doc, &lib_crates).map_err(|e| {
-            format!("check-reexports: analysing {crate_name}: {e} (rustdoc JSON format drift?)")
-        })?);
+        let doc = &corpus.docs[underscored].doc;
+        gaps.extend(
+            analyse_crate(crate_name, doc, &lib_crates, &corpus).map_err(|e| {
+                format!("check-reexports: analysing {crate_name}: {e} (rustdoc JSON format drift?)")
+            })?,
+        );
     }
     gaps.sort();
     gaps.dedup_by(|a, b| a.crate_name == b.crate_name && a.key == b.key);
@@ -575,6 +571,100 @@ fn build_rustdoc_json(root: &Path, toolchain: &str) -> Result<PathBuf, String> {
     Ok(target_dir.join("doc"))
 }
 
+// -- the corpus -----------------------------------------------------------
+
+/// Every workspace library's rustdoc JSON, parsed once, keyed by
+/// underscored crate name.
+///
+/// One crate's JSON is enough to judge a *type*: rustdoc records a
+/// foreign type's defining crate and definition path in `paths`, so the
+/// mention resolves without leaving the file. It is not enough to judge
+/// a re-exported *trait*. A trait's methods, associated types and
+/// associated consts are ordinary items in the **defining** crate's
+/// `index`, and nothing about them crosses into the re-exporting
+/// crate's JSON -- which also carries `crate_id != 0` on everything
+/// foreign, so even an inlined copy would be skipped. The result was a
+/// blind spot that was total rather than partial: a trait declared in
+/// the crate under analysis was fully checked, and a re-exported one
+/// was checked not at all.
+///
+/// Loading the whole corpus up front closes it. A `use` whose target
+/// `paths` says is a workspace trait is followed into that crate's
+/// entry here, and its items are walked through the same [`type_refs`]
+/// machinery the local surface uses.
+///
+/// The bridge between two crates' JSON is the **definition path**, not
+/// the item id: ids are per-crate and mean nothing outside the file
+/// they came from, while `paths` records the same
+/// `erly_erldist::async_adapter::AsyncAdapter` on both sides.
+#[derive(Default)]
+struct Corpus {
+    docs: HashMap<String, CrateDoc>,
+}
+
+struct CrateDoc {
+    doc: Value,
+    /// Definition path (`::`-joined) -> item id, for the items this
+    /// crate defines. The reverse of `paths`, restricted to `crate_id
+    /// == 0`, which is what a foreign crate's `paths` entry names.
+    by_path: HashMap<String, String>,
+}
+
+impl Corpus {
+    fn load(doc_dir: &Path, lib_crates: &HashMap<String, String>) -> Result<Self, String> {
+        let mut docs = HashMap::new();
+        for underscored in lib_crates.keys() {
+            let json_path = doc_dir.join(format!("{underscored}.json"));
+            if !json_path.exists() {
+                // Skipping would read as "clean": the crate contributes no
+                // measured gaps, so every baseline line it owns goes stale and
+                // the gate instructs deleting entries that describe real gaps.
+                // A library that did not document is a broken run, not a
+                // partial result.
+                return Err(format!(
+                    "no rustdoc JSON at {} for workspace library `{underscored}`.\n  \
+                     Every workspace library has to be measured -- skipping one would \
+                     make its baseline entries look stale and the gate would tell you \
+                     to delete them.\n  \
+                     Re-run the doc build to see why it produced nothing:\n    \
+                     RUSTDOCFLAGS='-Zunstable-options --output-format json' \
+                     cargo doc --workspace --no-deps --lib --all-features",
+                    json_path.display()
+                ));
+            }
+            let text = std::fs::read_to_string(&json_path)
+                .map_err(|e| format!("cannot read {}: {e}", json_path.display()))?;
+            let doc: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("cannot parse {}: {e}", json_path.display()))?;
+            docs.insert(underscored.clone(), CrateDoc::new(doc));
+        }
+        Ok(Self { docs })
+    }
+}
+
+impl CrateDoc {
+    fn new(doc: Value) -> Self {
+        let mut by_path = HashMap::new();
+        if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
+            for (id, p) in paths {
+                if p.get("crate_id").and_then(Value::as_u64) != Some(0) {
+                    continue;
+                }
+                let Some(segments) = p.get("path").and_then(Value::as_array) else {
+                    continue;
+                };
+                let joined = segments
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("::");
+                by_path.insert(joined, id.clone());
+            }
+        }
+        Self { doc, by_path }
+    }
+}
+
 // -- rustdoc JSON walk ----------------------------------------------------
 //
 // Only a handful of keys are touched, and every one is read defensively,
@@ -811,6 +901,7 @@ fn analyse_crate(
     crate_name: &str,
     doc: &Value,
     lib_crates: &HashMap<String, String>,
+    corpus: &Corpus,
 ) -> Result<Vec<Gap>, String> {
     let index = doc
         .get("index")
@@ -984,25 +1075,22 @@ fn analyse_crate(
 
     // Resolve an item id to `(ledger key, definition path)` when it is
     // owned by another workspace crate, and `None` otherwise.
-    let foreign = |id: &str| -> Option<(String, String)> {
-        let p = paths.get(id)?;
-        let crate_id = p.get("crate_id")?.as_u64()?;
-        if crate_id == 0 {
-            return None;
+    let foreign = |id: &str| workspace_key(paths, external, lib_crates, None, id);
+
+    // The same question the id-space check asks, in the one space that
+    // survives a crate boundary. Item ids are per-crate, so a mention
+    // read out of a *foreign* trait's definition cannot be compared
+    // against `tree.nameable` at all; ledger keys can, and they are what
+    // the missing `pub use` would spell anyway.
+    let mut nameable_keys: HashMap<String, HashSet<String>> = HashMap::new();
+    for (module, ids) in &tree.nameable {
+        let entry = nameable_keys.entry(module.clone()).or_default();
+        for id in ids {
+            if let Some((key, _)) = foreign(id) {
+                entry.insert(key);
+            }
         }
-        let defining = external.get(&crate_id.to_string())?.get("name")?.as_str()?;
-        if !lib_crates.contains_key(defining) {
-            return None;
-        }
-        let segments: Vec<&str> = p
-            .get("path")?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let last = segments.last()?;
-        Some((format!("{defining}::{last}"), segments.join("::")))
-    };
+    }
 
     let mut gaps: BTreeMap<String, Gap> = BTreeMap::new();
     // Two distinct types with the same name in the same defining crate
@@ -1020,24 +1108,15 @@ fn analyse_crate(
                 let Some((key, full_path)) = foreign(&id) else {
                     continue;
                 };
-                match gaps.get(&key) {
-                    Some(seen) if seen.full_path != full_path => {
-                        key_collisions.insert((seen.full_path.clone(), full_path));
-                    }
-                    Some(_) => {}
-                    None => {
-                        gaps.insert(
-                            key.clone(),
-                            Gap {
-                                crate_name: crate_name.to_string(),
-                                key,
-                                full_path,
-                                site: site.clone(),
-                                loc: loc.clone(),
-                            },
-                        );
-                    }
-                }
+                insert_gap(
+                    &mut gaps,
+                    &mut key_collisions,
+                    crate_name,
+                    key,
+                    full_path,
+                    &site,
+                    &loc,
+                );
             }
         };
 
@@ -1131,6 +1210,116 @@ fn analyse_crate(
         record(refs, anchors, site, loc);
     }
 
+    // Re-exported foreign traits, depth 1.
+    //
+    // `pub use erly_erldist::AsyncAdapter;` is an authoring surface: to
+    // write `impl AsyncAdapter for T` a consumer has to spell every type
+    // the trait's methods, associated items and bounds mention, and it
+    // has only this crate to spell them from. Those items are in
+    // erly-erldist's index, never this one, so everything above this
+    // point walked straight past them.
+    //
+    // **Depth 1 is the policy.** If one of those mentions is itself a
+    // workspace trait, it is recorded as a name this crate owes and the
+    // walk stops. Recursing would attribute the second trait's entire
+    // surface to a crate that mentions only the first, and the fix for
+    // the second trait is the same `pub use` at whichever crate does
+    // re-export it. The shape that motivated the check -- an implementor
+    // who cannot name `EnqueueError` -- lives entirely at depth 1.
+    for item in index.values() {
+        let Some(u) = item.get("inner").and_then(|i| i.get("use")) else {
+            continue;
+        };
+        let Some(target) = u.get("id").and_then(id_key) else {
+            continue;
+        };
+        // Only a `use` the public module tree actually reached. One
+        // rustdoc kept but no public module lists does not make the
+        // trait nameable, so it is not an authoring surface either.
+        let Some(anchors) = tree.reachable_at.get(&target) else {
+            continue;
+        };
+        let Some(p) = paths.get(&target) else {
+            continue;
+        };
+        if p.get("kind").and_then(Value::as_str) != Some("trait") {
+            continue;
+        }
+        // A trait this crate defines is already fully walked above: its
+        // methods are ordinary `function` items in this same index.
+        let Some(crate_id) = p.get("crate_id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if crate_id == 0 {
+            continue;
+        }
+        let Some(defining) = external
+            .get(&crate_id.to_string())
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        // Not a workspace library: a consumer taking a `tokio` or
+        // `if_addrs` dependency to implement `AsyncRead` is ordinary.
+        let Some(source) = corpus.docs.get(defining) else {
+            continue;
+        };
+        let Some(full_path) = p.get("path").and_then(Value::as_array).map(|segs| {
+            segs.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("::")
+        }) else {
+            continue;
+        };
+        let Some(trait_id) = source.by_path.get(&full_path) else {
+            continue;
+        };
+        let (Some(src_paths), Some(src_external)) = (
+            source.doc.get("paths").and_then(Value::as_object),
+            source.doc.get("external_crates").and_then(Value::as_object),
+        ) else {
+            return Err(format!(
+                "rustdoc JSON for `{defining}` has no `paths` / `external_crates` object"
+            ));
+        };
+        for mention in trait_surface_refs(&source.doc, trait_id) {
+            for (id, _spelling) in mention.refs {
+                // The spelling rustdoc recorded is the one *the defining
+                // crate's* source wrote, resolved in its module tree; it
+                // says nothing about what resolves here. The obligation
+                // is a bare name at every module this crate makes the
+                // trait reachable from.
+                let Some((key, definition)) = workspace_key(
+                    src_paths,
+                    src_external,
+                    lib_crates,
+                    Some(defining),
+                    id.as_str(),
+                ) else {
+                    continue;
+                };
+                if anchors.iter().all(|anchor| {
+                    nameable_keys
+                        .get(anchor)
+                        .is_some_and(|keys| keys.contains(&key))
+                }) {
+                    continue;
+                }
+                insert_gap(
+                    &mut gaps,
+                    &mut key_collisions,
+                    crate_name,
+                    key,
+                    definition,
+                    &mention.site,
+                    &mention.loc,
+                );
+            }
+        }
+    }
+
     if let Some((a, b)) = key_collisions.iter().next() {
         return Err(format!(
             "two types collapse onto one ledger key: `{a}` and `{b}`.\n  \
@@ -1142,6 +1331,164 @@ fn analyse_crate(
     }
 
     Ok(gaps.into_values().collect())
+}
+
+/// One part of a re-exported trait's definition: the type ids it
+/// mentions, plus the site and location to report them at.
+struct TraitMention {
+    /// `(item id, spelling)` pairs in the **defining** crate's id space.
+    refs: BTreeSet<(String, String)>,
+    site: String,
+    loc: String,
+}
+
+/// Everything a trait's own definition puts on an implementor -- one
+/// [`TraitMention`] per part of the trait, so the diagnostic can point at
+/// the method rather than at the trait.
+///
+/// The ids are in `doc`'s id space, which is the **defining** crate's;
+/// the caller resolves them with that crate's `paths`. The parts are the
+/// same five the module-level doc lists, read out of the trait item
+/// rather than out of the index: supertraits, the trait's own generic
+/// parameters, method signatures, associated types (default and
+/// bounds), and associated consts.
+///
+/// A method's *own* generic parameters stay out, matching the rule for
+/// free functions: the implementor writes the parameter, not a name for
+/// its bound. The bound would only be spellable surface if the trait
+/// itself named it, which is what the supertrait and associated-type
+/// cases already cover.
+fn trait_surface_refs(doc: &Value, trait_id: &str) -> Vec<TraitMention> {
+    let Some(index) = doc.get("index").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some(item) = index.get(trait_id) else {
+        return Vec::new();
+    };
+    let Some(body) = item.get("inner").and_then(|i| i.get("trait")) else {
+        return Vec::new();
+    };
+    let name = item.get("name").and_then(Value::as_str).unwrap_or("_");
+    let mut out: Vec<TraitMention> = Vec::new();
+    let mut push = |node: Option<&Value>, site: String, loc: String| {
+        let Some(node) = node else { return };
+        let mut refs = BTreeSet::new();
+        type_refs(node, &mut refs);
+        if !refs.is_empty() {
+            out.push(TraitMention { refs, site, loc });
+        }
+    };
+
+    let trait_loc = span_of(item);
+    push(
+        body.get("bounds"),
+        format!("re-exported trait {name} supertraits"),
+        trait_loc.clone(),
+    );
+    push(
+        body.get("generics").and_then(|g| g.get("params")),
+        format!("re-exported trait {name} generic parameters"),
+        trait_loc,
+    );
+
+    for member in body
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(m) = id_key(member).and_then(|k| index.get(&k)) else {
+            continue;
+        };
+        let inner = m.get("inner").unwrap_or(&Value::Null);
+        let mname = m.get("name").and_then(Value::as_str).unwrap_or("_");
+        let loc = span_of(m);
+        if let Some(f) = inner.get("function") {
+            let sig = f.get("sig").unwrap_or(&Value::Null);
+            let site = format!("re-exported trait {name} fn {mname}");
+            push(sig.get("inputs"), site.clone(), loc.clone());
+            push(sig.get("output"), site, loc);
+        } else if let Some(a) = inner.get("assoc_type") {
+            let site = format!("re-exported trait {name} associated type {mname}");
+            push(a.get("type"), site.clone(), loc.clone());
+            push(a.get("bounds"), site, loc);
+        } else if let Some(c) = inner.get("assoc_const") {
+            push(
+                c.get("type"),
+                format!("re-exported trait {name} const {mname}"),
+                loc,
+            );
+        }
+    }
+    out
+}
+
+/// Resolve an item id to `(ledger key, definition path)` when it is
+/// owned by a workspace library, and `None` otherwise.
+///
+/// `own` names the crate whose JSON `paths` and `external` came out of,
+/// in underscored form, and is what makes this usable on a *foreign*
+/// crate's index. Inside `erly-erldist`'s own JSON, `DistEvent` carries
+/// `crate_id == 0`; read from `erly-erldist-tokio`'s point of view --
+/// which is the question the trait walk asks -- it is still a type owned
+/// by another crate and still needs a name. Passing `None` keeps the
+/// original reading, where `crate_id == 0` is the crate under analysis
+/// and can never be a gap.
+fn workspace_key(
+    paths: &serde_json::Map<String, Value>,
+    external: &serde_json::Map<String, Value>,
+    lib_crates: &HashMap<String, String>,
+    own: Option<&str>,
+    id: &str,
+) -> Option<(String, String)> {
+    let p = paths.get(id)?;
+    let crate_id = p.get("crate_id")?.as_u64()?;
+    let defining = match crate_id {
+        0 => own?,
+        n => external.get(&n.to_string())?.get("name")?.as_str()?,
+    };
+    if !lib_crates.contains_key(defining) {
+        return None;
+    }
+    let segments: Vec<&str> = p
+        .get("path")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let last = segments.last()?;
+    Some((format!("{defining}::{last}"), segments.join("::")))
+}
+
+/// Record one gap, keeping the first site that reached a given ledger
+/// key and noting any two definitions that collapse onto it.
+fn insert_gap(
+    gaps: &mut BTreeMap<String, Gap>,
+    key_collisions: &mut BTreeSet<(String, String)>,
+    crate_name: &str,
+    key: String,
+    full_path: String,
+    site: &str,
+    loc: &str,
+) {
+    match gaps.get(&key) {
+        Some(seen) if seen.full_path != full_path => {
+            key_collisions.insert((seen.full_path.clone(), full_path));
+        }
+        Some(_) => {}
+        None => {
+            gaps.insert(
+                key.clone(),
+                Gap {
+                    crate_name: crate_name.to_string(),
+                    key,
+                    full_path,
+                    site: site.to_string(),
+                    loc: loc.to_string(),
+                },
+            );
+        }
+    }
 }
 
 /// The bounds a public type definition imposes *on its own declaration*:
@@ -1455,6 +1802,17 @@ mod tests {
         })
     }
 
+    /// Most cases are about one crate's own surface, where the corpus is
+    /// not consulted at all; the re-exported-trait cases build one
+    /// explicitly.
+    fn analyse(
+        crate_name: &str,
+        doc: &Value,
+        libs: &HashMap<String, String>,
+    ) -> Result<Vec<Gap>, String> {
+        analyse_crate(crate_name, doc, libs, &Corpus::default())
+    }
+
     fn libs() -> HashMap<String, String> {
         HashMap::from([
             ("erly_demo".to_string(), "erly-demo".to_string()),
@@ -1465,7 +1823,7 @@ mod tests {
 
     #[test]
     fn flags_a_variant_field_naming_an_unexported_foreign_type() {
-        let gaps = analyse_crate("erly-demo", &fixture(Reexport::None), &libs()).unwrap();
+        let gaps = analyse("erly-demo", &fixture(Reexport::None), &libs()).unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].key, "erly_etf::TermDescription");
         assert_eq!(gaps[0].full_path, "erly_etf::term_shape::TermDescription");
@@ -1475,7 +1833,7 @@ mod tests {
 
     #[test]
     fn a_root_pub_use_clears_the_gap() {
-        let gaps = analyse_crate("erly-demo", &fixture(Reexport::Root), &libs()).unwrap();
+        let gaps = analyse("erly-demo", &fixture(Reexport::Root), &libs()).unwrap();
         assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
     }
 
@@ -1486,7 +1844,7 @@ mod tests {
     /// has nothing telling them to go looking in `error::`.
     #[test]
     fn a_submodule_pub_use_does_not_clear_the_gap() {
-        let gaps = analyse_crate("erly-demo", &fixture(Reexport::Submodule), &libs()).unwrap();
+        let gaps = analyse("erly-demo", &fixture(Reexport::Submodule), &libs()).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_etf::TermDescription");
     }
@@ -1500,8 +1858,7 @@ mod tests {
     /// give the crate two names for one type.
     #[test]
     fn a_submodule_pub_use_the_signature_spells_clears_the_gap() {
-        let gaps =
-            analyse_crate("erly-demo", &fixture(Reexport::SubmoduleSpelled), &libs()).unwrap();
+        let gaps = analyse("erly-demo", &fixture(Reexport::SubmoduleSpelled), &libs()).unwrap();
         assert!(gaps.is_empty(), "expected no gaps, got {gaps:?}");
     }
 
@@ -1514,7 +1871,7 @@ mod tests {
         // Empty the `error` module: the spelling still says
         // `error::TermDescription`, but nothing lives there now.
         doc["index"]["5"]["inner"]["module"]["items"] = json!([]);
-        let gaps = analyse_crate("erly-demo", &doc, &libs()).unwrap();
+        let gaps = analyse("erly-demo", &doc, &libs()).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_etf::TermDescription");
     }
@@ -1550,7 +1907,7 @@ mod tests {
         });
         let mut libs = libs();
         libs.insert("erly_erldist".into(), "erly-erldist".into());
-        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        let gaps = analyse("erly-demo", &doc, &libs).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_erldist::TrafficObserver");
         assert_eq!(gaps[0].site, "fn set_traffic_observer");
@@ -1607,16 +1964,169 @@ mod tests {
         let mut libs = libs();
         libs.insert("erly_erldist".into(), "erly-erldist".into());
 
-        let gaps = analyse_crate("erly-demo", &doc(true), &libs).unwrap();
+        let gaps = analyse("erly-demo", &doc(true), &libs).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_erldist::Adapter");
         assert_eq!(gaps[0].site, "struct FleetSession generic parameters");
 
-        let gaps = analyse_crate("erly-demo", &doc(false), &libs).unwrap();
+        let gaps = analyse("erly-demo", &doc(false), &libs).unwrap();
         assert!(
             gaps.is_empty(),
             "free-function bounds are not surface: {gaps:?}"
         );
+    }
+
+    /// A crate re-exporting `erly_erldist::AsyncAdapter`, and the
+    /// defining crate's JSON that carries the trait's actual body.
+    ///
+    /// `enqueue` returns `Result<(), EnqueueError>` and `poll` returns
+    /// `Vec<DistEvent>`; `Waker`'s bound is `AdapterWaker`. None of
+    /// those items are in the re-exporting crate's index -- they are
+    /// ordinary items in `erly_erldist`'s -- which is the whole reason
+    /// the corpus exists.
+    fn trait_corpus(reexport_enqueue_error: bool) -> (Value, Corpus) {
+        let mut root_items = json!([1]);
+        if reexport_enqueue_error {
+            root_items = json!([1, 2]);
+        }
+        let mut index = json!({
+            "0": {"id": 0, "crate_id": 0, "name": "erly_demo", "span": null,
+                  "inner": {"module": {"is_crate": true, "items": root_items,
+                                       "is_stripped": false}}},
+            "1": {"id": 1, "crate_id": 0, "name": "AsyncAdapter", "span": null,
+                  "inner": {"use": {"source": "erly_erldist::AsyncAdapter",
+                                    "name": "AsyncAdapter", "id": 40, "is_glob": false}}}
+        });
+        if reexport_enqueue_error {
+            index.as_object_mut().unwrap().insert(
+                "2".into(),
+                json!({"id": 2, "crate_id": 0, "name": "EnqueueError", "span": null,
+                       "inner": {"use": {"source": "erly_erldist::EnqueueError",
+                                         "name": "EnqueueError", "id": 41, "is_glob": false}}}),
+            );
+        }
+        let consumer = json!({
+            "root": 0,
+            "index": index,
+            "paths": {
+                "40": {"crate_id": 3, "path": ["erly_erldist", "async_adapter", "AsyncAdapter"],
+                       "kind": "trait"},
+                "41": {"crate_id": 3, "path": ["erly_erldist", "async_adapter", "EnqueueError"],
+                       "kind": "enum"}
+            },
+            "external_crates": {"3": {"name": "erly_erldist"}}
+        });
+        let source = json!({
+            "root": 0,
+            "index": {
+                "0": {"id": 0, "crate_id": 0, "name": "erly_erldist", "span": null,
+                      "inner": {"module": {"is_crate": true, "items": [7],
+                                           "is_stripped": false}}},
+                "7": {"id": 7, "crate_id": 0, "name": "AsyncAdapter",
+                      "span": {"filename": "src/async_adapter.rs", "begin": [95, 0]},
+                      "inner": {"trait": {
+                          "is_auto": false, "is_unsafe": false, "is_dyn_compatible": false,
+                          "items": [8, 9], "implementations": [],
+                          "generics": {"params": [], "where_predicates": []},
+                          "bounds": []}}},
+                "8": {"id": 8, "crate_id": 0, "name": "enqueue",
+                      "span": {"filename": "src/async_adapter.rs", "begin": [156, 4]},
+                      "inner": {"function": {"sig": {
+                          "inputs": [["msg", {"resolved_path": {"path": "DistMessage", "id": 21}}]],
+                          "output": {"resolved_path": {"path": "EnqueueError", "id": 22}}}}}},
+                "9": {"id": 9, "crate_id": 0, "name": "Waker",
+                      "span": {"filename": "src/async_adapter.rs", "begin": [105, 4]},
+                      "inner": {"assoc_type": {
+                          "type": null,
+                          "generics": {"params": [], "where_predicates": []},
+                          "bounds": [{"trait_bound": {
+                              "trait": {"path": "AdapterWaker", "id": 23},
+                              "generic_params": [], "modifier": "none"}}]}}}
+            },
+            "paths": {
+                "7": {"crate_id": 0, "path": ["erly_erldist", "async_adapter", "AsyncAdapter"],
+                      "kind": "trait"},
+                "21": {"crate_id": 0, "path": ["erly_erldist", "message", "DistMessage"],
+                       "kind": "enum"},
+                "22": {"crate_id": 0, "path": ["erly_erldist", "async_adapter", "EnqueueError"],
+                       "kind": "enum"},
+                "23": {"crate_id": 0, "path": ["erly_erldist", "connection", "AdapterWaker"],
+                       "kind": "trait"}
+            },
+            "external_crates": {}
+        });
+        let mut corpus = Corpus::default();
+        corpus
+            .docs
+            .insert("erly_erldist".into(), CrateDoc::new(source));
+        (consumer, corpus)
+    }
+
+    fn erldist_libs() -> HashMap<String, String> {
+        let mut libs = libs();
+        libs.insert("erly_erldist".into(), "erly-erldist".into());
+        libs
+    }
+
+    /// The blind spot this loader closes. `pub use erly_erldist::AsyncAdapter;`
+    /// is an authoring surface -- an implementor has to spell
+    /// `EnqueueError`, `DistMessage` and `AdapterWaker` -- and every one
+    /// of those items lives in erly-erldist's index, not the
+    /// re-exporting crate's, so the per-crate walk never saw them.
+    #[test]
+    fn a_reexported_foreign_traits_own_surface_is_counted() {
+        let (doc, corpus) = trait_corpus(false);
+        let gaps = analyse_crate("erly-demo", &doc, &erldist_libs(), &corpus).unwrap();
+        let keys: Vec<&str> = gaps.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "erly_erldist::AdapterWaker",
+                "erly_erldist::DistMessage",
+                "erly_erldist::EnqueueError",
+            ],
+            "{gaps:?}"
+        );
+        let enqueue = gaps
+            .iter()
+            .find(|g| g.key.ends_with("EnqueueError"))
+            .unwrap();
+        assert_eq!(enqueue.site, "re-exported trait AsyncAdapter fn enqueue");
+        assert_eq!(enqueue.loc, "src/async_adapter.rs:156");
+        let waker = gaps
+            .iter()
+            .find(|g| g.key.ends_with("AdapterWaker"))
+            .unwrap();
+        assert_eq!(
+            waker.site,
+            "re-exported trait AsyncAdapter associated type Waker"
+        );
+    }
+
+    /// Re-exporting the type alongside the trait clears its line, on the
+    /// same terms as any other gap: the ledger only shrinks, so a fix
+    /// has to be visible to the gate.
+    #[test]
+    fn reexporting_a_traits_vocabulary_clears_that_line() {
+        let (doc, corpus) = trait_corpus(true);
+        let gaps = analyse_crate("erly-demo", &doc, &erldist_libs(), &corpus).unwrap();
+        let keys: Vec<&str> = gaps.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["erly_erldist::AdapterWaker", "erly_erldist::DistMessage"],
+            "{gaps:?}"
+        );
+    }
+
+    /// Without the defining crate in the corpus there is nothing to
+    /// walk, and the check must report nothing rather than guess. This
+    /// is also what keeps third-party traits out: `tokio::io::AsyncRead`
+    /// has no workspace JSON, so re-exporting it obliges nothing.
+    #[test]
+    fn a_trait_whose_defining_crate_is_absent_is_not_walked() {
+        let (doc, _) = trait_corpus(false);
+        let gaps = analyse_crate("erly-demo", &doc, &erldist_libs(), &Corpus::default()).unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
     }
 
     /// One ledger line cannot carry two verdicts, so two same-named
@@ -1647,7 +2157,7 @@ mod tests {
             },
             "external_crates": {"3": {"name": "erly_etf"}}
         });
-        let err = analyse_crate("erly-demo", &doc, &libs()).unwrap_err();
+        let err = analyse("erly-demo", &doc, &libs()).unwrap_err();
         assert!(err.contains("erly_etf::a::Foo"), "{err}");
         assert!(err.contains("erly_etf::b::Foo"), "{err}");
     }
@@ -1670,11 +2180,7 @@ mod tests {
             "paths": {"1": {"crate_id": 0, "path": ["erly_demo", "MsaccState"], "kind": "enum"}},
             "external_crates": {}
         });
-        assert!(
-            analyse_crate("erly-demo", &doc, &libs())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(analyse("erly-demo", &doc, &libs()).unwrap().is_empty());
     }
 
     /// Third-party crates are out of scope: a consumer taking a
@@ -1697,11 +2203,7 @@ mod tests {
             "paths": {"9": {"crate_id": 4, "path": ["tokio", "net", "TcpStream"], "kind": "struct"}},
             "external_crates": {"4": {"name": "tokio"}}
         });
-        assert!(
-            analyse_crate("erly-demo", &doc, &libs())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(analyse("erly-demo", &doc, &libs()).unwrap().is_empty());
     }
 
     /// Trait-impl methods are reached through the trait, not spelled by
@@ -1726,11 +2228,7 @@ mod tests {
             "paths": {"9": {"crate_id": 3, "path": ["erly_etf", "DecodeError"], "kind": "enum"}},
             "external_crates": {"3": {"name": "erly_etf"}}
         });
-        assert!(
-            analyse_crate("erly-demo", &doc, &libs())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(analyse("erly-demo", &doc, &libs()).unwrap().is_empty());
     }
 
     /// The same signature on an inherent impl *is* counted -- the caller
@@ -1759,7 +2257,7 @@ mod tests {
                             "kind": "struct"}},
             "external_crates": {"3": {"name": "erly_symbols"}}
         });
-        let gaps = analyse_crate("erly-demo", &doc, &libs()).unwrap();
+        let gaps = analyse("erly-demo", &doc, &libs()).unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].key, "erly_symbols::NodeName");
         assert_eq!(gaps[0].site, "fn install");
@@ -2052,7 +2550,7 @@ mod tests {
         });
         let mut libs = libs();
         libs.insert("erly_process_info".into(), "erly-process-info".into());
-        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        let gaps = analyse("erly-demo", &doc, &libs).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_process_info::Item");
         assert_eq!(gaps[0].site, "const DEFAULT");
@@ -2084,7 +2582,7 @@ mod tests {
         });
         let mut libs = libs();
         libs.insert("erly_node_substrate".into(), "erly-node-substrate".into());
-        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        let gaps = analyse("erly-demo", &doc, &libs).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_node_substrate::NodeSubstrate");
         assert_eq!(gaps[0].site, "associated type Substrate");
@@ -2116,7 +2614,7 @@ mod tests {
         });
         let mut libs = libs();
         libs.insert("erly_erldist".into(), "erly-erldist".into());
-        let gaps = analyse_crate("erly-demo", &doc, &libs).unwrap();
+        let gaps = analyse("erly-demo", &doc, &libs).unwrap();
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].key, "erly_erldist::Adapter");
         assert_eq!(gaps[0].site, "trait Foo supertraits");

@@ -103,6 +103,26 @@ you cannot write that type down without naming `Adapter`). It does not
 count trait-impl method signatures, free-function bounds, or `where`
 clauses.
 
+A crate that re-exports a *foreign* workspace trait owes the names that
+trait's own definition mentions too -- method signatures, associated
+types and consts, generic parameters, supertraits -- because nobody can
+write `impl AsyncAdapter for T` without spelling `EnqueueError`. Those
+items live in the defining crate's rustdoc JSON, so the gate loads the
+whole workspace corpus up front and follows the `use` into it. The walk
+is **depth 1**: a workspace trait named by a re-exported trait's own
+definition is recorded as a name you owe, but its methods are not walked
+in turn.
+
+Whether such a re-export is a genuine authoring surface or only the bound
+on a generic the crate instantiates is a judgement the gate cannot make,
+and it is what most of the ledger now records. The two live shapes:
+`NodeSubstrate`, which the host crates re-export so a
+bring-your-own-runtime caller can implement it, is an authoring surface
+and the vocabulary is re-exported with it; `Adapter` / `AsyncAdapter`,
+which the BIF clients re-export as the bound on `XClient<A>`, is not --
+the caller obtains a connection from `erly-erldist-blocking` or
+`erly-erldist-tokio`, which name the whole vocabulary at their own roots.
+
 Gaps the gate currently tolerates are listed with a reason in
 `crates/xtask/reexport-baseline.txt`; it fails both on gaps missing
 from that file and on lines in it that no longer describe a real gap,

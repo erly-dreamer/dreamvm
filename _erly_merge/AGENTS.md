@@ -167,6 +167,28 @@ expensive mistakes.
   by anyone who cannot spell `Adapter`. Trait-impl signatures,
   free-function bounds and `where` clauses stay out.
 
+  **Re-exporting a foreign trait re-exports its whole definition.**
+  `pub use erly_erldist::AsyncAdapter;` obliges you for every type the
+  trait's methods, associated items, generic parameters and supertraits
+  mention -- nobody writes `impl AsyncAdapter for T` without spelling
+  `EnqueueError`. The gate loads every workspace crate's rustdoc JSON up
+  front and follows the `use` into the defining crate to see them; the
+  walk is depth 1, so a workspace trait named by a re-exported trait is
+  recorded as a name you owe but is not itself walked.
+
+  Whether such a re-export is an *authoring* surface or only a *bound*
+  is the judgement the gate cannot make, and the ledger is where it goes.
+  Both live shapes are in-tree: `NodeSubstrate` is authoring -- the host
+  crates re-export it so a bring-your-own-runtime caller can implement
+  it, so `SpawnOptions` / `SendTarget` / `TimerError` and the rest are
+  re-exported beside it. `Adapter` / `AsyncAdapter` is a bound -- the BIF
+  clients re-export it only so `XClient<A>`'s parameter can be written
+  down, and the caller already holds `erly-erldist-blocking` or
+  `erly-erldist-tokio` (which name `DistMessage` / `DistEvent` /
+  `EnqueueError` at their own roots) to construct the connection they
+  pass in. Widening the second shape would put the dist vocabulary on the
+  public surface of a cprof client that never hands one back.
+
   Gaps the gate tolerates are carried with a reason in
   `crates/xtask/reexport-baseline.txt` and that ledger only shrinks,
   so a fixed gap cannot quietly return. When you fix one, delete its
