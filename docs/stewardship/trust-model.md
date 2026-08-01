@@ -78,10 +78,10 @@ The exact calling code object must also be a pending or current generation in
 that VM's code server. A same-module BIF from another crate, an unregistered
 code object, old code, or dynamic apply cannot activate the registration.
 Faking the load is sound because those functions are the developer's own
-compiled-in code, confirmed present before the fake fires -- not an untrusted
-`.so`. No shared object is opened, no bytes from outside the build are trusted,
-loaded state is isolated per VM and code generation, and a registration with no
-owned surface still gets the honest `{error, {load, not_supported}}`.
+compiled-in code, confirmed present before the fake fires; it is not an
+untrusted `.so`. No shared object is opened, no bytes from outside the build are
+trusted, loaded state is isolated per VM and code generation, and a registration
+with no owned surface still gets the honest `{error, {load, not_supported}}`.
 Resource-only and callback-only declarations are owned surfaces. Their
 registration transaction is local to the exact load attempt, the callback runs
 outside the code-server lock, and only an exact non-stale attempt token can

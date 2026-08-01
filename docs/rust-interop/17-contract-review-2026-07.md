@@ -82,10 +82,10 @@ not recovery-distinct: at the facade the actionable signal is
 
 `StartTaskCancelled` / `StartTaskPanicked` / `TokioRuntime` structurally
 mirror `BootError::HostTaskCancelled` / `HostTaskPanicked` / `Runtime`. Same
-information, different owning layer. Not proposed for merging -- a cluster
+information, different owning layer. Not proposed for merging (a cluster
 start is not a VM boot, and reusing `BootError` variants would couple the
-types -- but recorded so the next error-taxonomy pass sees the duplication
-was deliberate, not accidental. No action recommended before 1.0.
+types) but recorded so the next error-taxonomy pass sees the duplication was
+deliberate, not accidental. No action recommended before 1.0.
 
 ## Reviewed, resolved as no-change
 
@@ -132,7 +132,7 @@ live in the commit messages on the integration branch.
   footgun: plain `classify` silently never yielded the kernel events a
   process had subscribed to.
 - `EnvOps` has one facade home (`env`, tier candidate). It was previously
-  also exported through `bif` (tier experimental) -- one item, two stability
+  also exported through `bif` (tier experimental): one item, two stability
   signals.
 - The single-item `interception` module folded into `bif`;
   `register_nif_interception` consumes the `*_BIF` constants that `#[bif]`

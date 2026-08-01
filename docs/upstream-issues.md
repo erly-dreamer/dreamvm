@@ -7,9 +7,9 @@ the fix ships in a release DREAM supports and no compatibility work remains.
 
 Each entry has one of these statuses:
 
-- `noted` -- reduced and worth reporting, but no public issue is linked yet;
-- `filed: URL` -- reported upstream; or
-- `fixed: release` -- fixed in a released upstream version.
+- `noted`: reduced and worth reporting, but no public issue is linked yet;
+- `filed: URL`: reported upstream; or
+- `fixed: release`: fixed in a released upstream version.
 
 Surprising behavior that downstream code must account for, including behavior
 that is not an upstream bug, belongs in

@@ -85,12 +85,12 @@ in-process Rust, not a sandbox claim.
 
 The audit uses three status terms:
 
-- **supported** -- the upstream source shape compiles unchanged and the
+- **supported**: the upstream source shape compiles unchanged and the
   stock-BEAM/shimmed-DREAM oracle checks the observable behavior;
-- **partial / design-gated** -- some spelling or behavior may work, but the
+- **partial / design-gated**: some spelling or behavior may work, but the
   complete upstream contract is not implemented or not yet differentially
   proven; and
-- **permanently declined** -- DREAM will not implement that semantic model.
+- **permanently declined**: DREAM will not implement that semantic model.
   Completion requires a deliberate compile-time rejection and a documented
   source migration, not an accidental missing item.
 
@@ -285,9 +285,9 @@ part of compatibility, not incidental conveniences.
 
 ## The baseline: what landed
 
-An unmodified Rustler NIF crate **within the matrix's supported subset** --
-`use rustler::...`, `#[rustler::nif]`, `rustler::init!` -- compiles through the
-shim and runs on DREAM. A DREAM build injects `[patch.crates-io] rustler = {
+An unmodified Rustler NIF crate **within the matrix's supported subset** (`use
+rustler::...`, `#[rustler::nif]`, `rustler::init!`) compiles through the shim
+and runs on DREAM. A DREAM build injects `[patch.crates-io] rustler = {
 path = ... }`; the shim carries package name `rustler` and version 0.37.4 so a
 consumer's compatible dependency binds. `#[nif]` lowers to DREAM's `#[bif]`
 (ADR 0003: `#[bif]` stays the canonical surface), and `init!` registers a
@@ -297,7 +297,7 @@ without any `.so`. This is not yet a claim that arbitrary unmodified Rustler
 
 The proof is `examples/ported-nif/`: one unmodified `native/rustler/src/lib.rs`
 builds against real Rustler on stock BEAM and against the shim on DREAM, and
-`cargo xtask check-ported-nif` compares the two corpus runs as ETF bytes --
+`cargo xtask check-ported-nif` compares the two corpus runs as ETF bytes:
 byte-identical. That is the differential discipline (ADR 0008) every item below
 must extend: a surface slice is "done" when the dual-run oracle covers it.
 
@@ -362,7 +362,7 @@ expanded by the shim itself on DREAM builds (unmodified source calls
 `rustler::atoms!`, and
 `[patch]` makes that the shim's `atoms!`), so the shim's `macro_rules!` can
 expand to env-free `erly_symbols::Atom` interning with the same `OnceLock`
-shape -- no `OwnedEnv` needed. When that Atom is encoded, the ordinary call
+shape: no `OwnedEnv` needed. When that Atom is encoded, the ordinary call
 admits its canonical UTF-8 name through the current VM atom table before
 rooting the term. Thus one cached accessor can serve two in-process VMs while
 each applies its own quota and existing-atom membership. Focused two-VM/quota
@@ -394,7 +394,7 @@ and borrow D2-VM for atom-dependent results.
 
 Ground truth from `rustler/src/error.rs:9-57` and
 `rustler/src/codegen_runtime.rs:24-59` (`NifReturnable::into_returned`): the
-two return-shaped variants are genuine *returns*, not raises --
+two return-shaped variants are genuine *returns*, not raises:
 
 - `Error::Atom(s)` makes the NIF return the **bare atom** (`NifReturned::Term`
   of the encoded atom). Note: the `Debug` impl in the same file prints it as
@@ -444,7 +444,7 @@ differs in the body: it takes owned arguments plus a **trailing `token:
 CancelToken` parameter** (`dreamvm-bif-macro`'s documented dirty contract).
 The `#[nif]` lowering synthesizes an outer function that accepts and ignores
 the token, then calls the user's body unchanged. Ignoring the token is not a
-cheat -- it reproduces stock-BEAM semantics exactly (a dirty NIF whose caller
+cheat: it reproduces stock-BEAM semantics exactly (a dirty NIF whose caller
 dies still runs to completion; the result is discarded), so the dual-run
 contract holds. What it costs is DREAM's own cancellation lever for these
 particular BIFs, which native-authored dirty `#[bif]`s keep.
@@ -475,7 +475,7 @@ Attribution note for precision: the shim scope doc and the 2026-07-18 decision
 record "dirty-cancellation semantics" as a non-goal citing ADR 0025. ADR
 0025's own text does not name cancellation; what it fixes is the Rust-native
 boundary itself. Read the recorded non-goal as: *retrofitting cancellation
-into unmodified Rustler bodies* is out -- a body that does not know about the
+into unmodified Rustler bodies* is out: a body that does not know about the
 token cannot be given cancellation points. The compile-gap fix above does not
 touch that.
 
@@ -522,7 +522,7 @@ Rustler's codec is env-threaded, lifetime-bound, and return-based:
   NifResult<Self>; }` (`rustler/src/types/mod.rs:47-52`).
 - `Term<'a>` is a copyable `(NIF_TERM, Env<'a>)` pair whose lifetime is made
   *invariant* through the env's `PhantomData<*mut &'a u8>` brand
-  (`rustler/src/term.rs:15-57`, `rustler/src/env.rs:29-45`) -- the whole safety
+  (`rustler/src/term.rs:15-57`, `rustler/src/env.rs:29-45`): the whole safety
   story is "a term cannot leave its env".
 
 DREAM's codec is owned and sink-based: `Encode::encode(&self, &mut
@@ -622,7 +622,7 @@ transport and exact VM/process authority only at marked dispatch.
 The first-parameter detection and normal `wants_env` lowering are now proven;
 extending the handle must preserve that call-only boundary.
 
-**(c) Trait bridging under coherence -- landed for normal and D1 dirty NIFs.** The shim
+**(c) Trait bridging under coherence.** Landed for normal and D1 dirty NIFs. The shim
 now defines the exact `Encoder`/`Decoder<'a>` traits and explicit direct value
 impls for `Term`, references and sized boxes, primitive widths, strings,
 ordinary containers and helper types, `Atom`, `Binary`, `LocalPid`,
@@ -648,7 +648,7 @@ Feature-gated codecs are landed consumers of this seam.
 
 ## 6. The derive ecosystem
 
-State: **supported** -- all eight derives target the section 5 traits and are
+State: **supported**. All eight derives target the section 5 traits and are
 covered by compile-pass/fail tests plus the same-source three-leg oracle.
 
 Real Rustler crates lean on these derives for their argument and return types
@@ -805,7 +805,7 @@ Resources are required completion work. This is an amendment to the earlier
 common-profile scope, not an exception to ADR 0025: that ADR's point 1 already
 places resources in the Rust-native spine.
 
-Value: high -- resources are the second pillar of real Rustler usage (any
+Value: high. Resources are the second pillar of real Rustler usage (any
 crate holding native state: database handles, tokenizers, parsers), and the
 largest population of crates the shim cannot currently compile.
 
@@ -859,7 +859,7 @@ the module-keyed interception answers `load_nif` precisely *because* there is
 no `.so` and nothing to version-range against an external ABI. Binary
 `erl_nif` compatibility would require an Eterm-emulation arena and ~90
 `enif_*` shims coupled to term-representation internals (ADR 0025's rejected
-alternative A) -- serving a population the curated re-authoring strategy and
+alternative A), serving a population the curated re-authoring strategy and
 this shim already address at the source level. ADR 0025 point 3 keeps one
 bounded escape hatch: a *curated* `.so` shim behind its own future ADR, only
 if a concrete consumer arrives whose NIF demonstrably cannot be re-authored.

@@ -57,7 +57,7 @@ two backend edges: rustls makes `ssl:update_keys(Socket, write)` request a peer
 update too, and DREAM declines legacy non-canonical `ssl:prf/5` inputs.
 
 `ssl:connection_information/1,2` does not report `session_id`. OTP answers a
-32-byte value there -- its default `middlebox_comp_mode` keeps the legacy
+32-byte value there: its default `middlebox_comp_mode` keeps the legacy
 session id even on TLS 1.3. DREAM would report the same value if it could, but
 rustls exposes no public accessor for the negotiated id, so it is unreachable
 rather than withheld. Given the choice between omitting the key and inventing

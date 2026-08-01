@@ -42,8 +42,8 @@ opt *in* to parity or performance.
 
 - The shipped `dreamvm` binary enables the JIT, the arena collector, the tuned
   allocator, and the embedded OTP/Elixir runtime by default (ADR 0024). Full OTP
-  parity -- including the C-backed regex and crypto tails -- follows the same
-  rule: on by default in the shipped binary, gated only by the necessary-FFI
+  parity (including the C-backed regex and crypto tails) follows the same rule:
+  on by default in the shipped binary, gated only by the necessary-FFI
   adjudication (ADR 0021), with a pure-Rust lean build available through
   `--no-default-features`.
 - The `dreamvm-native` embedding crate keeps a compiles-anywhere default so

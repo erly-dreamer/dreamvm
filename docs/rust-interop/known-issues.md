@@ -101,7 +101,7 @@ Owner: `dreamvm-cli` producer execution and mixed-language assembly.
 
 Rustler's `Atom` is a `Copy` term handle; DREAM's atom identity is an `Arc<str>`
 (`erly_symbols::Atom`), which the shim's `Atom` wraps, so it is `Clone` but not
-`Copy`. The `atoms!` common case -- an accessor called per use site -- is
+`Copy`. The `atoms!` common case (an accessor called per use site) is
 unaffected. An unmodified crate that moves ONE `Atom` value into two positions
 without cloning (`let a = ok(); f(a); g(a);`) fails to COMPILE on DREAM and needs
 a `.clone()`. This is inherent to DREAM's atom representation, not a shim
@@ -115,7 +115,7 @@ Owner: `dreamvm-rustler-shim` type surface; see
 
 ### Modern `socket:info/1` on a closed handle is retained until owner exit
 
-OTP keeps a socket's NIF resource -- and its final metadata -- reachable until
+OTP keeps a socket's NIF resource (and its final metadata) reachable until
 the `{'$socket', Ref}` term is garbage-collected, so `socket:info/1` on a
 just-closed handle returns the closed-state map. DREAM's modern sockets are
 ref-keyed registry entries with no term-GC hook, so `close` instead retains a

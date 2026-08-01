@@ -48,7 +48,7 @@ into `just gate`) detects staleness.
 Typical diff: most `.beam` files change because the `CInf` chunk
 embeds the compiler version even with `+deterministic`.  Inspect
 unexpected functional diffs: a difference in the `Code` chunk means
-the new `erlc` compiled a function differently -- that is worth a
+the new `erlc` compiled a function differently.  That is worth a
 read.
 
 ### 2. OTP-module copies in fixtures/otp/ (exact-byte drift)
@@ -71,25 +71,25 @@ mise exec -- erl -noshell -eval 'io:put_chars(code:which(gen_server)), halt().'
 
 The following crates have committed oracle artifacts:
 
-- `dreamvm-bif-erlang` -- `bif_oracle.toml`, `zlib_oracle.toml`
-- `dreamvm-interp` -- `interp_oracle.toml`
-- `dreamvm-process` -- `process_oracle.toml`
-- `dreamvm-mailbox` -- `mailbox_oracle.toml`
-- `dreamvm-messaging` -- `tests/fixtures/messaging_oracle.etf`
-- `dreamvm-sched` -- `gc_stress_oracle.toml`
-- `dreamvm-bif-lists` -- `lists_oracle.toml`
-- `dreamvm-bif-maps` -- `maps_oracle.toml`
-- `dreamvm-ets` -- `ets_oracle.toml`
-- `dreamvm-persistent-term` -- `persistent_term_oracle.toml`
-- `dreamvm-code-server` -- `code_server_oracle.toml`
-- `dreamvm-bif-crypto` -- `crypto_oracle.toml`
-- `dreamvm-bif-asn1` -- `asn1_ber_oracle.toml` (full regen, not spot-check)
-- `dreamvm-bif-pg` -- `pg_oracle.toml`
-- `dreamvm-logging` -- `logger_oracle.toml`
-- `dreamvm-error` -- `exception_oracle.toml`
-- `dreamvm-bif-jiffy` -- `jiffy_oracle.toml` (conditionally live)
-- `dreamvm-atom-table` -- `atom_table_oracle.toml`
-- `dreamvm-port` -- `port_oracle.toml`
+- `dreamvm-bif-erlang`: `bif_oracle.toml`, `zlib_oracle.toml`
+- `dreamvm-interp`: `interp_oracle.toml`
+- `dreamvm-process`: `process_oracle.toml`
+- `dreamvm-mailbox`: `mailbox_oracle.toml`
+- `dreamvm-messaging`: `tests/fixtures/messaging_oracle.etf`
+- `dreamvm-sched`: `gc_stress_oracle.toml`
+- `dreamvm-bif-lists`: `lists_oracle.toml`
+- `dreamvm-bif-maps`: `maps_oracle.toml`
+- `dreamvm-ets`: `ets_oracle.toml`
+- `dreamvm-persistent-term`: `persistent_term_oracle.toml`
+- `dreamvm-code-server`: `code_server_oracle.toml`
+- `dreamvm-bif-crypto`: `crypto_oracle.toml`
+- `dreamvm-bif-asn1`: `asn1_ber_oracle.toml` (full regen, not spot-check)
+- `dreamvm-bif-pg`: `pg_oracle.toml`
+- `dreamvm-logging`: `logger_oracle.toml`
+- `dreamvm-error`: `exception_oracle.toml`
+- `dreamvm-bif-jiffy`: `jiffy_oracle.toml` (conditionally live)
+- `dreamvm-atom-table`: `atom_table_oracle.toml`
+- `dreamvm-port`: `port_oracle.toml`
 
 Run `cargo xtask gen-all-oracles` after updating the pin.  Each
 generator drives the real OTP toolchain and compares against the
@@ -105,7 +105,7 @@ For spot-check oracles (most of the above): the generators report
 pass/fail but do not rewrite the oracle file.  If an oracle diverges
 after a bump, the entry must be updated by hand against the new OTP
 and the provenance block updated (`otp_version`, `generated_at`).
-This is intentional -- the oracle is a curated commitment, not a
+This is intentional: the oracle is a curated commitment, not a
 generated artifact.  Hand-editing an oracle is the normal response
 to a confirmed OTP-behaviour change; see ADR 0008 Section "When the
 oracle is wrong."
@@ -182,7 +182,7 @@ look against the new OTP source:
   `crates/dreamvm-interp/src/dispatch/runtime_system_info.rs`:
   `PINNED_OTP_MAJOR` (`otp_release`), `PINNED_OTP_VERSION`
   (`system_version` banner), and `PINNED_ERTS_VERSION`
-  (`system_info(version)` -- the ERTS version the new OTP ships;
+  (`system_info(version)`: the ERTS version the new OTP ships;
   read it from the mise install's `releases/*/start_erl.data`, the
   same authority `xtask/src/install.rs::erts_vsn_for_otp` uses).
   The otp_release constant sat a full release behind once; tests in
@@ -292,7 +292,7 @@ not yet implemented, or the correct status if it is).
 For each STATUS-MISMATCH or STALE finding: correct the row.
 
 Then run the per-surface key parity re-checks (section 7 under
-"What changes when OTP bumps") -- on any bump, not just major ones;
+"What changes when OTP bumps") on any bump, not just major ones;
 `bif-gap-sweep` does not cover new keys on existing BIFs.
 
 ### Step 6: Check the opcode table (major bumps only)

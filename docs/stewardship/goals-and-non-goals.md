@@ -61,6 +61,6 @@ owns the durable criteria beneath them.
 - **Speculative extension points.** Generalize an interface when a real
   consumer establishes its requirements. This applies to *internal API
   generalization* only; it must not be read to defer OTP-parity surface.
-  Consumer-gating a missing pinned-OTP behaviour is banned (ADR 0005) -- parity
+  Consumer-gating a missing pinned-OTP behaviour is banned (ADR 0005): parity
   gaps are tracked and closed via `docs/otp-parity-gaps.md`, not deferred for
   want of a consumer.
