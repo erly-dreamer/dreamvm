@@ -330,9 +330,25 @@ pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
 /// The output binary will have `OutputLength / 8` bytes (rounded down).
 /// OTP verified: `crypto:hash_xof(shake128, <<"abc">>, 128)` returns 16 bytes.
 ///
-/// Raises `error:badarg` if Data is not a binary or OutputLength is not a
-/// non-negative integer.
-/// Raises `error:notsup` if Algorithm is not a supported XOF algorithm.
+/// A fixed-length digest atom (`sha256`, `md5`, ...) is also accepted, at
+/// exactly its own digest length, because OTP accepts it: the C NIF runs
+/// `EVP_DigestFinalXOF` over a non-XOF context, which succeeds when the
+/// requested length equals the digest length.
+///
+/// # Errors
+///
+/// Raises `error:badarg` when:
+///
+/// - `Data` is not an iodata value, or `OutputLength` is not a non-negative
+///   integer;
+/// - `Algorithm` is not an atom, or is an atom `crypto` does not recognise
+///   (OTP raises `error:{badarg, {"hash.c", 175}, "Bad digest type"}` here);
+/// - `Algorithm` is a fixed-length digest and `OutputLength` is not that
+///   digest's own length. Below its length OTP also fails, with
+///   `error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`;
+///   above it, OTP returns the digest followed by uninitialised heap memory,
+///   which DREAM deliberately does not reproduce. Both are recorded in
+///   `docs/upstream-issues.md` and `docs/upstream-footguns.md`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_xof", arity = 3, cost = 10)]
 pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Term, Exception> {
     let data_bytes = flatten_iodata(&data)?;
@@ -369,17 +385,46 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
                 Update::update(&mut hasher, bytes);
                 hasher.finalize_boxed(out_len).to_vec()
             }
-            // All fixed-length algorithms and unknown atoms: badarg.
+            // A fixed-length digest atom, or an atom crypto does not know.
             //
-            // OTP 29.0.1: `crypto:hash_xof(unknown_algo, <<>>, 256)` raises
-            // `error:{badarg,{"hash.c",175},"Bad digest type"}` -- probed live.
-            // Non-XOF fixed-length atoms (sha256, md5, etc.) are unusual: OTP
-            // uses EVP_DigestFinalXOF which may succeed for the exact digest
-            // size but fails or produces garbage for other sizes -- undefined
-            // behaviour. DREAM raises badarg for all non-XOF atoms, which is
-            // the closest atom to OTP's reason tuple and is honest about support.
-            _ => {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            // OTP does NOT reject a fixed-length atom here. `hash_xof_nif`
+            // resolves the digest through the same `get_digest_type` table
+            // `crypto:hash/2` uses and then calls `EVP_DigestFinalXOF` on a
+            // non-XOF context, which OpenSSL accepts only when the requested
+            // length equals the digest length. Probed live against OTP 29.0.1:
+            //   crypto:hash_xof(sha256, <<"abc">>, 256) = crypto:hash(sha256, <<"abc">>)
+            //   crypto:hash_xof(md5, <<"abc">>, 128)    = crypto:hash(md5, <<"abc">>)
+            // and the same holds for sha, sha512, sha3_256, ripemd160, sm3,
+            // blake2b. Matching that is BEAM compatibility on an input a
+            // program can really send; refusing it was a divergence.
+            //
+            // The other two lengths are refused, for different reasons:
+            //
+            // - Below the digest length OTP also fails, with
+            //   `error:{error, #{...}, "Low-level call EVP_DigestFinalXOF
+            //   failed"}` (`hash.c:583`). The reason embeds the C file and
+            //   line, which DREAM cannot reproduce; badarg is the closest
+            //   stable atom, the same choice this file makes elsewhere.
+            // - Above the digest length OTP SUCCEEDS and returns the digest
+            //   followed by whatever was in the freshly allocated binary:
+            //   `crypto:hash_xof(sha256, <<"abc">>, 512)` differs between runs
+            //   and contains stack and heap addresses. That is an upstream
+            //   information leak, recorded in `docs/upstream-issues.md`;
+            //   reproducing it would mean handing uninitialised memory to a
+            //   BEAM program, so DREAM deliberately raises instead.
+            //
+            // An unrecognised atom is `digest_fixed`'s `None`, and OTP raises
+            // `error:{badarg,{"hash.c",175},"Bad digest type"}` for it --
+            // probed live. `sha1` is not an OTP algorithm atom (the canonical
+            // SHA-1 atom is `sha`), and `digest_fixed` does not know it, so it
+            // lands on the same badarg `crypto:hash/2` gives it.
+            name => {
+                let digest = digest_fixed(name, bytes)
+                    .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+                if digest.len() != out_len {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                }
+                digest
             }
         },
         _ => {
@@ -531,5 +576,58 @@ mod tests {
     fn flatten_non_iodata_raises_badarg() {
         // An atom is not iodata; matches `iolist_to_binary/1` rejecting it.
         assert!(flatten_iodata(&atom_term("not_iodata")).is_err());
+    }
+    // --- crypto:hash_xof/3 over a fixed-length digest atom -----------------
+    //
+    // OTP does not reject a non-XOF atom here (probed live against OTP 29.0.1),
+    // so neither does DREAM, at exactly the digest's own length.
+
+    #[test]
+    fn hash_xof_accepts_a_fixed_length_digest_at_its_own_length() {
+        for (algo, bits) in [
+            ("sha256", 256),
+            ("md5", 128),
+            ("sha", 160),
+            ("sha3_256", 256),
+            ("ripemd160", 160),
+            ("blake2b", 512),
+        ] {
+            let xof = result_bytes(bif_hash_xof_3_inner(
+                atom_term(algo),
+                binary_term(b"abc"),
+                Term::int(bits),
+            ));
+            let plain = result_bytes(bif_hash_2_inner(atom_term(algo), binary_term(b"abc")));
+            assert_eq!(
+                xof, plain,
+                "crypto:hash_xof({algo}, <<\"abc\">>, {bits}) must equal crypto:hash({algo}, ...)"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_xof_refuses_a_fixed_length_digest_at_any_other_length() {
+        // Below the digest length OTP fails too, with a reason tuple carrying
+        // the C file and line. Above it OTP returns the digest followed by
+        // uninitialised heap memory; DREAM refuses rather than reproduce that.
+        for bits in [8, 128, 512] {
+            assert!(
+                bif_hash_xof_3_inner(atom_term("sha256"), binary_term(b"abc"), Term::int(bits))
+                    .is_err(),
+                "sha256 XOF at {bits} bits must raise"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_xof_unknown_algorithm_atom_raises() {
+        // OTP: error:{badarg,{"hash.c",175},"Bad digest type"}. `sha1` is not an
+        // OTP algorithm atom either -- the canonical SHA-1 atom is `sha`.
+        for algo in ["no_such_hash", "sha1"] {
+            assert!(
+                bif_hash_xof_3_inner(atom_term(algo), binary_term(b"abc"), Term::int(256)).is_err(),
+                "{algo} must raise"
+            );
+        }
     }
 }

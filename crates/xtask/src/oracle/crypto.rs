@@ -21,10 +21,11 @@
 //! One entry is NOT reproducible by driving OTP with its own algorithm atom,
 //! and uses the carve-out mechanism:
 //!
-//!   - `hash_notsup_unknown_atom`: a pure DREAM divergence. OTP raises
-//!     `error:{badarg,...}` for an unknown algorithm atom; DREAM raises the
-//!     simpler `error:notsup`. The oracle pins DREAM's behaviour (which is what
-//!     the consuming test asserts), so this entry is fully `curated`.
+//!   - `hash_badarg_unknown_atom`: OTP raises `error:{badarg, {"hash.c", 111},
+//!     "Bad digest type"}` for an unknown algorithm atom -- a 3-tuple carrying
+//!     the C file and line, which DREAM cannot reproduce. DREAM raises the bare
+//!     `error:badarg` atom: the same reason atom, without the tuple nesting.
+//!     The oracle pins that, so this entry is fully `curated`.
 //!
 //! # Byte-stable provenance
 //!
@@ -321,22 +322,23 @@ fn scenarios() -> Vec<Scenario> {
         ),
         // -- crypto:hash/2 -- error case (curated divergence) ---------------
         Scenario {
-            name: "hash_notsup_unknown_atom",
+            name: "hash_badarg_unknown_atom",
             function: Function::Hash,
             algo: "blake3",
             input_hex: "616263",
             doc: &[
                 "crypto:hash(blake3, <<\"abc\">>) -- unknown algorithm.",
                 "",
-                "DIVERGENCE: OTP raises error:{badarg, {\"hash.c\",_}, \"Bad digest",
-                "type\"}. DREAM raises the simpler error:notsup. The oracle pins",
-                "DREAM's behaviour (the consuming test asserts error:notsup), so this",
-                "entry is curated rather than driven through OTP.",
+                "OTP 29.0.1 raises error:{badarg,{\"hash.c\",111},\"Bad digest type\"}.",
+                "DREAM now raises the bare atom error:badarg (matching OTP's reason atom,",
+                "not the full 3-tuple). Probed live against OTP 29.0.1.",
+                "OTP source: lib/crypto/c_src/hash.c:111, get_digest_type() fail.",
             ],
             curated: Some(CuratedEntry {
-                expected_exception: "error:notsup",
-                curated_reason: "OTP raises error:badarg for an unknown algorithm atom; \
-                                 DREAM raises the simpler error:notsup (additive divergence)",
+                expected_exception: "error:badarg",
+                curated_reason: "OTP raises error:{badarg,...} 3-tuple; DREAM raises bare \
+                                 error:badarg atom (same reason atom, different tuple \
+                                 nesting -- see error_class_parity.rs)",
             }),
         },
         // -- crypto:hash/2 -- BLAKE2 ----------------------------------------
@@ -398,6 +400,37 @@ fn scenarios() -> Vec<Scenario> {
             "",
             512,
             &["crypto:hash_xof(shake256, <<>>, 512) -- NIST FIPS 202."],
+        ),
+        // -- crypto:hash_xof/3 -- fixed-length digests at their own length ---
+        //
+        // OTP does not reject a non-XOF digest atom here: hash_xof_nif resolves
+        // it through the same get_digest_type table crypto:hash/2 uses and then
+        // calls EVP_DigestFinalXOF on a non-XOF context, which OpenSSL accepts
+        // when the requested length equals the digest length. These entries
+        // author OTP's answer so DREAM cannot quietly drift back to refusing.
+        Scenario::hash_xof(
+            "hash_xof_sha256_abc_256bits",
+            "sha256",
+            "616263",
+            256,
+            &[
+                "crypto:hash_xof(sha256, <<\"abc\">>, 256) -- a fixed-length",
+                "digest at exactly its own length, which OTP accepts.",
+            ],
+        ),
+        Scenario::hash_xof(
+            "hash_xof_md5_abc_128bits",
+            "md5",
+            "616263",
+            128,
+            &["crypto:hash_xof(md5, <<\"abc\">>, 128) -- same shape, MD5."],
+        ),
+        Scenario::hash_xof(
+            "hash_xof_sha3_256_abc_256bits",
+            "sha3_256",
+            "616263",
+            256,
+            &["crypto:hash_xof(sha3_256, <<\"abc\">>, 256) -- same shape, SHA3-256."],
         ),
         // -- crypto:mac/4 -- HMAC -------------------------------------------
         // Every mac entry uses Key = <<"testkey">>, Data = <<"hello world">>.
@@ -650,9 +683,9 @@ fn render_toml(
          # and bump [provenance].generated_at deliberately. See ADR 0008.\n\
          #\n\
          # Hash digests / MACs are hex-encoded. The oracle test decodes them and\n\
-         # compares against DREAM's Binary output byte-for-byte. One entry uses\n\
-         # the curated carve-out: hash_notsup_unknown_atom pins DREAM's\n\
-         # error:notsup for an unknown algorithm atom (OTP raises error:badarg).\n\
+         # compares against DREAM's Binary output byte-for-byte. The curated\n\
+         # hash_badarg_unknown_atom entry pins error:badarg for unknown atoms --\n\
+         # now matching OTP's badarg atom (OTP raises error:{{badarg,...}} tuples).\n\
          \n\
          [provenance]\n\
          otp_version = \"{otp}\"\n\

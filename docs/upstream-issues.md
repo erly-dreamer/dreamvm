@@ -129,6 +129,50 @@ the compatibility implementation is documented in the
 No public issue URL was found when this register was created. The earlier
 compatibility-matrix claim that it had been filed was therefore removed.
 
+<a id="otp-crypto-hash-xof-uninitialized-tail"></a>
+
+### `crypto:hash_xof/3` returns uninitialized memory past a fixed digest's length
+
+- **Project / module:** `erlang/otp`, `lib/crypto/c_src/hash.c`
+- **Found while:** auditing DREAM's `crypto:hash_xof/3` against the pinned OTP.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`hash_xof_nif` resolves its algorithm through the same `get_digest_type` table
+`crypto:hash/2` uses, so a fixed-length digest atom such as `sha256` or `md5`
+reaches the XOF path. It then allocates a binary of the requested length and
+calls `EVP_DigestFinalXOF` on a non-XOF context. OpenSSL writes only the
+digest's own length and reports success, so every byte past that length is
+whatever the freshly allocated binary happened to contain.
+
+The result differs between runs and contains what look like stack and heap
+addresses:
+
+```erlang
+1> crypto:hash_xof(sha256, <<"abc">>, 512).
+<<186,120,...,21,173,255,2,0,0,0,0,0,0,9,104,63,246,68,127,0,0,...>>
+2> crypto:hash_xof(sha256, <<"abc">>, 512).
+<<186,120,...,21,173,192,0,0,0,0,0,0,0,203,166,2,0,0,0,0,0,...>>
+```
+
+The first 32 bytes are `crypto:hash(sha256, <<"abc">>)` in both. The remainder
+is not.
+
+Three lengths behave differently for the same atom, only one of them
+deliberately: below the digest length the call fails with
+`error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`; at exactly
+the digest length it returns the digest; above it, this leak. A length check
+against `EVP_MD_size` before the allocation would turn the third case into the
+`"Bad digest type"` badarg the unknown-atom case already raises.
+
+DREAM matches OTP at exactly the digest length, because a program can really
+call it that way, and raises `error:badarg` for the other two rather than hand
+uninitialized memory to a BEAM program. See
+[`hash_xof_accepts_a_fixed_length_digest_at_its_own_length`](../crates/dreamvm-bif-crypto/src/hash.rs)
+and the `hash_xof_sha256_abc_256bits` oracle entry.
+
+No public issue URL was found when this entry was written.
+
 <a id="otp-inet-ipv6-multicast-if-write"></a>
 
 ### Classic `inet_drv` byte-swaps IPv6 `multicast_if` and hides a rejected write

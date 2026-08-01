@@ -320,6 +320,32 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Authority:** pinned OTP `external.c` `EXPORT_EXT` decode/encode and
   `erl_fun.h` fun-header arity accessors, verified with the checked OTP oracle.
 
+### A fixed-length digest atom is legal input to `crypto:hash_xof/3`
+
+- **Audit:** does a `hash_xof/3` implementation assume the algorithm must be a
+  XOF (`shake128` / `shake256`) and reject everything else?
+- **What bit us:** DREAM raised `error:badarg` for every non-XOF atom, with a
+  comment calling OTP's behaviour undefined. It is not. `hash_xof_nif` resolves
+  the atom through the same `get_digest_type` table `crypto:hash/2` uses, so
+  `crypto:hash_xof(sha256, <<"abc">>, 256)` returns exactly
+  `crypto:hash(sha256, <<"abc">>)`. Confirmed on the pinned OTP for `sha`,
+  `sha256`, `sha512`, `sha3_256`, `md5`, `ripemd160`, `sm3`, and `blake2b`. A
+  program that calls it that way worked on OTP and crashed on DREAM.
+- **The other two lengths:** below the digest length the call fails with
+  `error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`. Above
+  it, OTP succeeds and returns the digest followed by uninitialized heap
+  memory, which is a real upstream bug and is
+  [in the issue register](upstream-issues.md#otp-crypto-hash-xof-uninitialized-tail).
+- **Mitigation:** accept a fixed-length atom at exactly its own digest length,
+  raise `error:badarg` at any other length, and say in the doc comment which
+  half is parity and which half is a deliberate refusal.
+- **Real upstream bug?** Yes, for the over-length case only.
+- **Test:** `hash_xof_accepts_a_fixed_length_digest_at_its_own_length` and
+  `hash_xof_refuses_a_fixed_length_digest_at_any_other_length` in
+  `crates/dreamvm-bif-crypto/src/hash.rs`, plus the `hash_xof_sha256_abc_256bits`,
+  `hash_xof_md5_abc_128bits`, and `hash_xof_sha3_256_abc_256bits` entries in the
+  committed crypto oracle.
+
 ### OTP zstd boolean parameter reads return the status, not the value
 
 - **Audit:** when mirroring a native API that returns status and writes through

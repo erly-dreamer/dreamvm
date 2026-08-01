@@ -444,6 +444,43 @@ output_bits = 512
 expected_hex = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
 
 # ---------------------------------------------------------------------------
+# crypto:hash_xof(sha256, <<"abc">>, 256) -- a fixed-length
+# digest at exactly its own length, which OTP accepts.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_xof_sha256_abc_256bits"
+function = "hash_xof"
+algo = "sha256"
+input_hex = "616263"
+output_bits = 256
+expected_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+# ---------------------------------------------------------------------------
+# crypto:hash_xof(md5, <<"abc">>, 128) -- same shape, MD5.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_xof_md5_abc_128bits"
+function = "hash_xof"
+algo = "md5"
+input_hex = "616263"
+output_bits = 128
+expected_hex = "900150983cd24fb0d6963f7d28e17f72"
+
+# ---------------------------------------------------------------------------
+# crypto:hash_xof(sha3_256, <<"abc">>, 256) -- same shape, SHA3-256.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "hash_xof_sha3_256_abc_256bits"
+function = "hash_xof"
+algo = "sha3_256"
+input_hex = "616263"
+output_bits = 256
+expected_hex = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+
+# ---------------------------------------------------------------------------
 # crypto:mac(hmac, sha256, <<"testkey">>, <<"hello world">>).
 #
 # All mac entries below share Key = <<"testkey">> (746573746b6579)

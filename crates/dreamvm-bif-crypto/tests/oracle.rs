@@ -422,30 +422,40 @@ fn hash_shake_via_hash2_returns_default_length_digest() {
 // hash_xof error cases
 // ---------------------------------------------------------------------------
 
-/// `crypto:hash_xof(sha256, <<>>, 256)` raises an exception (sha256 is
-/// a fixed-length algorithm; `hash_xof/3` in DREAM rejects non-XOF atoms).
+/// A fixed-length digest atom at a length that is not its own raises.
 ///
-/// Note: OTP 29.0.1 technically uses EVP_DigestFinalXOF for fixed algos and
-/// may succeed when the output size matches the digest size exactly (undefined
-/// behaviour). DREAM raises `badarg` for non-XOF atoms, which is the safer
-/// and more informative response. OTP raises `badarg` for completely unknown
-/// atoms (e.g. `blake3`); fixed-length-known atoms have OTP-undefined behaviour
-/// in the XOF path. DREAM consistently raises `badarg` for all non-XOF atoms.
+/// At exactly its own length it does NOT raise: OTP accepts it (the oracle's
+/// `hash_xof_sha256_abc_256bits`, `hash_xof_md5_abc_128bits`, and
+/// `hash_xof_sha3_256_abc_256bits` entries carry OTP's answer), so this test
+/// covers only the two lengths DREAM refuses.
+///
+/// Below the digest length OTP fails too, with
+/// `error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`
+/// (`lib/crypto/c_src/hash.c:583`). Above it OTP succeeds and returns the
+/// digest followed by uninitialised heap memory, which differs between runs;
+/// DREAM deliberately raises instead of reproducing that. Both are recorded in
+/// `docs/upstream-issues.md`.
 #[test]
-fn hash_xof_with_fixed_algo_raises_error() {
+fn hash_xof_with_a_fixed_algo_at_the_wrong_length_raises() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "hash_xof", 3)
         .expect("crypto:hash_xof/3 must be in BifTable");
 
-    let algo = atom_term("sha256");
-    let data = Term::binary(b"abc".to_vec());
-    let len = Term::int(256);
-    let result = bif_table.dispatch(bif_ref, &[algo, data, len]);
-    assert!(
-        result.is_err(),
-        "hash_xof(sha256, _, 256) must raise an exception for non-XOF algorithm"
-    );
+    for bits in [8, 128, 512] {
+        let result = bif_table.dispatch(
+            bif_ref,
+            &[
+                atom_term("sha256"),
+                Term::binary(b"abc".to_vec()),
+                Term::int(bits),
+            ],
+        );
+        assert!(
+            result.is_err(),
+            "hash_xof(sha256, _, {bits}) must raise: {bits} is not SHA-256's length"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
