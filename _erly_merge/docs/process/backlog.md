@@ -420,6 +420,67 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   **Trigger:** xtask gains write-BIF fixture setup; or a consumer
   surfaces a wire-shape divergence on the log/statistics reply shapes.
 
+- **`check-reexports` cannot see a re-exported trait's method
+  signatures.** The gate analyses one crate's rustdoc JSON at a time,
+  and a foreign trait's method items are not in the re-exporting
+  crate's index -- so no crate that re-exports a trait is ever checked
+  for the types those methods mention, which is exactly the surface an
+  *implementor* must spell. A real consumer took a direct dependency on
+  `erly-erldist` purely to name `EnqueueError`, which appears in
+  `AsyncAdapter::enqueue`'s signature while `erly-erldist-tokio`
+  re-exports only the trait. The four dist clients and
+  `erly-genserver-blocking` were fixed by hand; eleven profiling and
+  pool clients were deliberately left, because they re-export the trait
+  as the bound on a generic they instantiate rather than as an
+  authoring surface -- widening those would put `DistMessage` /
+  `DistEvent` on the public surface of a cprof client that never hands
+  one back. Closing it properly means loading every workspace crate's
+  JSON up front and following `use` targets into their defining crate.
+  A third-party variant exists and is a separate policy call:
+  `IfaceProvider::get_ifaces` returns `Vec<if_addrs::Interface>`, which
+  the gate will never see because `if_addrs` is not a workspace crate.
+
+- **`todo:pre-dates-the-gate` is checked against `main`'s tip, not the
+  merge-base.** Any branch whose base predates a ledger change goes red
+  reporting entries it did not touch. Two waves of the burn-down each
+  spent effort proving their innocence. The check's actual question --
+  "was this gap already carried when the branch started?" -- is
+  answered by the merge-base of the working branch and `main`, which is
+  also immune to `main` advancing underneath. `ERLY_REEXPORT_BASELINE_REF`
+  stays as the override.
+
+- **`reexport-baseline.txt` needs a merge driver.** N parallel waves all
+  edit it, so every rebase conflicts. The resolution is the union of
+  deletions *plus* any per-line reason rewrites -- taking either side
+  wholesale resurrects the other wave's fixed gaps, and keying on
+  "survivors keep the integration branch's body" silently reverted nine
+  argued reasons to their `todo:` markers. It was scripted ad hoc during
+  the burn-down; it should be a committed script plus a `.gitattributes`
+  entry.
+
+- **What a client crate forwards from its sans-io codec is unsettled.**
+  `erly-supervisor-blocking` forwards essentially the whole codec
+  surface including the `encode_*` / `parse_*` set, citing ADR 0017's
+  API-stability commitment; `erly-supervisor-tokio` forwards a smaller
+  "tool builders routinely need" set, and includes `ChildStart`, which
+  the blocking side does not. The siblings disagree in both directions,
+  so at least one is wrong. Decide the policy, apply it to all ~40
+  `-blocking` / `-tokio` pairs, and record it under ADR 0017. Survey the
+  other families first -- the majority pattern is evidence about what
+  the workspace actually decided.
+
+- **`erly_net_kernel::NodeName` should be renamed.** It is the
+  `net_kernel:nodename/0` reply enum (`Named(Atom) | Ignored`), sharing
+  a name with `erly_symbols::NodeName`, the dist identity `connect`
+  takes. Both clients had bound the codec's spelling to their root's
+  plain `NodeName` while their own `client.rs` had long since
+  disambiguated as `NodeName as NetKernelNodeName`; the roots were fixed
+  to agree, but the shadowing hazard is at the source. Its siblings in
+  that crate are `AllowOutcome`, `SetoptsOutcome`, `StartedKind`, so
+  `NodenameOutcome` matches the neighbourhood. Pre-1.0, the rename is
+  free; the alias introduced as a workaround should be deleted by it,
+  not kept.
+
 - **Small follow-ups (live items).** Sweep together when a forcing
   function appears.
   - *Closed in the post-arc wave:* `ZeroCreation` unit-test sweep
