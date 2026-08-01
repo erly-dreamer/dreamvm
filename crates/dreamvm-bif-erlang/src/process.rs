@@ -2402,13 +2402,23 @@ fn bif_spawn_monitor_3(
 /// running synchronously after a linked parent exits would otherwise see a
 /// stale-`true` for a process about to die from the parent's link-exit.
 ///
-/// Remote pids (different node) return `false`.  OTP checks if the
-/// remote node is reachable, then performs a synchronous
-/// monitor+demonitor dance via `erts_internal:is_process_alive/2`.
-/// DREAM is single-node; remote pids are not in the local process
-/// table so `ProcessTable::is_alive` returns `false` for them
-/// directly, which matches OTP's net result when the remote node is
-/// unreachable or the process does not exist.
+/// An EXTERNAL pid raises `badarg`, with one exception. `is_process_alive_1`
+/// falls through its internal-pid branch to
+///
+/// ```c
+/// if (is_external_pid(BIF_ARG_1)) {
+///     if (external_pid_dist_entry(BIF_ARG_1) == erts_this_dist_entry)
+///         BIF_RET(am_false); /* A pid from an old incarnation of this node */
+/// }
+/// BIF_ERROR(BIF_P, BADARG);
+/// ```
+///
+/// so a pid naming ANOTHER node is `badarg` -- the BIF asks a local question
+/// and refuses a pid it cannot answer it for -- while a pid naming THIS node
+/// under a different creation is a dead process from a previous incarnation and
+/// answers `false`. The dist entry is keyed by node name, not creation, so the
+/// comparison is on the node atom alone. Both arms confirmed against the
+/// pinned OTP 29.
 ///
 /// Non-pid arguments raise `badarg` (OTP: `BIF_ERROR(BADARG)`).
 ///
@@ -2431,7 +2441,14 @@ fn bif_is_process_alive(
     let pid = match target.view() {
         ReprView::Pid(p) => match p.local_parts(table.identity_domain()) {
             Some(_) => p.clone(),
-            None => return Ok(cached_atom!("false")),
+            // An old incarnation of THIS node: a real process that is now
+            // certainly dead, so `false`.
+            None if table.is_local_node(&p.node_atom()) => {
+                return Ok(cached_atom!("false"));
+            }
+            // Any other node: OTP refuses the question rather than answering it
+            // with a plausible `false`.
+            None => return Err(Exception::badarg_no_interner()),
         },
         _ => return Err(Exception::badarg_no_interner()),
     };
@@ -10157,9 +10174,13 @@ fn bif_erts_internal_is_process_alive_2(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Both arguments must be the right types (OTP raises badarg otherwise).
+    // OTP's guard is `!is_internal_pid(ARG1) || !is_internal_ordinary_ref(ARG2)`,
+    // so unlike `erlang:is_process_alive/1` this form has no old-incarnation
+    // arm: an external pid is badarg outright. It is only ever reached from the
+    // preloaded `erts_internal:is_process_alive/1` wrapper, which the
+    // internal-pid trap arm of `is_process_alive_1` calls.
     let target = match pid_term.view() {
-        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => Some(p.clone()),
-        ReprView::Pid(_) => None,
+        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p.clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Verify the second argument is a reference (OTP contract).
@@ -10173,9 +10194,7 @@ fn bif_erts_internal_is_process_alive_2(
     // (`erl_bif_info.c:4049` -> `erts_proc_sig_send_is_alive_request`). DREAM
     // resolves synchronously, so `is_alive_observed` pre-computes that same
     // post-drain answer (see `ProcessTable::is_alive_observed`).
-    let alive = target
-        .as_ref()
-        .is_some_and(|target| table.is_alive_observed(target));
+    let alive = table.is_alive_observed(&target);
     let result_atom = if alive {
         cached_atom!("true")
     } else {
@@ -13716,6 +13735,68 @@ mod tests {
         assert!(is_atom_named(&result, "false"));
     }
 
+    /// OTP answers `is_process_alive/1` only for a pid it can answer for.
+    ///
+    /// `is_process_alive_1` falls out of its internal-pid branch into
+    /// `if (is_external_pid(ARG1)) { if (dist_entry == erts_this_dist_entry)
+    /// BIF_RET(am_false); } BIF_ERROR(BADARG);`, so a pid naming another node is
+    /// `badarg` while a pid naming this node under an older creation answers
+    /// `false`. DREAM previously answered a plausible `false` for both, which
+    /// hid the exception class from any distributed program that passed a
+    /// remote pid. Confirmed against the pinned OTP 29: a constructed external
+    /// pid raises `badarg`, and one carrying this node's name with a foreign
+    /// creation returns `false`.
+    #[test]
+    fn is_process_alive_rejects_a_pid_from_another_node() {
+        let mut pt = make_table();
+        let caller = make_pid();
+
+        let foreign = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("other@nowhere"),
+            1,
+            0,
+            1,
+        )));
+        assert!(
+            bif_is_process_alive_inner(&caller, foreign, &mut pt).is_err(),
+            "a pid from another node must raise badarg, not answer false"
+        );
+
+        // Same node name, different creation: an old incarnation of this node,
+        // so a real (and certainly dead) process. That one answers `false`.
+        let old_incarnation = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            pt.local_node(),
+            1,
+            0,
+            u32::MAX,
+        )));
+        let result = bif_is_process_alive_inner(&caller, old_incarnation, &mut pt)
+            .expect("an old incarnation of this node is answerable");
+        assert!(is_atom_named(&result, "false"));
+    }
+
+    /// `erts_internal:is_process_alive/2` has no old-incarnation arm: OTP's
+    /// guard is `!is_internal_pid(ARG1) || !is_internal_ordinary_ref(ARG2)`, so
+    /// any external pid is `badarg`. It is only reached from the preloaded
+    /// wrapper that the internal-pid trap arm of `is_process_alive_1` calls.
+    #[test]
+    fn erts_internal_is_process_alive_2_rejects_any_external_pid() {
+        let mut pt = make_table();
+        let caller = pt.spawn(SpawnOpts::default());
+        let reply_ref = Term::reference(fresh_ref(&pt));
+        let foreign = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            pt.local_node(),
+            1,
+            0,
+            u32::MAX,
+        )));
+        assert!(
+            bif_erts_internal_is_process_alive_2_inner(&caller, foreign, reply_ref, &mut pt)
+                .is_err(),
+            "the /2 form badargs on any external pid"
+        );
+    }
+
     #[test]
     fn is_process_alive_returns_false_for_exiting_pid() {
         // OTP traps until the exit completes; the observable answer
@@ -13749,19 +13830,19 @@ mod tests {
     }
 
     #[test]
-    fn is_process_alive_returns_false_for_remote_pid() {
-        // A pid on a different node is not in the local process table.
-        // OTP performs a dist probe and returns false when unreachable;
-        // DREAM returns false immediately (local table miss).
+    fn is_process_alive_raises_badarg_for_a_remote_pid() {
+        // `is_process_alive/1` asks a strictly local question and refuses a pid
+        // it cannot answer it for, rather than returning a plausible `false`.
+        // See `is_process_alive_rejects_a_pid_from_another_node` for the OTP
+        // source and the old-incarnation exception.
         let mut pt = make_table();
         let caller = make_pid();
         let remote_node: erly_symbols::Atom = "other_node@host".parse().unwrap();
         let remote_erl = erly_symbols::Pid::new(remote_node, 42, 0, 1);
         let remote_term = Term::pid(external_pid(remote_erl));
-        let result = bif_is_process_alive_inner(&caller, remote_term, &mut pt).unwrap();
         assert!(
-            is_atom_named(&result, "false"),
-            "remote pid must report not-alive, got {result:?}"
+            bif_is_process_alive_inner(&caller, remote_term, &mut pt).is_err(),
+            "remote pid must raise badarg"
         );
     }
 
