@@ -1501,6 +1501,18 @@ enum InspectWhat {
 /// The `dreamvm` binary is a three-line shim over this function; a `dreamvm
 /// build` output is the same shim plus `use <native_crate> as _;` link lines
 /// and a [`register_build_info`] stamp.
+///
+/// # Panics
+///
+/// Panics if [`compiled_runtime_bundle`] returns `Err`, which would mean the
+/// `profile` selected from this build's `embedded-otp` / `embedded-elixir`
+/// cargo features does not match the archives actually embedded in this
+/// executable. The same feature flags gate both, so the two stay in sync by
+/// construction; this only fires on a broken build configuration. Also
+/// panics (with a distinct message) if `DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE`
+/// is set, an embedded OTP boot image is found, but `bundle` was not built
+/// with an OTP runtime profile (`with_otp_boot_image` requires one); this
+/// path only runs under the internal boot-image comparison tooling.
 pub fn run() -> ExitCode {
     if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
         return exit;
@@ -1670,6 +1682,14 @@ fn initialize_runtime_support() {
 /// Structural validation runs before the immutable inventory becomes visible
 /// to scheduler-local native hooks. Runtime admission still reconciles the
 /// exact BIF inventory and committed module generation before publication.
+///
+/// # Errors
+///
+/// Returns [`dreamvm_jit_cranelift::StaticCatalogInstallError::Validation`]
+/// when a descriptor's embedded manifest, entries, or materials fail to
+/// validate; `DuplicateBeam` when two descriptors name the same raw BEAM
+/// generation; or `AlreadyInstalled` when a different linked static
+/// artifact inventory has already been installed in this process.
 pub fn register_static_artifacts(
     registrations: &'static [&'static dreamvm_native_code::StaticArtifactRegistration],
 ) -> Result<(), dreamvm_jit_cranelift::StaticCatalogInstallError> {
