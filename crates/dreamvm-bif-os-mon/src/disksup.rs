@@ -154,6 +154,11 @@ pub struct DiskUsage {
 /// GNU coreutils `df`: `pct = ceil(100 * used / (used + available))` with
 /// `used = f_blocks - f_bfree`, `available = f_bavail`. A filesystem with zero
 /// total blocks reports 0 (df prints `-`/`0%` there). Saturates at 100.
+///
+/// # Panics
+///
+/// Never panics. `pct.min(100)` is at most 100 before the `u64` conversion,
+/// which always fits.
 pub fn df_capacity(blocks: u64, bfree: u64, bavail: u64) -> u64 {
     let used = u128::from(blocks.saturating_sub(bfree));
     let denom = used + u128::from(bavail);
@@ -201,6 +206,12 @@ pub fn usage_from_statvfs(
 /// zero-`f_blocks` mount (some pseudo mounts slip past the fstype filter)
 /// yields a zeroed row, which the caller filters for the `get_disk_data`
 /// enumeration but keeps for an explicit `get_disk_info(Path)`.
+/// # Errors
+///
+/// Returns the `io::Error` produced by `rustix::fs::statvfs` when the
+/// `statvfs(2)` call on `path` fails (e.g. the path does not exist or is
+/// not accessible). On a non-Linux target this always returns
+/// `io::ErrorKind::Unsupported`.
 #[cfg(target_os = "linux")]
 pub fn statvfs_usage(path: &str) -> io::Result<DiskUsage> {
     let st = rustix::fs::statvfs(path).map_err(io::Error::from)?;
