@@ -122,9 +122,13 @@ pub mod codec;
 pub mod machine;
 
 pub use codec::{
-    CODE_SERVER_CLUSTER_NAME, ClusterReloadMsg, MsgDecodeError, PrepareResult, decode_message,
-    encode_message,
+    CODE_SERVER_CLUSTER_NAME, ClusterReloadMsg, MsgDecodeError, MsgEncodeError, PrepareResult,
+    decode_message, encode_message,
 };
+// `MsgEncodeError` hands the caller an `AtomTableError`; re-export it so the
+// variant can be matched without adding `dreamvm-atom-table` as a direct
+// dependency.
+pub use dreamvm_atom_table::AtomTableError;
 pub use machine::{
     ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadError,
     CodeChangeDirection, Role, SlotStatus, UpdateId,

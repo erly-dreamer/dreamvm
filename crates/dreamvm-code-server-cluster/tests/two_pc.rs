@@ -560,7 +560,7 @@ fn preload_v1(cs: &mut CodeServer) {
 /// Round-trip a message through the wire codec to prove it survives the
 /// REG_SEND broadcast serialisation that C3 carries.
 fn wire_roundtrip(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> ClusterReloadMsg {
-    let term = encode_message(msg, atom_table);
+    let term = encode_message(msg, atom_table).expect("the test table has room");
     decode_message(&term).expect("our own encoding must decode")
 }
 

@@ -131,7 +131,7 @@ fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> LoadResult
 
 /// Round-trip a 2PC message through the wire codec.
 fn wire_roundtrip(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> ClusterReloadMsg {
-    let term = encode_message(msg, atom_table);
+    let term = encode_message(msg, atom_table).expect("the test table has room");
     decode_message(&term).expect("our own encoding must decode")
 }
 

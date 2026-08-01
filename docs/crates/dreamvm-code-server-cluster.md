@@ -159,6 +159,11 @@ touch downward.
 - The wire codec (`codec.rs`): encode/decode the 2PC control messages to/from
   DREAM `Term`s (tagged tuples), the REG_SEND broadcast payloads. The well-known
   registered name `dreamvm_code_server_cluster` the gossip targets.
+  `encode_message` is fallible: every name on the wire becomes an atom and the
+  module and node names in an inbound `Prepare` or `Prepared` come from a peer,
+  so a name past the 255-character cap or a full atom table returns
+  `MsgEncodeError { name, source: AtomTableError }` rather than taking the
+  encoding thread down.
 - The `ClusterReloadAction` vocabulary the L9 driver executes against
   `DreamNode` + `CodeServer`.
 
@@ -274,7 +279,8 @@ touch downward.
 - [x] Abort path: prepare error (`on_prepared`), coordinator/peer loss
       (`on_nodedown`), and explicit `{hot_reload_abort, _}` all roll back.
 - [x] Wire codec: encode/decode all four message shapes to/from DREAM `Term`,
-      round-trip-tested.
+      round-trip-tested. Encoding reports `MsgEncodeError` for a name the atom
+      table refuses instead of panicking.
 - [x] `ReplyToCoordinator` action for the participant's `prepared` reply (the
       directed-reply intent). The driver maps it onto `DreamNode::send_reg` (a
       directed REG_SEND to the coordinator's registered cluster-server name); the

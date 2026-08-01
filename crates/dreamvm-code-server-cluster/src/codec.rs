@@ -39,7 +39,7 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
+use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{ReprView, Term};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -166,15 +166,62 @@ pub enum MsgDecodeError {
     },
 }
 
+/// Errors encoding a [`ClusterReloadMsg`] into its broadcast term.
+///
+/// Every name on the wire becomes an atom, and the module and node names in an
+/// inbound `Prepare` or `Prepared` come from a peer. A peer that is confused,
+/// out of date, or hostile can therefore drive this VM's atom table to its cap,
+/// which is a refusal to encode, not a reason to take the node down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsgEncodeError {
+    /// The name that could not be interned.
+    pub name: String,
+    /// Why the atom table refused it.
+    pub source: AtomTableError,
+}
+
+impl std::fmt::Display for MsgEncodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "cannot intern 2PC message name {:?}: {}",
+            self.name, self.source
+        )
+    }
+}
+
+impl std::error::Error for MsgEncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Encode a [`ClusterReloadMsg`] into the broadcast term.
 ///
 /// Interns the tag and any name atoms via `atom_table`. Returns the term to
 /// hand to `DreamNode::broadcast` (coordinator legs) or `DreamNode::send_reg`
 /// (the participant's directed `prepared` reply, a REG_SEND to the
 /// coordinator's registered cluster-server name).
-pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Term {
-    let atom = |s: &str| Term::atom_indexed(atom_table.intern(s).expect("atom table cap"));
-    match msg {
+///
+/// # Errors
+///
+/// Returns [`MsgEncodeError`] when a tag, module, node, or reason name cannot
+/// be interned: the atom table is at its cap, the process-wide registry is
+/// full, or the name exceeds the 255-character atom limit.
+pub fn encode_message(
+    msg: &ClusterReloadMsg,
+    atom_table: &Arc<AtomTable>,
+) -> Result<Term, MsgEncodeError> {
+    let atom = |s: &str| -> Result<Term, MsgEncodeError> {
+        atom_table
+            .intern(s)
+            .map(Term::atom_indexed)
+            .map_err(|source| MsgEncodeError {
+                name: s.to_string(),
+                source,
+            })
+    };
+    let term = match msg {
         ClusterReloadMsg::Prepare {
             update_id,
             module,
@@ -182,13 +229,13 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
             migration_fn,
         } => {
             let migration = match migration_fn {
-                Some(name) => atom(name),
-                None => atom(ATOM_UNDEFINED),
+                Some(name) => atom(name)?,
+                None => atom(ATOM_UNDEFINED)?,
             };
             Term::tuple(vec![
-                atom(TAG_PREPARE),
+                atom(TAG_PREPARE)?,
                 update_id_term(*update_id),
-                atom(module),
+                atom(module)?,
                 Term::binary(bytecode.clone()),
                 migration,
             ])
@@ -199,25 +246,25 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
             result,
         } => {
             let result_term = match result {
-                PrepareResult::Prepared => atom(ATOM_OK),
+                PrepareResult::Prepared => atom(ATOM_OK)?,
                 PrepareResult::Error(reason) => {
                     // `{error, Reason}` -- Reason as an atom for wire simplicity
                     // (the validation diagnostics are short, atom-friendly tags).
-                    Term::tuple(vec![atom(ATOM_ERROR), atom(reason)])
+                    Term::tuple(vec![atom(ATOM_ERROR)?, atom(reason)?])
                 }
             };
             Term::tuple(vec![
-                atom(TAG_PREPARED),
+                atom(TAG_PREPARED)?,
                 update_id_term(*update_id),
-                atom(from_node),
+                atom(from_node)?,
                 result_term,
             ])
         }
         ClusterReloadMsg::Commit { update_id } => {
-            Term::tuple(vec![atom(TAG_COMMIT), update_id_term(*update_id)])
+            Term::tuple(vec![atom(TAG_COMMIT)?, update_id_term(*update_id)])
         }
         ClusterReloadMsg::Abort { update_id } => {
-            Term::tuple(vec![atom(TAG_ABORT), update_id_term(*update_id)])
+            Term::tuple(vec![atom(TAG_ABORT)?, update_id_term(*update_id)])
         }
         ClusterReloadMsg::RollbackPrepare {
             update_id,
@@ -225,20 +272,21 @@ pub fn encode_message(msg: &ClusterReloadMsg, atom_table: &Arc<AtomTable>) -> Te
             migration_fn,
         } => {
             let migration = match migration_fn {
-                Some(name) => atom(name),
-                None => atom(ATOM_UNDEFINED),
+                Some(name) => atom(name)?,
+                None => atom(ATOM_UNDEFINED)?,
             };
             Term::tuple(vec![
-                atom(TAG_ROLLBACK_PREPARE),
+                atom(TAG_ROLLBACK_PREPARE)?,
                 update_id_term(*update_id),
-                atom(module),
+                atom(module)?,
                 migration,
             ])
         }
         ClusterReloadMsg::RollbackCommit { update_id } => {
-            Term::tuple(vec![atom(TAG_ROLLBACK_COMMIT), update_id_term(*update_id)])
+            Term::tuple(vec![atom(TAG_ROLLBACK_COMMIT)?, update_id_term(*update_id)])
         }
-    }
+    };
+    Ok(term)
 }
 
 /// Decode an inbound term into a [`ClusterReloadMsg`].
@@ -441,9 +489,43 @@ mod tests {
         Arc::new(AtomTable::default())
     }
 
+    /// A name the atom table refuses is a typed encode failure, not a panic.
+    ///
+    /// `module` and `from_node` arrive from a peer, so a confused or hostile
+    /// node can present a name past the 255-character atom cap or one that
+    /// would overflow this VM's table. Taking the encoding thread down over
+    /// that would hand a remote node a way to stop the local one.
+    #[test]
+    fn an_uninternable_name_reports_rather_than_panics() {
+        let table = at();
+        let error = encode_message(
+            &ClusterReloadMsg::Prepared {
+                update_id: 1,
+                from_node: "n".repeat(256),
+                result: PrepareResult::Prepared,
+            },
+            &table,
+        )
+        .expect_err("a 256-character node name exceeds the atom cap");
+        assert_eq!(error.name.len(), 256);
+        assert!(matches!(
+            error.source,
+            dreamvm_atom_table::AtomTableError::NameTooLong { .. }
+        ));
+
+        // A table with no room left refuses even a short name.
+        let full = Arc::new(AtomTable::new(0));
+        assert!(matches!(
+            encode_message(&ClusterReloadMsg::Commit { update_id: 1 }, &full)
+                .expect_err("a zero-capacity table admits nothing")
+                .source,
+            dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+        ));
+    }
+
     fn roundtrip(msg: ClusterReloadMsg) {
         let table = at();
-        let term = encode_message(&msg, &table);
+        let term = encode_message(&msg, &table).expect("the test table has room");
         let decoded = decode_message(&term).expect("decode must succeed for our own encoding");
         assert_eq!(decoded, msg, "encode -> decode must be the identity");
     }
