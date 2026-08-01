@@ -1500,6 +1500,17 @@ pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), Inter
 /// All richer `do_send` cases return `UnsupportedInstruction` before side
 /// effects so the generated region can exit at the `Send` ip and let the
 /// interpreter execute the full opcode.
+///
+/// # Errors
+///
+/// Returns [`InterpError::RegisterOutOfBounds`] when `x_regs` has fewer
+/// than two entries (`X[0]`/`X[1]` are the destination and message).
+/// Returns [`InterpError::UnsupportedInstruction`] for every case this
+/// fast path declines to handle: no current process, the caller under
+/// observability (tracing/aliasing), a non-pid destination, or
+/// `try_deliver_local_pid_user_fast` falling back to the full send path;
+/// the caller re-executes the `Send` opcode through the interpreter in
+/// each case.
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_send(
     ctx: &mut ProcessBifCtx<'_>,
@@ -1546,6 +1557,12 @@ pub fn process_jit_send(
 ///
 /// This keeps the exact receive token and timer side effects for the normal
 /// untraced path. Trace and alias diagnostic modes fall back before consuming.
+///
+/// # Errors
+///
+/// Returns [`InterpError::UnsupportedInstruction`] when there is no
+/// current process, or when the caller is under observability (tracing/
+/// aliasing); either way the interpreter re-executes `remove_message`.
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_remove_message(
     ctx: &mut ProcessBifCtx<'_>,
@@ -1597,6 +1614,16 @@ pub fn process_jit_remove_message(
 ///
 /// Drains signals exactly like `op_wait`. Alias diagnostics fall back so the
 /// interpreter can emit the receive-park event.
+///
+/// # Errors
+///
+/// Returns [`InterpError::UnsupportedInstruction`] when alias tracing is
+/// enabled or there is no current process (the interpreter re-executes
+/// `wait` in either case). Otherwise forwards the signal drain's errors:
+/// `Err(InterpError::Exception(exc))` when a drained exit signal converts
+/// to an uncaught exception on this process, or
+/// `Err(InterpError::DeferredMessageBuildYielded { reductions })` when the
+/// reduction budget runs out mid-drain.
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_wait(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
     if dreamvm_resources::alias_trace::enabled() {
@@ -3776,6 +3803,11 @@ impl InitStartedGate {
     }
 
     /// Arm this VM's interactive boot gate and discard stale subscribers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the gate's mutex is poisoned, which only happens if a
+    /// prior holder of that lock panicked while it was held.
     pub fn arm(&self) {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         state.gating = true;
@@ -3788,6 +3820,11 @@ impl InitStartedGate {
     /// Returns `true` when the caller should receive `started` immediately.
     /// Returns `false` after recording the caller for the eventual
     /// `{init, started}` notification.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the gate's mutex is poisoned, which only happens if a
+    /// prior holder of that lock panicked while it was held.
     pub fn notify_when_started(&self, pid: Pid) -> bool {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         if !state.gating || state.started {
@@ -3804,6 +3841,11 @@ impl InitStartedGate {
     /// A caller arriving after this transition observes `started` under the
     /// same lock, so there is no lost-wakeup window. A disarmed gate returns an
     /// empty list and remains in the default immediate-answer mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the gate's mutex is poisoned, which only happens if a
+    /// prior holder of that lock panicked while it was held.
     pub fn mark_started(&self) -> Vec<Pid> {
         let mut state = self.state.lock().expect("init-started gate poisoned");
         if !state.gating {
@@ -8750,6 +8792,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// `1` and `1.0` are the same key.
     ///
     /// OTP: `erts/emulator/beam/bif.c` `get_1`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: builds the `undefined` atom via
+    /// [`erly_symbols::Atom::from_utf8`], which only fails on invalid UTF-8
+    /// or a name over 255 characters, neither of which the `"undefined"`
+    /// literal can trigger.
     pub fn pdict_get(&self, key: &Term) -> Term {
         for (k, v) in &self.pdict {
             if k.cmp_equiv_eq(key) {
@@ -8772,6 +8821,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// was not previously set.
     ///
     /// OTP: `erts/emulator/beam/bif.c` `put_2`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: builds the `undefined` atom via
+    /// [`erly_symbols::Atom::from_utf8`], which only fails on invalid UTF-8
+    /// or a name over 255 characters, neither of which the `"undefined"`
+    /// literal can trigger.
     pub fn pdict_put(&mut self, key: Term, value: Term) -> Term {
         for (k, v) in &mut self.pdict {
             if k.cmp_equiv_eq(&key) {
@@ -8796,6 +8852,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Returns the old value, or `undefined` if absent.
     ///
     /// OTP: `erts/emulator/beam/bif.c` `erase_1`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: builds the `undefined` atom via
+    /// [`erly_symbols::Atom::from_utf8`], which only fails on invalid UTF-8
+    /// or a name over 255 characters, neither of which the `"undefined"`
+    /// literal can trigger.
     pub fn pdict_erase(&mut self, key: &Term) -> Term {
         if let Some(pos) = self.pdict.iter().position(|(k, _)| k.cmp_equiv_eq(key)) {
             let (_, v) = self.pdict.remove(pos);
@@ -8923,6 +8986,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Normal interpreter BIF dispatch returns `Except(Exception)` directly to
     /// the dispatch arm and does not touch this field. This field is only used
     /// by the pool/JIT wrapper path and the trap-resume scheduler path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a pending exception is already recorded and has not yet
+    /// been drained by `Dispatcher::run()`. This is reachable through the
+    /// `BifProcess::set_exception` trait method any native BIF or
+    /// higher-order continuation can call: a caller that invokes it twice
+    /// for the same resume step (or before the dispatch loop has had a
+    /// chance to consume the first exception) trips the assert rather than
+    /// silently overwriting the earlier exception.
     pub fn set_exception(&mut self, exc: Exception) {
         assert!(
             self.exception.is_none(),
@@ -12688,6 +12761,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// and `docs/perf/experiments/jit-net-win.md`). Without `unsafe-jit` there is
     /// only the hook-free `run_slot::<false>`, so the interpreter build is
     /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`InterpError`] doubles as this trampoline's control-flow signal
+    /// channel, not only its error type; most variants are the scheduler's
+    /// normal way to learn the process stopped executing for a
+    /// non-completion reason, not a bug:
+    ///
+    /// - Scheduling / blocking signals the caller must act on:
+    ///   `WaitingForMessage`, `WaitingForTimeout`, `AwaitingMailbox`,
+    ///   `MailboxAwaitContinue`, `Yielded`, `DeferredMessageBuildYielded`,
+    ///   `Hibernate`, `HibernateInPlace`, `Trapped`, `ApplyFunRequested`,
+    ///   and `HaltCalled`.
+    /// - `Exception(exc)`: an Erlang exception propagated uncaught to the
+    ///   top of the call stack; becomes the process's exit reason.
+    /// - `ModuleNotLoaded` / `FunctionNotFound`: the target module or
+    ///   function is not resolvable (a real `undef` condition).
+    /// - `InstructionPointerOutOfRange`, `UnsupportedInstruction`,
+    ///   `InvalidLabel`, `GuardFailedNoBranch`, `RegisterOutOfBounds`: an
+    ///   interpreter or bytecode consistency bug, per
+    ///   `docs/stewardship/resilience.md`'s fail-fast-on-invariant
+    ///   discipline; see each variant's own doc for the specific
+    ///   precondition it guards.
     pub fn run(mut self) -> Result<Term, InterpError> {
         #[cfg(feature = "unsafe-jit")]
         {
@@ -29410,6 +29506,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 ///
 /// `proc_ctx` carries the process table for process-aware BIFs. Pass `None`
 /// when process BIFs are not needed.
+///
+/// # Errors
+///
+/// `Err(InterpError::Exception(exc))` when the function raises an
+/// uncaught exception. `preemptible = false` means reduction exhaustion
+/// cannot end the run early with `Yielded`, but a body that blocks on an
+/// empty mailbox (`WaitingForMessage` and siblings) or otherwise needs the
+/// scheduler still returns that signal variant: this convenience entry has
+/// no scheduler to hand it to, so callers that may execute `receive`
+/// should drive a [`Dispatcher<P>`] directly instead. The remaining
+/// [`InterpError`] variants signal an interpreter or bytecode consistency
+/// fault; see the enum's own docs, and [`Dispatcher::run`] for the full
+/// variant breakdown this shares.
 pub fn run(
     process: &mut Process,
     module: &DreamModule,
@@ -29438,6 +29547,13 @@ pub fn run(
 /// Process-aware BIFs are not available through this path (pass `None`
 /// for `proc_ctx`). Use [`Dispatcher::run`] with an explicit
 /// [`ProcessBifCtx`] when process BIFs are needed.
+///
+/// # Errors
+///
+/// `Err(InterpError::FunctionNotFound { name, arity })` when `module` has
+/// no `(function, args.len())` entry. Otherwise, forwards
+/// [`call_function_with_policy`]'s errors (see there): an uncaught
+/// `Exception`, or an interpreter/bytecode consistency fault.
 pub fn call_function(
     module: &DreamModule,
     function: AtomIndex,
@@ -29457,6 +29573,14 @@ pub fn call_function(
 /// applies into another loaded module cannot resolve it (a cross-module closure
 /// apply raises `undef`). Use [`call_function_with_modules`] when the body may
 /// reach beyond `module`.
+///
+/// # Errors
+///
+/// `Err(InterpError::FunctionNotFound { name, arity })` when `module` has
+/// no `(function, args.len())` entry. `Err(InterpError::Exception(exc))`
+/// when the function raises an uncaught exception (including `undef` from
+/// an unresolvable cross-module call or apply). Other [`InterpError`]
+/// variants signal an interpreter or bytecode consistency fault.
 pub fn call_function_with_policy<P: SchedulingPolicy>(
     module: &DreamModule,
     function: AtomIndex,
@@ -29481,6 +29605,12 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 /// than deep-cloning the whole module. The caller already holds the module
 /// alive, so sharing it pins nothing longer than it is pinned today.
 /// `LatencyPolicy`, mirroring [`call_function`].
+///
+/// # Errors
+///
+/// Same as [`call_function`]: `FunctionNotFound` when `module` has no
+/// matching `(function, args.len())` entry, `Exception` for an uncaught
+/// exception, or another [`InterpError`] variant for an interpreter fault.
 pub fn call_function_shared(
     module: Arc<DreamModule>,
     function: AtomIndex,
@@ -29496,6 +29626,13 @@ pub fn call_function_shared(
 /// running process, and the temporary interpreter process retains them. Its
 /// dispatcher can therefore reuse the table instead of deep-cloning the
 /// registry maps.
+///
+/// # Errors
+///
+/// Same as [`call_function_shared`]: `FunctionNotFound` when `module` has
+/// no matching `(function, args.len())` entry, `Exception` for an
+/// uncaught exception, or another [`InterpError`] variant for an
+/// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_bif_table(
     module: Arc<DreamModule>,
@@ -29518,6 +29655,13 @@ pub fn call_function_shared_with_bif_table(
 ///
 /// Defensive JIT fallback uses this so nested execution stays in the same
 /// invalidation domain as the generated code that requested the fallback.
+///
+/// # Errors
+///
+/// Same as [`call_function_shared`]: `FunctionNotFound` when `module` has
+/// no matching `(function, args.len())` entry, `Exception` for an
+/// uncaught exception, or another [`InterpError`] variant for an
+/// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_epoch(
     module: Arc<DreamModule>,
@@ -29542,6 +29686,13 @@ pub fn call_function_shared_with_epoch(
 /// Defensive JIT fallback uses this variant when an epoch-aware fallback creates
 /// a temporary interpreter process. The module, BIF table, and epoch remain in
 /// the same VM ownership domain as the compiled call that requested the fallback.
+///
+/// # Errors
+///
+/// Same as [`call_function_shared`]: `FunctionNotFound` when `module` has
+/// no matching `(function, args.len())` entry, `Exception` for an
+/// uncaught exception, or another [`InterpError`] variant for an
+/// interpreter fault.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_epoch_and_bif_table(
     module: Arc<DreamModule>,
@@ -29578,6 +29729,15 @@ pub fn call_function_shared_with_epoch_and_bif_table(
 /// `module_table` maps a module's name `AtomIndex` to its loaded
 /// [`DreamModule`]; it should include `module` itself so a same-module closure
 /// apply keeps resolving when a table is present.
+///
+/// # Errors
+///
+/// `Err(InterpError::FunctionNotFound { name, arity })` when `module` has
+/// no `(function, args.len())` entry. `Err(InterpError::Exception(exc))`
+/// when the function raises an uncaught exception, including `undef` for
+/// a cross-module apply/call that `module_table` still cannot resolve.
+/// Other [`InterpError`] variants signal an interpreter or bytecode
+/// consistency fault.
 pub fn call_function_with_modules<P: SchedulingPolicy>(
     module: &DreamModule,
     function: AtomIndex,

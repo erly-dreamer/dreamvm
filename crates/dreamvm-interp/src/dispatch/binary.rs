@@ -317,6 +317,24 @@ fn run_match_in_place<P: SchedulingPolicy>(
 /// interpreter. Only `bit_pos` is mutated on `ctx` (`base`/`bit_end` are
 /// invariant across a match), which is what makes the save/restore rollback
 /// exact.
+///
+/// # Errors
+///
+/// The `Result` return type matches `run_command`'s per-command shape, but
+/// no current `BsMatchCommand` variant's handler returns `Err`: every
+/// command distinguishes a genuine bit-syntax mismatch from an actual
+/// interpreter fault by returning `Ok(CommandOutcome::Fail)` (rolled back
+/// here) rather than propagating an error, and the remaining
+/// `BitExtractError` variants each command cannot produce are asserted
+/// `unreachable!` rather than mapped to `Err`.
+///
+/// # Panics
+///
+/// Never in practice: the rollback path calls
+/// [`BinaryMatchContext::set_bit_pos`] with `saved_pos`, a value this same
+/// context returned from `bit_pos()` moments earlier, so it can never
+/// exceed the context's own `bit_end`, the only condition
+/// `set_bit_pos` rejects.
 pub fn run_bs_match_commands(
     ctx: &mut BinaryMatchContext,
     commands: &[BsMatchCommand],
