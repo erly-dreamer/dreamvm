@@ -137,6 +137,8 @@ mod wcwidth_ffi;
 mod zlib_deflate_ffi;
 mod zlib_mod;
 
+#[doc(hidden)]
+pub use counters::counters_add_checked;
 pub use dispatch::{
     AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable,
     dispatch_append_op_direct,

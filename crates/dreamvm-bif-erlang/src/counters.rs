@@ -357,11 +357,30 @@ pub fn bif_counters_get(ref_term: Term, index: Term) -> Result<Term, Exception> 
 /// `erts_internal_counters_add_3` (`sum = incr + read; set(sum)`; 64-bit wrap).
 #[dreamvm_bif_macro::bif(module = "counters", name = "add", arity = 3, cost = 1)]
 pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
-    with_counters(&ref_term, |_backend, c| {
-        let idx = cell_index(&index, c.cells.len())?;
+    counters_add_checked(&ref_term, &index, &incr)
+}
+
+/// Apply the checked `counters:add/3` semantics to borrowed terms.
+///
+/// This is the shared semantic seam for native code that has already selected
+/// the exact `counters:add/3` definition. It deliberately accepts opaque
+/// [`Term`] references rather than exposing the counters resource layout. The
+/// helper performs the same ref, backend, resource, index, and increment
+/// validation as ordinary BIF dispatch, applies the atomic wrapping update,
+/// and returns the canonical `ok` term.
+///
+/// # Errors
+///
+/// Returns `error:badarg` when `ref_term` is not a valid counters ref, `index`
+/// is outside its one-based range, or `incr` is not in the signed-or-unsigned
+/// 64-bit increment domain accepted by OTP.
+#[doc(hidden)]
+pub fn counters_add_checked(ref_term: &Term, index: &Term, incr: &Term) -> Result<Term, Exception> {
+    with_counters(ref_term, |_backend, c| {
+        let idx = cell_index(index, c.cells.len())?;
         #[cfg(feature = "test-observability")]
         record_native_boundary_event(NativeBoundaryEvent::IndexValidation);
-        let delta = incr_arg(&incr)?;
+        let delta = incr_arg(incr)?;
         #[cfg(feature = "test-observability")]
         record_native_boundary_event(NativeBoundaryEvent::IncrementValidation);
         // fetch_add wraps on overflow (two's-complement), matching OTP's

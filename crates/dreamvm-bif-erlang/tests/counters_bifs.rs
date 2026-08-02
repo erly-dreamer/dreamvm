@@ -17,9 +17,13 @@
 //!   6> counters:info(counters:new(5,[write_concurrency])).
 //!         -> #{memory=>..,size=>5}
 
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::Class;
-use dreamvm_term::{ReprOwned, ReprView, Term};
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dreamvm_bif_erlang::{BifTable, counters_add_checked};
+use dreamvm_error::{Class, Exception};
+use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -380,6 +384,108 @@ fn u64_term(n: u64) -> Term {
 
 fn class_of(e: dreamvm_error::Exception) -> Class {
     e.class
+}
+
+fn assert_badarg(result: Result<Term, Exception>, context: &str) {
+    let err = result.unwrap_err();
+    assert_eq!(err, Exception::badarg_no_interner(), "{context}");
+}
+
+struct ForeignResource(AtomicBool);
+
+impl ErasedResource for ForeignResource {
+    fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn force_close(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[test]
+fn checked_add_rejects_every_opaque_ref_validation_boundary() {
+    let table = BifTable::new();
+    let counter = new_counter(&table, 1, nil());
+    let ReprView::Tuple(parts) = counter.view() else {
+        panic!("counter ref must be a tuple");
+    };
+    let resource = parts[1].clone();
+    let foreign = Term::resource(ResourceRef::from_erased(
+        Arc::new(ForeignResource(AtomicBool::new(false))),
+        "tests::ForeignResource",
+    ));
+
+    let malformed = [
+        atom_term("not_a_ref"),
+        Term::tuple(vec![atom_term("atomics")]),
+        Term::tuple(vec![atom_term("bogus"), resource.clone()]),
+        Term::tuple(vec![atom_term("atomics"), atom_term("not_a_resource")]),
+        Term::tuple(vec![atom_term("atomics"), foreign]),
+    ];
+    for (case, bad_ref) in malformed.iter().enumerate() {
+        assert_badarg(
+            counters_add_checked(bad_ref, &int(1), &int(1)),
+            &format!("malformed ref case {case} must return canonical badarg"),
+        );
+    }
+
+    assert_eq!(get(&table, &counter, 1), 0, "rejected refs cannot update");
+}
+
+#[test]
+fn checked_add_validates_index_and_increment_before_updating() {
+    let table = BifTable::new();
+    let counter = new_counter(&table, 2, nil());
+    let below_i64 = -(num_bigint::BigInt::from(1u8) << 63u32) - 1u8;
+    let above_u64 = num_bigint::BigInt::from(1u8) << 64u32;
+
+    for bad_index in [int(0), int(3), atom_term("not_an_index")] {
+        assert_badarg(
+            counters_add_checked(&counter, &bad_index, &int(1)),
+            "invalid index must return canonical badarg",
+        );
+    }
+    for bad_increment in [
+        atom_term("not_an_increment"),
+        Term::bigint_or_int(below_i64),
+        Term::bigint_or_int(above_u64),
+    ] {
+        assert_badarg(
+            counters_add_checked(&counter, &int(1), &bad_increment),
+            "invalid increment must return canonical badarg",
+        );
+    }
+
+    assert_eq!(get(&table, &counter, 1), 0, "rejected inputs cannot update");
+    assert_eq!(get(&table, &counter, 2), 0, "rejected inputs cannot update");
+}
+
+#[test]
+fn checked_add_returns_canonical_ok_across_signed_and_unsigned_edges() {
+    let table = BifTable::new();
+    let counter = new_counter(&table, 1, nil());
+    let two_pow_63 = num_bigint::BigInt::from(1u8) << 63u32;
+
+    assert_eq!(
+        counters_add_checked(&counter, &int(1), &int(i64::MIN)).unwrap(),
+        ok_atom()
+    );
+    assert_eq!(get(&table, &counter, 1), i64::MIN);
+    assert_eq!(
+        counters_add_checked(&counter, &int(1), &Term::bigint_or_int(two_pow_63),).unwrap(),
+        ok_atom()
+    );
+    assert_eq!(get(&table, &counter, 1), 0);
+    assert_eq!(
+        counters_add_checked(&counter, &int(1), &u64_term(u64::MAX)).unwrap(),
+        ok_atom()
+    );
+    assert_eq!(get(&table, &counter, 1), -1);
 }
 
 #[test]
