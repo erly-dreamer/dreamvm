@@ -225,6 +225,15 @@ root discovery, movement, or reclamation. Stopped caller-thread snapshots can
 be combined with `GcObservationSnapshot::merge_from`; the domain-owned merge
 uses saturating field-wise addition and retains no thread or term identity.
 
+All runtime collection entries execute while a scheduler owns the process
+heap: ordinary slot-boundary collection, hibernate collection, and taskless
+system-task collection. The non-distributed daemon therefore takes this
+thread-local snapshot on each stopped scheduler thread and can merge a complete
+runtime collection total. Async I/O producers do not own a `ProcessHeap` and do
+not contribute collection passes outside those snapshots. When a process
+migrates, later passes are attributed to its new scheduler thread; the merged
+total retains no process identity.
+
 `GcStats::elapsed` is the wall-clock time for the whole pass. The collector
 cores (`gc_minor_arena`, `gc_minor_refs`, `gc_major_arena`, `gc_major_refs`)
 leave it zero and each public entry point fills it, so every one of `gc_minor`,

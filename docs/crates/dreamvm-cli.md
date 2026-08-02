@@ -234,19 +234,32 @@ be polled during boot and must never move to another OS thread afterward.
 Tokio workers remain available for asynchronous I/O, signals, and shutdown
 coordination; they do not own scheduler state.
 
-The nondefault `test-observability` feature forwards scheduler and process
-counters into the assembled-host boundary. A `dreamvm build` executable
+The nondefault `test-observability` feature forwards scheduler, process,
+collection, and socket-list construction counters into the assembled-host
+boundary. A `dreamvm build` executable
 inherits this feature only when the build-command executable itself was
 compiled with it. On the non-distributed daemon path, each scheduler thread
 returns one stopped snapshot carrying fast-resume decisions, productive and
 empty slots, migration lifecycles, cross-home signals, message admissions,
-mailbox target states, and exact copy and detach work. The owner joins fresh
-and shim-created siblings before merging snapshots. The report retains each
-snapshot in scheduler-index order as well as the merged totals, so load
-distribution and cross-home work remain visible. If
+mailbox target states, exact copy and detach work, collection requests and
+movement, and the socket lists built on that scheduler thread. Collection and
+socket state is thread-local, so each scheduler takes it before returning; the
+owner cannot recover it after joining the thread. The owner joins fresh and
+shim-created siblings before merging snapshots. The report retains each
+snapshot in scheduler-index order as well as the merged totals, so load,
+movement, and cross-home work remain visible. If
 `DREAMVM_PERF_RUNTIME_JSON` names an absolute path, completed shutdown writes a
 deterministic `dreamvm-runtime-observation-v1` JSON report there. Missing
 scheduler snapshots, inconsistent accounting, and output failures fail loudly.
+
+The collection section covers runtime passes because process heaps are owned
+and collected on scheduler threads. The socket section is narrower: it covers
+passive TCP list receive and passive binary `{header, N}` construction through
+`dreamvm-bif-inet`. Active binary header construction runs on Tokio reader
+threads, and active TCP or UDP list delivery uses the uninstrumented builder in
+`dreamvm-resources`; neither appears in the packet. The report does not claim a
+whole-VM socket-list total until those producer and resource paths gain a
+separately owned observer.
 
 This observer deliberately excludes the configured distributed-daemon path.
 That path has different scheduler ownership and is not used by the assembled
@@ -726,8 +739,9 @@ The composition features are:
   needed to generate portable assembly projects;
 - `unsafe-arena` and `unsafe-jit`, which forward the measured runtime feature
   gates to their implementation crates;
-- `test-observability`, which forwards maintainer-only scheduler counters and
-  deterministic non-distributed daemon output;
+- `test-observability`, which forwards maintainer-only scheduler, process,
+  collection, and socket-builder counters plus deterministic non-distributed
+  daemon output;
 - `alloc-jemalloc` and `alloc-mimalloc`, which are mutually exclusive global
   allocator choices; and
 - `oom-hook`, an off-by-default hook that still requires Rust's unstable

@@ -492,7 +492,9 @@ invocations and input bytes, total list cells requested by the observed
 builders, and the list-prefix and proper-list branches of
 `binary_payload_with_header`. Use the explicit reset and take operations around
 a focused run; taking the counts also clears them so consecutive runs do not
-inherit earlier work.
+inherit earlier work. Stopped caller-thread snapshots combine through
+`SocketListConstructionCounts::merge_from`, which adds each field with
+saturation and retains no payload or thread identity.
 
 This observation measures requested construction only. It does not report
 whether cells survive or move during garbage collection, does not establish
@@ -500,6 +502,16 @@ which terms remain reachable, and does not retain term contents. The counters
 are local to the calling thread. Builds without `test-observability` contain
 neither their storage nor recording calls: the hot builders use separate,
 uninstrumented function bodies.
+
+The non-distributed daemon's stopped runtime packet takes this caller-thread
+state on every scheduler thread. It therefore covers passive TCP list receive,
+including buffered completion and `trap_io_build` resume, plus passive binary
+payloads that use `{header, N}`. It is not a whole-socket-path counter. Active
+binary header construction runs in the Tokio socket reader, whose thread-local
+state is not joined as a scheduler snapshot. Active TCP and UDP list delivery
+build through `dreamvm-resources::socket_delivery`, outside these builders and
+outside this counter. Those paths need a separately owned cross-thread observer
+before the packet may claim them.
 
 ## Verification
 

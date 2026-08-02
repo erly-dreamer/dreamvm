@@ -80,11 +80,40 @@ the daemon stops cleanly and the report contains one accounted snapshot for
 every scheduler. The deterministic packet joins fast-resume decisions,
 productive and empty slots, pull and push migration lifecycles, cross-home
 signals, message admissions, mailbox target states, and exact copy and detach
-operations. It retains merged totals and an ordered per-scheduler breakdown.
+operations. It also reports runtime collection movement and passive socket-list
+construction. It retains merged totals and an ordered per-scheduler breakdown.
 Supplying `DREAM_BIN` requires an executable already built with that feature.
 The distributed daemon is outside this observer slice. Counter recording
 perturbs the observed paths, so use this report for attribution and retain a
 separate feature-off run for headline throughput.
+
+The collection totals include scheduler-owned slot-boundary, hibernate, and
+taskless process passes. Socket-list totals cover the `dreamvm-bif-inet`
+builders reached by passive TCP receive and passive binary `{header, N}` only.
+They exclude active binary headers built on Tokio reader threads and active TCP
+or UDP lists built in `dreamvm-resources`.
+
+For a host-load-tolerant first look at passive list movement, use the existing
+`socket_recv_list` and `socket_recv_binary` definitions in
+`scripts/perf-subsystems.sh`. Their fixture is
+`crates/dreamvm-test-fixtures/sources/subsys_socket.erl`; both run at `+S 1`
+with the same framed passive receive workload. Run the observer-enabled DREAM
+binary directly in list/binary and binary/list order with a distinct absolute
+runtime JSON path for every process. The current subsystem script launches
+multiple correctness and hardware-counter processes, so one shared output path
+would be overwritten. Internal event counts tolerate unrelated host work;
+hardware instructions, cycles, and conclusions still require the quiet-host
+procedure above.
+
+At the retained size of 50 frames with 1,200,000 payload bytes each, list minus
+binary should report 50 additional charlist invocations, 60,000,000 input
+bytes, 60,000,000 list cells, and no binary-header list branch. Compare the
+collection movement delta as `(minor_promoted_words +
+major_evacuated_words) / (2 * list_cells_constructed)`: a byte charlist uses
+two BEAM words per cons cell, so a ratio above one means the spine moved more
+than once on average. Retain the raw request, escalation, pass, root-slot, kept,
+and dropped counters beside that derived diagnostic.
+
 The focused bit-match walk uses a same-process-shape zero-work control and
 requires internal evidence that each subject ran in the requested tier. Its
 instruction count is useful preliminary evidence under light concurrency, but

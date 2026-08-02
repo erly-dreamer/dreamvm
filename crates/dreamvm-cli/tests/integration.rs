@@ -3699,6 +3699,8 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
         assert!(scheduler["fast_resume"].is_object());
         assert!(scheduler["scheduler_work"].is_object());
         assert!(scheduler["message_path"].is_object());
+        assert!(scheduler["garbage_collection"].is_object());
+        assert!(scheduler["socket_list_construction"].is_object());
     }
     let fast_resume = &report["fast_resume"];
     let attempts = fast_resume["attempts"].as_u64().unwrap();
@@ -3732,6 +3734,27 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
             .unwrap()
             .len(),
         dreamvm_process::message_observation::MailboxTargetState::ALL.len()
+    );
+    let garbage_collection = &report["garbage_collection"];
+    assert_eq!(
+        garbage_collection["minor_requests"].as_u64().unwrap(),
+        garbage_collection["minor_passes"].as_u64().unwrap()
+            + garbage_collection["minor_escalations"].as_u64().unwrap()
+    );
+    assert_eq!(
+        garbage_collection["major_full_sweep_passes"]
+            .as_u64()
+            .unwrap(),
+        garbage_collection["major_requests"].as_u64().unwrap()
+            + garbage_collection["hibernate_requests"].as_u64().unwrap()
+            + garbage_collection["minor_escalations"].as_u64().unwrap()
+    );
+    let socket_lists = &report["socket_list_construction"];
+    assert!(
+        socket_lists["list_cells_constructed"].as_u64().unwrap()
+            >= socket_lists["bytes_to_charlist_input_bytes"]
+                .as_u64()
+                .unwrap()
     );
 }
 

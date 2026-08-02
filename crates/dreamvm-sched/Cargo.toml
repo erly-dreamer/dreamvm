@@ -45,10 +45,16 @@ fault-inject = [
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]
-# Compile scheduler-local fast-resume plus work/migration counters for focused
-# maintainer probes. The counters, recording statements, and public snapshot
-# APIs are all absent from ordinary builds.
-test-observability = ["beam", "dreamvm-process/test-observability"]
+# Compile scheduler-local fast-resume plus work/migration counters and forward
+# the process, GC, and socket-builder observers used by stopped runtime packets.
+# All counters, recording statements, and snapshot APIs are absent from
+# ordinary builds.
+test-observability = [
+    "beam",
+    "dreamvm-bif-inet/test-observability",
+    "dreamvm-gc/test-observability",
+    "dreamvm-process/test-observability",
+]
 # Forwards the arena collector through the scheduler stack. The feature is off
 # by default in this internal crate and enabled by the top-level facade. Without
 # it, the scheduler uses the safe snapshot collector behind the same API. See

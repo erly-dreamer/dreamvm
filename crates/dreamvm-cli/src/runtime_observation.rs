@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use dreamvm_bif_inet::{SocketListConstructionCounts, take_socket_list_construction_counts};
+use dreamvm_gc::{GcObservationSnapshot, take_gc_observation};
 use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
 use dreamvm_sched::Scheduler;
 use dreamvm_sched::fast_resume_observation::{FastResumeDeclineReason, FastResumeSnapshot};
@@ -17,15 +19,23 @@ pub(crate) struct StoppedRuntimeObservation {
     fast_resume: FastResumeSnapshot,
     scheduler_work: SchedulerWorkSnapshot,
     message_path: MessageSnapshot,
+    garbage_collection: GcObservationSnapshot,
+    socket_list_construction: SocketListConstructionCounts,
 }
 
 impl StoppedRuntimeObservation {
-    /// Capture every scheduler-owned observer after the drive loop stops.
+    /// Capture scheduler-owned and caller-thread observers after driving stops.
+    ///
+    /// The GC and socket-builder snapshots must be taken here, before this
+    /// scheduler OS thread exits. The daemon owner cannot read another thread's
+    /// storage after joining it.
     pub(crate) fn capture(scheduler: &Scheduler) -> Self {
         Self {
             fast_resume: scheduler.fast_resume_observation(),
             scheduler_work: scheduler.scheduler_work_observation(),
             message_path: scheduler.process_table().message_observation(),
+            garbage_collection: take_gc_observation(),
+            socket_list_construction: take_socket_list_construction_counts(),
         }
     }
 }
@@ -37,6 +47,8 @@ struct RuntimeObservationReport {
     fast_resume: FastResumeReport,
     scheduler_work: SchedulerWorkReport,
     message_path: MessagePathReport,
+    garbage_collection: GarbageCollectionReport,
+    socket_list_construction: SocketListConstructionReport,
     schedulers: Vec<SchedulerObservationReport>,
 }
 
@@ -46,6 +58,8 @@ struct SchedulerObservationReport {
     fast_resume: FastResumeReport,
     scheduler_work: SchedulerWorkReport,
     message_path: MessagePathReport,
+    garbage_collection: GarbageCollectionReport,
+    socket_list_construction: SocketListConstructionReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,6 +107,32 @@ struct MessagePathReport {
     payload_copy_operations: u64,
     token_label_copy_operations: u64,
     off_heap_detach_operations: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct GarbageCollectionReport {
+    minor_requests: u64,
+    major_requests: u64,
+    hibernate_requests: u64,
+    minor_escalations: u64,
+    minor_passes: u64,
+    major_full_sweep_passes: u64,
+    root_slots_presented: u64,
+    young_kept_words: u64,
+    young_dropped_words: u64,
+    old_kept_words: u64,
+    old_dropped_words: u64,
+    minor_promoted_words: u64,
+    major_evacuated_words: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SocketListConstructionReport {
+    bytes_to_charlist_invocations: u64,
+    bytes_to_charlist_input_bytes: u64,
+    list_cells_constructed: u64,
+    binary_payload_list_prefix_branches: u64,
+    binary_payload_proper_list_branches: u64,
 }
 
 fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
@@ -234,6 +274,73 @@ fn message_path_report(snapshot: MessageSnapshot) -> MessagePathReport {
     }
 }
 
+fn garbage_collection_report(snapshot: GcObservationSnapshot) -> GarbageCollectionReport {
+    assert_eq!(
+        snapshot.minor_requests,
+        snapshot
+            .minor_passes
+            .checked_add(snapshot.minor_escalations)
+            .expect("minor collection accounting overflow"),
+        "minor requests must equal minor passes plus escalations"
+    );
+    let requested_full_sweeps = snapshot
+        .major_requests
+        .checked_add(snapshot.hibernate_requests)
+        .and_then(|requests| requests.checked_add(snapshot.minor_escalations))
+        .expect("major collection accounting overflow");
+    assert_eq!(
+        snapshot.major_full_sweep_passes, requested_full_sweeps,
+        "major passes must equal major, hibernate, and escalated minor requests"
+    );
+    let kept_words = snapshot
+        .young_kept_words
+        .checked_add(snapshot.old_kept_words)
+        .expect("kept-word accounting overflow");
+    let moved_words = snapshot
+        .minor_promoted_words
+        .checked_add(snapshot.major_evacuated_words)
+        .expect("moved-word accounting overflow");
+    assert_eq!(
+        kept_words, moved_words,
+        "kept words must equal promotion plus full-sweep evacuation"
+    );
+    GarbageCollectionReport {
+        minor_requests: snapshot.minor_requests,
+        major_requests: snapshot.major_requests,
+        hibernate_requests: snapshot.hibernate_requests,
+        minor_escalations: snapshot.minor_escalations,
+        minor_passes: snapshot.minor_passes,
+        major_full_sweep_passes: snapshot.major_full_sweep_passes,
+        root_slots_presented: snapshot.root_slots_presented,
+        young_kept_words: snapshot.young_kept_words,
+        young_dropped_words: snapshot.young_dropped_words,
+        old_kept_words: snapshot.old_kept_words,
+        old_dropped_words: snapshot.old_dropped_words,
+        minor_promoted_words: snapshot.minor_promoted_words,
+        major_evacuated_words: snapshot.major_evacuated_words,
+    }
+}
+
+fn socket_list_construction_report(
+    snapshot: SocketListConstructionCounts,
+) -> SocketListConstructionReport {
+    assert!(
+        snapshot.list_cells_constructed >= snapshot.bytes_to_charlist_input_bytes,
+        "constructed list cells must cover every charlist input byte"
+    );
+    assert!(
+        snapshot.binary_payload_proper_list_branches <= snapshot.bytes_to_charlist_invocations,
+        "every binary proper-list branch must invoke the charlist builder"
+    );
+    SocketListConstructionReport {
+        bytes_to_charlist_invocations: snapshot.bytes_to_charlist_invocations,
+        bytes_to_charlist_input_bytes: snapshot.bytes_to_charlist_input_bytes,
+        list_cells_constructed: snapshot.list_cells_constructed,
+        binary_payload_list_prefix_branches: snapshot.binary_payload_list_prefix_branches,
+        binary_payload_proper_list_branches: snapshot.binary_payload_proper_list_branches,
+    }
+}
+
 fn report_from_snapshots(
     scheduler_count: usize,
     snapshots: &[StoppedRuntimeObservation],
@@ -247,10 +354,14 @@ fn report_from_snapshots(
     let mut fast_resume = FastResumeSnapshot::default();
     let mut scheduler_work = SchedulerWorkSnapshot::default();
     let mut message_path = MessageSnapshot::default();
+    let mut garbage_collection = GcObservationSnapshot::default();
+    let mut socket_list_construction = SocketListConstructionCounts::default();
     for snapshot in snapshots {
         fast_resume.merge_from(snapshot.fast_resume);
         scheduler_work.merge_from(snapshot.scheduler_work);
         message_path.merge_from(snapshot.message_path);
+        garbage_collection.merge_from(snapshot.garbage_collection);
+        socket_list_construction.merge_from(snapshot.socket_list_construction);
     }
 
     let schedulers = snapshots
@@ -261,6 +372,10 @@ fn report_from_snapshots(
             fast_resume: fast_resume_report(snapshot.fast_resume),
             scheduler_work: scheduler_work_report(snapshot.scheduler_work),
             message_path: message_path_report(snapshot.message_path),
+            garbage_collection: garbage_collection_report(snapshot.garbage_collection),
+            socket_list_construction: socket_list_construction_report(
+                snapshot.socket_list_construction,
+            ),
         })
         .collect();
 
@@ -270,6 +385,8 @@ fn report_from_snapshots(
         fast_resume: fast_resume_report(fast_resume),
         scheduler_work: scheduler_work_report(scheduler_work),
         message_path: message_path_report(message_path),
+        garbage_collection: garbage_collection_report(garbage_collection),
+        socket_list_construction: socket_list_construction_report(socket_list_construction),
         schedulers,
     }
 }
@@ -314,6 +431,8 @@ mod tests {
             fast_resume: FastResumeSnapshot::default(),
             scheduler_work: SchedulerWorkSnapshot::default(),
             message_path: MessageSnapshot::default(),
+            garbage_collection: GcObservationSnapshot::default(),
+            socket_list_construction: SocketListConstructionCounts::default(),
         }
     }
 
@@ -335,6 +454,16 @@ mod tests {
         assert_eq!(value["fast_resume"]["attempts"], 0);
         assert_eq!(value["scheduler_work"]["useful_process_slots"], 0);
         assert_eq!(value["message_path"]["local_delivery_attempts"], 0);
+        assert_eq!(value["garbage_collection"]["minor_requests"], 0);
+        assert_eq!(
+            value["socket_list_construction"]["list_cells_constructed"],
+            0
+        );
+        assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
+        assert_eq!(
+            schedulers[1]["socket_list_construction"]["list_cells_constructed"],
+            0
+        );
         assert_eq!(
             value["fast_resume"]["decline_reasons"]
                 .as_object()
@@ -348,6 +477,64 @@ mod tests {
                 .unwrap()
                 .len(),
             MailboxTargetState::ALL.len()
+        );
+    }
+
+    #[test]
+    fn merged_report_preserves_gc_and_socket_thread_breakdowns() {
+        let mut first = empty_snapshot();
+        first.garbage_collection = GcObservationSnapshot {
+            minor_requests: 1,
+            minor_passes: 1,
+            root_slots_presented: 3,
+            young_kept_words: 2,
+            minor_promoted_words: 2,
+            ..GcObservationSnapshot::default()
+        };
+        first.socket_list_construction = SocketListConstructionCounts {
+            bytes_to_charlist_invocations: 1,
+            bytes_to_charlist_input_bytes: 4,
+            list_cells_constructed: 4,
+            ..SocketListConstructionCounts::default()
+        };
+
+        let mut second = empty_snapshot();
+        second.garbage_collection = GcObservationSnapshot {
+            major_requests: 1,
+            major_full_sweep_passes: 1,
+            root_slots_presented: 5,
+            young_kept_words: 3,
+            old_kept_words: 4,
+            major_evacuated_words: 7,
+            ..GcObservationSnapshot::default()
+        };
+        second.socket_list_construction = SocketListConstructionCounts {
+            bytes_to_charlist_invocations: 2,
+            bytes_to_charlist_input_bytes: 10,
+            list_cells_constructed: 13,
+            binary_payload_list_prefix_branches: 1,
+            binary_payload_proper_list_branches: 1,
+        };
+
+        let value = serde_json::to_value(report_from_snapshots(2, &[first, second])).unwrap();
+        assert_eq!(value["garbage_collection"]["minor_requests"], 1);
+        assert_eq!(value["garbage_collection"]["major_requests"], 1);
+        assert_eq!(value["garbage_collection"]["root_slots_presented"], 8);
+        assert_eq!(
+            value["socket_list_construction"]["bytes_to_charlist_invocations"],
+            3
+        );
+        assert_eq!(
+            value["socket_list_construction"]["list_cells_constructed"],
+            17
+        );
+        assert_eq!(
+            value["schedulers"][0]["garbage_collection"]["minor_passes"],
+            1
+        );
+        assert_eq!(
+            value["schedulers"][1]["socket_list_construction"]["binary_payload_list_prefix_branches"],
+            1
         );
     }
 

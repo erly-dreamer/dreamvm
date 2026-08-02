@@ -719,7 +719,9 @@ shape is visible to BEAM code. Changes require the real-OTP differential
 oracles described by ADR 0016.
 
 The nondefault `dreamvm-sched/test-observability` feature adds two
-scheduler-local counter sets. Fast-resume counters record each inline
+scheduler-local counter sets and forwards the process, collection, and socket
+builder observers needed by the stopped runtime packet. Fast-resume counters
+record each inline
 same-process or switch-to-receiver gate, followed by one acceptance or its exact
 first decline reason. Reasons distinguish an idle registered socket from
 native-message, port-message, and other I/O work.
@@ -754,7 +756,9 @@ A runtime owner stops or joins every scheduler, takes each
 `Scheduler::take_scheduler_work_observation` snapshot, and merges sibling
 snapshots with the corresponding `merge_from` method. Reading live siblings is
 intentionally unsupported because the counters are plain scheduler-owned
-integers.
+integers. Caller-thread collection and socket-builder snapshots must likewise
+be taken inside each scheduler thread before it exits; joining the thread first
+cannot recover thread-local state.
 
 This contract covers the inline same-process and switch-to-receiver gates. It
 does not observe the type-erased `unsafe-jit` in-region probe. That raw-pointer

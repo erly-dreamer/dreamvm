@@ -24,6 +24,27 @@ pub struct SocketListConstructionCounts {
     pub binary_payload_proper_list_branches: u64,
 }
 
+impl SocketListConstructionCounts {
+    /// Merge another stopped caller thread's counts with saturation.
+    pub fn merge_from(&mut self, other: Self) {
+        self.bytes_to_charlist_invocations = self
+            .bytes_to_charlist_invocations
+            .saturating_add(other.bytes_to_charlist_invocations);
+        self.bytes_to_charlist_input_bytes = self
+            .bytes_to_charlist_input_bytes
+            .saturating_add(other.bytes_to_charlist_input_bytes);
+        self.list_cells_constructed = self
+            .list_cells_constructed
+            .saturating_add(other.list_cells_constructed);
+        self.binary_payload_list_prefix_branches = self
+            .binary_payload_list_prefix_branches
+            .saturating_add(other.binary_payload_list_prefix_branches);
+        self.binary_payload_proper_list_branches = self
+            .binary_payload_proper_list_branches
+            .saturating_add(other.binary_payload_proper_list_branches);
+    }
+}
+
 thread_local! {
     static SOCKET_LIST_CONSTRUCTION_COUNTS: Cell<SocketListConstructionCounts> =
         const { Cell::new(SocketListConstructionCounts {
@@ -90,4 +111,57 @@ pub fn reset_socket_list_construction_counts() {
 pub fn take_socket_list_construction_counts() -> SocketListConstructionCounts {
     SOCKET_LIST_CONSTRUCTION_COUNTS
         .with(|cell| cell.replace(SocketListConstructionCounts::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_caller_thread_counts_merge_fieldwise_and_saturate() {
+        let mut counts = SocketListConstructionCounts {
+            bytes_to_charlist_invocations: 1,
+            bytes_to_charlist_input_bytes: 2,
+            list_cells_constructed: 3,
+            binary_payload_list_prefix_branches: 4,
+            binary_payload_proper_list_branches: 5,
+        };
+        counts.merge_from(SocketListConstructionCounts {
+            bytes_to_charlist_invocations: 10,
+            bytes_to_charlist_input_bytes: 20,
+            list_cells_constructed: 30,
+            binary_payload_list_prefix_branches: 40,
+            binary_payload_proper_list_branches: 50,
+        });
+        assert_eq!(
+            counts,
+            SocketListConstructionCounts {
+                bytes_to_charlist_invocations: 11,
+                bytes_to_charlist_input_bytes: 22,
+                list_cells_constructed: 33,
+                binary_payload_list_prefix_branches: 44,
+                binary_payload_proper_list_branches: 55,
+            }
+        );
+
+        let mut saturated = SocketListConstructionCounts {
+            bytes_to_charlist_invocations: u64::MAX,
+            bytes_to_charlist_input_bytes: u64::MAX,
+            list_cells_constructed: u64::MAX,
+            binary_payload_list_prefix_branches: u64::MAX,
+            binary_payload_proper_list_branches: u64::MAX,
+        };
+        saturated.merge_from(counts);
+        assert!(
+            [
+                saturated.bytes_to_charlist_invocations,
+                saturated.bytes_to_charlist_input_bytes,
+                saturated.list_cells_constructed,
+                saturated.binary_payload_list_prefix_branches,
+                saturated.binary_payload_proper_list_branches,
+            ]
+            .into_iter()
+            .all(|count| count == u64::MAX)
+        );
+    }
 }
