@@ -31,7 +31,9 @@ The maintained entry points are:
 - `scripts/perf-spawn-rss.sh` for process memory;
 - `scripts/perf-cold-start.sh` for startup;
 - `scripts/perf-aot-generated.py` for the private generated-executable AOT
-  boundary; and
+  boundary;
+- `scripts/perf-aot-multivm.py` for generated AOT loading and JIT ownership
+  across several embedded VMs in one process; and
 - `scripts/perf-dist-throughput.sh` for distribution round trips.
 
 `just native-boundary-bench` measures codec and resident native-service calls
@@ -81,6 +83,10 @@ defines the matched static and live inspection method. The first
 uses it to reject a local compiler specialization and route the remaining cost
 to match-context and term ownership. AOT remains internal and unavailable as a
 supported user workflow.
+The [generated AOT multi-VM measurement](aot-multivm-measurement.md) separates
+an exact minimal-runtime tier ladder from observational OTP startup counters.
+It compares cloned and freshly constructed runtime bundles while each VM owns
+one real scheduler thread and JIT hook.
 The
 [Rustler performance-isolation audit](experiments/rustler-performance-isolation.md)
 maps compatibility-only work to its normal, dirty, resource, load, and ETF

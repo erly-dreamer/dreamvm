@@ -189,6 +189,12 @@ perf-throughput: _guard-cargo-target
 perf-aot-generated: _guard-cargo-target
     python3 scripts/perf-aot-generated.py
 
+# Measure generated AOT loading and JIT ownership across several embedded VMs.
+# The default is a smoke-sized N=1 matrix. Retained evidence must request its
+# VM populations and repetitions explicitly; see the runbook.
+perf-aot-multivm: _guard-cargo-target
+    python3 scripts/perf-aot-multivm.py
+
 # Provision the acceptance app's pinned language tools and source-backed build
 # tree. Release Tokenboard scenarios compile and embed the same locked project
 # through `dreamvm build`; VM-focused tests and `acceptance-test-dev` use this
