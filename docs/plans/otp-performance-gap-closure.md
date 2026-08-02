@@ -15,6 +15,13 @@ behavior remains mandatory. A candidate that changes exceptions, ordering,
 reductions, fairness, distribution output, or another OTP-visible result is a
 correctness regression regardless of its speed.
 
+The [runtime architecture plan](runtime-architecture-ceiling-removal.md) owns
+the structural prototype and migration program exposed by this attribution
+loop. This plan remains the authority for workload priority, physical-work
+attribution, integrated retention, and baseline updates. Representation-local
+work pauses when it would deepen a mechanism scheduled for a structural
+tournament.
+
 ## Outcome
 
 The first outcome is that no representative supported workload remains 10x or
@@ -96,6 +103,17 @@ that full-workload metric and the physical signal predicted by its hypothesis.
 Retired instructions are mandatory for candidates that claim to remove executed
 CPU work, but they are not a universal gate for scheduler contention, cache
 layout, I/O, or memory work.
+
+Architecture enablers are a separate change class. A neutral change may land
+when it establishes a demonstrably better invariant, safety property, API,
+deletion seam, or required input to an accepted migration step, has a named
+consumer, and introduces no material performance or process-density regression.
+It is documented as enablement rather than a performance win.
+
+Every representation, process, scheduler, mailbox, register, and native-cache
+packet includes decomposed memory and lightweight-process density. A throughput
+win that makes idle or lightly active processes materially heavier does not
+satisfy runtime acceptance.
 
 ## Evidence packet
 

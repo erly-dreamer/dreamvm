@@ -29,11 +29,16 @@ The current portfolio is:
 - [OTP performance gap closure](otp-performance-gap-closure.md): run the
   counter-first, self-expanding program that attributes and reduces the current
   emergency and Red performance gaps without weakening OTP behavior.
+- [Runtime architecture ceiling removal](runtime-architecture-ceiling-removal.md):
+  prototype and select the term, heap, process, scheduler, and native execution
+  contracts needed to remove structural ceilings while preserving process
+  density and Rust interop.
 
 The AOT arc is closed and stays private under its completed product decision.
-Further NIF-cost automation remains paused. Performance gap closure is the
-active implementation program and may use AOT as an inspection surface without
-reopening its product or startup boundary.
+Further NIF-cost automation remains paused. Performance gap closure remains the
+measurement and acceptance engine. Runtime architecture ceiling removal owns
+the structural prototype and migration program it exposed. Both may use AOT as
+an inspection surface without reopening its product or startup boundary.
 
 These plans are intentionally not release diaries. Completed implementation
 belongs in crate scopes and public documentation, durable decisions in ADRs,

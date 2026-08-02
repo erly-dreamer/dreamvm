@@ -97,6 +97,31 @@ before quiet-host baselines, and keeps AOT private as a deterministic
 inspection surface shared with JIT. See the
 [OTP performance gap closure plan](../plans/otp-performance-gap-closure.md).
 
+### Runtime architecture ceiling removal - active
+
+Counter attribution and cross-lane review show that several current runtime
+contracts are not credible performance endpoints: execution terms still own
+graphs, ordinary boxes remain separate allocations, detached messages use
+graph ownership, process residency is represented in several structures, and
+native execution remains a helper-heavy leaf tier with imprecise side exits and
+per-scheduler compilation.
+
+The replacement direction is clear, while physical layouts still need measured
+selection. DREAM will use copyable private execution words, owner-level heap
+and fragment storage, call-scoped GC-safe borrowed handles, stable process
+ingress, exclusive scheduler run leases, exact native statepoints, and
+separated text artifacts versus VM-generation bindings. Pointer versus offset
+terms, moving versus nonmoving collection, fragment placement, resident
+layout, register storage, baseline engine, native calls, maps, and code sharing
+remain prototype tournaments.
+
+Lightweight-process density is a first-class gate. Every relevant packet
+decomposes per-process memory and compares idle, sleeping, runnable, mailbox,
+link, monitor, and churn shapes with pinned OTP at increasing process counts.
+A neutral architecture enabler may land when it creates a demonstrably better
+invariant or required migration seam without a material regression. See the
+[runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md).
+
 ## Parallel obligations
 
 - Preserve the pinned-OTP compatibility bar. New standard-OTP-success/DREAM-
