@@ -91,7 +91,7 @@ fn run_add_loop(module: &Arc<DreamModule>, function: &AtomIndex, bifs: &BifTable
     result
 }
 
-fn expected_snapshot() -> NativeBoundarySnapshot {
+fn expected_interpreter_snapshot() -> NativeBoundarySnapshot {
     let count = ITERATIONS as u64;
     NativeBoundarySnapshot {
         static_entry_attempts: 0,
@@ -120,7 +120,7 @@ fn expected_snapshot() -> NativeBoundarySnapshot {
 }
 
 #[test]
-fn exact_counters_callsite_attributes_every_interpreter_phase_and_masks_mismatches() {
+fn exact_counters_callsite_retains_the_interpreter_control_and_masks_mismatches() {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
     let module = Arc::new(load_fixture(&atoms, &bifs));
@@ -136,7 +136,7 @@ fn exact_counters_callsite_attributes_every_interpreter_phase_and_masks_mismatch
         ))
         .expect("exact-site probe installs");
         run_add_loop(&module, &function, &bifs);
-        assert_eq!(probe.snapshot(), expected_snapshot());
+        assert_eq!(probe.snapshot(), expected_interpreter_snapshot());
     }
 
     {

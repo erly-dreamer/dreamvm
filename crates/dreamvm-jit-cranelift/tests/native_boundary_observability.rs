@@ -1,4 +1,4 @@
-//! Exact JIT-boundary attribution over a real dispatch-trampoline replay.
+//! Exact JIT-boundary attribution over a direct checked BIF lowering.
 
 #![cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
 
@@ -95,37 +95,30 @@ fn run_add_loop(module: Arc<DreamModule>, function: AtomIndex, bifs: Arc<BifTabl
     .expect("fresh JIT worker completes");
 }
 
-fn assert_exact_route(snapshot: NativeBoundarySnapshot) {
-    let count = ITERATIONS as u64;
+fn assert_direct_route(snapshot: NativeBoundarySnapshot) {
+    let interpreted = 8;
     assert_eq!(snapshot.static_entry_attempts, 0);
-    assert!(snapshot.dynamic_entry_attempts > 0);
-    assert!(snapshot.dynamic_entry_attempts < count);
-    assert_eq!(snapshot.native_completions, 0);
-    assert_eq!(
-        snapshot.native_deoptimizations,
-        snapshot.dynamic_entry_attempts
-    );
+    assert_eq!(snapshot.dynamic_entry_attempts, 1);
+    assert_eq!(snapshot.native_completions, 1);
+    assert_eq!(snapshot.native_deoptimizations, 0);
     assert_eq!(snapshot.native_resumes, 0);
-    assert_eq!(
-        snapshot.native_callsite_hits,
-        snapshot.native_deoptimizations
-    );
-    assert_eq!(snapshot.interpreter_callsite_hits, count);
-    assert_eq!(snapshot.bif_dispatches, count);
-    assert_eq!(snapshot.argument_materializations, count);
-    assert_eq!(snapshot.reduction_cost_evaluations, count);
-    assert_eq!(snapshot.reduction_precharges, count);
-    assert_eq!(snapshot.extra_reduction_drains, count);
-    assert_eq!(snapshot.tuple_validations, count);
-    assert_eq!(snapshot.backend_validations, count);
-    assert_eq!(snapshot.resource_term_validations, count);
-    assert_eq!(snapshot.resource_type_validations, count);
-    assert_eq!(snapshot.resource_downcasts, count);
-    assert_eq!(snapshot.index_validations, count);
-    assert_eq!(snapshot.increment_validations, count);
-    assert_eq!(snapshot.atomic_updates, count);
-    assert_eq!(snapshot.bif_ok_results, count);
-    assert_eq!(snapshot.interpreter_result_installs, count);
+    assert_eq!(snapshot.native_callsite_hits, 0);
+    assert_eq!(snapshot.interpreter_callsite_hits, interpreted);
+    assert_eq!(snapshot.bif_dispatches, interpreted);
+    assert_eq!(snapshot.argument_materializations, interpreted);
+    assert_eq!(snapshot.reduction_cost_evaluations, interpreted);
+    assert_eq!(snapshot.reduction_precharges, interpreted);
+    assert_eq!(snapshot.extra_reduction_drains, interpreted);
+    assert_eq!(snapshot.tuple_validations, interpreted);
+    assert_eq!(snapshot.backend_validations, interpreted);
+    assert_eq!(snapshot.resource_term_validations, interpreted);
+    assert_eq!(snapshot.resource_type_validations, interpreted);
+    assert_eq!(snapshot.resource_downcasts, interpreted);
+    assert_eq!(snapshot.index_validations, interpreted);
+    assert_eq!(snapshot.increment_validations, interpreted);
+    assert_eq!(snapshot.atomic_updates, interpreted);
+    assert_eq!(snapshot.bif_ok_results, interpreted);
+    assert_eq!(snapshot.interpreter_result_installs, interpreted);
 }
 
 fn definition_only_snapshot(route: NativeBoundarySnapshot) -> NativeBoundarySnapshot {
@@ -140,7 +133,7 @@ fn definition_only_snapshot(route: NativeBoundarySnapshot) -> NativeBoundarySnap
 }
 
 #[test]
-fn exact_counters_site_distinguishes_native_deopt_and_interpreter_replay() {
+fn exact_counters_site_distinguishes_direct_native_completion_from_warmup() {
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 
     let atoms = AtomTable::default();
@@ -159,15 +152,13 @@ fn exact_counters_site_distinguishes_native_deopt_and_interpreter_replay() {
         .expect("exact-site probe installs");
         run_add_loop(Arc::clone(&module), function.clone(), Arc::clone(&bifs));
         let snapshot = probe.snapshot();
-        assert_exact_route(snapshot);
+        assert_direct_route(snapshot);
         snapshot
     };
 
     {
-        // The interpreter marks a demoted local callsite in the module's
-        // runtime-only skip bitmap. Reload the same committed BEAM bytes so the
-        // next selector sees a fresh runtime generation with identical durable
-        // definition and source identities.
+        // Use a fresh runtime module so the next selector has independent
+        // warmup state with identical durable definition and source identities.
         let mismatch_module = Arc::new(load_fixture(&atoms, &bifs));
         let (mismatch_function, mismatch_definition, mismatch_callsite) =
             selected_site(&mismatch_module);

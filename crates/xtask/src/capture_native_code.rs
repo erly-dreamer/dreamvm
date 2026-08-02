@@ -30,10 +30,16 @@ pub(crate) fn cmd_capture_native_code(args: &[String]) -> Result<(), String> {
     println!("comparison-digest: {}", captured.comparison);
     println!("matched-route: {}", captured.proof.route.as_str());
     if let Some(call) = &captured.proof.external_call {
-        println!(
-            "external-call-site: beam-offset={} target={}:{}/{} lowered=dispatch-slot fallback=interpreter-trampoline bif-dispatch=static-table",
-            call.offset, call.module, call.function, call.arity,
-        );
+        match captured.proof.route {
+            MatchedDiagnosticRoute::SharedDefinition => println!(
+                "external-call-site: beam-offset={} target={}:{}/{} lowered=direct-checked-helper failure=pre-effect-deopt",
+                call.offset, call.module, call.function, call.arity,
+            ),
+            MatchedDiagnosticRoute::StaticRejectionLiveDefinition => println!(
+                "external-call-site: beam-offset={} target={}:{}/{} lowered=dispatch-slot fallback=interpreter-trampoline bif-dispatch=static-table",
+                call.offset, call.module, call.function, call.arity,
+            ),
+        }
     }
     let clif_label = match captured.proof.route {
         MatchedDiagnosticRoute::SharedDefinition => "canonical-clif-sha256",
@@ -823,7 +829,9 @@ impl AtomLowerer for TableLowerer<'_> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use dreamvm_jit_cranelift::{emit_static_module_artifact, static_bif_abi_fingerprint};
+    use dreamvm_jit_cranelift::{
+        emit_static_module_artifact, static_bif_abi_fingerprint, static_bif_callext_lowerings,
+    };
     use dreamvm_native_code::{
         Fingerprint, NativeDiagnosticProduct, RuntimeIdentity, helper_abi_fingerprint,
     };
@@ -1082,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn counters_callsite_exposes_static_rejection_and_live_trampoline_route() {
+    fn counters_callsite_captures_the_direct_static_and_live_entry() {
         let root = tempfile::tempdir().unwrap();
         let beam_path = root.path().join("subsys_counters.beam");
         fs::write(
@@ -1116,6 +1124,7 @@ mod tests {
             .iter()
             .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
             .unwrap();
+        let direct_before = static_bif_callext_lowerings();
         let result = capture_native_code(&CaptureOptions {
             beam: beam_path,
             runtime_manifest: manifest_path,
@@ -1125,9 +1134,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(
-            result.proof.route,
-            MatchedDiagnosticRoute::StaticRejectionLiveDefinition
+        assert_eq!(result.proof.route, MatchedDiagnosticRoute::SharedDefinition);
+        assert!(
+            static_bif_callext_lowerings() >= direct_before + 2,
+            "static and live producers must each select direct BIF lowering"
         );
         let call = result.proof.external_call.as_ref().unwrap();
         assert_eq!(
@@ -1136,36 +1146,26 @@ mod tests {
         );
         let static_record =
             NativeDiagnosticRecord::decode(&fs::read(&result.static_path).unwrap()).unwrap();
-        let NativeDiagnosticRecord::Rejection(rejection) = static_record else {
-            panic!("static counters capture must be a rejection");
+        let NativeDiagnosticRecord::Definition(static_definition) = static_record else {
+            panic!("static counters capture must be a definition");
         };
-        assert_eq!(rejection.phase, NativeRejectionPhase::Admission);
-        assert_eq!(rejection.reason, NativeRejectionReason::UnsupportedOpcode);
         assert_eq!(
-            rejection.source,
-            Some(NativeSourceLocation::BeamInstruction {
-                offset: call.offset
-            })
+            static_definition.definition.product(),
+            NativeDiagnosticProduct::StaticArtifact(result.comparison)
         );
-        assert!(rejection.detail.contains("counters:add/3"));
 
         let live_record =
             NativeDiagnosticRecord::decode(&fs::read(&result.live_path).unwrap()).unwrap();
-        let NativeDiagnosticRecord::Definition(live) = live_record else {
+        let NativeDiagnosticRecord::Definition(live_definition) = live_record else {
             panic!("live counters capture must be a definition");
         };
-        assert!(
-            live.evidence
-                .canonical_clif
-                .value()
-                .contains("call_indirect")
+        assert_eq!(
+            live_definition.definition.product(),
+            NativeDiagnosticProduct::LiveJit
         );
-        assert!(live.decisions.iter().any(|decision| matches!(
-            decision,
-            NativeSemanticDecision::Exit {
-                kind: NativeExitKind::Deopt,
-                ..
-            }
-        )));
+        assert_eq!(
+            static_definition.evidence.canonical_clif,
+            live_definition.evidence.canonical_clif
+        );
     }
 }
