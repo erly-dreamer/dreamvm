@@ -58,7 +58,7 @@
 //! current VM's socket registry on the reference's id words.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -328,6 +328,11 @@ struct SocketRegistryEntry {
 }
 
 enum SelectRegistrationState {
+    /// The operation is FIFO-queued behind the current requestor. Its
+    /// readiness watcher may run, but notification is withheld until promotion.
+    Waiting,
+    /// Readiness arrived while the operation was waiting for promotion.
+    WaitingReady(OffHeapTerm),
     Armed,
     NotificationQueued(OffHeapTerm),
     Cancelled,
@@ -344,6 +349,15 @@ struct SelectRegistration {
     inbox: Arc<NativeMessageInbox>,
     state: Mutex<SelectRegistrationState>,
     abort: Mutex<Option<AbortHandle>>,
+}
+
+/// OTP permits one active requestor for each socket operation class. Further
+/// requestors are FIFO-queued and may not touch the descriptor until the head
+/// completes, cancels, or exits.
+#[derive(Default)]
+struct OperationQueue {
+    current: Option<RefKey>,
+    waiting: VecDeque<RefKey>,
 }
 
 /// File state retained between the start and continuation calls of one public
@@ -378,16 +392,19 @@ struct Slot {
     counters: Mutex<SocketCounters>,
     /// Listener-accept readiness registrations keyed by their select handle.
     pending_accept: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    accept_queue: Mutex<OperationQueue>,
     /// Stream-connect writability registrations keyed by their select handle.
     pending_connect: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// Stream-receive readiness registrations keyed by their select handle.
     pending_recv: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    read_queue: Mutex<OperationQueue>,
     /// UDP `recvfrom` readiness registrations keyed by their select handle.
     pending_recvfrom: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// UDP `recvmsg` readiness registrations keyed by their select handle.
     pending_recvmsg: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// Stream and datagram send writability registrations by select handle.
     pending_send: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    write_queue: Mutex<OperationQueue>,
     /// Input descriptor retained while sendfile awaits writable readiness.
     active_sendfile: Mutex<Option<ActiveSendfile>>,
 }
@@ -411,11 +428,14 @@ impl Slot {
             bound: AtomicBool::new(false),
             counters: Mutex::new(SocketCounters::default()),
             pending_accept: Mutex::new(HashMap::new()),
+            accept_queue: Mutex::new(OperationQueue::default()),
             pending_connect: Mutex::new(HashMap::new()),
             pending_recv: Mutex::new(HashMap::new()),
+            read_queue: Mutex::new(OperationQueue::default()),
             pending_recvfrom: Mutex::new(HashMap::new()),
             pending_recvmsg: Mutex::new(HashMap::new()),
             pending_send: Mutex::new(HashMap::new()),
+            write_queue: Mutex::new(OperationQueue::default()),
             active_sendfile: Mutex::new(None),
         }
     }
@@ -602,6 +622,24 @@ impl PrimSocketRegistry {
         if owner.local_parts(&self.identity_domain).is_none() {
             return 0;
         }
+        // A process may issue socket operations without controlling the
+        // descriptor. OTP removes it from every operation queue on exit and
+        // promotes a surviving FIFO successor.
+        let live_slots: Vec<Arc<Slot>> = self
+            .slots
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for slot in &live_slots {
+            retire_owner_operation(&slot.accept_queue, &slot.pending_accept, owner);
+            retire_owner_operation(&slot.read_queue, &slot.pending_recv, owner);
+            retire_owner_operation(&slot.write_queue, &slot.pending_send, owner);
+            retire_owner_select(&slot.pending_connect, Some(owner));
+            retire_owner_select(&slot.pending_recvfrom, Some(owner));
+            retire_owner_select(&slot.pending_recvmsg, Some(owner));
+        }
         let victims: Vec<RefKey> = self
             .slots
             .lock()
@@ -612,35 +650,35 @@ impl PrimSocketRegistry {
         let mut closed = 0;
         for key in &victims {
             if let Some(slot) = self.remove(key) {
-                stop_all_select(
+                stop_queue_on_controller_exit(
+                    &slot.accept_queue,
                     &slot.pending_accept,
                     slot.registry.socket_ref.as_term(),
-                    false,
                 );
                 stop_all_select(
                     &slot.pending_connect,
                     slot.registry.socket_ref.as_term(),
-                    false,
+                    true,
                 );
-                stop_all_select(
+                stop_queue_on_controller_exit(
+                    &slot.read_queue,
                     &slot.pending_recv,
                     slot.registry.socket_ref.as_term(),
-                    false,
                 );
                 stop_all_select(
                     &slot.pending_recvfrom,
                     slot.registry.socket_ref.as_term(),
-                    false,
+                    true,
                 );
                 stop_all_select(
                     &slot.pending_recvmsg,
                     slot.registry.socket_ref.as_term(),
-                    false,
+                    true,
                 );
-                stop_all_select(
+                stop_queue_on_controller_exit(
+                    &slot.write_queue,
                     &slot.pending_send,
                     slot.registry.socket_ref.as_term(),
-                    false,
                 );
                 slot.active_sendfile
                     .lock()
@@ -707,6 +745,9 @@ fn cancel_select_registration(registration: &SelectRegistration) -> CancelSelect
             .lock()
             .expect("select registration poisoned");
         let result = match std::mem::replace(&mut *state, SelectRegistrationState::Cancelled) {
+            SelectRegistrationState::Waiting | SelectRegistrationState::WaitingReady(_) => {
+                CancelSelectResult::Ok
+            }
             SelectRegistrationState::Armed => CancelSelectResult::Ok,
             SelectRegistrationState::NotificationQueued(queued) => {
                 registration.inbox.remove_where(|message| {
@@ -749,12 +790,16 @@ fn install_select_abort(registration: &SelectRegistration, abort: AbortHandle) {
     }
 }
 
-fn new_select_registration(handle: &Term, owner: Pid) -> Arc<SelectRegistration> {
+fn new_select_registration(handle: &Term, owner: Pid, active: bool) -> Arc<SelectRegistration> {
     Arc::new(SelectRegistration {
         handle: OffHeapTerm::detach(handle),
         owner,
         inbox: native_message_inbox::current_or_fallback(),
-        state: Mutex::new(SelectRegistrationState::Armed),
+        state: Mutex::new(if active {
+            SelectRegistrationState::Armed
+        } else {
+            SelectRegistrationState::Waiting
+        }),
         abort: Mutex::new(None),
     })
 }
@@ -765,13 +810,139 @@ fn queue_select_notification(registration: &SelectRegistration, message: Term) {
         .state
         .lock()
         .expect("select registration poisoned");
-    if matches!(&*state, SelectRegistrationState::Armed) {
-        registration
-            .inbox
-            .push(registration.owner.clone(), detached.clone());
-        *state = SelectRegistrationState::NotificationQueued(detached);
-        socket_delivery::waker().wake();
+    match &*state {
+        SelectRegistrationState::Armed => {
+            registration
+                .inbox
+                .push(registration.owner.clone(), detached.clone());
+            *state = SelectRegistrationState::NotificationQueued(detached);
+            socket_delivery::waker().wake();
+        }
+        SelectRegistrationState::Waiting => {
+            *state = SelectRegistrationState::WaitingReady(detached);
+        }
+        _ => {}
     }
+}
+
+const MAX_OPERATION_WAITERS: usize = 65_536;
+
+enum QueueAdmission {
+    Active(Arc<SelectRegistration>),
+    Waiting(Arc<SelectRegistration>),
+    SystemLimit,
+}
+
+fn activate_select_registration(registration: &SelectRegistration) {
+    let mut state = registration
+        .state
+        .lock()
+        .expect("select registration poisoned");
+    match std::mem::replace(&mut *state, SelectRegistrationState::Armed) {
+        SelectRegistrationState::Waiting => {}
+        SelectRegistrationState::WaitingReady(message) => {
+            registration
+                .inbox
+                .push(registration.owner.clone(), message.clone());
+            *state = SelectRegistrationState::NotificationQueued(message);
+            socket_delivery::waker().wake();
+        }
+        other => *state = other,
+    }
+}
+
+fn promote_operation(
+    queue: &mut OperationQueue,
+    pending: &HashMap<RefKey, Arc<SelectRegistration>>,
+) {
+    queue.current = queue.waiting.pop_front();
+    if let Some(key) = queue.current
+        && let Some(registration) = pending.get(&key)
+    {
+        activate_select_registration(registration);
+    }
+}
+
+/// Reserve the operation class before touching the descriptor. A retry by the
+/// current process replaces its consumed select handle; another process joins
+/// the bounded FIFO and returns select without performing I/O.
+fn admit_operation(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    handle: &Term,
+    owner: Pid,
+) -> QueueAdmission {
+    let Some(key) = ref_key(handle) else {
+        return QueueAdmission::SystemLimit;
+    };
+    let mut queue = queue.lock().expect("operation queue poisoned");
+    let mut pending = pending.lock().expect("pending select poisoned");
+    if let Some(current) = queue.current {
+        if pending
+            .get(&current)
+            .is_some_and(|registration| registration.owner == owner)
+        {
+            if let Some(previous) = pending.remove(&current) {
+                cancel_select_registration(&previous);
+            }
+            let registration = new_select_registration(handle, owner, true);
+            pending.insert(key, Arc::clone(&registration));
+            queue.current = Some(key);
+            QueueAdmission::Active(registration)
+        } else {
+            // A process owns at most one request in a class. An early retry
+            // replaces its queued handle just as a current-owner retry does.
+            let replaced: Vec<RefKey> = queue
+                .waiting
+                .iter()
+                .filter_map(|key| {
+                    pending
+                        .get(key)
+                        .is_some_and(|registration| registration.owner == owner)
+                        .then_some(*key)
+                })
+                .collect();
+            queue.waiting.retain(|key| !replaced.contains(key));
+            for key in replaced {
+                if let Some(previous) = pending.remove(&key) {
+                    cancel_select_registration(&previous);
+                }
+            }
+            if queue.waiting.len() >= MAX_OPERATION_WAITERS {
+                return QueueAdmission::SystemLimit;
+            }
+            let registration = new_select_registration(handle, owner, false);
+            pending.insert(key, Arc::clone(&registration));
+            queue.waiting.push_back(key);
+            QueueAdmission::Waiting(registration)
+        }
+    } else {
+        let registration = new_select_registration(handle, owner, true);
+        pending.insert(key, Arc::clone(&registration));
+        queue.current = Some(key);
+        QueueAdmission::Active(registration)
+    }
+}
+
+fn complete_operation(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    owner: Option<&Pid>,
+) {
+    let Some(owner) = owner else { return };
+    let mut queue = queue.lock().expect("operation queue poisoned");
+    let mut pending = pending.lock().expect("pending select poisoned");
+    let Some(current) = queue.current else { return };
+    if pending
+        .get(&current)
+        .is_none_or(|registration| &registration.owner != owner)
+    {
+        return;
+    }
+    if let Some(registration) = pending.remove(&current) {
+        cancel_select_registration(&registration);
+    }
+    promote_operation(&mut queue, &pending);
 }
 
 /// Repeating an operation from the same process replaces its previous select
@@ -812,6 +983,91 @@ fn take_owned_select(
     }
 }
 
+fn take_owned_queued_select(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    key: &RefKey,
+    owner: Option<&Pid>,
+) -> Option<Arc<SelectRegistration>> {
+    let mut queue = queue.lock().expect("operation queue poisoned");
+    let mut pending = pending.lock().expect("pending select poisoned");
+    if pending
+        .get(key)
+        .is_none_or(|registration| owner != Some(&registration.owner))
+    {
+        return None;
+    }
+    let registration = pending.remove(key)?;
+    if queue.current == Some(*key) {
+        promote_operation(&mut queue, &pending);
+    } else {
+        queue.waiting.retain(|waiting| waiting != key);
+    }
+    Some(registration)
+}
+
+fn reset_operation_queue(queue: &Mutex<OperationQueue>) {
+    *queue.lock().expect("operation queue poisoned") = OperationQueue::default();
+}
+
+/// OTP's controller-down path silently retires the already-selected current
+/// operation while aborting queued followers with `closed`. An explicit
+/// `socket:close/1`, by contrast, aborts both current and queued registrations.
+fn stop_queue_on_controller_exit(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    socket_ref: &Term,
+) {
+    let current = queue.lock().expect("operation queue poisoned").current;
+    let registrations: Vec<(RefKey, Arc<SelectRegistration>)> = pending
+        .lock()
+        .expect("pending select poisoned")
+        .drain()
+        .collect();
+    reset_operation_queue(queue);
+    for (key, registration) in registrations {
+        let result = cancel_select_registration(&registration);
+        if Some(key) != current && result != CancelSelectResult::NotFound {
+            let message = socket_async_msg(
+                socket_ref,
+                "abort",
+                Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
+            );
+            registration
+                .inbox
+                .push(registration.owner.clone(), OffHeapTerm::detach(&message));
+            socket_delivery::waker().wake();
+        }
+    }
+}
+
+fn retire_owner_operation(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    owner: &Pid,
+) {
+    let mut queue = queue.lock().expect("operation queue poisoned");
+    let mut pending = pending.lock().expect("pending select poisoned");
+    let keys: Vec<RefKey> = pending
+        .iter()
+        .filter_map(|(key, registration)| (registration.owner == *owner).then_some(*key))
+        .collect();
+    let removed_current = queue.current.is_some_and(|current| keys.contains(&current));
+    queue.waiting.retain(|key| !keys.contains(key));
+    let registrations: Vec<_> = keys
+        .into_iter()
+        .filter_map(|key| pending.remove(&key))
+        .collect();
+    if removed_current {
+        promote_operation(&mut queue, &pending);
+    }
+    drop(pending);
+    drop(queue);
+    for registration in registrations {
+        cancel_select_registration(&registration);
+    }
+}
+
 fn stop_all_select(
     pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     socket_ref: &Term,
@@ -845,7 +1101,7 @@ fn insert_select_registration(
     owner: Pid,
 ) -> Option<Arc<SelectRegistration>> {
     let key = ref_key(handle)?;
-    let registration = new_select_registration(handle, owner);
+    let registration = new_select_registration(handle, owner, true);
     if let Some(previous) = pending
         .lock()
         .expect("pending select poisoned")
@@ -856,17 +1112,13 @@ fn insert_select_registration(
     Some(registration)
 }
 
-fn arm_accept_ready(
-    slot: &Arc<Slot>,
+fn arm_queued_accept_ready(
     socket_ref: &Term,
     handle: &Term,
-    owner: Pid,
+    registration: Arc<SelectRegistration>,
     listener: Arc<TcpListener>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let Some(registration) = insert_select_registration(&slot.pending_accept, handle, owner) else {
         return;
     };
     // Tokio's listener API combines readiness and `accept(2)`. A duplicated
@@ -997,20 +1249,14 @@ fn arm_connect_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
-fn arm_recv_ready(
-    slot: &Arc<Slot>,
+fn arm_queued_recv_ready(
     socket_ref: &Term,
-    handle: &Term,
-    owner: Pid,
+    registration: Arc<SelectRegistration>,
     rd: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let Some(registration) = insert_select_registration(&slot.pending_recv, handle, owner) else {
-        return;
-    };
-
     let socket_ref = OffHeapTerm::detach(socket_ref);
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
@@ -1038,20 +1284,14 @@ fn arm_recv_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
-fn arm_send_ready(
-    slot: &Arc<Slot>,
+fn arm_queued_send_ready(
     socket_ref: &Term,
-    handle: &Term,
-    owner: Pid,
+    registration: Arc<SelectRegistration>,
     wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let Some(registration) = insert_select_registration(&slot.pending_send, handle, owner) else {
-        return;
-    };
-
     let socket_ref = OffHeapTerm::detach(socket_ref);
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
@@ -1077,6 +1317,22 @@ fn arm_send_ready(
         queue_select_notification(&registration_task, message);
     });
     install_select_abort(&registration, task.abort_handle());
+}
+
+/// Unqueued writability registration retained for sendfile continuations,
+/// which have their own single-owner state and are intentionally outside the
+/// ordinary writer FIFO.
+fn arm_send_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+) {
+    let Some(registration) = insert_select_registration(&slot.pending_send, handle, owner) else {
+        return;
+    };
+    arm_queued_send_ready(socket_ref, registration, wr);
 }
 
 fn arm_sendto_ready(
@@ -1779,7 +2035,21 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
     let registry_inbox = Arc::clone(&slot.registry.registry_inbox);
     let owner = async_bif::owning_pid_attribution();
-    retire_owner_select(&slot.pending_accept, owner.as_ref());
+    let admission = match (owner.clone(), select_handle(&accref)) {
+        (Some(owner), Some(handle)) => {
+            match admit_operation(&slot.accept_queue, &slot.pending_accept, &handle, owner) {
+                QueueAdmission::Waiting(registration) => {
+                    arm_queued_accept_ready(&lref, &handle, registration, listener);
+                    return Ok(NativeOutcome::Return(atom("select")));
+                }
+                QueueAdmission::SystemLimit => {
+                    return Ok(NativeOutcome::Return(err_atom("system_limit")));
+                }
+                QueueAdmission::Active(registration) => Some((handle, registration)),
+            }
+        }
+        _ => None,
+    };
     let registry =
         current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
     slot.counters
@@ -1790,6 +2060,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     // the caller so cancellation cannot dequeue or orphan a connection.
     match try_accept_now(&listener) {
         AcceptNow::Ready(stream) => {
+            complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -1799,7 +2070,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                 &registry_inbox,
                 stream,
                 domain,
-                owner,
+                owner.clone(),
                 use_registry,
             );
             let result = ok_tuple(accepted);
@@ -1811,6 +2082,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
             }
         }
         AcceptNow::Error(e) => {
+            complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -1822,10 +2094,8 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                 .lock()
                 .expect("socket counters poisoned")
                 .acc_waits += 1;
-            if let Some(owner) = owner
-                && let Some(handle) = select_handle(&accref)
-            {
-                arm_accept_ready(&slot, &lref, &handle, owner, listener);
+            if let Some((handle, registration)) = admission {
+                arm_queued_accept_ready(&lref, &handle, registration, listener);
             }
             Ok(NativeOutcome::Return(atom("select")))
         }
@@ -2053,12 +2323,28 @@ pub fn bif_ps_send_4(
         return Err(Exception::badarg());
     };
     let owner = async_bif::owning_pid_attribution();
-    retire_owner_select(&slot.pending_send, owner.as_ref());
     // `prim_socket.erl` uses the encoded flag integer as opaque continuation
     // data. Preserve it on retries; the supported empty-flag path encodes to 0.
     let continuation = match flags_or_cont.view() {
         ReprView::Int(_) => flags_or_cont,
         _ => Term::from(0i64),
+    };
+    let admission = match owner.clone() {
+        Some(owner) => match admit_operation(&slot.write_queue, &slot.pending_send, &handle, owner)
+        {
+            QueueAdmission::Waiting(registration) => {
+                arm_queued_send_ready(&sref, registration, wr);
+                return Ok(NativeOutcome::Return(Term::tuple(vec![
+                    atom("select"),
+                    continuation,
+                ])));
+            }
+            QueueAdmission::SystemLimit => {
+                return Ok(NativeOutcome::Return(err_atom("system_limit")));
+            }
+            QueueAdmission::Active(registration) => Some(registration),
+        },
+        None => None,
     };
     slot.counters
         .lock()
@@ -2066,6 +2352,7 @@ pub fn bif_ps_send_4(
         .write_tries += 1;
     match try_write_now(&wr, &data) {
         WriteNow::Complete(written) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -2077,8 +2364,8 @@ pub fn bif_ps_send_4(
                 .lock()
                 .expect("socket counters poisoned")
                 .write_byte += written as u64;
-            if let Some(owner) = owner {
-                arm_send_ready(&slot, &sref, &handle, owner, Arc::clone(&wr));
+            if let Some(registration) = admission {
+                arm_queued_send_ready(&sref, registration, Arc::clone(&wr));
             }
             Ok(NativeOutcome::Return(Term::tuple(vec![
                 atom("select"),
@@ -2087,8 +2374,8 @@ pub fn bif_ps_send_4(
             ])))
         }
         WriteNow::WouldBlock => {
-            if let Some(owner) = owner {
-                arm_send_ready(&slot, &sref, &handle, owner, wr);
+            if let Some(registration) = admission {
+                arm_queued_send_ready(&sref, registration, wr);
             }
             Ok(NativeOutcome::Return(Term::tuple(vec![
                 atom("select"),
@@ -2096,6 +2383,7 @@ pub fn bif_ps_send_4(
             ])))
         }
         WriteNow::Error(error) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -2167,13 +2455,28 @@ pub fn bif_ps_recv_4(
         _ => 0,
     };
     let owner = async_bif::owning_pid_attribution();
-    retire_owner_select(&slot.pending_recv, owner.as_ref());
+    let admission = match (owner.clone(), select_handle(&recvref)) {
+        (Some(owner), Some(handle)) => {
+            match admit_operation(&slot.read_queue, &slot.pending_recv, &handle, owner) {
+                QueueAdmission::Waiting(registration) => {
+                    arm_queued_recv_ready(&sref, registration, rd);
+                    return Ok(NativeOutcome::Return(atom("select")));
+                }
+                QueueAdmission::SystemLimit => {
+                    return Ok(NativeOutcome::Return(err_atom("system_limit")));
+                }
+                QueueAdmission::Active(registration) => Some(registration),
+            }
+        }
+        _ => None,
+    };
     slot.counters
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
     match try_read_now(&rd, want) {
         ReadNow::Data(bytes) => {
+            complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -2181,6 +2484,7 @@ pub fn bif_ps_recv_4(
             Ok(NativeOutcome::Return(ok_tuple(Term::binary(bytes))))
         }
         ReadNow::Eof(partial) => {
+            complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -2188,6 +2492,7 @@ pub fn bif_ps_recv_4(
             Ok(NativeOutcome::Return(recv_terminal("closed", partial)))
         }
         ReadNow::Error(reason, partial) => {
+            complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -2196,13 +2501,13 @@ pub fn bif_ps_recv_4(
         }
         ReadNow::WouldBlock(partial) => match select_handle(&recvref) {
             // Async/select mode: arm readiness, return `select` / `{select, Bin}`.
-            Some(handle) => {
+            Some(_handle) => {
                 slot.counters
                     .lock()
                     .expect("socket counters poisoned")
                     .read_waits += 1;
-                if let Some(owner) = owner {
-                    arm_recv_ready(&slot, &sref, &handle, owner, rd);
+                if let Some(registration) = admission {
+                    arm_queued_recv_ready(&sref, registration, rd);
                 }
                 Ok(NativeOutcome::Return(select_or_partial("select", partial)))
             }
@@ -3380,11 +3685,14 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         && let Some(slot) = registry.remove(&key)
     {
         stop_all_select(&slot.pending_accept, &sref, true);
+        reset_operation_queue(&slot.accept_queue);
         stop_all_select(&slot.pending_connect, &sref, true);
         stop_all_select(&slot.pending_recv, &sref, true);
+        reset_operation_queue(&slot.read_queue);
         stop_all_select(&slot.pending_recvfrom, &sref, true);
         stop_all_select(&slot.pending_recvmsg, &sref, true);
         stop_all_select(&slot.pending_send, &sref, true);
+        reset_operation_queue(&slot.write_queue);
         slot.active_sendfile
             .lock()
             .expect("active sendfile poisoned")
@@ -3960,6 +4268,21 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
         .lock()
         .expect("socket counters poisoned")
         .clone();
+    let num_readers = slot
+        .pending_recv
+        .lock()
+        .expect("pending select poisoned")
+        .len() as i64;
+    let num_writers = slot
+        .pending_send
+        .lock()
+        .expect("pending select poisoned")
+        .len() as i64;
+    let num_acceptors = slot
+        .pending_accept
+        .lock()
+        .expect("pending select poisoned")
+        .len() as i64;
 
     Ok(Term::map_from_pairs(vec![
         (
@@ -3982,9 +4305,9 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
         (atom("wstates"), wstates),
         (atom("ctype"), atom("normal")),
         (atom("counters"), counters_info_term(&counters)),
-        (atom("num_readers"), Term::from(0i64)),
-        (atom("num_writers"), Term::from(0i64)),
-        (atom("num_acceptors"), Term::from(0i64)),
+        (atom("num_readers"), Term::from(num_readers)),
+        (atom("num_writers"), Term::from(num_writers)),
+        (atom("num_acceptors"), Term::from(num_acceptors)),
     ]))
 }
 
@@ -4741,14 +5064,23 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     };
     let owner = async_bif::owning_pid_attribution();
     let registration = match operation {
-        Some("accept") => take_owned_select(&slot.pending_accept, &key, owner.as_ref()),
+        Some("accept") => take_owned_queued_select(
+            &slot.accept_queue,
+            &slot.pending_accept,
+            &key,
+            owner.as_ref(),
+        ),
         Some("connect") => take_owned_select(&slot.pending_connect, &key, owner.as_ref()),
-        Some("recv") => take_owned_select(&slot.pending_recv, &key, owner.as_ref()),
+        Some("recv") => {
+            take_owned_queued_select(&slot.read_queue, &slot.pending_recv, &key, owner.as_ref())
+        }
         Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
         Some("recvmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
         // `recvmmsg` shares `recvmsg`'s readability registration.
         Some("recvmmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
-        Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
+        Some("send") => {
+            take_owned_queued_select(&slot.write_queue, &slot.pending_send, &key, owner.as_ref())
+        }
         Some("sendfile") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendmsg") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendto") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
@@ -5467,6 +5799,48 @@ mod tests {
         let high = term_for(1_u64 << 32);
         assert_ne!(ref_key(&low), ref_key(&high));
         assert_eq!(ref_key(&high), Some([0, 0, 1]));
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn operation_queue_withholds_ready_successor_until_fifo_promotion() {
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let inbox = Arc::new(NativeMessageInbox::new());
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        let owner1 = test_pid(&registry, 70);
+        let owner2 = test_pid(&registry, 71);
+        let (handle1, _) = mint_ref();
+        let (handle2, _) = mint_ref();
+        let queue = Mutex::new(OperationQueue::default());
+        let pending = Mutex::new(HashMap::new());
+
+        assert!(matches!(
+            admit_operation(&queue, &pending, &handle1, owner1.clone()),
+            QueueAdmission::Active(_)
+        ));
+        let second = match admit_operation(&queue, &pending, &handle2, owner2.clone()) {
+            QueueAdmission::Waiting(registration) => registration,
+            _ => panic!("second requestor must join the FIFO"),
+        };
+        queue_select_notification(&second, atom("second-ready"));
+        assert!(
+            inbox.drain().is_empty(),
+            "queued readiness escaped before head promotion"
+        );
+
+        complete_operation(&queue, &pending, Some(&owner1));
+        let messages = inbox.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to, owner2);
+        assert_eq!(messages[0].msg.as_term(), &atom("second-ready"));
+
+        retire_owner_operation(&queue, &pending, &owner2);
+        assert!(pending.lock().expect("pending queue").is_empty());
+        assert!(queue.lock().expect("operation queue").current.is_none());
+        native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
     }
 
@@ -6505,7 +6879,7 @@ mod tests {
         native_message_inbox::set_current_inbox(inbox);
         let owner = test_pid(&registry, 52);
         let (handle, _) = mint_ref();
-        let registration = new_select_registration(&handle, owner);
+        let registration = new_select_registration(&handle, owner, true);
         let task = runtime.spawn(std::future::pending::<()>());
 
         assert_eq!(

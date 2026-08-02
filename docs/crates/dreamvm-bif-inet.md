@@ -285,6 +285,13 @@ caller retries. Connect readiness leaves result verification to the caller's
 and `recvfrom` registrations can be canceled without leaving a select
 notification for the caller, while closing the socket sends the standard
 `{Handle, closed}` abort. Owner exit retires the same readiness tasks silently.
+Stream readers, stream writers, and listener acceptors use OTP's one-current
+plus FIFO-waiters discipline. A queued operation cannot touch the descriptor or
+deliver an already-observed readiness edge until the head completes, cancels,
+or exits; promotion then wakes exactly one successor. Each class is bounded at
+65,536 waiters and rejects further admission with `system_limit`. `socket:info/1`
+counts the current operation plus its waiters, and close aborts every retained
+handle without leaking registrations.
 DREAM's Unix host produces select notifications; completion notifications are
 the Windows IOCP contract and are not produced.
 
@@ -387,9 +394,9 @@ claims that the behavior is permanently out of scope.
   its owner). This is an *additive difference*: a pure-BEAM program observes the
   same `info/1` map, and only the internal retention duration differs. A hard cap
   on retained-closed snapshots is a possible follow-on if a long-lived process
-  that closes very many sockets is ever shown to matter. Async waiter counts,
-  selected-state flags, and failure/partial-I/O counter details are not yet
-  claimed to match under concurrent operations.
+  that closes very many sockets is ever shown to matter. Selected-state flags
+  and failure/partial-I/O counter details are not yet claimed to match under
+  concurrent operations.
 - `prim_socket:open/4` validates the requested protocol through the host socket
   call, including named, numeric, and default protocols. Its option map is
   partially applied: `use_registry` selects registry participation and is
@@ -430,10 +437,6 @@ claims that the behavior is permanently out of scope.
   `router_alert`, and the extension-header options).
 - Message flags are not yet advertised, and non-empty flag lists are not
   guaranteed to affect the host send.
-- OTP serializes concurrent operations of the same class and queues other
-  calling processes behind the current reader, writer, or acceptor. DREAM does
-  not yet model those per-socket operation queues; concurrent readers can all
-  receive readiness notifications and race when they retry.
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some

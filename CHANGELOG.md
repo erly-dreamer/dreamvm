@@ -11,6 +11,14 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/02-roadmap.md`.
 
+Modern TCP sockets now serialize concurrent stream readers, stream writers,
+and listener acceptors with OTP's one-current plus bounded FIFO queues. Head
+completion, cancellation, and process exit promote exactly one successor;
+close aborts all waiters, live waiter counts are accurate, and forced
+backpressure no longer lets concurrent writes interleave. A real-BEAM
+differential locks the public ordering, cancellation, exit, close, count, and
+no-leak behavior against pinned OTP 29.0.1.
+
 Named embedded nodes now support multiple scheduler workers. Distribution keeps
 peer ownership on one coordinator while routing worker operations, lifecycle
 events, and migration-aware completions across the scheduler set.
