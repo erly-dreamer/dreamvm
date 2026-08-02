@@ -2,13 +2,15 @@
 
 This run attributes the maintained `counters:add/3` gap to DREAM's current
 interpreter dispatch and term boundary. It opens Gate C-1 for one direct native
-lowering candidate only. The companion OTP Ready campaign identifies which
-dynamically emitted definitions are also statically bindable and selects an
-exact boot-closure loader AOT experiment for Gate 2.
+lowering candidate only. The companion OTP Ready campaign separates artifact
+emission and admission from runtime binding. It closes Gate 2 for a
+loader-integrated OTP AOT experiment on current evidence: the only selected
+binder-supported role accounts for 1.10% of observed dynamic native
+completions, and no OTP artifact is linked.
 
 Neither result is an implementation retain decision. The counter profiles use
-a feature-off binary, and the Ready reports are activation evidence rather
-than timing evidence.
+a feature-off binary, the Ready reports are activation evidence rather than
+timing evidence, and artifact admission is not runtime binding.
 
 ## Provenance
 
@@ -214,11 +216,13 @@ python3 scripts/perf-aot-multivm.py \
 
 Reuse rows add `--reuse-generated --skip-cli-build`. All reports carry the
 same global Ready counters: 9 cache insertions, 636 dynamic native
-completions, zero static attempts, and zero static completions. Static counts
-are zero because this is the dynamic fallback subject, not because no static
-definition is bindable.
+completions, zero static attempts, and zero static completions. The fallback
+reports use a dynamic subject and therefore do not test static binding. The
+matched linked subject also records zero static attempts and completions for
+the exact `get_env_key/3` Entry selector; its single linked artifact is the
+application artifact, not an OTP closure artifact.
 
-| Report | Exact definition | Role | Static projection | Dynamic attempts | Completes | Deopts |
+| Report | Exact definition | Role | Artifact projection | Dynamic attempts | Completes | Deopts |
 | --- | --- | --- | --- | ---: | ---: | ---: |
 | basename | `filename:basename/4`, label 57 | entry | rejected | 16 | 0 | 16 |
 | maybe-remove-dirsep | `filename:maybe_remove_dirsep/2`, label 173 | entry | rejected | 16 | 0 | 16 |
@@ -230,21 +234,29 @@ definition is bindable.
 | get-opt | `application_controller:get_opt/3`, label 482 | entry | rejected | 6 | 0 | 6 |
 | get-env-key | `application_controller:get_env_key/3`, label 525 | entry | admitted | 7 | 7 | 0 |
 
-The two admitted rows split Ready activation 629 versus 7. Their 636 native
-completions exactly equal the global Ready completion counter. The other seven
-definitions were dynamically emitted and cached, but every observed attempt
-deoptimized and their static projections reject an unsupported external call.
+The two artifact-admitted rows split dynamic Ready activation 629 versus 7.
+Their 636 native completions exactly equal the global Ready completion counter.
+At the current static-catalog boundary, however, `bind_entry` accepts only
+Entry and FusedEntry roots. `get_env_key/3` is the only selected
+binder-supported role and owns 7 of 636 completions (1.10%).
+`discard_after_hyphen/1` owns the other 629 (98.90%), but its FusedCall role
+returns `UnsupportedRole` from the current binder. The other seven definitions
+were dynamically emitted and cached, but every observed attempt deoptimized
+and their artifact projections reject an unsupported external call.
 
-This is the emitted versus bindable distinction:
+The evidence distinguishes four states:
 
 - a JIT diagnostic or perf-map symbol proves that a compiler emitted code;
 - a dynamic completion proves that code finished natively for that attempt;
-- static admission proves that an exact artifact can carry a definition; and
-- only admission plus loader binding can make that definition retained AOT.
+- artifact admission proves that the static artifact compiler can carry a
+  definition, not that the loader can bind it; and
+- retained AOT requires a binder-supported root, a linked exact artifact, and
+  observed loader binding.
 
-The campaign proves the first three facts for the two active definitions. It
-does not prove loader binding because the subject deliberately has an empty
-static catalog.
+The campaign proves dynamic emission, completion, and artifact admission for
+the two active definitions. It proves no OTP loader binding. The role boundary
+makes `get_env_key/3` eligible for a future exact binding test, while
+`discard_after_hyphen/1` is not bindable by the current static catalog.
 
 The selected module identities are:
 
@@ -266,6 +278,16 @@ file SHA-256
 and internal content SHA-256
 `69904ab5cce2b0c349767d2cf475cfc31ca5ea41761691b6279de54d421f40fc`.
 
+The 442 emitted definitions split into 393 Entry, 41 FusedCall, 4 TailEntry,
+and 4 TailBody definitions. The current binder accepts Entry and FusedEntry
+roots, and this inventory contains no FusedEntry definitions. At most 393 of
+the 438 admitted source entries are therefore root-role-eligible (89.73% of
+admitted entries and 7.33% of all source entries). The 41 FusedCall and 4
+TailEntry admissions are not bindable through the current root path; the 4
+TailBody definitions are supporting context rather than additional admitted
+source entries. Role eligibility remains a ceiling until an exact artifact is
+linked and binding is observed.
+
 The inventory was reproduced with this command for each output packet:
 
 ```bash
@@ -284,19 +306,22 @@ The reference manifest SHA-256 is
 The application archive SHA-256 is
 `a4b6752953de1ed4c4878b8bfa53bfa82f7e9ca84fd36488deaeb563c6fb4608`.
 
-Gate 2 selects a loader-integrated AOT experiment for this exact observed
-closure. The Ready attribution supplies the missing execution ceiling: the
-two statically admitted definitions account for all 636 observed dynamic
-native completions before Ready. The experiment should AOT-emit the exact
-runtime closure, bind admitted definitions through the ordinary generation
-publication path, and retain authoritative raw BEAM fallback for every
-rejected entry.
+Gate 2 remains closed for a loader-integrated OTP AOT experiment. Artifact
+admission covers part of the exact observed closure, but the current binder
+excludes the FusedCall definition responsible for 629 of 636 observed dynamic
+native completions. The only selected binder-supported Entry owns 7
+completions (1.10%). The matched linked subject still records zero static
+attempts and completions because no OTP closure artifact is linked. Current
+evidence therefore demonstrates neither OTP static activation nor a credible
+user-visible Ready opportunity through the existing binder.
 
-This opening is narrow. It does not establish a startup win, authorize a
-process-global archive handle, or justify structural catalog reuse. The next
-measurement must prove actual static attempts and completions, reduced dynamic
-cache insertions or compilation, exact fallback behavior, and a user-visible
-Ready improvement before retaining loader AOT.
+The deterministic closure inventory remains the exact input for a future
+reopening. Reopening Gate 2 requires either measured Ready activity in
+binder-supported Entry or FusedEntry roots, or separately justified compiler
+and binder work that makes the dominant role safely publishable. The resulting
+linked experiment must then prove actual static attempts and completions,
+reduced dynamic cache insertion or compilation, authoritative raw BEAM
+fallback, and a user-visible Ready improvement before retaining loader AOT.
 
 ## Ready report digests
 
