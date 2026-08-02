@@ -15108,7 +15108,13 @@ fn store_lattice_values(
     zero: cranelift_codegen::ir::Value,
     lattice: &UnboxedLattice,
 ) {
-    for (&i, &v) in lattice.vals.iter() {
+    let mut values: Vec<_> = lattice
+        .vals
+        .iter()
+        .map(|(&index, &value)| (index, value))
+        .collect();
+    values.sort_unstable_by_key(|(index, _)| *index);
+    for (i, v) in values {
         emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, v, i);
     }
 }
@@ -20281,6 +20287,25 @@ mod tests {
             .manifest
             .validate_object(&product.object)
             .expect("manifest must retain exact recursive object identity");
+    }
+
+    #[test]
+    fn recursive_artifact_lattice_flush_order_is_deterministic() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("rec_mutual", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("mutual-recursion fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("recursive plan must project exactly");
+
+        let first = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("first recursive artifact emission");
+        for iteration in 0..16 {
+            let repeated = emit_artifact_module_product(&plan, &module, &bif_table)
+                .expect("repeated recursive artifact emission");
+            assert_eq!(first, repeated, "recursive emission {iteration}");
+        }
     }
 
     #[test]
