@@ -56,6 +56,12 @@ native code.
   synced and atomically hard-linked under its final create-new name. Identical
   retries are idempotent, while a different payload or non-file at the same
   exact identity fails closed without replacing it.
+- `NativeLiveCodeIndex`, an inert run-local address map for offline profile
+  attribution. It binds each finalized live-JIT range to the existing exact
+  diagnostic definition and producer identities, a fresh capture epoch, and a
+  half-open code lifetime. Canonical construction rejects invalid ranges,
+  duplicate entries, and simultaneously live overlaps while permitting safe
+  address reuse after retirement. It performs no publication or persistence.
 - A nondefault `test-observability` exact-site runtime observer for focused
   maintainer probes. Its ephemeral selector reuses the diagnostic definition
   and source-location identities, admits one process-wide RAII owner, and
@@ -197,6 +203,11 @@ native code.
   product. It is excluded from canonical CLIF and semantic-decision comparison
   so address-space layout randomization and code-arena placement cannot create
   false AOT/JIT differences.
+- The live-code index requires one nonzero run epoch shared with sampled
+  events. It canonically orders entries and rejects null, empty, overflowing,
+  duplicate, or simultaneously ambiguous ranges. Half-open lifetimes permit
+  reload to reuse an address only after the previous definition retires, and
+  lookup rejects a different run epoch rather than joining by address alone.
 - Diagnostic filenames use fixed ASCII identity components: schema version,
   exact raw-BEAM digest, live or static product, exact producer fingerprint,
   static artifact or optional live comparison digest, entry label, and native
@@ -229,6 +240,10 @@ native code.
   the key. Default builds inline runtime observation hooks to no-ops. Focused
   `test-observability` builds may perform relaxed atomic recording in scheduler
   dispatch and are route evidence, not performance measurement subjects.
+- Live-code index construction and its initial linear lookup are offline
+  diagnostic work. The first profile consumer must measure actual entry and
+  sample counts before adding a derived range-partitioned accelerator; that
+  accelerator must not change run, diagnostic, range, or lifetime identity.
 - Benchmarks: no benchmark is required before the first cache/build consumer.
   That consumer must measure lookup overhead if it moves key construction onto
   a runtime path.
@@ -270,6 +285,10 @@ native code.
   definition and rejection namespaces distinct, require explicit directory
   creation, accept identical retries, reject conflicting identity payloads,
   and prove invalid input or conflicts publish no partial file.
+- Live-code index tests: reject invalid address and lifetime bounds, static or
+  synthetic diagnostic identities, producer/source disagreement, duplicates,
+  and simultaneous address overlap. Prove canonical ordering, boundary-safe
+  retirement, address reuse after reload, and loud cross-run lookup failure.
 - Negative tests: reject Synthetic persistence and every unsupported initial
   target/profile.
 - Differential tests against C BEAM: not applicable because this crate neither

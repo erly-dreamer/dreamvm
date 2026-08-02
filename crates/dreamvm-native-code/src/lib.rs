@@ -65,6 +65,9 @@
 //!   runtime manifest or native ABI.
 //! - [`NativeDiagnosticDirectory`] explicitly opens or creates one opt-in
 //!   sidecar directory and atomically persists canonical diagnostic records.
+//! - [`NativeLiveCodeIndex`] binds finalized live-JIT address ranges to the
+//!   existing diagnostic definition and producer identities for one explicit
+//!   profiling run and code lifetime.
 //! - [`NativeBoundaryProbe`] joins one exact diagnostic definition and BEAM
 //!   call site to ephemeral runtime route and phase counts when the nondefault
 //!   `test-observability` feature is enabled.
@@ -101,6 +104,7 @@ mod artifact;
 mod diagnostic_storage;
 mod diagnostics;
 mod helper;
+mod live_code_index;
 mod manifest;
 mod registration;
 mod runtime_observability;
@@ -140,6 +144,10 @@ pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
     RuntimeHelperBinding, UnknownHelperOrdinal, helper_abi_fingerprint,
     validate_runtime_helper_table,
+};
+pub use live_code_index::{
+    NativeLiveCodeAddressRange, NativeLiveCodeEntry, NativeLiveCodeIndex, NativeLiveCodeIndexError,
+    NativeLiveCodeLifetime, NativeLiveCodeRunEpoch, NativeLiveCodeTime,
 };
 pub use manifest::{
     ARTIFACT_MANIFEST_ENCODING_VERSION, ARTIFACT_MATERIAL_SYMBOL_ENCODING_VERSION,
