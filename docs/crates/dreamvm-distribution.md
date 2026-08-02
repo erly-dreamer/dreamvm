@@ -94,7 +94,7 @@ traffic includes:
 - sends to pids, registered names, and aliases;
 - links, unlink acknowledgements, exits, monitors, demonitoring, and `DOWN`;
 - group-leader changes;
-- distributed spawn requests and replies, including link and monitor options;
+- distributed spawn requests and replies, carrying the whole wire option list;
 - sequential-trace tokens and priority-message metadata; and
 - OTP 28's alternative-action signal form for pid, name, and alias targets.
 

@@ -4109,6 +4109,28 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     Ok(result)
 }
 
+/// Returns `true` when `opts` is a valid `{link, LinkOpts}` value list.
+///
+/// OTP `erts_link_opts` (`bif.c:670-693`) accepts a proper list whose only
+/// element is the atom `priority` (EEP-76's `ERTS_ML_FLG_PRIO_ML`), and returns
+/// `(Uint32) ~0` -- which every caller treats as "bad option" -- for anything
+/// else, including an improper tail.
+fn link_opts_are_valid(opts: &Term) -> bool {
+    let mut cur = opts;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(head, tail) => {
+                if !is_atom_named(head, "priority") {
+                    return false;
+                }
+                cur = tail;
+            }
+            _ => return false,
+        }
+    }
+}
+
 #[inline]
 fn parse_monitor_opts_alias_demonitor(opts: &Term) -> Option<MonitorOpts> {
     let ReprView::Cons(cell_h, cell_t) = opts.view() else {
@@ -7817,48 +7839,99 @@ fn bif_erts_internal_dist_spawn_request_4(
         .and_then(|p| p.group_leader.clone())
         .unwrap_or_else(|| caller.clone());
 
-    // Parse the spawn options out of `Opts`. OTP scans the option list and
-    // translates them into the pending `ERTS_MON_TYPE_DIST_PROC` monitor it
-    // creates keyed on the spawn ref (`dist.c:5878..6092`):
+    // Parse the spawn options out of `Opts`. OTP intercepts EXACTLY four tuple
+    // forms plus the two bare atoms and forwards everything else to the target
+    // verbatim -- it does not rebuild the list from a set of options it
+    // recognises. The sender's job is to consume the initiator-local options
+    // and to get out of the way of the rest; deciding what is acceptable at the
+    // target is the target's job, and it answers `badopt` for anything outside
+    // its own closed set (see `ProcessTable::parse_dist_spawn_opts`).
     //
-    //   * `link` / `monitor` (bare atoms) and `{link, _}` / `{monitor, MonOpts}`
-    //     -> `ERTS_ML_FLG_SPAWN_LINK` / `ERTS_ML_FLG_SPAWN_MONITOR`; carried into
-    //     the `DOP_SPAWN_REQUEST` option list so the target node establishes the
-    //     link/monitor and emits the reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT`.
+    // What the sender consumes (`dist.c:5874-5960`):
+    //
+    //   * `link` / `monitor` (bare atoms) -> `ERTS_ML_FLG_SPAWN_LINK` /
+    //     `ERTS_ML_FLG_SPAWN_MONITOR` on the pending
+    //     `ERTS_MON_TYPE_DIST_PROC` monitor -- and are ALSO forwarded, so the
+    //     target establishes the relationship and emits the reverse
+    //     `DOP_EXIT` / `DOP_MONITOR_P_EXIT`.
     //   * `{reply, yes|no|error_only|success_only}` -> `SPAWN_NO_SMSG` /
     //     `SPAWN_NO_EMSG` flags governing which spawn_reply (success/error) the
     //     INITIATOR delivers locally when the `DOP_SPAWN_REPLY` arrives.
-    //   * `{reply_tag, T}` -> the local reply message tag (default `spawn_reply`).
-    //   * `{monitor, [{tag, T}]}` -> the custom DOWN tag for the origin monitor.
+    //     Stripped: it is meaningless at the target, which rejects it.
+    //   * `{reply_tag, T}` -> the local reply message tag (default
+    //     `spawn_reply`). Stripped, same reason.
+    //   * `{monitor, MonOpts}` -> the origin monitor's flags and custom DOWN
+    //     tag. Stripped and REPLACED by the bare atom `monitor`.
+    //   * `{link, LinkOpts}` -> the origin link's flags. Stripped and REPLACED
+    //     by the bare atom `link`.
     //
-    // Only `link`/`monitor` ride the wire; `reply`/`reply_tag`/`monitor_tag` are
-    // purely local concerns recorded on the requesting process (mirroring OTP's
-    // pending monitor `tag` / `monitor_tag` / `monitor_oflags`) and consumed by
-    // the inbound `DOP_SPAWN_REPLY` handlers.
+    // The last three raise `badopt` on a value outside their grammar rather
+    // than being ignored: `dist.c:5920` (`{reply, V}`), `:5932`
+    // (`erts_monitor_opts` returning `~0`) and `:5947` (`erts_link_opts`
+    // returning `~0`) each `goto badopt`, which delivers a LOCAL
+    // `{Tag, Ref, error, badopt}` and returns the ref without touching the
+    // wire. For `spawn_opt` (rather than `spawn_request`) the same sites
+    // `goto badarg` instead.
     let mut has_link = false;
     let mut has_monitor = false;
     let mut reply_tag = cached_atom!("spawn_reply");
     let mut no_smsg = false;
     let mut no_emsg = false;
     let mut monitor_tag: Option<Term> = None;
-    for o in collect_list(&opts) {
-        if is_atom_named(&o, "link") {
+    // Options that ride the wire, in list order. A valid `{link, _}` /
+    // `{monitor, _}` contributes the bare atom at the HEAD of the rebuilt list,
+    // which is where OTP's backwards rebuild puts it (`dist.c:6007-6024`).
+    let mut forwarded: Vec<Term> = Vec::new();
+    let mut add_link = false;
+    let mut add_monitor = false;
+    let mut bad_opt = false;
+
+    let mut cursor = &opts;
+    loop {
+        let (o, tail) = match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => (head, tail),
+            // Improper option list: OTP's `if (!is_nil(list)) goto badarg`
+            // (`dist.c:5967`) returns the ATOM `badarg` so the `erlang.erl`
+            // wrapper can raise with the caller's own arguments.
+            _ => return Ok(cached_atom!("badarg")),
+        };
+        if is_atom_named(o, "link") {
             has_link = true;
-        } else if is_atom_named(&o, "monitor") {
+            forwarded.push(o.clone());
+        } else if is_atom_named(o, "monitor") {
             has_monitor = true;
+            forwarded.push(o.clone());
         } else if let ReprView::Tuple(elems) = o.view()
             && elems.len() == 2
+            && (is_atom_named(&elems[0], "link")
+                || is_atom_named(&elems[0], "monitor")
+                || is_atom_named(&elems[0], "reply_tag")
+                || is_atom_named(&elems[0], "reply"))
         {
             if is_atom_named(&elems[0], "link") {
+                if !link_opts_are_valid(&elems[1]) {
+                    bad_opt = true;
+                    break;
+                }
                 has_link = true;
+                add_link = true;
             } else if is_atom_named(&elems[0], "monitor") {
+                match parse_monitor_opts(&elems[1]) {
+                    Ok(parsed) => monitor_tag = parsed.tag,
+                    Err(_) => {
+                        bad_opt = true;
+                        break;
+                    }
+                }
                 has_monitor = true;
-                monitor_tag = parse_monitor_opts(&elems[1])?.tag;
+                add_monitor = true;
             } else if is_atom_named(&elems[0], "reply_tag") {
                 reply_tag = elems[1].clone();
-            } else if is_atom_named(&elems[0], "reply") {
-                // OTP `erl_process.c:12370`: error_only -> NO_SMSG;
-                // success_only -> NO_EMSG; no -> both; yes -> neither.
+            } else {
+                // OTP `dist.c:5898-5920`: error_only -> NO_SMSG;
+                // success_only -> NO_EMSG; no -> both; yes -> neither; anything
+                // else -> badopt.
                 if is_atom_named(&elems[1], "error_only") {
                     no_smsg = true;
                     no_emsg = false;
@@ -7871,10 +7944,51 @@ fn bif_erts_internal_dist_spawn_request_4(
                 } else if is_atom_named(&elems[1], "yes") {
                     no_smsg = false;
                     no_emsg = false;
+                } else {
+                    bad_opt = true;
+                    break;
                 }
             }
+        } else {
+            // Not one of the four intercepted forms: forward it untouched.
+            forwarded.push(o.clone());
         }
+        cursor = tail;
     }
+
+    let is_spawn_request_tag =
+        matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_request");
+
+    if bad_opt {
+        // `spawn_opt/5` takes the `goto badarg` branch at each of these sites;
+        // only `spawn_request/4,5` gets the `badopt` reply.
+        if !is_spawn_request_tag {
+            return Ok(cached_atom!("badarg"));
+        }
+        // OTP's `send_error:` path: deliver a LOCAL `{Tag, Ref, error, badopt}`
+        // (unless the options seen so far already suppressed the error reply)
+        // and return the ref. Nothing reaches the wire and no origin monitor is
+        // created. `dist.c:6203-6210`.
+        if !no_emsg {
+            let reply_msg = Term::tuple(vec![
+                reply_tag.clone(),
+                Term::reference(request_ref.clone()),
+                cached_atom!("error"),
+                cached_atom!("badopt"),
+            ]);
+            let caller_pid_term = Term::pid(caller.clone());
+            deliver_send(caller, &caller_pid_term, &reply_msg, table, false)?;
+        }
+        return Ok(Term::reference(request_ref));
+    }
+
+    // Rebuild the forwarded list: `[link?, monitor? | surviving options]`.
+    let wire_opts = forwarded
+        .into_iter()
+        .rev()
+        .chain(add_monitor.then(|| cached_atom!("monitor")))
+        .chain(add_link.then(|| cached_atom!("link")))
+        .fold(Term::nil(), |acc, o| Term::cons(o, acc));
 
     // Resolve the no-connection case synchronously, mirroring OTP's
     // `erts_internal_dist_spawn_request_4` `send_error:` path: when
@@ -7910,8 +8024,6 @@ fn bif_erts_internal_dist_spawn_request_4(
         // The request resolved here: do NOT record reply state or queue a pending
         // request (nothing would ever drain it).
         let ref_term = Term::reference(request_ref);
-        let is_spawn_request_tag =
-            matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_request");
         return if is_spawn_request_tag {
             Ok(ref_term)
         } else {
@@ -7956,8 +8068,7 @@ fn bif_erts_internal_dist_spawn_request_4(
             arity,
             args: dreamvm_term::OffHeapTerm::detach(&args),
             request_ref: request_ref.clone(),
-            link: has_link,
-            monitor: has_monitor,
+            options: dreamvm_term::OffHeapTerm::detach(&wire_opts),
         });
 
     // Return the tag-dependent result the OTP `erlang.erl` wrapper expects:
@@ -7973,8 +8084,6 @@ fn bif_erts_internal_dist_spawn_request_4(
     // `spawn_request` makes the wrapper's `Ref when is_reference(Ref)` clause
     // fail with `case_clause`, silently killing the initiating process.
     let ref_term = Term::reference(request_ref);
-    let is_spawn_request_tag =
-        matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_request");
     if is_spawn_request_tag {
         Ok(ref_term)
     } else {
@@ -8836,11 +8945,17 @@ fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception
         // OTP source: `bif.c` spawn_opt loop `am_priority`.
         out.priority = Some(term_to_priority(&val)?);
     } else if is_atom_named(&key, "async_dist") {
-        // The ProcessTable spawn seam cannot yet select distribution send
-        // behavior, but the option still has OTP's strict boolean grammar.
-        if !is_atom_named(&val, "true") && !is_atom_named(&val, "false") {
+        // OTP: `{async_dist, boolean()}` -> `SPO_ASYNC_DIST`, which becomes the
+        // child's `F_ASYNC_DIST` process flag. DREAM carries it to
+        // `ProcessFlags::async_dist`, the busy-dist-port park exemption.
+        // OTP source: `erl_process.c:12290-12305`.
+        out.async_dist = Some(if is_atom_named(&val, "true") {
+            true
+        } else if is_atom_named(&val, "false") {
+            false
+        } else {
             return Err(Exception::badarg_no_interner());
-        }
+        });
     } else if is_atom_named(&key, "scheduler") {
         // Scheduler binding is applied above the ProcessTable layer. Validate
         // the documented id range here rather than accepting an arbitrary
@@ -19104,13 +19219,277 @@ mod tests {
             "the monitor DOWN tag must be `mytag`, got {mon_tag:?}"
         );
 
-        // The wire request carries the monitor flag (link absent).
+        // The wire option list keeps `monitor` (collapsed from
+        // `{monitor, MonOpts}` to the bare atom) and nothing else: `{reply, _}`
+        // and `{reply_tag, _}` are initiator-local and are stripped, because a
+        // real OTP target `badopt`s both.
         let queued = &pt.pending_dist_spawn_requests[0];
-        assert!(
-            queued.monitor,
-            "the wire DOP_SPAWN_REQUEST sets the monitor flag"
+        assert_eq!(
+            wire_opt_names(queued.options.as_term()),
+            vec!["monitor"],
+            "the wire DOP_SPAWN_REQUEST carries only the bare monitor atom"
         );
-        assert!(!queued.link, "no link option was given");
+    }
+
+    /// Render a wire option list as a `Vec` of printable element names, so a
+    /// test can assert the whole list rather than a boolean per option.
+    ///
+    /// Bare atoms render as themselves; a `{Key, _}` tuple renders as `Key/2`.
+    fn wire_opt_names(opts: &Term) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = opts;
+        loop {
+            match cur.view() {
+                ReprView::Nil => return out,
+                ReprView::Cons(head, tail) => {
+                    out.push(match head.view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                        ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                            ReprView::Atom(a) => format!("{}/2", a.atom().as_str()),
+                            _ => "<tuple>/2".to_owned(),
+                        },
+                        _ => "<other>".to_owned(),
+                    });
+                    cur = tail;
+                }
+                _ => {
+                    out.push("<improper tail>".to_owned());
+                    return out;
+                }
+            }
+        }
+    }
+
+    /// The sender forwards options it does not itself interpret VERBATIM.
+    ///
+    /// This is the property that makes the receiver's closed accepted set the
+    /// only gate: OTP intercepts exactly `link` / `monitor` and the four
+    /// `{reply_tag,_}` / `{reply,_}` / `{monitor,_}` / `{link,_}` tuples and
+    /// passes the rest through untouched (`dist.c:5874-5960` plus the rebuild
+    /// at `:5975-6060`). DREAM used to rebuild the list from scratch out of two
+    /// booleans, so `{priority, high}` -- a valid option a real OTP peer
+    /// honours -- could never reach the wire.
+    ///
+    /// The rebuilt list is `[link?, monitor? | survivors]`: OTP writes the two
+    /// added atoms at the head of its backwards rebuild (`dist.c:6007-6024`).
+    #[test]
+    fn dist_spawn_request_forwards_unintercepted_options_verbatim() {
+        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = pt.spawn(SpawnOpts::default());
+
+        // [{priority, high}, {reply_tag, t}, {monitor, [priority]}, {scheduler, 0},
+        //  {link, [priority]}, {future_option, whatever}]
+        let opts = [
+            Term::tuple(vec![atom_term(&at, "priority"), atom_term(&at, "high")]),
+            Term::tuple(vec![atom_term(&at, "reply_tag"), atom_term(&at, "t")]),
+            Term::tuple(vec![
+                atom_term(&at, "monitor"),
+                Term::cons(atom_term(&at, "priority"), Term::nil()),
+            ]),
+            Term::tuple(vec![atom_term(&at, "scheduler"), Term::int(0)]),
+            Term::tuple(vec![
+                atom_term(&at, "link"),
+                Term::cons(atom_term(&at, "priority"), Term::nil()),
+            ]),
+            Term::tuple(vec![
+                atom_term(&at, "future_option"),
+                atom_term(&at, "whatever"),
+            ]),
+        ]
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |acc, o| Term::cons(o, acc));
+
+        let mfa = Term::tuple(vec![
+            atom_term(&at, "erlang"),
+            atom_term(&at, "node"),
+            Term::nil(),
+        ]);
+        bif_erts_internal_dist_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "n2@127.0.0.1"),
+            mfa,
+            opts,
+            atom_term(&at, "spawn_request"),
+            &mut pt,
+        )
+        .expect("every option here is inside the sender's grammar");
+
+        let queued = &pt.pending_dist_spawn_requests[0];
+        assert_eq!(
+            wire_opt_names(queued.options.as_term()),
+            vec![
+                "link",
+                "monitor",
+                "priority/2",
+                "scheduler/2",
+                "future_option/2"
+            ],
+            "the four intercepted tuples are stripped, {{link,_}} / {{monitor,_}} \
+             collapse to bare atoms at the head, and every other option -- \
+             including one this VM does not model -- rides through unchanged"
+        );
+        queued
+            .options
+            .debug_assert_off_heap("the queued wire option list must be detached off-heap");
+    }
+
+    /// A bare `link` / `monitor` atom is NOT stripped: OTP's option loop sets
+    /// the origin-monitor flag and leaves the atom in the list, so the target
+    /// still sees it and establishes the relationship.
+    #[test]
+    fn dist_spawn_request_keeps_bare_link_and_monitor_atoms_on_the_wire() {
+        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = pt.spawn(SpawnOpts::default());
+        let mfa = Term::tuple(vec![
+            atom_term(&at, "erlang"),
+            atom_term(&at, "node"),
+            Term::nil(),
+        ]);
+        let opts = Term::cons(
+            atom_term(&at, "link"),
+            Term::cons(atom_term(&at, "monitor"), Term::nil()),
+        );
+
+        bif_erts_internal_dist_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "n2@127.0.0.1"),
+            mfa,
+            opts,
+            atom_term(&at, "spawn_request"),
+            &mut pt,
+        )
+        .expect("[link, monitor] is a valid option list");
+
+        assert_eq!(
+            wire_opt_names(pt.pending_dist_spawn_requests[0].options.as_term()),
+            vec!["link", "monitor"],
+        );
+    }
+
+    /// The sender `badopt`s a `{reply, V}` / `{link, Opts}` / `{monitor, Opts}`
+    /// whose value is outside its grammar: a LOCAL `{Tag, Ref, error, badopt}`
+    /// is delivered, the ref is returned, and NOTHING is queued for the wire.
+    ///
+    /// DREAM previously accepted an invalid `{reply, V}` silently -- the
+    /// requester then waited forever for a reply that OTP would have refused
+    /// synchronously.
+    ///
+    /// OTP: `dist.c:5920` / `:5932` / `:5947` each `goto badopt`, landing at
+    /// `dist.c:6203` (`error = am_badopt` -> `send_error:`).
+    #[test]
+    fn dist_spawn_request_badopts_malformed_reply_link_and_monitor_values() {
+        /// Build one malformed option list against a fresh atom table.
+        type BadOptCase = (&'static str, fn(&Arc<AtomTable>) -> Term);
+        let cases: Vec<BadOptCase> = vec![
+            ("{reply, sideways}", |at| {
+                Term::cons(
+                    Term::tuple(vec![atom_term(at, "reply"), atom_term(at, "sideways")]),
+                    Term::nil(),
+                )
+            }),
+            ("{link, [sideways]}", |at| {
+                Term::cons(
+                    Term::tuple(vec![
+                        atom_term(at, "link"),
+                        Term::cons(atom_term(at, "sideways"), Term::nil()),
+                    ]),
+                    Term::nil(),
+                )
+            }),
+            ("{monitor, [sideways]}", |at| {
+                Term::cons(
+                    Term::tuple(vec![
+                        atom_term(at, "monitor"),
+                        Term::cons(atom_term(at, "sideways"), Term::nil()),
+                    ]),
+                    Term::nil(),
+                )
+            }),
+        ];
+
+        for (name, build) in cases {
+            let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
+            let at = Arc::new(AtomTable::default());
+            let mut pt = make_table_with_atoms(Arc::clone(&at));
+            let caller = pt.spawn(SpawnOpts::default());
+            let mfa = Term::tuple(vec![
+                atom_term(&at, "erlang"),
+                atom_term(&at, "node"),
+                Term::nil(),
+            ]);
+
+            let result = bif_erts_internal_dist_spawn_request_4_inner(
+                &caller,
+                atom_term(&at, "n2@127.0.0.1"),
+                mfa,
+                build(&at),
+                atom_term(&at, "spawn_request"),
+                &mut pt,
+            )
+            .expect("badopt is a reply, not an exception");
+            assert!(
+                matches!(result.view(), ReprView::Ref(_)),
+                "{name}: spawn_request returns the ref even on badopt"
+            );
+            assert!(
+                pt.pending_dist_spawn_requests.is_empty(),
+                "{name}: a badopt request never reaches the wire"
+            );
+
+            let msgs = pt
+                .get(&caller)
+                .expect("caller is resident")
+                .inbox
+                .peek_all();
+            assert_eq!(
+                msgs.len(),
+                1,
+                "{name}: exactly one local spawn_reply is delivered"
+            );
+            let msg = &msgs[0];
+            let ReprView::Tuple(elems) = msg.view() else {
+                panic!("{name}: expected a 4-tuple spawn_reply, got {msg:?}");
+            };
+            assert_eq!(elems.len(), 4, "{name}: {{Tag, Ref, error, badopt}}");
+            assert!(is_atom_named(&elems[0], "spawn_reply"), "{name}: tag");
+            assert!(is_atom_named(&elems[2], "error"), "{name}: error");
+            assert!(is_atom_named(&elems[3], "badopt"), "{name}: badopt");
+        }
+    }
+
+    /// An improper option list is `badarg` at the sender -- OTP's
+    /// `if (!is_nil(list)) goto badarg` (`dist.c:5967`) returns the ATOM
+    /// `badarg` so the `erlang.erl` wrapper raises with the caller's own
+    /// arguments. Distinct from the RECEIVER, where an improper list is
+    /// `badopt` and the connection survives.
+    #[test]
+    fn dist_spawn_request_rejects_an_improper_option_list_as_badarg() {
+        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = pt.spawn(SpawnOpts::default());
+        let mfa = Term::tuple(vec![
+            atom_term(&at, "erlang"),
+            atom_term(&at, "node"),
+            Term::nil(),
+        ]);
+
+        let result = bif_erts_internal_dist_spawn_request_4_inner(
+            &caller,
+            atom_term(&at, "n2@127.0.0.1"),
+            mfa,
+            Term::cons(atom_term(&at, "link"), atom_term(&at, "sideways")),
+            atom_term(&at, "spawn_request"),
+            &mut pt,
+        )
+        .expect("badarg is returned as an atom, not raised");
+        assert!(is_atom_named(&result, "badarg"));
+        assert!(pt.pending_dist_spawn_requests.is_empty());
     }
 
     /// The timer detach (now `OffHeapTerm::detach`, the type the wheel takes)

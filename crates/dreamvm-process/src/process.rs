@@ -1851,6 +1851,20 @@ pub struct SpawnOpts {
     /// OTP `spawn_opt` option `{message_queue_data, off_heap | on_heap}`.
     pub message_queue_data_off_heap: Option<bool>,
 
+    /// Per-spawn `async_dist` flag: the child starts with the per-process
+    /// asynchronous-distribution flag set to this value.
+    ///
+    /// OTP `spawn_opt` option `{async_dist, boolean()}`, stored into
+    /// `sop->flags & SPO_ASYNC_DIST` by `erts_parse_spawn_opts`
+    /// (`erl_process.c:12290-12305`). `None` leaves the child at the VM-wide
+    /// default (`false`), matching OTP's `+pad false` factory setting.
+    ///
+    /// Applied to [`ProcessFlags::async_dist`], so a child spawned with
+    /// `{async_dist, true}` is already exempt from the busy-dist-port park
+    /// on its first distributed send -- it does not have to call
+    /// `process_flag(async_dist, true)` itself first.
+    pub async_dist: Option<bool>,
+
     /// Pending-work limits for this process.
     ///
     /// Missing fields add no process-local constraint. Effective policy takes
@@ -3749,6 +3763,10 @@ impl Process {
                     .unwrap_or(defaults.max_heap_size_error_logger),
                 // Per-spawn message_queue_data: off_heap if explicitly requested.
                 message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
+                // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
+                // VM-wide default is `false` (`+pad false`), so an absent opt
+                // leaves the child unflagged.
+                async_dist: opts.async_dist.unwrap_or(false),
                 ..Default::default()
             },
             status: ProcessStatus::Created,

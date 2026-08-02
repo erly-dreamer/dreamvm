@@ -1180,8 +1180,10 @@ mod tests {
                 arity: 0,
                 args: OffHeapTerm::detach(&Term::nil()),
                 request_ref: request_ref.clone(),
-                link: true,
-                monitor: false,
+                options: OffHeapTerm::detach(&Term::cons(
+                    Term::atom(Atom::known("link")),
+                    Term::nil(),
+                )),
             });
         scheduler
             .process_table_mut()

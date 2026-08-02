@@ -148,10 +148,10 @@ pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDisp
 #[doc(hidden)]
 pub use table::PreparedNifSend;
 pub use table::{
-    DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
-    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOutcome, DistSpawnReplyAction,
-    DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult, DistSpawnReplyState,
-    FastSend, LocalPidKey, MigratingProcess, NameRegError, OffVmRemoteAction,
+    BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
+    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnOutcome,
+    DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
+    DistSpawnReplyState, FastSend, LocalPidKey, MigratingProcess, NameRegError, OffVmRemoteAction,
     OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
     PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
     PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnLink, PendingDistSpawnReply,

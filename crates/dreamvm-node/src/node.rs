@@ -2955,8 +2955,7 @@ impl DreamNode {
         arity: u32,
         args: &Term,
         request_ref: DreamRef,
-        link: bool,
-        monitor: bool,
+        options: &Term,
     ) -> Result<bool, NodeCoordError> {
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
@@ -2968,8 +2967,7 @@ impl DreamNode {
                     arity,
                     args,
                     request_ref,
-                    link,
-                    monitor,
+                    options,
                 )
                 .await
                 .map_err(NodeCoordError::Transport)

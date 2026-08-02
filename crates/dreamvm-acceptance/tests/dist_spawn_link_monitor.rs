@@ -260,7 +260,7 @@ impl TargetNode {
     /// This reproduces the genuine daemon drain -> flush sequence
     /// (`dreamvm-cli`'s `flush_pending_dist_spawn_req_replies`) without a full
     /// `Scheduler` -- the inbound `DistEvent::SpawnRequest` carries the
-    /// wire-decoded `link` / `monitor` Opts, and `send_spawn_reply` is the same
+    /// wire-decoded `Opts` list, and `send_spawn_reply` is the same
     /// node method the daemon calls.
     async fn drain_one_spawn_request_and_reply(&mut self) -> dreamvm_term::Pid {
         for _ in 0..200 {
@@ -280,8 +280,7 @@ impl TargetNode {
                         module,
                         function,
                         args,
-                        link,
-                        monitor,
+                        options,
                         ..
                     } => {
                         child = Some(
@@ -292,8 +291,7 @@ impl TargetNode {
                                 &module,
                                 &function,
                                 args.into_term(),
-                                link,
-                                monitor,
+                                options.into_term(),
                             )
                             .await,
                         );
@@ -323,8 +321,7 @@ impl TargetNode {
         module: &str,
         function: &str,
         args: dreamvm_term::Term,
-        link: bool,
-        monitor: bool,
+        options: dreamvm_term::Term,
     ) -> dreamvm_term::Pid {
         let peer_node = NodeName::parse(from.node_atom().as_str()).expect("valid peer node");
 
@@ -341,8 +338,7 @@ impl TargetNode {
             module_idx,
             func_idx,
             spawn_args,
-            link,
-            monitor,
+            &options,
         ) {
             DistSpawnOutcome::Spawned {
                 child,
@@ -358,6 +354,9 @@ impl TargetNode {
                 monitor_setup,
             },
             DistSpawnOutcome::Failed => panic!("spawn must succeed for a valid MFA request"),
+            DistSpawnOutcome::BadOpt => {
+                panic!("the request's option list is inside the accepted set")
+            }
         };
 
         let child = reply.result.clone().expect("Spawned reply carries a child");

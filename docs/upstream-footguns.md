@@ -478,3 +478,48 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   of its scope, so the gap cannot be mistaken for coverage.
 - **Real upstream bug?** No. Keeping the counters on the process is what makes
   a fan-out render as a fan-out; the tuple is a wire snapshot, not the state.
+
+## Distribution spawn options
+
+### The spawn-request sender forwards what it does not understand; the receiver refuses it
+
+- **Audit:** does your `DOP_SPAWN_REQUEST` sender rebuild the wire option list
+  out of the options it recognises, and does your receiver skip the ones it
+  does not?
+- **What bit us:** both halves read backwards from the intuition. The SENDER
+  (`erts_internal_dist_spawn_request_4`) intercepts exactly six forms (the
+  bare `link` and `monitor` atoms, and the `{reply_tag,_}` / `{reply,_}` /
+  `{monitor,_}` / `{link,_}` tuples), strips the four tuples, and forwards
+  everything else to the peer **verbatim**, including options it has no model
+  for. The RECEIVER (`erts_parse_spawn_opts` with `tag = NULL,
+  message_opt = 0`) then validates against a **closed** set and answers
+  `badopt` for anything outside it. So the permissive end is the one that
+  never inspects the option and the strict end is the one that does, which is
+  the opposite of the usual "validate at the edge, be liberal inside"
+  reflex. Two consequences that are easy to get wrong on their own:
+  `{reply,_}` and `{reply_tag,_}` are perfectly valid at `spawn_request/5`
+  and are *rejected* over the wire, which is precisely why the sender strips
+  them; and a valid `{link, LinkOpts}` / `{monitor, MonOpts}` is replaced by
+  the bare atom rather than forwarded as the tuple.
+- **The dead guard:** `dist.c` reads
+  `if (opts_error > 1) goto invalid_message` right after the parser call,
+  which reads exactly like "a malformed option list kills the connection."
+  It cannot happen. `erts_parse_spawn_opts` returns `<0` for a bad option and
+  exactly `1` for an improper list, and has no path to a larger value, so
+  every failure folds into `error = am_badopt`. An improper `Opts` list is a
+  `badopt` REPLY on a live connection. `invalid_message` is reserved for
+  structural faults: wrong control-tuple arity, a non-external ref or pid, a
+  non-pid group leader, a malformed MFA.
+- **DREAM behavior:** the sender forwards unintercepted options untouched and
+  `badopt`s a malformed `{reply,_}` / `{link,_}` / `{monitor,_}` locally
+  without reaching the wire; the receiver validates the closed set in
+  `ProcessTable::parse_dist_spawn_opts` and answers
+  `DistSpawnOutcome::BadOpt` -> `SPAWN_REPLY(flags 0, badopt)` with the
+  connection untouched.
+- **Mitigation and proof:** `dream_dist_spawn_opts_diff.rs` drives both
+  directions against a live OTP peer and checks the peer is still in `nodes()`
+  after the refusal, without sending anything that could re-establish it; the
+  accepted/rejected matrix is a table-driven unit test in
+  `dreamvm-process/src/table.rs`.
+- **Real upstream bug?** No, except that the dead `opts_error > 1` guard
+  actively misleads a reader into implementing a connection kill.

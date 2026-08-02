@@ -145,6 +145,170 @@ impl std::fmt::Display for SpawnLimitError {
 impl std::error::Error for SpawnLimitError {}
 
 // ---------------------------------------------------------------------------
+// DistSpawnOptions -- the DOP_SPAWN_REQUEST option grammar
+// ---------------------------------------------------------------------------
+
+/// The `Opts` element of an inbound `DOP_SPAWN_REQUEST` was outside the set the
+/// receiver accepts.
+///
+/// The receiver answers a `DOP_SPAWN_REPLY` carrying the atom `badopt` with a
+/// zero flag word, and keeps the connection. It is emphatically NOT a framing
+/// fault: OTP reaches its `invalid_message` label (which does tear the
+/// connection down) only for structural faults -- wrong control-tuple arity, a
+/// non-external ref or pid, a non-pid group leader, a malformed MFA. Option
+/// grammar is not structure.
+///
+/// OTP: `erts_parse_spawn_opts` (`erl_process.c:12222`) returns `<0` for a bad
+/// option and `1` for an improper list; `dist.c:2930-2935` maps ANY non-zero
+/// return to `error = am_badopt`. Its `if (opts_error > 1) goto
+/// invalid_message` guard at `dist.c:2933` is dead code -- the parser never
+/// returns a value greater than 1 (`erl_process.c:12425-12427` is the only
+/// positive return, and it returns exactly `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadSpawnOpt;
+
+impl std::fmt::Display for BadSpawnOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("spawn request option list outside the accepted set")
+    }
+}
+
+impl std::error::Error for BadSpawnOpt {}
+
+/// A validated `DOP_SPAWN_REQUEST` option list.
+///
+/// Produced by [`ProcessTable::parse_dist_spawn_opts`]. `link` and `monitor`
+/// drive the relationship bookkeeping and the reply flag word; `spawn_opts`
+/// carries the process-creation options the child is spawned with.
+#[derive(Debug, Clone, Default)]
+pub struct DistSpawnOptions {
+    /// The `link` option was present (bare atom or `{link, LinkOpts}`).
+    pub link: bool,
+    /// The `monitor` option was present (bare atom or `{monitor, MonOpts}`).
+    pub monitor: bool,
+    /// Process-creation options for the new child.
+    pub spawn_opts: SpawnOpts,
+}
+
+/// Returns `true` when `term` is the atom named `name`.
+fn term_is_atom(term: &Term, name: &str) -> bool {
+    matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+/// Read `{max_heap_size, N | #{...}}`'s value into `out`, OTP-faithfully.
+///
+/// Mirrors `erts_max_heap_size` (`erl_gc.c:3794-3841`): a non-negative small
+/// integer, or a map whose `size` key is mandatory and whose `kill`,
+/// `error_logger` and `include_shared_binaries` keys must each be `true` or
+/// `false`. Anything else is a bad option.
+fn read_max_heap_size(val: &Term, out: &mut SpawnOpts) -> Result<(), BadSpawnOpt> {
+    fn read_bool(v: &Term) -> Result<bool, BadSpawnOpt> {
+        if term_is_atom(v, "true") {
+            Ok(true)
+        } else if term_is_atom(v, "false") {
+            Ok(false)
+        } else {
+            Err(BadSpawnOpt)
+        }
+    }
+    fn apply_size(n: i64, out: &mut SpawnOpts) -> Result<(), BadSpawnOpt> {
+        if n < 0 {
+            return Err(BadSpawnOpt);
+        }
+        out.max_heap_size = (n != 0).then_some(n as usize);
+        Ok(())
+    }
+
+    // The integer form supplies `size` directly; in the map form `size` is
+    // mandatory and every other key is optional.
+    let entries: Vec<(&Term, &Term)> = match val.view() {
+        ReprView::Int(n) => return apply_size(n, out),
+        ReprView::Map(map) => map.iter().map(|(k, v)| (k, v)).collect(),
+        ReprView::HamtMap(map) => map.iter().collect(),
+        _ => return Err(BadSpawnOpt),
+    };
+    let mut saw_size = false;
+    for (k, v) in entries {
+        if term_is_atom(k, "size") {
+            let ReprView::Int(n) = v.view() else {
+                return Err(BadSpawnOpt);
+            };
+            apply_size(n, out)?;
+            saw_size = true;
+        } else if term_is_atom(k, "kill") {
+            out.max_heap_size_kill = Some(read_bool(v)?);
+        } else if term_is_atom(k, "error_logger") {
+            out.max_heap_size_error_logger = Some(read_bool(v)?);
+        } else if term_is_atom(k, "include_shared_binaries") {
+            // Validated and dropped: DREAM's per-spawn opts carry no slot for
+            // it, so the VM-wide default governs.
+            read_bool(v)?;
+        }
+        // Unknown map keys are ignored: `erts_maps_get` only looks up the four
+        // keys above and never sees the rest.
+    }
+    if saw_size { Ok(()) } else { Err(BadSpawnOpt) }
+}
+
+/// Validate a `{link, LinkOpts}` value list.
+///
+/// OTP `erts_link_opts` (`bif.c:670-693`): a proper list whose only accepted
+/// element is the atom `priority`.
+fn validate_link_opts(val: &Term) -> Result<(), BadSpawnOpt> {
+    let mut cur = val;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(head, tail) => {
+                if !term_is_atom(head, "priority") {
+                    return Err(BadSpawnOpt);
+                }
+                cur = tail;
+            }
+            _ => return Err(BadSpawnOpt),
+        }
+    }
+}
+
+/// Validate a `{monitor, MonOpts}` value list.
+///
+/// OTP `erts_monitor_opts` (`bif.c:697-751`): a proper list of the atom
+/// `priority`, `{alias, explicit_unalias | demonitor | reply_demonitor}`, or
+/// `{tag, Term}`. Any other element -- including a tuple of any arity other
+/// than two -- rejects the whole option.
+fn validate_monitor_opts(val: &Term) -> Result<(), BadSpawnOpt> {
+    let mut cur = val;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(head, tail) => {
+                if !term_is_atom(head, "priority") {
+                    let ReprView::Tuple(elems) = head.view() else {
+                        return Err(BadSpawnOpt);
+                    };
+                    if elems.len() != 2 {
+                        return Err(BadSpawnOpt);
+                    }
+                    if term_is_atom(&elems[0], "alias") {
+                        if !term_is_atom(&elems[1], "explicit_unalias")
+                            && !term_is_atom(&elems[1], "demonitor")
+                            && !term_is_atom(&elems[1], "reply_demonitor")
+                        {
+                            return Err(BadSpawnOpt);
+                        }
+                    } else if !term_is_atom(&elems[0], "tag") {
+                        // `{tag, T}` accepts any term as the tag.
+                        return Err(BadSpawnOpt);
+                    }
+                }
+                cur = tail;
+            }
+            _ => return Err(BadSpawnOpt),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // DistSpawnOutcome -- transport-neutral result of applying a remote
 // DOP_SPAWN_REQUEST to the local process table.
 // ---------------------------------------------------------------------------
@@ -186,6 +350,14 @@ pub enum DistSpawnOutcome {
     /// Spawn failed: the `+P` process-table limit was hit. The reply carries
     /// `am_system_limit`, matching OTP.
     Failed,
+    /// The request's option list was outside the set the receiver accepts, so
+    /// no child was created. The reply carries `am_badopt` with a zero flag
+    /// word and the connection stays up.
+    ///
+    /// OTP: `dist.c:2930-2935` -- any non-zero `erts_parse_spawn_opts` return
+    /// becomes `error = am_badopt` and falls into `dist_spawn_error:`, which
+    /// sends `erts_dsig_send_spawn_reply(..., make_small(0), error, token)`.
+    BadOpt,
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,14 +1304,20 @@ pub struct PendingDistSpawnRequest {
     /// `{spawn_reply, Ref, ok, Pid}` once the remote side replies. This ref
     /// is generated by the BIF before queuing.
     pub request_ref: DreamRef,
-    /// Whether the `link` spawn option was requested. Carried to the wire so
-    /// the target node links the new child to the requester (OTP `am_link` ->
-    /// `ERTS_ML_FLG_SPAWN_LINK`).
-    pub link: bool,
-    /// Whether the `monitor` spawn option was requested. Carried to the wire so
-    /// the target node monitors the new child for the requester (OTP
-    /// `am_monitor` -> `ERTS_ML_FLG_SPAWN_MONITOR`).
-    pub monitor: bool,
+    /// The wire option list, already reduced to what the target node is meant
+    /// to see, detached off-heap for the daemon flush.
+    ///
+    /// The sender BIF strips the four initiator-local tuple forms
+    /// (`{reply_tag, _}`, `{reply, _}`, `{monitor, _}`, `{link, _}`), replaces
+    /// a valid `{link, LinkOpts}` / `{monitor, MonOpts}` with the bare `link` /
+    /// `monitor` atom, and forwards EVERYTHING ELSE verbatim -- it does not
+    /// rebuild the list from a fixed set of recognised options. Whatever the
+    /// caller asked for that the sender does not itself interpret is the
+    /// target's business to accept or `badopt`.
+    ///
+    /// OTP: `erts_internal_dist_spawn_request_4`'s option loop and list rebuild
+    /// (`dist.c:5874-6060`).
+    pub options: dreamvm_term::OffHeapTerm,
 }
 
 impl PendingDistSpawnRequest {
@@ -1157,8 +1335,7 @@ impl PendingDistSpawnRequest {
             arity: _arity,
             args: _args,
             request_ref: _request_ref,
-            link: _link,
-            monitor: _monitor,
+            options: _options,
         } = self;
         std::iter::empty()
     }
@@ -5906,6 +6083,188 @@ impl ProcessTable {
         Ok(Some(child_pid))
     }
 
+    /// The VM's scheduler count, as `{scheduler, N}` is range-checked against.
+    ///
+    /// OTP compares against the global `erts_no_schedulers`. DREAM's equivalent
+    /// is the number of sibling scheduler inboxes wired into this table; a
+    /// one-scheduler runtime installs no cross-scheduler outbox at all, which
+    /// is exactly `erts_no_schedulers == 1`.
+    fn scheduler_count(&self) -> usize {
+        self.cross_sched.as_ref().map_or(1, |o| o.senders.len())
+    }
+
+    /// Parse and validate the `Opts` list of an inbound `DOP_SPAWN_REQUEST`.
+    ///
+    /// The receiver accepts a CLOSED set and rejects everything else -- it does
+    /// not skip options it does not understand. The accepted forms are the bare
+    /// atoms `link` and `monitor`, and the two-tuples `{priority, _}`,
+    /// `{async_dist, _}`, `{message_queue_data, _}`, `{min_heap_size, _}`,
+    /// `{max_heap_size, _}`, `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`,
+    /// `{scheduler, _}`, `{link, LinkOpts}` and `{monitor, MonOpts}`, each with
+    /// its own value grammar.
+    ///
+    /// `{reply, _}` and `{reply_tag, _}` are deliberately NOT accepted: they
+    /// govern what the *initiator* delivers to itself locally and have no
+    /// meaning at the target. OTP calls the shared parser from `dist.c` with
+    /// `tag = NULL, message_opt = 0` precisely so both are rejected
+    /// (`erl_process.c:12370-12385`), which is why the sender strips them from
+    /// the list before it reaches the wire.
+    ///
+    /// An improper list is a bad option, not a framing fault: the parser
+    /// returns `1` (`erl_process.c:12425-12427`) and `dist.c` folds every
+    /// non-zero return into `am_badopt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BadSpawnOpt`] when the list is improper or contains an element
+    /// outside the accepted set, including an accepted key carrying a value
+    /// outside its own grammar (`{priority, sideways}`, `{scheduler, 99}` on a
+    /// VM with fewer schedulers, `{min_heap_size, -1}`).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts_parse_spawn_opts` (`erts/emulator/beam/erl_process.c:12222-12433`),
+    /// called from `dist.c:2930`.
+    pub fn parse_dist_spawn_opts(&self, opts: &Term) -> Result<DistSpawnOptions, BadSpawnOpt> {
+        let mut out = DistSpawnOptions::default();
+        let mut cur = opts;
+        loop {
+            let (head, tail) = match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => (head, tail),
+                // Improper list: `erts_parse_spawn_opts` returns 1, which
+                // `dist.c` maps to `badopt` like every other non-zero return.
+                _ => return Err(BadSpawnOpt),
+            };
+            self.read_one_dist_spawn_opt(head, &mut out)?;
+            cur = tail;
+        }
+
+        // Post-loop consistency check (`erl_process.c:12429-12431`): a finite
+        // max_heap_size below the effective min_heap_size is a bad option. OTP
+        // compares against the *clamped* min, so a `{min_heap_size, N}` below
+        // `H_MIN_SIZE` still floors at `H_MIN_SIZE`.
+        let effective_min = out
+            .spawn_opts
+            .min_heap_size
+            .unwrap_or(0)
+            .max(self.spawn_defaults.get().min_heap_size);
+        if let Some(max) = out.spawn_opts.max_heap_size
+            && max < effective_min
+        {
+            return Err(BadSpawnOpt);
+        }
+        Ok(out)
+    }
+
+    /// Read one element of a `DOP_SPAWN_REQUEST` option list into `out`.
+    fn read_one_dist_spawn_opt(
+        &self,
+        opt: &Term,
+        out: &mut DistSpawnOptions,
+    ) -> Result<(), BadSpawnOpt> {
+        if term_is_atom(opt, "link") {
+            out.link = true;
+            return Ok(());
+        }
+        if term_is_atom(opt, "monitor") {
+            out.monitor = true;
+            return Ok(());
+        }
+        // Everything else must be a two-tuple: OTP rejects a tuple of any other
+        // arity (`*tp2 != make_arityval(2)` -> `result = -1`) and every
+        // non-tuple, non-`link`/`monitor` term through the final `else` arm.
+        let ReprView::Tuple(elems) = opt.view() else {
+            return Err(BadSpawnOpt);
+        };
+        if elems.len() != 2 {
+            return Err(BadSpawnOpt);
+        }
+        let (key, val) = (&elems[0], &elems[1]);
+        let so = &mut out.spawn_opts;
+
+        if term_is_atom(key, "priority") {
+            so.priority = Some(if term_is_atom(val, "max") {
+                ProcessPriority::Max
+            } else if term_is_atom(val, "high") {
+                ProcessPriority::High
+            } else if term_is_atom(val, "normal") {
+                ProcessPriority::Normal
+            } else if term_is_atom(val, "low") {
+                ProcessPriority::Low
+            } else {
+                return Err(BadSpawnOpt);
+            });
+        } else if term_is_atom(key, "async_dist") {
+            so.async_dist = Some(if term_is_atom(val, "true") {
+                true
+            } else if term_is_atom(val, "false") {
+                false
+            } else {
+                return Err(BadSpawnOpt);
+            });
+        } else if term_is_atom(key, "message_queue_data") {
+            so.message_queue_data_off_heap = Some(if term_is_atom(val, "off_heap") {
+                true
+            } else if term_is_atom(val, "on_heap") {
+                false
+            } else {
+                return Err(BadSpawnOpt);
+            });
+        } else if term_is_atom(key, "min_heap_size") {
+            // OTP guards this arm on `is_small(val)`, so a bignum or non-integer
+            // falls through to the final reject rather than being clamped.
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            if n < 0 {
+                return Err(BadSpawnOpt);
+            }
+            so.min_heap_size = Some(n as usize);
+        } else if term_is_atom(key, "max_heap_size") {
+            read_max_heap_size(val, so)?;
+        } else if term_is_atom(key, "min_bin_vheap_size") {
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            if n < 0 {
+                return Err(BadSpawnOpt);
+            }
+            so.min_bin_vheap_size = Some(n as usize);
+        } else if term_is_atom(key, "fullsweep_after") {
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            if n < 0 {
+                return Err(BadSpawnOpt);
+            }
+            so.fullsweep_after = Some(n as u32);
+        } else if term_is_atom(key, "scheduler") {
+            // `scheduler < 0 || erts_no_schedulers < scheduler` is a bad option;
+            // `0` means "no binding". DREAM applies scheduler placement above
+            // this layer, so the id is validated and dropped -- the same
+            // treatment `erlang:spawn_opt/4` already gives it locally.
+            let ReprView::Int(n) = val.view() else {
+                return Err(BadSpawnOpt);
+            };
+            let n = usize::try_from(n).map_err(|_| BadSpawnOpt)?;
+            if n > self.scheduler_count() {
+                return Err(BadSpawnOpt);
+            }
+        } else if term_is_atom(key, "link") {
+            validate_link_opts(val)?;
+            out.link = true;
+        } else if term_is_atom(key, "monitor") {
+            validate_monitor_opts(val)?;
+            out.monitor = true;
+        } else {
+            // Includes `{reply, _}` and `{reply_tag, _}`, which are initiator-
+            // local and rejected over distribution.
+            return Err(BadSpawnOpt);
+        }
+        Ok(())
+    }
+
     /// Apply an inbound `DOP_SPAWN_REQUEST` from a remote node: spawn the child
     /// locally, record the MFA spawn intent + the wire-supplied group leader,
     /// and -- when the request carried the link option -- record the remote
@@ -5953,6 +6312,13 @@ impl ProcessTable {
     /// reach) that turns that DOWN into a `DOP_MONITOR_P_EXIT` on the wire,
     /// exactly the `dist_links` parallel for the link option.
     ///
+    /// # Option validation
+    ///
+    /// `options` is the wire `Opts` list, validated here by
+    /// [`Self::parse_dist_spawn_opts`] BEFORE any child is created. A list
+    /// outside the accepted set returns [`DistSpawnOutcome::BadOpt`] and
+    /// spawns nothing; the caller answers `badopt` and keeps the connection.
+    ///
     /// # Panics
     ///
     /// Never in practice: the final re-lookup of `child` (to read back its
@@ -5968,10 +6334,20 @@ impl ProcessTable {
         module: AtomIndex,
         function: AtomIndex,
         args: Vec<Term>,
-        link: bool,
-        monitor: bool,
+        options: &Term,
     ) -> DistSpawnOutcome {
-        let child = match self.try_spawn(SpawnOpts::default()) {
+        // Parse before spawning: OTP calls `erts_parse_spawn_opts` ahead of
+        // `erl_create_process` and answers `badopt` without creating a child
+        // (`dist.c:2930`).
+        let Ok(parsed) = self.parse_dist_spawn_opts(options) else {
+            return DistSpawnOutcome::BadOpt;
+        };
+        let DistSpawnOptions {
+            link,
+            monitor,
+            spawn_opts,
+        } = parsed;
+        let child = match self.try_spawn(spawn_opts) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return DistSpawnOutcome::Failed,
         };
@@ -14271,6 +14647,405 @@ mod tests {
         assert_eq!(summary.pending_signal_limit, Some(50));
     }
 
+    /// The full `DOP_SPAWN_REQUEST` option grammar, accepted and rejected rows
+    /// side by side.
+    ///
+    /// The receiver's contract is a CLOSED set: it rejects what it does not
+    /// fully understand rather than skipping it, so "spawned" and "badopt" are
+    /// the only two answers and every row has to name which one it is. A table
+    /// keeps the two halves in one place -- an option quietly moving from
+    /// rejected to accepted (or back) is a one-line diff here rather than an
+    /// absence nobody notices.
+    ///
+    /// `badopt` is emphatically not a framing fault: no row here may tear the
+    /// connection down, which is why the assertion is on the outcome variant
+    /// and not on an error type.
+    ///
+    /// OTP: `erts_parse_spawn_opts` (`erl_process.c:12222-12433`) called from
+    /// `dist.c:2930` with `tag = NULL, message_opt = 0`.
+    #[test]
+    fn dist_spawn_opt_grammar_accepts_and_rejects_by_row() {
+        fn atom(name: &str) -> Term {
+            Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
+        }
+        fn kv(key: &str, val: Term) -> Term {
+            Term::tuple(vec![atom(key), val])
+        }
+        fn list(elems: Vec<Term>) -> Term {
+            elems
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+        }
+
+        // `H_MIN_SIZE`, the floor the post-loop max-vs-min check compares
+        // against when the request names no `min_heap_size` of its own.
+        let default_min_heap = crate::SpawnDefaults::default().min_heap_size;
+
+        // (row name, opts term, spawned?)
+        let rows: Vec<(&str, Term, bool)> = vec![
+            // -- accepted ------------------------------------------------
+            ("empty list", Term::nil(), true),
+            ("[link]", list(vec![atom("link")]), true),
+            ("[monitor]", list(vec![atom("monitor")]), true),
+            (
+                "[link, monitor]",
+                list(vec![atom("link"), atom("monitor")]),
+                true,
+            ),
+            (
+                "duplicate link",
+                list(vec![atom("link"), atom("link")]),
+                true,
+            ),
+            (
+                "{priority, low}",
+                list(vec![kv("priority", atom("low"))]),
+                true,
+            ),
+            (
+                "{priority, normal}",
+                list(vec![kv("priority", atom("normal"))]),
+                true,
+            ),
+            (
+                "{priority, high}",
+                list(vec![kv("priority", atom("high"))]),
+                true,
+            ),
+            (
+                "{priority, max}",
+                list(vec![kv("priority", atom("max"))]),
+                true,
+            ),
+            (
+                "{async_dist, true}",
+                list(vec![kv("async_dist", atom("true"))]),
+                true,
+            ),
+            (
+                "{async_dist, false}",
+                list(vec![kv("async_dist", atom("false"))]),
+                true,
+            ),
+            (
+                "{message_queue_data, off_heap}",
+                list(vec![kv("message_queue_data", atom("off_heap"))]),
+                true,
+            ),
+            (
+                "{message_queue_data, on_heap}",
+                list(vec![kv("message_queue_data", atom("on_heap"))]),
+                true,
+            ),
+            (
+                "{min_heap_size, 1000}",
+                list(vec![kv("min_heap_size", Term::int(1000))]),
+                true,
+            ),
+            (
+                "{min_heap_size, 0} (clamped up, not rejected)",
+                list(vec![kv("min_heap_size", Term::int(0))]),
+                true,
+            ),
+            (
+                "{max_heap_size, 0} disables the limit",
+                list(vec![kv("max_heap_size", Term::int(0))]),
+                true,
+            ),
+            (
+                "{max_heap_size, N} above the min",
+                list(vec![kv("max_heap_size", Term::int(100_000))]),
+                true,
+            ),
+            (
+                "{max_heap_size, #{size, kill, error_logger, include_shared_binaries}}",
+                list(vec![kv(
+                    "max_heap_size",
+                    Term::map_from_pairs(vec![
+                        (atom("size"), Term::int(100_000)),
+                        (atom("kill"), atom("false")),
+                        (atom("error_logger"), atom("false")),
+                        (atom("include_shared_binaries"), atom("true")),
+                    ]),
+                )]),
+                true,
+            ),
+            (
+                "{min_bin_vheap_size, 1000}",
+                list(vec![kv("min_bin_vheap_size", Term::int(1000))]),
+                true,
+            ),
+            (
+                "{fullsweep_after, 5}",
+                list(vec![kv("fullsweep_after", Term::int(5))]),
+                true,
+            ),
+            (
+                "{scheduler, 0} is 'no binding'",
+                list(vec![kv("scheduler", Term::int(0))]),
+                true,
+            ),
+            (
+                "{scheduler, 1} at the ceiling",
+                list(vec![kv("scheduler", Term::int(1))]),
+                true,
+            ),
+            ("{link, []}", list(vec![kv("link", Term::nil())]), true),
+            (
+                "{link, [priority]}",
+                list(vec![kv("link", list(vec![atom("priority")]))]),
+                true,
+            ),
+            (
+                "{monitor, []}",
+                list(vec![kv("monitor", Term::nil())]),
+                true,
+            ),
+            (
+                "{monitor, [priority]}",
+                list(vec![kv("monitor", list(vec![atom("priority")]))]),
+                true,
+            ),
+            (
+                "{monitor, [{tag, T}]}",
+                list(vec![kv(
+                    "monitor",
+                    list(vec![Term::tuple(vec![atom("tag"), atom("mytag")])]),
+                )]),
+                true,
+            ),
+            (
+                "{monitor, [{alias, demonitor}]}",
+                list(vec![kv(
+                    "monitor",
+                    list(vec![Term::tuple(vec![atom("alias"), atom("demonitor")])]),
+                )]),
+                true,
+            ),
+            // -- rejected ------------------------------------------------
+            // Initiator-local: valid at `spawn_request/5`, never over the wire.
+            (
+                "{reply, error_only} is initiator-local",
+                list(vec![kv("reply", atom("error_only"))]),
+                false,
+            ),
+            (
+                "{reply, yes} is initiator-local",
+                list(vec![kv("reply", atom("yes"))]),
+                false,
+            ),
+            (
+                "{reply_tag, T} is initiator-local",
+                list(vec![kv("reply_tag", atom("mytag"))]),
+                false,
+            ),
+            ("unknown bare atom", list(vec![atom("sideways")]), false),
+            (
+                "unknown tuple key",
+                list(vec![kv("sideways", Term::int(1))]),
+                false,
+            ),
+            (
+                "{priority, sideways}",
+                list(vec![kv("priority", atom("sideways"))]),
+                false,
+            ),
+            (
+                "{async_dist, maybe}",
+                list(vec![kv("async_dist", atom("maybe"))]),
+                false,
+            ),
+            (
+                "{message_queue_data, sideways}",
+                list(vec![kv("message_queue_data", atom("sideways"))]),
+                false,
+            ),
+            (
+                "{min_heap_size, -1}",
+                list(vec![kv("min_heap_size", Term::int(-1))]),
+                false,
+            ),
+            (
+                "{min_heap_size, non-integer}",
+                list(vec![kv("min_heap_size", atom("big"))]),
+                false,
+            ),
+            (
+                "{min_bin_vheap_size, -1}",
+                list(vec![kv("min_bin_vheap_size", Term::int(-1))]),
+                false,
+            ),
+            (
+                "{fullsweep_after, -1}",
+                list(vec![kv("fullsweep_after", Term::int(-1))]),
+                false,
+            ),
+            (
+                "{scheduler, -1}",
+                list(vec![kv("scheduler", Term::int(-1))]),
+                false,
+            ),
+            (
+                "{scheduler, N} above the ceiling",
+                list(vec![kv("scheduler", Term::int(2))]),
+                false,
+            ),
+            (
+                "max_heap_size below min_heap_size",
+                list(vec![kv(
+                    "max_heap_size",
+                    Term::int((default_min_heap - 1) as i64),
+                )]),
+                false,
+            ),
+            (
+                "max_heap_size map without the mandatory size",
+                list(vec![kv(
+                    "max_heap_size",
+                    Term::map_from_pairs(vec![(atom("kill"), atom("true"))]),
+                )]),
+                false,
+            ),
+            (
+                "max_heap_size map with a non-boolean kill",
+                list(vec![kv(
+                    "max_heap_size",
+                    Term::map_from_pairs(vec![
+                        (atom("size"), Term::int(100_000)),
+                        (atom("kill"), atom("maybe")),
+                    ]),
+                )]),
+                false,
+            ),
+            (
+                "{link, [sideways]}",
+                list(vec![kv("link", list(vec![atom("sideways")]))]),
+                false,
+            ),
+            (
+                "{monitor, [sideways]}",
+                list(vec![kv("monitor", list(vec![atom("sideways")]))]),
+                false,
+            ),
+            (
+                "{monitor, [{alias, sideways}]}",
+                list(vec![kv(
+                    "monitor",
+                    list(vec![Term::tuple(vec![atom("alias"), atom("sideways")])]),
+                )]),
+                false,
+            ),
+            (
+                "three-tuple option",
+                list(vec![Term::tuple(vec![atom("link"), atom("a"), atom("b")])]),
+                false,
+            ),
+            (
+                "non-atom non-tuple element",
+                list(vec![Term::int(42)]),
+                false,
+            ),
+            (
+                "improper option list",
+                Term::cons(atom("link"), atom("sideways")),
+                false,
+            ),
+            (
+                "a bad option after a good one",
+                list(vec![atom("link"), kv("reply", atom("yes"))]),
+                false,
+            ),
+        ];
+
+        for (name, opts, expect_spawned) in rows {
+            let mut t = table();
+            let module = t.atom_table.intern("mod").expect("intern mod");
+            let function = t.atom_table.intern("fun").expect("intern fun");
+            let remote = remote_parent_pid();
+            let gl = remote.clone();
+            let request_ref = DreamRef::external(
+                ErlRef::new(Atom::known("peer@host"), 0, &[1]).expect("valid remote request ref"),
+            );
+            let outcome = t.apply_dist_spawn_request(
+                &remote,
+                &request_ref,
+                gl,
+                module,
+                function,
+                Vec::new(),
+                &opts,
+            );
+            match (&outcome, expect_spawned) {
+                (DistSpawnOutcome::Spawned { .. }, true) => {}
+                (DistSpawnOutcome::BadOpt, false) => {}
+                _ => panic!(
+                    "{name}: expected {}, got {outcome:?}",
+                    if expect_spawned { "Spawned" } else { "BadOpt" }
+                ),
+            }
+        }
+    }
+
+    /// The accepted options that carry a value reach the child, not just the
+    /// validator: a row the grammar admits but the spawn drops would pass the
+    /// table above while doing nothing.
+    #[test]
+    fn accepted_dist_spawn_opts_reach_the_child() {
+        fn atom(name: &str) -> Term {
+            Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
+        }
+        let opts = [
+            Term::tuple(vec![atom("priority"), atom("high")]),
+            Term::tuple(vec![atom("async_dist"), atom("true")]),
+            Term::tuple(vec![atom("message_queue_data"), atom("off_heap")]),
+            Term::tuple(vec![atom("fullsweep_after"), Term::int(5)]),
+            Term::tuple(vec![atom("min_bin_vheap_size"), Term::int(1024)]),
+            Term::tuple(vec![atom("max_heap_size"), Term::int(100_000)]),
+        ]
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |acc, e| Term::cons(e, acc));
+
+        let mut t = table();
+        let module = t.atom_table.intern("mod").expect("intern mod");
+        let function = t.atom_table.intern("fun").expect("intern fun");
+        let remote = remote_parent_pid();
+        let gl = remote.clone();
+        let request_ref = DreamRef::external(
+            ErlRef::new(Atom::known("peer@host"), 0, &[9]).expect("valid remote request ref"),
+        );
+        let DistSpawnOutcome::Spawned { child, .. } = t.apply_dist_spawn_request(
+            &remote,
+            &request_ref,
+            gl,
+            module,
+            function,
+            Vec::new(),
+            &opts,
+        ) else {
+            panic!("every option in this list is inside the accepted set");
+        };
+
+        let flags = &t.get(&child).expect("child is resident").flags;
+        assert_eq!(flags.priority, ProcessPriority::High);
+        assert!(flags.async_dist, "{{async_dist, true}} reaches the child");
+        assert!(flags.message_queue_data_off_heap);
+        assert_eq!(flags.fullsweep_after, Some(5));
+        assert_eq!(flags.min_bin_vheap_size, 1024);
+        assert_eq!(flags.max_heap_size, Some(100_000));
+    }
+
+    /// A `DOP_SPAWN_REQUEST` option list built from bare atoms.
+    fn opts_atoms(names: &[&str]) -> Term {
+        names.iter().rev().fold(Term::nil(), |acc, n| {
+            Term::cons(
+                Term::atom(Atom::from_utf8(n.as_bytes()).expect("static option atom")),
+                acc,
+            )
+        })
+    }
+
     /// A pid on a *remote* node, as carried by an inbound DOP_SPAWN_REQUEST.
     fn remote_parent_pid() -> Pid {
         let node = "peer@host".parse::<Atom>().expect("static atom is valid");
@@ -14315,8 +15090,7 @@ mod tests {
             module.clone(),
             function.clone(),
             vec![Term::int(7)],
-            true,
-            false,
+            &opts_atoms(&["link"]),
         );
 
         let DistSpawnOutcome::Spawned {
@@ -14373,8 +15147,7 @@ mod tests {
             module,
             function,
             Vec::new(),
-            false,
-            false,
+            &Term::nil(),
         );
 
         let DistSpawnOutcome::Spawned {
@@ -14436,8 +15209,7 @@ mod tests {
             module,
             function,
             Vec::new(),
-            false,
-            true,
+            &opts_atoms(&["monitor"]),
         );
 
         let DistSpawnOutcome::Spawned {
@@ -14494,8 +15266,7 @@ mod tests {
             module,
             function,
             Vec::new(),
-            true,
-            true,
+            &opts_atoms(&["link", "monitor"]),
         );
 
         let DistSpawnOutcome::Spawned {
@@ -14544,8 +15315,7 @@ mod tests {
             module,
             function,
             Vec::new(),
-            true,
-            false,
+            &opts_atoms(&["link"]),
         );
         assert!(
             matches!(outcome, DistSpawnOutcome::Failed),
@@ -14590,8 +15360,7 @@ mod tests {
             module,
             function,
             Vec::new(),
-            true,
-            false,
+            &opts_atoms(&["link"]),
         )
         else {
             panic!("spawn must succeed");
@@ -16704,8 +17473,7 @@ mod tests {
             arity: 0,
             args: off(Term::nil()),
             request_ref: reference(9),
-            link: true,
-            monitor: true,
+            options: off(opts_atoms(&["link", "monitor"])),
         });
         t.pending_dist_spawn_links.push(PendingDistSpawnLink {
             peer_node: peer_node.clone(),
@@ -16832,8 +17600,7 @@ mod tests {
             request_ref: domain
                 .mint_ref([1, 0, 0])
                 .expect("valid local spawn-request ref"),
-            link: false,
-            monitor: true,
+            options: off(opts_atoms(&["monitor"])),
         });
 
         assert!(t.pending_dist_term_roots_mut().next().is_none());

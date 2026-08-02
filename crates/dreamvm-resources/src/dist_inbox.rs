@@ -620,19 +620,18 @@ pub enum DistEvent {
         arity: u32,
         /// Detached argument list (already converted from ETF).
         args: OffHeapTerm,
-        /// Whether a link should be established (from the Opts list).
+        /// Detached wire `Opts` list, verbatim (already converted from ETF).
         ///
-        /// OTP: `SpawnOption::Link` maps to `SPO_LINK`; the reply sets
-        /// `ERTS_DIST_SPAWN_FLAG_LINK` (bit 0).
-        link: bool,
-        /// Whether a monitor (remote requester watching the new local child)
-        /// should be established (from the Opts list).
+        /// Carried whole rather than pre-reduced to link/monitor booleans
+        /// because the receiver validates a CLOSED set and answers `badopt`
+        /// for anything outside it -- a decision that needs every element,
+        /// including the ones this node does not act on. `link` and `monitor`
+        /// map to OTP's `SPO_LINK` / `SPO_MONITOR` and to reply flag bits 0
+        /// and 1 (`ERTS_DIST_SPAWN_FLAG_LINK` / `_MONITOR`); the rest feed
+        /// `erl_create_process`'s `ErlSpawnOpts`.
         ///
-        /// OTP: `SpawnOption::Monitor` maps to `SPO_MONITOR`;
-        /// `erl_create_process` creates an `ERTS_MON_TYPE_DIST_PROC` monitor
-        /// keyed on the spawn ref and the reply sets
-        /// `ERTS_DIST_SPAWN_FLAG_MONITOR` (bit 1).
-        monitor: bool,
+        /// OTP: `erts_parse_spawn_opts(&so, opts, NULL, 0)` at `dist.c:2930`.
+        options: OffHeapTerm,
     },
 
     /// A spawn reply arrived from a remote node (`DOP_SPAWN_REPLY`, op 31/32).

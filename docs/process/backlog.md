@@ -1224,26 +1224,22 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 Items left open by the cross-crate distribution chunk, each with an
 evidence-backed design note in its commit history and
-`docs/upstream-footguns.md`. The fourth, the reverse link-death exit
-dropping the dying process's token, shipped on 2026-08-02; its bullet is
-gone and the three below remain. Ordinals are avoided here on purpose --
-an earlier revision numbered the items and the numbering rotted the
-moment one landed.
+`docs/upstream-footguns.md`. Two have shipped: the reverse link-death
+exit dropping the dying process's token, and the `DOP_SPAWN_REQUEST`
+spawn-options item -- both on 2026-08-02. The options item left the part
+of itself that lives in `erly-erldist` behind, which is the codec bullet
+below rather than a survival of the original. Ordinals are avoided here
+on purpose -- an earlier revision numbered the items and the numbering
+rotted the moment one landed.
 
-**Sequencing (corrected 2026-08-01 against OTP-29 source).** **The
-spawn-token item and the spawn-options item collide** -- both rewrite
-`DistEvent::SpawnRequest` (`dreamvm-resources/src/dist_inbox.rs`),
-`PendingDistSpawnRequest` (`dreamvm-process/src/table.rs`), `router.rs`'s
-spawn-request arm, `client.rs::send_spawn_request`, and
-`bif_erts_internal_dist_spawn_request_4`.
-
-Do **spawn options before the spawn token**: the options item
-restructures those types (`link: bool, monitor: bool` becomes the full
-option list) while the token item only appends a `trace_token` field, and
-appending to a restructured type is trivial where the reverse is not.
-Ordering it that way also gives the token item's `badopt`-reply seq-trace
-path a `badopt` reply to attach to, which does not exist today. The erly
-half of the `set_net_ticktime` item runs free in parallel with anything.
+**Sequencing.** The spawn-options item shipped on 2026-08-02 and its
+bullet is gone; it restructured `DistEvent::SpawnRequest`
+(`dreamvm-resources/src/dist_inbox.rs`) and `PendingDistSpawnRequest`
+(`dreamvm-process/src/table.rs`) to carry the whole option list, so the
+spawn-token item is now the plain `trace_token` field-append it was
+ordered to be, and the `badopt` reply its seq-trace path has to attach to
+now exists. The erly half of the `set_net_ticktime` item runs free in
+parallel with anything.
 
 - **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
   `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
@@ -1254,32 +1250,43 @@ half of the `set_net_ticktime` item runs free in parallel with anything.
   trace has a hole rather than an obvious break, so this needs a
   differential against a live peer, not a unit assertion.
 
-- **`DOP_SPAWN_REQUEST` spawn options.** Not "DREAM ignores some
-  options": OTP *rejects* what it does not fully understand. The sender
-  strips the `reply` / `reply_tag` / `monitor` / `link` tuples and
-  forwards everything else verbatim; the receiver `badopt`s anything
-  outside its accepted set. DREAM's `SpawnOpts` already has every field
-  in that set except `async_dist` **and `scheduler`** -- OTP validates
-  `{scheduler, N}` against the scheduler count and `badopt`s an
-  out-of-range value, so it cannot be silently absent either.
+- **`erly-erldist` spawn-option codec gaps (left by the shipped
+  `DOP_SPAWN_REQUEST` options item).** The dreamvm half landed on
+  2026-08-02: the sender forwards unintercepted options verbatim and
+  `badopt`s a malformed `{reply,_}` / `{link,_}` / `{monitor,_}`, and the
+  receiver validates the closed accepted set and answers `badopt` with a
+  zero flag word without touching the connection
+  (`ProcessTable::parse_dist_spawn_opts`, `DistSpawnOutcome::BadOpt`).
+  Three things in that item are NOT fixed, because all three live in
+  `erly-erldist/src/connection.rs` and the dreamvm side cannot reach
+  them. Each is a `DistError` out of `decode_spawn_opts` /
+  `decode_one_spawn_opt`, which fails the whole control-message decode
+  and so is connection-affecting where OTP replies `badopt` and keeps
+  talking:
 
-  Two things the original entry did not say, both found on the
-  2026-08-01 survey. DREAM's sender does not merely fail to forward
-  unknown options: it **silently accepts an invalid `{reply, V}`** that
-  OTP `badopt`s at the sender, and it turns an **improper opts list into
-  a connection-affecting `BadFraming`** where OTP replies `badopt` and
-  keeps the connection. (OTP's own `if (opts_error > 1) goto
-  invalid_message` is dead code -- `erts_parse_spawn_opts` never returns
-  greater than 1 -- so an improper list is a `badopt`, never a
-  connection kill. `invalid_message` is reserved for structural faults:
-  bad arity, non-external ref, non-pid group leader, malformed MFA.)
+  - an **improper `Opts` list** returns `BadFraming` ("SpawnRequest Opts
+    must be a proper list (improper tail)"). OTP's receiver treats it as
+    `badopt` -- `erts_parse_spawn_opts` returns `1` and `dist.c` folds
+    every non-zero return into `am_badopt`; its `if (opts_error > 1) goto
+    invalid_message` guard is dead code. The dreamvm-side grammar already
+    answers `badopt` for an improper list, but the decoder rejects the
+    frame before it can run.
+  - `{max_heap_size, #{size => N}}` -- a **valid** OTP option -- draws
+    `BadFraming` from `extract_u64`, because the decoder models the value
+    as a `u64` and never as a map. Same for a non-atom `{priority, V}`
+    (`IdentityKindMismatch` from `extract_atom`). Both are shapes a real
+    OTP peer can send.
+  - `SpawnOption::GroupLeader(Pid)` models a `{group_leader, _}` spawn
+    option that **does not exist** in OTP, so anything encoding one would
+    draw a `badopt` from a real peer. Dormant (dreamvm never encodes
+    one), but it is a wrong model of the protocol in a shared crate.
 
-  And a latent bug in the shared codec: `erly-erldist` models
-  `SpawnOption::GroupLeader(Pid)`, but OTP has **no** `{group_leader,_}`
-  spawn option, so anything that encoded one would draw a `badopt` from
-  a real peer. Dormant today because DREAM builds the wire list from
-  scratch, but it is a wrong model of the protocol sitting in a crate
-  the whole workspace shares. Remove or annotate it with this item.
+  The fix is one erly change: make `decode_one_spawn_opt` fall back to
+  `SpawnOption::Other(term)` for every shape it does not model instead of
+  erroring, let `decode_spawn_opts` carry an improper tail through to the
+  consumer, and drop `GroupLeader`. Needs its own review and a version
+  bump before dreamvm can consume it; until then the dreamvm-side
+  `badopt` grammar is unreachable for exactly those inputs.
 
 - **`set_net_ticktime`.** The native `net_kernel` host answers
   `get_net_ticktime` and has no setter, and a node-side setter alone

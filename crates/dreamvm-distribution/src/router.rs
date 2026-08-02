@@ -131,6 +131,80 @@ fn admitted_external_ref(
 /// stale-incarnation identities remain External. This domain-aware decode is
 /// the single payload choke point; no visible-field rewrite may manufacture
 /// local authority.
+/// Re-materialise the wire `Opts` list of a `DOP_SPAWN_REQUEST` as an ETF term.
+///
+/// `erly-erldist` decodes the list into `Vec<SpawnOption>`, naming the handful
+/// of forms it models and keeping everything else in `SpawnOption::Other` as
+/// the original term, so this reverses exactly what its encoder would emit. The
+/// receiver validates the reconstructed list against OTP's closed accepted set;
+/// it must therefore see the elements this crate does not model, not just the
+/// named ones.
+///
+/// # Errors
+///
+/// `SpawnOption` is `#[non_exhaustive]`, so a future `erly-erldist` can name a
+/// form this function has no rendering for. That is a version skew, not peer
+/// input, and it returns [`DistError::UnsupportedTermShape`] rather than
+/// guessing an encoding -- an option rendered wrong would be validated against
+/// the wrong grammar and could spawn a process the peer did not ask for.
+fn spawn_opts_to_etf(options: &[SpawnOption]) -> Result<erly_etf::Term, DistError> {
+    use erly_etf::Term as EtfTerm;
+    fn atom(name: &[u8]) -> EtfTerm {
+        EtfTerm::Atom(erly_symbols::Atom::from_utf8(name).expect("static option atom"))
+    }
+    /// Mirror `erly-erldist`'s own `encode_u64_as_term` width selection so a
+    /// value round-trips to the same ETF shape it arrived in.
+    fn encode_u64_etf(v: u64) -> EtfTerm {
+        if v <= u64::from(u8::MAX) {
+            EtfTerm::SmallInteger(v as u8)
+        } else if v <= i32::MAX as u64 {
+            EtfTerm::Integer(v as i32)
+        } else {
+            let mut digits = Vec::with_capacity(8);
+            let mut remaining = v;
+            while remaining > 0 {
+                digits.push((remaining & 0xff) as u8);
+                remaining >>= 8;
+            }
+            EtfTerm::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits,
+            })
+        }
+    }
+    let elements: Vec<EtfTerm> = options
+        .iter()
+        .map(|opt| match opt {
+            SpawnOption::Link => Ok(atom(b"link")),
+            SpawnOption::Monitor => Ok(atom(b"monitor")),
+            SpawnOption::Priority(p) => Ok(EtfTerm::Tuple(vec![
+                atom(b"priority"),
+                EtfTerm::Atom(p.clone()),
+            ])),
+            SpawnOption::GroupLeader(pid) => Ok(EtfTerm::Tuple(vec![
+                atom(b"group_leader"),
+                EtfTerm::Pid(pid.clone()),
+            ])),
+            SpawnOption::MaxHeapSize(n) => Ok(EtfTerm::Tuple(vec![
+                atom(b"max_heap_size"),
+                encode_u64_etf(*n),
+            ])),
+            SpawnOption::Other(t) => Ok(t.clone()),
+            _ => Err(DistError::UnsupportedTermShape {
+                reason: "spawn request option variant not modelled by this erly-erldist",
+            }),
+        })
+        .collect::<Result<Vec<EtfTerm>, DistError>>()?;
+    if elements.is_empty() {
+        Ok(EtfTerm::Nil)
+    } else {
+        Ok(EtfTerm::List {
+            elements,
+            tail: Box::new(EtfTerm::Nil),
+        })
+    }
+}
+
 fn decode_inbound_payload(
     payload: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -1129,10 +1203,35 @@ pub fn collect_dist_events_for_recipient(
             // Decode the ETF arg list under the inbox's VM identity domain.
             // Exact-current identities become provenance-bearing local
             // wrappers; stale and foreign identities remain external.
+            // The `Opts` list travels whole: the receiver validates a closed
+            // set and answers `badopt` for anything outside it, which it cannot
+            // decide from link/monitor booleans. Re-materialise the ETF list
+            // the peer sent (`SpawnOption::Other` already holds unrecognised
+            // elements verbatim) and decode it under the same identity domain
+            // as the arguments -- a `{monitor, [{tag, Pid}]}` tag can carry an
+            // identity, and it must be classified, not trusted.
+            // A variant this build cannot render is dropped like any other
+            // undecodable payload in this arm (`Ok(None)` below takes the same
+            // exit): silently answering `badopt` would tell the peer its option
+            // list was wrong when the truth is that this node is behind.
+            let Ok(opts_etf) = spawn_opts_to_etf(options) else {
+                return Ok(false);
+            };
+            let opts_term = match decode_inbound_payload(&opts_etf, atom_table, identity_domain) {
+                Ok(Some(term)) => term,
+                Ok(None) => return Ok(false),
+                Err(e) => {
+                    if matches!(
+                        e,
+                        DistError::AtomCapExceeded { .. } | DistError::IdentityClassification(_)
+                    ) {
+                        return Err(e);
+                    }
+                    return Ok(false);
+                }
+            };
             match decode_inbound_payload(arg_list, atom_table, identity_domain) {
                 Ok(Some(args_term)) => {
-                    let link = options.iter().any(|o| matches!(o, SpawnOption::Link));
-                    let monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
                     inbox.push(DistEvent::SpawnRequest {
                         peer_node: peer_node.clone(),
                         request_id,
@@ -1145,8 +1244,7 @@ pub fn collect_dist_events_for_recipient(
                         function: function.as_str().to_owned(),
                         arity: *arity,
                         args: transfer_term(args_term),
-                        link,
-                        monitor,
+                        options: transfer_term(opts_term),
                     });
                     Ok(true)
                 }
@@ -1940,8 +2038,7 @@ pub fn apply_events_to_table(
                 function,
                 arity: _arity,
                 args,
-                link,
-                monitor,
+                options,
             } => {
                 let from_inner = from.clone();
                 let request_ref = request_id.clone();
@@ -1992,8 +2089,7 @@ pub fn apply_events_to_table(
                     module_idx,
                     func_idx,
                     spawn_args,
-                    link,
-                    monitor,
+                    options.as_term(),
                 ) {
                     DistSpawnOutcome::Spawned {
                         child,
@@ -2048,6 +2144,20 @@ pub fn apply_events_to_table(
                             to: from.to_erly(),
                             flags: SpawnReplyFlags::from_raw(0),
                             result: SpawnResult::Error(system_limit),
+                            trace_token: None,
+                        }
+                    }
+                    // An option outside the accepted set: reply `badopt` with a
+                    // zero flag word and leave the connection alone. OTP's
+                    // `dist_spawn_error:` path (`dist.c:2936-2975`).
+                    DistSpawnOutcome::BadOpt => {
+                        let badopt =
+                            erly_symbols::Atom::from_utf8(b"badopt").expect("badopt is valid");
+                        DistMessage::SpawnReply {
+                            request_id: request_id.to_erly(),
+                            to: from.to_erly(),
+                            flags: SpawnReplyFlags::from_raw(0),
+                            result: SpawnResult::Error(badopt),
                             trace_token: None,
                         }
                     }
@@ -2774,6 +2884,19 @@ mod tests {
 
     fn off(term: dreamvm_term::Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
+    /// Build a `DOP_SPAWN_REQUEST` option list of bare atoms.
+    fn opts_list(names: &[&str]) -> dreamvm_term::Term {
+        names
+            .iter()
+            .rev()
+            .fold(dreamvm_term::Term::nil(), |acc, n| {
+                dreamvm_term::Term::cons(
+                    dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(n.as_bytes()).unwrap()),
+                    acc,
+                )
+            })
     }
 
     fn distributed_inbox(
@@ -4727,8 +4850,7 @@ mod tests {
             function: "apply".to_owned(),
             arity: 0,
             args: off(dreamvm_term::Term::nil()),
-            link: true,
-            monitor: false,
+            options: off(opts_list(&["link"])),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -4776,6 +4898,83 @@ mod tests {
         );
     }
 
+    /// A SPAWN_REQUEST whose `Opts` fall outside the receiver's accepted set is
+    /// answered with `badopt` and a ZERO flag word -- and nothing else: no
+    /// child, no link or monitor pair for the connection to record, and above
+    /// all no connection teardown.
+    ///
+    /// The last part is the whole point. OTP reaches `invalid_message` (which
+    /// does kill the connection) only for structural faults; option grammar is
+    /// not structure, and its `if (opts_error > 1) goto invalid_message` guard
+    /// at `dist.c:2933` is dead code because `erts_parse_spawn_opts` never
+    /// returns more than 1. DREAM used to have no `badopt` in the distribution
+    /// path at all: an unknown option decoded to `SpawnOption::Other` and was
+    /// silently discarded, so the peer got a child it had asked to be
+    /// configured differently.
+    ///
+    /// OTP: `dist.c:2930-2975` (`dist_spawn_error:` ->
+    /// `erts_dsig_send_spawn_reply(..., make_small(0), am_badopt, token)`).
+    #[test]
+    fn apply_spawn_request_with_a_rejected_option_replies_badopt_and_spawns_nothing() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let before = table.len();
+
+        let remote_parent = ErlPid::new("peer@host".parse().unwrap(), 99, 0, 0);
+        let req_ref = DreamRef::external(make_erl_ref(11));
+
+        // `{reply, error_only}` is a perfectly good option at the INITIATOR and
+        // is exactly what OTP's sender strips before the wire; a peer that sent
+        // it anyway is asking for something the target cannot honour.
+        let opts = dreamvm_term::Term::cons(
+            dreamvm_term::Term::tuple(vec![
+                dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"reply").unwrap()),
+                dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"error_only").unwrap()),
+            ]),
+            dreamvm_term::Term::nil(),
+        );
+
+        let event = DistEvent::SpawnRequest {
+            peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
+            request_id: req_ref,
+            from: DreamPid::external(remote_parent.clone()),
+            group_leader: DreamPid::external(remote_parent.clone()),
+            module: "erlang".to_owned(),
+            function: "apply".to_owned(),
+            arity: 0,
+            args: off(dreamvm_term::Term::nil()),
+            options: off(opts),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+
+        assert_eq!(outcome.replies.len(), 1, "exactly one SPAWN_REPLY");
+        match &outcome.replies[0] {
+            DistMessage::SpawnReply { result, flags, .. } => {
+                assert_eq!(
+                    result,
+                    &SpawnResult::Error(erly_symbols::Atom::from_utf8(b"badopt").unwrap()),
+                    "a rejected option list answers the atom `badopt`"
+                );
+                assert_eq!(
+                    flags.to_raw(),
+                    0,
+                    "the badopt reply carries a zero flag word"
+                );
+            }
+            other => panic!("expected an Error SPAWN_REPLY, got {other:?}"),
+        }
+        assert_eq!(table.len(), before, "badopt must not create a child");
+        assert!(outcome.spawn_links.is_empty(), "no link pair to record");
+        assert!(
+            outcome.spawn_monitors.is_empty(),
+            "no monitor triple to record"
+        );
+    }
+
     /// A SPAWN_REQUEST WITH the monitor option from a remote requester must
     /// spawn the child, set the reply's monitor_setup flag (bit 1,
     /// `ERTS_DIST_SPAWN_FLAG_MONITOR`, `dist.h:186`), record the remote
@@ -4814,8 +5013,7 @@ mod tests {
             function: "apply".to_owned(),
             arity: 0,
             args: off(dreamvm_term::Term::nil()),
-            link: false,
-            monitor: true,
+            options: off(opts_list(&["monitor"])),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -4893,8 +5091,7 @@ mod tests {
             function: "apply".to_owned(),
             arity: 0,
             args: off(dreamvm_term::Term::nil()),
-            link: true,
-            monitor: true,
+            options: off(opts_list(&["link", "monitor"])),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
@@ -4961,8 +5158,7 @@ mod tests {
             function: "apply".to_owned(),
             arity: 0,
             args: off(dreamvm_term::Term::nil()),
-            link: false,
-            monitor: false,
+            options: off(dreamvm_term::Term::nil()),
         };
 
         let outcome = apply_events_to_table(vec![event], &mut table, &at);

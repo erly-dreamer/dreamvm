@@ -1154,8 +1154,7 @@ pub(crate) async fn flush_dist_spawn_requests(
                 entry.arity,
                 &entry.args,
                 entry.request_ref.clone(),
-                entry.link,
-                entry.monitor,
+                entry.options.as_term(),
             )
             .await;
         match result {

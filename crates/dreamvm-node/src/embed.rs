@@ -325,6 +325,15 @@ mod multi_scheduler_tests {
     use super::{NamedNodeConfig, build_named_node};
     use crate::{DreamNode, EpmdLease, EpmdStrategy};
 
+    /// The `[link, monitor]` wire option list a linked+monitored spawn request
+    /// carries, in the order OTP's rebuild emits it.
+    fn link_monitor_opts() -> Term {
+        Term::cons(
+            Term::atom(Atom::known("link")),
+            Term::cons(Term::atom(Atom::known("monitor")), Term::nil()),
+        )
+    }
+
     const NODE: &str = "multi_send_embed@127.0.0.1";
     const PEER: &str = "multi_send_peer@127.0.0.1";
     const COOKIE: &str = "multi_scheduler_send_cookie";
@@ -1918,8 +1927,7 @@ mod multi_scheduler_tests {
                         arity: 0,
                         args: OffHeapTerm::detach(&Term::nil()),
                         request_ref: request_ref.clone(),
-                        link: false,
-                        monitor: false,
+                        options: OffHeapTerm::detach(&Term::nil()),
                     });
                 self.setup
                     .send((
@@ -2021,8 +2029,7 @@ mod multi_scheduler_tests {
                         function: "node".to_owned(),
                         arity: 0,
                         args: OffHeapTerm::detach(&Term::nil()),
-                        link: true,
-                        monitor: true,
+                        options: OffHeapTerm::detach(&link_monitor_opts()),
                     });
                 scheduler.dist_inbox_notify().notify_one();
                 return;
@@ -2123,8 +2130,7 @@ mod multi_scheduler_tests {
                         arity: 0,
                         args: OffHeapTerm::detach(&Term::nil()),
                         request_ref: request_ref.clone(),
-                        link: true,
-                        monitor: true,
+                        options: OffHeapTerm::detach(&link_monitor_opts()),
                     });
                 self.setup
                     .send((

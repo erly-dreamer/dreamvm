@@ -5663,8 +5663,7 @@ impl Scheduler {
                     function,
                     arity: _,
                     args,
-                    link,
-                    monitor,
+                    options,
                 } => {
                     use dreamvm_process::{DistSpawnOutcome, PendingDistSpawnReply};
 
@@ -5702,8 +5701,7 @@ impl Scheduler {
                         module_idx,
                         func_idx,
                         spawn_args,
-                        link,
-                        monitor,
+                        options.as_term(),
                     );
 
                     let reply = match outcome {
@@ -5735,6 +5733,18 @@ impl Scheduler {
                             request_id: request_ref,
                             result: None,
                             error_reason: "system_limit".to_owned(),
+                            link_setup: false,
+                            monitor_setup: false,
+                        },
+                        // Option list outside the accepted set: `badopt` with a
+                        // zero flag word, connection untouched. OTP
+                        // `dist.c:2930-2975`.
+                        DistSpawnOutcome::BadOpt => PendingDistSpawnReply {
+                            peer_node,
+                            to: from_inner,
+                            request_id: request_ref,
+                            result: None,
+                            error_reason: "badopt".to_owned(),
                             link_setup: false,
                             monitor_setup: false,
                         },
@@ -9000,8 +9010,10 @@ mod migration_locality_tests {
                 arity: 0,
                 args: dreamvm_term::OffHeapTerm::detach(&Term::nil()),
                 request_ref: request_ref.clone(),
-                link: true,
-                monitor: false,
+                options: dreamvm_term::OffHeapTerm::detach(&Term::cons(
+                    Term::atom(Atom::known("link")),
+                    Term::nil(),
+                )),
             });
         assert!(scheduler.holds_scheduler_local_state(&requester));
         scheduler

@@ -1,0 +1,310 @@
+//! Two-node differential: `DOP_SPAWN_REQUEST` option handling, both
+//! directions, against OTP-29.
+//!
+//! # What it proves
+//!
+//! OTP's spawn-request sender intercepts exactly `link` / `monitor` and the
+//! four `{reply_tag,_}` / `{reply,_}` / `{monitor,_}` / `{link,_}` tuples and
+//! forwards everything else to the target VERBATIM
+//! (`erts_internal_dist_spawn_request_4`, `dist.c:5874-6060`). Its receiver
+//! then validates the list against a CLOSED accepted set and answers `badopt`
+//! for anything outside it, WITHOUT tearing the connection down
+//! (`erts_parse_spawn_opts` at `erl_process.c:12222`, called from
+//! `dist.c:2930`; the `if (opts_error > 1) goto invalid_message` guard beside
+//! that call is dead code, because the parser never returns more than 1).
+//!
+//! Both halves are observable across the wire, and each is checked against a
+//! live OTP node rather than against our own model:
+//!
+//! - SENDER. The node under test issues `spawn_request(Peer, ...)` with an
+//!   option the peer does not accept. A real OTP receiver answers `badopt`, so
+//!   `error/badopt` is proof the sender FORWARDED the option. DREAM used to
+//!   rebuild the wire list from two booleans, which dropped the option and got
+//!   a happily-spawned child instead.
+//! - RECEIVER. The peer issues the mirror-image request AT the node under test.
+//!   The reply is asserted, and then -- the field that actually matters -- the
+//!   connection is checked to be still up WITHOUT sending anything that could
+//!   re-establish it. `badopt` is a reply, not a framing fault.
+//!
+//! A valid-but-unmodelled option (`{priority, high}`) rides alongside in both
+//! directions so the change cannot pass by rejecting everything.
+//!
+//! # Topology
+//!
+//! A single OTP peer node `P` (an `erl` relay loop on a private epmd) is the
+//! constant peer in both runs. The node UNDER TEST -- OTP `erl` for the
+//! reference, `dreamvm erl` for DREAM -- brings up distribution, connects to
+//! `P`, and runs the four probes plus the liveness check. Keeping `P` constant
+//! keeps the two runs apples-to-apples on the node under test.
+//!
+//! Skips (never fails the gate) when the pinned OTP is absent or the private
+//! epmd / peer cannot start.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.join("bin/erl").exists().then_some(root)
+}
+
+fn dream_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
+}
+
+/// A likely-free TCP port for the private epmd (bind-and-drop probe).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral")
+        .local_addr()
+        .expect("local_addr")
+        .port()
+}
+
+struct EpmdGuard {
+    epmd: Child,
+}
+
+impl EpmdGuard {
+    fn start(otp_root: &Path, port: u16) -> std::io::Result<Self> {
+        let epmd = Command::new(otp_root.join("bin/epmd"))
+            .env("ERL_EPMD_PORT", port.to_string())
+            .args(["-port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(Self { epmd })
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        let _ = self.epmd.kill();
+        let _ = self.epmd.wait();
+    }
+}
+
+/// A plain OTP peer node (`erl -sname <node>`) on the private epmd.
+///
+/// It is the spawn TARGET for the sender-direction probes and the spawn
+/// REQUESTER for the receiver-direction ones, driven by a registered `relay`
+/// loop so the node under test can ask for a request to be aimed back at
+/// itself.
+struct PeerGuard {
+    peer: Child,
+}
+
+impl PeerGuard {
+    fn start(otp_root: &Path, epmd_port: u16, node: &str, cookie: &str) -> std::io::Result<Self> {
+        let peer = Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-sname",
+                node,
+                "-setcookie",
+                cookie,
+                "-eval",
+                "register(relay, self()), \
+                 F = fun F() -> receive {spawn_req, From, Node, Opts} -> \
+                     R = spawn_request(Node, erlang, node, [], Opts), \
+                     Res = receive \
+                             {spawn_reply, R, ok, _} -> ok; \
+                             {spawn_reply, R, error, Rsn} -> Rsn \
+                           after 5000 -> timeout end, \
+                     From ! {spawn_res, Res}, F() end end, \
+                 F().",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::sleep(Duration::from_millis(1500));
+        Ok(Self { peer })
+    }
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        let _ = self.peer.kill();
+        let _ = self.peer.wait();
+    }
+}
+
+fn stdout_of(cmd: &mut Command) -> String {
+    let out = cmd.output().expect("spawn failed");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn tagged_line<'a>(out: &'a str, tag: &str) -> Option<&'a str> {
+    out.lines().find_map(|l| l.trim().strip_prefix(tag))
+}
+
+/// Every probe line the node-under-test eval prints, in the order it prints
+/// them. The receiver-direction liveness check sits between the two RECV
+/// probes on purpose: it has to run BEFORE anything that could re-establish a
+/// connection the `badopt` might have killed.
+const PROBES: &[&str] = &[
+    "SEND_UNKNOWN=",
+    "SEND_PRIO=",
+    "RECV_UNKNOWN=",
+    "PEER_STILL_CONNECTED=",
+    "RECV_PRIO=",
+];
+
+/// The node-under-test eval, parameterised by this node's short name and the
+/// peer's full node name.
+///
+/// `erlang:node/0` is the spawned MFA in both directions: arity 0, present on
+/// every node, and irrelevant to what is being measured -- the reply, not the
+/// child, is the observable.
+fn eval_src(uname: &str, peer_node: &str) -> String {
+    format!(
+        "{{ok,_}}=net_kernel:start([{uname},shortnames]), \
+         pong=net_adm:ping('{peer_node}'), \
+         Self=self(), \
+         Ask=fun(Opts) -> \
+             R=spawn_request('{peer_node}', erlang, node, [], Opts), \
+             receive {{spawn_reply, R, ok, _}} -> ok; \
+                     {{spawn_reply, R, error, Rsn}} -> Rsn \
+             after 5000 -> timeout end \
+         end, \
+         Back=fun(Opts) -> \
+             {{relay, '{peer_node}'}} ! {{spawn_req, Self, node(), Opts}}, \
+             receive {{spawn_res, X}} -> X after 5000 -> timeout end \
+         end, \
+         io:format(\"SEND_UNKNOWN=~p~n\",[Ask([{{sideways,1}}])]), \
+         io:format(\"SEND_PRIO=~p~n\",[Ask([{{priority,high}}])]), \
+         io:format(\"RECV_UNKNOWN=~p~n\",[Back([{{sideways,1}}])]), \
+         io:format(\"PEER_STILL_CONNECTED=~p~n\",[lists:member('{peer_node}', nodes())]), \
+         io:format(\"RECV_PRIO=~p~n\",[Back([{{priority,high}}])]), \
+         halt(0)."
+    )
+}
+
+/// Read every probe line out of one run, failing loudly if any is missing.
+fn probes_of(out: &str, who: &str) -> Vec<(String, String)> {
+    PROBES
+        .iter()
+        .map(|tag| {
+            let val = tagged_line(out, tag).unwrap_or_else(|| {
+                panic!("{who} produced no {tag} line (dist bring-up failed?); got {out:?}")
+            });
+            ((*tag).to_owned(), val.trim().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    let cookie = "spawn_opts_dist_cookie";
+    let peer_short = "sopeer";
+    let _peer = match PeerGuard::start(&otp_root, epmd_port, peer_short, cookie) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start the OTP peer node ({e})");
+            return;
+        }
+    };
+
+    // Resolve the peer's full node name from an OTP probe, so both runs dial
+    // the identical peer sysname.
+    let host_probe = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let Some(host) = tagged_line(&host_probe, "HOST=").map(|s| s.trim().to_string()) else {
+        eprintln!("skip: could not resolve the short hostname; got {host_probe:?}");
+        return;
+    };
+    let peer_node = format!("{peer_short}@{host}");
+
+    // --- OTP reference. ---
+    let otp_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-setcookie",
+                cookie,
+                "-eval",
+                &eval_src("sootp", &peer_node),
+            ])
+            .stderr(Stdio::null()),
+    );
+    let otp = probes_of(&otp_out, "OTP reference");
+
+    // Sanity on the reference itself: if these do not hold, the probe is not
+    // measuring what the comment claims and DREAM matching it means nothing.
+    let otp_map: std::collections::HashMap<&str, &str> =
+        otp.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        otp_map["SEND_UNKNOWN="], "badopt",
+        "OTP sanity: an unintercepted option is forwarded and the receiver \
+         refuses it\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["RECV_UNKNOWN="], "badopt",
+        "OTP sanity: the receiver refuses an option outside its accepted set\
+         \n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["PEER_STILL_CONNECTED="], "true",
+        "OTP sanity: badopt is a reply, not a framing fault -- the connection \
+         survives it\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["SEND_PRIO="], "ok",
+        "OTP sanity: {{priority, high}} is inside the accepted set\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["RECV_PRIO="], "ok",
+        "OTP sanity: {{priority, high}} is inside the accepted set\n(full: {otp_out:?})"
+    );
+
+    // --- DREAM under test, same peer. ---
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-setcookie",
+                cookie,
+                "-eval",
+                &eval_src("sodrm", &peer_node),
+            ])
+            .stderr(Stdio::null()),
+    );
+    let dream = probes_of(&dream_out, "DREAM");
+
+    assert_eq!(
+        dream, otp,
+        "DREAM's DOP_SPAWN_REQUEST option handling must match OTP on every \
+         probe.\n  DREAM: {dream:?}\n  OTP:   {otp:?}\n  (DREAM full: {dream_out:?})"
+    );
+}

@@ -440,6 +440,17 @@ migration keeps the reconnect fence armed until the destination has observed
 node-down, closing the ordering window between the separate distribution and
 migration inboxes without pinning application work to one scheduler.
 
+An inbound distributed spawn request is validated against a closed set of
+options before any child exists. Accepting an option means honouring it, so an
+option list carrying anything outside that set (including an improper list, and
+including the initiator-local reply options that only mean something at the
+requester) is refused as `badopt` and creates nothing. A refusal is an answer,
+not a fault: the connection is unaffected, and the caller sends the peer a spawn
+reply naming the refusal. `{scheduler, N}` is range-checked against the number
+of scheduler siblings wired into the table and then dropped, because scheduler
+placement is decided above this layer; every other accepted option reaches the
+child's spawn options.
+
 An initiator-side spawn reply reaches process ownership as one typed result:
 accepted replies carry the remote child pid, while refused replies carry only
 their error reason. Relationship confirmation bits can therefore install a

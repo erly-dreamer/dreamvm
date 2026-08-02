@@ -23,7 +23,8 @@ use dreamvm_resources::{
 };
 use dreamvm_term::{
     ExternalNodeLease, NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef,
-    Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
+    ReprView, Term, VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError,
+    VmWireIdentity,
 };
 use erly_erldist::AltactTarget;
 use erly_erldist_tls_tokio::{
@@ -50,6 +51,45 @@ use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
 
 type PendingLocalIdentityReservation = Arc<Mutex<Option<NodeIdentityReservation>>>;
+
+/// Convert an already-reduced `DOP_SPAWN_REQUEST` option list into the wire
+/// representation, preserving every element.
+///
+/// `link` and `monitor` map to the named `SpawnOption` variants because that is
+/// what `erly-erldist`'s encoder emits for them; everything else rides as
+/// `SpawnOption::Other`, whose encoder is the identity. Rebuilding the list
+/// from a set of recognised keys would silently drop options the peer
+/// understands and this crate does not -- the exact failure OTP avoids by
+/// forwarding the caller's list verbatim.
+///
+/// # Errors
+///
+/// Returns `Err` when an option element cannot be ETF-encoded, or when the
+/// term is not a proper list (the BIF rejects an improper `Opts` before it can
+/// reach here, so a non-list is an internal inconsistency, not peer input).
+fn spawn_options_from_term(options: &Term) -> Result<Vec<erly_erldist::SpawnOption>, DistError> {
+    use erly_erldist::SpawnOption;
+    let mut out = Vec::new();
+    let mut cur = options;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(out),
+            ReprView::Cons(head, tail) => {
+                out.push(match head.view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "link" => SpawnOption::Link,
+                    ReprView::Atom(a) if a.atom().as_str() == "monitor" => SpawnOption::Monitor,
+                    _ => SpawnOption::Other(dream_to_etf(head)?),
+                });
+                cur = tail;
+            }
+            _ => {
+                return Err(DistError::UnsupportedTermShape {
+                    reason: "spawn request option list is not a proper list",
+                });
+            }
+        }
+    }
+}
 
 /// Distribution capabilities advertised by DREAM.
 ///
@@ -2140,8 +2180,7 @@ impl PeerConnection {
         arity: u32,
         args: &Term,
         request_ref: DreamRef,
-        link: bool,
-        monitor: bool,
+        options: &Term,
     ) -> Result<bool, DistError> {
         self.ensure_routable()?;
         if !self.negotiated_flags.contains(DFlag::Spawn) {
@@ -2172,23 +2211,15 @@ impl PeerConnection {
                 function: function_atom,
                 arity,
                 arg_list: etf_args,
-                // Carry the `link` / `monitor` spawn options into the wire
-                // option list. OTP `dist.c` `dsig_send_spawn_request` emits the
-                // (rebuilt) option list as the SPAWN_REQUEST control tuple's
-                // OptList; the peer translates `link` / `monitor` into
-                // `SPO_LINK` / `SPO_MONITOR` on the new child. Without them the
-                // peer spawns an unlinked, unmonitored child and the reverse
-                // `DOP_EXIT` / `DOP_MONITOR_P_EXIT` are never sent.
-                options: {
-                    let mut options = Vec::new();
-                    if link {
-                        options.push(erly_erldist::SpawnOption::Link);
-                    }
-                    if monitor {
-                        options.push(erly_erldist::SpawnOption::Monitor);
-                    }
-                    options
-                },
+                // The option list the BIF already reduced: OTP emits the
+                // rebuilt list as the SPAWN_REQUEST control tuple's OptList
+                // (`dist.c:6060`) -- the initiator-local forms stripped, a
+                // valid `{link,_}` / `{monitor,_}` collapsed to the bare atom,
+                // and everything else forwarded untouched. Nothing is
+                // reconstructed here from a set of options this crate happens
+                // to model: an option the peer understands and we do not must
+                // still reach it verbatim.
+                options: spawn_options_from_term(options)?,
                 trace_token: None,
             })
             .await?;
