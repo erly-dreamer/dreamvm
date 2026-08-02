@@ -68,6 +68,20 @@ struct Run {
     timed_out: bool,
 }
 
+/// Wall-clock ceiling for the DREAM leg of the metaprogramming battery.
+///
+/// Measured across eight consecutive preflight runs: 68, 69, 72, 73, 81, 96s,
+/// then 121s and 126s on the two where the host was loaded. A 120s ceiling
+/// therefore sat at roughly 130% of typical cost, which is close enough that
+/// ordinary contention decides the outcome -- the run that blew it did so at
+/// 121.07s, i.e. it was one second of scheduling noise away from passing.
+///
+/// The ceiling is here to fail a hung `dreamvm elixir`, not to police how busy
+/// the machine is. Against a ~75s baseline, five minutes is hung and anything
+/// under it is a slow host. Fourth bound of this shape sized to measurement;
+/// see the identity-provenance and otp_zoo ceilings for the same reasoning.
+const DREAM_ELIXIR_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     let start = Instant::now();
     let mut child = cmd
@@ -400,7 +414,7 @@ fn elixir_metaprogramming_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(120));
+    let actual = run_bounded(dream, DREAM_ELIXIR_TIMEOUT);
 
     assert!(
         !actual.timed_out,
