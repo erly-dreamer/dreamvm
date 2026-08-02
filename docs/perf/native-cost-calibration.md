@@ -221,6 +221,126 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
   scripts/test_native_cost_encode_hex_campaign.py
 ```
 
+## `erlang:term_to_binary/1` observational campaign
+
+The next bounded campaign isolates the encode half of the maintained ETF
+round-trip workload. It observes `erlang:term_to_binary/1` over proper lists;
+it does not attribute the broad row's decode, checksum, Erlang loop, proplist,
+bignum, binary-leaf, or VM-tier work. The source's explicit descriptor cost of
+1 remains authoritative. OTP's `erts/emulator/beam/external.c` keeps the
+ordinary fast-path baseline separate from context-owned encode work, so a
+physical instruction slope is not permission to change reductions.
+
+The exact term family is `lists:duplicate(N, 256)` at 0, 64, 256, 1,024, and
+4,000 proper-list cells. Repeating one fixed `INTEGER_EXT` value avoids both a
+representation transition and ETF's byte-list `STRING_EXT` compaction along
+the work axis, while the largest case reaches the deep-list component of
+`subsys_etf`. Its raw `term_to_binary` result is 20,007 bytes. The largest
+subject process performs 40,000 calls, and the complete campaign starts 150
+interleaved perf subjects.
+
+The checked oracle records exact result and outcome hashes from OTP 29.0.1.
+Create the campaign directory and verify the oracle before preparing the
+release subject:
+
+```console
+CARGO_TARGET=$(cargo metadata --no-deps --format-version 1 \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+CAMPAIGN_DIR="$CARGO_TARGET/perf-native-cost/term-to-binary-1"
+DREAMVM_BIN="$CARGO_TARGET/release/dreamvm"
+CAMPAIGN_ORACLE=scripts/fixtures/native-cost-term-to-binary-oracle.json
+mkdir -p "$CAMPAIGN_DIR"
+
+python3 scripts/native_cost_term_to_binary_campaign.py verify-otp \
+  --oracle "$CAMPAIGN_ORACLE" \
+  --erl "$(mise which erl)" \
+  > "$CAMPAIGN_DIR/oracle-verification.json"
+```
+
+Then build and bind the exact release executable. The preparer rejects any
+drift from a stateless, normal, descriptor-owned, capability-free DREAM BIF
+with literal and evaluated cost 1 and `source-explicit-authoritative`
+disposition:
+
+```console
+cargo build --release -p dreamvm-cli
+"$DREAMVM_BIN" inspect native-costs --json \
+  > "$CAMPAIGN_DIR/census.json"
+python3 scripts/native_cost_term_to_binary_campaign.py prepare \
+  --census "$CAMPAIGN_DIR/census.json" \
+  --oracle "$CAMPAIGN_ORACLE" \
+  > "$CAMPAIGN_DIR/sidecar.json"
+```
+
+Do not rebuild or replace the executable after saving the census. Wait for a
+quiet host and confirm that CPU 0 is an appropriate physical core:
+
+```console
+pgrep -af '([c]argo|[r]ustc|[p]erf|[d]reamvm|native_cost_calibration.py)' || true
+lscpu -e
+uptime
+```
+
+The retained attempt starts at 10,000 calls because the earlier encode-hex
+campaign showed that 1,000 calls did not separate small-call slopes reliably
+from fixed process and control work. Keep the 2% gate and pin the complete
+collector to CPU 0:
+
+```console
+timeout 30m taskset -c 0 python3 scripts/native_cost_calibration.py \
+  --executable "$DREAMVM_BIN" \
+  --sidecar "$CAMPAIGN_DIR/sidecar.json" \
+  --base-iterations 10000 \
+  --rounds 5 \
+  --noise-threshold 0.02 \
+  > "$CAMPAIGN_DIR/evidence.candidate.json" \
+  2> "$CAMPAIGN_DIR/diagnostic.txt"
+```
+
+Do not rename the candidate packet until the campaign verifier accepts it:
+
+```console
+python3 scripts/native_cost_term_to_binary_campaign.py verify \
+  --census "$CAMPAIGN_DIR/census.json" \
+  --sidecar "$CAMPAIGN_DIR/sidecar.json" \
+  --evidence "$CAMPAIGN_DIR/evidence.candidate.json" \
+  --oracle "$CAMPAIGN_ORACLE" \
+  > "$CAMPAIGN_DIR/verification.json"
+mv "$CAMPAIGN_DIR/evidence.candidate.json" \
+  "$CAMPAIGN_DIR/evidence.json"
+```
+
+In addition to the collector's exact executable, counter, outcome, and 2%
+instruction-stability gates, verification requires the recorded OTP outcome
+for every case, CPU 0 affinity, a positive full-range affine fit with R squared
+at least 0.99, and the same positive 0.99 gate over the 0 through 1,024-cell
+sensitivity range. A sensitivity rejection may indicate a threshold or second
+axis. Preserve it as a diagnostic; do not tune the cases after seeing the
+result or present the full-range line as a universal model.
+
+Stop without retained evidence on an oracle mismatch, census or executable
+drift, collector rejection, 30-minute timeout, or a second quiet CPU 0 noise
+rejection. An accepted flat or indeterminate collector result also ends this
+affine campaign honestly; it is not a reason to weaken the verification gate.
+Instructions are the classification signal. Cycles and task-clock remain
+diagnostic only.
+
+Preserve the compressed census, sidecar, oracle verification, evidence packet,
+verification summary, and any diagnostic together. The evidence and summary
+must retain `source-explicit-authoritative`,
+`advisory-physical-work-only`, a null `recommended_descriptor_cost`, and
+`no-policy-recommendation`. They do not authorize a source edit, overlay,
+generated row, or instruction-to-reduction conversion.
+
+The preparer, oracle, verifier, and collector have a combined no-perf focused
+check:
+
+```console
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+  scripts/test_native_cost_calibration.py \
+  scripts/test_native_cost_term_to_binary_campaign.py
+```
+
 ## First policy review: CRC32 required bounded execution first
 
 The first concrete family reviewed for a growing cost model was

@@ -1,0 +1,64 @@
+{
+  "basis": "dreamvm.native-costs.term-to-binary-oracle.v1",
+  "cases": [
+    {
+      "args_etf_sha256": "1b0d2f0684fc31c66923731d550d0ba3007becf82c7c6ce777e3ea59766d8309",
+      "id": "list-0-cells",
+      "outcome_etf_sha256": "d0552259fbbe0e38cb5df40d1b9952b25ed369a01d55131b56c14fd7c89279b8",
+      "raw_result_sha256": "4309bcba566dde47811c47fa17eda8251761909a39934d3ae48cb5fb2f90cb14",
+      "raw_result_size_bytes": 2,
+      "work_units": 0
+    },
+    {
+      "args_etf_sha256": "3e63b9118ff5e7631a80515179c2381e617c083120e5b29abee0eb5dda3a149c",
+      "id": "list-64-cells",
+      "outcome_etf_sha256": "5e92cb5eed3ed1e0d721f05f50d5b9ae15b70b1dfbc79dd8f3def2a591c479d0",
+      "raw_result_sha256": "4724579d432b38f0687fe48d5a4fea91caca9369517421195f615cbb07846880",
+      "raw_result_size_bytes": 327,
+      "work_units": 64
+    },
+    {
+      "args_etf_sha256": "8969c30ae85d6e07b35162f9bceb846907a7590db94f2ae67f443fa12f155fc8",
+      "id": "list-256-cells",
+      "outcome_etf_sha256": "3770473409668e9fc0056dc5c5a1f17748c0dc4c364a2d4ef78f2fd68c8c0bab",
+      "raw_result_sha256": "95bd3b47c58edd7b87bfe74d5cd4629c2f337871fb806152f1474749b7662d08",
+      "raw_result_size_bytes": 1287,
+      "work_units": 256
+    },
+    {
+      "args_etf_sha256": "bf5d1888e3b6858c26d68947f94dc0f96e1f44f742613033e8538e75257c79e4",
+      "id": "list-1024-cells",
+      "outcome_etf_sha256": "838d383019a6ea1927d3d9a119d63563bdc0d9303568efb8d20655302ff20d81",
+      "raw_result_sha256": "fc53b27a0853ec8fff430289b501f83b767f27bdd9c66d58655ddfd4330ddd1a",
+      "raw_result_size_bytes": 5127,
+      "work_units": 1024
+    },
+    {
+      "args_etf_sha256": "79fe95e510c3b3111bbb60a44d7610e77e4d7cb1d8ff2930d2d0186b77ee6ed0",
+      "id": "list-4000-cells",
+      "outcome_etf_sha256": "9379f0f5664bb247aa91ca68ed08810b9caaea558bc1520d179e7bd3aa0bb1b4",
+      "raw_result_sha256": "7cd9ddab80c38dbefd45540fb07bd2a6d2a12477783d9fc0dee516b764d6a8bd",
+      "raw_result_size_bytes": 20007,
+      "work_units": 4000
+    }
+  ],
+  "otp": {
+    "release": "29.0.1",
+    "source_anchors": [
+      "erts/emulator/beam/external.c:term_to_binary_1",
+      "erts/emulator/beam/external.c:erts_term_to_binary_int",
+      "erts/emulator/beam/external.c:enc_term_int"
+    ]
+  },
+  "schema_version": 1,
+  "subject": {
+    "arity": 1,
+    "function": "term_to_binary",
+    "module": "erlang",
+    "term_erlang": "lists:duplicate(N, 256)",
+    "work_axis": {
+      "name": "proper-list cells",
+      "unit": "cell"
+    }
+  }
+}
