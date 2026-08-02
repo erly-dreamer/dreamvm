@@ -25,6 +25,13 @@ Increase the sample count when collecting evidence for a decision:
 REPEAT=7 scripts/perf-subsystems.sh
 ```
 
+Select one or more named rows when a focused investigation does not need the
+full sweep. A comma or space separates multiple names:
+
+```console
+SUBSYSTEM_ROWS=counters_add REPEAT=7 scripts/perf-subsystems.sh
+```
+
 The script also accepts per-row size variables such as `SOCK_PKTSIZE`,
 `ETF_ITERS`, and `TIMER_N`. Keep a workload comfortably above the boot floor;
 the report marks rows whose boot share is too large for a useful comparison.

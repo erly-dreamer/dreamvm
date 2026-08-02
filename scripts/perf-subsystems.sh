@@ -27,6 +27,7 @@
 # USAGE
 #   scripts/perf-subsystems.sh                      # default row set
 #   REPEAT=7 scripts/perf-subsystems.sh
+#   SUBSYSTEM_ROWS=counters_add scripts/perf-subsystems.sh
 #   DREAM_CLI_BIN=/path/dreamvm scripts/perf-subsystems.sh
 #   SOCK_COUNT=40 ETF_ITERS=2000 ... (per-row size overrides, see below)
 #
@@ -41,6 +42,7 @@ cd "$ROOT"
 
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
+SUBSYSTEM_ROWS="${SUBSYSTEM_ROWS:-all}"
 FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
 
 # Resolve the pinned OTP install through mise so an OTP bump does not require
@@ -78,6 +80,25 @@ command -v openssl >/dev/null || { echo "error: openssl not available (needed fo
 fail=0
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+ALL_ROWS="socket_recv_binary socket_recv_list tls_record binary_parse zlib_codec etf_roundtrip timer_churn counters_add"
+
+row_enabled() { # <name>
+    local name="$1" selected
+    [[ "$SUBSYSTEM_ROWS" == "all" ]] && return 0
+    for selected in ${SUBSYSTEM_ROWS//,/ }; do
+        [[ "$selected" == "$name" ]] && return 0
+    done
+    return 1
+}
+
+for selected in ${SUBSYSTEM_ROWS//,/ }; do
+    if [[ "$selected" != "all" && " $ALL_ROWS " != *" $selected "* ]]; then
+        echo "error: unknown SUBSYSTEM_ROWS entry '$selected'" >&2
+        echo "available rows: $ALL_ROWS" >&2
+        exit 1
+    fi
+done
 
 # Stage ONLY the subsystem fixtures into an isolated ebin. The flat fixtures
 # dir also holds kernel-colliding stubs (for example global.beam, a
@@ -148,6 +169,7 @@ echo "--------------------------------------------------------------------------
 # row <name> <s> <expr-that-prints-one-answer-and-halts>
 row() {
     local name="$1" s="$2" expr="$3"
+    row_enabled "$name" || return 0
     local d_out="$tmp/${name}_d" c_out="$tmp/${name}_c"
 
     local d_ans c_ans
@@ -218,6 +240,7 @@ echo
 echo "ratio = (DREAM - DREAM_boot@S) / (CBEAM - CBEAM_boot@S), lower is better."
 echo "Read instruction and cycle ratios together. OTP uses +sbwt none; DREAM uses default parking."
 echo "REPEAT=$REPEAT."
+echo "SUBSYSTEM_ROWS=$SUBSYSTEM_ROWS."
 echo "Networking rows are a bulk stream over one connection (COUNT=50, large packets;"
 echo "COUNT=50 is the retained row definition for comparisons)."
 
