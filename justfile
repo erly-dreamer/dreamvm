@@ -195,6 +195,12 @@ perf-aot-generated: _guard-cargo-target
 perf-aot-multivm: _guard-cargo-target
     python3 scripts/perf-aot-multivm.py
 
+# Check the maintained EEx compiler fixture's zero and scaled correctness
+# boundaries plus the macro sampler's shell syntax. This is a focused fixture
+# check, not a performance run.
+test-perf-compiler-fixtures:
+    bash scripts/test-perf-compiler-fixtures.sh
+
 # Provision the acceptance app's pinned language tools and source-backed build
 # tree. Release Tokenboard scenarios compile and embed the same locked project
 # through `dreamvm build`; VM-focused tests and `acceptance-test-dev` use this

@@ -284,12 +284,26 @@ The old combined Jiffy ratio predates the direct parser and should not be used.
 The current EEx-200 probe retires 94.986 billion instructions and 17.344
 billion branches with a 13.743-second median. Plug.Debugger retires 332.739
 billion instructions and 58.133 billion branches in 24.994 seconds. These are
-17.0% and 15.9% more instructions than the previous maintained rows.
+17.0% and 15.9% more instructions than the previous maintained rows, but they
+are not a same-workload regression: the previous probes used Elixir
+1.20.0-rc.6 and the current probes use Elixir 1.20.2 with its expanded type
+inference work.
 
-The three-round application-only compile probe measured a 6.217-second DREAM
-median and a 0.329-second OTP median, an 18.90x ratio. Its separate boot proxy
-measured 45 ms on DREAM and 106 ms on OTP. Application compilation, not
-process startup, owns this gap.
+The historical three-round Mix probe measured a 6.217-second DREAM median and
+a 0.329-second OTP median, an 18.90x ratio. Its honest boundary is a fresh-VM
+app rebuild, not application compilation alone: every sample starts Elixir and
+Mix, loads compiler modules, discovers manifests, and recompiles the app after
+only its build directory is removed. The separate 45 ms DREAM versus 106 ms
+OTP boot proxy runs different subjects and cannot subtract that surrounding
+Elixir/Mix work.
+
+The maintained sampler now interleaves DREAM and OTP, retains raw samples,
+pins matching scheduler counts, verifies the exact generated module and
+artifact set, and measures an already-built fresh-VM no-op through the same
+launcher. A same-VM warm rebuild remains a separate measurement boundary: it
+needs a dedicated driver that re-enables Mix compiler tasks and invalidates
+manifests while proving a complete rebuild, rather than accidentally measuring
+Mix's task cache.
 
 ## Open performance work
 
@@ -307,8 +321,8 @@ The current measured gaps are:
 - Phoenix fanout latency and its excess reductions;
 - saturated cross-scheduler application delivery, where the assembled host
   collapses above +S1 despite zero request errors; and
-- application compiler throughput and its 15.9% to 17.0% instruction
-  regression from the previous maintained compiler rows.
+- application compiler throughput, including a same-version rebaseline to
+  replace the 15.9% to 17.0% cross-version instruction comparison.
 
 Implementation work belongs in [the backlog](../process/backlog.md). Experiment
 notes should explain a measured decision; this page should remain a compact
