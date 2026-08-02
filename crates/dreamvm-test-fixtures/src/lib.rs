@@ -2556,6 +2556,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "httpd_serve_probe",
         "inets_probe",
         "inets_with_active_check",
+        "jit_bitmatch",
         "json_decode_unicode",
         "json_differential",
         "json_encode2_decode3",

@@ -12,7 +12,9 @@
 //!
 //! Coverage:
 //! - `sum32/2`  -- aligned 32-bit integer fields (the binary_parse hot shape),
-//!   plus the fail branch (a non-multiple-of-4 tail falls to the base clause).
+//!   plus the fail branch for whole-byte tails.
+//! - `sum32_bits/2` -- an aligned field followed by a partial-bit tail carried
+//!   through a self-tail backedge to the final match failure.
 //! - `sum_bits/2` -- unaligned sub-byte integer fields (3 + 5 bits), a
 //!   multi-extract `bs_match` command list.
 //! - `tail_lens/2` -- a register-sized sub-binary extract (`Chunk:Len/binary`)
@@ -146,6 +148,7 @@ fn jit_bitsyntax_matches_interpreter() {
     let module = load(&atoms, &bif);
 
     let sum32 = atoms.intern("sum32").expect("sum32");
+    let sum32_bits = atoms.intern("sum32_bits").expect("sum32_bits");
     let sum_bits = atoms.intern("sum_bits").expect("sum_bits");
     let tail_lens = atoms.intern("tail_lens").expect("tail_lens");
 
@@ -179,6 +182,24 @@ fn jit_bitsyntax_matches_interpreter() {
         &[Term::binary(seed_bytes(42)), Term::int(0)],
         &bif,
         true,
+    );
+    // --- sum32_bits: one aligned field followed by a partial-bit tail ---
+    // The 34-bit subject carries a two-bit BitBinary through the self-tail
+    // backedge. The next native bs_match must fail without rounding the tail
+    // up to a byte. The fixture's partial_tail_case/0 wrapper pins the same
+    // call to OTP 29.0.1 in the committed interpreter oracle.
+    assert_eq!(
+        assert_equiv(
+            &module,
+            &sum32_bits,
+            &[
+                Term::bitstring(Arc::from([0, 0, 0, 5, 0b1000_0000].as_slice()), 0, 34),
+                Term::int(0),
+            ],
+            &bif,
+            true,
+        ),
+        Term::int(5)
     );
 
     // --- sum_bits: unaligned 3+5-bit fields, a multi-extract command list ---

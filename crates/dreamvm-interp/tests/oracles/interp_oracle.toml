@@ -1378,6 +1378,18 @@ function = "little_word"
 args = ["<<0,1>>"]
 expected_value = "256"
 
+# jit_bitmatch:sum32_bits/2 consumes one aligned 32-bit field, then receives a
+# two-bit tail through its self-tail call. The following bs_match must reject
+# that partial-byte tail without rounding it up to a byte. The wrapper keeps
+# the partial-bit literal in real OTP-compiled bytecode while the native-tier
+# equivalence test invokes the same sum32_bits/2 entry directly.
+[[entries]]
+name = "jit_bitmatch_sum32_partial_tail"
+fixture = "jit_bitmatch"
+function = "partial_tail_case"
+args = []
+expected_value = "5"
+
 # --- v0.5 Z3: the carried A1 "ws_header" entry + sub-byte/utf8/skip/float gap ---
 #
 # ws_header/1 is the carried A1 entry: a WebSocket frame header's first two

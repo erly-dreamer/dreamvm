@@ -9,7 +9,7 @@
 %% and a tail bind -- plus the fail-branch (the non-matching fall-through
 %% clause) and, over a large binary, a mid-loop GC.
 -module(jit_bitmatch).
--export([sum32/2, sum_bits/2, tail_lens/2]).
+-export([sum32/2, sum_bits/2, tail_lens/2, sum32_bits/2, partial_tail_case/0]).
 
 %% Aligned 32-bit big-endian field walk (the binary_parse hot shape), summed
 %% mod 2^32. The tail clause returns the accumulator when fewer than 32 bits
@@ -33,3 +33,17 @@ tail_lens(<<Len:8, Chunk:Len/binary, Rest/binary>>, Acc) ->
     tail_lens(Rest, Acc + byte_size(Chunk));
 tail_lens(_Tail, Acc) ->
     Acc.
+
+%% The bitstring-tail sibling of sum32/2 accepts a final partial byte. It is a
+%% semantic fixture, not the byte-aligned performance subject.
+sum32_bits(<<F:32, Rest/bitstring>>, Acc) ->
+    sum32_bits(Rest, Acc + F);
+sum32_bits(_Tail, Acc) ->
+    Acc.
+
+%% The 34-bit subject yields one aligned 32-bit field followed by a two-bit
+%% tail. This pins the final native bs_match failure on a real partial-byte
+%% match context rather than the whole-byte short tails used by sum32/2's
+%% ordinary test inputs.
+partial_tail_case() ->
+    sum32_bits(<<0, 0, 0, 5, 2:2>>, 0).
