@@ -22,6 +22,8 @@ The maintained entry points are:
 - `scripts/perf-throughput.sh` for compute and process microbenchmarks;
 - `scripts/perf-counters.sh` for instruction and hardware-counter comparisons;
 - `scripts/perf-subsystems.sh` for networking, codecs, timers, and counters;
+- `scripts/perf_bitmatch_walk.py` for a tier-proven, walk-only comparison of
+  `jit_bitmatch:sum32/2` in the interpreter and live JIT;
 - `scripts/perf-daemon.sh` for scheduler-count comparisons through the daemon
   path;
 - `scripts/perf-app-latency.sh` and
@@ -47,6 +49,11 @@ Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
 subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)
 and [the ideal-code study](ideal/README.md) describe the exact procedure.
+The focused bit-match walk uses a same-process-shape zero-work control and
+requires internal evidence that each subject ran in the requested tier. Its
+instruction count is useful preliminary evidence under light concurrency, but
+timing, cycles, branch misses, and final conclusions still require a quiet
+host.
 The cold-start rig likewise alternates each explicitly image-enabled and
 production image-detached wall pair AB/BA and retains the ordered observations,
 medians, robust spread, and Criterion intervals. Its optional perf/resource

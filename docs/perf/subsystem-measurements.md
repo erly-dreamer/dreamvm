@@ -58,6 +58,34 @@ The first retained baseline is
 Re-run the rig before acting on those numbers; they are evidence for that
 revision, not current status.
 
+## Isolate the bit-match walk
+
+The broad `binary_parse` row remains the acceptance-level comparison with OTP.
+When attribution points specifically at the full 32-bit field walk, use the
+focused interpreter and live-JIT probe:
+
+```console
+cargo build --release -p dreamvm-jit-cranelift \
+  --example bitmatch_walk_probe \
+  --features unsafe-jit,test-observability
+REPEAT=3 scripts/perf_bitmatch_walk.py
+```
+
+Both modes load the committed `jit_bitmatch.beam` fixture, use the same module
+generation and BIF table, and run the same short warmup. Each measured process
+has a matching zero-iteration control, so subtraction removes loading,
+lowering, compilation, and warmup work before the script reports counters per
+32-bit field. The result must remain identical, interpreter native counters
+must stay at zero, and every JIT process must prove both a cache insertion and
+native completion. These checks prevent interpreter fallback from being
+reported as JIT work.
+
+Instructions can guide preliminary work while the host has light concurrent
+activity. Treat cycles, branch misses, task clock, and any final conclusion as
+quiet-host evidence. A retained performance decision still needs repeated
+quiet samples, the broad `binary_parse` comparison, and any allocation or
+helper-event counters relevant to the proposed change.
+
 ## Rows still to add
 
 The following gaps have useful OTP oracles but no maintained measurement row:
