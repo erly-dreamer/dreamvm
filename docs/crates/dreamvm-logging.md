@@ -141,9 +141,10 @@ DREAM-specific CBOR fields are not promised to work in every OTP diagnostic
 tool. `Calling Thread` reports the scheduler that initiated capture when that
 context is available; host-side captures retain the real thread name or id
 instead of being mislabeled as scheduler 1. The `=atoms` section carries the
-table's names, not only its `Atoms:` count, written from the highest index down
-the way `dump_atoms` walks `erts_atom_table`, so `crashdump_viewer`'s atom page
-has something to read.
+VM table's names, not only its `Atoms:` count, written from its last admission
+backward the way `dump_atoms` walks `erts_atom_table`, so `crashdump_viewer`'s
+atom page has something to read. Co-resident VMs share canonical atom identity
+but cannot perturb one another's captured order.
 
 ## Boundaries
 

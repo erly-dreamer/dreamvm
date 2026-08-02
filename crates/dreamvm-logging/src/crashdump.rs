@@ -114,7 +114,8 @@ pub struct CrashDump {
     /// OTP `Atoms: <number>`. Absent (serialized as null) when the capture site
     /// cannot obtain it.
     pub atom_count: Option<u64>,
-    /// The atom-table names interned at dump time, in atom-index order.
+    /// The atom-table names interned at dump time, in that VM's admission
+    /// order.
     ///
     /// OTP's `=atoms` section body, one name per line
     /// (`erl_crash_dump.c`'s `dump_atoms`). `crashdump_viewer`'s atom page
@@ -555,9 +556,10 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 ///   builder's `.local_node(...)`; absent node maps to `=no_distribution`.
 /// - [`CrashDump::atom_count`] -> `header.atom_count` and
 ///   [`CrashDump::atoms`] -> the `=atoms` body. OTP writes the table from the
-///   highest index down (`dump_atoms` walks `erts_atom_table` backwards), and
-///   `crashdump_viewer:get_atoms1/4` numbers the lines from `Atoms:` down to 1,
-///   so the captured index order is reversed on the way out.
+///   last admission backward (`dump_atoms` walks `erts_atom_table` backward),
+///   and `crashdump_viewer:get_atoms1/4` numbers the lines from `Atoms:` down
+///   to 1, so the captured VM-local admission order is reversed on the way
+///   out.
 /// - `.truncated(false)`: DREAM's producer builds the whole dump before
 ///   writing, so it always emits a complete (`=end`-terminated) dump.
 ///

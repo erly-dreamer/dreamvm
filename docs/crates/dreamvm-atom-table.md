@@ -18,8 +18,10 @@ canonical identity remains `erly_symbols::Atom`; DREAM does not fork it.
 
 `AtomTable` is safe to share between scheduler threads. Its name maps are split
 across 16 `RwLock`-protected shards. Existing-name lookups take one shard's read
-lock. Creating a name takes that shard's write lock and reserves capacity with
-an atomic counter.
+lock. Creating a name takes that shard's write lock, reserves capacity with an
+atomic counter, and briefly appends to one ordered inventory after canonical
+identity succeeds. That inventory is diagnostic VM state, not a second atom
+identity or index.
 
 The useful entry points are:
 
@@ -48,6 +50,9 @@ The useful entry points are:
   `list_to_ref/1` and `list_to_port/1`, but only when that atom belongs to this
   VM.
 - `ord0` exposes OTP's first-four-byte collation key for an admitted identity.
+- `names` snapshots names in this VM's successful first-admission order. A
+  co-resident VM may have assigned a canonical packed identity earlier without
+  changing this order.
 - `len`, `is_empty`, and `capacity` report admission state. During a concurrent
   insertion, `len` may briefly include a capacity slot that has not been
   published yet.
@@ -69,6 +74,13 @@ admits the same name therefore receives the same dense 24-bit index. This is
 important for immediate terms and for the numeric remote-node slot in the
 printed pid, port, and reference forms.
 
+The process-wide index is not a VM-local admission ordinal. `names()` reads a
+separate append-only inventory whose cross-shard write lock is the
+linearization point for successful first admissions in that table. Existing
+lookups remain sharded and never take that inventory lock. Scheduler siblings
+share the same `Arc<AtomTable>` and therefore the same order; independent VMs
+do not influence one another's snapshots or crashdump atom sections.
+
 The per-VM cap is checked independently, and scheduler siblings in one VM share
 the same table. Several VMs can each stay below their own cap while their
 combined distinct names exhaust the process registry; that case is reported as
@@ -89,13 +101,14 @@ The crate is sans-I/O and has no async runtime dependency.
 
 ## Validation
 
-The test suite covers concurrent duplicate and distinct-name admission, exact
-caps, invalid configuration, UTF-8 and Latin-1 canonicalization, overlong
-names, cross-VM identity stability, and rejection of identities not admitted
-by a VM. `tests/factorial_atoms.rs` exercises the table with atoms extracted
-from a real `.beam` fixture. The process registry owns detailed tests for the
-OTP-defined `ord0` formula; this crate checks that its admitted lookup delegates
-to that result.
+The test suite covers concurrent duplicate and distinct-name admission, stable
+VM-local inventory order despite sibling pre-interning, exact caps, invalid
+configuration, UTF-8 and Latin-1 canonicalization, overlong names, cross-VM
+identity stability, and rejection of identities not admitted by a VM.
+`tests/factorial_atoms.rs` exercises the table with atoms extracted from a real
+`.beam` fixture. The process registry owns detailed tests for the OTP-defined
+`ord0` formula; this crate checks that its admitted lookup delegates to that
+result.
 
 Criterion benchmarks in `benches/intern.rs` cover existing-name, new-name, and
 read-only lookup paths. On the reference development host, existing-name

@@ -58,10 +58,12 @@
 //!
 //! This crate is pure data: no I/O, no async runtime, no scheduler. State is
 //! held in sharded `RwLock`s so reads and writes from multiple threads stay
-//! consistent. Atoms are append-only and are never garbage-collected, matching
-//! OTP. The table does not isolate hostile tenants: co-resident VMs share one
-//! process-wide registry, so a VM that admits many disjoint names can exhaust
-//! that shared representation independently of its own cap.
+//! consistent. A separate append-only inventory records this VM's admission
+//! order for diagnostics; it never assigns identity. Atoms are append-only and
+//! are never garbage-collected, matching OTP. The table does not isolate
+//! hostile tenants: co-resident VMs share one process-wide registry, so a VM
+//! that admits many disjoint names can exhaust that shared representation
+//! independently of its own cap.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -310,6 +312,13 @@ impl Shard {
 /// from multiple threads.
 pub struct AtomTable {
     shards: Box<[Shard]>,
+    /// Names in this VM's admission order.
+    ///
+    /// The process-global packed index is canonical representation, not this
+    /// VM's table position. This inventory gives first admissions across
+    /// different shards one VM-local linearization point without affecting
+    /// existing-name lookup.
+    admission_order: RwLock<Vec<Arc<str>>>,
     /// Maximum number of distinct atoms across all shards.
     cap: u32,
     /// Live atom count across all shards (approximate; updated atomically).
@@ -355,6 +364,7 @@ impl AtomTable {
         let shards: Box<[Shard]> = (0..SHARD_COUNT).map(|_| Shard::new()).collect();
         Ok(Self {
             shards,
+            admission_order: RwLock::new(Vec::new()),
             cap: capacity,
             total_count: AtomicU32::new(0),
         })
@@ -375,6 +385,11 @@ impl AtomTable {
     ///   `name` has not been interned before.
     /// - [`AtomTableError::ProcessCapacityExceeded`] if the shared
     ///   process-wide registry that backs immediate atom terms is full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread panicked while publishing a first admission
+    /// and poisoned the table's internal ordered-inventory lock.
     pub fn intern(&self, name: &str) -> Result<AtomIndex, AtomTableError> {
         // Length guard before any table mutation. OTP caps atom names at 255
         // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h:29);
@@ -447,7 +462,18 @@ impl AtomTable {
                 });
             }
         };
-        state.by_name.insert(Arc::from(name), index.clone());
+        // The ordered inventory is also the cross-shard linearization point
+        // for a successful first admission. Keep its write guard until the
+        // shard entry is published, so `names()` cannot observe the inventory
+        // entry before the corresponding lookup entry exists. This lock is
+        // never taken by existing-name lookups.
+        let admitted_name: Arc<str> = Arc::from(name);
+        let mut admission_order = self
+            .admission_order
+            .write()
+            .expect("atom-table admission-order lock poisoned");
+        admission_order.push(Arc::clone(&admitted_name));
+        state.by_name.insert(admitted_name, index.clone());
         Ok(index)
     }
 
@@ -564,30 +590,29 @@ impl AtomTable {
         self.intern(&name)
     }
 
-    /// Returns every name this VM has admitted, in atom-index order.
+    /// Returns every name this VM has admitted, in this table's admission
+    /// order.
     ///
-    /// The process-wide registry assigns indices across every VM in the
-    /// process, so this VM's indices are sparse in that space; the returned
-    /// order is this table's own admission order, which is what a diagnostic
-    /// dump of the atom table wants. Crash-dump capture is the caller
+    /// The process-wide registry assigns canonical packed identities across
+    /// every VM in the process, so sorting those identities would let a
+    /// sibling VM perturb this table's observable order. The ordered inventory
+    /// is VM-owned and records only successful first admissions. Crash-dump
+    /// capture is the caller
     /// (`erl_crash_dump.c`'s `dump_atoms` writes the same set, one name per
     /// line), so the cost of collecting the whole table is paid once, at the
     /// point the VM is already going down.
     ///
     /// Each name is an `Arc<str>` clone: one refcount bump, no string copy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread panicked while publishing a first admission
+    /// and poisoned the table's internal ordered-inventory lock.
     pub fn names(&self) -> Vec<Arc<str>> {
-        let mut entries: Vec<(u32, Arc<str>)> = Vec::with_capacity(self.len() as usize);
-        for shard in &self.shards {
-            let state = shard.read();
-            entries.extend(
-                state
-                    .by_name
-                    .iter()
-                    .map(|(name, index)| (index.index(), Arc::clone(name))),
-            );
-        }
-        entries.sort_unstable_by_key(|(index, _)| *index);
-        entries.into_iter().map(|(_, name)| name).collect()
+        self.admission_order
+            .read()
+            .expect("atom-table admission-order lock poisoned")
+            .clone()
     }
 
     /// Returns the current atom count across all shards.
@@ -1134,12 +1159,12 @@ mod tests {
     /// `names` reports every admitted name once, in admission order, and
     /// reports only what this table admitted.
     #[test]
-    fn names_lists_this_vms_atoms_in_index_order() {
+    fn names_lists_this_vms_atoms_in_admission_order() {
         let table = AtomTable::default();
         assert!(table.names().is_empty());
 
         // Interleave shards: `zebra`, `a`, and `mm` hash to different shards,
-        // so a per-shard walk without the sort would not be in index order.
+        // so a per-shard walk cannot recover admission order.
         for name in ["zebra", "a", "mm", "a"] {
             table.intern(name).unwrap();
         }
@@ -1153,6 +1178,28 @@ mod tests {
         let other = AtomTable::default();
         other.intern("only_in_other").unwrap();
         assert!(!table.names().iter().any(|n| &**n == "only_in_other"));
+    }
+
+    #[test]
+    fn names_uses_this_vms_admission_order_after_a_sibling_preintern() {
+        let sibling = AtomTable::default();
+        let table = AtomTable::default();
+        let second = "vm_local_admission_second_preinterned_by_sibling_v1";
+        let first = "vm_local_admission_first_after_sibling_v1";
+
+        // Give `second` the lower process-global packed index without
+        // admitting it to `table` yet. That shared representation detail must
+        // not reorder this VM's own table snapshot.
+        let sibling_identity = sibling.intern(second).unwrap();
+        table.intern(first).unwrap();
+        let local_identity = table.intern(second).unwrap();
+
+        assert_eq!(local_identity, sibling_identity);
+        assert_eq!(local_identity.as_packed(), sibling_identity.as_packed());
+
+        let snapshot = table.names();
+        let names: Vec<&str> = snapshot.iter().map(AsRef::as_ref).collect();
+        assert_eq!(names, vec![first, second]);
     }
 
     // -----------------------------------------------------------------------
@@ -1195,6 +1242,21 @@ mod tests {
                     "concurrent interns of {name:?} must return the same AtomIndex"
                 );
             }
+        }
+
+        let first_snapshot = table.names();
+        let second_snapshot = table.names();
+        assert_eq!(first_snapshot, second_snapshot);
+        assert_eq!(first_snapshot.len(), canonical.len());
+        for name in canonical.keys() {
+            assert_eq!(
+                first_snapshot
+                    .iter()
+                    .filter(|entry| entry.as_ref() == name.as_str())
+                    .count(),
+                1,
+                "the shared table inventory records {name:?} exactly once"
+            );
         }
     }
 

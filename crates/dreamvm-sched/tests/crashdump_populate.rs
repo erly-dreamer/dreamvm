@@ -415,6 +415,43 @@ fn sibling_capture_reports_the_triggering_scheduler() {
 }
 
 #[test]
+fn crashdump_atom_output_uses_its_vms_admission_order() {
+    let sibling_vm = AtomTable::default();
+    let second = "crashdump_vm_order_second_preinterned_by_sibling_v1";
+    let first = "crashdump_vm_order_first_after_sibling_v1";
+    sibling_vm.intern(second).expect("sibling pre-interns atom");
+
+    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    scheduler
+        .atom_table()
+        .intern(first)
+        .expect("target VM admits first atom");
+    scheduler
+        .atom_table()
+        .intern(second)
+        .expect("target VM admits sibling-known atom second");
+    let mut dump = CrashDump::new("atom order", "now", "DREAM test");
+
+    scheduler.fill_crashdump(&mut dump);
+
+    let tail = &dump.atoms[dump.atoms.len() - 2..];
+    assert_eq!(tail, [first, second]);
+
+    // OTP text walks the table backwards, so the target VM's last admission
+    // is the first line even though another VM minted its canonical identity
+    // earlier in the Rust process.
+    let text = dreamvm_logging::crashdump_to_text(&dump);
+    let atom_lines: Vec<&str> = text
+        .split("=atoms\n")
+        .nth(1)
+        .expect("atoms section")
+        .lines()
+        .take(2)
+        .collect();
+    assert_eq!(atom_lines, vec![second, first]);
+}
+
+#[test]
 fn two_scheduler_crashdump_includes_every_scheduler() {
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     // The daemon installs its signal and panic handlers before SchedulerSet is
