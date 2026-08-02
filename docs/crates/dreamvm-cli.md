@@ -523,6 +523,19 @@ when the VM exits. This path re-executes the same assembled application binary
 and does not look for host `elixir`, `iex`, or `run_erl` programs. Other
 platforms reject the option rather than pretending to detach.
 
+The Unix compatibility directory also exposes standalone `run_erl` and
+`to_erl` entries. `run_erl` accepts the detached release-launcher form
+`-daemon PIPE_DIR/ LOG_DIR COMMAND` and executes the command through
+`/bin/sh -c`, matching OTP's command-string boundary. `to_erl` accepts an
+explicit FIFO basename or a directory, selects the highest numbered pipe,
+negotiates protocol version 1, uses OTP's terminal mode, forwards the initial
+terminal size and later resizes, translates SIGINT to the break path, restores
+the terminal on detach, forwards byte streams, and detaches on Ctrl-D. The
+generated Mix release `daemon` command, a real-PTY lifecycle test, and a pinned
+OTP/DREAM standalone round trip cover these entries. The foreground `run_erl`
+form and explicit non-directory pipe creation remain loud usage errors; DREAM's
+generated-release consumer uses the detached directory form.
+
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution
 transport and connects to `MASTER` before the OTP boot script starts

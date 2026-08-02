@@ -6,8 +6,11 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use signal_hook::consts::signal::{SIGINT, SIGWINCH};
+use signal_hook::iterator::Signals;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -147,8 +150,309 @@ pub(super) fn launch(
     }
 }
 
+/// Run OTP's detached `run_erl -daemon PIPE_DIR/ LOG_DIR COMMAND` launcher on
+/// the same PTY, FIFO, and rotating-log implementation used by Elixir's
+/// `--pipe-to`. `run_erl` executes its final operand through `/bin/sh -c`; the
+/// generated Elixir release launcher relies on that exact command-string
+/// contract.
+pub(super) fn run_run_erl(args: &[String]) -> ExitCode {
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        eprintln!("Usage: run_erl -daemon PIPE_DIR/ LOG_DIR \"command [parameters ...]\"");
+        return ExitCode::FAILURE;
+    }
+    let [daemon, pipe, log, command] = args else {
+        eprintln!("Usage: run_erl -daemon PIPE_DIR/ LOG_DIR \"command [parameters ...]\"");
+        return ExitCode::FAILURE;
+    };
+    if daemon != "-daemon" {
+        eprintln!("dream: run_erl: only the detached -daemon form is supported");
+        return ExitCode::FAILURE;
+    }
+    if !pipe.ends_with('/') {
+        eprintln!("dream: run_erl: PIPE_DIR must use the directory form ending in '/'");
+        return ExitCode::FAILURE;
+    }
+    launch(
+        "run_erl",
+        PathBuf::from(pipe),
+        PathBuf::from(log),
+        vec![command.clone()],
+    )
+}
+
+/// Attach standard input and output to the newest `run_erl` FIFO pair in a
+/// directory, or to an explicit FIFO basename. This follows OTP's version-1
+/// handshake and forwards terminal-size changes. Ctrl-D detaches without
+/// stopping the VM; Ctrl-C and SIGINT follow OTP's break path.
+pub(super) fn run_to_erl(args: &[String]) -> ExitCode {
+    let mut force = false;
+    let mut pipe = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!("Usage: to_erl [-h|-F] [pipe_name|pipe_dir/]");
+                return ExitCode::FAILURE;
+            }
+            "-F" if pipe.is_none() => force = true,
+            value if pipe.is_none() => pipe = Some(value),
+            _ => {
+                eprintln!("Usage: to_erl [-h|-F] [pipe_name|pipe_dir/]");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let requested = pipe.unwrap_or("/tmp/");
+    let base = match resolve_to_erl_pipe(requested) {
+        Ok(base) => base,
+        Err(error) => {
+            eprintln!("dream: to_erl: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match attach_to_erl(&base, force) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("dream: to_erl: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn resolve_to_erl_pipe(requested: &str) -> Result<PathBuf, String> {
+    if !requested.ends_with('/') {
+        return Ok(PathBuf::from(requested));
+    }
+    let directory = Path::new(requested);
+    let entries = std::fs::read_dir(directory)
+        .map_err(|error| format!("cannot access pipe directory {requested}: {error}"))?;
+    let highest = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| {
+            name.strip_prefix("erlang.pipe.")?
+                .strip_suffix(".r")?
+                .parse::<u64>()
+                .ok()
+        })
+        .max();
+    let name = highest
+        .map(|number| format!("erlang.pipe.{number}"))
+        .unwrap_or_else(|| "erlang.pipe".to_owned());
+    Ok(directory.join(name))
+}
+
+fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
+    let output_path = PathBuf::from(format!("{}.r", base.display()));
+    let input_path = PathBuf::from(format!("{}.w", base.display()));
+
+    if open(
+        &output_path,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok()
+        && !force
+    {
+        return Err(format!(
+            "another to_erl process is already attached to {}",
+            base.display()
+        ));
+    }
+
+    let output = open(
+        &output_path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("no running Erlang on pipe {}: {error}", base.display()))?;
+    let input = open(
+        &input_path,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("no running Erlang on pipe {}: {error}", base.display()))?;
+
+    let stdin = rustix::stdio::stdin();
+    let stdout = rustix::stdio::stdout();
+    // Install handlers before changing the terminal. Rust drops locals in
+    // reverse declaration order, so the mode guard below restores the terminal
+    // before these handlers are unregistered on every return or unwind.
+    let mut signals = Signals::new([SIGINT, SIGWINCH])
+        .map_err(|error| format!("cannot install terminal signal handlers: {error}"))?;
+    let _terminal_mode = TerminalModeGuard::install(stdin)?;
+
+    eprintln!("Attaching to {} (^D to exit)\n", base.display());
+    write_fd_all(&input, b"\x1bl")?;
+
+    (|| {
+        let mut negotiated = false;
+        let mut initial = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let started = Instant::now();
+        loop {
+            for signal in signals.pending() {
+                match signal {
+                    SIGINT => {
+                        eprint!("[Break]\n\r");
+                        write_fd_all(&input, b"\x03")?;
+                    }
+                    SIGWINCH if negotiated => send_window_size(stdin, &input)?,
+                    SIGWINCH => {}
+                    _ => unreachable!("only SIGINT and SIGWINCH are registered"),
+                }
+            }
+
+            let (stdin_events, output_events) = {
+                let mut fds = [
+                    PollFd::new(&stdin, PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+                    PollFd::new(&output, PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+                ];
+                match poll(&mut fds, Some(&POLL_INTERVAL)) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(format!("pipe poll failed: {error}")),
+                }
+                (fds[0].revents(), fds[1].revents())
+            };
+
+            if stdin_events.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                match rustix::io::read(stdin, &mut buffer) {
+                    Ok(0) => {
+                        eprintln!("[EOF]\r");
+                        return Ok(());
+                    }
+                    Ok(count) => {
+                        let bytes = &buffer[..count];
+                        if let Some(end) = bytes.iter().position(|byte| *byte == 0x04) {
+                            write_fd_all(&input, &bytes[..end])?;
+                            eprintln!("[Quit]\r");
+                            return Ok(());
+                        }
+                        write_fd_all(&input, bytes)?;
+                    }
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(format!("cannot read standard input: {error}")),
+                }
+            }
+
+            if output_events.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                match rustix::io::read(&output, &mut buffer) {
+                    Ok(0) if !negotiated && started.elapsed() < READY_TIMEOUT => {}
+                    Ok(0) => {
+                        eprintln!("[End]\r");
+                        return Ok(());
+                    }
+                    Ok(count) if !negotiated => {
+                        initial.extend_from_slice(&buffer[..count]);
+                        if let Some(end) = initial.windows(2).position(|bytes| bytes == b"]\n") {
+                            let end = end + 2;
+                            if initial[..end] == *b"[run_erl v1-0]\n" {
+                                write_fd_all(&input, b"\x1b_version=1\x1b\\")?;
+                                send_window_size(stdin, &input)?;
+                            } else {
+                                write_fd_all(stdout, &initial[..end])?;
+                            }
+                            write_fd_all(stdout, &initial[end..])?;
+                            initial.clear();
+                            negotiated = true;
+                        } else if initial.len() > 128 {
+                            write_fd_all(stdout, &initial)?;
+                            initial.clear();
+                            negotiated = true;
+                        }
+                    }
+                    Ok(count) => write_fd_all(stdout, &buffer[..count])?,
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(format!("cannot read output pipe: {error}")),
+                }
+            }
+        }
+    })()
+}
+
+fn send_window_size(terminal: impl AsFd, input: impl AsFd) -> Result<(), String> {
+    if let Ok(size) = rustix::termios::tcgetwinsize(terminal) {
+        write_fd_all(
+            input,
+            format!("\x1b_winsize={},{}\x1b\\", size.ws_col, size.ws_row).as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Restores the caller's terminal on every ordinary/error/panic unwind after
+/// `to_erl` changes it. OTP uses a deliberately noncanonical mode rather than
+/// `cfmakeraw`: breaks and parity errors remain classified, output processing
+/// and tab expansion stay enabled, and reads use `VMIN=0`/`VTIME=0`.
+struct TerminalModeGuard {
+    terminal: OwnedFd,
+    saved: rustix::termios::Termios,
+}
+
+impl TerminalModeGuard {
+    fn install(terminal: impl AsFd) -> Result<Option<Self>, String> {
+        use rustix::termios::{
+            InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, tcgetattr,
+            tcsetattr,
+        };
+
+        let saved = match tcgetattr(terminal.as_fd()) {
+            Ok(saved) => saved,
+            Err(_) => return Ok(None),
+        };
+        let owned = rustix::io::dup(terminal.as_fd())
+            .map_err(|error| format!("cannot retain terminal for restoration: {error}"))?;
+        let mut attached = saved.clone();
+        attached.input_modes = InputModes::BRKINT | InputModes::IGNPAR;
+        attached.output_modes = OutputModes::OPOST;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        attached.output_modes.insert(OutputModes::XTABS);
+        attached.local_modes = LocalModes::empty();
+        attached.special_codes[SpecialCodeIndex::VMIN] = 0;
+        attached.special_codes[SpecialCodeIndex::VTIME] = 0;
+        attached.special_codes[SpecialCodeIndex::VINTR] = 3;
+        tcsetattr(&owned, OptionalActions::Drain, &attached)
+            .map_err(|error| format!("cannot set OTP to_erl terminal mode: {error}"))?;
+        Ok(Some(Self {
+            terminal: owned,
+            saved,
+        }))
+    }
+}
+
+impl Drop for TerminalModeGuard {
+    fn drop(&mut self) {
+        let _ = rustix::termios::tcsetattr(
+            &self.terminal,
+            rustix::termios::OptionalActions::Drain,
+            &self.saved,
+        );
+    }
+}
+
+fn write_fd_all(fd: impl AsFd, mut bytes: &[u8]) -> Result<(), String> {
+    while !bytes.is_empty() {
+        match rustix::io::write(fd.as_fd(), bytes) {
+            Ok(0) => return Err("pipe write made no progress".to_owned()),
+            Ok(count) => bytes = &bytes[count..],
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(format!("pipe write failed: {error}")),
+        }
+    }
+    Ok(())
+}
+
 fn launch_error(tool: &str, detail: String) -> ExitCode {
-    eprintln!("dream: {tool}: --pipe-to: {detail}");
+    if tool == "run_erl" {
+        eprintln!("dream: run_erl: {detail}");
+        return ExitCode::FAILURE;
+    } else {
+        eprintln!("dream: {tool}: --pipe-to: {detail}");
+    }
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -183,8 +487,11 @@ impl InternalArgs {
             return Err("malformed private invocation");
         }
         let tool = args[1].clone();
-        if !matches!(tool.as_str(), "elixir" | "elixirc" | "iex") {
+        if !matches!(tool.as_str(), "elixir" | "elixirc" | "iex" | "run_erl") {
             return Err("unknown detached tool");
+        }
+        if tool == "run_erl" && args.len() != 7 {
+            return Err("malformed run_erl command invocation");
         }
         Ok(Self {
             tool,
@@ -710,15 +1017,21 @@ impl Supervisor {
         )
         .map_err(|error| format!("cannot initialize {}: {error}", status_path.display()))?;
 
-        let executable = std::env::current_exe()
-            .map_err(|error| format!("cannot locate this executable: {error}"))?;
-        let mut command = Command::new(executable);
-        command
+        let mut command = if args.tool == "run_erl" {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(&args.child_args[0]);
+            command
+        } else {
+            let executable = std::env::current_exe()
+                .map_err(|error| format!("cannot locate this executable: {error}"))?;
+            let mut command = Command::new(executable);
             // Re-enter through argv[0] compatibility dispatch. This works for
             // generated DREAM CLIs and for custom Rust applications that only
             // mix in `dispatch_compat_tool_with_bundle`.
-            .arg0(&args.tool)
-            .args(&args.child_args)
+            command.arg0(&args.tool).args(&args.child_args);
+            command
+        };
+        command
             .stdin(Stdio::from(slave.try_clone().map_err(|error| {
                 format!("cannot duplicate PTY stdin: {error}")
             })?))
@@ -1006,30 +1319,65 @@ fn append_log(path: &Path) -> Result<File, String> {
 }
 
 fn create_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    for number in 1..=1000 {
+    let mut highest = 0_u64;
+    for entry in std::fs::read_dir(pipe_dir)
+        .map_err(|error| format!("cannot inspect {}: {error}", pipe_dir.display()))?
+    {
+        let entry =
+            entry.map_err(|error| format!("cannot inspect {}: {error}", pipe_dir.display()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("erlang.pipe.") else {
+            continue;
+        };
+        let Some(number) = rest
+            .strip_suffix(".r")
+            .or_else(|| rest.strip_suffix(".w"))
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        highest = highest.max(number);
+    }
+
+    let mut number = highest.checked_add(1).ok_or_else(|| {
+        format!(
+            "cannot allocate a FIFO pair under {}: pipe number overflow",
+            pipe_dir.display()
+        )
+    })?;
+    loop {
         let read = pipe_dir.join(format!("erlang.pipe.{number}.r"));
         let write = pipe_dir.join(format!("erlang.pipe.{number}.w"));
-        if read.exists() || write.exists() {
-            continue;
-        }
         match mkfifoat(CWD, &read, Mode::RUSR | Mode::WUSR) {
             Ok(()) => {}
-            Err(rustix::io::Errno::EXIST) => continue,
+            Err(rustix::io::Errno::EXIST) => {
+                number = number.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "cannot allocate a FIFO pair under {}: pipe number overflow",
+                        pipe_dir.display()
+                    )
+                })?;
+                continue;
+            }
             Err(error) => return Err(format!("cannot create {}: {error}", read.display())),
         }
         if let Err(error) = mkfifoat(CWD, &write, Mode::RUSR | Mode::WUSR) {
             let _ = std::fs::remove_file(&read);
             if error == rustix::io::Errno::EXIST {
+                number = number.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "cannot allocate a FIFO pair under {}: pipe number overflow",
+                        pipe_dir.display()
+                    )
+                })?;
                 continue;
             }
             return Err(format!("cannot create {}: {error}", write.display()));
         }
         return Ok((read, write));
     }
-    Err(format!(
-        "cannot allocate a FIFO pair under {}",
-        pipe_dir.display()
-    ))
 }
 
 struct PipeCleanup {
@@ -1359,5 +1707,59 @@ mod tests {
         assert!(third.ends_with(&vec![b'c'; 800]));
         assert!(first.len() <= 1000);
         assert!(third.len() <= 1000);
+    }
+
+    #[test]
+    fn to_erl_directory_selects_the_highest_live_pipe_number() {
+        let temp = tempfile::TempDir::new().unwrap();
+        for name in [
+            "erlang.pipe.2.r",
+            "erlang.pipe.2.w",
+            "erlang.pipe.11.r",
+            "erlang.pipe.11.w",
+            "erlang.pipe.not-a-number.r",
+        ] {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        let requested = format!("{}/", temp.path().display());
+        assert_eq!(
+            resolve_to_erl_pipe(&requested).unwrap(),
+            temp.path().join("erlang.pipe.11")
+        );
+        assert_eq!(
+            resolve_to_erl_pipe("/explicit/erlang.pipe.7").unwrap(),
+            PathBuf::from("/explicit/erlang.pipe.7")
+        );
+    }
+
+    #[test]
+    fn run_erl_allocates_above_stale_endpoints_so_to_erl_finds_the_live_pair() {
+        let temp = tempfile::TempDir::new().unwrap();
+        // A crashed older supervisor may leave a complete or partial higher
+        // pair behind. Reusing the first hole would make directory-form
+        // `to_erl` select that stale maximum instead of the new live pair.
+        for name in ["erlang.pipe.2.r", "erlang.pipe.2.w", "erlang.pipe.4.w"] {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+
+        let (read, write) = create_pipe_pair(temp.path()).unwrap();
+        assert_eq!(read, temp.path().join("erlang.pipe.5.r"));
+        assert_eq!(write, temp.path().join("erlang.pipe.5.w"));
+        let requested = format!("{}/", temp.path().display());
+        assert_eq!(
+            resolve_to_erl_pipe(&requested).unwrap(),
+            temp.path().join("erlang.pipe.5")
+        );
+        assert!(temp.path().join("erlang.pipe.2.r").exists());
+        assert!(temp.path().join("erlang.pipe.4.w").exists());
+    }
+
+    #[test]
+    fn run_erl_pipe_number_overflow_is_a_loud_error() {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join(format!("erlang.pipe.{}.r", u64::MAX)), []).unwrap();
+
+        let error = create_pipe_pair(temp.path()).unwrap_err();
+        assert!(error.contains("pipe number overflow"), "{error}");
     }
 }

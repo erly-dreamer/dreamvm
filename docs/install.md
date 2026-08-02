@@ -134,10 +134,33 @@ to override the defaults.
 This installer is for release-layout testing. It installs `bin/dreamvm` and
 uses `dreamvm link` for every compatibility command DREAM implements, so
 `erlc`, `escript`, `dialyzer`, and the Elixir tools run on DREAM rather than a
-system BEAM. `run_erl`, `to_erl`, and `erl_call` are not installed because
-DREAM does not implement those standalone helpers yet. The `epmd` entry is an
-external-daemon compatibility shim; DREAM nodes can use their embedded EPMD
-without it.
+system BEAM. On Unix it also installs `run_erl` and `to_erl`: generated release
+daemon commands can own their PTY, FIFO pair, and rotating log without a system
+ERTS, and operators can attach through the standard version-1 pipe protocol.
+`erl_call` and `heart` are not installed. The `epmd` entry is an external-daemon
+compatibility shim; DREAM nodes can use their embedded EPMD without it.
+
+A normal Mix release includes C ERTS and its generated script selects that
+bundled runtime. To make the unmodified `bin/<app>` script select DREAM from the
+target `PATH`, build an exact-version release without bundled ERTS:
+
+```elixir
+releases: [
+  my_app: [include_erts: false]
+]
+```
+
+Mix disables its release hot-code-upgrade tasks when `include_erts: false`.
+Use this artifact shape only when deployment replaces the whole node.
+
+Then place this installation's `bin/` first on `PATH` before invoking the
+release script. `start`, `start_iex`, `eval`, `rpc`, `remote`, and the related
+commands reach DREAM through `erl`; `daemon` and `daemon_iex` additionally use
+DREAM's `run_erl`. Mix requires the target runtime to have the exact ERTS
+version used to assemble an `include_erts: false` release, so build it with the
+OTP version pinned by this DREAM distribution. The native
+`dreamvm daemon --release-root <path>` route remains the simpler choice for an
+existing release that already bundles C ERTS.
 
 ## Add application code
 

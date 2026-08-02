@@ -11,6 +11,16 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/02-roadmap.md`.
 
+Generated Mix release scripts can now select DREAM directly when assembled
+with `include_erts: false` and DREAM's compatibility directory first on the
+target `PATH`. The launcher treats `-boot_var` as init state instead of
+misparsing its uppercase variable as application environment syntax. Unix
+installations now include standalone `run_erl` and `to_erl` entries backed by
+the existing PTY, FIFO, version-1 session, and rotating-log implementation.
+They use monotonic pipe numbers, OTP's terminal profile, live resize and SIGINT
+forwarding, and restore the terminal on detach, so generated `daemon` and
+attach workflows do not require a system ERTS.
+
 Modern TCP sockets now serialize concurrent stream readers, stream writers,
 and listener acceptors with OTP's one-current plus bounded FIFO queues. Head
 completion, cancellation, and process exit promote exactly one successor;

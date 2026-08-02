@@ -155,7 +155,8 @@ fn compat_path_symlink_dir() -> tempfile::TempDir {
     let tmp = tempfile::TempDir::new().expect("create compat PATH tempdir");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     for name in [
-        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
+        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "elixir",
+        "elixirc", "iex", "mix",
     ] {
         symlink(&bin, tmp.path().join(name))
             .unwrap_or_else(|e| panic!("create {name} compat symlink: {e}"));
@@ -4087,6 +4088,334 @@ fn iex_pipe_to_works_for_namespaced_and_basename_launchers() {
             String::from_utf8_lossy(&log)
         );
     }
+}
+
+/// Standalone `to_erl` owns a real terminal while attached. This exercises the
+/// exact OTP termios profile, the v1 initial and post-attach resize frames,
+/// SIGINT-to-break translation, and RAII restoration after Ctrl-D.
+#[cfg(unix)]
+#[test]
+fn to_erl_pty_mode_resize_interrupt_and_restore_match_otp() {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{
+        InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize, tcgetattr, tcsetwinsize,
+    };
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    fn write_all(fd: &OwnedFd, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match rustix::io::write(fd, bytes) {
+                Ok(0) => panic!("FIFO write made no progress"),
+                Ok(count) => bytes = &bytes[count..],
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => panic!("write test endpoint: {error}"),
+            }
+        }
+    }
+
+    fn read_until(fd: &OwnedFd, needle: &[u8], context: &str) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            match rustix::io::read(fd, &mut buffer) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+                Ok(count) => {
+                    received.extend_from_slice(&buffer[..count]);
+                    if received.windows(needle.len()).any(|bytes| bytes == needle) {
+                        return received;
+                    }
+                }
+                Err(error) => panic!("read {context}: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {context} {needle:?}; got {received:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let base = temp.path().join("erlang.pipe.1");
+    let output_path = temp.path().join("erlang.pipe.1.r");
+    let input_path = temp.path().join("erlang.pipe.1.w");
+    mkfifoat(CWD, &output_path, Mode::RUSR | Mode::WUSR).unwrap();
+    mkfifoat(CWD, &input_path, Mode::RUSR | Mode::WUSR).unwrap();
+    let server_input = open(
+        &input_path,
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let slave_name = ptsname(&master, Vec::new()).unwrap();
+    let slave = open(&slave_name, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()).unwrap();
+    let original = tcgetattr(&slave).unwrap();
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+
+    let compat = compat_path_symlink_dir();
+    let mut child = std::process::Command::new(compat.path().join("to_erl"))
+        .arg(&base)
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let server_output = loop {
+        match open(
+            &output_path,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => break fd,
+            Err(rustix::io::Errno::NXIO) => {}
+            Err(error) => panic!("open fake run_erl output: {error}"),
+        }
+        assert!(Instant::now() < deadline, "to_erl did not open output FIFO");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    read_until(&server_input, b"\x1bl", "attach frame");
+    write_all(&server_output, b"[run_erl v1-0]\n");
+    let negotiation = read_until(
+        &server_input,
+        b"\x1b_winsize=80,24\x1b\\",
+        "initial window-size frame",
+    );
+    assert!(
+        negotiation
+            .windows(b"\x1b_version=1\x1b\\".len())
+            .any(|bytes| bytes == b"\x1b_version=1\x1b\\"),
+        "missing protocol-v1 selection: {negotiation:?}"
+    );
+
+    let attached = tcgetattr(&slave).unwrap();
+    assert_eq!(
+        attached.input_modes,
+        InputModes::BRKINT | InputModes::IGNPAR
+    );
+    let mut expected_output = OutputModes::OPOST;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    expected_output.insert(OutputModes::XTABS);
+    assert_eq!(attached.output_modes, expected_output);
+    assert_eq!(attached.control_modes, original.control_modes);
+    assert_eq!(attached.local_modes, LocalModes::empty());
+    assert_eq!(attached.special_codes[SpecialCodeIndex::VMIN], 0);
+    assert_eq!(attached.special_codes[SpecialCodeIndex::VTIME], 0);
+    assert_eq!(attached.special_codes[SpecialCodeIndex::VINTR], 3);
+
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 43,
+            ws_col: 132,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    let child_pid = Pid::from_raw(child.id() as i32).unwrap();
+    kill_process(child_pid, Signal::WINCH).unwrap();
+    read_until(
+        &server_input,
+        b"\x1b_winsize=132,43\x1b\\",
+        "resized window frame",
+    );
+
+    kill_process(child_pid, Signal::INT).unwrap();
+    read_until(&server_input, b"\x03", "SIGINT break byte");
+
+    write_all(&master, b"\x04");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "to_erl did not detach on Ctrl-D");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "to_erl exited with {status}");
+    let restored = tcgetattr(&slave).unwrap();
+    assert_eq!(restored.input_modes, original.input_modes);
+    assert_eq!(restored.output_modes, original.output_modes);
+    assert_eq!(restored.control_modes, original.control_modes);
+    assert_eq!(restored.local_modes, original.local_modes);
+    assert_eq!(restored.input_speed(), original.input_speed());
+    assert_eq!(restored.output_speed(), original.output_speed());
+    for index in [
+        SpecialCodeIndex::VMIN,
+        SpecialCodeIndex::VTIME,
+        SpecialCodeIndex::VINTR,
+    ] {
+        assert_eq!(restored.special_codes[index], original.special_codes[index]);
+    }
+
+    drop(server_output);
+    drop(server_input);
+    let output = stdout_reader.join().unwrap();
+    let diagnostic = stderr_reader.join().unwrap();
+    assert!(output.is_empty(), "unexpected terminal output: {output:?}");
+    assert!(
+        diagnostic
+            .windows(b"[Break]".len())
+            .any(|bytes| bytes == b"[Break]"),
+        "SIGINT diagnostic missing: {}",
+        String::from_utf8_lossy(&diagnostic)
+    );
+    assert!(
+        diagnostic
+            .windows(b"[Quit]".len())
+            .any(|bytes| bytes == b"[Quit]"),
+        "detach diagnostic missing: {}",
+        String::from_utf8_lossy(&diagnostic)
+    );
+}
+
+/// Drive the standalone OTP command-line shape on both pinned OTP and DREAM:
+/// `run_erl -daemon DIR/ LOG/ COMMAND`, followed by `to_erl DIR/`. Both clients
+/// must negotiate protocol v1 internally, hide the handshake banner, forward
+/// live child output, and detach on Ctrl-D without stopping the child.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires pinned OTP run_erl/to_erl; run as a strict compatibility check"]
+fn compatibility_standalone_run_erl_to_erl_matches_otp() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct Observation {
+        output: String,
+        diagnostic: String,
+    }
+
+    fn drive(run_erl: &std::path::Path, to_erl: &std::path::Path, label: &str) -> Observation {
+        let temp = tempfile::TempDir::new().expect("create standalone pipe tempdir");
+        let pipe = temp.path().join("pipe");
+        let log = temp.path().join("log");
+        std::fs::create_dir(&pipe).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let pipe_arg = format!("{}/", pipe.display());
+        let log_arg = format!("{}/", log.display());
+
+        let launch = std::process::Command::new(run_erl)
+            .args([
+                "-daemon",
+                &pipe_arg,
+                &log_arg,
+                "sleep 1; printf 'STANDALONE_READY\\n'; sleep 3",
+            ])
+            .output()
+            .unwrap_or_else(|error| panic!("spawn {label} run_erl: {error}"));
+        assert!(
+            launch.status.success(),
+            "{label} run_erl failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&launch.stdout),
+            String::from_utf8_lossy(&launch.stderr)
+        );
+
+        let output_pipe = pipe.join("erlang.pipe.1.r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !output_pipe.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{label} did not create its FIFO pair"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut client = std::process::Command::new(to_erl)
+            .arg(&pipe_arg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn {label} to_erl: {error}"));
+        let mut input = client.stdin.take().expect("piped to_erl stdin");
+        let detach = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            input.write_all(b"\x04").expect("send Ctrl-D to to_erl");
+        });
+        let attached = client
+            .wait_with_output()
+            .unwrap_or_else(|error| panic!("wait for {label} to_erl: {error}"));
+        detach.join().expect("join detach writer");
+        assert!(
+            attached.status.success(),
+            "{label} to_erl did not exit cleanly"
+        );
+
+        let output = String::from_utf8_lossy(&attached.stdout).into_owned();
+        let diagnostic = String::from_utf8_lossy(&attached.stderr).into_owned();
+        assert!(
+            output.contains("STANDALONE_READY"),
+            "{label} to_erl did not forward live output:\n{output}\n{diagnostic}"
+        );
+        assert!(
+            !output.contains("[run_erl v1-0]"),
+            "{label} to_erl leaked the protocol handshake to the terminal: {output:?}"
+        );
+        assert!(
+            diagnostic.contains("Attaching to") && diagnostic.contains("^D to exit"),
+            "{label} to_erl attach diagnostic diverged: {diagnostic:?}"
+        );
+        Observation { output, diagnostic }
+    }
+
+    let Some(otp_root) = support::otp_root() else {
+        return;
+    };
+    let compat = compat_path_symlink_dir();
+    let otp = drive(
+        &otp_root.join("bin/run_erl"),
+        &otp_root.join("bin/to_erl"),
+        "OTP",
+    );
+    let dream = drive(
+        &compat.path().join("run_erl"),
+        &compat.path().join("to_erl"),
+        "DREAM",
+    );
+
+    assert_eq!(
+        dream.output.contains("STANDALONE_READY"),
+        otp.output.contains("STANDALONE_READY")
+    );
+    assert_eq!(
+        dream.diagnostic.contains("[Quit]"),
+        otp.diagnostic.contains("[Quit]")
+    );
 }
 
 #[test]

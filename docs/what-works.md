@@ -57,8 +57,9 @@ through `mise.toml`.
 - **Boot an assembled Mix release.**
   Proof: `dream_mix_release_embedded_boot::mix_release_embedded_boots_on_dream`
   boots a real Elixir `mix release` on DREAM and compares boot output against
-  the C BEAM. This is the native daemon path; it replaces the generated
-  `bin/<app>` wrapper.
+  the C BEAM. The same suite builds the target-PATH release shape and runs its
+  unmodified generated `bin/<app> start|daemon` script through DREAM's `erl`
+  and `run_erl` compatibility entries.
 
 - **Phoenix code-reload development loop.**
   Proof: the `phoenix_code_reload` test, run via

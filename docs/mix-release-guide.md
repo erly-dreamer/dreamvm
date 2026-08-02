@@ -125,14 +125,49 @@ application-specific shell logic.
 
 ## The generated `bin/my_app` script
 
-Mix's generated script starts the bundled ERTS executable. Leaving it unchanged
-will therefore start the C BEAM, not DREAM. Start `dreamvm daemon` directly, or
-replace the service entry point with the application executable produced by
-`dreamvm build`.
+Mix's default release includes ERTS, so its generated script selects the C BEAM
+copied into `erts-<version>/bin/`. Use the native `dreamvm daemon` command above
+for an existing bundled release.
 
-The generated `eval`, `rpc`, `remote`, and `restart` commands are shell-level
-features of that script. They are not automatically redirected to DREAM.
-Current equivalents include:
+For a release intended to select DREAM through its unmodified generated script,
+leave ERTS out of the artifact:
+
+```elixir
+releases: [
+  my_app: [include_erts: false]
+]
+```
+
+Mix disables its release hot-code-upgrade tasks when `include_erts: false`.
+Use this shape only when replacing the whole node is the deployment strategy;
+choose the native `dreamvm daemon --release-root` route for an ordinary bundled
+release that must retain Mix's ERTS-backed upgrade workflow.
+
+Install DREAM's compatibility names and put that directory first on the target
+`PATH`:
+
+```bash
+dreamvm link /opt/dream/bin
+PATH=/opt/dream/bin:$PATH /opt/my_app/bin/my_app start
+```
+
+The script's `start`, `start_iex`, `eval`, `rpc`, `remote`, `restart`, `stop`,
+and `pid` routes then invoke DREAM's `erl` entry. Its `daemon` and `daemon_iex`
+routes use DREAM's standalone `run_erl`; attach with the installed `to_erl`:
+
+```bash
+PATH=/opt/dream/bin:$PATH /opt/my_app/bin/my_app daemon
+/opt/dream/bin/to_erl /opt/my_app/tmp/pipe/
+```
+
+Mix requires the target runtime to have the exact ERTS version used to assemble
+an `include_erts: false` release. Build against the OTP version pinned by this
+DREAM distribution. The direct-wrapper test builds that real release shape,
+runs the same unmodified script on pinned OTP and DREAM, and also covers the
+detached command and rotating log.
+
+If changing the release artifact is undesirable, the native DREAM operator
+equivalents remain available:
 
 ```bash
 # Attach a remote Erlang shell.
@@ -145,8 +180,8 @@ dreamvm cluster rpc my_app@host Module function --arg arg \
 ```
 
 `dreamvm cluster rpc` currently accepts the command's documented simple
-argument forms. Use an Erlang or IEx remote shell when the call needs arbitrary
-BEAM terms.
+argument forms. The generated Mix `rpc` route executes Elixir's own
+`--rpc-eval` implementation and is not constrained to that simple parser.
 
 ## `vm.args` compatibility
 
@@ -227,8 +262,10 @@ command.
 
 ## Current limits
 
-- Mix's generated `bin/<app>` commands still target bundled ERTS unless a
-  deployment wrapper replaces them.
+- A generated script for the default `include_erts: true` release targets its
+  bundled C ERTS. Direct DREAM selection requires `include_erts: false` and
+  DREAM's compatibility directory first on the target `PATH`, or the native
+  `dreamvm daemon --release-root` route.
 - A custom `env.sh` must be sourced by the service wrapper.
 - Mix releases using `reboot_system_after_config: true` still require
   `init:restart/0`, which DREAM does not implement yet.

@@ -1635,6 +1635,15 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
             typer_erl_flags(user_args),
             bundle.clone(),
         ),
+        #[cfg(unix)]
+        "run_erl" => pipe_to::run_run_erl(&user_args),
+        #[cfg(unix)]
+        "to_erl" => pipe_to::run_to_erl(&user_args),
+        #[cfg(not(unix))]
+        "run_erl" | "to_erl" => {
+            eprintln!("dream: {tool}: this compatibility command is only supported on Unix");
+            ExitCode::FAILURE
+        }
         "elixir" => {
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle("elixir", flags, bundle.clone())

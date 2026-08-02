@@ -49,7 +49,8 @@ fn test_binary() -> PathBuf {
 /// add it here too. The unit test inside `link_cmd.rs` is the authoritative
 /// single-source-of-truth guard; this list is the integration-test check.
 const EXPECTED_BASENAMES: &[&str] = &[
-    "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
+    "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "elixir",
+    "elixirc", "iex", "mix",
 ];
 
 /// Apply the "no disk OTP" environment to `cmd`: clear everything, keep HOME

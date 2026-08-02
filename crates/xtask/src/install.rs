@@ -322,8 +322,9 @@ fn prepare_legacy_compat_entries(
         }
     }
 
-    // These helpers were never DREAM entry points. Remove only symlinks made
-    // by the former best-effort system-tool graft; preserve regular files.
+    // Remove only symlinks made by the former best-effort system-tool graft;
+    // preserve regular files. run_erl and to_erl are now DREAM entries and
+    // install_compat_links recreates them against the current executable.
     for name in ["run_erl", "to_erl", "erl_call"] {
         let path = bin_dir.join(name);
         if path

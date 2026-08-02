@@ -1681,7 +1681,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
 
         // Init / boot flags that are either applied by the daemon or made
         // visible to OTP code through init:get_argument/1.
-        "-boot" | "-config" | "-mode" | "-noshell" | "-noinput" | "-nouser" | "-oldshell"
+        "-boot" | "-boot_var" | "-config" | "-mode" | "-noshell" | "-noinput" | "-nouser" | "-oldshell"
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
@@ -13864,6 +13864,23 @@ mod tests {
         // A `-boot_var` with no value at the tail is dropped (no panic).
         let flags = toks(&["-boot_var", "RELEASE_LIB"]);
         assert!(extract_boot_var_flags(&flags).is_empty());
+    }
+
+    #[test]
+    fn boot_var_is_init_state_not_application_environment() {
+        let args = erl_flags_to_vm_args(&flags(&["-boot_var", "RELEASE_LIB", "/release/lib"]));
+
+        check_compat_flag_support(
+            "elixir",
+            &flags(&["-boot_var", "RELEASE_LIB", "/release/lib"]),
+        )
+        .expect("OTP's boot variable flag is supported");
+        assert!(
+            collect_command_env_tuples(&args, "generated Mix release")
+                .expect("the uppercase boot variable is not parsed as an Erlang term")
+                .is_empty(),
+            "-boot_var belongs to init and must not seed an application environment"
+        );
     }
 
     // -- env-seed splice into the release boot script --

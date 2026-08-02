@@ -30,8 +30,8 @@ mod tests {
     #[test]
     fn compat_basenames_matches_dispatcher_set() {
         let expected: &[&str] = &[
-            "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex",
-            "mix",
+            "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "elixir",
+            "elixirc", "iex", "mix",
         ];
         assert_eq!(
             COMPAT_BASENAMES, expected,

@@ -90,8 +90,33 @@ struct Release {
 /// Returns the assembled release layout. Panics on a build failure (a build
 /// break is a real failure, not a skip).
 fn build_release(work: &Path, otp_root: &Path, elixir_root: &Path) -> Release {
+    build_release_with_erts(work, otp_root, elixir_root, true)
+}
+
+/// Build the fixture with either Mix's default bundled ERTS or the documented
+/// target-PATH mode. The latter is the release shape whose generated
+/// `bin/<app>` script can select DREAM's `erl` compatibility entry directly.
+fn build_release_with_erts(
+    work: &Path,
+    otp_root: &Path,
+    elixir_root: &Path,
+    include_erts: bool,
+) -> Release {
     let proj = work.join("relprobe");
     copy_tree(&fixture_root(), &proj);
+    if !include_erts {
+        let manifest = proj.join("mix.exs");
+        let source = std::fs::read_to_string(&manifest).expect("read release fixture manifest");
+        let source = source.replace(
+            "relprobe: [\n          include_executables_for:",
+            "relprobe: [\n          include_erts: false,\n          include_executables_for:",
+        );
+        assert!(
+            source.contains("include_erts: false"),
+            "release fixture manifest insertion point drifted"
+        );
+        std::fs::write(&manifest, source).expect("select target-PATH ERTS mode");
+    }
 
     let mut path = String::new();
     path.push_str(&otp_root.join("bin").to_string_lossy());
@@ -136,6 +161,106 @@ fn build_release(work: &Path, otp_root: &Path, elixir_root: &Path) -> Release {
         "release missing start.boot at {vsn_dir:?}"
     );
     Release { root, vsn_dir }
+}
+
+/// A generated Mix launcher with `include_erts: false` resolves `erl` from the
+/// target PATH. Run that unmodified `bin/<app>` script once with pinned OTP and
+/// once with DREAM's basename entry. This covers the release wrapper's real
+/// `--boot-var RELEASE_LIB ...` translation instead of reconstructing its
+/// environment and boot flags in the test.
+#[cfg(unix)]
+#[test]
+fn mix_release_bin_script_runs_on_dream_from_target_path() {
+    use std::os::unix::fs::symlink;
+
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
+        return;
+    };
+
+    let work = support::tempdir("mix-release-bin-script");
+    let rel = build_release_with_erts(&work, &otp_root, &elixir_root, false);
+    assert!(
+        !rel.root.join("erts-17.0.1").exists(),
+        "include_erts:false must leave runtime selection to the target PATH"
+    );
+
+    let dream_path = work.join("dream-path");
+    std::fs::create_dir(&dream_path).expect("create DREAM compatibility PATH");
+    symlink(dream_bin(), dream_path.join("erl")).expect("create DREAM erl entry");
+    symlink(dream_bin(), dream_path.join("run_erl")).expect("create DREAM run_erl entry");
+
+    let wrapper = rel.root.join("bin/relprobe");
+    let system_path = "/usr/bin:/bin";
+
+    let mut otp = Command::new(&wrapper);
+    otp.arg("start")
+        .env(
+            "PATH",
+            format!("{}:{system_path}", otp_root.join("bin").display()),
+        )
+        .env("RELEASE_DISTRIBUTION", "none")
+        .env("ELIXIR_ERL_OPTIONS", "+fnu");
+    let otp_output = String::from_utf8_lossy(&run_bounded(otp, "OTP release wrapper")).into_owned();
+
+    let mut dream = Command::new(&wrapper);
+    dream
+        .arg("start")
+        .env("PATH", format!("{}:{system_path}", dream_path.display()))
+        .env("RELEASE_DISTRIBUTION", "none")
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("RUST_LOG", "off");
+    let dream_output =
+        String::from_utf8_lossy(&run_bounded(dream, "DREAM release wrapper")).into_owned();
+
+    let otp = relboot_lines(&otp_output);
+    let dream = relboot_lines(&dream_output);
+    assert!(
+        !otp.is_empty(),
+        "OTP wrapper produced no observations:\n{otp_output}"
+    );
+    assert_eq!(
+        dream, otp,
+        "the unmodified target-PATH release wrapper must select DREAM and preserve OTP behavior\n\
+         DREAM:\n{dream_output}\nOTP:\n{otp_output}"
+    );
+
+    // The generated `daemon` command selects the standalone `run_erl`
+    // basename from the same target PATH. The fixture halts itself after boot;
+    // its observations must reach run_erl's first rotating log before the FIFO
+    // pair is cleaned up.
+    let mut daemon = Command::new(&wrapper);
+    daemon
+        .arg("daemon")
+        .env("PATH", format!("{}:{system_path}", dream_path.display()))
+        .env("RELEASE_DISTRIBUTION", "none")
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("RUST_LOG", "off");
+    let launch = daemon.output().expect("launch generated release daemon");
+    assert!(
+        launch.status.success(),
+        "generated release daemon failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&launch.stdout),
+        String::from_utf8_lossy(&launch.stderr)
+    );
+    let log = rel.root.join("tmp/log/erlang.log.1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        if contents.contains("RELBOOT:shutdown=clean") {
+            assert!(contents.contains("RELBOOT:greeting=runtime_hello"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "generated release daemon did not complete through run_erl:\n{contents}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The release-wrapper environment the `bin/<app> start` script exports before

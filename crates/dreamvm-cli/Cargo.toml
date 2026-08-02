@@ -150,6 +150,11 @@ tikv-jemallocator = { version = "0.6", optional = true }
 # VM. nix's safe `close` wrapper lets the CLI honor that ownership contract
 # without opening an unsafe-code exception in this composition crate.
 nix = { version = "0.31", default-features = false }
+# Standalone `to_erl` must turn SIGINT into OTP's break byte and forward every
+# post-handshake SIGWINCH without leaving the caller's terminal in its attached
+# mode. The iterator owns and unregisters those handlers without an unsafe
+# signal-handler block in this safe composition crate.
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [features]
 # The shipped binary uses the Cheney arena collector. Build without default
