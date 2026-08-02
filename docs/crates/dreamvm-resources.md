@@ -402,7 +402,11 @@ lower layer:
 - `decoupled_inbox` is the loom-modelled stable producer/owner handoff used by
   the process inbox design;
 - `socket_delivery`, `native_message_inbox`, and `http_delivery` carry native
-  messages into scheduler-owned delivery. `native_message_inbox` supports
+  messages into scheduler-owned delivery. Classic inet data can retain its
+  ordinary tagged TCP/UDP shape or use OTP's `{Socket,{data,Payload}}` port
+  protocol; the latter carries the live list/binary/header split and UDP's raw
+  encoded peer prefix without building heap-owned list cells off-slot.
+  `native_message_inbox` supports
   direct pid delivery, scheduler-resolved local registered names, and
   selective removal for protocols that must cancel a notification before the
   scheduler drains it;

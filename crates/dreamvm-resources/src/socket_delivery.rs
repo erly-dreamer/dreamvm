@@ -96,6 +96,20 @@ use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 pub enum SocketMessage {
     /// Inbound bytes arrived from the peer (TCP / SSL).
     Data(Vec<u8>),
+    /// Classic inet data delivered through the port protocol.
+    ///
+    /// `{deliver, port}` bypasses the transport-tagged term builders and emits
+    /// `{Socket, {data, Payload}}`. `list` and `header` preserve the driver's
+    /// `driver_output2` / `driver_output_binary` payload split. TCP carries its
+    /// de-framed body here; UDP prepends the driver's encoded peer address.
+    PortData {
+        /// Bytes passed to the classic port-data delivery function.
+        data: Vec<u8>,
+        /// Whether the whole payload is a byte list.
+        list: bool,
+        /// Leading byte-list length in binary mode.
+        header: u32,
+    },
     /// A pre-built BINARY payload term produced by the socket BIF crate's
     /// length/line framing machine (active-mode `{packet, N | line | sunrm |
     /// tpkt | asn1 | cdr | fcgi}` delivery). Unlike [`Self::Data`] (which
@@ -736,16 +750,17 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
-                    framed @ (SocketMessage::Framed { .. }
+                    framed @ (SocketMessage::PortData { .. }
+                    | SocketMessage::Framed { .. }
                     | SocketMessage::FramedList(_)
                     | SocketMessage::FramedHttp { .. }) => {
                         // A framed payload is one data message: it spends one
                         // active-mode credit exactly like a raw `Data`, matching
                         // OTP `inet_drv.c:1554` (one credit per delivered packet,
-                        // framed or not). `FramedList` (raw list bytes) and
-                        // `FramedHttp` (the parsed HTTP structure) are the same
-                        // one-credit message; only their term-build site differs
-                        // (in `message_term`, not the reader task).
+                        // framed, port-protocol, or not). `FramedList` (raw list
+                        // bytes) and `FramedHttp` (the parsed HTTP structure) are
+                        // the same one-credit message; only their term-build site
+                        // differs (in `message_term`, not the reader task).
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
@@ -1003,6 +1018,7 @@ pub fn drain() -> Vec<PendingDelivery> {
 ///
 /// Shapes (OTP `inet_drv.c` / `ssl` / `gen_udp`):
 /// - TCP `Data`  -> `{tcp, Socket, <<Data>>}`
+/// - classic inet `PortData` -> `{Socket, {data, Payload}}`
 /// - SSL `Data`  -> `{ssl, Socket, <<Data>>}`
 /// - `Closed`    -> `{tcp_closed, Socket}` / `{ssl_closed, Socket}` / `{udp_closed, Socket}`
 /// - `Error`     -> `{tcp_error, Socket, Reason}` / `{ssl_error, Socket, Reason}` / `{udp_error, Socket, Reason}`
@@ -1025,6 +1041,13 @@ where
             delivery.socket_term.clone(),
             Term::binary(bytes.clone()),
         ]),
+        SocketMessage::PortData { data, list, header } => {
+            let payload = port_data_payload(data, *list, *header);
+            Term::tuple(vec![
+                delivery.socket_term.clone(),
+                Term::tuple(vec![atom("data"), payload]),
+            ])
+        }
         SocketMessage::Framed { payload } => {
             // The framing crate already built the (binary) payload term for the
             // length/line framings; wrap it as the transport's data atom
@@ -1130,6 +1153,25 @@ fn bytes_to_charlist(data: &[u8]) -> Term {
     data.iter().rev().fold(Term::nil(), |tail, &b| {
         Term::cons(Term::int(b as i64), tail)
     })
+}
+
+/// Shape classic inet bytes as the payload of a port `data` message.
+///
+/// In list mode the whole payload is a proper byte list. In binary mode a zero
+/// header produces a binary, a header larger than the payload produces a
+/// proper list, and any other header produces an improper byte-list prefix
+/// with the remaining binary as its tail. This is OTP's `inet_port_data` /
+/// `inet_port_binary_data` split in `inet_drv.c`.
+fn port_data_payload(data: &[u8], list: bool, header: u32) -> Term {
+    let header = header as usize;
+    if list || header > data.len() {
+        return bytes_to_charlist(data);
+    }
+    let mut payload = Term::binary(data[header..].to_vec());
+    for &byte in data[..header].iter().rev() {
+        payload = Term::cons(Term::int(byte as i64), payload);
+    }
+    payload
 }
 
 /// Convert an `IpAddr` to an OTP-style IP-address tuple term.
@@ -1681,6 +1723,60 @@ mod tests {
         assert!(
             matches!(elements[5].view(), dreamvm_term::ReprView::Binary(data) if data == b"hi")
         );
+    }
+
+    #[test]
+    fn classic_port_data_honours_list_binary_and_header_shapes() {
+        let delivery = |list, header| PendingDelivery {
+            owner: standalone_pid(1),
+            socket_term: dummy_socket_term(),
+            kind: SocketKind::Tcp,
+            message: SocketMessage::PortData {
+                data: b"abcd".to_vec(),
+                list,
+                header,
+            },
+            emit_passive: false,
+        };
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        let payload = |term: Term| {
+            let dreamvm_term::ReprView::Tuple(outer) = term.view() else {
+                panic!("port delivery must be a tuple")
+            };
+            let dreamvm_term::ReprView::Tuple(data) = outer[1].view() else {
+                panic!("port delivery must contain a data tuple")
+            };
+            data[1].clone()
+        };
+
+        assert!(matches!(
+            payload(message_term(&delivery(false, 0), atom)).view(),
+            dreamvm_term::ReprView::Binary(bytes) if bytes == b"abcd"
+        ));
+
+        let list = payload(message_term(&delivery(true, 0), atom));
+        let mut current = list;
+        for expected in b"abcd" {
+            let dreamvm_term::ReprView::Cons(head, tail) = current.view() else {
+                panic!("list-mode port payload must be a proper list")
+            };
+            assert!(
+                matches!(head.view(), dreamvm_term::ReprView::Int(n) if n == i64::from(*expected))
+            );
+            current = tail.clone();
+        }
+        assert!(matches!(current.view(), dreamvm_term::ReprView::Nil));
+
+        let headed = payload(message_term(&delivery(false, 2), atom));
+        let dreamvm_term::ReprView::Cons(a, tail) = headed.view() else {
+            panic!("header payload must start with a list prefix")
+        };
+        let dreamvm_term::ReprView::Cons(b, tail) = tail.view() else {
+            panic!("header payload must contain the complete list prefix")
+        };
+        assert!(matches!(a.view(), dreamvm_term::ReprView::Int(97)));
+        assert!(matches!(b.view(), dreamvm_term::ReprView::Int(98)));
+        assert!(matches!(tail.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == b"cd"));
     }
 
     // -- Mutex poisoning ----------------------------------------------------

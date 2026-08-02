@@ -330,7 +330,12 @@ claims that the behavior is permanently out of scope.
   `priority`, `dontroute`, `broadcast`, `reuseport`, `ipv6_v6only`,
   `recvtos`/`recvttl`/`recvtclass`) reach the live descriptor through
   `inet_apply_kernel_opt`; the framing/delivery options (`mode`, `packet`,
-  `packet_size`, `header`, `line_delimiter`) drive real behavior. The remaining
+  `packet_size`, `header`, `line_delimiter`, `deliver`) drive real behavior.
+  `{deliver, port}` switches TCP data to `{S,{data,Payload}}`, bypasses HTTP
+  term parsing as OTP does, and preserves the normal close/error/passive tags.
+  UDP port delivery carries OTP's raw family/port/address prefix and applies
+  the live `mode` and `header` payload shape. Open-time values and later
+  `setopts` changes both take effect. The remaining
   accepted options are stored and round-tripped by `getopts` but have no effect,
   classified:
   - `buffer` (*faithful, not a gap*): OTP's `buffer` is the inet driver's
@@ -342,12 +347,6 @@ claims that the behavior is permanently out of scope.
   - `high_watermark` / `low_watermark`: the driver's busy-port send-queue flow
     control. Modeling them needs a busy-port backpressure model DREAM does not
     have (sub-follow-on, design-gated).
-  - `{deliver, port}`: the one genuinely observable divergence. OTP active-mode
-    delivers `{S, {data, Data}}`, DREAM only models the `{tcp, S, Data}` `term`
-    shape. Rejecting it is wrong (OTP accepts it); the fix is the alternate
-    delivery shape in `dreamvm-resources` (`socket_delivery.rs`): a cross-crate
-    sub-follow-on.
-
   The modern `socket` host is already apply-or-reject (unsupported setopts return
   OTP's structured `invalid`); its store-only cases are the `open` opts `netns`
   (silent no-move; needs privileged `setns(2)`, design-gated) and `debug`

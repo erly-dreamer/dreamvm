@@ -165,6 +165,12 @@ the same final byte counts. Public `file:sendfile/2,5` also reaches the
 existing native transfer for DREAM's classic socket resource, preserving
 OTP's byte counts, payloads, option validation, and filesystem error shapes.
 
+Classic inet `{deliver, port}` now changes active TCP and UDP data to OTP's
+port-protocol shape. TCP preserves framing while bypassing HTTP term parsing;
+UDP carries the raw family, peer port, and address prefix. Open-time and live
+option changes honor list, binary, and header payload forms while close, error,
+and passive notifications retain their normal inet tags.
+
 Crypto wrapper failures now preserve OTP's exception taxonomy and top stack
 MFA across unknown ciphers, key families and curves, public-key algorithms and
 digests, RSA crypt directions, `supports/1`, and `bytes_to_integer/1`.

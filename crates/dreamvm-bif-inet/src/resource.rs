@@ -539,6 +539,12 @@ pub(crate) struct SocketInner {
     /// each binary-mode payload into a list prefix. `http`/`http_bin` payloads
     /// are tuples and unaffected.
     pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
+    /// Live `{deliver, term | port}` selector for the active reader.
+    ///
+    /// `true` keeps the transport-tagged term shape; `false` sends the raw
+    /// de-framed bytes through the classic `{Socket,{data,Payload}}` port
+    /// protocol. Kept in lock-step with [`SoftOpts::deliver_term`].
+    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicBool>,
     /// Live `{line_delimiter, Byte}` for the active-mode reader task and the
     /// passive `socket_recv_framed` path.
     ///
@@ -822,9 +828,7 @@ pub struct SoftOpts {
     /// `STRING_CONS` prefix and `len-hsz` bytes the binary tail.
     pub header: u32,
     /// `{deliver, port | term}` -- message-shape selector. `term` (the default)
-    /// delivers `{tcp, S, Data}`; `port` delivers `{S, {data, Data}}`. DREAM
-    /// only models the `term` shape on its delivery path, so this is store-only
-    /// and round-tripped by `getopts`; no DREAM consumer sets `port`.
+    /// delivers `{tcp, S, Data}`; `port` delivers `{S, {data, Data}}`.
     ///
     /// OTP: `INET_LOPT_DELIVER` (`prim_inet:enc_opt(deliver)`, `prim_inet.erl`);
     /// `true` == `term`, `false` == `port`. Default `term`.
@@ -1016,6 +1020,7 @@ impl SocketState {
                 // Default raw, mirroring SoftOpts::default().packet.
                 packet_mode: Arc::new(std::sync::Mutex::new(PacketMode::Size(0))),
                 header: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                deliver_term: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 // Default list, mirroring SoftOpts::default().binary_mode (OTP
                 // gen_tcp defaults to list mode; `binary` flips it true).
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1186,6 +1191,9 @@ impl SocketState {
         self.inner
             .header
             .store(opts.header, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .deliver_term
+            .store(opts.deliver_term, std::sync::atomic::Ordering::Relaxed);
         self.inner
             .line_delimiter
             .store(opts.line_delimiter, std::sync::atomic::Ordering::Relaxed);
@@ -1481,6 +1489,10 @@ fn drain_active_frames(
     // list prefix (a no-op in list mode and when N == 0). Read live so a
     // mid-stream `setopts({header, _})` takes effect on the next frame.
     let header = inner.header.load(Ordering::Relaxed);
+    // `{deliver, port}` is sampled when the reader turns bytes into one active
+    // event, matching the inet driver's descriptor lookup at `tcp_reply_data`.
+    // A later setopts must not reshape an event already queued for delivery.
+    let deliver_term = inner.deliver_term.load(Ordering::Relaxed);
 
     // Current active-mode framing budget: -1 unlimited, 0 passive (hold raw),
     // N>0 = N packets left. Read once per pass.
@@ -1505,8 +1517,13 @@ fn drain_active_frames(
                     packet_error: false,
                 };
             }
+            let message = if deliver_term {
+                SocketMessage::Data(new_bytes.to_vec())
+            } else {
+                port_data_message(new_bytes.to_vec(), binary_mode, header)
+            };
             return DrainOutcome {
-                alive: tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok(),
+                alive: tx.send(message).is_ok(),
                 delivered: true,
                 packet_error: false,
             };
@@ -1543,7 +1560,9 @@ fn drain_active_frames(
                 packet_error: false,
             };
         }
-        let msg = if binary_mode {
+        let msg = if !deliver_term {
+            port_data_message(data, binary_mode, header)
+        } else if binary_mode {
             if header == 0 {
                 SocketMessage::Data(data)
             } else {
@@ -1594,6 +1613,18 @@ fn drain_active_frames(
                         };
                     }
                 };
+                if !deliver_term {
+                    if tx
+                        .send(port_data_message(line, binary_mode, header))
+                        .is_err()
+                    {
+                        alive = false;
+                        break;
+                    }
+                    delivered = true;
+                    remaining -= 1;
+                    continue;
+                }
                 let state = match inner.http_state.load(Ordering::Relaxed) {
                     0 => HttpState::StartLine,
                     _ => HttpState::Header,
@@ -1646,7 +1677,9 @@ fn drain_active_frames(
                 // Binary mode: pre-build the (Arc-backed) binary payload. List
                 // mode: carry raw bytes so the charlist is consed in-slot at
                 // delivery, not off-slot here.
-                let msg = if binary_mode {
+                let msg = if !deliver_term {
+                    port_data_message(frame, binary_mode, header)
+                } else if binary_mode {
                     SocketMessage::Framed {
                         payload: OffHeapTerm::detach(&binary_payload_with_header(&frame, header)),
                     }
@@ -1674,6 +1707,21 @@ fn drain_active_frames(
         alive,
         delivered,
         packet_error: false,
+    }
+}
+
+/// Build one classic inet port-protocol data event without allocating BEAM
+/// list cells off-slot. The scheduler applies `mode` / `header` while building
+/// the owner-local mailbox term.
+fn port_data_message(
+    data: Vec<u8>,
+    binary_mode: bool,
+    header: u32,
+) -> dreamvm_resources::socket_delivery::SocketMessage {
+    dreamvm_resources::socket_delivery::SocketMessage::PortData {
+        data,
+        list: !binary_mode,
+        header,
     }
 }
 

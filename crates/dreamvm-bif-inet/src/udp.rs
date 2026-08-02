@@ -125,6 +125,10 @@ pub(crate) struct UdpInner {
     /// task so a `setopts({mode, _})` mid-stream is honoured on the next
     /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
     pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Live classic `{deliver, term | port}` selector for active datagrams.
+    pub(crate) deliver_term: Arc<std::sync::atomic::AtomicBool>,
+    /// Live `{header, N}` prefix split used by port-protocol delivery.
+    pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
     /// Per-socket wire counters shared by passive and active I/O paths.
     pub(crate) stats: Arc<crate::resource::SocketStats>,
     /// Enabled per-datagram receive controls. A zero mask uses Tokio's normal
@@ -242,6 +246,8 @@ impl UdpSocketState {
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 local_addr,
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
+                deliver_term: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                header: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 stats,
                 receive_control: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 receive_control_changed: Arc::new(tokio::sync::Notify::new()),
@@ -264,7 +270,17 @@ impl UdpSocketState {
 
     /// Mutate the soft-option store under the lock.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut crate::resource::SoftOpts)) {
-        f(&mut self.soft_opts.lock().expect("udp soft_opts poisoned"))
+        let mut opts = self.soft_opts.lock().expect("udp soft_opts poisoned");
+        f(&mut opts);
+        self.inner
+            .binary_mode
+            .store(opts.binary_mode, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .deliver_term
+            .store(opts.deliver_term, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .header
+            .store(opts.header, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn clone_inner(&self) -> UdpInner {
@@ -670,6 +686,10 @@ struct OpenOpts {
     recvtclass: Option<bool>,
     /// `true` = binary, `false` = list. OTP's `gen_udp` default mode is `list`.
     binary_mode: bool,
+    /// `true` = tagged UDP term delivery, `false` = raw port data delivery.
+    deliver_term: bool,
+    /// Port-data leading list prefix length in binary mode.
+    header: u32,
 }
 
 impl Default for OpenOpts {
@@ -691,6 +711,8 @@ impl Default for OpenOpts {
             recvtclass: None,
             // OTP `gen_udp` default mode is `list`.
             binary_mode: false,
+            deliver_term: true,
+            header: 0,
         }
     }
 }
@@ -736,6 +758,22 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                             "list" => false,
                             _ => return Err(badarg()),
                         },
+                        _ => return Err(badarg()),
+                    };
+                }
+                "deliver" => {
+                    o.deliver_term = match elems[1].view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
+                            "term" => true,
+                            "port" => false,
+                            _ => return Err(badarg()),
+                        },
+                        _ => return Err(badarg()),
+                    };
+                }
+                "header" => {
+                    o.header = match elems[1].view() {
+                        ReprView::Int(n) if (0..=i64::from(u32::MAX)).contains(&n) => n as u32,
                         _ => return Err(badarg()),
                     };
                 }
@@ -895,11 +933,24 @@ fn spawn_udp_reader(
                     // Read the live `{mode, _}` flag so a `setopts({mode, _})`
                     // mid-stream is honoured on the next datagram.
                     let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
-                    let msg = socket_delivery::SocketMessage::Datagram {
-                        from: peer,
-                        data,
-                        ancillary,
-                        list: list_mode,
+                    let msg = if inner
+                        .deliver_term
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        socket_delivery::SocketMessage::Datagram {
+                            from: peer,
+                            data,
+                            ancillary,
+                            list: list_mode,
+                        }
+                    } else {
+                        let mut raw = encode_udp_port_peer(peer);
+                        raw.extend_from_slice(&data);
+                        socket_delivery::SocketMessage::PortData {
+                            data: raw,
+                            list: list_mode,
+                            header: inner.header.load(std::sync::atomic::Ordering::Relaxed),
+                        }
                     };
                     if tx.send(msg).is_err() {
                         break;
@@ -912,6 +963,31 @@ fn spawn_udp_reader(
             }
         }
     });
+}
+
+/// Encode the peer prefix that OTP's inet driver places before UDP port data.
+///
+/// `inet_get_address` writes one family byte, a big-endian port, then four or
+/// sixteen network-order address bytes (`INET_AF_INET = 1`,
+/// `INET_AF_INET6 = 2`).
+fn encode_udp_port_peer(peer: SocketAddr) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(match peer {
+        SocketAddr::V4(_) => 7,
+        SocketAddr::V6(_) => 19,
+    });
+    match peer.ip() {
+        IpAddr::V4(address) => {
+            encoded.push(1);
+            encoded.extend_from_slice(&peer.port().to_be_bytes());
+            encoded.extend_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            encoded.push(2);
+            encoded.extend_from_slice(&peer.port().to_be_bytes());
+            encoded.extend_from_slice(&address.octets());
+        }
+    }
+    encoded
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1112,10 @@ fn bind_and_register_udp_socket(
         o.binary_mode,
         dreamvm_resources::io_accounting::current_or_standalone(),
     );
+    state.update_soft_opts(|soft| {
+        soft.deliver_term = o.deliver_term;
+        soft.header = o.header;
+    });
     if let Some(priority) = o.priority {
         state.update_soft_opts(|soft| {
             soft.priority = priority;
