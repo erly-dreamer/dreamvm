@@ -31,7 +31,8 @@
 //!   immediately, not block), and because `socket.erl` calls `prim_socket` with
 //!   an indistinguishable `reference()` handle for both the nowait and the
 //!   blocking paths, the blocking (`*_deadline`) path is driven by `socket.erl`'s
-//!   own `receive`-loop off those same messages.
+//!   own `receive`-loop off those same messages. Modern sendfile uses this
+//!   protocol too and retains its file descriptor across `/4` continuations.
 //! - UDP `sendto` uses the same nonblocking write-select discipline. On Unix,
 //!   explicit asynchronous handles are select handles; completion handles are
 //!   the Windows IOCP form and are not produced by this host.
@@ -85,7 +86,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::AbortHandle;
 
-use crate::trap::{trap_io, trap_io_build};
+use crate::trap::trap_io;
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -345,6 +346,14 @@ struct SelectRegistration {
     abort: Mutex<Option<AbortHandle>>,
 }
 
+/// File state retained between the start and continuation calls of one public
+/// `socket:sendfile` operation. OTP stores the duplicated input descriptor on
+/// the socket descriptor because continuation `/4` intentionally omits it.
+struct ActiveSendfile {
+    file_fd: Arc<OwnedFd>,
+    owner: Option<Pid>,
+}
+
 impl SocketRegistryEntry {
     fn new(socket_ref: &Term, inbox: Arc<NativeMessageInbox>, enabled: bool) -> Self {
         Self {
@@ -379,6 +388,8 @@ struct Slot {
     pending_recvmsg: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// Stream and datagram send writability registrations by select handle.
     pending_send: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    /// Input descriptor retained while sendfile awaits writable readiness.
+    active_sendfile: Mutex<Option<ActiveSendfile>>,
 }
 
 impl Slot {
@@ -405,6 +416,7 @@ impl Slot {
             pending_recvfrom: Mutex::new(HashMap::new()),
             pending_recvmsg: Mutex::new(HashMap::new()),
             pending_send: Mutex::new(HashMap::new()),
+            active_sendfile: Mutex::new(None),
         }
     }
 }
@@ -630,6 +642,10 @@ impl PrimSocketRegistry {
                     slot.registry.socket_ref.as_term(),
                     false,
                 );
+                slot.active_sendfile
+                    .lock()
+                    .expect("active sendfile poisoned")
+                    .take();
                 *slot.state.lock().expect("prim_socket slot poisoned") = SockState::Closed;
                 if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
                     notify_socket_registry(
@@ -3369,6 +3385,10 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         stop_all_select(&slot.pending_recvfrom, &sref, true);
         stop_all_select(&slot.pending_recvmsg, &sref, true);
         stop_all_select(&slot.pending_send, &sref, true);
+        slot.active_sendfile
+            .lock()
+            .expect("active sendfile poisoned")
+            .take();
         // Retain a closed-state snapshot so `socket:info/1` reports OTP's closed
         // map instead of `badarg`, until the owner exits (`close_owned_by`
         // reclaims it). Only retained when an owner exists, so every snapshot has
@@ -4683,7 +4703,8 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 /// `prim_socket:cancel(SockRef, Op, Ref) ->
 ///      ok | select_sent | not_found | {error, closed}`
 ///
-/// `accept`, `connect`, `send`, `sendto`, `recv`, and `recvfrom` registrations are
+/// `accept`, `connect`, `send`, `sendfile`, `sendto`, `recv`, and `recvfrom`
+/// registrations are
 /// cancellable through both the Tokio readiness task and the per-VM
 /// native-message ingress. `socket.erl` flushes an already delivered mailbox
 /// message after `select_sent`, completing OTP's guarantee that no
@@ -4708,6 +4729,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
                 | "recvmsg"
                 | "recvmmsg"
                 | "send"
+                | "sendfile"
                 | "sendmsg"
                 | "sendto"
         )
@@ -4727,6 +4749,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         // `recvmmsg` shares `recvmsg`'s readability registration.
         Some("recvmmsg") => take_owned_select(&slot.pending_recvmsg, &key, owner.as_ref()),
         Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
+        Some("sendfile") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendmsg") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         Some("sendto") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         _ => unreachable!("operation filtered above"),
@@ -4737,6 +4760,9 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     if operation == Some("connect") && result != CancelSelectResult::NotFound {
         reset_cancelled_connect(&slot);
     }
+    if operation == Some("sendfile") && result != CancelSelectResult::NotFound {
+        clear_active_sendfile(&slot, owner.as_ref());
+    }
     Ok(match result {
         CancelSelectResult::Ok => ok(),
         CancelSelectResult::SelectSent => atom("select_sent"),
@@ -4745,7 +4771,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
 }
 
 // ---------------------------------------------------------------------------
-// prim_socket:sendfile/5 -- socket:sendfile (modern socket API)
+// prim_socket:sendfile/4,5 -- socket:sendfile (modern socket API)
 // ---------------------------------------------------------------------------
 //
 // OTP's `socket:sendfile(Socket, FileHandle, Offset, Count, Timeout)` streams a
@@ -4758,14 +4784,12 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
 // `internal_get_nif_resource/1` and constructs [`SendfileFileHandle`] -- a
 // handle type that lives HERE, in the lower `dreamvm-bif-inet` crate, so
 // `dreamvm-bif-file` (which already depends on inet) can build it with no
-// dependency cycle. This BIF then reads the file fd from that handle and runs
-// `sendfile(2)` on the socket fd.
-//
-// This is the BLOCKING transfer path: the whole requested range is streamed and
-// the caller's process parks on a trap. Socket writability backpressure is
-// awaited on the reactor via `AsyncFd`. OTP's `nowait`/`{select, _}` async path
-// with a partial-send continuation (`prim_socket:sendfile/4`) is a separate
-// follow-on and is not produced here.
+// dependency cycle. This BIF then reads the file fd from that handle and makes
+// one bounded, non-blocking `sendfile(2)` attempt. On backpressure it retains
+// the file fd, returns `{select, BytesSent}`, and arms the same write-readiness
+// registry as `send`; `socket.erl` either exposes that continuation to a
+// nowait caller or drives its blocking/deadline loop. Continuation `/4`
+// recovers the intentionally omitted file ref from the socket slot.
 
 /// The file-descriptor handle `prim_file:internal_get_nif_resource/1` hands to
 /// `prim_socket:sendfile/5`. It carries a dup of the source file's OS fd so the
@@ -4797,18 +4821,20 @@ fn sendfile_file_fd(term: &Term) -> Option<Arc<OwnedFd>> {
         .ok()
 }
 
-/// Outcome of a socket-side `sendfile(2)` transfer.
-enum SendfileOutcome {
-    /// Total bytes streamed to the socket.
-    Sent(u64),
+/// Outcome of one bounded socket-side `sendfile(2)` attempt.
+enum SendfileAttempt {
+    /// This requested range completed (or the input reached EOF).
+    Complete(u64),
+    /// Wait for writability and continue after this many bytes.
+    Select(u64),
     /// A posix error atom name (e.g. `"epipe"`, `"econnreset"`).
     Failed(&'static str),
 }
 
 /// `prim_socket:sendfile(SockRef, FileRef, Offset, Count, SendRef)` -- the start
-/// call. Streams `Count` bytes (0 = to EOF) from the file at `Offset` over the
-/// socket, then resumes the parked caller with `{ok, BytesSent}` or
-/// `{error, Reason}`.
+/// call. Completion returns `{ok, BytesSent}`; backpressure returns
+/// `{select, BytesSent}` and retains the input descriptor for continuation
+/// `/4`.
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `sendfile/5` -> `nif_sendfile/5`;
 /// driven by `lib/kernel/src/socket.erl` `sendfile/5`.
@@ -4818,26 +4844,15 @@ pub fn bif_ps_sendfile_5(
     file_ref: Term,
     offset: Term,
     count: Term,
-    _send_ref: Term,
+    send_ref: Term,
 ) -> Result<NativeOutcome, Exception> {
-    // Resolve the socket and dup its descriptor for the transfer task. The dup
-    // shares the underlying description (and its nonblocking flag); dropping the
-    // task's `AsyncFd` deregisters and closes only this dup, never the live
-    // socket.
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
     };
-    let dup = {
-        let st = slot.state.lock().expect("prim_socket slot poisoned");
-        with_host_socket(&st, |s| s.try_clone())
+    let Some(handle) = select_handle(&send_ref) else {
+        return Err(Exception::badarg());
     };
-    let sock_fd: OwnedFd = match dup {
-        Ok(s) => OwnedFd::from(s),
-        Err(e) => return Ok(NativeOutcome::Return(io_err(&e))),
-    };
-
-    // Resolve the file fd handle produced by internal_get_nif_resource/1.
     let file_fd = match sendfile_file_fd(&file_ref) {
         Some(fd) => fd,
         None => {
@@ -4848,82 +4863,202 @@ pub fn bif_ps_sendfile_5(
         }
     };
 
-    // `socket:sendfile/5` already guards `is_integer(Offset), is_integer(Count),
-    // 0 =< Count` before it reaches here; validate defensively. Offset stays in
-    // the small-int range for any real file position.
-    let (ReprView::Int(off), ReprView::Int(cnt)) = (offset.view(), count.view()) else {
-        return Ok(NativeOutcome::Return(err_atom("einval")));
-    };
-    if off < 0 || cnt < 0 {
-        return Ok(NativeOutcome::Return(err_atom("einval")));
+    let (offset, count) = parse_sendfile_range(&offset, &count)?;
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_send, owner.as_ref());
+    {
+        let active = slot
+            .active_sendfile
+            .lock()
+            .expect("active sendfile poisoned");
+        if let Some(active) = active.as_ref() {
+            if active.owner == owner {
+                return Ok(NativeOutcome::Return(err_invalid(atom("state"))));
+            }
+            return Ok(NativeOutcome::Return(atom("select")));
+        }
     }
-    let offset = off as u64;
-    let count = cnt as u64;
-
-    trap_io_build(
-        sendfile_transfer(sock_fd, file_fd, offset, count),
-        |outcome| match outcome {
-            SendfileOutcome::Sent(n) => ok_tuple(Term::from(n as i64)),
-            SendfileOutcome::Failed(reason) => err_atom(reason),
-        },
-    )
+    sendfile_attempt(&slot, &sref, &handle, owner, file_fd, offset, count)
 }
 
-/// Stream `count` bytes (0 = to EOF) from `file_fd` at `offset` onto `sock_fd`.
-///
-/// Runs on the reactor: each `sendfile(2)` is attempted after the socket reports
-/// writable, and `EAGAIN` re-arms the readiness wait. A regular-file source
-/// never blocks on the read side, so only socket backpressure suspends the task.
-async fn sendfile_transfer(
-    sock_fd: OwnedFd,
+/// `prim_socket:sendfile(SockRef, Offset, Count, SendRef)` continues the
+/// current process's retained sendfile operation.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendfile", arity = 4, cost = 30)]
+pub fn bif_ps_sendfile_4(
+    sref: Term,
+    offset: Term,
+    count: Term,
+    send_ref: Term,
+) -> Result<NativeOutcome, Exception> {
+    let slot = match get_slot(&sref) {
+        Some(s) => s,
+        None => return Ok(NativeOutcome::Return(err_atom("closed"))),
+    };
+    let Some(handle) = select_handle(&send_ref) else {
+        return Err(Exception::badarg());
+    };
+    let (offset, count) = parse_sendfile_range(&offset, &count)?;
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_send, owner.as_ref());
+    let file_fd = {
+        let active = slot
+            .active_sendfile
+            .lock()
+            .expect("active sendfile poisoned");
+        match active.as_ref() {
+            Some(active) if active.owner == owner => Arc::clone(&active.file_fd),
+            _ => {
+                return Err(Exception::error(Term::tuple(vec![
+                    atom("invalid"),
+                    atom("state"),
+                ])));
+            }
+        }
+    };
+    sendfile_attempt(&slot, &sref, &handle, owner, file_fd, offset, count)
+}
+
+fn parse_sendfile_range(offset: &Term, count: &Term) -> Result<(u64, u64), Exception> {
+    use num_traits::ToPrimitive;
+
+    let offset_value = match offset.view() {
+        ReprView::Int(value) => value,
+        ReprView::BigInt(value) => value.to_i64().ok_or_else(|| {
+            Exception::error(Term::tuple(vec![atom("integer_range"), offset.clone()]))
+        })?,
+        _ => return Err(Exception::badarg()),
+    };
+    let count_value = match count.view() {
+        ReprView::Int(value) if value >= 0 => value as u64,
+        ReprView::BigInt(value) => value.to_u64().ok_or_else(|| {
+            Exception::error(Term::tuple(vec![atom("integer_range"), count.clone()]))
+        })?,
+        ReprView::Int(_) => return Err(Exception::badarg()),
+        _ => return Err(Exception::badarg()),
+    };
+    // Preserve a negative offset through validation; the host reports EINVAL.
+    Ok((
+        if offset_value < 0 {
+            u64::MAX
+        } else {
+            offset_value as u64
+        },
+        count_value,
+    ))
+}
+
+fn clear_active_sendfile(slot: &Slot, owner: Option<&Pid>) {
+    let mut active = slot
+        .active_sendfile
+        .lock()
+        .expect("active sendfile poisoned");
+    if active
+        .as_ref()
+        .is_some_and(|active| active.owner.as_ref() == owner)
+    {
+        *active = None;
+    }
+}
+
+fn sendfile_attempt(
+    slot: &Arc<Slot>,
+    sref: &Term,
+    handle: &Term,
+    owner: Option<Pid>,
     file_fd: Arc<OwnedFd>,
     offset: u64,
     count: u64,
-) -> SendfileOutcome {
-    use tokio::io::Interest;
-    use tokio::io::unix::AsyncFd;
-
-    let async_fd = match AsyncFd::with_interest(sock_fd, Interest::WRITABLE) {
-        Ok(a) => a,
-        Err(e) => return SendfileOutcome::Failed(io_reason(&e)),
-    };
-
-    // Whole-file transfer (Count = 0) runs to EOF; otherwise stop at Count.
-    let limit = if count == 0 { u64::MAX } else { count };
-    // OTP's inet driver streams 128 KiB per sendfile(2) call; match it.
-    const CHUNK: u64 = 128 * 1024;
-    let mut cur_offset = offset;
-    let mut sent_total: u64 = 0;
-
-    loop {
-        let want = std::cmp::min(limit - sent_total, CHUNK) as usize;
-        if want == 0 {
-            return SendfileOutcome::Sent(sent_total);
-        }
-        let mut guard = match async_fd.writable().await {
-            Ok(g) => g,
-            Err(e) => return SendfileOutcome::Failed(io_reason(&e)),
+) -> Result<NativeOutcome, Exception> {
+    let (sock_fd, wr) = {
+        let state = slot.state.lock().expect("prim_socket slot poisoned");
+        let wr = match &*state {
+            SockState::Stream(stream) => Arc::clone(&stream.wr),
+            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            _ => return Ok(NativeOutcome::Return(err_atom("enotconn"))),
         };
-        let mut file_off = cur_offset;
-        match rustix::fs::sendfile(
-            async_fd.get_ref().as_fd(),
-            file_fd.as_fd(),
-            Some(&mut file_off),
-            want,
-        ) {
-            Ok(0) => return SendfileOutcome::Sent(sent_total), // EOF before Count
-            Ok(n) => {
-                sent_total += n as u64;
-                cur_offset += n as u64;
+        let sock_fd = match with_host_socket(&state, |socket| socket.try_clone()) {
+            Ok(socket) => OwnedFd::from(socket),
+            Err(error) => return Ok(NativeOutcome::Return(io_err(&error))),
+        };
+        (sock_fd, wr)
+    };
+    match try_sendfile_now(sock_fd.as_fd(), file_fd.as_fd(), offset, count) {
+        SendfileAttempt::Complete(bytes) => {
+            clear_active_sendfile(slot, owner.as_ref());
+            Ok(NativeOutcome::Return(ok_tuple(Term::from(bytes as i64))))
+        }
+        SendfileAttempt::Select(bytes) => {
+            *slot
+                .active_sendfile
+                .lock()
+                .expect("active sendfile poisoned") = Some(ActiveSendfile {
+                file_fd,
+                owner: owner.clone(),
+            });
+            if let Some(owner) = owner {
+                arm_send_ready(slot, sref, handle, owner, wr);
             }
-            Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::WOULDBLOCK => {
-                // Socket buffer full: clear the readiness token and re-await.
-                guard.clear_ready();
+            Ok(NativeOutcome::Return(Term::tuple(vec![
+                atom("select"),
+                Term::from(bytes as i64),
+            ])))
+        }
+        SendfileAttempt::Failed(reason) => {
+            clear_active_sendfile(slot, owner.as_ref());
+            Ok(NativeOutcome::Return(err_atom(reason)))
+        }
+    }
+}
+
+/// Perform at most one successful non-blocking syscall. `EINTR` is retried
+/// because it transferred no bytes; socket backpressure returns select state.
+fn try_sendfile_now(
+    sock_fd: std::os::fd::BorrowedFd<'_>,
+    file_fd: std::os::fd::BorrowedFd<'_>,
+    offset: u64,
+    count: u64,
+) -> SendfileAttempt {
+    if offset == u64::MAX {
+        return SendfileAttempt::Failed("einval");
+    }
+    const CHUNK: u64 = 128 * 1024;
+    // The public whole-file form passes Count=0. Snapshotting the regular
+    // file's current length lets a single successful syscall identify EOF and
+    // return `{ok, N}` immediately for small files instead of inventing an
+    // extra continuation solely to probe EOF.
+    let remaining = if count == 0 {
+        match rustix::fs::fstat(file_fd) {
+            Ok(stat) if stat.st_size >= 0 => (stat.st_size as u64).saturating_sub(offset),
+            Ok(_) => 0,
+            Err(error) => {
+                let error: io::Error = error.into();
+                return SendfileAttempt::Failed(io_reason(&error));
             }
-            Err(e) if e == rustix::io::Errno::INTR => {} // retry
-            Err(e) => {
-                let io_e: std::io::Error = e.into();
-                return SendfileOutcome::Failed(io_reason(&io_e));
+        }
+    } else {
+        count
+    };
+    let want = std::cmp::min(remaining, CHUNK) as usize;
+    if want == 0 {
+        return SendfileAttempt::Complete(0);
+    }
+    let mut file_offset = offset;
+    loop {
+        match rustix::fs::sendfile(sock_fd, file_fd, Some(&mut file_offset), want) {
+            Ok(0) => return SendfileAttempt::Complete(0),
+            Ok(bytes) if bytes as u64 == remaining => {
+                return SendfileAttempt::Complete(bytes as u64);
+            }
+            Ok(bytes) => return SendfileAttempt::Select(bytes as u64),
+            Err(error)
+                if error == rustix::io::Errno::AGAIN || error == rustix::io::Errno::WOULDBLOCK =>
+            {
+                return SendfileAttempt::Select(0);
+            }
+            Err(error) if error == rustix::io::Errno::INTR => continue,
+            Err(error) => {
+                let error: io::Error = error.into();
+                return SendfileAttempt::Failed(io_reason(&error));
             }
         }
     }
@@ -6559,6 +6694,149 @@ mod tests {
             inbox.drain().is_empty(),
             "owner cleanup emitted a send lifecycle notification"
         );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn sendfile_cancel_drops_retained_file_and_stops_writability() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let owner = test_pid(&registry, 73);
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
+        let queued_bytes = fill_stream_send_buffer(&socket);
+        let slot = get_slot(&socket).expect("slot");
+        let wr = {
+            let state = slot.state.lock().expect("state");
+            match &*state {
+                SockState::Stream(stream) => Arc::clone(&stream.wr),
+                _ => panic!("expected stream"),
+            }
+        };
+        *slot.active_sendfile.lock().expect("active sendfile") = Some(ActiveSendfile {
+            file_fd: Arc::new(
+                std::fs::File::open("/dev/null")
+                    .expect("open /dev/null")
+                    .into(),
+            ),
+            owner: Some(owner.clone()),
+        });
+        let (handle, _) = mint_ref();
+        arm_send_ready(&slot, &socket, &handle, owner, wr);
+
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("sendfile"), handle)
+                .expect("cancel sendfile"),
+            ok()
+        );
+        assert!(
+            slot.active_sendfile
+                .lock()
+                .expect("active sendfile")
+                .is_none()
+        );
+        let mut drained = vec![0; queued_bytes];
+        peer.read_exact(&mut drained).expect("drain queued bytes");
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(inbox.drain().is_empty());
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn close_and_owner_exit_reclaim_sendfile_continuation_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let owner = test_pid(&registry, 74);
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let install = |socket: &Term| {
+            let slot = get_slot(socket).expect("slot");
+            let wr = {
+                let state = slot.state.lock().expect("state");
+                match &*state {
+                    SockState::Stream(stream) => Arc::clone(&stream.wr),
+                    _ => panic!("expected stream"),
+                }
+            };
+            *slot.active_sendfile.lock().expect("active sendfile") = Some(ActiveSendfile {
+                file_fd: Arc::new(
+                    std::fs::File::open("/dev/null")
+                        .expect("open /dev/null")
+                        .into(),
+                ),
+                owner: Some(owner.clone()),
+            });
+            let (handle, _) = mint_ref();
+            arm_send_ready(&slot, socket, &handle, owner.clone(), wr);
+            (slot, handle)
+        };
+
+        let (closed_socket, _closed_peer) =
+            connected_stream_for_select_test(&registry, &inbox, &owner);
+        let _ = fill_stream_send_buffer(&closed_socket);
+        let (closed_slot, close_handle) = install(&closed_socket);
+        assert_eq!(
+            returned_term(bif_ps_close_1_inner(closed_socket.clone())),
+            ok()
+        );
+        assert!(
+            closed_slot
+                .active_sendfile
+                .lock()
+                .expect("active sendfile")
+                .is_none()
+        );
+        let close_messages = inbox.drain();
+        assert_eq!(close_messages.len(), 1);
+        assert_eq!(
+            close_messages[0].msg.as_term(),
+            &socket_async_msg(
+                &closed_socket,
+                "abort",
+                Term::tuple(vec![close_handle, atom("closed")])
+            )
+        );
+
+        let (owned_socket, _owned_peer) =
+            connected_stream_for_select_test(&registry, &inbox, &owner);
+        let _ = fill_stream_send_buffer(&owned_socket);
+        let (owned_slot, _owner_handle) = install(&owned_socket);
+        assert_eq!(registry.close_owned_by(&owner), 1);
+        assert!(get_slot(&owned_socket).is_none());
+        assert!(
+            owned_slot
+                .active_sendfile
+                .lock()
+                .expect("active sendfile")
+                .is_none()
+        );
+        assert!(inbox.drain().is_empty());
 
         async_bif::clear_current_pid();
         native_message_inbox::clear_current_inbox();

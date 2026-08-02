@@ -46,9 +46,9 @@
 //!
 //! Wait-bearing work never blocks a scheduler slot. Classic operations trap
 //! and resume through [`trap_io`]; classic reverse lookup uses the bounded
-//! blocking-trap pool; modern `socket` accept, connect, send, and receive use
-//! OTP's select-message protocol. Pure validation and non-blocking host
-//! operations stay synchronous.
+//! blocking-trap pool; modern `socket` accept, connect, send, sendfile, and
+//! receive use OTP's select-message protocol. Pure validation and non-blocking
+//! host operations stay synchronous.
 //!
 //! ## Main entry points
 //!
@@ -127,7 +127,8 @@ pub use socket_nif::{
 };
 // Cross-crate `socket:sendfile` handoff: `dreamvm-bif-file`'s
 // `prim_file:internal_get_nif_resource/1` builds this handle from the source
-// file's fd; `prim_socket:sendfile/5` (here) reads it back.
+// file's fd; `prim_socket:sendfile/5` (here) reads it back and retains it for
+// partial `/4` continuations.
 pub use socket_nif::make_sendfile_file_handle;
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.

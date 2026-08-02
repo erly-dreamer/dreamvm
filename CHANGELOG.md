@@ -148,10 +148,14 @@ OTP's exact wrapper semantics: minimal signed two's-complement octets are fed
 to the unsigned backend. RSA, DSS, and DH component lists also match OTP's
 integer-headed whole-list conversion and mixed-list error ordering.
 
-Sendfile capability discovery now advertises the compiled blocking modern
-socket backend. Public `file:sendfile/2,5` also reaches the existing native
-transfer for DREAM's classic socket resource, preserving OTP's byte counts,
-payloads, option validation, and filesystem error shapes.
+Sendfile capability discovery now advertises the compiled modern socket
+backend. Public `socket:sendfile/5` returns immediately with OTP's sendfile
+select token under backpressure, retains the input descriptor across
+`prim_socket:sendfile/4` continuations, and participates in tracked
+cancellation, close, and owner-exit cleanup; its ordinary deadline path keeps
+the same final byte counts. Public `file:sendfile/2,5` also reaches the
+existing native transfer for DREAM's classic socket resource, preserving
+OTP's byte counts, payloads, option validation, and filesystem error shapes.
 
 Crypto wrapper failures now preserve OTP's exception taxonomy and top stack
 MFA across unknown ciphers, key families and curves, public-key algorithms and

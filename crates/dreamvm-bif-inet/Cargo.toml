@@ -25,6 +25,7 @@ socket2 = { workspace = true }
 # socket:sendfile path). No unsafe; mirrors the classic `prim_file:sendfile/8`
 # transfer in dreamvm-bif-file.
 rustix = { workspace = true }
+num-traits = { workspace = true }
 # libc: for the `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt path.
 # The raw 4-tuple option is a direct pass-through to the kernel setsockopt(2)
 # syscall with arbitrary byte payloads; no safe Rust abstraction exists for

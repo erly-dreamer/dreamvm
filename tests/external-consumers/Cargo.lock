@@ -1213,6 +1213,7 @@ dependencies = [
  "inventory",
  "libc",
  "nix",
+ "num-traits",
  "rustix",
  "socket2 0.5.10",
  "tokio",

@@ -15,12 +15,13 @@
 //! `prim_socket:sendfile/5`, reads the file fd from that handle, and runs
 //! `sendfile(2)` socket-side.
 //!
-//! This probe covers the blocking path over a connected TCP socket: a whole-file
-//! transfer (`Offset=0, Count=0`), a partial transfer (`Offset>0, Count>0`), and
-//! a large (>128 KiB, multi-`sendfile(2)`-chunk) transfer. Each prints the
-//! `{ok, BytesSent}` result plus a checksum of the bytes the peer actually
-//! received, so a wrong byte count OR wrong payload diverges. Both VMs run on
-//! the same kernel, so the results must be identical.
+//! The probes cover both public modes over a connected TCP socket. The ordinary
+//! deadline path exercises a whole-file transfer (`Offset=0, Count=0`), a
+//! partial transfer (`Offset>0, Count>0`), and a large (>128 KiB) transfer. The
+//! nowait path forces TCP backpressure, bounds the initial return time, verifies
+//! the public sendfile select token and byte index, follows repeated `/4`
+//! continuations, and compares the delivered bytes. Both VMs run on the same
+//! kernel, so their normalized results must be identical.
 //!
 //! (`socket:sendfile` over a *modern* `socket:open(local, stream, ...)`
 //! Unix-domain socket is not covered here: modern-`socket` AF_UNIX support is a
@@ -109,12 +110,149 @@ recv_all(S, Want, Acc) ->
     end.
 "#;
 
+/// Exercise the public nowait continuation path under deterministic TCP
+/// backpressure.  The ordinary `socket:send/4` prefill leaves the kernel send
+/// queue full before sendfile starts, so OTP's first sendfile attempt returns
+/// `{select, 0}`.  A deliberately paced receiver then forces more than one
+/// select/retry cycle before the complete payload arrives.
+const NOWAIT_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Src = "/tmp/dream_sf_nowait.dat",
+    FileBytes = binary:copy(<<"0123456789abcdef">>, 4 * 1024),
+    FileSize = byte_size(FileBytes),
+    ok = file:write_file(Src, FileBytes),
+    {ok, L} = socket:open(inet, stream, tcp),
+    ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(L),
+    {ok, #{port := Port}} = socket:sockname(L),
+    Parent = self(),
+    Receiver = spawn(fun() ->
+        {ok, A} = socket:accept(L),
+        ok = socket:setopt(A, socket, rcvbuf, 4096),
+        receive {expect, Total, Prefix} ->
+            receive go -> ok end,
+            Got = recv_slow(A, Total, <<>>),
+            Payload = binary:part(Got, Prefix, byte_size(Got) - Prefix),
+            Parent ! {received, byte_size(Got), erlang:phash2(Payload)}
+        end,
+        ok = socket:close(A)
+    end),
+    {ok, C} = socket:open(inet, stream, tcp),
+    ok = socket:setopt(C, socket, sndbuf, 4096),
+    ok = socket:connect(C, #{family => inet, addr => loopback, port => Port}),
+
+    %% Fill the socket without letting the peer read.  Cancelling the ordinary
+    %% send's readiness registration leaves only the already-written prefix.
+    PrefixChunk = <<0:(16 * 1024 * 1024 * 8)>>,
+    {PrefixBytes, FillCancel} = fill_sendq(C, PrefixChunk, 0, 0),
+    Receiver ! {expect, PrefixBytes + FileSize, PrefixBytes},
+    %% The delayed fallback keeps the pre-fix blocking implementation from
+    %% hanging forever; it still fails the immediate-return bound and shape.
+    spawn(fun() -> timer:sleep(1500), Receiver ! go end),
+
+    {ok, Fd} = file:open(Src, [read, raw, binary]),
+    T0 = erlang:monotonic_time(millisecond),
+    First = socket:sendfile(C, Fd, 0, FileSize, nowait),
+    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    {FirstShape, TotalSent, Selects} =
+        case First of
+            {select, {{select_info, sendfile, H} = Info, 0}}
+              when is_reference(H) ->
+                Receiver ! go,
+                {true, continue_sendfile(C, Info, 0, FileSize, 1), count_selects()};
+            Other ->
+                Receiver ! go,
+                {Other, result_bytes(Other), 0}
+        end,
+    Recv = receive
+        {received, N, Hash} ->
+            {N =:= PrefixBytes + FileSize, Hash =:= erlang:phash2(FileBytes)}
+    after 15000 -> timeout
+    end,
+
+    %% Public validation and a continuation with no active native sendfile.
+    BadTag = case socket:sendfile(C, {select_info, recv, make_ref()}, 0, 1, nowait) of
+                 {error, {invalid, {select_info, recv, Ref}}} when is_reference(Ref) -> true;
+                 _ -> false
+             end,
+    BadOffset = catch socket:sendfile(C, Fd, nope, 1, nowait),
+    BadCount = catch socket:sendfile(C, Fd, 0, -1, nowait),
+    NoState = catch socket:sendfile(
+                      C, {select_info, sendfile, make_ref()}, 0, 1, nowait),
+
+    io:format("nowait|first=~0p|elapsed_lt_1000=~p|sent=~p|selects_gt_1=~p|recv=~0p|fill_cancel=~p~n",
+              [FirstShape, Elapsed < 1000, TotalSent, Selects > 1, Recv, FillCancel]),
+    io:format("invalid|tag=~p|offset_badarg=~p|count_badarg=~p|nostate=~0p~n",
+              [BadTag, is_badarg(BadOffset), is_badarg(BadCount), normalize_nostate(NoState)]),
+
+    ok = file:close(Fd),
+    ok = socket:close(C), ok = socket:close(L), ok = file:delete(Src),
+    halt(0).
+
+fill_sendq(_S, _Bin, Total, 100) -> {Total, capped};
+fill_sendq(S, Bin, Total, Iter) ->
+    case socket:send(S, Bin, [], nowait) of
+        ok -> fill_sendq(S, Bin, Total + byte_size(Bin), Iter + 1);
+        {select, {{select_info, {send, _}, _} = Info, Rest}}
+          when is_binary(Rest) ->
+            Written = byte_size(Bin) - byte_size(Rest),
+            Cancel = socket:cancel(S, Info),
+            case Written of
+                0 -> {Total, Cancel};
+                _ -> fill_sendq(S, Bin, Total + Written, Iter + 1)
+            end;
+        {select, {select_info, {send, _}, _} = Info} ->
+            {Total, socket:cancel(S, Info)}
+    end.
+
+continue_sendfile(S, Info, Offset, Remaining, Selects) ->
+    {select_info, sendfile, Handle} = Info,
+    receive
+        {'$socket', S, select, Handle} -> ok
+    after 5000 -> error(sendfile_select_timeout)
+    end,
+    case socket:sendfile(S, Info, Offset, Remaining, nowait) of
+        {ok, N} -> put(sf_selects, Selects), Offset + N;
+        {select, {{select_info, sendfile, H} = Next, N}}
+          when is_reference(H), is_integer(N), N >= 0 ->
+            continue_sendfile(S, Next, Offset + N, Remaining - N, Selects + 1)
+    end.
+
+count_selects() ->
+    case get(sf_selects) of undefined -> 0; N -> N end.
+
+result_bytes({ok, N}) -> N;
+result_bytes(_) -> -1.
+
+recv_slow(_S, Want, Acc) when byte_size(Acc) >= Want -> Acc;
+recv_slow(S, Want, Acc) ->
+    case socket:recv(S, erlang:min(16384, Want - byte_size(Acc)), [], 5000) of
+        {ok, Bin} -> recv_slow(S, Want, <<Acc/binary, Bin/binary>>);
+        {error, _} -> Acc
+    end.
+
+is_badarg({'EXIT', {badarg, _}}) -> true;
+is_badarg({'EXIT', {{badarg, _}, _}}) -> true;
+is_badarg(_) -> false.
+
+normalize_nostate({'EXIT', {{invalid, state}, _}}) -> invalid_state;
+normalize_nostate({'EXIT', {invalid, state}}) -> invalid_state;
+normalize_nostate(Other) -> Other.
+"#;
+
 fn write_driver() -> TempFile {
     executable_tempfile("socket-sendfile", ".escript", DRIVER)
 }
 
+fn write_nowait_driver() -> TempFile {
+    executable_tempfile("socket-sendfile-nowait", ".escript", NOWAIT_DRIVER)
+}
+
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
-    let out = Command::new(bin)
+    let out = Command::new("timeout")
+        .arg("25")
+        .arg(bin)
         .args(prefix_args)
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -123,12 +261,12 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .expect("spawn socket sendfile driver");
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter(|l| l.contains('|'))
+        .filter(|l| l.contains('|') && !l.trim_start().starts_with('%'))
         .map(|l| l.to_string())
         .collect()
 }
 
-/// `socket:sendfile/5` streams a file over a connected TCP or Unix socket with
+/// `socket:sendfile/5` streams a file over a connected TCP socket with
 /// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.1
 /// (`escript`): the same `{ok, BytesSent}` and the same bytes delivered to the
 /// peer, for whole-file, partial, and multi-chunk large transfers.
@@ -153,5 +291,30 @@ fn dream_socket_sendfile_matches_otp() {
         "DREAM socket:sendfile/5 diverged from OTP 29.0.1 (a divergence means the \
          file-fd handoff, the sendfile(2) transfer, the byte count, or the bytes \
          delivered to the peer did not match)"
+    );
+}
+
+/// `socket:sendfile/5` in nowait mode returns a public sendfile select token
+/// immediately under backpressure, continues through `prim_socket:sendfile/4`
+/// across repeated readiness messages, and ultimately reports/delivers the
+/// same bytes as pinned OTP.  Public validation shapes are compared in the
+/// same real-BEAM run.
+#[test]
+fn dream_socket_sendfile_nowait_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_nowait_driver();
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines.len(),
+        2,
+        "sanity: OTP 29.0.1 nowait sendfile driver failed:\n{}",
+        otp_lines.join("\n")
+    );
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM socket:sendfile nowait/continuation behavior diverged from OTP 29.0.1"
     );
 }

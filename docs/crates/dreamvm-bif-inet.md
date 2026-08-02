@@ -242,7 +242,7 @@ protocol to that VM's real `socket_registry` process, so
 `socket:info/1` reports the socket's identity, owner, lifecycle state, and
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
-actual smaller host surface: IPv6, IP/TCP/UDP, blocking sendfile, socket
+actual smaller host surface: IPv6, IP/TCP/UDP, sendfile, socket
 metadata, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
@@ -463,9 +463,12 @@ claims that the behavior is permanently out of scope.
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
   error rather than reaching the wire. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
   `sendv`, ioctl, SCTP peeloff, local-domain sockets, raw and seqpacket sockets,
-  and opening an existing host descriptor are not implemented. Blocking
-  `socket:sendfile/5` is implemented and advertised; its `nowait` /
-  partial-continuation form is not. These operations succeed in applicable
+  and opening an existing host descriptor are not implemented.
+  `socket:sendfile/5` is implemented and advertised for both deadline and
+  `nowait` callers. Backpressure returns OTP's `{select, BytesSent}` result,
+  retains the duplicated input descriptor for `prim_socket:sendfile/4`, and
+  uses the shared write-readiness registry for continuation, cancellation,
+  close, and owner-exit cleanup. These operations succeed in applicable
   configurations of standard OTP.
 
 ## Unsafe code
