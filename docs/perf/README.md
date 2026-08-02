@@ -82,6 +82,8 @@ count. Harnesses must reject a sample unless `requested` and `completed` are
 equal; `elapsed_ms` retains the same timed workload boundary across all modes.
 The retained X, Y, and other root attribution is recorded in
 [process GC root composition](runs/process-gc-root-composition-2026-08-02.md).
+The representation-safe follow-up and retain decision are in
+[process GC immediate-root filtering](runs/process-gc-immediate-root-filter-2026-08-02.md).
 For Phoenix saturation attribution, set `ROUNDTRIPS_PER_CLIENT` on
 `scripts/perf-phoenix-liveview-load.sh`. The harness then requires the same
 positive per-client completion count and zero errors on both VMs instead of
