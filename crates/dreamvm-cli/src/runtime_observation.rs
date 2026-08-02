@@ -1,0 +1,365 @@
+//! Maintainer-only stopped runtime output for the non-distributed daemon.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
+use dreamvm_sched::Scheduler;
+use dreamvm_sched::fast_resume_observation::{FastResumeDeclineReason, FastResumeSnapshot};
+use dreamvm_sched::work_observation::SchedulerWorkSnapshot;
+use serde::Serialize;
+
+/// Explicit output path understood by an observer-enabled daemon.
+pub(crate) const OUTPUT_PATH_ENV: &str = "DREAMVM_PERF_RUNTIME_JSON";
+
+/// One scheduler thread's snapshots, captured after its drive loop stops.
+pub(crate) struct StoppedRuntimeObservation {
+    fast_resume: FastResumeSnapshot,
+    scheduler_work: SchedulerWorkSnapshot,
+    message_path: MessageSnapshot,
+}
+
+impl StoppedRuntimeObservation {
+    /// Capture every scheduler-owned observer after the drive loop stops.
+    pub(crate) fn capture(scheduler: &Scheduler) -> Self {
+        Self {
+            fast_resume: scheduler.fast_resume_observation(),
+            scheduler_work: scheduler.scheduler_work_observation(),
+            message_path: scheduler.process_table().message_observation(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RuntimeObservationReport {
+    schema: &'static str,
+    scheduler_count: usize,
+    fast_resume: FastResumeReport,
+    scheduler_work: SchedulerWorkReport,
+    message_path: MessagePathReport,
+    schedulers: Vec<SchedulerObservationReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchedulerObservationReport {
+    scheduler_index: usize,
+    fast_resume: FastResumeReport,
+    scheduler_work: SchedulerWorkReport,
+    message_path: MessagePathReport,
+}
+
+#[derive(Debug, Serialize)]
+struct FastResumeReport {
+    attempts: u64,
+    accepts: u64,
+    declines: u64,
+    decline_reasons: BTreeMap<&'static str, u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchedulerWorkReport {
+    useful_process_slots: u64,
+    normal_process_slots: u64,
+    inline_process_slots: u64,
+    run_queue_dequeues: u64,
+    empty_run_queue_polls: u64,
+    park_attempts: u64,
+    cross_home_process_signals: u64,
+    idle_steal_probes: u64,
+    idle_steal_candidates: u64,
+    push_rebalance_probes: u64,
+    push_rebalance_candidates: u64,
+    migration_requests: u64,
+    migration_grants: u64,
+    migration_declines: u64,
+    pull_migrations_routed: u64,
+    push_migrations_routed: u64,
+    offline_migrations_routed: u64,
+    spawn_placement_migrations_routed: u64,
+    migrations_installed: u64,
+    migration_token_restores: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct MessagePathReport {
+    local_delivery_attempts: u64,
+    resident_admissions: u64,
+    transfer_handoffs: u64,
+    dead_target_drops: u64,
+    mailbox_enqueues: u64,
+    io_reply_intercepts: u64,
+    wake_eligible_mailbox_enqueues: u64,
+    mailbox_target_states: BTreeMap<&'static str, u64>,
+    payload_copy_operations: u64,
+    token_label_copy_operations: u64,
+    off_heap_detach_operations: u64,
+}
+
+fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
+    match reason {
+        FastResumeDeclineReason::RunnableProcess => "runnable_process",
+        FastResumeDeclineReason::ContinuationBurstLimit => "continuation_burst_limit",
+        FastResumeDeclineReason::HaltDrain => "halt_drain",
+        FastResumeDeclineReason::PendingHalt => "pending_halt",
+        FastResumeDeclineReason::VmHalt => "vm_halt",
+        FastResumeDeclineReason::NativeFinalizer => "native_finalizer",
+        FastResumeDeclineReason::DueTimer => "due_timer",
+        FastResumeDeclineReason::StagedWakeup => "staged_wakeup",
+        FastResumeDeclineReason::PendingTrap => "pending_trap",
+        FastResumeDeclineReason::PendingSignalArm => "pending_signal_arm",
+        FastResumeDeclineReason::RegisteredSocket => "registered_socket",
+        FastResumeDeclineReason::NativeMessageDelivery => "native_message_delivery",
+        FastResumeDeclineReason::PendingPortMessage => "pending_port_message",
+        FastResumeDeclineReason::IpTracer => "ip_tracer",
+        FastResumeDeclineReason::OpenPort => "open_port",
+        FastResumeDeclineReason::RustHost => "rust_host",
+        FastResumeDeclineReason::ApplyResultRoute => "apply_result_route",
+        FastResumeDeclineReason::DistributionInbox => "distribution_inbox",
+        FastResumeDeclineReason::SchedulerInbox => "scheduler_inbox",
+        FastResumeDeclineReason::AutoloadCompletion => "autoload_completion",
+        FastResumeDeclineReason::CodeOperationInbox => "code_operation_inbox",
+        FastResumeDeclineReason::OsSignal => "os_signal",
+        FastResumeDeclineReason::ModuleTrace => "module_trace",
+        FastResumeDeclineReason::CodeOperation => "code_operation",
+        FastResumeDeclineReason::MicrostateAccounting => "microstate_accounting",
+        FastResumeDeclineReason::SchedulerWallTime => "scheduler_wall_time",
+        FastResumeDeclineReason::SystemProfile => "system_profile",
+        FastResumeDeclineReason::SystemMonitor => "system_monitor",
+    }
+}
+
+fn mailbox_state_name(state: MailboxTargetState) -> &'static str {
+    match state {
+        MailboxTargetState::Created => "created",
+        MailboxTargetState::Runnable => "runnable",
+        MailboxTargetState::Running => "running",
+        MailboxTargetState::Waiting => "waiting",
+        MailboxTargetState::TrapWaitingMailbox => "trap_waiting_mailbox",
+        MailboxTargetState::TrapWaitingOther => "trap_waiting_other",
+        MailboxTargetState::Hibernated => "hibernated",
+        MailboxTargetState::Suspended => "suspended",
+        MailboxTargetState::Exiting => "exiting",
+        MailboxTargetState::Exited => "exited",
+    }
+}
+
+fn fast_resume_report(snapshot: FastResumeSnapshot) -> FastResumeReport {
+    let declines = snapshot.declined();
+    assert_eq!(
+        snapshot.attempts(),
+        snapshot
+            .accepts()
+            .checked_add(declines)
+            .expect("fast-resume accounting overflow"),
+        "fast-resume attempts must equal accepts plus declines"
+    );
+    FastResumeReport {
+        attempts: snapshot.attempts(),
+        accepts: snapshot.accepts(),
+        declines,
+        decline_reasons: FastResumeDeclineReason::ALL
+            .into_iter()
+            .map(|reason| (decline_reason_name(reason), snapshot.declines(reason)))
+            .collect(),
+    }
+}
+
+fn scheduler_work_report(snapshot: SchedulerWorkSnapshot) -> SchedulerWorkReport {
+    assert_eq!(
+        snapshot.migration_requests(),
+        snapshot
+            .migration_grants()
+            .saturating_add(snapshot.migration_declines()),
+        "migration requests must equal grants plus declines"
+    );
+    SchedulerWorkReport {
+        useful_process_slots: snapshot.useful_process_slots(),
+        normal_process_slots: snapshot.normal_process_slots(),
+        inline_process_slots: snapshot.inline_process_slots(),
+        run_queue_dequeues: snapshot.run_queue_dequeues(),
+        empty_run_queue_polls: snapshot.empty_run_queue_polls(),
+        park_attempts: snapshot.park_attempts(),
+        cross_home_process_signals: snapshot.cross_home_process_signals(),
+        idle_steal_probes: snapshot.idle_steal_probes(),
+        idle_steal_candidates: snapshot.idle_steal_candidates(),
+        push_rebalance_probes: snapshot.push_rebalance_probes(),
+        push_rebalance_candidates: snapshot.push_rebalance_candidates(),
+        migration_requests: snapshot.migration_requests(),
+        migration_grants: snapshot.migration_grants(),
+        migration_declines: snapshot.migration_declines(),
+        pull_migrations_routed: snapshot.pull_migrations_routed(),
+        push_migrations_routed: snapshot.push_migrations_routed(),
+        offline_migrations_routed: snapshot.offline_migrations_routed(),
+        spawn_placement_migrations_routed: snapshot.spawn_placement_migrations_routed(),
+        migrations_installed: snapshot.migrations_installed(),
+        migration_token_restores: snapshot.migration_token_restores(),
+    }
+}
+
+fn message_path_report(snapshot: MessageSnapshot) -> MessagePathReport {
+    assert_eq!(
+        snapshot.local_delivery_attempts(),
+        snapshot.classified_local_delivery_outcomes(),
+        "local delivery attempts must have exactly one classified outcome"
+    );
+    let mailbox_target_states = MailboxTargetState::ALL
+        .into_iter()
+        .map(|state| {
+            (
+                mailbox_state_name(state),
+                snapshot.mailbox_target_state(state),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        snapshot.mailbox_enqueues(),
+        mailbox_target_states
+            .values()
+            .copied()
+            .fold(0, u64::saturating_add),
+        "mailbox enqueues must equal the target-state buckets"
+    );
+    MessagePathReport {
+        local_delivery_attempts: snapshot.local_delivery_attempts(),
+        resident_admissions: snapshot.resident_admissions(),
+        transfer_handoffs: snapshot.transfer_handoffs(),
+        dead_target_drops: snapshot.dead_target_drops(),
+        mailbox_enqueues: snapshot.mailbox_enqueues(),
+        io_reply_intercepts: snapshot.io_reply_intercepts(),
+        wake_eligible_mailbox_enqueues: snapshot.wake_eligible_mailbox_enqueues(),
+        mailbox_target_states,
+        payload_copy_operations: snapshot.payload_copy_operations(),
+        token_label_copy_operations: snapshot.token_label_copy_operations(),
+        off_heap_detach_operations: snapshot.off_heap_detach_operations(),
+    }
+}
+
+fn report_from_snapshots(
+    scheduler_count: usize,
+    snapshots: &[StoppedRuntimeObservation],
+) -> RuntimeObservationReport {
+    assert_eq!(
+        snapshots.len(),
+        scheduler_count,
+        "runtime output requires one stopped snapshot per scheduler"
+    );
+
+    let mut fast_resume = FastResumeSnapshot::default();
+    let mut scheduler_work = SchedulerWorkSnapshot::default();
+    let mut message_path = MessageSnapshot::default();
+    for snapshot in snapshots {
+        fast_resume.merge_from(snapshot.fast_resume);
+        scheduler_work.merge_from(snapshot.scheduler_work);
+        message_path.merge_from(snapshot.message_path);
+    }
+
+    let schedulers = snapshots
+        .iter()
+        .enumerate()
+        .map(|(scheduler_index, snapshot)| SchedulerObservationReport {
+            scheduler_index,
+            fast_resume: fast_resume_report(snapshot.fast_resume),
+            scheduler_work: scheduler_work_report(snapshot.scheduler_work),
+            message_path: message_path_report(snapshot.message_path),
+        })
+        .collect();
+
+    RuntimeObservationReport {
+        schema: "dreamvm-runtime-observation-v1",
+        scheduler_count,
+        fast_resume: fast_resume_report(fast_resume),
+        scheduler_work: scheduler_work_report(scheduler_work),
+        message_path: message_path_report(message_path),
+        schedulers,
+    }
+}
+
+fn encode_report(report: &RuntimeObservationReport) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec_pretty(report)
+        .expect("runtime report contains only serializable scalar values");
+    bytes.push(b'\n');
+    bytes
+}
+
+fn write_report(path: &Path, report: &RuntimeObservationReport) {
+    std::fs::write(path, encode_report(report)).unwrap_or_else(|error| {
+        panic!(
+            "cannot write {OUTPUT_PATH_ENV} output {}: {error}",
+            path.display()
+        )
+    });
+}
+
+/// Merge stopped scheduler snapshots and write the requested deterministic
+/// report. An unset environment variable is a no-op.
+pub(crate) fn write_if_requested(scheduler_count: usize, snapshots: &[StoppedRuntimeObservation]) {
+    let Some(path) = std::env::var_os(OUTPUT_PATH_ENV).map(PathBuf::from) else {
+        return;
+    };
+    assert!(
+        path.is_absolute(),
+        "{OUTPUT_PATH_ENV} must name an absolute output path"
+    );
+
+    let report = report_from_snapshots(scheduler_count, snapshots);
+    write_report(&path, &report);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_snapshot() -> StoppedRuntimeObservation {
+        StoppedRuntimeObservation {
+            fast_resume: FastResumeSnapshot::default(),
+            scheduler_work: SchedulerWorkSnapshot::default(),
+            message_path: MessageSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn merged_report_contains_every_bucket_in_a_deterministic_schema() {
+        let snapshots = [empty_snapshot(), empty_snapshot()];
+        let report = report_from_snapshots(2, &snapshots);
+        let first = encode_report(&report);
+        let second = encode_report(&report);
+        assert_eq!(first, second);
+
+        let value: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(value["schema"], "dreamvm-runtime-observation-v1");
+        assert_eq!(value["scheduler_count"], 2);
+        let schedulers = value["schedulers"].as_array().unwrap();
+        assert_eq!(schedulers.len(), 2);
+        assert_eq!(schedulers[0]["scheduler_index"], 0);
+        assert_eq!(schedulers[1]["scheduler_index"], 1);
+        assert_eq!(value["fast_resume"]["attempts"], 0);
+        assert_eq!(value["scheduler_work"]["useful_process_slots"], 0);
+        assert_eq!(value["message_path"]["local_delivery_attempts"], 0);
+        assert_eq!(
+            value["fast_resume"]["decline_reasons"]
+                .as_object()
+                .unwrap()
+                .len(),
+            FastResumeDeclineReason::ALL.len()
+        );
+        assert_eq!(
+            value["message_path"]["mailbox_target_states"]
+                .as_object()
+                .unwrap()
+                .len(),
+            MailboxTargetState::ALL.len()
+        );
+    }
+
+    #[test]
+    fn report_bytes_write_exactly_to_the_requested_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("runtime-observation.json");
+        let report = report_from_snapshots(1, &[empty_snapshot()]);
+        let expected = encode_report(&report);
+
+        write_report(&path, &report);
+
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+}

@@ -3670,15 +3670,15 @@ fn boot_then_sigterm(
 
 #[cfg(all(unix, feature = "test-observability"))]
 #[test]
-fn non_distributed_daemon_writes_merged_fast_resume_observation() {
+fn non_distributed_daemon_writes_merged_runtime_observation() {
     let temp = tempfile::tempdir().expect("create output directory");
-    let output = temp.path().join("fast-resume.json");
+    let output = temp.path().join("runtime-observation.json");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let (status, stdout, stderr) = boot_then_sigterm("observed daemon", || {
         let mut command = std::process::Command::new(&bin);
         command
             .args(["daemon", "--", "+S", "2"])
-            .env("DREAMVM_PERF_FAST_RESUME_JSON", &output);
+            .env("DREAMVM_PERF_RUNTIME_JSON", &output);
         command
     });
 
@@ -3690,13 +3690,22 @@ fn non_distributed_daemon_writes_merged_fast_resume_observation() {
         &std::fs::read(&output).expect("daemon must write the requested report"),
     )
     .expect("report must be JSON");
-    assert_eq!(report["schema"], "dreamvm-fast-resume-v1");
+    assert_eq!(report["schema"], "dreamvm-runtime-observation-v1");
     assert_eq!(report["scheduler_count"], 2);
-    let attempts = report["attempts"].as_u64().unwrap();
-    let accepts = report["accepts"].as_u64().unwrap();
-    let declines = report["declines"].as_u64().unwrap();
+    let schedulers = report["schedulers"].as_array().unwrap();
+    assert_eq!(schedulers.len(), 2);
+    for (expected_index, scheduler) in schedulers.iter().enumerate() {
+        assert_eq!(scheduler["scheduler_index"], expected_index);
+        assert!(scheduler["fast_resume"].is_object());
+        assert!(scheduler["scheduler_work"].is_object());
+        assert!(scheduler["message_path"].is_object());
+    }
+    let fast_resume = &report["fast_resume"];
+    let attempts = fast_resume["attempts"].as_u64().unwrap();
+    let accepts = fast_resume["accepts"].as_u64().unwrap();
+    let declines = fast_resume["declines"].as_u64().unwrap();
     assert_eq!(attempts, accepts + declines);
-    let reasons = report["decline_reasons"].as_object().unwrap();
+    let reasons = fast_resume["decline_reasons"].as_object().unwrap();
     assert_eq!(
         reasons.len(),
         dreamvm_sched::fast_resume_observation::FastResumeDeclineReason::ALL.len()
@@ -3704,6 +3713,26 @@ fn non_distributed_daemon_writes_merged_fast_resume_observation() {
     assert!(reasons.contains_key("registered_socket"));
     assert!(reasons.contains_key("native_message_delivery"));
     assert!(reasons.contains_key("pending_port_message"));
+    let scheduler_work = &report["scheduler_work"];
+    assert_eq!(
+        scheduler_work["useful_process_slots"].as_u64().unwrap(),
+        scheduler_work["normal_process_slots"].as_u64().unwrap()
+            + scheduler_work["inline_process_slots"].as_u64().unwrap()
+    );
+    let message_path = &report["message_path"];
+    assert_eq!(
+        message_path["local_delivery_attempts"].as_u64().unwrap(),
+        message_path["resident_admissions"].as_u64().unwrap()
+            + message_path["transfer_handoffs"].as_u64().unwrap()
+            + message_path["dead_target_drops"].as_u64().unwrap()
+    );
+    assert_eq!(
+        message_path["mailbox_target_states"]
+            .as_object()
+            .unwrap()
+            .len(),
+        dreamvm_process::message_observation::MailboxTargetState::ALL.len()
+    );
 }
 
 #[cfg(unix)]

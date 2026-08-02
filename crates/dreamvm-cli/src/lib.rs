@@ -1257,10 +1257,10 @@ pub(crate) mod lint_cmd;
 // The `cluster` operator-probe subcommand (v0.5 Z1).
 mod cluster_cmd;
 mod compat_help;
-#[cfg(feature = "test-observability")]
-mod fast_resume_observation;
 #[cfg(unix)]
 mod pipe_to;
+#[cfg(feature = "test-observability")]
+mod runtime_observation;
 // The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
 // spawns x3 to form a cluster.
 mod daemon_cmd;

@@ -73,17 +73,17 @@ use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 
 #[cfg(feature = "test-observability")]
-type StoppedFastResumeObservation = dreamvm_sched::fast_resume_observation::FastResumeSnapshot;
+type StoppedRuntimeObservation = crate::runtime_observation::StoppedRuntimeObservation;
 #[cfg(not(feature = "test-observability"))]
-type StoppedFastResumeObservation = ();
+type StoppedRuntimeObservation = ();
 
 #[cfg(feature = "test-observability")]
-fn stopped_fast_resume_observation(scheduler: &Scheduler) -> StoppedFastResumeObservation {
-    scheduler.fast_resume_observation()
+fn stopped_runtime_observation(scheduler: &Scheduler) -> StoppedRuntimeObservation {
+    crate::runtime_observation::StoppedRuntimeObservation::capture(scheduler)
 }
 
 #[cfg(not(feature = "test-observability"))]
-fn stopped_fast_resume_observation(_scheduler: &Scheduler) -> StoppedFastResumeObservation {}
+fn stopped_runtime_observation(_scheduler: &Scheduler) -> StoppedRuntimeObservation {}
 
 /// The ceiling on the dirty/offload trap pool -- tokio's blocking pool, where
 /// every `#[bif(flavor = dirty_cpu | dirty_io)]` body and every `spawn_blocking`
@@ -4511,12 +4511,9 @@ async fn run_node(
         }
         #[cfg(feature = "test-observability")]
         {
-            let mut observations = vec![scheduler.fast_resume_observation()];
+            let mut observations = vec![stopped_runtime_observation(&scheduler)];
             shim_siblings.shutdown(&mut observations);
-            crate::fast_resume_observation::write_if_requested(
-                scheduler_counts.total,
-                &observations,
-            );
+            crate::runtime_observation::write_if_requested(scheduler_counts.total, &observations);
         }
         #[cfg(not(feature = "test-observability"))]
         shim_siblings.shutdown();
@@ -6934,7 +6931,7 @@ struct ShimSiblings {
     /// parked in `park_for_io` wakes immediately and observes `stop`.
     inbox_notifies: Vec<std::sync::Arc<tokio::sync::Notify>>,
     /// The running sibling thread join handles.
-    handles: Vec<std::thread::JoinHandle<StoppedFastResumeObservation>>,
+    handles: Vec<std::thread::JoinHandle<StoppedRuntimeObservation>>,
     /// The shared steal-enable gate for the whole scheduler set. Retained so
     /// the serving loop can apply the `DREAM_SERVING_STEAL` override when it
     /// reuses the shim's sibling threads.
@@ -6979,7 +6976,7 @@ impl ShimSiblings {
     /// exit reap it).
     fn shutdown(
         self,
-        #[cfg(feature = "test-observability")] observations: &mut Vec<StoppedFastResumeObservation>,
+        #[cfg(feature = "test-observability")] observations: &mut Vec<StoppedRuntimeObservation>,
     ) {
         use std::sync::atomic::Ordering;
         if let Some(dynamic_dist) = &self.dynamic_dist {
@@ -7090,7 +7087,7 @@ fn run_erl_shim_flags_scaled(
         )),
         endpoint_notifies,
     };
-    let handles: Vec<std::thread::JoinHandle<StoppedFastResumeObservation>> = siblings
+    let handles: Vec<std::thread::JoinHandle<StoppedRuntimeObservation>> = siblings
         .into_iter()
         .zip(endpoints)
         .enumerate()
@@ -7184,7 +7181,7 @@ fn run_erl_shim_flags_scaled(
                             _ => {}
                         }
                     }
-                    stopped_fast_resume_observation(&sib)
+                    stopped_runtime_observation(&sib)
                 })
                 .expect("spawn sibling scheduler thread")
         })
@@ -10609,7 +10606,7 @@ async fn drive_scheduler_until_signal(
                 }
             }
         }
-        stopped_fast_resume_observation(&scheduler)
+        stopped_runtime_observation(&scheduler)
     };
 
     // Multi-scheduler R6: spawn one OS thread per SIBLING scheduler (none at
@@ -10637,7 +10634,7 @@ async fn drive_scheduler_until_signal(
         .iter()
         .map(|s| s.scheduler_inbox_notify())
         .collect();
-    let sibling_handles: Vec<std::thread::JoinHandle<StoppedFastResumeObservation>> = siblings
+    let sibling_handles: Vec<std::thread::JoinHandle<StoppedRuntimeObservation>> = siblings
         .into_iter()
         .enumerate()
         .map(|(i, mut sib)| {
@@ -10678,7 +10675,7 @@ async fn drive_scheduler_until_signal(
                             _ => {}
                         }
                     }
-                    stopped_fast_resume_observation(&sib)
+                    stopped_runtime_observation(&sib)
                 })
                 .expect("spawn sibling scheduler drive thread")
         })
@@ -10824,7 +10821,7 @@ async fn drive_scheduler_until_signal(
         .expect("scheduler shutdown coordinator task must not panic");
 
     #[cfg(feature = "test-observability")]
-    let mut fast_resume_observations = vec![primary_observation];
+    let mut runtime_observations = vec![primary_observation];
 
     // Wind the sibling drive threads down (R6, none at N=1) BEFORE the tokio
     // runtime is dropped at the end of this stack. Set `stop`, then poke every
@@ -10853,7 +10850,7 @@ async fn drive_scheduler_until_signal(
         if h.is_finished() {
             #[cfg(feature = "test-observability")]
             if let Ok(observation) = h.join() {
-                fast_resume_observations.push(observation);
+                runtime_observations.push(observation);
             }
             #[cfg(not(feature = "test-observability"))]
             let _ = h.join();
@@ -10867,12 +10864,12 @@ async fn drive_scheduler_until_signal(
     // the tokio runtime is dropped). Inert (empty handles) on the BUILD / N=1 / dist
     // paths -- there `shim_siblings` was already wound down or never populated.
     #[cfg(feature = "test-observability")]
-    shim_siblings.shutdown(&mut fast_resume_observations);
+    shim_siblings.shutdown(&mut runtime_observations);
     #[cfg(not(feature = "test-observability"))]
     shim_siblings.shutdown();
 
     #[cfg(feature = "test-observability")]
-    crate::fast_resume_observation::write_if_requested(n, &fast_resume_observations);
+    crate::runtime_observation::write_if_requested(n, &runtime_observations);
 
     // Return the exit code recorded by the scheduler loop, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);

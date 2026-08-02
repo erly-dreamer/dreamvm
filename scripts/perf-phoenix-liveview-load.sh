@@ -87,9 +87,10 @@
 #                SCHEDULERS=1 to isolate per-message dispatch cost (both
 #                single-threaded). The header below records the value used.
 #   DREAM_BIN    assembled Tokenboard executable path (default: auto-built).
-#   DREAMVM_PERF_FAST_RESUME_JSON
-#                absolute output path for a stopped-run scheduler decision
-#                report. Requires saturation-only fixed work and matched +S;
+#   DREAMVM_PERF_RUNTIME_JSON
+#                absolute output path for a stopped-run scheduler, migration,
+#                and message-path report. Requires saturation-only fixed work
+#                and matched +S;
 #                the script builds the observer feature when DREAM_BIN is not
 #                supplied and validates the completed JSON before accepting it.
 #   KEEP_TMP     if set, leave the temp dir for inspection.
@@ -107,7 +108,7 @@ CLIENTS="${CLIENTS:-16}"
 DURATION_MS="${DURATION_MS:-5000}"
 PIPELINE="${PIPELINE:-8}"
 ROUNDTRIPS_PER_CLIENT="${ROUNDTRIPS_PER_CLIENT:-}"
-FAST_RESUME_JSON="${DREAMVM_PERF_FAST_RESUME_JSON:-}"
+RUNTIME_OBSERVATION_JSON="${DREAMVM_PERF_RUNTIME_JSON:-}"
 BUMPS="${BUMPS:-50}"
 CHURNS="${CHURNS:-30}"
 # SCHEDULERS -- `+S N` for BOTH VMs, so the comparison is at a MATCHED scheduler
@@ -151,19 +152,19 @@ if [ -n "$ROUNDTRIPS_PER_CLIENT" ]; then
     *[!0-9]*|0) fail "CLIENTS must be a positive integer for fixed-work saturation" ;;
   esac
 fi
-if [ -n "$FAST_RESUME_JSON" ]; then
-  case "$FAST_RESUME_JSON" in
+if [ -n "$RUNTIME_OBSERVATION_JSON" ]; then
+  case "$RUNTIME_OBSERVATION_JSON" in
     /*) ;;
-    *) fail "DREAMVM_PERF_FAST_RESUME_JSON must be an absolute path" ;;
+    *) fail "DREAMVM_PERF_RUNTIME_JSON must be an absolute path" ;;
   esac
   [ "$MODES" = saturation ] \
-    || fail "fast-resume observation requires MODE=saturation"
+    || fail "runtime observation requires MODE=saturation"
   [ -n "$ROUNDTRIPS_PER_CLIENT" ] \
-    || fail "fast-resume observation requires ROUNDTRIPS_PER_CLIENT"
+    || fail "runtime observation requires ROUNDTRIPS_PER_CLIENT"
   [ -n "$SCHEDULERS" ] \
-    || fail "fast-resume observation requires a matched SCHEDULERS value"
+    || fail "runtime observation requires a matched SCHEDULERS value"
   case "$SCHEDULERS" in
-    *[!0-9]*|0) fail "fast-resume observation requires a positive integer SCHEDULERS value" ;;
+    *[!0-9]*|0) fail "runtime observation requires a positive integer SCHEDULERS value" ;;
   esac
 fi
 
@@ -191,7 +192,7 @@ if [ -n "${DREAM_BIN:-}" ]; then
 else
   note "building assembled Tokenboard host..."
   CLI_FEATURE_ARGS=()
-  [ -n "$FAST_RESUME_JSON" ] && CLI_FEATURE_ARGS=(--features test-observability)
+  [ -n "$RUNTIME_OBSERVATION_JSON" ] && CLI_FEATURE_ARGS=(--features test-observability)
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli "${CLI_FEATURE_ARGS[@]}" ) >&2 \
     || fail "release build of dreamvm-cli failed"
   "$TARGET_DIR/release/dreamvm" build \
@@ -396,12 +397,12 @@ note "booting DREAM daemon on HTTPS port $DREAM_PORT ..."
 # SchedulerSet (daemon_cmd.rs). Omitted -> the daemon default (1 scheduler).
 DREAM_S_ARGS=()
 [ -n "$SCHEDULERS" ] && DREAM_S_ARGS=( -- +S "$SCHEDULERS" )
-if [ -n "$FAST_RESUME_JSON" ]; then
-  rm -f -- "$FAST_RESUME_JSON"
+if [ -n "$RUNTIME_OBSERVATION_JSON" ]; then
+  rm -f -- "$RUNTIME_OBSERVATION_JSON"
 fi
 DREAM_OBSERVATION_ENV=()
-[ -n "$FAST_RESUME_JSON" ] \
-  && DREAM_OBSERVATION_ENV=("DREAMVM_PERF_FAST_RESUME_JSON=$FAST_RESUME_JSON")
+[ -n "$RUNTIME_OBSERVATION_JSON" ] \
+  && DREAM_OBSERVATION_ENV=("DREAMVM_PERF_RUNTIME_JSON=$RUNTIME_OBSERVATION_JSON")
 env "${DREAM_OBSERVATION_ENV[@]}" \
   "$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
   "${DREAM_S_ARGS[@]}" \
@@ -423,13 +424,13 @@ kill -TERM "$DREAM_PID" 2>/dev/null
 wait "$DREAM_PID" 2>/dev/null
 DREAM_EXIT=$?
 DREAM_PID=""
-if [ -n "$FAST_RESUME_JSON" ]; then
+if [ -n "$RUNTIME_OBSERVATION_JSON" ]; then
   if [ "$DREAM_EXIT" -ne 0 ]; then
     tail -20 "$TMP/dream.log" >&2
     fail "observer-enabled DREAM daemon exited with status $DREAM_EXIT"
   fi
-  python3 - "$FAST_RESUME_JSON" "$SCHEDULERS" <<'PY' \
-    || fail "DREAM fast-resume observation is missing or invalid"
+  python3 - "$RUNTIME_OBSERVATION_JSON" "$SCHEDULERS" <<'PY' \
+    || fail "DREAM runtime observation is missing or invalid"
 import json
 import pathlib
 import sys
@@ -437,7 +438,11 @@ import sys
 path = pathlib.Path(sys.argv[1])
 expected_schedulers = int(sys.argv[2])
 payload = json.loads(path.read_text(encoding="utf-8"))
-reasons = payload.get("decline_reasons")
+fast_resume = payload.get("fast_resume")
+scheduler_work = payload.get("scheduler_work")
+message_path = payload.get("message_path")
+schedulers = payload.get("schedulers")
+reasons = fast_resume.get("decline_reasons") if isinstance(fast_resume, dict) else None
 expected_reasons = {
     "runnable_process",
     "continuation_burst_limit",
@@ -468,23 +473,136 @@ expected_reasons = {
     "system_profile",
     "system_monitor",
 }
-totals = [payload.get(name) for name in ("attempts", "accepts", "declines")]
+expected_work = {
+    "useful_process_slots",
+    "normal_process_slots",
+    "inline_process_slots",
+    "run_queue_dequeues",
+    "empty_run_queue_polls",
+    "park_attempts",
+    "cross_home_process_signals",
+    "idle_steal_probes",
+    "idle_steal_candidates",
+    "push_rebalance_probes",
+    "push_rebalance_candidates",
+    "migration_requests",
+    "migration_grants",
+    "migration_declines",
+    "pull_migrations_routed",
+    "push_migrations_routed",
+    "offline_migrations_routed",
+    "spawn_placement_migrations_routed",
+    "migrations_installed",
+    "migration_token_restores",
+}
+expected_message = {
+    "local_delivery_attempts",
+    "resident_admissions",
+    "transfer_handoffs",
+    "dead_target_drops",
+    "mailbox_enqueues",
+    "io_reply_intercepts",
+    "wake_eligible_mailbox_enqueues",
+    "mailbox_target_states",
+    "payload_copy_operations",
+    "token_label_copy_operations",
+    "off_heap_detach_operations",
+}
+expected_states = {
+    "created",
+    "runnable",
+    "running",
+    "waiting",
+    "trap_waiting_mailbox",
+    "trap_waiting_other",
+    "hibernated",
+    "suspended",
+    "exiting",
+    "exited",
+}
+states = (
+    message_path.get("mailbox_target_states")
+    if isinstance(message_path, dict)
+    else None
+)
+fast_totals = (
+    [fast_resume.get(name) for name in ("attempts", "accepts", "declines")]
+    if isinstance(fast_resume, dict)
+    else []
+)
+def nonnegative_ints(values):
+    return all(type(value) is int and value >= 0 for value in values)
+
+def valid_observation(fast, work, message):
+    local_reasons = fast.get("decline_reasons") if isinstance(fast, dict) else None
+    local_states = (
+        message.get("mailbox_target_states")
+        if isinstance(message, dict)
+        else None
+    )
+    return (
+        isinstance(local_reasons, dict)
+        and set(local_reasons) == expected_reasons
+        and isinstance(work, dict)
+        and set(work) == expected_work
+        and isinstance(message, dict)
+        and set(message) == expected_message
+        and isinstance(local_states, dict)
+        and set(local_states) == expected_states
+        and nonnegative_ints(
+            fast.get(name) for name in ("attempts", "accepts", "declines")
+        )
+        and nonnegative_ints(local_reasons.values())
+        and nonnegative_ints(work.values())
+        and nonnegative_ints(
+            value for name, value in message.items()
+            if name != "mailbox_target_states"
+        )
+        and nonnegative_ints(local_states.values())
+        and fast.get("declines") == sum(local_reasons.values())
+        and fast.get("attempts")
+        == fast.get("accepts", -1) + fast.get("declines", -1)
+        and work.get("useful_process_slots")
+        == work.get("normal_process_slots", -1)
+           + work.get("inline_process_slots", -1)
+        and work.get("migration_requests")
+        == work.get("migration_grants", -1) + work.get("migration_declines", -1)
+        and message.get("local_delivery_attempts")
+        == message.get("resident_admissions", -1)
+           + message.get("transfer_handoffs", -1)
+           + message.get("dead_target_drops", -1)
+        and message.get("mailbox_enqueues") == sum(local_states.values())
+    )
+
 if (
-    payload.get("schema") != "dreamvm-fast-resume-v1"
+    payload.get("schema") != "dreamvm-runtime-observation-v1"
     or payload.get("scheduler_count") != expected_schedulers
-    or not isinstance(reasons, dict)
-    or set(reasons) != expected_reasons
-    or any(type(value) is not int or value < 0 for value in totals)
-    or any(type(value) is not int or value < 0 for value in reasons.values())
-    or payload.get("declines") != sum(reasons.values())
-    or payload.get("attempts")
-    != payload.get("accepts", -1) + payload.get("declines", -1)
+    or not valid_observation(fast_resume, scheduler_work, message_path)
+    or not isinstance(schedulers, list)
+    or len(schedulers) != expected_schedulers
+    or any(
+        not isinstance(item, dict)
+        or set(item) != {
+            "scheduler_index", "fast_resume", "scheduler_work", "message_path"
+        }
+        or item.get("scheduler_index") != index
+        or not valid_observation(
+            item.get("fast_resume"),
+            item.get("scheduler_work"),
+            item.get("message_path"),
+        )
+        for index, item in enumerate(schedulers)
+    )
 ):
     raise SystemExit(1)
 print(
-    "perf-liveview-load: fast-resume "
-    f"attempts={payload['attempts']} accepts={payload['accepts']} "
-    f"declines={payload['declines']} "
+    "perf-liveview-load: runtime-observation "
+    f"slots={scheduler_work['useful_process_slots']} "
+    f"migrations={scheduler_work['migrations_installed']} "
+    f"transfers={message_path['transfer_handoffs']} "
+    f"copies={message_path['payload_copy_operations']} "
+    f"detaches={message_path['off_heap_detach_operations']} "
+    f"fast_resume_attempts={fast_resume['attempts']} "
     f"registered_socket={reasons.get('registered_socket', 0)}",
     file=sys.stderr,
 )

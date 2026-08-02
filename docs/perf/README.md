@@ -58,20 +58,23 @@ comparing unequal work from a duration-bounded run.
 An observer-enabled fixed-work run also sets an absolute stopped-run output:
 
 ```console
-DREAMVM_PERF_FAST_RESUME_JSON=/var/tmp/dream-fast-resume.json \
+DREAMVM_PERF_RUNTIME_JSON=/var/tmp/dream-runtime-observation.json \
   MODE=saturation SCHEDULERS=4 CLIENTS=32 PIPELINE=8 \
   ROUNDTRIPS_PER_CLIENT=100 \
   scripts/perf-phoenix-liveview-load.sh
 ```
 
 When the script builds the assembled host, the output selector enables and
-forwards the nondefault scheduler observer feature. The run is rejected unless
+forwards the nondefault runtime observer feature. The run is rejected unless
 the daemon stops cleanly and the report contains one accounted snapshot for
-every scheduler. Supplying `DREAM_BIN` requires an executable already built
-with that feature. The distributed daemon is outside this first observer
-slice. Counter recording perturbs the observed fast-resume path, so use this
-report for attribution and retain a separate feature-off run for headline
-throughput.
+every scheduler. The deterministic packet joins fast-resume decisions,
+productive and empty slots, pull and push migration lifecycles, cross-home
+signals, message admissions, mailbox target states, and exact copy and detach
+operations. It retains merged totals and an ordered per-scheduler breakdown.
+Supplying `DREAM_BIN` requires an executable already built with that feature.
+The distributed daemon is outside this observer slice. Counter recording
+perturbs the observed paths, so use this report for attribution and retain a
+separate feature-off run for headline throughput.
 The focused bit-match walk uses a same-process-shape zero-work control and
 requires internal evidence that each subject ran in the requested tier. Its
 instruction count is useful preliminary evidence under light concurrency, but
