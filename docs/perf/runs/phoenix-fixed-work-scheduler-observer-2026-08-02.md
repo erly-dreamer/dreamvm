@@ -9,8 +9,8 @@ schedulers. Two scheduler hypotheses could explain that reversal:
 - serving-time work stealing and process migration overwhelm normal slots.
 
 This diagnostic runs identical application work on DREAM and pinned OTP, reads
-the feature-gated stopped-scheduler fast-resume report, and repeats the
-multi-scheduler rows with serving-time stealing disabled.
+the feature-gated stopped runtime report, and repeats the multi-scheduler rows
+with serving-time stealing disabled.
 
 ## Method
 
@@ -22,7 +22,7 @@ The observer command shape is:
 
 ```bash
 for schedulers in 1 2 4; do
-  DREAMVM_PERF_FAST_RESUME_JSON="$PWD/fast-resume-S${schedulers}.json" \
+  DREAMVM_PERF_RUNTIME_JSON="$PWD/runtime-S${schedulers}.json" \
     MODE=saturation SCHEDULERS="$schedulers" CLIENTS=32 PIPELINE=8 \
     ROUNDTRIPS_PER_CLIENT=100 \
     scripts/perf-phoenix-liveview-load.sh
@@ -69,6 +69,34 @@ Disabling serving-time steal improves DREAM throughput by 3.80 times at +S2
 and 16.30 times at +S4. Both rows return to +S1-level throughput while
 preserving exact work and the zero-error oracle.
 
+## Runtime work packet
+
+The expanded observer repeated the exact 3,200-request rows and retained both
+merged totals and scheduler-local snapshots:
+
+| Policy | +S | DREAM rt/s | OTP rt/s | Empty polls | Cross-home signals | Migrations installed | Message transfers | Payload copies | Off-heap detaches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steal on | 2 | 484.6 | 12,791.1 | 15,699 | 7,964 | 1,332 | 6,508 | 20,214 | 7,174 |
+| steal off | 2 | 1,951.6 | 13,155.4 | 8,187 | 0 | 0 | 0 | 20,333 | 1,435 |
+| steal on | 4 | 117.8 | 15,543.5 | 65,429 | 11,693 | 526 | 10,472 | 21,452 | 11,084 |
+| steal off | 4 | 1,956.1 | 15,213.0 | 22,141 | 0 | 0 | 0 | 20,351 | 1,444 |
+
+All rows complete exactly 3,200 requests with zero errors. With stealing off,
+all useful process slots remain on scheduler zero and the idle siblings only
+poll and park. With stealing on, useful slots distribute across the scheduler
+set, but message transfers and detach work appear on the request path. The +S4
+collapse is worse despite fewer installed migrations than +S2, so migration
+count alone is not the causal metric. The +S4 path also performs about four
+times the empty polling of +S2 and transfers nearly half of local delivery
+attempts across homes.
+
+The per-source quiescence activity tracker removed a real shared atomic cache
+line and fixed the final-acknowledger stale-snapshot race. Repeating the
+steal-on rows after that change produced 525.0 rt/s at +S2 and 124.3 rt/s at
++S4, with 12,466 and 64,843 empty polls respectively. That is not a structural
+recovery and does not identify quiescence generation sharing as the owner of
+the scaling reversal.
+
 ## Load-tolerant migration signal
 
 A repeated default-policy +S2 row logged 1,492 cross-scheduler migrations
@@ -104,10 +132,11 @@ Reject registered-socket fast-resume quietness as the owner of this Phoenix
 path. No scheduler quietness policy change is justified by this result.
 
 Serving-time steal and migration policy owns essentially the full current
-scheduler scaling reversal. The next experiment should count steal probes,
-candidates, requests, grants, declines, handoffs, requeues, queue residence,
-and process movement on the fixed-work row, then separate idle pull from push
-rebalancing.
+scheduler scaling reversal. The stock serving daemon therefore defaults this
+policy off while `DREAM_SERVING_STEAL=on` retains the correctness gate and an
+explicit diagnostic path. A future re-enable decision requires a redesigned
+idle-probe and cross-home ownership policy to beat the steal-off fixed-work
+row, not merely preserve correctness.
 
 A different approximately 6.5x to 7.2x gap remains after the scaling reversal
 is removed. That residual needs the normal-slot process and message ladder. It

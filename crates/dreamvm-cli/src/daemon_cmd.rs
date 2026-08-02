@@ -159,18 +159,21 @@ fn notes_quiet() -> bool {
 
 /// Whether serving schedulers steal runnable work while idle.
 ///
-/// Stealing is enabled by default. `DREAM_SERVING_STEAL=off` (also `0`,
-/// `false`, or `no`) disables it as a diagnostic escape hatch. Alias monitor
-/// and reply routing use the residency directory, so migrated serving
-/// processes are no longer a reason to disable stealing.
+/// Stealing is disabled by default because fixed-work Phoenix measurements
+/// show a severe multi-scheduler throughput reversal in the current migration
+/// path. `DREAM_SERVING_STEAL=on` (also `1`, `true`, or `yes`) enables it for
+/// correctness gates and focused diagnostics.
+fn serving_steal_enabled_from_env(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "on" | "1" | "true" | "yes"
+        )
+    })
+}
+
 fn serving_steal_enabled() -> bool {
-    match std::env::var("DREAM_SERVING_STEAL") {
-        Ok(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            !(v == "off" || v == "0" || v == "false" || v == "no")
-        }
-        Err(_) => true,
-    }
+    serving_steal_enabled_from_env(std::env::var("DREAM_SERVING_STEAL").ok().as_deref())
 }
 
 /// Operator-facing daemon progress line on stdout.
@@ -10326,8 +10329,8 @@ async fn drive_scheduler_until_signal(
         // already-wired primary; the sibling threads keep running (their handles
         // live in `shim_siblings`). No fresh siblings to drive from here.
         //
-        // The reused set already has stealing enabled. Apply the diagnostic
-        // override before serving starts without rebuilding the scheduler set.
+        // The reused set starts with stealing enabled. Apply the serving
+        // policy before serving starts without rebuilding the scheduler set.
         if !serving_steal_enabled() {
             shim_siblings.disable_steal();
         }
@@ -10337,8 +10340,8 @@ async fn drive_scheduler_until_signal(
             SchedulerSet::build_with_online(scheduler, n, scheduler_counts.online)
                 .into_schedulers();
         // A fresh scheduler set uses the same serving policy as a set reused
-        // from the command shim. Stealing is on by default and migration pin
-        // checks keep scheduler-bound work resident.
+        // from the command shim. Migration pin checks keep scheduler-bound
+        // work resident when the explicit steal-on diagnostic is selected.
         let steal_on = serving_steal_enabled();
         for s in set_schedulers.iter_mut() {
             s.set_steal_enabled(steal_on);
@@ -13305,6 +13308,29 @@ pub fn sd_notify_stopping() {
 mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
+
+    #[test]
+    fn serving_steal_requires_an_explicit_true_value() {
+        for value in [
+            None,
+            Some(""),
+            Some("off"),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert!(!serving_steal_enabled_from_env(value));
+        }
+        for value in [
+            Some("on"),
+            Some("1"),
+            Some("true"),
+            Some("yes"),
+            Some(" TRUE "),
+        ] {
+            assert!(serving_steal_enabled_from_env(value));
+        }
+    }
 
     #[test]
     fn saturated_dynamic_owner_guarantees_primary_progress_between_drains() {

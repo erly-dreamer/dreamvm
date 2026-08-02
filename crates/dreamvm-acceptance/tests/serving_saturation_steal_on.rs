@@ -18,7 +18,8 @@
 //! authoritative inbox directory, not the pure resolver) makes monitoring a
 //! live-but-migrated pid route cross-scheduler instead of noproc-ing. On a quiet
 //! box this gate is deterministically clean (0 misroutes, ~15-17k cross-scheduler
-//! migrations/run, 5/5), so `serving_steal_enabled()` now defaults ON. The
+//! migrations/run, 5/5). The path remains explicit opt-in while current
+//! fixed-work performance attribution redesigns its migration policy. The
 //! [root-cause note](../../../docs/perf/experiments/serving-multisched-stall.md)
 //! explains the routing invariant. Run the gate with:
 //!

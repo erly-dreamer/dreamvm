@@ -111,8 +111,9 @@ same processes.
 Fresh-child distribution and mid-flight migration are separate policies.
 Fresh-child distribution is disabled in the stock daemon because a new child
 can already inherit scheduler-bound state. Mid-flight stealing is enabled for
-eligible compute and serving work; `DREAM_SERVING_STEAL=off` remains a
-diagnostic switch.
+eligible compute work. The stock serving daemon disables it after fixed-work
+Phoenix measurements exposed a severe scaling reversal; use
+`DREAM_SERVING_STEAL=on` for the explicit correctness and diagnostic path.
 
 `Process::is_migratable()` provides the lifecycle gate. The scheduler adds
 task and resource checks. The following processes stay pinned:

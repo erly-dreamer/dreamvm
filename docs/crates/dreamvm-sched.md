@@ -438,15 +438,15 @@ Balancing has bounded pull and push paths:
 - Fresh-child placement can distribute children before their first run, but it
   is a separate policy from mid-flight migration.
 
-Mid-flight stealing is enabled by default for compute and serving paths. The
-serving default was enabled only after alias monitor and reply routing followed
-the migration directory, and `DREAM_SERVING_STEAL=off` remains a diagnostic
-escape hatch. Fresh-child placement is a different matter and stays off in the
-stock daemon: a newly spawned handler may already carry an inherited socket,
-and the current placement path has a separate high-N deadlock regression.
-Tests may select either policy explicitly. Do not describe `+S N` as universal
-linear scaling; pinned work, workload shape, and remaining placement limits
-still matter.
+Mid-flight stealing remains enabled for compute scheduler sets. The stock
+serving daemon disables it because fixed-work Phoenix measurements exposed a
+severe multi-scheduler throughput reversal in the current migration path.
+`DREAM_SERVING_STEAL=on` opts into that path for correctness gates and focused
+diagnostics. Fresh-child placement also stays off in the stock daemon: a newly
+spawned handler may already carry an inherited socket, and the current
+placement path has a separate high-N deadlock regression. Tests may select
+either policy explicitly. Do not describe `+S N` as universal linear scaling;
+pinned work, workload shape, and remaining placement limits still matter.
 
 ## Traps, fibers, timers, and I/O
 

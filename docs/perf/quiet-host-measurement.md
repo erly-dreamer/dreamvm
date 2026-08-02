@@ -124,6 +124,15 @@ compute-microbench table in `status.md` next to `fib`/`sieve`.
 
 ## Part C: R6 serving +S4 steal-on scale-out gate (PASSED + FLIPPED, 2026-07-05)
 
+**CURRENT POLICY (2026-08-02).** This section records the historical decision
+and its evidence. A later exact-work counter run exposed a severe regression:
+the current steal-on path falls from about 1,950 requests/second with stealing
+off to 485 at +S2 and 118 at +S4. The stock serving daemon therefore defaults
+stealing off again. `DREAM_SERVING_STEAL=on` continues to exercise this
+correctness gate while the idle-probe and cross-home ownership policy is
+redesigned. See
+`runs/phoenix-fixed-work-scheduler-observer-2026-08-02.md`.
+
 **DONE.** The gate passed and `serving_steal_enabled()` now defaults ON. The last
 correctness bug was a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
 monitor target (monitor routing trusted the pure `id%N` resolver over the inbox

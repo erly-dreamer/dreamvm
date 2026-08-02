@@ -9,6 +9,15 @@ at S=2 AND S=4, full `cargo test --workspace` 632/0, the REAL multi-node serving
 LiveView acceptance, and a measured compute-parallel scaling win (flat curve ->
 2.3x at +S4). Lab notebook: `docs/perf/experiments/scheduler-decoupled-delivery.md`.
 
+**SERVING POLICY AMENDMENT (2026-08-02).** The scheduler mechanism and compute
+default remain available, but the stock serving daemon now leaves stealing
+off. An exact 3,200-request Phoenix run fell from about 1,950 requests/second
+with stealing off to 485 at +S2 and 118 at +S4 with stealing on. The runtime
+observer attributed the added work to cross-home delivery, detach, and idle
+probe paths; sharding the quiescence activity generation did not remove the
+reversal. `DREAM_SERVING_STEAL=on` remains the explicit correctness and
+diagnostic path while that policy is redesigned.
+
 **ROOT-CAUSE CORRECTION (important: this ADR's Context/Decision analysis below was
 WRONG about WHY steal-on wedged).** This ADR assumed the mnesia wedge was a
 message-delivery REORDER across migration (the "two delivery paths reorder the
