@@ -2257,6 +2257,8 @@ struct ArtifactModulePlan {
     artifact_key: ArtifactPlanKey,
     definitions: BTreeMap<NativeFunctionIdentity, ArtifactDefinitionPlan>,
     rejected_entries: BTreeSet<u32>,
+    rejection_provenance: BTreeMap<u32, StaticEntryRejection>,
+    catalog_identities: BTreeMap<u32, NativeFunctionIdentity>,
 }
 
 /// Linkage selected by the private object-consumer adapter.
@@ -2500,18 +2502,38 @@ impl ArtifactModulePlan {
             bif_table,
             definitions: BTreeMap::new(),
             rejected_entries: BTreeSet::new(),
+            rejection_provenance: BTreeMap::new(),
             visiting_entries: BTreeSet::new(),
             catalog_identities: BTreeMap::new(),
         };
         let canonical_roots: BTreeSet<u32> = roots.into_iter().collect();
-        for root in canonical_roots {
+        for &root in &canonical_roots {
             planner.plan_entry(root);
         }
         planner.validate_contexts();
+        assert_eq!(
+            planner.rejected_entries,
+            planner
+                .rejection_provenance
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            "every rejected artifact entry must retain typed provenance"
+        );
+        for root in canonical_roots {
+            let admitted = planner.catalog_identities.contains_key(&root);
+            let rejected = planner.rejected_entries.contains(&root);
+            assert_ne!(
+                admitted, rejected,
+                "every artifact source root must be admitted or rejected exactly once"
+            );
+        }
         Self {
             artifact_key,
             definitions: planner.definitions,
             rejected_entries: planner.rejected_entries,
+            rejection_provenance: planner.rejection_provenance,
+            catalog_identities: planner.catalog_identities,
         }
     }
 }
@@ -2779,6 +2801,177 @@ impl ArtifactModuleBindingArena {
 pub struct StaticModuleArtifact {
     object: Vec<u8>,
     manifest: ArtifactManifest,
+}
+
+/// Typed build-time reason one BEAM entry remains bytecode-only.
+///
+/// This is diagnostic projection data, not persistent manifest vocabulary.
+/// The runtime manifest continues to retain only rejected entry labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticEntryRejection {
+    phase: NativeRejectionPhase,
+    reason: NativeRejectionReason,
+    detail: String,
+    source: Option<NativeSourceLocation>,
+    dependency_entry_label: Option<u32>,
+}
+
+impl StaticEntryRejection {
+    /// Compiler phase that rejected the source entry.
+    pub const fn phase(&self) -> NativeRejectionPhase {
+        self.phase
+    }
+
+    /// Stable rejection family.
+    pub const fn reason(&self) -> NativeRejectionReason {
+        self.reason
+    }
+
+    /// Exact compiler-owned explanation of the rejected shape.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    /// Nearest BEAM instruction known at the rejection boundary.
+    pub const fn source(&self) -> Option<NativeSourceLocation> {
+        self.source
+    }
+
+    /// Rejected local entry whose availability this entry depended on.
+    pub const fn dependency_entry_label(&self) -> Option<u32> {
+        self.dependency_entry_label
+    }
+}
+
+/// Offline AOT outcome for one source-level BEAM entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaticSourceEntryAdmission {
+    /// The entry maps to this callable generated definition.
+    Admitted(NativeFunctionIdentity),
+    /// The entry remains bytecode-only for the recorded reason.
+    Rejected(StaticEntryRejection),
+}
+
+/// One source-level function accounted for by an offline AOT projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticSourceEntryProjection {
+    entry_label: u32,
+    function: String,
+    arity: u32,
+    admission: StaticSourceEntryAdmission,
+}
+
+impl StaticSourceEntryProjection {
+    /// BEAM entry label within the exact module generation.
+    pub const fn entry_label(&self) -> u32 {
+        self.entry_label
+    }
+
+    /// Function atom spelling retained for maintainer navigation.
+    pub fn function(&self) -> &str {
+        &self.function
+    }
+
+    /// Source function arity.
+    pub const fn arity(&self) -> u32 {
+        self.arity
+    }
+
+    /// Exact admitted or rejected outcome.
+    pub const fn admission(&self) -> &StaticSourceEntryAdmission {
+        &self.admission
+    }
+}
+
+/// One generated definition in an offline AOT projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticDefinitionProjection {
+    identity: NativeFunctionIdentity,
+    catalog_ordinal: Option<u32>,
+    code_size: u64,
+    local_contexts: Vec<NativeFunctionIdentity>,
+    materials: Vec<ArtifactMaterial>,
+}
+
+impl StaticDefinitionProjection {
+    /// Stable entry-label and role identity.
+    pub const fn identity(&self) -> NativeFunctionIdentity {
+        self.identity
+    }
+
+    /// Callable catalog ordinal, absent for an internal body.
+    pub const fn catalog_ordinal(&self) -> Option<u32> {
+        self.catalog_ordinal
+    }
+
+    /// Exact final object symbol size.
+    pub const fn code_size(&self) -> u64 {
+        self.code_size
+    }
+
+    /// Ordered generated-code context targets.
+    pub fn local_contexts(&self) -> &[NativeFunctionIdentity] {
+        &self.local_contexts
+    }
+
+    /// Ordered typed serialized material identities.
+    pub fn materials(&self) -> &[ArtifactMaterial] {
+        &self.materials
+    }
+}
+
+/// Value-only diagnostic projection of current AOT coverage for one module.
+///
+/// Construction may transiently emit an object so final inspected sizes and
+/// relocations are authoritative. No object bytes, registration descriptor,
+/// executable pointer, runtime binding, or loader publication escapes in this
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticModuleAotProjection {
+    module: String,
+    raw_beam: dreamvm_loader::RawBeamSha256,
+    artifact: ArtifactKeyDigest,
+    object_identity: Option<ArtifactObjectIdentity>,
+    source_entries: Vec<StaticSourceEntryProjection>,
+    definitions: Vec<StaticDefinitionProjection>,
+    relocations: Vec<ArtifactRelocation>,
+}
+
+impl StaticModuleAotProjection {
+    /// Module atom spelling retained for maintainer navigation.
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+
+    /// Exact raw BEAM generation covered by the projection.
+    pub const fn raw_beam(&self) -> dreamvm_loader::RawBeamSha256 {
+        self.raw_beam
+    }
+
+    /// Complete persistent artifact-key digest used for the projection.
+    pub const fn artifact(&self) -> ArtifactKeyDigest {
+        self.artifact
+    }
+
+    /// Exact transient object identity, absent when no entry was admitted.
+    pub const fn object_identity(&self) -> Option<ArtifactObjectIdentity> {
+        self.object_identity
+    }
+
+    /// Every source-level function in canonical entry-label order.
+    pub fn source_entries(&self) -> &[StaticSourceEntryProjection] {
+        &self.source_entries
+    }
+
+    /// Every emitted definition in stable native-identity order.
+    pub fn definitions(&self) -> &[StaticDefinitionProjection] {
+        &self.definitions
+    }
+
+    /// Every inspected artifact-local relocation in canonical order.
+    pub fn relocations(&self) -> &[ArtifactRelocation] {
+        &self.relocations
+    }
 }
 
 impl StaticModuleArtifact {
@@ -4176,11 +4369,123 @@ fn emit_artifact_module_product_with_key_and_diagnostics(
     Ok(StaticModuleArtifact { object, manifest })
 }
 
-/// Emit one exact module's deterministic relocatable object and manifest.
+/// Project one exact module's current static admission and emitted shape.
 ///
-/// This is the production seam used by static application assembly. The
-/// caller owns construction of the complete [`PersistentArtifactKey`]; the
-/// emitter verifies that key against the lowered module's raw BEAM identity,
+/// This maintainer and test seam accounts for every source function exactly
+/// once and exposes final inspected definition sizes and relocations. It may
+/// transiently emit an object, but the returned value deliberately omits its
+/// bytes and every runtime registration or publication capability.
+///
+/// # Errors
+///
+/// Returns a fail-closed error when planning, consumer projection, lowering,
+/// object emission, final inspection, or manifest validation rejects the
+/// module.
+///
+/// # Panics
+///
+/// Panics when the private planner, emitted manifest, and source-function
+/// inventory disagree. Such disagreement is a compiler invariant violation,
+/// not an unsupported input shape.
+pub fn project_static_module_aot(
+    module: &DreamModule,
+    key: &PersistentArtifactKey,
+    bif_table: &BifTable,
+) -> Result<StaticModuleAotProjection, StaticArtifactEmissionError> {
+    let graph = ArtifactModulePlan::new(module, key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
+    let product = if graph.definitions.is_empty() {
+        None
+    } else {
+        let plan = ArtifactConsumerPlan::from_plan(&graph)
+            .map_err(StaticArtifactEmissionErrorInner::from)?;
+        Some(
+            emit_artifact_module_product(&plan, module, bif_table)
+                .map_err(StaticArtifactEmissionErrorInner::from)?,
+        )
+    };
+
+    let (object_identity, definitions, relocations) = match product {
+        Some(product) => {
+            let manifest = product.manifest();
+            assert_eq!(
+                manifest.rejected_entries(),
+                graph.rejected_entries.iter().copied().collect::<Vec<_>>(),
+                "offline projection and emitted manifest must agree on rejected labels"
+            );
+            assert_eq!(
+                manifest
+                    .definitions()
+                    .iter()
+                    .map(ArtifactDefinition::identity)
+                    .collect::<Vec<_>>(),
+                graph.definitions.keys().copied().collect::<Vec<_>>(),
+                "offline projection and emitted manifest must agree on definitions"
+            );
+            let definitions = manifest
+                .definitions()
+                .iter()
+                .map(|definition| StaticDefinitionProjection {
+                    identity: definition.identity(),
+                    catalog_ordinal: definition.entry_ordinal().map(|ordinal| ordinal.get()),
+                    code_size: definition.code_size(),
+                    local_contexts: definition.local_contexts().to_vec(),
+                    materials: definition.materials().to_vec(),
+                })
+                .collect();
+            (
+                Some(manifest.object()),
+                definitions,
+                manifest.relocations().to_vec(),
+            )
+        }
+        None => {
+            assert!(
+                graph.catalog_identities.is_empty(),
+                "an empty artifact plan cannot retain admitted catalog entries"
+            );
+            (None, Vec::new(), Vec::new())
+        }
+    };
+
+    let mut functions: Vec<_> = module.functions.iter().collect();
+    functions.sort_by_key(|function| function.entry.0);
+    let source_entries = functions
+        .into_iter()
+        .map(|function| {
+            let entry_label = function.entry.0;
+            let admission = match (
+                graph.catalog_identities.get(&entry_label),
+                graph.rejection_provenance.get(&entry_label),
+            ) {
+                (Some(identity), None) => StaticSourceEntryAdmission::Admitted(*identity),
+                (None, Some(rejection)) => StaticSourceEntryAdmission::Rejected(rejection.clone()),
+                _ => panic!("source entry {entry_label} must be admitted or rejected exactly once"),
+            };
+            StaticSourceEntryProjection {
+                entry_label,
+                function: function.name.atom().as_str().to_owned(),
+                arity: function.arity,
+                admission,
+            }
+        })
+        .collect();
+
+    Ok(StaticModuleAotProjection {
+        module: module.name.atom().as_str().to_owned(),
+        raw_beam: key.beam(),
+        artifact: key.digest(),
+        object_identity,
+        source_entries,
+        definitions,
+        relocations,
+    })
+}
+
+/// Emit one deterministic, self-describing artifact for an exact BEAM module.
+///
+/// The caller supplies a complete persistent key rather than loose dimensions.
+/// The emitter verifies that key against the lowered module's raw BEAM identity,
 /// plans the complete admitted definition graph, rejects incompatible imports,
 /// and derives both returned halves from final ELF inspection. A valid module
 /// with no admitted native definitions returns `Ok(None)` and remains
@@ -4273,36 +4578,10 @@ fn record_selected_static_rejection(
             definition: selected,
             entry_label: selected.entry_label(),
         })?;
-    let (start, end) = function_instruction_range(module, function);
-    let callsite =
-        module.instructions[start..end]
-            .iter()
-            .enumerate()
-            .find_map(|(index, instruction)| match instruction {
-                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
-                    if !is_static_append_call_ext(instruction)
-                        && !is_never_returning_error_call(instruction) =>
-                {
-                    Some((
-                        start + index,
-                        format!(
-                            "external call to {}:{}/{} is outside static artifact admission",
-                            dest.module.atom().as_str(),
-                            dest.function.atom().as_str(),
-                            dest.arity
-                        ),
-                    ))
-                }
-                _ => None,
-            });
-    let Some((offset, detail)) = callsite else {
-        // The artifact plan intentionally retains only rejected labels. Do not
-        // infer a reason for another rejection family from that lossy set.
-        return Ok(());
-    };
-    let source = Some(NativeSourceLocation::BeamInstruction {
-        offset: offset as u64,
-    });
+    let rejection = graph
+        .rejection_provenance
+        .get(&selected.entry_label())
+        .expect("every rejected artifact entry retains typed provenance");
     let dreamvm_ir::BeamSourceIdentity::RawBeam(raw_beam) = module.metadata.source_identity else {
         return Err(ArtifactObjectError::Lowering(JitError::DiagnosticCapture {
             message: "static rejection diagnostic source is synthetic".to_owned(),
@@ -4322,10 +4601,10 @@ fn record_selected_static_rejection(
         product: NativeDiagnosticProduct::StaticArtifact(key.digest()),
         entry_label: selected.entry_label(),
         navigation: diagnostic_navigation(module, function),
-        phase: NativeRejectionPhase::Admission,
-        reason: NativeRejectionReason::UnsupportedOpcode,
-        detail,
-        source,
+        phase: rejection.phase,
+        reason: rejection.reason,
+        detail: rejection.detail.clone(),
+        source: rejection.source,
     });
     diagnostics
         .push_record(record)
@@ -4373,6 +4652,73 @@ pub fn static_artifact_key(
     )
 }
 
+fn static_external_call_rejection(
+    instructions: &[Instruction],
+    start: usize,
+) -> Option<StaticEntryRejection> {
+    instructions
+        .iter()
+        .enumerate()
+        .find_map(|(index, instruction)| match instruction {
+            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
+                if !is_static_append_call_ext(instruction)
+                    && !is_never_returning_error_call(instruction) =>
+            {
+                Some(StaticEntryRejection {
+                    phase: NativeRejectionPhase::Admission,
+                    reason: NativeRejectionReason::UnsupportedOpcode,
+                    detail: format!(
+                        "external call to {}:{}/{} is outside static artifact admission",
+                        dest.module.atom().as_str(),
+                        dest.function.atom().as_str(),
+                        dest.arity
+                    ),
+                    source: Some(NativeSourceLocation::BeamInstruction {
+                        offset: (start + index) as u64,
+                    }),
+                    dependency_entry_label: None,
+                })
+            }
+            _ => None,
+        })
+}
+
+fn admission_rejection(
+    detail: &'static str,
+    source: Option<NativeSourceLocation>,
+) -> StaticEntryRejection {
+    let reason = match detail {
+        "Call-inline-budget" => NativeRejectionReason::ResourceLimit,
+        "Call-unresolved-callee"
+        | "Call-recursive-inline"
+        | "CallOnly"
+        | "CallOnly-unresolved-callee"
+        | "CallOnly-arity-mismatch"
+        | "CallOnly-recursive-tail" => NativeRejectionReason::UnsupportedShape,
+        _ => NativeRejectionReason::UnsupportedOpcode,
+    };
+    StaticEntryRejection {
+        phase: NativeRejectionPhase::Admission,
+        reason,
+        detail: detail.to_owned(),
+        source,
+        dependency_entry_label: None,
+    }
+}
+
+fn planning_rejection(
+    detail: impl Into<String>,
+    dependency_entry_label: Option<u32>,
+) -> StaticEntryRejection {
+    StaticEntryRejection {
+        phase: NativeRejectionPhase::Planning,
+        reason: NativeRejectionReason::UnsupportedShape,
+        detail: detail.into(),
+        source: None,
+        dependency_entry_label,
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 struct ArtifactModulePlanner<'a> {
     module: &'a DreamModule,
@@ -4380,6 +4726,7 @@ struct ArtifactModulePlanner<'a> {
     bif_table: &'a BifTable,
     definitions: BTreeMap<NativeFunctionIdentity, ArtifactDefinitionPlan>,
     rejected_entries: BTreeSet<u32>,
+    rejection_provenance: BTreeMap<u32, StaticEntryRejection>,
     visiting_entries: BTreeSet<u32>,
     catalog_identities: BTreeMap<u32, NativeFunctionIdentity>,
 }
@@ -4404,7 +4751,15 @@ impl ArtifactModulePlanner<'_> {
             .find(|function| function.entry.0 == entry_label)
             .cloned()
         else {
-            self.reject(entry_label);
+            self.reject(
+                entry_label,
+                planning_rejection(
+                    format!(
+                        "local entry label {entry_label} does not resolve to a source function"
+                    ),
+                    None,
+                ),
+            );
             return None;
         };
 
@@ -4435,14 +4790,8 @@ impl ArtifactModulePlanner<'_> {
     fn plan_ordinary(&mut self, function: &FunctionIr) {
         let (start, end) = function_instruction_range(self.module, function);
         let instrs = &self.module.instructions[start..end];
-        if instrs.iter().any(|instruction| {
-            matches!(
-                instruction,
-                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
-            ) && !is_static_append_call_ext(instruction)
-                && !is_never_returning_error_call(instruction)
-        }) {
-            self.reject(function.entry.0);
+        if let Some(rejection) = static_external_call_rejection(instrs, start) {
+            self.reject(function.entry.0, rejection);
             return;
         }
 
@@ -4480,8 +4829,8 @@ impl ArtifactModulePlanner<'_> {
                 self.bif_table,
             ) {
                 Ok(native) => native,
-                Err(_) => {
-                    self.reject(function.entry.0);
+                Err(detail) => {
+                    self.reject(function.entry.0, admission_rejection(detail, None));
                     return;
                 }
             };
@@ -4497,7 +4846,7 @@ impl ArtifactModulePlanner<'_> {
             let targets: HashSet<u32> = native.union(&tails).copied().collect();
             let mut stack = vec![(function.name.clone(), function.arity)];
             let mut budget = NativeLoweringPolicy::ARTIFACT.inline_budget;
-            if region_inlinable(
+            if let Err(detail) = region_inlinable(
                 self.module,
                 &label_map,
                 instrs,
@@ -4507,10 +4856,8 @@ impl ArtifactModulePlanner<'_> {
                 false,
                 false,
                 self.bif_table,
-            )
-            .is_err()
-            {
-                self.reject(function.entry.0);
+            ) {
+                self.reject(function.entry.0, admission_rejection(detail, None));
                 return;
             }
             local_labels = ordered_local_targets(instrs, &targets);
@@ -4519,7 +4866,13 @@ impl ArtifactModulePlanner<'_> {
         let mut local_contexts = Vec::with_capacity(local_labels.len());
         for callee in local_labels {
             let Some(identity) = self.plan_entry(callee) else {
-                self.reject(function.entry.0);
+                self.reject(
+                    function.entry.0,
+                    planning_rejection(
+                        format!("required local entry label {callee} was rejected"),
+                        Some(callee),
+                    ),
+                );
                 return;
             };
             local_contexts.push(identity);
@@ -4577,19 +4930,37 @@ impl ArtifactModulePlanner<'_> {
                 .find(|function| function.entry.0 == callout)
             else {
                 for &member in &member_labels {
-                    self.reject(member);
+                    self.reject(
+                        member,
+                        planning_rejection(
+                            format!("recursion call-out label {callout} does not resolve"),
+                            Some(callout),
+                        ),
+                    );
                 }
                 return;
             };
             if !self.recursion_callout_is_single_shot(callee) {
                 for &member in &member_labels {
-                    self.reject(member);
+                    self.reject(
+                        member,
+                        planning_rejection(
+                            format!("recursion call-out label {callout} is not single-shot"),
+                            Some(callout),
+                        ),
+                    );
                 }
                 return;
             }
             let Some(identity) = self.plan_entry(callout) else {
                 for &member in &member_labels {
-                    self.reject(member);
+                    self.reject(
+                        member,
+                        planning_rejection(
+                            format!("required recursion call-out label {callout} was rejected"),
+                            Some(callout),
+                        ),
+                    );
                 }
                 return;
             };
@@ -4761,8 +5132,11 @@ impl ArtifactModulePlanner<'_> {
         }
     }
 
-    fn reject(&mut self, entry_label: u32) {
+    fn reject(&mut self, entry_label: u32, rejection: StaticEntryRejection) {
         self.rejected_entries.insert(entry_label);
+        self.rejection_provenance
+            .entry(entry_label)
+            .or_insert(rejection);
         self.visiting_entries.remove(&entry_label);
     }
 
@@ -20474,6 +20848,169 @@ mod tests {
     }
 
     #[test]
+    fn offline_aot_projection_accounts_for_mixed_real_module_entries() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_shared_callout_literals", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+
+        let projection = project_static_module_aot(&module, &key, &bif_table)
+            .expect("mixed fixture must project");
+        assert_eq!(projection.module(), "jit_shared_callout_literals");
+        assert_eq!(projection.raw_beam(), key.beam());
+        assert_eq!(projection.artifact(), key.digest());
+        assert_eq!(projection.source_entries().len(), module.functions.len());
+        assert!(
+            projection
+                .source_entries()
+                .windows(2)
+                .all(|pair| pair[0].entry_label() < pair[1].entry_label())
+        );
+        assert!(
+            projection
+                .source_entries()
+                .iter()
+                .all(|entry| match entry.admission() {
+                    StaticSourceEntryAdmission::Admitted(identity) => {
+                        identity.entry_label() == entry.entry_label()
+                    }
+                    StaticSourceEntryAdmission::Rejected(_) => true,
+                })
+        );
+        assert!(projection.object_identity().is_some());
+        assert!(
+            projection
+                .source_entries()
+                .iter()
+                .any(|entry| matches!(entry.admission(), StaticSourceEntryAdmission::Admitted(_)))
+        );
+        assert!(
+            projection
+                .source_entries()
+                .iter()
+                .any(|entry| matches!(entry.admission(), StaticSourceEntryAdmission::Rejected(_)))
+        );
+
+        let mut projected_rejections = projection
+            .source_entries()
+            .iter()
+            .filter_map(|entry| match entry.admission() {
+                StaticSourceEntryAdmission::Rejected(_) => Some(entry.entry_label()),
+                StaticSourceEntryAdmission::Admitted(_) => None,
+            })
+            .collect::<Vec<_>>();
+        projected_rejections.sort_unstable();
+        let artifact = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect("mixed fixture artifact emission")
+            .expect("mixed fixture has admitted definitions");
+        assert_eq!(projected_rejections, artifact.manifest().rejected_entries());
+    }
+
+    #[test]
+    fn offline_aot_projection_retains_exact_external_rejection_provenance() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("subsys_counters", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let function = module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
+            .expect("subsys_counters contains add_loop/2");
+        let (start, end) = function_instruction_range(&module, function);
+        let expected_offset = module.instructions[start..end]
+            .iter()
+            .enumerate()
+            .find_map(|(index, instruction)| match instruction {
+                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
+                    if dest.module.atom().as_str() == "counters"
+                        && dest.function.atom().as_str() == "add"
+                        && dest.arity == 3 =>
+                {
+                    Some(start + index)
+                }
+                _ => None,
+            })
+            .expect("add_loop/2 calls counters:add/3");
+
+        let projection = project_static_module_aot(&module, &key, &bif_table)
+            .expect("counter fixture must project");
+        let entry = projection
+            .source_entries()
+            .iter()
+            .find(|entry| entry.function() == "add_loop" && entry.arity() == 2)
+            .expect("projection accounts for add_loop/2");
+        let StaticSourceEntryAdmission::Rejected(rejection) = entry.admission() else {
+            panic!("add_loop/2 must remain bytecode-only");
+        };
+        assert_eq!(rejection.phase(), NativeRejectionPhase::Admission);
+        assert_eq!(rejection.reason(), NativeRejectionReason::UnsupportedOpcode);
+        assert_eq!(
+            rejection.detail(),
+            "external call to counters:add/3 is outside static artifact admission"
+        );
+        assert_eq!(
+            rejection.source(),
+            Some(NativeSourceLocation::BeamInstruction {
+                offset: expected_offset as u64,
+            })
+        );
+        assert_eq!(rejection.dependency_entry_label(), None);
+    }
+
+    #[test]
+    fn offline_aot_projection_reports_recursive_object_shape_deterministically() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("rec_mutual", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+
+        let first = project_static_module_aot(&module, &key, &bif_table)
+            .expect("recursive fixture must project");
+        let second = project_static_module_aot(&module, &key, &bif_table)
+            .expect("repeated recursive projection must succeed");
+        assert_eq!(first, second);
+        assert!(first.object_identity().is_some());
+        assert!(!first.definitions().is_empty());
+        let bodies = first
+            .definitions()
+            .iter()
+            .filter_map(|definition| {
+                assert!(definition.code_size() > 0);
+                assert!(definition.materials().is_empty());
+                match definition.identity().role() {
+                    NativeFunctionRole::FusedBody => {
+                        assert_eq!(definition.catalog_ordinal(), None);
+                        assert!(definition.local_contexts().is_empty());
+                        Some(definition.identity())
+                    }
+                    NativeFunctionRole::FusedEntry => {
+                        assert!(definition.catalog_ordinal().is_some());
+                        assert_eq!(definition.local_contexts().len(), 1);
+                        None
+                    }
+                    role => panic!("unexpected rec_mutual definition role {role:?}"),
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(!bodies.is_empty());
+        let entry_count = first
+            .definitions()
+            .len()
+            .checked_sub(bodies.len())
+            .expect("fused bodies are a definition subset");
+        assert_eq!(first.relocations().len(), entry_count);
+        for relocation in first.relocations() {
+            let source = first
+                .definitions()
+                .iter()
+                .find(|definition| definition.identity() == relocation.source())
+                .expect("every relocation source is projected");
+            assert_eq!(source.identity().role(), NativeFunctionRole::FusedEntry);
+            assert_eq!(source.local_contexts(), [relocation.target()]);
+            assert!(bodies.contains(&relocation.target()));
+            assert!(relocation.offset() < source.code_size());
+        }
+    }
+
+    #[test]
     fn real_select_cases_are_embedded_and_manifested_deterministically() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("select_arity_test", &bif_table);
@@ -20870,6 +21407,10 @@ mod tests {
         );
 
         assert!(plan.rejected_entries.contains(&2));
+        let rejection = &plan.rejection_provenance[&2];
+        assert_eq!(rejection.phase(), NativeRejectionPhase::Planning);
+        assert_eq!(rejection.reason(), NativeRejectionReason::UnsupportedShape);
+        assert_eq!(rejection.dependency_entry_label(), Some(4));
         assert!(
             !plan
                 .definitions

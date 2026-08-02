@@ -68,6 +68,8 @@
 //! - [`DispatchTable`] resolves cross-module calls through versioned slots.
 //! - [`emit_static_module_artifact`] produces the exact object and manifest
 //!   pair consumed by generated-project assembly.
+//! - [`project_static_module_aot`] exposes value-only admission and generated
+//!   object shape for maintainer analysis without publication capability.
 //! - [`NativeDiagnosticBatch`] and the observed compiler/artifact entry points
 //!   collect one exact opt-in native diagnostic without changing normal
 //!   compilation.
@@ -111,11 +113,13 @@ pub use artifact_material::{
 pub use compiler::dynamic_entry_native_completions;
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
-    NativeDiagnosticBatch, StaticArtifactEmissionError, StaticModuleArtifact,
-    emit_static_module_artifact, emit_static_module_artifact_with_diagnostics,
-    ext_caller_lowerings, jit_cache_insertions, lattice_activations, recursive_scc_lowerings,
-    run_or_interpret, static_artifact_key, static_bif_callext_lowerings,
-    static_entry_native_attempts, static_entry_native_completions, static_entry_native_resumes,
+    NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
+    StaticEntryRejection, StaticModuleAotProjection, StaticModuleArtifact,
+    StaticSourceEntryAdmission, StaticSourceEntryProjection, emit_static_module_artifact,
+    emit_static_module_artifact_with_diagnostics, ext_caller_lowerings, jit_cache_insertions,
+    lattice_activations, project_static_module_aot, recursive_scc_lowerings, run_or_interpret,
+    static_artifact_key, static_bif_callext_lowerings, static_entry_native_attempts,
+    static_entry_native_completions, static_entry_native_resumes,
 };
 #[cfg(feature = "unsafe-jit")]
 pub use compiler::{CraneliftLeafJit, execute_jit, leaf_jit_factory};

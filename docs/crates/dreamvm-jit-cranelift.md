@@ -394,6 +394,19 @@ definition in the complete graph. Its consumer projection also retains the
 planner's rejected-entry inventory so bytecode-only fallback remains explicit
 in the manifest.
 
+The planner separately retains typed diagnostic provenance for every rejected
+source entry: compiler phase, stable reason family, detail, the nearest known
+BEAM offset, and the rejected local dependency label when one caused the
+failure. That provenance remains outside manifest encoding and the runtime
+registration ABI, whose fallback contract continues to contain labels only.
+`project_static_module_aot` is a maintainer and test seam over this
+boundary. It accounts for every source function exactly once as admitted or
+rejected and returns final inspected definition sizes, roles, material and
+local-context inventories, and relocations. Construction can transiently emit
+an object so those values describe final code, but the projection drops object
+bytes and exposes no descriptor, registration, executable pointer, runtime
+binding, or publication capability.
+
 ### Opt-in native diagnostics
 
 Native diagnostic capture is compile-scoped and caller-owned. A
