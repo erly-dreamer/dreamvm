@@ -1809,8 +1809,8 @@ impl Term {
         }
     }
 
-    /// Mutably borrow the inner [`BinaryMatchContext`] iff this term is one AND
-    /// its boxed payload is *uniquely* owned (outer-box strong count == 1).
+    /// Mutably borrow the inner [`BinaryMatchContext`] if this term is one and
+    /// its boxed payload is uniquely owned.
     ///
     /// This is the safety gate for advancing a match context IN PLACE across a
     /// `bs_match` command list instead of cloning it and re-boxing the advanced
@@ -1823,21 +1823,16 @@ impl Term {
     /// path is a pure allocation-elision fast path taken only when uniqueness
     /// is proven.
     ///
+    /// The projection preserves the outer allocation and does not use generic
+    /// [`Self::view_mut`], whose arena behavior intentionally copy-isolates a
+    /// shared term. Arena uniqueness includes both strong and weak ownership.
     /// Only `bit_pos` is ever mutated through this borrow (`base`/`bit_len` are
     /// invariant across a match), so a caller that saves `bit_pos` before the
     /// command list and restores it on a mismatch reproduces BEAM's
     /// commit-nothing-on-failure contract exactly, with no clone or re-box.
     #[inline]
     pub fn match_context_mut_unique(&mut self) -> Option<&mut BinaryMatchContext> {
-        // A non-boxed / non-match-context word never enters the in-place path.
-        // (The immutable borrow ends at the `;`, freeing `self` for the checks
-        // below.)
-        self.as_match_context()?;
-        // Exclusivity is the `&mut`-projection precondition under the flip.
-        if crate::tagged::boxed_strong_count(self.raw_word()) != 1 {
-            return None;
-        }
-        self.as_match_context_mut()
+        crate::tagged::match_context_mut_unique(self)
     }
 
     /// Borrow the inner bytes if this term is a binary.

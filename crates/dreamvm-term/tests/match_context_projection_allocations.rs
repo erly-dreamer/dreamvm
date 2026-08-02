@@ -64,20 +64,8 @@ fn assert_projection_semantics(measurement: &ProjectionMeasurement) {
     assert_eq!(measurement.stats.reallocations, 0);
 }
 
-#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[test]
-fn arena_unique_projection_reboxes_the_outer_match_context() {
-    let measurement = measure_unique_projection();
-
-    assert_projection_semantics(&measurement);
-    assert_ne!(measurement.before_payload, measurement.after_payload);
-    assert_eq!(measurement.stats.allocations, 1);
-    assert_eq!(measurement.stats.deallocations, 1);
-}
-
-#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
-#[test]
-fn independently_owned_unique_projection_keeps_the_outer_match_context() {
+fn unique_projection_preserves_the_outer_match_context() {
     let measurement = measure_unique_projection();
 
     assert_projection_semantics(&measurement);

@@ -702,6 +702,82 @@ pub(crate) unsafe fn boxed_mut<'a>(w: u64) -> &'a mut Boxed {
     unsafe { &mut *boxed_ptr(w) }
 }
 
+/// Project a uniquely owned match-context payload without changing its box.
+///
+/// The arena representation permits word-copy sharing, so an `&mut Term` is
+/// not by itself proof that the referenced allocation is unique. Rebuilding
+/// the erased owner and asking `Rc` or `Arc` for a mutable reference proves
+/// that there are no sibling strong owners and no weak owners before exposing
+/// the payload.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) fn match_context_mut_unique(term: &mut Term) -> Option<&mut BinaryMatchContext> {
+    let word = term.raw_word();
+    if classify(word) != Tag::Boxed {
+        return None;
+    }
+
+    let context = if boxed_is_atomic(word) {
+        // SAFETY: classification above proves that `word` is the live boxed
+        // allocation owned by `term`. The atomic flag identifies the `Arc`
+        // allocation path, and `boxed_ptr` recovers the exact pointer passed
+        // through `Arc::into_raw`. `ManuallyDrop` keeps this reconstructed
+        // handle from consuming the strong owner still represented by `term`.
+        let mut owner = std::mem::ManuallyDrop::new(unsafe {
+            std::sync::Arc::from_raw(boxed_ptr(word) as *const Boxed)
+        });
+        let boxed = std::sync::Arc::get_mut(&mut owner)?;
+        match boxed {
+            Boxed::MatchContext(context) => std::ptr::from_mut(context),
+            _ => return None,
+        }
+    } else {
+        // SAFETY: classification above proves that `word` is the live boxed
+        // allocation owned by `term`. Absence of the atomic flag identifies
+        // the `Rc` allocation path, and `boxed_ptr` recovers the exact pointer
+        // passed through `Rc::into_raw`. `ManuallyDrop` preserves the strong
+        // owner encoded in `term` when this temporary handle leaves scope.
+        let mut owner = std::mem::ManuallyDrop::new(unsafe {
+            std::rc::Rc::from_raw(boxed_ptr(word) as *const Boxed)
+        });
+        let boxed = std::rc::Rc::get_mut(&mut owner)?;
+        match boxed {
+            Boxed::MatchContext(context) => std::ptr::from_mut(context),
+            _ => return None,
+        }
+    };
+
+    // SAFETY: `Rc::get_mut` and `Arc::get_mut` succeed only when this strong
+    // owner is unique and no weak owners exist. The exact variant match proves
+    // that `context` addresses a `BinaryMatchContext` within that allocation.
+    // Neither branch moves the allocation or changes `term`, so it remains
+    // live for the returned borrow. The caller's exclusive `&mut Term` borrow
+    // prevents replacing or dropping the owner for that lifetime.
+    Some(unsafe { &mut *context })
+}
+
+/// Box-owned projection of a match-context payload.
+///
+/// In this representation every boxed term has one independent `Box` owner,
+/// and cloning a term deep-copies the allocation. The caller's `&mut Term`
+/// therefore supplies the uniqueness proof directly.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+#[inline]
+pub(crate) fn match_context_mut_unique(term: &mut Term) -> Option<&mut BinaryMatchContext> {
+    let word = term.raw_word();
+    if classify(word) != Tag::Boxed {
+        return None;
+    }
+
+    // SAFETY: classification proves a live boxed word, the Box representation
+    // has exactly one owner, and `term` is exclusively borrowed. Matching the
+    // exact variant ties the returned payload borrow to that owner.
+    match unsafe { boxed_mut(word) } {
+        Boxed::MatchContext(context) => Some(context),
+        _ => None,
+    }
+}
+
 /// Borrow a cons cell from a live word.
 ///
 /// # Safety
@@ -2068,6 +2144,173 @@ mod tests {
 
     fn test_atom(name: &str) -> crate::AtomIndex {
         crate::AtomIndex::pack(name.parse().expect("valid atom"), 0, 0)
+    }
+
+    fn test_match_context() -> Term {
+        Term::match_context(BinaryMatchContext::from_bytes(Arc::from([
+            0x01, 0x02, 0x03, 0x04,
+        ])))
+    }
+
+    fn match_context_payload_addr(term: &Term) -> usize {
+        std::ptr::from_ref(
+            term.as_match_context()
+                .expect("term remains a match context"),
+        )
+        .addr()
+    }
+
+    #[test]
+    fn match_context_unique_projection_preserves_word_and_payload() {
+        let mut term = test_match_context();
+        let word = term.raw_word();
+        let payload = match_context_payload_addr(&term);
+
+        {
+            let context = term
+                .match_context_mut_unique()
+                .expect("fresh match context is uniquely owned");
+            assert_eq!(std::ptr::from_ref(&*context).addr(), payload);
+            context.set_bit_pos(16).expect("position is within input");
+        }
+
+        assert_eq!(term.raw_word(), word);
+        assert_eq!(match_context_payload_addr(&term), payload);
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 16);
+    }
+
+    #[test]
+    fn match_context_unique_projection_rejects_other_tags_and_variants() {
+        let mut immediate = Term::int(1);
+        let immediate_word = immediate.raw_word();
+        assert!(immediate.match_context_mut_unique().is_none());
+        assert_eq!(immediate.raw_word(), immediate_word);
+
+        let mut tuple = Term::tuple(vec![Term::int(1)]);
+        let tuple_word = tuple.raw_word();
+        assert!(tuple.match_context_mut_unique().is_none());
+        assert_eq!(tuple.raw_word(), tuple_word);
+    }
+
+    #[test]
+    fn match_context_unique_projection_leaves_generic_copy_isolation_unchanged() {
+        let source = test_match_context();
+        let mut updated = source.clone();
+
+        updated
+            .as_match_context_mut()
+            .expect("clone remains a match context")
+            .set_bit_pos(32)
+            .expect("position is within input");
+
+        assert_eq!(source.as_match_context().unwrap().bit_pos(), 0);
+        assert_eq!(updated.as_match_context().unwrap().bit_pos(), 32);
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn match_context_unique_projection_requires_unique_rc_ownership() {
+        let mut term = test_match_context();
+        assert!(!boxed_is_atomic(term.raw_word()));
+        let word = term.raw_word();
+        let payload = match_context_payload_addr(&term);
+        let sibling = term.clone();
+
+        assert!(term.match_context_mut_unique().is_none());
+        assert_eq!(term.raw_word(), word);
+        assert_eq!(sibling.raw_word(), word);
+        assert_eq!(match_context_payload_addr(&term), payload);
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 0);
+        assert_eq!(sibling.as_match_context().unwrap().bit_pos(), 0);
+
+        drop(sibling);
+        term.match_context_mut_unique()
+            .expect("dropping the sibling restores unique ownership")
+            .set_bit_pos(8)
+            .expect("position is within input");
+        assert_eq!(term.raw_word(), word);
+        assert_eq!(match_context_payload_addr(&term), payload);
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 8);
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn match_context_unique_projection_requires_unique_arc_ownership() {
+        let mut term = with_shared_boxes(test_match_context);
+        assert!(boxed_is_atomic(term.raw_word()));
+        let word = term.raw_word();
+        let payload = match_context_payload_addr(&term);
+        let sibling = term.clone();
+
+        assert!(term.match_context_mut_unique().is_none());
+        assert_eq!(term.raw_word(), word);
+        assert_eq!(sibling.raw_word(), word);
+        assert_eq!(match_context_payload_addr(&term), payload);
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 0);
+        assert_eq!(sibling.as_match_context().unwrap().bit_pos(), 0);
+
+        drop(sibling);
+        term.match_context_mut_unique()
+            .expect("dropping the sibling restores unique ownership")
+            .set_bit_pos(8)
+            .expect("position is within input");
+        assert_eq!(term.raw_word(), word);
+        assert_eq!(match_context_payload_addr(&term), payload);
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 8);
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn match_context_unique_projection_rejects_an_rc_weak_owner() {
+        let mut term = test_match_context();
+        let word = term.raw_word();
+        assert!(!boxed_is_atomic(word));
+        // SAFETY: `word` names the live `Rc<Boxed>` allocation owned by
+        // `term`. The temporary reconstructed handle is not dropped, so it
+        // leaves that strong ownership encoded in `term` unchanged.
+        let owner = std::mem::ManuallyDrop::new(unsafe {
+            std::rc::Rc::from_raw(boxed_ptr(word) as *const Boxed)
+        });
+        let weak = std::rc::Rc::downgrade(&owner);
+
+        assert!(term.match_context_mut_unique().is_none());
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 0);
+        drop(weak);
+        // Consume the wrapper without decrementing the strong token that the
+        // raw term word continues to own.
+        std::mem::forget(std::mem::ManuallyDrop::into_inner(owner));
+        term.match_context_mut_unique()
+            .expect("dropping the weak owner restores exclusive ownership")
+            .set_bit_pos(8)
+            .expect("position is within input");
+        assert_eq!(term.raw_word(), word);
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn match_context_unique_projection_rejects_an_arc_weak_owner() {
+        let mut term = with_shared_boxes(test_match_context);
+        let word = term.raw_word();
+        assert!(boxed_is_atomic(word));
+        // SAFETY: `word` names the live `Arc<Boxed>` allocation owned by
+        // `term`. The temporary reconstructed handle is not dropped, so it
+        // leaves that strong ownership encoded in `term` unchanged.
+        let owner = std::mem::ManuallyDrop::new(unsafe {
+            std::sync::Arc::from_raw(boxed_ptr(word) as *const Boxed)
+        });
+        let weak = std::sync::Arc::downgrade(&owner);
+
+        assert!(term.match_context_mut_unique().is_none());
+        assert_eq!(term.as_match_context().unwrap().bit_pos(), 0);
+        drop(weak);
+        // Consume the wrapper without decrementing the strong token that the
+        // raw term word continues to own.
+        std::mem::forget(std::mem::ManuallyDrop::into_inner(owner));
+        term.match_context_mut_unique()
+            .expect("dropping the weak owner restores exclusive ownership")
+            .set_bit_pos(8)
+            .expect("position is within input");
+        assert_eq!(term.raw_word(), word);
     }
 
     fn wrapping_fun(value: Term) -> Term {
