@@ -23,6 +23,55 @@ keep the standard-OTP-success/DREAM-failure count at zero. Coverage includes
 runtime behavior and the per-surface keys listed in
 [the OTP bump procedure](otp-bump-procedure.md), not only exported BIF names.
 
+## UNVERIFIED WORK ON MAIN -- read before trusting a green run
+
+A session ended at its token budget with work merged but not verified. No
+preflight has been run on this shape, in either repo. Treat the following as
+suspect until each line is closed.
+
+- **The pg nextest quarantine was DELETED without confirming the tests
+  pass.** `.config/nextest.toml` no longer holds out the six pg entries
+  (three `dreamvm-bif-pg` tests, the whole `dreamvm-host-runtime` `tests::`
+  module, `two_dream_nodes_converge_pg_membership_over_the_wire`,
+  `dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges`).
+  A default `cargo nextest run` therefore runs all six. The first four were
+  measured clean (five consecutive quarantine-bypassed runs at 482 passing,
+  then three at 483). The two cross-node ones were **failing** when last
+  measured and their fix is the unverified draft below. Expect red.
+
+- **The cross-node harness drain is an UNVERIFIED draft** (commit subject
+  `wip(dreamvm-node): UNVERIFIED draft of the pg cross-node harness drain`).
+  Diagnosis is solid and independently confirmed: retiring the `PgOutbound`
+  capture leg moved scope protocol traffic into the scheduler's
+  `pending_dist_sends`, which the real drive loop drains
+  (`driver.rs::flush_pending_dist_sends`, `runtime.rs`) but the hand-rolled
+  harness pumps in `dynamic_member.rs` and `pg_cross_node_convergence.rs`
+  never did. The draft gives them that leg. It was never run, gated, or
+  repeated. If it does not work, the quarantine deletion above must be
+  reverted **or** the tests actually fixed -- the quarantine block's own exit
+  condition says a still-failing test after the substrate move is a NEW bug
+  and must not be re-quarantined.
+
+  Before trusting it, confirm the drain reuses the production
+  `DistSendTarget` routing rather than a second copy in test code; a
+  hand-rolled match there will drift from the real wire shape.
+
+- **`cargo check --workspace --all-targets` passes in both repos.** That is
+  the only thing verified about this shape. Nothing was test-run.
+
+- **`PgOutbound`'s retirement is half-done, deliberately and visibly.** The
+  pg substrate move stopped feeding it: `handle.rs::spawn_in_domain` creates
+  the channel and immediately `drop(outbound_tx)`s it, with a comment saying
+  why (a scope's sends now enter the scheduler's own distribution queue, so
+  re-emitting them through the coordinator would put every protocol term on
+  the wire twice). The type, the `PgOutboundEvents` receiver, and the
+  coordinator's `flush_pg_outbound` drain all still exist and run against a
+  permanently empty channel, and `Node::install_pg_host` still makes callers
+  pass one. Finish the retirement: delete the type, the receiver, the drain,
+  and the parameter. This is verified-but-incomplete, not suspect.
+
+Everything else below is ordinary queued work.
+
 ## Current v0.8 priorities
 
 v0.8 finishes Rust and BEAM interoperability, correctness at runtime
@@ -1250,43 +1299,30 @@ parallel with anything.
   trace has a hole rather than an obvious break, so this needs a
   differential against a live peer, not a unit assertion.
 
-- **`erly-erldist` spawn-option codec gaps (left by the shipped
-  `DOP_SPAWN_REQUEST` options item).** The dreamvm half landed on
-  2026-08-02: the sender forwards unintercepted options verbatim and
-  `badopt`s a malformed `{reply,_}` / `{link,_}` / `{monitor,_}`, and the
-  receiver validates the closed accepted set and answers `badopt` with a
-  zero flag word without touching the connection
-  (`ProcessTable::parse_dist_spawn_opts`, `DistSpawnOutcome::BadOpt`).
-  Three things in that item are NOT fixed, because all three live in
-  `erly-erldist/src/connection.rs` and the dreamvm side cannot reach
-  them. Each is a `DistError` out of `decode_spawn_opts` /
-  `decode_one_spawn_opt`, which fails the whole control-message decode
-  and so is connection-affecting where OTP replies `badopt` and keeps
-  talking:
+- **Spawn-option `badopt` is now reachable but unproven end to end.** The
+  `erly-erldist` codec gaps this entry used to describe are FIXED (erly:
+  "stop rejecting spawn Opts shapes OTP accepts"). An improper or non-list
+  `Opts`, a map-valued `{max_heap_size,_}` and a non-atom `{priority,_}` no
+  longer fail the control-message decode, and `SpawnOption::GroupLeader` --
+  an option OTP does not have -- is gone. dreamvm consumes the new
+  `SpawnOptList` and routes the improper case to `badopt` via
+  `parse_dist_spawn_opts`.
 
-  - an **improper `Opts` list** returns `BadFraming` ("SpawnRequest Opts
-    must be a proper list (improper tail)"). OTP's receiver treats it as
-    `badopt` -- `erts_parse_spawn_opts` returns `1` and `dist.c` folds
-    every non-zero return into `am_badopt`; its `if (opts_error > 1) goto
-    invalid_message` guard is dead code. The dreamvm-side grammar already
-    answers `badopt` for an improper list, but the decoder rejects the
-    frame before it can run.
-  - `{max_heap_size, #{size => N}}` -- a **valid** OTP option -- draws
-    `BadFraming` from `extract_u64`, because the decoder models the value
-    as a `u64` and never as a map. Same for a non-atom `{priority, V}`
-    (`IdentityKindMismatch` from `extract_atom`). Both are shapes a real
-    OTP peer can send.
-  - `SpawnOption::GroupLeader(Pid)` models a `{group_leader, _}` spawn
-    option that **does not exist** in OTP, so anything encoding one would
-    draw a `badopt` from a real peer. Dormant (dreamvm never encodes
-    one), but it is a wrong model of the protocol in a shared crate.
+  What is missing is proof. Before the pair landed, dreamvm's improper-list
+  `badopt` grammar was unreachable, so no test has ever driven a real
+  improper `Opts` across the wire and seen the reply. Add one to
+  `dream_dist_spawn_opts_diff.rs` (both the improper-tail and the non-list
+  shapes, asserting the peer stays in `nodes()` afterwards). Until then the
+  path is only unit-tested against a hand-built term.
 
-  The fix is one erly change: make `decode_one_spawn_opt` fall back to
-  `SpawnOption::Other(term)` for every shape it does not model instead of
-  erroring, let `decode_spawn_opts` carry an improper tail through to the
-  consumer, and drop `GroupLeader`. Needs its own review and a version
-  bump before dreamvm can consume it; until then the dreamvm-side
-  `badopt` grammar is unreachable for exactly those inputs.
+- **erly's node does not auto-reply `badopt` to a bad spawn request.** The
+  improper tail now reaches `SpawnOpts::improper_tail` instead of killing
+  the connection, but `erly-node-blocking` / `erly-node-tokio` still surface
+  `NodeEvent::SpawnRequest` to the host rather than refusing it themselves.
+  OTP answers `spawn_reply` with `badopt` and never surfaces the request at
+  all. Strictly better than the old connection death, so a parity gap rather
+  than a regression. Needs its own design and tests in BOTH node crates,
+  which is why it was not folded into the codec commit.
 
 - **`set_net_ticktime`.** The native `net_kernel` host answers
   `get_net_ticktime` and has no setter, and a node-side setter alone
