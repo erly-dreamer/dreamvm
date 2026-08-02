@@ -32,9 +32,9 @@
 //! own `max`-based algorithm.
 //!
 //! Scope note: this pins `uniform_s/1,2` -- the seeded-sequence contract the
-//! parity register names. `uniform_real_s`/`normal_s` on the `max`-based
-//! algorithms (`exs64`, `exsplus`, `exs1024`) carry a separate, pre-existing
-//! refill-path divergence from OTP and are deliberately NOT asserted here.
+//! parity register names. A separate committed real-BEAM differential pins
+//! exact `uniform_real_s` refill and `normal_s` semantics for the max-based
+//! algorithms (`exs64`, `exsplus`, `exs1024`).
 //!
 //! Skips when the mise-pinned OTP 29.0.1 is not installed (CI without
 //! `mise install`).

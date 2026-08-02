@@ -1246,10 +1246,11 @@ fn exrop_jump(words: [u64; 2]) -> [u64; 2] {
 // uniform_real -- shared between bits-based and max-based algorithms
 // ---------------------------------------------------------------------------
 //
-// OTP source: `uniform_real_s/1` (~1375). Generates a 56-bit number from the
-// high bits of one or more generator words, then normalises to a float in
-// `(0.0, 1.0]` with full 53-bit mantissa precision. `next58` yields the raw
-// 58-bit word; for max-based algorithms `Bits` is the generator's bit width.
+// OTP source: `uniform_real_s/1` (~1375). Generates a 56-bit number from one
+// or more generator words, then normalises to a float in `(0.0, 1.0]` with
+// full 53-bit mantissa precision. Bits-based handlers use the high 56 bits;
+// legacy max-based handlers mask to the low 56 bits before entering this
+// shared implementation.
 
 /// `uniform_real` over a generator step closure.
 ///
@@ -1257,102 +1258,120 @@ fn exrop_jump(words: [u64; 2]) -> [u64; 2] {
 /// `&mut dyn FnMut` so the rare "need more bits" restart does not recurse
 /// through monomorphisation (which would blow the type recursion limit).
 fn uniform_real_generic(bits: u32, mut next: impl FnMut() -> u64) -> f64 {
-    uniform_real_dyn(bits, &mut next)
+    uniform_real_dyn(bits, false, &mut next)
 }
 
-fn uniform_real_dyn(bits: u32, next: &mut dyn FnMut() -> u64) -> f64 {
-    let v1 = next();
-    let m1 = v1 >> (bits - 56);
-    if m1 >= (1u64 << 55) {
-        (m1 >> 3) as f64 * 2.0f64.powi(-53)
-    } else if m1 >= (1u64 << 54) {
-        (m1 >> 2) as f64 * 2.0f64.powi(-54)
-    } else if m1 >= (1u64 << 53) {
-        (m1 >> 1) as f64 * 2.0f64.powi(-55)
-    } else if m1 >= (1u64 << 52) {
-        m1 as f64 * 2.0f64.powi(-56)
-    } else {
-        // Need more bits: descend with M0 = m1, BitNo = -56.
+fn uniform_real_max(mut next: impl FnMut() -> u64) -> f64 {
+    uniform_real_dyn(56, true, &mut next)
+}
+
+fn uniform_real_dyn(bits: u32, max_based: bool, next: &mut dyn FnMut() -> u64) -> f64 {
+    loop {
+        let v1 = next();
+        let m1 = if max_based {
+            v1 & ((1u64 << 56) - 1)
+        } else {
+            v1 >> (bits - 56)
+        };
+        if m1 >= (1u64 << 55) {
+            return (m1 >> 3) as f64 * 2.0f64.powi(-53);
+        } else if m1 >= (1u64 << 54) {
+            return (m1 >> 2) as f64 * 2.0f64.powi(-54);
+        } else if m1 >= (1u64 << 53) {
+            return (m1 >> 1) as f64 * 2.0f64.powi(-55);
+        } else if m1 >= (1u64 << 52) {
+            return m1 as f64 * 2.0f64.powi(-56);
+        }
+
+        // OTP passes this immediate second max-handler word unmasked. Later
+        // recursive refills use the max-handler helper, which masks to 56
+        // bits before returning to the shared loop.
         let v2 = next();
-        uniform_real_loop(bits, m1, -56, v2, next)
+        if let Some(value) = uniform_real_loop(bits, max_based, m1, -56, v2, next) {
+            return value;
+        }
+        // The underflow endgame restarts from a fresh initial word.
     }
 }
 
-/// The descending `uniform_real_s/7` loop. Returns the float.
+/// The descending `uniform_real_s/7` loop.
+///
+/// `None` requests OTP's theoretical underflow restart from a fresh word.
 fn uniform_real_loop(
     bits: u32,
+    max_based: bool,
     mut m0: u64,
     mut bit_no: i32,
     mut v1: u64,
     next: &mut dyn FnMut() -> u64,
-) -> f64 {
+) -> Option<f64> {
     loop {
         // Theoretical bottom-out at 19*56 = -1064.
         if bit_no == -1064 {
             let b0 = 53 - bit_count(m0, 52);
             let val = ((m0 << b0) | (v1 >> (bits - b0))) as f64;
-            return val * 2.0f64.powi(-1064 - b0 as i32);
+            return Some(val * 2.0f64.powi(-1064 - b0 as i32));
         }
         if m0 >= (1u64 << 51) {
             let val = ((m0 << 1) | (v1 >> (bits - 1))) as f64;
-            return val * 2.0f64.powi(bit_no - 1);
+            return Some(val * 2.0f64.powi(bit_no - 1));
         } else if m0 >= (1u64 << 50) {
             let val = ((m0 << 2) | (v1 >> (bits - 2))) as f64;
-            return val * 2.0f64.powi(bit_no - 2);
+            return Some(val * 2.0f64.powi(bit_no - 2));
         } else if m0 >= (1u64 << 49) {
             let val = ((m0 << 3) | (v1 >> (bits - 3))) as f64;
-            return val * 2.0f64.powi(bit_no - 3);
+            return Some(val * 2.0f64.powi(bit_no - 3));
         } else if m0 == 0 {
             let m1 = v1 >> (bits - 56);
             if m1 >= (1u64 << 55) {
-                return (m1 >> 3) as f64 * 2.0f64.powi(bit_no - 53);
+                return Some((m1 >> 3) as f64 * 2.0f64.powi(bit_no - 53));
             } else if m1 >= (1u64 << 54) {
-                return (m1 >> 2) as f64 * 2.0f64.powi(bit_no - 54);
+                return Some((m1 >> 2) as f64 * 2.0f64.powi(bit_no - 54));
             } else if m1 >= (1u64 << 53) {
-                return (m1 >> 1) as f64 * 2.0f64.powi(bit_no - 55);
+                return Some((m1 >> 1) as f64 * 2.0f64.powi(bit_no - 55));
             } else if m1 >= (1u64 << 52) {
-                return m1 as f64 * 2.0f64.powi(bit_no - 56);
+                return Some(m1 as f64 * 2.0f64.powi(bit_no - 56));
             } else if bit_no == -1008 {
                 if m1 >= (1u64 << 42) {
                     // Get the last bits: one more word.
                     m0 = m1;
                     bit_no -= 56;
-                    v1 = next();
+                    v1 = next_refill_word(max_based, next);
                     continue;
                 } else {
                     // Would underflow -- start all over.
-                    return uniform_real_dyn(bits, next);
+                    return None;
                 }
             } else {
                 m0 = m1;
                 bit_no -= 56;
-                v1 = next();
+                v1 = next_refill_word(max_based, next);
                 continue;
             }
         } else {
             let b0 = 53 - bit_count(m0, 49);
             let val = ((m0 << b0) | (v1 >> (bits - b0))) as f64;
-            return val * 2.0f64.powi(bit_no - b0 as i32);
+            return Some(val * 2.0f64.powi(bit_no - b0 as i32));
         }
     }
 }
 
-/// `?BC(V, N)` -- OTP's leading-bit count helper: the position of the highest
-/// set bit, searched downward from N. Returns the bit index (0-based) such
-/// that `BIT(idx) =< V < BIT(idx+1)`, i.e. `floor(log2(V))`, clamped via N.
-fn bit_count(v: u64, n: u32) -> u32 {
-    // OTP ?BC(V,N) = if BIT(N) =< V -> N; true -> ?BC(V, N-1) end, with
-    // ?BC(_, -1) = 0 effectively. This is floor(log2(V)) capped at N.
-    let mut i = n;
-    loop {
-        if v >= (1u64 << i) {
-            return i;
-        }
-        if i == 0 {
-            return 0;
-        }
-        i -= 1;
+fn next_refill_word(max_based: bool, next: &mut dyn FnMut() -> u64) -> u64 {
+    let word = next();
+    if max_based {
+        word & ((1u64 << 56) - 1)
+    } else {
+        word
     }
+}
+
+/// `?BC(V, N)` -- OTP's leading-bit count helper.
+///
+/// Returns the one-based bit length (`floor(log2(V)) + 1`) capped at `N`, or
+/// zero for zero. OTP starts at `BIT(N - 1)` and returns `N`, so returning the
+/// zero-based highest-bit index would make the refill mantissa one bit short.
+fn bit_count(v: u64, n: u32) -> u32 {
+    (u64::BITS - v.leading_zeros()).min(n)
 }
 
 // ---------------------------------------------------------------------------
@@ -1863,8 +1882,7 @@ impl RandState {
     fn uniform_real(&mut self) -> f64 {
         let alg = self.alg();
         if alg.is_max_based() {
-            // The `max`-based arm masks to 56 bits of the raw word.
-            uniform_real_generic(56, || self.next_word() & ((1u64 << 56) - 1))
+            uniform_real_max(|| self.next_word())
         } else {
             let bits = alg.bits();
             uniform_real_generic(bits, || self.next_word())
@@ -2600,31 +2618,39 @@ pub fn bif_rand_jump_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, E
 //
 // ## Algorithm
 //
-// The Ziggurat method draws a sign bit and a 51-bit random integer `R` from
-// the PRNG output (high bits for 58-bit algorithms).
+// The Ziggurat method draws a sign marker and a 51-bit random integer `R` from
+// the PRNG output. Bits-based handlers use the high 52 bits; legacy max-based
+// handlers use bit 51 as the sign and the low 51 bits as `R`.
 // `Idx = R & 0xFF` (low 8 bits of `R`), `Ki = NORMAL_KIWI[Idx].0`.
 // Fast path (95%): if `R < Ki`, return `X = R * Wi` with sign applied.
 // Slow path: rejection sampling using `normal_fi` and `uniform_s`.
 //
-// `get_52` for a 58-bit algorithm (exsss, exrop, exsplus):
+// `get_52` for a 58-bit bits-based algorithm (exsss, exsp, exrop):
 //   `Sign = (Int >> (58 - 51 - 1)) & 1 = (Int >> 6) & 1`
 //   `R    = Int >> (58 - 51)       = Int >> 7`       (51 bits)
+//
+// `get_52` for max-based algorithms (exsplus, exs64, exs1024):
+//   `Sign = Int & (1 << 51)`
+//   `R    = Int & ((1 << 51) - 1)`                         (51 bits)
 
 #[allow(clippy::excessive_precision)]
 const NOR_R: f64 = 3.654_152_885_361_009_f64; // OTP: 3.6541528853610087963519472518
 const NOR_INV_R: f64 = 1.0_f64 / NOR_R;
 
-/// Extract (sign, r51, new_state) from a 58-bit algorithm's output.
+/// Extract `(sign_marker, r51)` from an algorithm word.
 ///
-/// Matches OTP's `get_52/1` for `#{bits := 58}` algorithms.
-/// Returns `(sign_bit, 51-bit_r, new_packed_state)`.
+/// Matches both OTP `get_52/1` handler clauses: high bits for `bits` handlers,
+/// bit 51 plus the low 51 bits for legacy `max` handlers.
 fn get_52(s: &mut RandState) -> (u64, u64) {
-    let bits = s.alg().bits();
+    let alg = s.alg();
     let raw = s.next_word();
-    // OTP get_52: Sign = (Int bsr (Bits-51-1)) band 1; R = Int bsr (Bits-51).
-    let sign = (raw >> (bits - 52)) & 1;
-    let r51 = raw >> (bits - 51); // top 51 bits
-    (sign, r51)
+    if alg.is_max_based() {
+        (raw & (1u64 << 51), raw & ((1u64 << 51) - 1))
+    } else {
+        let bits = alg.bits();
+        // OTP bits handler: Sign = BIT(Bits-52) band Int; R = Int bsr (Bits-51).
+        (raw & (1u64 << (bits - 52)), raw >> (bits - 51))
+    }
 }
 
 /// Normal Ziggurat slow path for `Idx == 0` (tail region).

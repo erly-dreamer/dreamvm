@@ -73,6 +73,9 @@ static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle
 // Public-MFA differential oracle for lists:min/max numeric representatives,
 // concat exception classes, and flatten/2 improper-tail preservation.
 static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
+// Public-MFA differential oracle for max-based rand handler bit extraction,
+// including uniform_real_s refill, normal_s/1,3, and raw-state advancement.
+static RAND_MAX_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/rand_max_parity.beam");
 // Two-live-VM CA-cache isolation probe. The public_key calls resolve to
 // DREAM's native leaves; the fixture supplies a normal bytecode entry point so
 // the regression runs through the scheduler's current-VM installation.
@@ -1842,6 +1845,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
+        "rand_max_parity" => RAND_MAX_PARITY_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
         "exc_sweep" => EXC_SWEEP_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
@@ -2671,6 +2675,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "r4_releases_lifecycle_driver",
         "raise_reraise_test",
         "ranch_acceptor_model_echo",
+        "rand_max_parity",
         "rand_pdict_drain",
         "rec_hold",
         "rec_mutual",
