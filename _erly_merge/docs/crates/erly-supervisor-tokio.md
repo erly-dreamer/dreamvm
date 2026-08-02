@@ -199,9 +199,11 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
 Everything the client's own surface hands a caller is nameable from this
 crate's root, including the types reachable one step further in, as a
 public field or variant payload of a type the client itself hands over.
-The forwarded set is not identical to the blocking sibling's: both
-forward the codec's typed shapes only, but the blocking sibling also
-forwards `SupervisorError`.
+The forwarded set matches the blocking sibling's shape: both forward the
+codec's typed shapes only, and neither forwards its encoders, parsers,
+term builders, `RpcEnvelope` or `SupervisorError`. The two lists still
+differ in membership, because each crate forwards the closure its own
+signatures reach.
 
 - The `erly-supervisor` codec typed shapes, including `TermDescription`,
   `ChildStart` (the argument of `ChildSpec`'s only constructor) and

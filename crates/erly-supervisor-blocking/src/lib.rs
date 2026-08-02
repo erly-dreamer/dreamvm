@@ -105,7 +105,8 @@ pub use error::SupervisorClientError;
 // API-stability commitment. The codec's `encode_*` / `parse_*` functions
 // and the `sup_local` / `sup_pid` term builders are not forwarded:
 // reaching for them means taking the `erly-supervisor` dependency
-// deliberately.
+// deliberately. Nor is `SupervisorError`: `SupervisorClientError` wraps
+// it through a private `From` impl and never hands one back.
 //
 // `ChildStart` is here because `ChildSpec::new(id, start)` is the only
 // constructor `ChildSpec` has: without it `start_child_typed` cannot be
@@ -113,8 +114,7 @@ pub use error::SupervisorClientError;
 pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpec,
     ChildSpecType, ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart,
-    RestartChildOk, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout,
-    TermDescription,
+    RestartChildOk, Shutdown, StartChildResult, SupervisorTimeout, TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.
