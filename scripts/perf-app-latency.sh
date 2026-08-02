@@ -13,8 +13,8 @@
 #   floor and a zero-error condition, GATED at +S1.
 #
 #   It reuses this script's older sibling wholesale for the boot machinery:
-#   the same release `dreamvm-cli daemon` (flip-ON) and the same mise-pinned OTP
-#   `erl`, the same compiled `dream_acceptance` Phoenix app, the same shared
+#   the same assembled Tokenboard daemon and the same mise-pinned OTP `erl`,
+#   the same compiled `dream_acceptance` Phoenix app, the same shared
 #   HTTPS sys.config + minted PKI, the same `+S N` matched-scheduler knob. The
 #   ONLY new pieces are: (1) it drives `ws-load-client --mode mixed` (the
 #   weighted basket) instead of per-mode runs, (2) it snapshots the in-VM
@@ -100,7 +100,7 @@
 #                probers (default applatencycookie). Both legs use the SAME cookie.
 #   PERF         if set AND `perf` exists, wrap the DREAM daemon in `perf record`;
 #                else a printed note ("this host has no perf").
-#   DREAM_BIN    release dreamvm-cli path (default: auto-built).
+#   DREAM_BIN    assembled Tokenboard executable path (default: auto-built).
 #   KEEP_TMP     if set, leave the temp dir for inspection.
 #
 # EXIT STATUS
@@ -173,7 +173,9 @@ ELIXIR_LIB="$HOME/.local/share/mise/installs/elixir/1.20.2-otp-29/lib"
 [ -d "$ELIXIR_LIB" ] || skip_green "Elixir lib dir missing: $ELIXIR_LIB"
 
 # ---------------------------------------------------------------------------
-# Build: release dreamvm-cli + the ws-load-client driver. (Same as the sibling.)
+# Build: assembled Tokenboard host + the ws-load-client driver. The Phoenix
+# application supervises Rust-native process types, so the stock executable is
+# not a valid host for this workload.
 # ---------------------------------------------------------------------------
 TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
@@ -182,17 +184,15 @@ TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/n
 if [ -n "${DREAM_BIN:-}" ]; then
   [ -x "$DREAM_BIN" ] || fail "DREAM_BIN not executable: $DREAM_BIN"
 else
-  # If a release binary already exists, prefer it (toolchain-bare-but-prebuilt
-  # boxes self-skip on the missing toolchain above; here we have a toolchain).
-  if [ -x "$TARGET_DIR/release/dreamvm" ]; then
-    DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  else
-    note "building release dreamvm-cli ..."
-    ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
-      || fail "release build of dreamvm-cli failed"
-    DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  fi
-  [ -x "$DREAM_BIN" ] || skip_green "release dreamvm-cli not present and not buildable"
+  note "building assembled Tokenboard host ..."
+  ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
+    || fail "release build of dreamvm-cli failed"
+  "$TARGET_DIR/release/dreamvm" build \
+    --manifest "$ROOT/acceptance/tokenboard.dream.build.toml" \
+    --locked --output "$TARGET_DIR/release/dreamvm-tokenboard" >&2 \
+    || fail "assembled Tokenboard build failed"
+  DREAM_BIN="$TARGET_DIR/release/dreamvm-tokenboard"
+  [ -x "$DREAM_BIN" ] || fail "assembled Tokenboard executable not found: $DREAM_BIN"
 fi
 
 if [ -x "$TARGET_DIR/release/ws-load-client" ]; then
@@ -517,7 +517,7 @@ echo "================================================================"
 echo " application-latency AGGREGATE application perf gate -- DREAM vs C BEAM"
 echo "================================================================"
 echo "  app     : dream_acceptance (real TLS WS + HTTP /api/work; mixed basket)"
-echo "  DREAM   : $DREAM_BIN (shipped flip-ON)"
+echo "  DREAM   : $DREAM_BIN (assembled Tokenboard host)"
 echo "  C BEAM  : mise OTP ${OTP_REL:-?} (29.0.1 pinned)"
 echo "  host    : $(uname -sm), $(nproc) CPUs"
 echo "  basket  : weights=$MIX_WEIGHTS seed=$MIX_SEED  (pingpong/fanout/presence/http gating; saturation=0, isolated diagnostic)"

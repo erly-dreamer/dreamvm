@@ -15,7 +15,7 @@
 #
 #   It boots the SAME compiled `dream_acceptance` Phoenix app (the acceptance
 #   suite's app, already proven byte-correct on both VMs) on:
-#     (a) DREAM   -- the shipped flip-ON release `dreamvm-cli daemon`.
+#     (a) DREAM   -- the assembled Tokenboard application host.
 #     (b) C BEAM  -- the mise-pinned OTP 29.0.1 `erl`, same ebins on the code
 #                    path, same HTTPS sys.config, `application:ensure_all_started`.
 #   then drives identical load against each via the `ws-load-client` binary and
@@ -82,7 +82,7 @@
 #                1. Set SCHEDULERS=32 for the fair full-parallelism gate, or
 #                SCHEDULERS=1 to isolate per-message dispatch cost (both
 #                single-threaded). The header below records the value used.
-#   DREAM_BIN    release dreamvm-cli path (default: auto-built).
+#   DREAM_BIN    assembled Tokenboard executable path (default: auto-built).
 #   KEEP_TMP     if set, leave the temp dir for inspection.
 #
 # EXIT STATUS
@@ -144,7 +144,9 @@ OTP_REL="$(mise exec -- erl -noshell -eval \
   'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null)"
 
 # ---------------------------------------------------------------------------
-# Build: release dreamvm-cli + the ws-load-client driver.
+# Build: assembled Tokenboard host + the ws-load-client driver. The Phoenix
+# application supervises Rust-native process types, so the stock executable is
+# not a valid host for this workload.
 # ---------------------------------------------------------------------------
 TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
@@ -152,10 +154,14 @@ TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/n
 if [ -n "${DREAM_BIN:-}" ]; then
   [ -x "$DREAM_BIN" ] || fail "DREAM_BIN not executable: $DREAM_BIN"
 else
-  note "building release dreamvm-cli..."
+  note "building assembled Tokenboard host..."
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 || fail "release build of dreamvm-cli failed"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+  "$TARGET_DIR/release/dreamvm" build \
+    --manifest "$ROOT/acceptance/tokenboard.dream.build.toml" \
+    --locked --output "$TARGET_DIR/release/dreamvm-tokenboard" >&2 \
+    || fail "assembled Tokenboard build failed"
+  DREAM_BIN="$TARGET_DIR/release/dreamvm-tokenboard"
+  [ -x "$DREAM_BIN" ] || fail "assembled Tokenboard executable not found: $DREAM_BIN"
 fi
 
 note "building release ws-load-client..."
@@ -393,7 +399,7 @@ kill -TERM "$CBEAM_PID" 2>/dev/null; wait "$CBEAM_PID" 2>/dev/null; CBEAM_PID=""
 echo
 echo "=== Phoenix LiveView under load -- DREAM vs C BEAM (Workload class 1) ==="
 echo "  app    : dream_acceptance (real TLS WS; ping/pong + LiveView fan-out)"
-echo "  DREAM  : $DREAM_BIN (shipped flip-ON)"
+echo "  DREAM  : $DREAM_BIN (assembled Tokenboard host)"
 echo "  C BEAM : mise OTP $OTP_REL (29.0.1 pinned)"
 echo "  host   : $(uname -sm), $(nproc) CPUs"
 echo "  +S     : ${SCHEDULERS:-<each VM default: erl=ncpu, dream daemon=1 -- MISMATCHED>}"
