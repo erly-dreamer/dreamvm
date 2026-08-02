@@ -422,7 +422,10 @@ working directory, including when they appear in a nested file. Every source's
 `-extra` tail joins the final plain-argument list in encounter order. When both
 `-sname` and `-name` are present, `-sname` selects both the node value and
 short-hostname qualification regardless of source order, matching OTP;
-repeated flags of the selected form use their first value. Only an explicit
+repeated flags of the selected form use their first value. Native distribution
+withholds the selected flag from OTP's boot supervisor but retains the resolved
+typed mode separately, so `net_kernel:longnames/0` still returns `true` for a
+long name and `false` for a short name. Only an explicit
 command-line `-S` is terminal; the same token in an environment source or args
 file remains an init flag because erlexec places a separator after it. Known
 unsupported options in an environment source go through the same loud

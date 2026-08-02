@@ -81,6 +81,11 @@ both `-sname` and `-name` occur, including the selected hostname qualification;
 when `code:where_is_file/2` names a directory; and when code-path
 application-name matching classifies a bare `ebin` entry.
 
+Named nodes now preserve `net_kernel:longnames/0` when native distribution
+withholds OTP's boot flags, and `net_kernel:set_net_ticktime/1,2` drives OTP's
+rounded transition protocol across every live plaintext and TLS peer instead
+of reporting an unsupported mutation.
+
 Crypto public-key operations now accept negative `key_integer()` terms with
 OTP's exact wrapper semantics: minimal signed two's-complement octets are fed
 to the unsigned backend. RSA, DSS, and DH component lists also match OTP's

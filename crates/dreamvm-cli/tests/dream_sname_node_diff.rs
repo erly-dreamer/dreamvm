@@ -49,6 +49,70 @@ fn stdout_of(cmd: &mut Command) -> String {
 
 /// The `-eval` expression that prints `node()` and halts.
 const NODE_EVAL: &str = "io:format(\"~p~n\",[node()]),halt().";
+const LONGNAMES_EVAL: &str = "io:format(\"~p~n\",[net_kernel:longnames()]),halt().";
+const TICKTIME_EVAL: &str = "io:format(\"~p~n\",[{net_kernel:get_net_ticktime(),net_kernel:set_net_ticktime(20,0),net_kernel:get_net_ticktime()}]),halt().";
+
+fn assert_longnames_matches_otp(otp_root: &Path, name_args: &[&str], expected: &str) {
+    let mut otp = Command::new(otp_bin(otp_root, "erl"));
+    otp.args(name_args)
+        .args(["-noshell", "-eval", LONGNAMES_EVAL])
+        .stderr(Stdio::null());
+    let otp_out = stdout_of(&mut otp);
+
+    let mut dream = Command::new(dream_bin());
+    dream
+        .arg("erl")
+        .args(name_args)
+        .args(["-noshell", "-eval", LONGNAMES_EVAL])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .stderr(Stdio::null());
+    let dream_out = stdout_of(&mut dream);
+
+    assert_eq!(otp_out, expected, "pinned OTP reference changed");
+    assert_eq!(dream_out, otp_out, "net_kernel:longnames/0 parity gap");
+}
+
+#[test]
+fn net_kernel_longnames_matches_otp_for_long_short_and_unnamed_nodes() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    assert_longnames_matches_otp(&otp_root, &["-name", "dreamlongnames@127.0.0.1"], "true");
+    assert_longnames_matches_otp(&otp_root, &["-sname", "dreamshortnames"], "false");
+    assert_longnames_matches_otp(&otp_root, &[], "ignored");
+}
+
+#[test]
+fn net_kernel_live_ticktime_change_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let mut otp = Command::new(otp_bin(&otp_root, "erl"));
+    otp.args(["-sname", "dreamtickotp", "-noshell", "-eval", TICKTIME_EVAL])
+        .stderr(Stdio::null());
+    let otp_out = stdout_of(&mut otp);
+
+    let mut dream = Command::new(dream_bin());
+    dream
+        .args([
+            "erl",
+            "-sname",
+            "dreamtickvm",
+            "-noshell",
+            "-eval",
+            TICKTIME_EVAL,
+        ])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .stderr(Stdio::null());
+    let dream_out = stdout_of(&mut dream);
+
+    assert_eq!(otp_out, "{60,change_initiated,20}");
+    assert_eq!(dream_out, otp_out, "live net ticktime parity gap");
+}
 
 // ---------------------------------------------------------------------------
 // Case 1: `dreamvm erl -sname mynode` -- bare name gets @host appended

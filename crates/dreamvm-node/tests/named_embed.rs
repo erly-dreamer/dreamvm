@@ -341,6 +341,35 @@ fn configured_net_ticktime_is_visible_to_beam() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn embedded_named_vm_reports_its_configured_name_domain() -> Result<(), Box<dyn Error>> {
+    let _serial = serial_test();
+    let Some(otp_lib) = otp_lib() else {
+        eprintln!("SKIP: net_kernel longnames proof needs the pinned OTP libraries");
+        return Ok(());
+    };
+
+    for (name, longnames, expected) in [
+        ("short_embed@127.0.0.1", false, "false"),
+        ("long_embed@127.0.0.1", true, "true"),
+    ] {
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .library_dir(&otp_lib)
+                .named_node(private_node(name, unused_address()).longnames(longnames)),
+        )?;
+        let observed: Atom = vm.node().eval_blocking(
+            "net_kernel",
+            "longnames",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )?;
+        assert_eq!(observed.as_str(), expected);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_second_named_node_is_a_typed_boot_conflict() {
     let _serial = serial_test();
     let first_epmd = unused_address();

@@ -24,12 +24,13 @@
 //!
 //! The host supports the read-only `nodename`, `get_state`, `ticktime`,
 //! `get_net_ticktime`, and `longnames` requests. A `connect` request completes
-//! asynchronously after the distribution driver attempts the connection. An
-//! idempotent `new_ticktime` request returns `unchanged`; changing live
-//! distribution timers is not supported. Other connection-control requests
-//! receive `{error, not_supported}` instead of hanging or reporting success for
-//! work DREAM did not perform. The `monitor_nodes/2` info-list form remains on
-//! the scheduler's emulator-compatible path.
+//! asynchronously after the distribution driver attempts the connection.
+//! `new_ticktime` likewise queues an OTP-compatible fleet transition and
+//! replies only after the distribution owner admits it. Other
+//! connection-control requests receive `{error, not_supported}` instead of
+//! hanging or reporting success for work DREAM did not perform. The
+//! `monitor_nodes/2` info-list form remains on the scheduler's
+//! emulator-compatible path.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -53,6 +54,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::SubstrateWiring;
+use dreamvm_resources::net_ticktime::{NetTicktimeReply, NetTicktimeSnapshot, NetTicktimeState};
 
 /// The OTP name the net_kernel host registers under.
 const NET_KERNEL: &[u8] = b"net_kernel";
@@ -216,12 +218,11 @@ impl SupervisedNetKernelHost {
     /// `wiring.query_tx` is unused.
     ///
     /// `node_name` is this node's name -- the reply to `nodename` / the `name`
-    /// field of `get_state`. `net_ticktime` is the configured net tick time in
-    /// seconds (OTP's default is 60); the `ticktime` gen-server reply scales it to
-    /// milliseconds, since `net_kernel:get_net_ticktime/0` divides the reply by
-    /// 1000 (see `serve`). `longnames` records whether this node uses long names
-    /// (the `get_state` `name_domain` + the `longnames` reply). The per-VM
-    /// connect state supplied to [`Self::new`] is captured by the async task.
+    /// field of `get_state`. `net_ticktime_state` is the distribution owner's
+    /// live query snapshot and mutation queue. `longnames` records whether this
+    /// node uses long names (the `get_state` `name_domain` + the `longnames`
+    /// reply). The per-VM connect state supplied to [`Self::new`] is captured by
+    /// the async task.
     ///
     /// # Panics
     ///
@@ -239,7 +240,7 @@ impl SupervisedNetKernelHost {
         inbound: NetKernelHostInbound,
         wiring: SubstrateWiring,
         node_name: Atom,
-        net_ticktime: u32,
+        net_ticktime_state: Arc<NetTicktimeState>,
         longnames: bool,
         runtime: &Handle,
     ) -> NetKernelHostLifecycle {
@@ -263,7 +264,7 @@ impl SupervisedNetKernelHost {
 
         let config = NetKernelConfig {
             node_name,
-            net_ticktime,
+            net_ticktime: net_ticktime_state,
             longnames,
         };
         let drive_pid = supervisor_pid.clone();
@@ -335,15 +336,11 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// `net_ticktime` is the configured tick time in seconds (OTP default: 60),
 /// and `longnames` records whether this node uses long names.
 ///
-/// The host is additive: it registers `net_kernel` and answers the read-only
-/// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`).
-/// It serves the `{connect, _, Node}` control call by parking an outbound dial
-/// on this VM's connect queue. The remaining control calls, including
-/// `{disconnect, Node}` and tick-time mutation, stay on the Rust distribution
-/// path and receive `{error, not_supported}` here. An idempotent
-/// `{new_ticktime, Current, _}` is answered
-/// `unchanged`, matching OTP and allowing remote-shell startup to synchronize
-/// equal intervals.
+/// The host is additive: it registers `net_kernel`, answers node-state queries,
+/// parks `{connect, _, Node}` on the VM's dial queue, and parks
+/// `{new_ticktime, _, _}` on the distribution owner's fleet-transition queue.
+/// Other connection-control calls, including `{disconnect, Node}`, remain
+/// explicitly unsupported here.
 ///
 /// The caller must check that `net_kernel` is not already registered. The
 /// daemon does this before installation because its BEAM shim may already own
@@ -379,6 +376,8 @@ pub fn install_net_kernel_host_with_lifecycle(
     runtime: &Handle,
 ) -> Result<(DreamPid, NetKernelHostLifecycle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
+    let net_ticktime_state = sched.net_ticktime_state();
+    net_ticktime_state.publish_stable(u64::from(net_ticktime) * 1_000);
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
@@ -394,7 +393,7 @@ pub fn install_net_kernel_host_with_lifecycle(
             query_tx: None,
         },
         node_name,
-        net_ticktime,
+        net_ticktime_state,
         longnames,
         runtime,
     );
@@ -409,7 +408,7 @@ struct NetKernelConfig {
     node_name: Atom,
     /// The configured net tick time in seconds; the `ticktime` reply scales it
     /// to milliseconds (see `serve`).
-    net_ticktime: u32,
+    net_ticktime: Arc<NetTicktimeState>,
     /// Whether this node uses long names (the `get_state` `name_domain`).
     longnames: bool,
 }
@@ -513,6 +512,27 @@ async fn drive(
                     &supervisor_pid,
                     reply_to,
                     node,
+                    &lifecycle,
+                );
+                continue;
+            }
+            if let Some(NetKernelRequest::NewTicktime {
+                milliseconds,
+                transition_milliseconds,
+            }) = NetKernelRequest::decode(&envelope.request)
+            {
+                let Some(reply_to) = reply_to else {
+                    continue;
+                };
+                spawn_net_ticktime_reply(
+                    &config.net_ticktime,
+                    &host_op_tx,
+                    &pid_gen,
+                    &atom_table,
+                    &supervisor_pid,
+                    reply_to,
+                    milliseconds,
+                    transition_milliseconds,
                     &lifecycle,
                 );
                 continue;
@@ -632,6 +652,65 @@ fn spawn_connect_reply(
     });
 }
 
+/// Queue a live ticktime mutation on the distribution owner and reply when the
+/// owner has applied OTP's rounding/transition admission rules.
+#[allow(clippy::too_many_arguments)]
+fn spawn_net_ticktime_reply(
+    state: &Arc<NetTicktimeState>,
+    host_op_tx: &HostOpSender,
+    pid_gen: &Arc<PidGenerator>,
+    atom_table: &Arc<AtomTable>,
+    supervisor_pid: &DreamPid,
+    reply_to: dreamvm_messaging::ReplyTo,
+    milliseconds: u64,
+    transition_milliseconds: u64,
+    lifecycle: &NetKernelHostLifecycle,
+) {
+    let Some(task_guard) = lifecycle.begin_task() else {
+        return;
+    };
+    let receiver = state.request(milliseconds, transition_milliseconds);
+    let host_op_tx = host_op_tx.clone();
+    let pid_gen = Arc::clone(pid_gen);
+    let atom_table = Arc::clone(atom_table);
+    let supervisor_pid = supervisor_pid.clone();
+    let lifecycle = lifecycle.clone();
+    let watcher = crate::supervise::spawn_supervised_tracked(
+        &Handle::current(),
+        "net_kernel_ticktime_reply",
+        None,
+        async move {
+            let reply = tokio::select! {
+                biased;
+                () = lifecycle.cancelled() => NetTicktimeReply::Unchanged,
+                result = receiver => result.unwrap_or(NetTicktimeReply::SystemLimit),
+            };
+            let reply = net_ticktime_reply_term(reply);
+            let reply = dreamvm_etf::etf_to_dream(&reply, &atom_table)
+                .expect("net ticktime reply is always a supported ETF shape");
+            let mut tx =
+                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+            let _ = tx.reply_term(reply_to, reply);
+        },
+    );
+    Handle::current().spawn(async move {
+        let _ = watcher.await;
+        drop(task_guard);
+    });
+}
+
+fn net_ticktime_reply_term(reply: NetTicktimeReply) -> EtfTerm {
+    match reply {
+        NetTicktimeReply::Unchanged => atom("unchanged"),
+        NetTicktimeReply::ChangeInitiated => atom("change_initiated"),
+        NetTicktimeReply::OngoingChangeTo(milliseconds) => EtfTerm::Tuple(vec![
+            atom("ongoing_change_to"),
+            non_negative_integer(milliseconds),
+        ]),
+        NetTicktimeReply::SystemLimit => EtfTerm::Tuple(vec![atom("error"), atom("system_limit")]),
+    }
+}
+
 /// Lift a forwarded node-event sentinel term to a [`SubstrateEvent`].
 ///
 /// Recognises the two forwarded sentinels (`{'$nodeup', Node}` /
@@ -713,10 +792,11 @@ enum NetKernelRequest {
     /// `ticktime` / `get_net_ticktime` -> the net tick time in milliseconds
     /// (`get_net_ticktime/0` divides by 1000 for seconds).
     Ticktime,
-    /// `{new_ticktime, Milliseconds, TransitionMilliseconds}`. DREAM can answer
-    /// the idempotent same-value case exactly; a real mutation remains
-    /// unsupported until the distribution transport exposes live timer updates.
-    NewTicktime { milliseconds: u64 },
+    /// `{new_ticktime, Milliseconds, TransitionMilliseconds}` mutation request.
+    NewTicktime {
+        milliseconds: u64,
+        transition_milliseconds: u64,
+    },
     /// `longnames` -> the long/short-names boolean.
     Longnames,
     /// `{monitor_nodes, Flag}` -> subscribe (`true`) / unsubscribe (`false`)
@@ -756,8 +836,11 @@ impl NetKernelRequest {
                 match (tag.as_str(), elems.len()) {
                     ("new_ticktime", 3) => {
                         let milliseconds = positive_u64_of(&elems[1])?;
-                        let _transition_milliseconds = non_negative_u64_of(&elems[2])?;
-                        Some(NetKernelRequest::NewTicktime { milliseconds })
+                        let transition_milliseconds = non_negative_u64_of(&elems[2])?;
+                        Some(NetKernelRequest::NewTicktime {
+                            milliseconds,
+                            transition_milliseconds,
+                        })
                     }
                     ("monitor_nodes", 2) => {
                         let flag = bool_of(&elems[1])?;
@@ -823,15 +906,14 @@ fn serve(
         // (it feeds the result to `net_kernel:set_net_ticktime/1`, whose
         // `T > 0` guard then fails). Scale to ms here, matching the
         // `dreamvm_net_kernel` shim's `ticktime` reply.
-        NetKernelRequest::Ticktime => non_negative_integer(net_ticktime_milliseconds(config)),
-        NetKernelRequest::NewTicktime { milliseconds }
-            if milliseconds == net_ticktime_milliseconds(config) =>
-        {
-            atom("unchanged")
-        }
-        NetKernelRequest::NewTicktime { .. } => {
-            EtfTerm::Tuple(vec![atom("error"), atom("not_supported")])
-        }
+        NetKernelRequest::Ticktime => match config.net_ticktime.snapshot() {
+            NetTicktimeSnapshot::Stable(milliseconds) => non_negative_integer(milliseconds),
+            NetTicktimeSnapshot::ChangingTo(milliseconds) => EtfTerm::Tuple(vec![
+                atom("ongoing_change_to"),
+                non_negative_integer(milliseconds),
+            ]),
+        },
+        NetKernelRequest::NewTicktime { .. } => unreachable!("handled asynchronously"),
         // net_kernel.erl:1239 -- handle_call(longnames, ...) -> get(longnames).
         NetKernelRequest::Longnames => atom(if config.longnames { "true" } else { "false" }),
         // net_kernel.erl:1322 -- handle_call(get_state, ...) -> the state map.
@@ -873,10 +955,6 @@ fn get_state_map(config: &NetKernelConfig) -> EtfTerm {
 /// Build an `erly_etf::Term` atom from a static ASCII name (reply tags).
 fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("static reply atom is valid"))
-}
-
-fn net_ticktime_milliseconds(config: &NetKernelConfig) -> u64 {
-    u64::from(config.net_ticktime) * 1_000
 }
 
 /// Encode a host-sized non-negative integer without narrowing it to ETF's

@@ -655,6 +655,13 @@ pub struct InitArgs {
     /// in OTP; this is DREAM's substrate switch for choosing between the
     /// non-interactive and interactive `user`-process arms.
     pub interactive_shell: bool,
+    /// Effective naming mode for a statically named DREAM node.
+    ///
+    /// Native distribution deliberately withholds `-name` / `-sname` from the
+    /// public init flag table so OTP's own distribution supervisor does not
+    /// start. Keep the already-resolved typed mode separately so
+    /// `net_kernel:longnames/0` still observes the effective node identity.
+    node_name_mode: Option<dreamvm_config::NodeNameMode>,
     /// Parsed configuration values keyed by inherited descriptor number.
     ///
     /// OTP's application controller stores these in the `init` process after
@@ -702,6 +709,7 @@ impl InitArgs {
             plain_arguments: Vec::new(),
             script_name: None,
             interactive_shell: false,
+            node_name_mode: None,
             config_descriptors: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
@@ -736,6 +744,30 @@ impl InitArgs {
     pub fn with_interactive_shell(mut self, on: bool) -> Self {
         self.interactive_shell = on;
         self
+    }
+
+    /// Attach the effective naming mode owned by native distribution.
+    pub fn with_node_name_mode(mut self, mode: Option<dreamvm_config::NodeNameMode>) -> Self {
+        self.node_name_mode = mode;
+        self
+    }
+
+    /// Attach the effective naming mode for a statically named embedded VM.
+    ///
+    /// This convenience keeps higher-level embedded assembly from depending
+    /// directly on `dreamvm-config` merely to select long or short names.
+    pub fn with_static_node_longnames(mut self, longnames: bool) -> Self {
+        self.node_name_mode = Some(if longnames {
+            dreamvm_config::NodeNameMode::Long
+        } else {
+            dreamvm_config::NodeNameMode::Short
+        });
+        self
+    }
+
+    /// Return the effective naming mode retained outside the public init flags.
+    pub fn node_name_mode(&self) -> Option<dreamvm_config::NodeNameMode> {
+        self.node_name_mode
     }
 
     /// Attach configuration terms read from inherited file descriptors.
@@ -4315,8 +4347,19 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
         // net_kernel:longnames() -> true | false | ignored
         ("longnames", 0) => {
             let answer = match init_args {
-                Some(args) if args.get("name").is_some() => b"true" as &[u8],
+                Some(args) if args.node_name_mode() == Some(dreamvm_config::NodeNameMode::Long) => {
+                    b"true" as &[u8]
+                }
+                Some(args)
+                    if args.node_name_mode() == Some(dreamvm_config::NodeNameMode::Short) =>
+                {
+                    b"false"
+                }
+                // OTP resolves mixed command lines to short names regardless
+                // of flag order. Keep that rule in the fallback used by
+                // direct/test construction paths that retain the raw flags.
                 Some(args) if args.get("sname").is_some() => b"false",
+                Some(args) if args.get("name").is_some() => b"true",
                 _ => b"ignored",
             };
             Some(Term::atom(
@@ -34305,6 +34348,38 @@ mod tests {
         let init_args = InitArgs::from_pairs(vec![("-sname".to_string(), vec!["foo".to_string()])]);
         let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
         assert_eq!(atom_str(&result), "false");
+    }
+
+    #[test]
+    fn net_kernel_longnames_prefers_sname_when_both_raw_flags_are_present() {
+        for pairs in [
+            vec![
+                ("-name", vec!["long@host.example".to_owned()]),
+                ("-sname", vec!["short".to_owned()]),
+            ],
+            vec![
+                ("-sname", vec!["short".to_owned()]),
+                ("-name", vec!["long@host.example".to_owned()]),
+            ],
+        ] {
+            let init_args = InitArgs::from_pairs(pairs);
+            let result = dispatch_net_kernel("longnames", 0, Some(&init_args))
+                .expect("net_kernel:longnames/0 intercept");
+            assert_eq!(atom_str(&result), "false");
+        }
+    }
+
+    #[test]
+    fn net_kernel_longnames_uses_typed_mode_when_public_flag_is_withheld() {
+        for (mode, expected) in [
+            (dreamvm_config::NodeNameMode::Long, "true"),
+            (dreamvm_config::NodeNameMode::Short, "false"),
+        ] {
+            let init_args = InitArgs::new().with_node_name_mode(Some(mode));
+            let result = dispatch_net_kernel("longnames", 0, Some(&init_args))
+                .expect("net_kernel:longnames/0 intercept");
+            assert_eq!(atom_str(&result), expected);
+        }
     }
 
     #[test]

@@ -15,6 +15,15 @@ The crate has two related jobs:
 - provide low-level queues, registries, counters, and policy stores whose
   producers and consumers live in different higher-level crates.
 
+`net_ticktime` is one such shared queue. It carries no socket or scheduler:
+the BIF and native-host surfaces publish requests, while the node coordinator
+owns OTP rounding, transition timing, and live transport mutation. Its snapshot
+lets either query surface report the stable value or the current transition
+target without reaching upward into the coordinator.
+The mutation queue is capped at 1024 pending requests per VM. Saturation is
+reported loudly as `system_limit` rather than allowing control traffic to grow
+memory without bound while the runtime owner is delayed.
+
 ## Typed resources
 
 `Resource<T>` wraps a `T: Send + Sync + 'static` in a reference-counted system

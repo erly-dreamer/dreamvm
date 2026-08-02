@@ -290,7 +290,10 @@ and singleton clauses retain OTP's direct fast paths.
 includes prepared code, runtime metrics, spawn defaults, cookies, live-node
 identity, tracing sessions, environment, system flags, signal subscriptions,
 distribution request queues, debugger state, and supporting resource
-registries.
+registries. The net-ticktime registry holds a live query snapshot and a
+request queue shared with the distribution owner; the internal query BIF is
+immediate, while mutation traps until that owner returns OTP's `unchanged`,
+`change_initiated`, or `ongoing_change_to` result.
 
 The distribution request state distinguishes restartable on-demand ownership
 from node naming. `net_kernel:stop/0` therefore reports `not_allowed` for a

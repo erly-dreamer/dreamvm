@@ -100,22 +100,14 @@ handle_call({connect, _Type, Node}, _From, State) when is_atom(Node) ->
 %% `user_drv:init_remote_shell/3` (`user_drv.erl:310`) does
 %% `erpc:call(RemoteNode, net_kernel, get_net_ticktime, [])` and feeds the
 %% result to `ticktime_res`; without a numeric reply here the remsh client
-%% crashes with `function_clause` in `net_kernel:ticktime_res/1`.  DREAM does
-%% not support changing the tick time, so the shim replies the OTP default
-%% (60000 ms -> 60 s); the `{ongoing_change_to, T}` variant never arises.
+%% crashes with `function_clause` in `net_kernel:ticktime_res/1`. The native
+%% query reads the distribution owner's stable value or transition target.
 %%
 %% OTP reference: `net_kernel.erl:1256` handle_call(ticktime, ...) -> T (ms).
 handle_call(ticktime, _From, State) ->
-    {reply, 60000, State};
-%% `user_drv:init_remote_shell/3` aligns the client's tick time with the remote
-%% node before it starts the shell group. The default-to-default request is a
-%% no-op, exactly as OTP's net_kernel reply for an unchanged tick time.
-%%
-%% DREAM's native transport currently uses the OTP default (60 seconds), so a
-%% request for another value stays explicitly unsupported rather than claiming
-%% to reconfigure a transport that did not change.
-handle_call({new_ticktime, 60000, _TransitionPeriod}, _From, State) ->
-    {reply, unchanged, State};
+    {reply, dreamvm_internal:get_net_ticktime(), State};
+handle_call({new_ticktime, Ticktime, TransitionPeriod}, _From, State) ->
+    {reply, dreamvm_internal:set_net_ticktime(Ticktime, TransitionPeriod), State};
 handle_call(nodename, _From, State) ->
     {reply, node(), State};
 %% `net_kernel:get_state()` (OTP `lib/kernel/src/net_kernel.erl:1322`) reports

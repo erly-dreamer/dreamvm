@@ -42,6 +42,13 @@ to the rest of the runtime.
 - `DistClient::with_net_ticktime` and `DistServer::with_net_ticktime` apply the
   same maximum-silence interval to future outbound and inbound connections.
   Both default to OTP's 60-second interval.
+- `PeerConnection::set_net_ticktime` changes that interval on an established
+  plaintext or TLS connection while preserving its configured tick intensity;
+  the matching getters expose the live deadline and cadence.
+- `PeerConnection::enqueue_aux_tick` applies OTP's transition rule without
+  performing socket I/O: it skips a visible peer with pending output, queues
+  for an idle visible peer or any hidden peer, and lets the ordinary
+  non-blocking backstop flush drive the frame later.
 - `DistTransport` and `DistListenerHandle` present the same interface for plain
   TCP and TLS distribution. A coordinator can finalize the listener creation
   uniformly before the first accept, including after an EPMD registration.
@@ -220,8 +227,11 @@ state.
 
 The client and server pass their configured net tick time into every plain or
 TLS transport they create, including direct-address and EPMD-free paths. The
-node coordinator is responsible for giving both sides the same value and for
-keeping it consistent with the value exposed through `net_kernel`.
+node coordinator stamps newly folded peers with its current value and drives
+the live per-connection setters when `net_kernel:set_net_ticktime/1,2` changes
+the fleet. It owns OTP's rounding and transition protocol; this crate owns the
+transport-blind plaintext/TLS mutation primitive and non-blocking auxiliary
+tick enqueue.
 
 ## Ownership boundaries
 

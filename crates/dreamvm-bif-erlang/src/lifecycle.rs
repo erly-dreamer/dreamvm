@@ -90,6 +90,9 @@ use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::{Exception, NativeOutcome};
+pub use dreamvm_resources::net_ticktime::{
+    NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
+};
 use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::vm_registries::current_or_fallback;
@@ -1232,6 +1235,76 @@ pub fn drain_connect_requests_on(
     state: &dreamvm_resources::connect_queue::ConnectState,
 ) -> Vec<ConnectReq> {
     state.drain()
+}
+
+fn net_ticktime_u64(term: &Term) -> Option<u64> {
+    match term.view() {
+        ReprView::Int(value) => u64::try_from(value).ok(),
+        ReprView::BigInt(value) => u64::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+fn net_ticktime_integer(value: u64) -> Term {
+    Term::bigint_or_int(num_bigint::BigInt::from(value))
+}
+
+/// Read the live net tick time in OTP's internal millisecond shape.
+///
+/// stability: internal -- VM plumbing behind `net_kernel:get_net_ticktime/0`.
+#[bif(
+    module = "dreamvm_internal",
+    name = "get_net_ticktime",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_dreamvm_internal_get_net_ticktime() -> Result<Term, Exception> {
+    Ok(match current_or_fallback().net_ticktime_state.snapshot() {
+        NetTicktimeSnapshot::Stable(milliseconds) => net_ticktime_integer(milliseconds),
+        NetTicktimeSnapshot::ChangingTo(milliseconds) => Term::tuple(vec![
+            atom(b"ongoing_change_to"),
+            net_ticktime_integer(milliseconds),
+        ]),
+    })
+}
+
+/// Ask the distribution owner to execute OTP's live ticktime transition.
+///
+/// stability: internal -- VM plumbing behind `net_kernel:set_net_ticktime/1,2`.
+#[bif(
+    module = "dreamvm_internal",
+    name = "set_net_ticktime",
+    arity = 2,
+    cost = 2
+)]
+pub fn bif_dreamvm_internal_set_net_ticktime(
+    milliseconds: Term,
+    transition_period_ms: Term,
+) -> Result<NativeOutcome, Exception> {
+    let milliseconds = net_ticktime_u64(&milliseconds)
+        .filter(|value| *value > 0)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let transition_period_ms =
+        net_ticktime_u64(&transition_period_ms).ok_or_else(Exception::badarg_no_interner)?;
+    let receiver = current_or_fallback()
+        .net_ticktime_state
+        .request(milliseconds, transition_period_ms);
+    Ok(NativeOutcome::Trap(Box::pin(async move {
+        let reply = tokio::task::unconstrained(receiver)
+            .await
+            .unwrap_or(NetTicktimeReply::SystemLimit);
+        Ok(match reply {
+            NetTicktimeReply::Unchanged => atom(b"unchanged"),
+            NetTicktimeReply::ChangeInitiated => atom(b"change_initiated"),
+            NetTicktimeReply::OngoingChangeTo(milliseconds) => Term::tuple(vec![
+                atom(b"ongoing_change_to"),
+                net_ticktime_integer(milliseconds),
+            ]),
+            NetTicktimeReply::SystemLimit => {
+                return Err(Exception::system_limit_no_interner());
+            }
+        })
+    })))
 }
 
 /// `dreamvm_internal:connect_node(Node) -> boolean()` -- the BEAM-triggered outbound

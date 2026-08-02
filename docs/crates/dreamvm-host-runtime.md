@@ -734,7 +734,8 @@ and supervision APIs.
 
 The CLI's restartable on-demand distribution owner retains one hidden
 `net_kernel` lifecycle fence. It closes task admission, cancels queued drive
-messages, resolves pending connect replies as `false`, and waits through the
+messages, resolves pending connect replies as `false`, resolves pending
+ticktime replies without leaking reply authority, and waits through the
 supervised task watchers before the old distribution identity can be reset.
 Static hosts keep their existing process-owned lifetime and do not expose that
 owner seam.

@@ -155,6 +155,53 @@ impl DistTransport {
         }
     }
 
+    /// Current dead-peer timeout on this live transport.
+    pub fn net_ticktime(&self) -> Duration {
+        match self {
+            DistTransport::Plain(c, _) => c.net_ticktime(),
+            DistTransport::Tls(c, _) => c.net_ticktime(),
+        }
+    }
+
+    /// Current periodic tick cadence on this live transport.
+    pub fn tick_interval(&self) -> Duration {
+        match self {
+            DistTransport::Plain(c, _) => c.tick_interval(),
+            DistTransport::Tls(c, _) => c.tick_interval(),
+        }
+    }
+
+    /// Change the net tick time on this live transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed plaintext or TLS error when the derived cadence is
+    /// invalid.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), DistError> {
+        match self {
+            DistTransport::Plain(c, _) => c.set_net_ticktime(net_ticktime).map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.set_net_ticktime(net_ticktime).map_err(DistError::from),
+        }
+    }
+
+    /// Queue one OTP ticktime-transition auxiliary tick without socket I/O.
+    ///
+    /// The transport applies OTP's visibility rule: a visible peer with
+    /// pending output is skipped, while an idle visible peer and every hidden
+    /// peer receive the tick. The ordinary non-blocking serve-loop flush drives
+    /// the queued frame later, so a backpressured peer cannot stall its owner.
+    /// Returns `true` when a tick was queued and `false` when it was skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed plaintext or TLS error when the connection is closed.
+    pub fn enqueue_aux_tick(&mut self) -> Result<bool, DistError> {
+        match self {
+            DistTransport::Plain(c, _) => c.enqueue_aux_tick().map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.enqueue_aux_tick().map_err(DistError::from),
+        }
+    }
+
     /// Poll for the next batch of decoded events, blocking up to one tick
     /// interval on a quiet peer (the single-peer drive path).
     ///

@@ -285,6 +285,16 @@ impl DreamNode {
     ) -> Result<usize, NodeCoordError> {
         quarantine_dist_spawn_cleanup_overflows(self, scheduler);
         let inbox = scheduler.dist_inbox_sender();
+        let net_ticktime_state = scheduler.net_ticktime_state();
+        for request in net_ticktime_state.drain() {
+            let reply = self.begin_net_ticktime_change(
+                request.milliseconds,
+                request.transition_period_ms,
+                &net_ticktime_state,
+            );
+            let _ = request.reply.send(reply);
+        }
+        self.advance_net_ticktime_change(&net_ticktime_state, &inbox);
         drain_beam_connect_requests(self, scheduler).await;
 
         // A link must reach the wire before a same-batch send or RPC reply.

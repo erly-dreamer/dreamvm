@@ -203,6 +203,9 @@ and `net_kernel:stop/0`. Start and stop park the caller on VM-owned request
 queues while the CLI owner acquires or tears down transport resources. Stop is
 classified synchronously before trapping: an alive static owner returns
 `{error, not_allowed}` and a dormant owner returns `{error, not_found}`.
+The same init snapshot retains the CLI-resolved long/short naming mode outside
+the public flag table, allowing `net_kernel:longnames/0` to remain correct when
+native distribution deliberately withholds `-name` or `-sname` from OTP boot.
 
 Every dispatch site that can invoke the same MFA must preserve the same
 precedence. This includes direct external calls, tail calls, dynamic apply,

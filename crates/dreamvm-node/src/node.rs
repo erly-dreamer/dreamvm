@@ -281,6 +281,15 @@ struct PooledPeer {
     connection_id: u64,
 }
 
+#[derive(Clone, Copy)]
+struct NetTicktimeTransition {
+    target: Duration,
+    aux_interval: Duration,
+    next_aux_tick: Instant,
+    transition_end: Instant,
+    shorten_at_end: bool,
+}
+
 /// A listener temporarily detached from a [`DreamNode`].
 ///
 /// The value owns its sockets and may be moved into a Tokio task. Calling
@@ -466,6 +475,8 @@ pub struct DreamNode {
     /// inbound and outbound peers agree with the value exposed by
     /// `net_kernel:get_net_ticktime/0`.
     net_ticktime: std::time::Duration,
+    /// In-progress OTP `set_net_ticktime/2` fleet transition.
+    net_ticktime_transition: Option<NetTicktimeTransition>,
     /// The `+zdbbl` distribution buffer busy limit (bytes) stamped onto every
     /// peer this node dials or accepts.
     ///
@@ -825,6 +836,7 @@ impl DreamNode {
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),
+            net_ticktime_transition: None,
             dist_buf_busy_limit: DEFAULT_DIST_BUF_BUSY_LIMIT,
             listener: None,
             tls: None,
@@ -966,6 +978,110 @@ impl DreamNode {
         self.net_ticktime = net_ticktime;
         self.dialer = self.dialer.with_net_ticktime(net_ticktime);
         self
+    }
+
+    fn apply_live_net_ticktime(&mut self, net_ticktime: Duration) {
+        self.net_ticktime = net_ticktime;
+        for peer in self.pool.values_mut() {
+            peer.conn
+                .set_net_ticktime(net_ticktime)
+                .expect("node-rounded ticktime is valid for every live transport");
+        }
+    }
+
+    pub(crate) fn begin_net_ticktime_change(
+        &mut self,
+        requested_ms: u64,
+        transition_period_ms: u64,
+        state: &dreamvm_resources::net_ticktime::NetTicktimeState,
+    ) -> dreamvm_resources::net_ticktime::NetTicktimeReply {
+        if let Some(change) = self.net_ticktime_transition {
+            return dreamvm_resources::net_ticktime::NetTicktimeReply::OngoingChangeTo(
+                change.target.as_millis() as u64,
+            );
+        }
+
+        // OTP preserves intensity and rounds upward to its next multiple.
+        const INTENSITY: u64 = 4;
+        let target_ms = if requested_ms < INTENSITY {
+            INTENSITY
+        } else {
+            requested_ms
+                .saturating_add(INTENSITY - 1)
+                .saturating_div(INTENSITY)
+                .saturating_mul(INTENSITY)
+        };
+        let current_ms = self.net_ticktime.as_millis() as u64;
+        if target_ms == current_ms {
+            return dreamvm_resources::net_ticktime::NetTicktimeReply::Unchanged;
+        }
+
+        let target = Duration::from_millis(target_ms);
+        let target_interval = Duration::from_millis(target_ms / INTENSITY);
+        let old_interval = self.net_ticktime / INTENSITY as u32;
+        let aux_interval = target_interval.min(old_interval);
+        let transition_duration = if transition_period_ms == 0 {
+            Duration::ZERO
+        } else {
+            let interval_ms = aux_interval.as_millis() as u64;
+            let ticks = transition_period_ms.saturating_add(interval_ms - 1) / interval_ms;
+            Duration::from_millis(ticks.saturating_mul(interval_ms))
+        };
+        let now = Instant::now();
+        let transition_end = now
+            .checked_add(transition_duration)
+            .unwrap_or_else(|| now + Duration::from_secs(u64::from(u32::MAX)));
+        let shorten_at_end = target < self.net_ticktime;
+        if !shorten_at_end {
+            self.apply_live_net_ticktime(target);
+        }
+        self.net_ticktime_transition = Some(NetTicktimeTransition {
+            target,
+            aux_interval,
+            next_aux_tick: now,
+            transition_end,
+            shorten_at_end,
+        });
+        state.publish_changing(target_ms);
+        dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+    }
+
+    pub(crate) fn advance_net_ticktime_change(
+        &mut self,
+        state: &dreamvm_resources::net_ticktime::NetTicktimeState,
+        inbox: &DistInboxSender,
+    ) {
+        let Some(mut change) = self.net_ticktime_transition else {
+            return;
+        };
+        let now = Instant::now();
+        let complete = now >= change.transition_end;
+        if complete && change.shorten_at_end {
+            self.apply_live_net_ticktime(change.target);
+        }
+
+        if now >= change.next_aux_tick {
+            let mut failed = Vec::new();
+            for (name, peer) in &mut self.pool {
+                if peer.conn.enqueue_aux_tick().is_err() {
+                    failed.push(name.clone());
+                }
+            }
+            for name in failed {
+                self.nodedown_fanout(&name, NodeDownCause::SendNetTickFailed, inbox);
+                self.pool.remove(&name);
+            }
+            change.next_aux_tick = now
+                .checked_add(change.aux_interval)
+                .unwrap_or(change.transition_end);
+        }
+
+        if complete {
+            state.publish_stable(change.target.as_millis() as u64);
+            self.net_ticktime_transition = None;
+        } else {
+            self.net_ticktime_transition = Some(change);
+        }
     }
 
     /// Enable TLS for node-to-node distribution.
@@ -2255,7 +2371,12 @@ impl DreamNode {
     /// `net_kernel`'s `handle_info({_, {accept_pending, ...}})`
     /// (`MyNode > Node` -> `nok_pending`, else remark to the incoming) +
     /// `dist_util`'s `mark_pending`/`ok_simultaneous`.
-    fn fold_peer(&mut self, node: NodeName, conn: PeerConnection, incoming: PeerDirection) -> bool {
+    fn fold_peer(
+        &mut self,
+        node: NodeName,
+        mut conn: PeerConnection,
+        incoming: PeerDirection,
+    ) -> bool {
         let was_present = self.pool.contains_key(&node);
         if let Some(existing) = self.pool.get(&node) {
             // Same direction = stale-socket reconnect: the old connection is dead,
@@ -2285,6 +2406,8 @@ impl DreamNode {
         // (`erts/emulator/beam/dist.c::erts_do_net_exits` walks the dying
         // connection's link/monitor sets delivering noconnection EXIT/DOWN).
         self.check_peer_restart(&node, conn.peer_creation);
+        conn.set_net_ticktime(self.net_ticktime)
+            .expect("node-rounded ticktime is valid for a newly established transport");
 
         // Every call to fold_peer that actually inserts (whether it's a brand-new
         // connection or a stale-socket reconnect replacing an old entry) gets a
@@ -5074,6 +5197,64 @@ mod tests {
     fn net_ticktime_builder_updates_the_node() {
         let node = dream_node(&atom_table()).with_net_ticktime(Duration::from_secs(7));
         assert_eq!(node.net_ticktime, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn net_ticktime_transition_rounds_and_defers_shortening() {
+        let mut node = DreamNode::start(
+            node_name("dream-tick-short@localhost"),
+            "cookie",
+            atom_table(),
+        )
+        .unwrap();
+        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+
+        let reply = node.begin_net_ticktime_change(20_001, 1_000, &state);
+        assert_eq!(
+            reply,
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(node.net_ticktime, Duration::from_secs(60));
+        assert_eq!(
+            state.snapshot(),
+            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::ChangingTo(20_004)
+        );
+        assert_eq!(
+            node.begin_net_ticktime_change(8_000, 0, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::OngoingChangeTo(20_004)
+        );
+    }
+
+    #[test]
+    fn zero_period_ticktime_transition_applies_live_value_and_stabilizes() {
+        use dreamvm_resources::DistInbox;
+
+        let mut node = DreamNode::start(
+            node_name("dream-tick-zero@localhost"),
+            "cookie",
+            atom_table(),
+        )
+        .unwrap();
+        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+        let (inbox, _receiver) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+
+        assert_eq!(
+            node.begin_net_ticktime_change(20_000, 0, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(node.net_ticktime, Duration::from_secs(60));
+        node.advance_net_ticktime_change(&state, &inbox);
+        assert_eq!(node.net_ticktime, Duration::from_secs(20));
+        assert_eq!(
+            state.snapshot(),
+            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::Stable(20_000)
+        );
+
+        assert_eq!(
+            node.begin_net_ticktime_change(60_001, 0, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(node.net_ticktime, Duration::from_millis(60_004));
     }
 
     // -----------------------------------------------------------------------

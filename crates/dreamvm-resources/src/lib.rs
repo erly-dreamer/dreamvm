@@ -129,6 +129,7 @@ pub mod native_registration;
 pub mod native_resource;
 #[doc(hidden)]
 pub mod native_trap;
+pub mod net_ticktime;
 mod nif_resource;
 pub mod os_monitor;
 pub mod os_signal_inbox;

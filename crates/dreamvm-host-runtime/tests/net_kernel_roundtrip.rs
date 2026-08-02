@@ -22,8 +22,8 @@
 //!    to `SubstrateEvent::NodeUp` and sends `{nodeup, peer}` to the subscriber.
 //! 3. `apply_dist_events([NodeDown{peer}])` -> symmetric `{nodedown, peer}`.
 //! 4. A `nodename` gen_call -> the node name (the state-query surface).
-//! 5. `{new_ticktime, Current, _}` -> `unchanged`, while a request that would
-//!    mutate the transport remains explicitly unsupported.
+//! 5. `new_ticktime` requests cross the host/runtime-owner queue and preserve
+//!    OTP's `unchanged` / `change_initiated` reply shapes.
 
 #![cfg(feature = "beam")]
 
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_erlang::{BifTable, NetTicktimeReply, NetTicktimeState};
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedNetKernelHost};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_resources::DistEvent;
@@ -68,6 +68,18 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .expect("runtime builds")
+}
+
+fn reply_to_next_ticktime_request(state: &NetTicktimeState, reply: NetTicktimeReply) -> (u64, u64) {
+    for _ in 0..300 {
+        if let Some(request) = state.drain().into_iter().next() {
+            let values = (request.milliseconds, request.transition_period_ms);
+            let _ = request.reply.send(reply);
+            return values;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("net_kernel host did not queue a ticktime request");
 }
 
 #[test]
@@ -210,6 +222,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 
     // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
+    let net_ticktime_state = sched.net_ticktime_state();
     let (supervisor_pid, mut host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
             .expect("test process capacity");
@@ -224,7 +237,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
             query_tx: None,
         },
         atom(NODE),
-        NET_TICKTIME,
+        net_ticktime_state,
         true,
         rt.handle(),
     );
@@ -312,6 +325,8 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     );
 
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
+    let net_ticktime_state = sched.net_ticktime_state();
+    net_ticktime_state.publish_stable(u64::from(NET_TICKTIME) * 1_000);
     let (supervisor_pid, mut host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
             .expect("test process capacity");
@@ -325,7 +340,7 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
             query_tx: None,
         },
         atom(NODE),
-        NET_TICKTIME,
+        Arc::clone(&net_ticktime_state),
         true,
         rt.handle(),
     );
@@ -373,15 +388,18 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         ]),
     );
     let _ = host.drive(sched.process_table_mut());
+    assert_eq!(
+        reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::Unchanged),
+        (60_000, 60_000)
+    );
     let same_tick_reply = poll_for_reply(&mut sched, &caller, &same_tick_ref, 300);
     assert!(
         matches!(same_tick_reply.view(), ReprView::Atom(a) if a.atom().as_str() == "unchanged"),
         "same-value new_ticktime must reply `unchanged`, got {same_tick_reply:?}"
     );
 
-    // A different value would require updating every live distribution
-    // connection. Until that transport operation exists, fail visibly rather
-    // than claiming the change happened while retaining the old deadline.
+    // A different value is admitted by the distribution owner and preserves
+    // the native host's asynchronous gen-call reply authority.
     let changed_tick_ref = ErlRef::new(atom(NODE), STATE_QUERY_CREATION, &[11, 0, 0]).expect("ref");
     sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
     send_gen_call(
@@ -396,13 +414,15 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
         ]),
     );
     let _ = host.drive(sched.process_table_mut());
+    assert_eq!(
+        reply_to_next_ticktime_request(&net_ticktime_state, NetTicktimeReply::ChangeInitiated),
+        (30_000, 60_000)
+    );
     let changed_tick_reply = poll_for_reply(&mut sched, &caller, &changed_tick_ref, 300);
     assert!(
-        matches!(changed_tick_reply.view(), ReprView::Tuple(pair)
-            if pair.len() == 2
-                && matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
-                && matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "not_supported")),
-        "tick-time mutation must remain explicit, got {changed_tick_reply:?}"
+        matches!(changed_tick_reply.view(), ReprView::Atom(a)
+            if a.atom().as_str() == "change_initiated"),
+        "tick-time mutation must return change_initiated, got {changed_tick_reply:?}"
     );
 
     drop(rt);

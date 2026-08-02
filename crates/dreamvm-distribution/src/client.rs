@@ -335,6 +335,40 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Change the tick time used by this live peer connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed transport error when the derived cadence is invalid.
+    pub fn set_net_ticktime(&mut self, net_ticktime: std::time::Duration) -> Result<(), DistError> {
+        self.conn.set_net_ticktime(net_ticktime)
+    }
+
+    /// Current dead-peer timeout used by this live peer connection.
+    pub fn net_ticktime(&self) -> std::time::Duration {
+        self.conn.net_ticktime()
+    }
+
+    /// Current periodic tick cadence used by this live peer connection.
+    pub fn tick_interval(&self) -> std::time::Duration {
+        self.conn.tick_interval()
+    }
+
+    /// Queue the auxiliary tick used during a net-ticktime transition.
+    ///
+    /// OTP skips only visible peers which already have pending output. Idle
+    /// visible peers and every hidden peer receive a tick. This method never
+    /// touches the socket; the serve-loop backstop flush drives the frame.
+    /// Returns `true` when a tick was queued and `false` for the visible-busy
+    /// skip case.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed transport error when the connection is closed.
+    pub fn enqueue_aux_tick(&mut self) -> Result<bool, DistError> {
+        self.conn.enqueue_aux_tick()
+    }
+
     /// Turn a cleanup-budget overflow into an ordinary direct-driver nodedown.
     ///
     /// Returning `true` tells the owner to drop this connection. The registry

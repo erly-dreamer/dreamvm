@@ -4022,6 +4022,7 @@ async fn run_node(
         &args,
         effective_vm_args,
         may_own_native_dist,
+        config.node.as_ref().map(|_| config.node_name_mode),
     )?;
     seed_init_script_name(&mut scheduler, &args, &bundle)?;
     let dynamic_remsh =
@@ -6409,6 +6410,7 @@ fn configure_init_args(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     native_dist_owns: bool,
+    node_name_mode: Option<NodeNameMode>,
 ) -> Result<Option<DeferredRemoteShell>, DaemonError> {
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
@@ -6613,6 +6615,7 @@ fn configure_init_args(
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs)
         .with_plain_arguments(plain_args)
         .with_interactive_shell(args.shell)
+        .with_node_name_mode(node_name_mode)
         .with_config_descriptors(config_descriptors);
     scheduler.set_init_args(init_args);
     Ok(deferred_remsh)
@@ -15402,7 +15405,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -15450,7 +15453,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert!(
@@ -15468,7 +15471,7 @@ mod tests {
         args.shell = true;
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert!(
@@ -15550,7 +15553,7 @@ mod tests {
         args.erl_flags = flags(&["-sname", "dreamtest", "-proto_dist", "inet_tcp"]);
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, true)
+        configure_init_args(&mut sched, &args, None, true, Some(NodeNameMode::Short))
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -15562,6 +15565,7 @@ mod tests {
             init_args.get("proto_dist").is_none(),
             "-proto_dist must be withheld in lockstep with the dist trigger"
         );
+        assert_eq!(init_args.node_name_mode(), Some(NodeNameMode::Short));
     }
 
     /// With `native_dist_owns = true`, a long `-name` is withheld the same way.
@@ -15571,13 +15575,14 @@ mod tests {
         args.erl_flags = flags(&["-name", "dreamtest@127.0.0.1"]);
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, true)
+        configure_init_args(&mut sched, &args, None, true, Some(NodeNameMode::Long))
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert!(
             sched.init_args().get("name").is_none(),
             "-name must be withheld from init args when DREAM owns native dist"
         );
+        assert_eq!(sched.init_args().node_name_mode(), Some(NodeNameMode::Long));
     }
 
     /// With `native_dist_owns = false` (no node name -- non-distributed boot),
@@ -15589,7 +15594,7 @@ mod tests {
         args.erl_flags = flags(&["-sname", "dreamtest"]);
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -16738,7 +16743,7 @@ mod tests {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -16759,7 +16764,7 @@ mod tests {
         args.erl_flags = flags(&["-connect_all", "false"]);
         let mut scheduler = test_scheduler();
 
-        configure_init_args(&mut scheduler, &args, None, false)
+        configure_init_args(&mut scheduler, &args, None, false, None)
             .unwrap_or_else(|error| panic!("configure_init_args failed: {}", error.message));
 
         assert_eq!(
@@ -16782,7 +16787,7 @@ mod tests {
         args.erl_flags = vec!["-progname".to_string(), "my_runner".to_string()];
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -16828,7 +16833,7 @@ mod tests {
         args.erl_flags = vec!["-remsh".to_string(), "target@host".to_string()];
         let mut sched = test_scheduler();
 
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -16861,7 +16866,7 @@ mod tests {
         args.erl_flags = vec!["-remsh".to_owned(), "target@host".to_owned()];
         let mut sched = test_scheduler();
 
-        let deferred = configure_init_args(&mut sched, &args, None, true)
+        let deferred = configure_init_args(&mut sched, &args, None, true, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert_eq!(
@@ -16891,7 +16896,7 @@ mod tests {
         ];
         let mut sched = test_scheduler();
 
-        let deferred = configure_init_args(&mut sched, &args, None, true)
+        let deferred = configure_init_args(&mut sched, &args, None, true, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert_eq!(deferred, None);
@@ -16916,7 +16921,7 @@ mod tests {
         ];
         let mut sched = test_scheduler();
 
-        let deferred = configure_init_args(&mut sched, &args, None, true)
+        let deferred = configure_init_args(&mut sched, &args, None, true, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         assert_eq!(
@@ -16957,7 +16962,7 @@ mod tests {
             "arg1".to_string(),
         ];
         let mut sched = test_scheduler();
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
@@ -16981,7 +16986,7 @@ mod tests {
     fn configure_init_args_plain_arguments_empty_when_no_extra_flag() {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
-        configure_init_args(&mut sched, &args, None, false)
+        configure_init_args(&mut sched, &args, None, false, None)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();

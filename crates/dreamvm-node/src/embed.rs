@@ -228,6 +228,12 @@ fn build_named_node(
     let node_name = Atom::from_utf8(config.name.as_str().as_bytes())
         .expect("a validated node name always fits in a BEAM atom");
 
+    let init_args = {
+        let current = scheduler.init_args();
+        current.as_ref().clone()
+    };
+    scheduler.set_init_args(init_args.with_static_node_longnames(config.longnames));
+
     runtime.block_on(async move {
         let epmd = EpmdLease::start(config.epmd_strategy, config.epmd_address).await?;
         let epmd_address = epmd.address();

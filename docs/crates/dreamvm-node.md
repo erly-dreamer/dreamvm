@@ -104,7 +104,13 @@ visible distribution, an ephemeral listener, a 60-second tick time, and
 Builders select a different EPMD strategy/address, listener address,
 visibility, long-name mode, or tick time. The tick time controls both inbound
 and outbound distribution deadlines and the value reported by
-`net_kernel:get_net_ticktime/0`.
+`net_kernel:get_net_ticktime/0`. Runtime changes preserve OTP's intensity-four
+rounding, report an in-progress target, lengthen live plaintext and TLS peers
+immediately, defer shortening until the transition ends, and send auxiliary
+ticks to idle visible peers and every hidden peer at the faster old/new cadence
+during that transition. Auxiliary ticks join each peer's normal output queue
+and are flushed non-blockingly, so a backpressured connection cannot freeze
+the node coordinator.
 
 Named distribution supports multi-worker `SchedulerTopology` values. The
 primary scheduler owns the peer pool; sibling schedulers publish ordered sends,

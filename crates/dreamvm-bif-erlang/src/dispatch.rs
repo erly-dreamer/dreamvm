@@ -753,6 +753,7 @@ impl BifTable {
         matches!(
             (view.module, view.function, view.arity),
             ("dreamvm_internal", "connect_node", 1)
+                | ("dreamvm_internal", "set_net_ticktime", 2)
                 | ("erlang", "suspend_process", 1)
                 | ("erlang", "resume_process", 1)
                 | ("erts_internal", "suspend_process", 2)

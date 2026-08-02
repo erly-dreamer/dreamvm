@@ -1540,6 +1540,13 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.net_kernel_stop_queue)
     }
 
+    /// Per-VM live net-ticktime state and mutation queue.
+    pub fn net_ticktime_state(
+        &self,
+    ) -> Arc<dreamvm_resources::net_ticktime::NetTicktimeState> {
+        Arc::clone(&self.env.vm_registries.net_ticktime_state)
+    }
+
     /// Per-VM interactive boot-completion gate.
     pub fn init_started_gate(&self) -> Arc<dreamvm_interp::InitStartedGate> {
         Arc::clone(&self.env.init_started_gate)

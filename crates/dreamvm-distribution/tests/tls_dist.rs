@@ -162,6 +162,59 @@ fn start_epmd() -> (EpmdGuard, SocketAddr) {
     (daemon, addr)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
+    let (_daemon, epmd_addr) = start_epmd();
+    let atom_table = Arc::new(AtomTable::default());
+    let mut server = DistServer::with_epmd(
+        "dream_tick_plain_acc@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        epmd_addr,
+    )
+    .expect("valid acceptor node name");
+    let mut listener = server
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("plaintext bind");
+    let client = DistClient::with_epmd(
+        "dream_tick_plain_init@127.0.0.1",
+        COOKIE,
+        atom_table,
+        epmd_addr,
+    )
+    .expect("valid initiator node name");
+    let dialer = tokio::spawn(async move {
+        client
+            .connect_peer(&erly_symbols::NodeName::parse("dream_tick_plain_acc@127.0.0.1").unwrap())
+            .await
+            .expect("plaintext initiator handshake")
+    });
+    let (_node, mut accepted) = server
+        .accept_peer(&mut listener)
+        .await
+        .expect("plaintext acceptor handshake");
+    let mut initiated = dialer.await.expect("dialer task");
+
+    for peer in [&mut initiated, &mut accepted] {
+        assert_eq!(peer.net_ticktime(), Duration::from_secs(60));
+        assert_eq!(peer.tick_interval(), Duration::from_secs(15));
+        peer.set_net_ticktime(Duration::from_secs(20))
+            .expect("live plaintext cadence change reaches erly");
+        assert_eq!(peer.net_ticktime(), Duration::from_secs(20));
+        assert_eq!(peer.tick_interval(), Duration::from_secs(5));
+        let pending_before = peer.pending_write_bytes();
+        assert!(
+            peer.enqueue_aux_tick()
+                .expect("hidden plaintext auxiliary tick queues without I/O")
+        );
+        assert_eq!(peer.pending_write_bytes(), pending_before + 4);
+        peer.backstop_flush()
+            .expect("non-blocking plaintext backstop accepts queued tick");
+    }
+}
+
 /// Full mutual-TLS round-trip: DREAM dials DREAM over TLS, a SEND routes.
 ///
 /// Multi-thread runtime: the initiator's TLS handshake (spawned task) and the
@@ -247,6 +300,20 @@ async fn tls_mutual_auth_roundtrip() {
         peer.is_tls(),
         "the initiator's established connection must be TLS-protected"
     );
+    assert_eq!(peer.net_ticktime(), Duration::from_secs(60));
+    assert_eq!(peer.tick_interval(), Duration::from_secs(15));
+    peer.set_net_ticktime(Duration::from_secs(20))
+        .expect("live TLS cadence change must reach the erly transport");
+    assert_eq!(peer.net_ticktime(), Duration::from_secs(20));
+    assert_eq!(peer.tick_interval(), Duration::from_secs(5));
+    let pending_before = peer.pending_write_bytes();
+    assert!(
+        peer.enqueue_aux_tick()
+            .expect("hidden TLS auxiliary tick queues without I/O")
+    );
+    assert_eq!(peer.pending_write_bytes(), pending_before + 4);
+    peer.backstop_flush()
+        .expect("non-blocking TLS backstop accepts queued tick");
 
     // The initiator sends a SEND addressed to the acceptor's local pid; the
     // acceptor's `poll_all` routes it into the mailbox via the same
