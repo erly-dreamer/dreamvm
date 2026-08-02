@@ -87,6 +87,11 @@
 #                SCHEDULERS=1 to isolate per-message dispatch cost (both
 #                single-threaded). The header below records the value used.
 #   DREAM_BIN    assembled Tokenboard executable path (default: auto-built).
+#   DREAMVM_PERF_FAST_RESUME_JSON
+#                absolute output path for a stopped-run scheduler decision
+#                report. Requires saturation-only fixed work and matched +S;
+#                the script builds the observer feature when DREAM_BIN is not
+#                supplied and validates the completed JSON before accepting it.
 #   KEEP_TMP     if set, leave the temp dir for inspection.
 #
 # EXIT STATUS
@@ -102,6 +107,7 @@ CLIENTS="${CLIENTS:-16}"
 DURATION_MS="${DURATION_MS:-5000}"
 PIPELINE="${PIPELINE:-8}"
 ROUNDTRIPS_PER_CLIENT="${ROUNDTRIPS_PER_CLIENT:-}"
+FAST_RESUME_JSON="${DREAMVM_PERF_FAST_RESUME_JSON:-}"
 BUMPS="${BUMPS:-50}"
 CHURNS="${CHURNS:-30}"
 # SCHEDULERS -- `+S N` for BOTH VMs, so the comparison is at a MATCHED scheduler
@@ -145,6 +151,21 @@ if [ -n "$ROUNDTRIPS_PER_CLIENT" ]; then
     *[!0-9]*|0) fail "CLIENTS must be a positive integer for fixed-work saturation" ;;
   esac
 fi
+if [ -n "$FAST_RESUME_JSON" ]; then
+  case "$FAST_RESUME_JSON" in
+    /*) ;;
+    *) fail "DREAMVM_PERF_FAST_RESUME_JSON must be an absolute path" ;;
+  esac
+  [ "$MODES" = saturation ] \
+    || fail "fast-resume observation requires MODE=saturation"
+  [ -n "$ROUNDTRIPS_PER_CLIENT" ] \
+    || fail "fast-resume observation requires ROUNDTRIPS_PER_CLIENT"
+  [ -n "$SCHEDULERS" ] \
+    || fail "fast-resume observation requires a matched SCHEDULERS value"
+  case "$SCHEDULERS" in
+    *[!0-9]*|0) fail "fast-resume observation requires a positive integer SCHEDULERS value" ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------
 # Tooling preflight.
@@ -169,7 +190,10 @@ if [ -n "${DREAM_BIN:-}" ]; then
   [ -x "$DREAM_BIN" ] || fail "DREAM_BIN not executable: $DREAM_BIN"
 else
   note "building assembled Tokenboard host..."
-  ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 || fail "release build of dreamvm-cli failed"
+  CLI_FEATURE_ARGS=()
+  [ -n "$FAST_RESUME_JSON" ] && CLI_FEATURE_ARGS=(--features test-observability)
+  ( cd "$ROOT" && cargo build --release -p dreamvm-cli "${CLI_FEATURE_ARGS[@]}" ) >&2 \
+    || fail "release build of dreamvm-cli failed"
   "$TARGET_DIR/release/dreamvm" build \
     --manifest "$ROOT/acceptance/tokenboard.dream.build.toml" \
     --locked --output "$TARGET_DIR/release/dreamvm-tokenboard" >&2 \
@@ -372,7 +396,14 @@ note "booting DREAM daemon on HTTPS port $DREAM_PORT ..."
 # SchedulerSet (daemon_cmd.rs). Omitted -> the daemon default (1 scheduler).
 DREAM_S_ARGS=()
 [ -n "$SCHEDULERS" ] && DREAM_S_ARGS=( -- +S "$SCHEDULERS" )
-"$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
+if [ -n "$FAST_RESUME_JSON" ]; then
+  rm -f -- "$FAST_RESUME_JSON"
+fi
+DREAM_OBSERVATION_ENV=()
+[ -n "$FAST_RESUME_JSON" ] \
+  && DREAM_OBSERVATION_ENV=("DREAMVM_PERF_FAST_RESUME_JSON=$FAST_RESUME_JSON")
+env "${DREAM_OBSERVATION_ENV[@]}" \
+  "$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
   "${DREAM_S_ARGS[@]}" \
   > "$TMP/dream.log" 2>&1 &
 DREAM_PID=$!
@@ -388,7 +419,77 @@ sleep 2
 DREAM_DIR="$TMP/dream-results"; mkdir -p "$DREAM_DIR"
 note "DREAM up; running modes [$MODES] ($CLIENTS clients, ${DURATION_MS}ms)..."
 run_all_modes "$DREAM_PORT" "$DREAM_DIR"
-kill -TERM "$DREAM_PID" 2>/dev/null; wait "$DREAM_PID" 2>/dev/null; DREAM_PID=""
+kill -TERM "$DREAM_PID" 2>/dev/null
+wait "$DREAM_PID" 2>/dev/null
+DREAM_EXIT=$?
+DREAM_PID=""
+if [ -n "$FAST_RESUME_JSON" ]; then
+  if [ "$DREAM_EXIT" -ne 0 ]; then
+    tail -20 "$TMP/dream.log" >&2
+    fail "observer-enabled DREAM daemon exited with status $DREAM_EXIT"
+  fi
+  python3 - "$FAST_RESUME_JSON" "$SCHEDULERS" <<'PY' \
+    || fail "DREAM fast-resume observation is missing or invalid"
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+expected_schedulers = int(sys.argv[2])
+payload = json.loads(path.read_text(encoding="utf-8"))
+reasons = payload.get("decline_reasons")
+expected_reasons = {
+    "runnable_process",
+    "continuation_burst_limit",
+    "halt_drain",
+    "pending_halt",
+    "vm_halt",
+    "native_finalizer",
+    "due_timer",
+    "staged_wakeup",
+    "pending_trap",
+    "pending_signal_arm",
+    "registered_socket",
+    "native_message_delivery",
+    "pending_port_message",
+    "ip_tracer",
+    "open_port",
+    "rust_host",
+    "apply_result_route",
+    "distribution_inbox",
+    "scheduler_inbox",
+    "autoload_completion",
+    "code_operation_inbox",
+    "os_signal",
+    "module_trace",
+    "code_operation",
+    "microstate_accounting",
+    "scheduler_wall_time",
+    "system_profile",
+    "system_monitor",
+}
+totals = [payload.get(name) for name in ("attempts", "accepts", "declines")]
+if (
+    payload.get("schema") != "dreamvm-fast-resume-v1"
+    or payload.get("scheduler_count") != expected_schedulers
+    or not isinstance(reasons, dict)
+    or set(reasons) != expected_reasons
+    or any(type(value) is not int or value < 0 for value in totals)
+    or any(type(value) is not int or value < 0 for value in reasons.values())
+    or payload.get("declines") != sum(reasons.values())
+    or payload.get("attempts")
+    != payload.get("accepts", -1) + payload.get("declines", -1)
+):
+    raise SystemExit(1)
+print(
+    "perf-liveview-load: fast-resume "
+    f"attempts={payload['attempts']} accepts={payload['accepts']} "
+    f"declines={payload['declines']} "
+    f"registered_socket={reasons.get('registered_socket', 0)}",
+    file=sys.stderr,
+)
+PY
+fi
 
 # ===========================================================================
 # LEG B: C BEAM (erl), same ebins + same sys.config.
