@@ -445,15 +445,15 @@ start_daemon "$NODE_A" "$PORT_A"
 start_daemon "$NODE_B" "$PORT_B"
 
 # Formation = both daemons EPMD-registered + dist-listening. The daemon logs
-# "listening on dist port ... registered with EPMD" exactly when that state is
-# reached, so polling the log is the authoritative, cheap up-signal (no storm
-# probe needed -- a probe would conflate connect-retry jitter into the time).
+# "listening on dist port ... registered with external EPMD" exactly when that
+# state is reached, so polling the log is the authoritative, cheap up-signal
+# (no storm probe needed because a probe would add connect-retry jitter).
 # Bounded 30s deadline.
 dream_dist_up() {
   local name="$1" deadline=$(( SECONDS + 30 ))
   local log="$WORK/daemon-${name}.log"
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if grep -q "registered with EPMD" "$log" 2>/dev/null; then
+    if grep -Eq "registered with (embedded|external) EPMD" "$log" 2>/dev/null; then
       return 0
     fi
     sleep 0.1
