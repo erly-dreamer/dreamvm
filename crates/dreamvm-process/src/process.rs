@@ -1856,7 +1856,7 @@ pub struct SpawnOpts {
     ///
     /// OTP `spawn_opt` option `{async_dist, boolean()}`, stored into
     /// `sop->flags & SPO_ASYNC_DIST` by `erts_parse_spawn_opts`
-    /// (`erl_process.c:12290-12305`). `None` leaves the child at the VM-wide
+    /// (`erl_process.c:12289-12304`). `None` leaves the child at the VM-wide
     /// default (`false`), matching OTP's `+pad false` factory setting.
     ///
     /// Applied to [`ProcessFlags::async_dist`], so a child spawned with

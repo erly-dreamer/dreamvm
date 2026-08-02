@@ -2149,7 +2149,7 @@ pub fn apply_events_to_table(
                     }
                     // An option outside the accepted set: reply `badopt` with a
                     // zero flag word and leave the connection alone. OTP's
-                    // `dist_spawn_error:` path (`dist.c:2936-2975`).
+                    // `dist_spawn_error:` path (`dist.c:2936-2977`).
                     DistSpawnOutcome::BadOpt => {
                         let badopt =
                             erly_symbols::Atom::from_utf8(b"badopt").expect("badopt is valid");
@@ -4912,7 +4912,7 @@ mod tests {
     /// silently discarded, so the peer got a child it had asked to be
     /// configured differently.
     ///
-    /// OTP: `dist.c:2930-2975` (`dist_spawn_error:` ->
+    /// OTP: `dist.c:2930-2977` (`dist_spawn_error:` ->
     /// `erts_dsig_send_spawn_reply(..., make_small(0), am_badopt, token)`).
     #[test]
     fn apply_spawn_request_with_a_rejected_option_replies_badopt_and_spawns_nothing() {

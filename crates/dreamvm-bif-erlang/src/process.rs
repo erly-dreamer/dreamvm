@@ -4111,7 +4111,7 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
 
 /// Returns `true` when `opts` is a valid `{link, LinkOpts}` value list.
 ///
-/// OTP `erts_link_opts` (`bif.c:670-693`) accepts a proper list whose only
+/// OTP `erts_link_opts` (`bif.c:670-694`) accepts a proper list whose only
 /// element is the atom `priority` (EEP-76's `ERTS_ML_FLG_PRIO_ML`), and returns
 /// `(Uint32) ~0` -- which every caller treats as "bad option" -- for anything
 /// else, including an improper tail.
@@ -7847,7 +7847,7 @@ fn bif_erts_internal_dist_spawn_request_4(
     // target is the target's job, and it answers `badopt` for anything outside
     // its own closed set (see `ProcessTable::parse_dist_spawn_opts`).
     //
-    // What the sender consumes (`dist.c:5874-5960`):
+    // What the sender consumes (`dist.c:5874-5971`):
     //
     //   * `link` / `monitor` (bare atoms) -> `ERTS_ML_FLG_SPAWN_LINK` /
     //     `ERTS_ML_FLG_SPAWN_MONITOR` on the pending
@@ -7866,8 +7866,8 @@ fn bif_erts_internal_dist_spawn_request_4(
     //     by the bare atom `link`.
     //
     // The last three raise `badopt` on a value outside their grammar rather
-    // than being ignored: `dist.c:5920` (`{reply, V}`), `:5932`
-    // (`erts_monitor_opts` returning `~0`) and `:5947` (`erts_link_opts`
+    // than being ignored: `dist.c:5922` (`{reply, V}`), `:5937`
+    // (`erts_monitor_opts` returning `~0`) and `:5951` (`erts_link_opts`
     // returning `~0`) each `goto badopt`, which delivers a LOCAL
     // `{Tag, Ref, error, badopt}` and returns the ref without touching the
     // wire. For `spawn_opt` (rather than `spawn_request`) the same sites
@@ -7880,7 +7880,7 @@ fn bif_erts_internal_dist_spawn_request_4(
     let mut monitor_tag: Option<Term> = None;
     // Options that ride the wire, in list order. A valid `{link, _}` /
     // `{monitor, _}` contributes the bare atom at the HEAD of the rebuilt list,
-    // which is where OTP's backwards rebuild puts it (`dist.c:6007-6024`).
+    // which is where OTP's backwards rebuild puts it (`dist.c:6014-6023`).
     let mut forwarded: Vec<Term> = Vec::new();
     let mut add_link = false;
     let mut add_monitor = false;
@@ -7892,7 +7892,7 @@ fn bif_erts_internal_dist_spawn_request_4(
             ReprView::Nil => break,
             ReprView::Cons(head, tail) => (head, tail),
             // Improper option list: OTP's `if (!is_nil(list)) goto badarg`
-            // (`dist.c:5967`) returns the ATOM `badarg` so the `erlang.erl`
+            // (`dist.c:5971`) returns the ATOM `badarg` so the `erlang.erl`
             // wrapper can raise with the caller's own arguments.
             _ => return Ok(cached_atom!("badarg")),
         };
@@ -7929,7 +7929,7 @@ fn bif_erts_internal_dist_spawn_request_4(
             } else if is_atom_named(&elems[0], "reply_tag") {
                 reply_tag = elems[1].clone();
             } else {
-                // OTP `dist.c:5898-5920`: error_only -> NO_SMSG;
+                // OTP `dist.c:5900-5922`: error_only -> NO_SMSG;
                 // success_only -> NO_EMSG; no -> both; yes -> neither; anything
                 // else -> badopt.
                 if is_atom_named(&elems[1], "error_only") {
@@ -8079,7 +8079,7 @@ fn bif_erts_internal_dist_spawn_request_4(
     //                                              tuple; MonOpt = whether the
     //                                              monitor option was given)
     //
-    // OTP `dist.c:6070`: `ok_result = ref` for `am_spawn_request`, else
+    // OTP `dist.c:6071`: `ok_result = ref` for `am_spawn_request`, else
     // `ok_result = TUPLE2(hp, ref, spawns_monitor)`. Returning the tuple for
     // `spawn_request` makes the wrapper's `Ref when is_reference(Ref)` clause
     // fail with `case_clause`, silently killing the initiating process.
@@ -8948,7 +8948,7 @@ fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception
         // OTP: `{async_dist, boolean()}` -> `SPO_ASYNC_DIST`, which becomes the
         // child's `F_ASYNC_DIST` process flag. DREAM carries it to
         // `ProcessFlags::async_dist`, the busy-dist-port park exemption.
-        // OTP source: `erl_process.c:12290-12305`.
+        // OTP source: `erl_process.c:12289-12304`.
         out.async_dist = Some(if is_atom_named(&val, "true") {
             true
         } else if is_atom_named(&val, "false") {
@@ -19265,13 +19265,13 @@ mod tests {
     /// This is the property that makes the receiver's closed accepted set the
     /// only gate: OTP intercepts exactly `link` / `monitor` and the four
     /// `{reply_tag,_}` / `{reply,_}` / `{monitor,_}` / `{link,_}` tuples and
-    /// passes the rest through untouched (`dist.c:5874-5960` plus the rebuild
-    /// at `:5975-6060`). DREAM used to rebuild the list from scratch out of two
+    /// passes the rest through untouched (`dist.c:5874-5971` plus the rebuild
+    /// at `:5975-6062`). DREAM used to rebuild the list from scratch out of two
     /// booleans, so `{priority, high}` -- a valid option a real OTP peer
     /// honours -- could never reach the wire.
     ///
     /// The rebuilt list is `[link?, monitor? | survivors]`: OTP writes the two
-    /// added atoms at the head of its backwards rebuild (`dist.c:6007-6024`).
+    /// added atoms at the head of its backwards rebuild (`dist.c:6014-6023`).
     #[test]
     fn dist_spawn_request_forwards_unintercepted_options_verbatim() {
         let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
@@ -19379,7 +19379,7 @@ mod tests {
     /// requester then waited forever for a reply that OTP would have refused
     /// synchronously.
     ///
-    /// OTP: `dist.c:5920` / `:5932` / `:5947` each `goto badopt`, landing at
+    /// OTP: `dist.c:5922` / `:5937` / `:5951` each `goto badopt`, landing at
     /// `dist.c:6203` (`error = am_badopt` -> `send_error:`).
     #[test]
     fn dist_spawn_request_badopts_malformed_reply_link_and_monitor_values() {
@@ -19463,7 +19463,7 @@ mod tests {
     }
 
     /// An improper option list is `badarg` at the sender -- OTP's
-    /// `if (!is_nil(list)) goto badarg` (`dist.c:5967`) returns the ATOM
+    /// `if (!is_nil(list)) goto badarg` (`dist.c:5971`) returns the ATOM
     /// `badarg` so the `erlang.erl` wrapper raises with the caller's own
     /// arguments. Distinct from the RECEIVER, where an improper list is
     /// `badopt` and the connection survives.

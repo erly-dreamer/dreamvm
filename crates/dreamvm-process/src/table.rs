@@ -197,7 +197,7 @@ fn term_is_atom(term: &Term, name: &str) -> bool {
 
 /// Read `{max_heap_size, N | #{...}}`'s value into `out`, OTP-faithfully.
 ///
-/// Mirrors `erts_max_heap_size` (`erl_gc.c:3794-3841`): a non-negative small
+/// Mirrors `erts_max_heap_size` (`erl_gc.c:3794-3842`): a non-negative small
 /// integer, or a map whose `size` key is mandatory and whose `kill`,
 /// `error_logger` and `include_shared_binaries` keys must each be `true` or
 /// `false`. Anything else is a bad option.
@@ -252,7 +252,7 @@ fn read_max_heap_size(val: &Term, out: &mut SpawnOpts) -> Result<(), BadSpawnOpt
 
 /// Validate a `{link, LinkOpts}` value list.
 ///
-/// OTP `erts_link_opts` (`bif.c:670-693`): a proper list whose only accepted
+/// OTP `erts_link_opts` (`bif.c:670-694`): a proper list whose only accepted
 /// element is the atom `priority`.
 fn validate_link_opts(val: &Term) -> Result<(), BadSpawnOpt> {
     let mut cur = val;
@@ -1316,7 +1316,7 @@ pub struct PendingDistSpawnRequest {
     /// target's business to accept or `badopt`.
     ///
     /// OTP: `erts_internal_dist_spawn_request_4`'s option loop and list rebuild
-    /// (`dist.c:5874-6060`).
+    /// (`dist.c:5874-6062`).
     pub options: dreamvm_term::OffHeapTerm,
 }
 
@@ -6107,7 +6107,7 @@ impl ProcessTable {
     /// govern what the *initiator* delivers to itself locally and have no
     /// meaning at the target. OTP calls the shared parser from `dist.c` with
     /// `tag = NULL, message_opt = 0` precisely so both are rejected
-    /// (`erl_process.c:12370-12385`), which is why the sender strips them from
+    /// (`erl_process.c:12370-12395`), which is why the sender strips them from
     /// the list before it reaches the wire.
     ///
     /// An improper list is a bad option, not a framing fault: the parser
@@ -6123,7 +6123,7 @@ impl ProcessTable {
     ///
     /// # OTP citation
     ///
-    /// `erts_parse_spawn_opts` (`erts/emulator/beam/erl_process.c:12222-12433`),
+    /// `erts_parse_spawn_opts` (`erts/emulator/beam/erl_process.c:12222-12434`),
     /// called from `dist.c:2930`.
     pub fn parse_dist_spawn_opts(&self, opts: &Term) -> Result<DistSpawnOptions, BadSpawnOpt> {
         let mut out = DistSpawnOptions::default();
@@ -14661,7 +14661,7 @@ mod tests {
     /// connection down, which is why the assertion is on the outcome variant
     /// and not on an error type.
     ///
-    /// OTP: `erts_parse_spawn_opts` (`erl_process.c:12222-12433`) called from
+    /// OTP: `erts_parse_spawn_opts` (`erl_process.c:12222-12434`) called from
     /// `dist.c:2930` with `tag = NULL, message_opt = 0`.
     #[test]
     fn dist_spawn_opt_grammar_accepts_and_rejects_by_row() {

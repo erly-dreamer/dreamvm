@@ -6,7 +6,7 @@
 //! OTP's spawn-request sender intercepts exactly `link` / `monitor` and the
 //! four `{reply_tag,_}` / `{reply,_}` / `{monitor,_}` / `{link,_}` tuples and
 //! forwards everything else to the target VERBATIM
-//! (`erts_internal_dist_spawn_request_4`, `dist.c:5874-6060`). Its receiver
+//! (`erts_internal_dist_spawn_request_4`, `dist.c:5874-6062`). Its receiver
 //! then validates the list against a CLOSED accepted set and answers `badopt`
 //! for anything outside it, WITHOUT tearing the connection down
 //! (`erts_parse_spawn_opts` at `erl_process.c:12222`, called from

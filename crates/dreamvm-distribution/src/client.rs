@@ -2213,7 +2213,7 @@ impl PeerConnection {
                 arg_list: etf_args,
                 // The option list the BIF already reduced: OTP emits the
                 // rebuilt list as the SPAWN_REQUEST control tuple's OptList
-                // (`dist.c:6060`) -- the initiator-local forms stripped, a
+                // (`dist.c:6062`) -- the initiator-local forms stripped, a
                 // valid `{link,_}` / `{monitor,_}` collapsed to the bare atom,
                 // and everything else forwarded untouched. Nothing is
                 // reconstructed here from a set of options this crate happens

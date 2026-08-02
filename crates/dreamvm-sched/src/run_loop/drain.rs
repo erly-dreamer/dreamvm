@@ -5738,7 +5738,7 @@ impl Scheduler {
                         },
                         // Option list outside the accepted set: `badopt` with a
                         // zero flag word, connection untouched. OTP
-                        // `dist.c:2930-2975`.
+                        // `dist.c:2930-2977`.
                         DistSpawnOutcome::BadOpt => PendingDistSpawnReply {
                             peer_node,
                             to: from_inner,
