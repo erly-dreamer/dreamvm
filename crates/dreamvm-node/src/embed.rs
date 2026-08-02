@@ -2821,8 +2821,18 @@ mod multi_scheduler_tests {
                             ..
                         } = *message
                     {
-                        assert!(options.options().expect("sender builds a proper opts list").contains(&SpawnOption::Link));
-                        assert!(options.options().expect("sender builds a proper opts list").contains(&SpawnOption::Monitor));
+                        assert!(
+                            options
+                                .options()
+                                .expect("sender builds a proper opts list")
+                                .contains(&SpawnOption::Link)
+                        );
+                        assert!(
+                            options
+                                .options()
+                                .expect("sender builds a proper opts list")
+                                .contains(&SpawnOption::Monitor)
+                        );
                         return (request_id, from);
                     }
                 }
