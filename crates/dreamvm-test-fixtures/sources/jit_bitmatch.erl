@@ -9,7 +9,14 @@
 %% and a tail bind -- plus the fail-branch (the non-matching fall-through
 %% clause) and, over a large binary, a mid-loop GC.
 -module(jit_bitmatch).
--export([sum32/2, sum_bits/2, tail_lens/2, sum32_bits/2, partial_tail_case/0]).
+-export([
+    sum32/2,
+    sum_bits/2,
+    tail_lens/2,
+    sum32_bits/2,
+    partial_tail_case/0,
+    rollback_commands/3
+]).
 
 %% Aligned 32-bit big-endian field walk (the binary_parse hot shape), summed
 %% mod 2^32. The tail clause returns the accumulator when fewer than 32 bits
@@ -47,3 +54,16 @@ sum32_bits(_Tail, Acc) ->
 %% ordinary test inputs.
 partial_tail_case() ->
     sum32_bits(<<0, 0, 0, 5, 2:2>>, 0).
+
+%% The case fuses two integer extractions and a later literal comparison into
+%% one bs_match command list. On <<1, 2, 0>> both extractions succeed before
+%% the literal fails. Original and MatchBin receive the same subject. Keeping
+%% Original in the success value makes OTP retain that copy while MatchBin
+%% becomes the context that the native tier test inspects after failure.
+rollback_commands(Original, Sentinel, MatchBin) ->
+    case MatchBin of
+        <<First:8, Second:8, 2#111:3, _/bitstring>> ->
+            {matched, First, Second, Original};
+        _ ->
+            {failed, Sentinel}
+    end.

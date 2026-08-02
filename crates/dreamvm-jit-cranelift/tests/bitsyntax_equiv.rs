@@ -17,6 +17,9 @@
 //!   through a self-tail backedge to the final match failure.
 //! - `sum_bits/2` -- unaligned sub-byte integer fields (3 + 5 bits), a
 //!   multi-extract `bs_match` command list.
+//! - `rollback_commands/3` -- integer commands succeed before a later literal
+//!   mismatch; native failure restores the cursor and commits none of the
+//!   deferred destination writes.
 //! - `tail_lens/2` -- a register-sized sub-binary extract (`Chunk:Len/binary`)
 //!   compiles to a standalone `bs_get_binary2`, which the JIT NOW admits (the
 //!   bs-decode-inline increment): the function is JIT-compiled and byte-identical
@@ -31,8 +34,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
+use dreamvm_ir::{AtomLowerer, BsMatchCommand, DreamModule, Instruction, Operand, Register, lower};
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, execute_jit, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Pid, Term};
 
@@ -61,6 +64,7 @@ fn assert_equiv(
     bif: &BifTable,
     expect_compiled: bool,
 ) -> Term {
+    let arity = args.len() as u32;
     let interp = dreamvm_interp::call_function(module, func.clone(), args, bif)
         .expect("interpreter must produce a result");
 
@@ -71,7 +75,7 @@ fn assert_equiv(
         &mut compiler,
         module,
         func.clone(),
-        2,
+        arity,
         args,
         bif,
     )
@@ -84,15 +88,15 @@ fn assert_equiv(
 
     if expect_compiled {
         assert!(
-            cache.get_compiled(module, func, 2).is_some()
-                && !cache.is_interpreter_only(module, func, 2),
-            "{func:?}/2 must be JIT-compiled (not interpreter-only): the \
+            cache.get_compiled(module, func, arity).is_some()
+                && !cache.is_interpreter_only(module, func, arity),
+            "{func:?}/{arity} must be JIT-compiled (not interpreter-only): the \
              differential is only meaningful when the JIT side compiled"
         );
     } else {
         assert!(
-            cache.is_interpreter_only(module, func, 2),
-            "{func:?}/2 must be rejected (interpreter-only): it carries an \
+            cache.is_interpreter_only(module, func, arity),
+            "{func:?}/{arity} must be rejected (interpreter-only): it carries an \
              opcode the JIT does not admit, so it must deopt cleanly"
         );
     }
@@ -151,6 +155,9 @@ fn jit_bitsyntax_matches_interpreter() {
     let sum32_bits = atoms.intern("sum32_bits").expect("sum32_bits");
     let sum_bits = atoms.intern("sum_bits").expect("sum_bits");
     let tail_lens = atoms.intern("tail_lens").expect("tail_lens");
+    let rollback_commands = atoms
+        .intern("rollback_commands")
+        .expect("rollback_commands");
 
     // --- sum32: aligned 32-bit walk (the hot shape) ---
     // Empty subject: the bs_match on <<>> fails immediately -> base clause
@@ -216,6 +223,125 @@ fn jit_bitsyntax_matches_interpreter() {
         &[Term::binary(vec![]), Term::int(3)],
         &bif,
         true,
+    );
+
+    // --- rollback_commands: extractions succeed, later literal fails ---
+    // Pin the register allocation emitted by the real OTP compiler. The
+    // failure-only assertion below is meaningful only while x3 and x4 are the
+    // pending integer destinations and a later command can reject the match.
+    let rollback_start = module
+        .resolve_function(&rollback_commands, 3)
+        .expect("resolve rollback_commands/3");
+    let rollback_end = module
+        .functions
+        .iter()
+        .filter_map(|function| module.label_offsets.get(&function.entry).copied())
+        .filter(|start| *start > rollback_start)
+        .min()
+        .unwrap_or(module.instructions.len());
+    let rollback_match = module.instructions[rollback_start..rollback_end]
+        .iter()
+        .find_map(|instruction| match instruction {
+            Instruction::BsMatch {
+                ctx: Operand::Register(Register::X(2)),
+                commands,
+                ..
+            } => Some(commands.as_slice()),
+            _ => None,
+        })
+        .expect("rollback_commands/3 must match through the retained x2 context");
+    assert!(
+        matches!(
+            rollback_match,
+            [
+                BsMatchCommand::EnsureAtLeast { size: 19, unit: 1 },
+                BsMatchCommand::Integer {
+                    size: 8,
+                    unit: 1,
+                    dst: Register::X(3),
+                    ..
+                },
+                BsMatchCommand::Integer {
+                    size: 8,
+                    unit: 1,
+                    dst: Register::X(4),
+                    ..
+                },
+                BsMatchCommand::Eq { bits: 3, value: 7 }
+            ]
+        ),
+        "the OTP fixture must extract into x3 and x4 before a later command fails: \
+         {rollback_match:?}"
+    );
+
+    let failed = atoms.intern("failed").expect("failed");
+    let failure_subject = Term::binary(vec![1, 2, 0]);
+    let failure_args = [failure_subject.clone(), Term::int(99), failure_subject];
+    let expected_failure = Term::tuple(vec![Term::atom_indexed(failed), Term::int(99)]);
+    assert_eq!(
+        assert_equiv(&module, &rollback_commands, &failure_args, &bif, true,),
+        expected_failure
+    );
+
+    // Execute the compiled entry over a visible register slab. x3 and x4 start
+    // with sentinels distinct from the extracted bytes. The retained x2 match
+    // context exposes its cursor directly after native return, while both
+    // destinations prove that successful integer commands remained deferred
+    // when the literal command failed.
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let compiled = compiler
+        .compile_function(&module, rollback_commands.clone(), 3)
+        .expect("rollback_commands/3 must compile");
+    let first_destination_sentinel = Term::int(0x5a5a);
+    let second_destination_sentinel = Term::int(0x6b6b);
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = failure_args[0].clone();
+    x_regs[1] = failure_args[1].clone();
+    x_regs[2] = failure_args[2].clone();
+    x_regs[3] = first_destination_sentinel.clone();
+    x_regs[4] = second_destination_sentinel.clone();
+    let mut fcalls = 4_000;
+    let native = execute_jit(
+        compiled.code_ptr,
+        rollback_commands.clone(),
+        3,
+        &module,
+        None,
+        &mut x_regs,
+        &bif,
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let native_value = match native {
+        dreamvm_interp::LeafJitOutcome::Ran(result) => {
+            result.expect("native rollback_commands/3 result")
+        }
+        _ => panic!("rollback_commands/3 must complete in native code"),
+    };
+    assert_eq!(native_value, expected_failure);
+    let retained_context = x_regs[2]
+        .as_match_context()
+        .expect("failed native bs_match must retain the x2 match context");
+    assert_eq!(
+        retained_context.bit_pos(),
+        0,
+        "a failed bs_match must restore the original context cursor"
+    );
+    assert_eq!(
+        retained_context.bits_remaining(),
+        24,
+        "the restored context must expose the complete three-byte subject"
+    );
+    assert_eq!(
+        x_regs[3], first_destination_sentinel,
+        "a failed bs_match must not commit the first integer extraction"
+    );
+    assert_eq!(
+        x_regs[4], second_destination_sentinel,
+        "a failed bs_match must not commit the second integer extraction"
     );
 
     // --- tail_lens: register-sized sub-binary -> standalone bs_get_binary2,

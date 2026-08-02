@@ -1390,6 +1390,17 @@ function = "partial_tail_case"
 args = []
 expected_value = "5"
 
+# The real OTP compiler fuses the first field extraction and following literal
+# comparison into one bs_match command list. Both integer extractions succeed
+# for <<1,2,0>>, then the literal comparison fails. This pins the fail result
+# to OTP; the native tier test inspects the retained context and destinations.
+[[entries]]
+name = "jit_bitmatch_rollback_after_deferred_write"
+fixture = "jit_bitmatch"
+function = "rollback_commands"
+args = ["<<1,2,0>>", "99", "<<1,2,0>>"]
+expected_value = "{failed,99}"
+
 # --- v0.5 Z3: the carried A1 "ws_header" entry + sub-byte/utf8/skip/float gap ---
 #
 # ws_header/1 is the carried A1 entry: a WebSocket frame header's first two
