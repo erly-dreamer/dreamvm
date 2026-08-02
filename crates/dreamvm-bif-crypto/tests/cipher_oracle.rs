@@ -538,7 +538,7 @@ fn cbc_non_block_aligned_input_returns_block_aligned_prefix() {
 }
 
 #[test]
-fn unknown_cipher_is_notsup() {
+fn unknown_cipher_is_structured_badarg() {
     let table = BifTable::new();
     let err = call(
         &table,
@@ -552,9 +552,8 @@ fn unknown_cipher_is_notsup() {
         ],
     )
     .expect_err("unknown cipher must fail");
-    // DREAM raises error:notsup for an unrecognised cipher atom. Assert it is
-    // the notsup class, not a wrong success.
-    assert_eq!(error_reason(&err), "notsup");
+    // OTP 29 raises {badarg,{"api_ng.c",244},"Unknown cipher"}.
+    assert_eq!(error_reason(&err), "badarg");
 }
 
 #[test]

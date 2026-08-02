@@ -49,7 +49,8 @@
 //!
 //! `crypto:supports/0` returns a proplist of `{Category, Atoms}` tuples
 //! covering all categories.  `crypto:supports/1` returns the atom list
-//! for one named category, or raises `error:badarg` on an unknown name.
+//! for one named category, or raises `error:function_clause` on an unknown
+//! name or non-atom shape, matching the clauses in `crypto.erl`.
 
 use std::sync::OnceLock;
 
@@ -57,7 +58,10 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::{backend, hash::atom_badarg};
+use crate::{
+    backend,
+    cipher::{crypto_atom, proper_list},
+};
 
 /// Build a cached `Atom` once per `(slot, str)`. Reusing one slot per call
 /// site avoids per-call allocation while keeping the canonical atom
@@ -499,16 +503,23 @@ pub fn bif_supports_0() -> Result<Term, Exception> {
 }
 
 /// `crypto:supports/1` -- the atom list for one category. Raises
-/// `error:badarg` for an unknown category atom or non-atom input.
+/// `error:function_clause` for an unknown category atom or non-atom input.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:889`.
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` for a non-atom argument or an atom that names no
+/// Raises `error:function_clause` for a non-atom argument or an atom that names no
 /// category.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "supports", arity = 1, cost = 1)]
 pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
+    let function_clause = || {
+        Exception::function_clause_no_interner().with_synthetic_top_frame(
+            crypto_atom("crypto"),
+            crypto_atom("supports"),
+            proper_list([category.clone()]),
+        )
+    };
     let atoms = match category.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "hashs" => hash_atoms(),
@@ -518,9 +529,9 @@ pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
             "macs" => mac_atoms(),
             "curves" => curve_atoms(),
             "rsa_opts" => rsa_opt_atoms(),
-            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            _ => return Err(function_clause()),
         },
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => return Err(function_clause()),
     };
     Ok(t_list(atoms))
 }
@@ -645,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_1_unknown_category_raises_badarg() {
+    fn supports_1_unknown_category_raises_function_clause() {
         let bogus = Term::atom(Atom::from_utf8(b"flux_capacitor").unwrap());
         let err = bif_supports_1_inner(bogus).expect_err("unknown category raises");
         // Surface check: the exception is an error class.
@@ -653,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_1_non_atom_raises_badarg() {
+    fn supports_1_non_atom_raises_function_clause() {
         let bogus = Term::int(42);
         let err = bif_supports_1_inner(bogus).expect_err("non-atom raises");
         let _ = err;

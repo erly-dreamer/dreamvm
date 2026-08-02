@@ -8,7 +8,8 @@
 //! ```
 //!
 //! Returns a binary of exactly N random bytes sourced from the OS CSPRNG.
-//! Raises `error:badarg` if N is not a non-negative integer.
+//! Raises `error:badarg` if N is not in `0..=INT_MAX`, matching the native
+//! allocation bound OTP checks before creating the result binary.
 //! Raises `error:low_entropy` if the OS entropy source fails (OTP semantics).
 //!
 //! DREAM uses `ring::rand::SystemRandom`, which delegates to the OS
@@ -147,14 +148,21 @@ fn rand_below(bound: &BigUint) -> Result<BigUint, Exception> {
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` if N is not a non-negative integer or is negative.
+/// Raises `error:badarg` unless N is an integer in `0..=INT_MAX`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "strong_rand_bytes", arity = 1, cost = 10)]
 pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
     let len = match n.view() {
-        ReprView::Int(i) if i >= 0 => i as usize,
+        ReprView::Int(i) if (0..=i32::MAX as i64).contains(&i) => i as usize,
         _ => {
             let atom = atom_badarg().clone();
-            return Err(Exception::error(Term::atom(atom)));
+            let crypto = Term::atom(Atom::from_utf8(b"crypto").expect("static atom"));
+            let function =
+                Term::atom(Atom::from_utf8(b"strong_rand_bytes_nif").expect("static atom"));
+            return Err(Exception::error(Term::atom(atom)).with_synthetic_top_frame(
+                crypto,
+                function,
+                Term::cons(n.clone(), Term::nil()),
+            ));
         }
     };
 
@@ -392,6 +400,11 @@ mod tests {
     #[test]
     fn strong_rand_bytes_negative_n_raises_badarg() {
         assert!(bif_strong_rand_bytes_1_inner(Term::int(-1)).is_err());
+    }
+
+    #[test]
+    fn strong_rand_bytes_rejects_above_int_max_before_allocation() {
+        assert!(bif_strong_rand_bytes_1_inner(Term::int(i32::MAX as i64 + 1)).is_err());
     }
 
     // ---------------------------------------------------------------------------

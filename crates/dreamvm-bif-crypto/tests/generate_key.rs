@@ -1028,7 +1028,7 @@ fn compute_key_ecdh_secp256r1_round_trip() {
 }
 
 #[test]
-fn generate_key_unknown_type_returns_notsup() {
+fn generate_key_unknown_type_empty_params_reaches_provider_badarg() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "generate_key", 2)
@@ -1037,17 +1037,14 @@ fn generate_key_unknown_type_returns_notsup() {
     let result =
         unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("unsupported_key_type"), nil()]));
 
-    let err = result.expect_err("an unknown key type must raise notsup");
-    let reason = match err.value.into_repr_owned() {
-        ReprOwned::Atom(a) => a.atom().as_str().to_string(),
-        other => panic!("expected atom reason, got {other:?}"),
-    };
-    assert_eq!(
-        reason, "notsup",
-        "an unknown key type must raise error:notsup"
+    let err = result.expect_err("an unknown key type must raise provider badarg");
+    assert!(
+        matches!(err.value.view(), ReprView::Tuple(parts)
+            if matches!(parts.first().map(Term::view), Some(ReprView::Atom(atom))
+                if atom.atom().as_str() == "badarg")),
+        "unknown Type with [] must retain OTP's structured evp.c badarg, got {:?}",
+        err.value
     );
-
-    eprintln!("generate_key_unknown_type_returns_notsup: error:notsup as expected");
 }
 
 /// A recognised `ecdh` curve with no backend in this build still raises

@@ -142,6 +142,9 @@ fn expected() -> Vec<(&'static str, &'static str)> {
             "crypto_negative_key_integer",
             "8368076c000000096d00000001ff6d00000001806d00000002ff7f6d00000002ff016d00000002ff006d0000000280006d00000003ff7fff6d0000000880000000000000006d00000009ff7fffffffffffffff6a68026d0000004104f44b39759a2e6db723a6f90249972dfd08e95380f1fca470eacd1d03e5edf214befafccf223ca065f0a0db4eea93ff06a2116fca81f7a4a9436a8d917a02dede6d0000002000000000000000000000000000000000000000000000000000000000000000ff6d000000203dabe0c9d2184e797c2657698ade55312d42895f799d62b16935e347ba25e8cb7704747275657704747275656804770862616461726974687706626164617267770862616461726974687706626164617267680277066261646172677706626164617267",
         ),
+        // ---- crypto.erl wrapper/native exception taxonomy ----
+        ("crypto_wrapper_taxonomy", "true"),
+        ("crypto_wrapper_rand_bound", "true"),
         // ---- error shapes ----
         ("crypto_hash_sha1_atom_is_badarg", "badarg"),
         ("pk_verify_wrong_sig_is_false_not_exception", "false_ok"),
@@ -405,6 +408,12 @@ do(crypto_aes_cbc_roundtrip, _Dir) ->
 %% ---- negative key_integer wrapper conversion ----
 do(crypto_negative_key_integer, _Dir) ->
     hex(term_to_binary(crypto_negative_key_integer:run()));
+
+do(crypto_wrapper_taxonomy, _Dir) ->
+    bool(crypto_wrapper_taxonomy:run_without_rand());
+
+do(crypto_wrapper_rand_bound, _Dir) ->
+    bool(crypto_wrapper_taxonomy:rand_bound());
 
 %% ---- error shapes ----
 do(crypto_hash_sha1_atom_is_badarg, _Dir) ->
@@ -755,6 +764,20 @@ fn pubkey_crypto_surface_matches_otp() {
     )
     .expect("lower negative key_integer fixture");
     sched.register_module(Arc::new(negative_module));
+
+    let wrapper_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreamvm-test-fixtures/fixtures/crypto_wrapper_taxonomy.beam");
+    let wrapper_beam = std::fs::read(&wrapper_fixture)
+        .unwrap_or_else(|error| panic!("read {}: {error}", wrapper_fixture.display()));
+    let wrapper_repr =
+        dreamvm_loader::parse_beam(&wrapper_beam).expect("parse crypto wrapper fixture");
+    let wrapper_module: DreamModule = lower(
+        &wrapper_repr,
+        &TableLowerer(sched.atom_table()),
+        &dreamvm::build_bif_table(),
+    )
+    .expect("lower crypto wrapper fixture");
+    sched.register_module(Arc::new(wrapper_module));
 
     let fixtures_str = fixtures.to_str().expect("utf8 fixtures path");
 

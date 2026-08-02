@@ -18,7 +18,7 @@
 //!
 //! Raises `error:badarg` if Key or Data are not iodata, or if the SubType
 //! is invalid for the given Type.
-//! Raises `error:notsup` if Mac type is not recognised.
+//! Raises a structured `error:badarg` if the MAC type is not recognised.
 //!
 //! DREAM backends:
 //! - hmac: `hmac` + RustCrypto digest crates (RFC 2104-identical to OpenSSL).
@@ -61,7 +61,7 @@ use crate::hash::{atom_badarg, flatten_iodata};
 /// # Errors
 ///
 /// Raises `error:badarg` if Key or Data are not iodata or SubType is invalid.
-/// Raises `error:notsup` if mac_type is unknown.
+/// Raises a structured `error:badarg` if `mac_type` is unknown.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "mac", arity = 4, cost = 50)]
 pub fn bif_mac_4(
     mac_type: Term,

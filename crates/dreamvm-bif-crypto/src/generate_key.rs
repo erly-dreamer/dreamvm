@@ -151,8 +151,12 @@ use dreamvm_term::{ReprView, Term};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
+use crate::cipher::{crypto_atom, crypto_nif_error, proper_list};
 use crate::hash::{atom_badarg, atom_notsup};
-use crate::pubkey::{key_integer_to_biguint, to_rsa_biguint, wrapped_key_integer_list_to_biguints};
+use crate::pubkey::{
+    is_known_otp_ec_curve, key_integer_to_biguint, to_rsa_biguint,
+    wrapped_key_integer_list_to_biguints,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -961,14 +965,42 @@ fn dss_params(params: &Term) -> Result<Vec<Vec<u8>>, Exception> {
     })
 }
 
+fn generate_function_clause(type_term: &Term, params: &Term, priv_in: &Term) -> Exception {
+    Exception::function_clause_no_interner().with_synthetic_top_frame(
+        crypto_atom("crypto"),
+        crypto_atom("generate_key"),
+        proper_list([type_term.clone(), params.clone(), priv_in.clone()]),
+    )
+}
+
+fn generate_provider_error(
+    error: Exception,
+    type_term: &Term,
+    params: &Term,
+    priv_in: &Term,
+    public_arity: usize,
+) -> Exception {
+    let args = if public_arity == 2 {
+        vec![type_term.clone(), params.clone()]
+    } else {
+        vec![type_term.clone(), params.clone(), priv_in.clone()]
+    };
+    error.with_synthetic_top_frame(
+        crypto_atom("crypto"),
+        crypto_atom("generate_key"),
+        proper_list(args),
+    )
+}
+
 fn dispatch_generate_key_direct(
     type_term: &Term,
     params: &Term,
     priv_in: &Term,
+    public_arity: usize,
 ) -> Result<Term, Exception> {
     let type_atom = match type_term.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => return Err(generate_function_clause(type_term, params, priv_in)),
     };
 
     match type_atom.as_str() {
@@ -988,16 +1020,25 @@ fn dispatch_generate_key_direct(
                 // Brainpool + binary (sect*/c2*) curves are closed by the
                 // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
                 // the default build gets `Ok(None)` and keeps `notsup`.
-                other => match crate::backend::ecdh_generate(
-                    other,
-                    ecdh_priv_scalar(priv_in)?.as_deref(),
-                )? {
-                    Some((pub_bytes, priv_bytes)) => Ok(make_tuple2(
-                        Term::binary(pub_bytes),
-                        Term::binary(priv_bytes),
-                    )),
-                    None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
-                },
+                other if is_known_otp_ec_curve(other) => {
+                    match crate::backend::ecdh_generate(
+                        other,
+                        ecdh_priv_scalar(priv_in)?.as_deref(),
+                    )? {
+                        Some((pub_bytes, priv_bytes)) => Ok(make_tuple2(
+                            Term::binary(pub_bytes),
+                            Term::binary(priv_bytes),
+                        )),
+                        None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                    }
+                }
+                _ => Err(generate_provider_error(
+                    crypto_nif_error("ec.c", "badarg", 391, "Couldn't get Curve definition"),
+                    type_term,
+                    params,
+                    priv_in,
+                    public_arity,
+                )),
             }
         }
         "eddsa" => {
@@ -1018,7 +1059,7 @@ fn dispatch_generate_key_direct(
                         Term::binary(priv_bytes),
                     ))
                 }
-                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                _ => Err(generate_function_clause(type_term, params, priv_in)),
             }
         }
         // eddh (OTP 29): Edwards-curve Diffie-Hellman keygen. The math is
@@ -1031,12 +1072,12 @@ fn dispatch_generate_key_direct(
         "eddh" => {
             let curve = match params.view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(Exception::function_clause_no_interner()),
+                _ => return Err(generate_function_clause(type_term, params, priv_in)),
             };
             match curve.as_str() {
                 "x25519" => x25519_generate(priv_in),
                 "x448" => x448_generate(priv_in),
-                _ => Err(Exception::function_clause_no_interner()),
+                _ => Err(generate_function_clause(type_term, params, priv_in)),
             }
         }
         "rsa" => unreachable!("RSA is routed through the blocking-work seam"),
@@ -1064,7 +1105,14 @@ fn dispatch_generate_key_direct(
                 Term::binary(priv_bytes),
             ))
         }
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ if matches!(params.view(), ReprView::Nil) => Err(generate_provider_error(
+            crypto_nif_error("evp.c", "badarg", 259, "Bad key type"),
+            type_term,
+            params,
+            priv_in,
+            public_arity,
+        )),
+        _ => Err(generate_function_clause(type_term, params, priv_in)),
     }
 }
 
@@ -1072,11 +1120,13 @@ fn dispatch_generate_key(
     type_term: &Term,
     params: &Term,
     priv_in: &Term,
+    public_arity: usize,
 ) -> Result<NativeOutcome, Exception> {
     if matches!(type_term.view(), ReprView::Atom(a) if a.atom().as_str() == "rsa") {
         rsa_generate(params, priv_in)
     } else {
-        dispatch_generate_key_direct(type_term, params, priv_in).map(NativeOutcome::Return)
+        dispatch_generate_key_direct(type_term, params, priv_in, public_arity)
+            .map(NativeOutcome::Return)
     }
 }
 
@@ -1092,14 +1142,15 @@ fn dispatch_generate_key(
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when `Type` is not an atom or `Params` is not the
-/// shape that type expects, and `error:function_clause` for a `Params` list of
-/// the wrong arity, matching the Erlang wrapper's own clause heads. Raises
-/// `error:notsup` for a type or named curve this build does not carry.
+/// Unknown types and unknown EdDH/EdDSA curves retain the Erlang wrapper's
+/// `function_clause`, except the generic `generate_key(Type, [], _)` provider
+/// path, which reports OTP's structured `evp.c` badarg. Invalid ECDH curves
+/// report the provider's structured `ec.c` badarg; known unavailable curves
+/// remain `error:notsup`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 2, cost = 200)]
 pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<NativeOutcome, Exception> {
     let undef = Term::atom(atom_undefined().clone());
-    dispatch_generate_key(&type_term, &params, &undef)
+    dispatch_generate_key(&type_term, &params, &undef, 2)
 }
 
 /// `crypto:generate_key(Type, Params, PrivateKey) -> {Public, Private}`
@@ -1113,10 +1164,11 @@ pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<NativeOutcome
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when `Type` is not an atom or `Params` is not the
-/// shape that type expects, and `error:function_clause` for a `Params` list of
-/// the wrong arity, matching the Erlang wrapper's own clause heads. Raises
-/// `error:notsup` for a type or named curve this build does not carry.
+/// Unknown types and unknown EdDH/EdDSA curves retain the Erlang wrapper's
+/// `function_clause`, except the generic `generate_key(Type, [], _)` provider
+/// path, which reports OTP's structured `evp.c` badarg. Invalid ECDH curves
+/// report the provider's structured `ec.c` badarg; known unavailable curves
+/// remain `error:notsup`.
 /// `PrivateKey` must be `undefined` for `rsa`; a scalar there is `badarg`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 3, cost = 200)]
 pub fn bif_generate_key_3(
@@ -1124,7 +1176,7 @@ pub fn bif_generate_key_3(
     params: Term,
     priv_in: Term,
 ) -> Result<NativeOutcome, Exception> {
-    dispatch_generate_key(&type_term, &params, &priv_in)
+    dispatch_generate_key(&type_term, &params, &priv_in, 3)
 }
 
 /// `crypto:compute_key(Type, OthersPublicKey, MyPrivateKey, Params) -> SharedSecret`
@@ -1139,7 +1191,9 @@ pub fn bif_generate_key_3(
 ///   `x448` (raw 56-byte secret via the safe-Rust `x448` crate). Byte-identical
 ///   to the matching `ecdh` curve.
 ///
-/// Other types/curves raise `error:notsup`.
+/// Unknown types and unknown EdDH curves raise `error:function_clause`.
+/// Unknown ECDH curves reach the native provider and raise its structured
+/// `error` reason; known curves without a configured backend remain `notsup`.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
 ///             `lib/crypto/c_src/ec.c` (`ecdh_compute_key_nif`),
@@ -1147,11 +1201,13 @@ pub fn bif_generate_key_3(
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when `Type` is not an atom, when the peer public key
+/// Raises `error:function_clause` when `Type` is unknown, and `error:badarg`
+/// when the peer public key
 /// or own private key is not a binary or integer of the length the curve or
 /// group requires, or when `Params` is not the shape that type expects, and
 /// `error:function_clause` for a `Params` list of the wrong arity. Raises
-/// `error:notsup` for a type or named curve this build does not carry.
+/// `error:notsup` for a known named curve this build does not carry. Unknown
+/// ECDH curves retain the provider's structured `error` reason.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "compute_key", arity = 4, cost = 200)]
 pub fn bif_compute_key_4(
     type_term: Term,
@@ -1159,9 +1215,22 @@ pub fn bif_compute_key_4(
     my_priv: Term,
     params: Term,
 ) -> Result<Term, Exception> {
+    let stack_args = vec![
+        type_term.clone(),
+        others_pub.clone(),
+        my_priv.clone(),
+        params.clone(),
+    ];
+    let at_compute_key = |error: Exception| {
+        error.with_synthetic_top_frame(
+            crypto_atom("crypto"),
+            crypto_atom("compute_key"),
+            proper_list(stack_args.clone()),
+        )
+    };
     let type_atom = match type_term.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => return Err(at_compute_key(Exception::function_clause_no_interner())),
     };
     match type_atom.as_str() {
         // DH: Params is `[P, G]`, not a curve atom.
@@ -1174,12 +1243,12 @@ pub fn bif_compute_key_4(
         "eddh" => {
             let curve = match params.view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(Exception::function_clause_no_interner()),
+                _ => return Err(at_compute_key(Exception::function_clause_no_interner())),
             };
             match curve.as_str() {
                 "x25519" => x25519_compute(&others_pub, &my_priv),
                 "x448" => x448_compute(&others_pub, &my_priv),
-                _ => Err(Exception::function_clause_no_interner()),
+                _ => Err(at_compute_key(Exception::function_clause_no_interner())),
             }
         }
         "ecdh" => {
@@ -1196,7 +1265,7 @@ pub fn bif_compute_key_4(
                 "x448" => x448_compute(&others_pub, &my_priv),
                 // Brainpool + binary curves via the optional OpenSSL C backend
                 // (ADR 0026); default build -> notsup.
-                other => {
+                other if is_known_otp_ec_curve(other) => {
                     let others_bytes = match others_pub.view() {
                         ReprView::Binary(b) => b.to_vec(),
                         _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
@@ -1210,9 +1279,15 @@ pub fn bif_compute_key_4(
                         None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
                     }
                 }
+                _ => Err(at_compute_key(crypto_nif_error(
+                    "ec.c",
+                    "error",
+                    84,
+                    "Bad curve def. Expect 5-tuple.",
+                ))),
             }
         }
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => Err(at_compute_key(Exception::function_clause_no_interner())),
     }
 }
 

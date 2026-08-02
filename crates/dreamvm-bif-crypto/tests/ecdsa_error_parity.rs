@@ -98,7 +98,8 @@ fn verify(
     )
 }
 
-/// Assert a result is an `error:Reason` exception whose reason atom == `expected`.
+/// Assert a result is an `error:Reason` exception whose reason atom, or
+/// structured provider-reason id, equals `expected`.
 fn assert_error_reason(r: Result<NativeOutcome, Exception>, expected: &str, context: &str) {
     match r {
         Err(e) => match e.value.view() {
@@ -108,7 +109,11 @@ fn assert_error_reason(r: Result<NativeOutcome, Exception>, expected: &str, cont
                 "{context}: expected error:{expected}, got error:{}",
                 a.atom().as_str()
             ),
-            other => panic!("{context}: expected error:{expected} atom, got {other:?}"),
+            ReprView::Tuple(parts) if !parts.is_empty() => match parts[0].view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), expected),
+                other => panic!("{context}: malformed structured reason id {other:?}"),
+            },
+            other => panic!("{context}: expected error:{expected}, got {other:?}"),
         },
         Ok(other) => panic!("{context}: expected error:{expected}, got {other:?}"),
     }

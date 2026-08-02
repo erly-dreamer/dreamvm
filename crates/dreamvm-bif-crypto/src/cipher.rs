@@ -1227,14 +1227,14 @@ fn aead_nif_error(id: &str, line: i64, message: &str) -> Exception {
     crypto_nif_error("aead.c", id, line, message)
 }
 
-fn crypto_atom(name: &str) -> Term {
+pub(crate) fn crypto_atom(name: &str) -> Term {
     Term::atom(
         name.parse::<erly_symbols::Atom>()
             .expect("crypto atoms are valid"),
     )
 }
 
-fn proper_list(items: impl IntoIterator<Item = Term>) -> Term {
+pub(crate) fn proper_list(items: impl IntoIterator<Item = Term>) -> Term {
     let items: Vec<_> = items.into_iter().collect();
     items
         .into_iter()
@@ -1245,7 +1245,7 @@ fn proper_list(items: impl IntoIterator<Item = Term>) -> Term {
 /// Reproduce the public `crypto.erl` wrapper's EEP-54 re-raise around a NIF
 /// error. `erl_arg_num` is already remapped from the C NIF argument position
 /// to the public Erlang function's argument position.
-fn with_crypto_error_context(
+pub(crate) fn with_crypto_error_context(
     error: Exception,
     reported_args: impl IntoIterator<Item = Term>,
     erl_arg_num: Option<i64>,
@@ -1257,7 +1257,7 @@ fn with_crypto_error_context(
     Exception::error_3(error.value, proper_list(reported_args), error_info)
 }
 
-fn crypto_nif_error(file: &str, id: &str, line: i64, message: &str) -> Exception {
+pub(crate) fn crypto_nif_error(file: &str, id: &str, line: i64, message: &str) -> Exception {
     let charlist = |value: &str| {
         value.bytes().rev().fold(Term::nil(), |tail, byte| {
             Term::cons(Term::int(byte as i64), tail)
@@ -2073,8 +2073,9 @@ pub fn bif_crypto_get_data_1(state: Term) -> Result<Term, Exception> {
 ///
 /// The same faults as `crypto_init/3,4` -- an unknown or wrong-shaped cipher
 /// name, a key or IV of the wrong type or length, a malformed `FlagOrOptions`
-/// -- plus `error:badarg` when `Data` is not `iodata()`, and `error:notsup` for
-/// a cipher this build does not carry.
+/// -- plus `error:badarg` when `Data` is not `iodata()`. Unknown cipher atoms
+/// retain OTP's structured `api_ng.c` badarg; known unavailable backends remain
+/// `error:notsup`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time", arity = 4, cost = 20)]
 pub fn bif_crypto_one_time_4(
     cipher: Term,
@@ -2083,7 +2084,13 @@ pub fn bif_crypto_one_time_4(
     flag_or_opts: Term,
 ) -> Result<Term, Exception> {
     let iv = Term::binary(Vec::new());
-    one_time_impl(cipher, key, iv, data, flag_or_opts)
+    let stack_args = vec![
+        cipher.clone(),
+        key.clone(),
+        data.clone(),
+        flag_or_opts.clone(),
+    ];
+    one_time_impl(cipher, key, iv, data, flag_or_opts, stack_args)
 }
 
 /// `crypto:crypto_one_time(Cipher, Key, IV, Data, FlagOrOptions) -> binary()`
@@ -2094,8 +2101,9 @@ pub fn bif_crypto_one_time_4(
 ///
 /// The same faults as `crypto_init/3,4` -- an unknown or wrong-shaped cipher
 /// name, a key or IV of the wrong type or length, a malformed `FlagOrOptions`
-/// -- plus `error:badarg` when `Data` is not `iodata()`, and `error:notsup` for
-/// a cipher this build does not carry.
+/// -- plus `error:badarg` when `Data` is not `iodata()`. Unknown cipher atoms
+/// retain OTP's structured `api_ng.c` badarg; known unavailable backends remain
+/// `error:notsup`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time", arity = 5, cost = 20)]
 pub fn bif_crypto_one_time_5(
     cipher: Term,
@@ -2104,7 +2112,14 @@ pub fn bif_crypto_one_time_5(
     data: Term,
     flag_or_opts: Term,
 ) -> Result<Term, Exception> {
-    one_time_impl(cipher, key, iv, data, flag_or_opts)
+    let stack_args = vec![
+        cipher.clone(),
+        key.clone(),
+        iv.clone(),
+        data.clone(),
+        flag_or_opts.clone(),
+    ];
+    one_time_impl(cipher, key, iv, data, flag_or_opts, stack_args)
 }
 
 fn one_time_impl(
@@ -2113,17 +2128,35 @@ fn one_time_impl(
     iv: Term,
     data: Term,
     flag_or_opts: Term,
+    stack_args: Vec<Term>,
 ) -> Result<Term, Exception> {
     let name = match cipher.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
+    let options = parse_cipher_options(&flag_or_opts)?;
     let key_bytes = flatten_iodata(&key)?;
+
+    if cipher_key_len_is_valid(&name, key_bytes.len()).is_none() {
+        return Err(
+            crypto_api_error("badarg", 244, "Unknown cipher").with_synthetic_top_frame(
+                crypto_atom("crypto"),
+                crypto_atom("crypto_one_time"),
+                proper_list(stack_args),
+            ),
+        );
+    }
+
     let iv_bytes = flatten_iodata(&iv)?;
     let data_bytes = flatten_iodata(&data)?;
-    let options = parse_cipher_options(&flag_or_opts)?;
 
-    let kind = resolve_cipher(&name, key_bytes.len())?;
+    let kind = resolve_cipher(&name, key_bytes.len()).map_err(|_| {
+        crypto_api_error("badarg", 244, "Unknown cipher").with_synthetic_top_frame(
+            crypto_atom("crypto"),
+            crypto_atom("crypto_one_time"),
+            proper_list(stack_args.clone()),
+        )
+    })?;
     // AEAD ciphers must use crypto_one_time_aead/{6,7} for one-shot use.
     if matches!(kind, CipherKind::Aead) {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
@@ -2167,9 +2200,20 @@ pub fn bif_crypto_one_time_aead_6(
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
     let key_bytes = flatten_iodata(&key)?;
-    let default_tag_len = default_aead_tag_len(&cipher_name)?;
+    let default_tag_len = default_aead_tag_len(&cipher, &cipher_name)?;
     let tag_or_len = Term::int(default_tag_len as i64);
-    aead_impl(cipher, key_bytes, iv, in_text, aad, tag_or_len, encrypt)
+    aead_impl(
+        cipher,
+        key_bytes,
+        iv,
+        in_text,
+        aad,
+        tag_or_len,
+        AeadCallContext {
+            encrypt,
+            stack_args: None,
+        },
+    )
 }
 
 /// `crypto:crypto_one_time_aead(Cipher, Key, IV, InText, AAD, TagOrLen, EncFlag) -> Result`
@@ -2198,16 +2242,54 @@ pub fn bif_crypto_one_time_aead_7(
 ) -> Result<Term, Exception> {
     let encrypt = parse_bool_atom(&enc_flag)?;
     let key_bytes = flatten_iodata(&key)?;
-    aead_impl(cipher, key_bytes, iv, in_text, aad, tag_or_len, encrypt)
+    let stack_args = vec![
+        cipher.clone(),
+        key.clone(),
+        iv.clone(),
+        in_text.clone(),
+        aad.clone(),
+        tag_or_len.clone(),
+        enc_flag,
+    ];
+    aead_impl(
+        cipher,
+        key_bytes,
+        iv,
+        in_text,
+        aad,
+        tag_or_len,
+        AeadCallContext {
+            encrypt,
+            stack_args: Some(stack_args),
+        },
+    )
 }
 
-fn default_aead_tag_len(cipher: &str) -> Result<usize, Exception> {
+struct AeadCallContext {
+    encrypt: bool,
+    stack_args: Option<Vec<Term>>,
+}
+
+fn default_aead_tag_len(cipher: &Term, name: &str) -> Result<usize, Exception> {
     // OTP: lib/crypto/src/crypto.erl:aead_tag_len/1.
-    match cipher {
+    match name {
         "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "sm4_gcm" | "sm4_ccm"
         | "chacha20_poly1305" => Ok(16),
         "aes_128_ccm" | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" => Ok(12),
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => Err(Exception::error(Term::tuple(vec![
+            crypto_atom("badarg"),
+            "Not an AEAD cipher"
+                .bytes()
+                .rev()
+                .fold(Term::nil(), |tail, byte| {
+                    Term::cons(Term::int(byte as i64), tail)
+                }),
+        ]))
+        .with_synthetic_top_frame(
+            crypto_atom("crypto"),
+            crypto_atom("aead_tag_len"),
+            proper_list([cipher.clone()]),
+        )),
     }
 }
 
@@ -2218,8 +2300,12 @@ fn aead_impl(
     in_text: Term,
     aad: Term,
     tag_or_len: Term,
-    encrypt: bool,
+    context: AeadCallContext,
 ) -> Result<Term, Exception> {
+    let AeadCallContext {
+        encrypt,
+        stack_args,
+    } = context;
     let name = match cipher.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
@@ -2387,7 +2473,18 @@ fn aead_impl(
             tag_or_len,
             encrypt,
         ),
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => {
+            let error = aead_nif_error("badarg", 215, "Unknown cipher or invalid key size");
+            Err(if let Some(args) = stack_args {
+                error.with_synthetic_top_frame(
+                    crypto_atom("crypto"),
+                    crypto_atom("crypto_one_time_aead"),
+                    proper_list(args),
+                )
+            } else {
+                error
+            })
+        }
     }
 }
 

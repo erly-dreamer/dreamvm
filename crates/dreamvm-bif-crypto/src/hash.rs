@@ -5,10 +5,10 @@
 //! ```erlang
 //! crypto:hash(sha256, <<"abc">>) -> <<...32 bytes...>>
 //! crypto:hash_xof(shake128, <<"abc">>, 32) -> <<...32 bytes...>>
-//! crypto:hash(unknown_algo, <<"abc">>) -> raises error:notsup
+//! crypto:hash(unknown_algo, <<"abc">>) -> raises structured error:badarg
 //! ```
 //!
-//! OTP raises `error:notsup` for unsupported algorithms (not `badarg`).
+//! OTP raises a structured `error:badarg` for an unknown digest atom.
 //! The Erlang wrapper `hash/2` calls the `hash_nif/3` native leaf; `hash_xof/3`
 //! calls `hash_xof_nif/4`.
 //!
@@ -177,7 +177,7 @@ fn badarg() -> Exception {
 /// # Errors
 ///
 /// Raises `error:badarg` if the second argument is not a binary.
-/// Raises `error:notsup` if the algorithm atom is not recognised.
+/// Raises a structured `error:badarg` if the algorithm atom is not recognised.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash", arity = 2, cost = 10)]
 pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     let data_bytes = flatten_iodata(&data)?;

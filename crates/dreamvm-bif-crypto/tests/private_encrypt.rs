@@ -33,7 +33,7 @@
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_term::{ReprOwned, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -103,6 +103,10 @@ fn err_reason(r: Result<NativeOutcome, Exception>) -> String {
     match r {
         Err(e) => match e.value.into_repr_owned() {
             ReprOwned::Atom(a) => a.atom().as_str().to_string(),
+            ReprOwned::Tuple(parts) if !parts.is_empty() => match parts[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                other => panic!("expected structured reason id atom, got {other:?}"),
+            },
             other => panic!("expected atom reason, got {other:?}"),
         },
         Ok(t) => panic!("expected an exception, got Ok({t:?})"),
@@ -377,7 +381,7 @@ fn public_decrypt_rejects_corrupt_block() {
 }
 
 #[test]
-fn non_rsa_alg_is_notsup() {
+fn non_rsa_alg_is_structured_badarg() {
     let tbl = BifTable::new();
     let enc = tbl
         .lookup("crypto", "private_encrypt", 4)
@@ -391,5 +395,8 @@ fn non_rsa_alg_is_notsup() {
             pkcs1_opts(),
         ],
     ));
-    assert_eq!(reason, "notsup", "a non-rsa algorithm must raise notsup");
+    assert_eq!(
+        reason, "badarg",
+        "a non-rsa algorithm must retain OTP's pkey.c badarg"
+    );
 }

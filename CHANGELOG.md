@@ -86,6 +86,11 @@ socket backend. Public `file:sendfile/2,5` also reaches the existing native
 transfer for DREAM's classic socket resource, preserving OTP's byte counts,
 payloads, option validation, and filesystem error shapes.
 
+Crypto wrapper failures now preserve OTP's exception taxonomy and top stack
+MFA across unknown ciphers, key families and curves, public-key algorithms and
+digests, RSA crypt directions, `supports/1`, and `bytes_to_integer/1`.
+`strong_rand_bytes/1` also rejects sizes above `INT_MAX` before allocation.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

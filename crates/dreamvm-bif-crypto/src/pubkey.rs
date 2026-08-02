@@ -69,6 +69,7 @@ use dreamvm_term::{ReprView, Term};
 use num_bigint::{BigUint, Sign};
 use num_traits::Zero;
 
+use crate::cipher::{crypto_atom, crypto_nif_error, proper_list, with_crypto_error_context};
 use crate::hash::{atom_badarg, atom_notsup, digest_fixed, flatten_iodata};
 
 // ---------------------------------------------------------------------------
@@ -348,14 +349,22 @@ pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, 
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the argument is neither a binary nor the atom
-/// `undefined`, and when the binary is too large to convert.
+/// Raises `error:function_clause` when the argument is neither a binary nor
+/// the atom `undefined`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "bytes_to_integer", arity = 1, cost = 5)]
 pub fn bif_bytes_to_integer_1(bin: Term) -> Result<Term, Exception> {
     let bytes = match bin.view() {
         ReprView::Binary(b) => b.to_vec(),
         ReprView::Atom(atom) if atom.atom().as_str() == "undefined" => return Ok(bin),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => {
+            return Err(
+                Exception::function_clause_no_interner().with_synthetic_top_frame(
+                    crypto_atom("crypto"),
+                    crypto_atom("bin_to_int"),
+                    proper_list([bin.clone()]),
+                ),
+            );
+        }
     };
     // Big-endian unsigned: an empty binary is 0 (OTP `<<>>` -> 0).
     let n = num_bigint::BigInt::from_bytes_be(Sign::Plus, &bytes);
@@ -439,7 +448,8 @@ fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// Raises OTP's structured `pkey.c` `badarg` when the algorithm atom is not
+/// `rsa`, and `error:badarg` when the data
 /// is not a binary, when the public key is not `[E, N]` of binaries, when the option list is
 /// malformed or names an option this direction does not accept, or when the
 /// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
@@ -452,7 +462,7 @@ pub fn bif_public_encrypt_4(
     public_key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    require_rsa_alg(&alg)?;
+    require_rsa_alg(&alg, &plaintext, &public_key, &options, false, true)?;
     let pt = flatten_iodata(&plaintext)?;
     let pub_key = parse_rsa_public_key(&public_key)?;
     let padding = parse_rsa_padding(&options)?;
@@ -493,7 +503,8 @@ pub fn bif_public_encrypt_4(
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// Raises OTP's structured `pkey.c` `badarg` when the algorithm atom is not
+/// `rsa`, and `error:badarg` when the data
 /// is not a binary, when the private key is not a supported RSA key list, when the option list is
 /// malformed or names an option this direction does not accept, or when the
 /// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
@@ -506,7 +517,7 @@ pub fn bif_private_decrypt_4(
     private_key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    require_rsa_alg(&alg)?;
+    require_rsa_alg(&alg, &ciphertext, &private_key, &options, true, false)?;
     let ct = flatten_iodata(&ciphertext)?;
     let priv_key = parse_rsa_private_key(&private_key)?;
     let padding = parse_rsa_padding(&options)?;
@@ -556,7 +567,8 @@ pub fn bif_private_decrypt_4(
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// Raises OTP's structured `pkey.c` `badarg` when the algorithm atom is not
+/// `rsa`, and `error:badarg` when the data
 /// is not a binary, when the private key is not a supported RSA key list, when the option list is
 /// malformed or names an option this direction does not accept, or when the
 /// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
@@ -569,7 +581,7 @@ pub fn bif_private_encrypt_4(
     private_key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    require_rsa_alg(&alg)?;
+    require_rsa_alg(&alg, &plaintext, &private_key, &options, true, true)?;
     let pt = flatten_iodata(&plaintext)?;
     let priv_key = parse_rsa_private_key(&private_key)?;
 
@@ -614,7 +626,8 @@ pub fn bif_private_encrypt_4(
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` when the algorithm atom is not `rsa`, when the data
+/// Raises OTP's structured `pkey.c` `badarg` when the algorithm atom is not
+/// `rsa`, and `error:badarg` when the data
 /// is not a binary, when the public key is not `[E, N]` of binaries, when the option list is
 /// malformed or names an option this direction does not accept, or when the
 /// RSA operation itself rejects the input (a wrong-length `rsa_no_padding`
@@ -627,7 +640,7 @@ pub fn bif_public_decrypt_4(
     public_key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    require_rsa_alg(&alg)?;
+    require_rsa_alg(&alg, &ciphertext, &public_key, &options, false, false)?;
     let ct = flatten_iodata(&ciphertext)?;
     let pub_key = parse_rsa_public_key(&public_key)?;
 
@@ -753,11 +766,112 @@ fn parse_rsa_legacy_padding(options: &Term) -> Result<LegacyPadding, Exception> 
 // RSA helpers
 // ---------------------------------------------------------------------------
 
-fn require_rsa_alg(alg: &Term) -> Result<(), Exception> {
+fn require_rsa_alg(
+    alg: &Term,
+    text: &Term,
+    key: &Term,
+    options: &Term,
+    is_private: bool,
+    is_encrypt: bool,
+) -> Result<(), Exception> {
     match alg.view() {
         ReprView::Atom(a) if a.atom().as_str() == "rsa" => Ok(()),
-        ReprView::Atom(_) => Err(Exception::error(Term::atom(atom_notsup().clone()))),
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => Err(pkey_error_at(
+            "badarg",
+            244,
+            "Bad algorithm",
+            "pkey_crypt",
+            vec![
+                alg.clone(),
+                text.clone(),
+                key.clone(),
+                options.clone(),
+                bool_atom(is_private),
+                bool_atom(is_encrypt),
+            ],
+            Some(1),
+        )),
+    }
+}
+
+fn pkey_error_at(
+    id: &str,
+    line: i64,
+    message: &str,
+    function: &str,
+    args: Vec<Term>,
+    erl_arg_num: Option<i64>,
+) -> Exception {
+    with_crypto_error_context(
+        crypto_nif_error("pkey.c", id, line, message),
+        args.clone(),
+        erl_arg_num,
+    )
+    .with_synthetic_top_frame(
+        crypto_atom("crypto"),
+        crypto_atom(function),
+        proper_list(args),
+    )
+}
+
+fn validate_pkey_algorithm(
+    algorithm: &Term,
+    function: &str,
+    args: Vec<Term>,
+) -> Result<String, Exception> {
+    let algorithm = match algorithm.view() {
+        ReprView::Atom(value) => value.atom().as_str().to_string(),
+        _ => {
+            return Err(pkey_error_at(
+                "error",
+                616,
+                "Can't create PKEY_CTX from name",
+                function,
+                args,
+                Some(1),
+            ));
+        }
+    };
+    if matches!(
+        algorithm.as_str(),
+        "rsa" | "ecdsa" | "dss" | "eddsa" | "mldsa44" | "mldsa65" | "mldsa87"
+    ) {
+        Ok(algorithm)
+    } else {
+        Err(pkey_error_at(
+            "error",
+            616,
+            "Can't create PKEY_CTX from name",
+            function,
+            args,
+            Some(1),
+        ))
+    }
+}
+
+fn validate_pkey_digest(
+    algorithm: &str,
+    digest_type: &Term,
+    function: &str,
+    args: Vec<Term>,
+) -> Result<(), Exception> {
+    if matches!(algorithm, "eddsa" | "mldsa44" | "mldsa65" | "mldsa87") {
+        return Ok(());
+    }
+    let valid = matches!(digest_type.view(), ReprView::Atom(value)
+        if value.atom().as_str() == "none"
+            || digest_fixed(value.atom().as_str(), &[]).is_some());
+    if valid {
+        Ok(())
+    } else {
+        Err(pkey_error_at(
+            "badarg",
+            278,
+            "Bad digest type",
+            function,
+            args,
+            Some(2),
+        ))
     }
 }
 
@@ -1086,7 +1200,8 @@ fn dss_verify(
 ///
 /// Raises `error:badarg` when `Data` is neither `iodata()` nor `{digest, Bin}`,
 /// when `DigestType` is not a digest atom `crypto` recognises, or when `Key` is
-/// not the key-term shape the algorithm expects. Raises `error:notsup` for an
+/// not the key-term shape the algorithm expects. Unknown algorithms retain
+/// OTP's structured `pkey.c` provider error. Raises `error:notsup` for a known
 /// algorithm this build does not carry (`dss` in the default build) or for an
 /// algorithm / digest pairing the backend cannot sign.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "sign", arity = 4, cost = 100)]
@@ -1096,10 +1211,15 @@ pub fn bif_sign_4(
     data: Term,
     key: Term,
 ) -> Result<Term, Exception> {
-    let algo = match algorithm.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
+    let reported_args = vec![
+        algorithm.clone(),
+        digest_type.clone(),
+        data.clone(),
+        key.clone(),
+        Term::nil(),
+    ];
+    let algo = validate_pkey_algorithm(&algorithm, "sign", reported_args.clone())?;
+    validate_pkey_digest(&algo, &digest_type, "sign", reported_args)?;
     match algo.as_str() {
         "rsa" => rsa_sign(&digest_type, &data, &key),
         "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
@@ -1108,7 +1228,7 @@ pub fn bif_sign_4(
         "mldsa44" | "mldsa65" | "mldsa87" => {
             crate::mldsa::dispatch_sign(&algo, &mldsa_message(&data)?, &key)
         }
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => unreachable!("validated public-key algorithm"),
     }
 }
 
@@ -1140,8 +1260,9 @@ fn mldsa_message(data: &Term) -> Result<Vec<u8>, Exception> {
 /// # Errors
 ///
 /// The same argument faults as `sign/4`: `error:badarg` for a malformed `Data`,
-/// `DigestType`, `Signature`, or `Key` term, and `error:notsup` for an algorithm
-/// this build does not carry. A signature that simply does not verify is `false`,
+/// `DigestType`, `Signature`, or `Key` term. Unknown algorithms retain OTP's
+/// structured `pkey.c` provider error, while known unavailable algorithms are
+/// `error:notsup`. A signature that simply does not verify is `false`,
 /// not an error.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "verify", arity = 5, cost = 80)]
 pub fn bif_verify_5(
@@ -1151,10 +1272,16 @@ pub fn bif_verify_5(
     signature: Term,
     key: Term,
 ) -> Result<Term, Exception> {
-    let algo = match algorithm.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
+    let reported_args = vec![
+        algorithm.clone(),
+        digest_type.clone(),
+        data.clone(),
+        signature.clone(),
+        key.clone(),
+        Term::nil(),
+    ];
+    let algo = validate_pkey_algorithm(&algorithm, "verify", reported_args.clone())?;
+    validate_pkey_digest(&algo, &digest_type, "verify", reported_args)?;
     let verified = match algo.as_str() {
         "rsa" => rsa_verify(&digest_type, &data, &signature, &key)?,
         "ecdsa" => ecdsa_verify(&digest_type, &data, &signature, &key)?,
@@ -1163,7 +1290,7 @@ pub fn bif_verify_5(
         "mldsa44" | "mldsa65" | "mldsa87" => {
             crate::mldsa::dispatch_verify(&algo, &mldsa_message(&data)?, &signature, &key)?
         }
-        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => unreachable!("validated public-key algorithm"),
     };
     Ok(bool_atom(verified))
 }
@@ -1197,10 +1324,15 @@ pub fn bif_sign_5(
     key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    let algo = match algorithm.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
+    let reported_args = vec![
+        algorithm.clone(),
+        digest_type.clone(),
+        data.clone(),
+        key.clone(),
+        options.clone(),
+    ];
+    let algo = validate_pkey_algorithm(&algorithm, "sign", reported_args.clone())?;
+    validate_pkey_digest(&algo, &digest_type, "sign", reported_args)?;
     match algo.as_str() {
         "rsa" => rsa_sign_with_options(&digest_type, &data, &key, &options),
         "ecdsa" | "dss" | "eddsa" | "mldsa44" | "mldsa65" | "mldsa87" => {
@@ -1215,7 +1347,7 @@ pub fn bif_sign_5(
                 _ => crate::mldsa::dispatch_sign(&algo, &mldsa_message(&data)?, &key),
             }
         }
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => unreachable!("validated public-key algorithm"),
     }
 }
 
@@ -1241,10 +1373,16 @@ pub fn bif_verify_6(
     key: Term,
     options: Term,
 ) -> Result<Term, Exception> {
-    let algo = match algorithm.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
+    let reported_args = vec![
+        algorithm.clone(),
+        digest_type.clone(),
+        data.clone(),
+        signature.clone(),
+        key.clone(),
+        options.clone(),
+    ];
+    let algo = validate_pkey_algorithm(&algorithm, "verify", reported_args.clone())?;
+    validate_pkey_digest(&algo, &digest_type, "verify", reported_args)?;
     let verified = match algo.as_str() {
         "rsa" => rsa_verify_with_options(&digest_type, &data, &signature, &key, &options)?,
         "ecdsa" => {
@@ -1263,7 +1401,7 @@ pub fn bif_verify_6(
             require_empty_options(&options)?;
             crate::mldsa::dispatch_verify(&algo, &mldsa_message(&data)?, &signature, &key)?
         }
-        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        _ => unreachable!("validated public-key algorithm"),
     };
     Ok(bool_atom(verified))
 }
@@ -2336,98 +2474,106 @@ fn pad_prehash_to_field(prehash: &[u8], field_width: usize) -> Vec<u8> {
 /// to the curves that carry ECDSA keys (the prime and binary EC families); the
 /// Edwards/Montgomery curves (`ed25519`/`ed448`/`x25519`/`x448`) are *not* ECDSA
 /// curves and so fall through to `badarg`, matching the probe above.
+const OTP_ECDSA_CURVES: &[&str] = &[
+    // NIST / SEC prime curves
+    "secp112r1",
+    "secp112r2",
+    "secp128r1",
+    "secp128r2",
+    "secp160k1",
+    "secp160r1",
+    "secp160r2",
+    "secp192k1",
+    "secp192r1",
+    "secp224k1",
+    "secp224r1",
+    // NOTE: secp256k1 / secp256r1 / secp384r1 / secp521r1 ARE wired (p256 /
+    // p384 / p521 / k256) and handled by the match arms above, so they never
+    // reach this fallback; they are intentionally omitted from this list,
+    // which enumerates only the OTP ECDSA curves DREAM does NOT back.
+    // X9.62 prime curves (prime256v1 is an alias of secp256r1)
+    "prime192v1",
+    "prime192v2",
+    "prime192v3",
+    "prime239v1",
+    "prime239v2",
+    "prime239v3",
+    "prime256v1",
+    // Brainpool
+    "brainpoolP160r1",
+    "brainpoolP160t1",
+    "brainpoolP192r1",
+    "brainpoolP192t1",
+    "brainpoolP224r1",
+    "brainpoolP224t1",
+    "brainpoolP256r1",
+    "brainpoolP256t1",
+    "brainpoolP320r1",
+    "brainpoolP320t1",
+    "brainpoolP384r1",
+    "brainpoolP384t1",
+    "brainpoolP512r1",
+    "brainpoolP512t1",
+    // Binary (characteristic-2) curves
+    "sect113r1",
+    "sect113r2",
+    "sect131r1",
+    "sect131r2",
+    "sect163k1",
+    "sect163r1",
+    "sect163r2",
+    "sect193r1",
+    "sect193r2",
+    "sect233k1",
+    "sect233r1",
+    "sect239k1",
+    "sect283k1",
+    "sect283r1",
+    "sect409k1",
+    "sect409r1",
+    "sect571k1",
+    "sect571r1",
+    "c2pnb163v1",
+    "c2pnb163v2",
+    "c2pnb163v3",
+    "c2pnb176v1",
+    "c2tnb191v1",
+    "c2tnb191v2",
+    "c2tnb191v3",
+    "c2pnb208w1",
+    "c2tnb239v1",
+    "c2tnb239v2",
+    "c2tnb239v3",
+    "c2pnb272w1",
+    "c2pnb304w1",
+    "c2tnb359v1",
+    "c2pnb368w1",
+    "c2tnb431r1",
+    // WTLS / IPsec EC curves
+    "wtls1",
+    "wtls3",
+    "wtls4",
+    "wtls5",
+    "wtls6",
+    "wtls7",
+    "wtls8",
+    "wtls9",
+    "wtls10",
+    "wtls11",
+    "wtls12",
+    "ipsec3",
+    "ipsec4",
+];
+
+pub(crate) fn is_known_otp_ec_curve(curve: &str) -> bool {
+    matches!(
+        curve,
+        "secp256r1" | "secp384r1" | "secp521r1" | "secp256k1" | "prime256v1"
+    ) || OTP_ECDSA_CURVES.contains(&curve)
+}
+
 fn unwired_ecdsa_curve_error(curve: &str) -> Exception {
-    const ECDSA_CURVES: &[&str] = &[
-        // NIST / SEC prime curves
-        "secp112r1",
-        "secp112r2",
-        "secp128r1",
-        "secp128r2",
-        "secp160k1",
-        "secp160r1",
-        "secp160r2",
-        "secp192k1",
-        "secp192r1",
-        "secp224k1",
-        "secp224r1",
-        // NOTE: secp256k1 / secp256r1 / secp384r1 / secp521r1 ARE wired (p256 /
-        // p384 / p521 / k256) and handled by the match arms above, so they never
-        // reach this fallback; they are intentionally omitted from this list,
-        // which enumerates only the OTP ECDSA curves DREAM does NOT back.
-        // X9.62 prime curves (prime256v1 is an alias of secp256r1)
-        "prime192v1",
-        "prime192v2",
-        "prime192v3",
-        "prime239v1",
-        "prime239v2",
-        "prime239v3",
-        "prime256v1",
-        // Brainpool
-        "brainpoolP160r1",
-        "brainpoolP160t1",
-        "brainpoolP192r1",
-        "brainpoolP192t1",
-        "brainpoolP224r1",
-        "brainpoolP224t1",
-        "brainpoolP256r1",
-        "brainpoolP256t1",
-        "brainpoolP320r1",
-        "brainpoolP320t1",
-        "brainpoolP384r1",
-        "brainpoolP384t1",
-        "brainpoolP512r1",
-        "brainpoolP512t1",
-        // Binary (characteristic-2) curves
-        "sect113r1",
-        "sect113r2",
-        "sect131r1",
-        "sect131r2",
-        "sect163k1",
-        "sect163r1",
-        "sect163r2",
-        "sect193r1",
-        "sect193r2",
-        "sect233k1",
-        "sect233r1",
-        "sect239k1",
-        "sect283k1",
-        "sect283r1",
-        "sect409k1",
-        "sect409r1",
-        "sect571k1",
-        "sect571r1",
-        "c2pnb163v1",
-        "c2pnb163v2",
-        "c2pnb163v3",
-        "c2pnb176v1",
-        "c2tnb191v1",
-        "c2tnb191v2",
-        "c2tnb191v3",
-        "c2pnb208w1",
-        "c2tnb239v1",
-        "c2tnb239v2",
-        "c2tnb239v3",
-        "c2pnb272w1",
-        "c2pnb304w1",
-        "c2tnb359v1",
-        "c2pnb368w1",
-        "c2tnb431r1",
-        // WTLS / IPsec EC curves
-        "wtls1",
-        "wtls3",
-        "wtls4",
-        "wtls5",
-        "wtls6",
-        "wtls7",
-        "wtls8",
-        "wtls9",
-        "wtls10",
-        "wtls11",
-        "wtls12",
-        "ipsec3",
-        "ipsec4",
-    ];
-    if ECDSA_CURVES.contains(&curve) {
+    if OTP_ECDSA_CURVES.contains(&curve) {
         // Real ECDSA curve, no DREAM backend: honest notsup.
         Exception::error(Term::atom(atom_notsup().clone()))
     } else {

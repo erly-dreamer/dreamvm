@@ -290,6 +290,15 @@ Tests that merely assert "some error" are not enough for this crate. The class,
 reason, and validation order can be application-visible, especially when OTP
 wrappers catch one shape and let another escape.
 
+The public wrapper differential also pins the top stack MFA. Unknown one-shot
+ciphers and AEAD ciphers retain OTP's structured native reasons; unknown key
+families and EdDH/EdDSA curves retain wrapper `function_clause`; invalid ECDH
+curves retain the provider's distinct generate/compute errors. Public-key
+sign/verify and RSA crypt directions preserve `pkey.c` algorithm/digest
+reasons, while `supports/1` and invalid `bytes_to_integer/1` shapes preserve
+their wrapper `function_clause`. `strong_rand_bytes/1` rejects values above
+`INT_MAX` before allocation, as OTP's native leaf does.
+
 ## Safety and runtime behavior
 
 Most bounded crypto work is synchronous CPU work. RSA key generation, PBKDF2
