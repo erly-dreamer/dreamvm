@@ -3702,6 +3702,7 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
         assert!(scheduler["garbage_collection"].is_object());
         assert!(scheduler["socket_list_construction"].is_object());
         assert!(scheduler["trap_result_ownership"].is_object());
+        assert!(scheduler["running_process_gc_roots"].is_object());
     }
     let fast_resume = &report["fast_resume"];
     let attempts = fast_resume["attempts"].as_u64().unwrap();
@@ -3758,6 +3759,27 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
                 .unwrap()
     );
     assert!(report["trap_result_ownership"].is_object());
+    let running_process_gc_roots = &report["running_process_gc_roots"];
+    assert_eq!(
+        running_process_gc_roots["running_process_root_slots"]
+            .as_u64()
+            .unwrap(),
+        running_process_gc_roots["x_register_root_slots"]
+            .as_u64()
+            .unwrap()
+            + running_process_gc_roots["y_stack_root_slots"]
+                .as_u64()
+                .unwrap()
+            + running_process_gc_roots["other_root_slots"]
+                .as_u64()
+                .unwrap()
+    );
+    assert!(
+        running_process_gc_roots["running_process_root_slots"]
+            .as_u64()
+            .unwrap()
+            <= garbage_collection["root_slots_presented"].as_u64().unwrap()
+    );
 }
 
 #[cfg(unix)]

@@ -444,6 +444,7 @@ message_path = payload.get("message_path")
 garbage_collection = payload.get("garbage_collection")
 socket_list_construction = payload.get("socket_list_construction")
 trap_result_ownership = payload.get("trap_result_ownership")
+running_process_gc_roots = payload.get("running_process_gc_roots")
 schedulers = payload.get("schedulers")
 reasons = fast_resume.get("decline_reasons") if isinstance(fast_resume, dict) else None
 expected_reasons = {
@@ -570,6 +571,15 @@ expected_trap_result = {
     "home_copy_operations",
     "home_copy_words",
 }
+expected_running_process_gc_roots = {
+    "running_process_collections",
+    "x_register_root_slots",
+    "y_stack_root_slots",
+    "other_root_slots",
+    "running_process_root_slots",
+    "max_x_register_extent",
+    "max_y_stack_extent",
+}
 states = (
     message_path.get("mailbox_target_states")
     if isinstance(message_path, dict)
@@ -583,7 +593,7 @@ fast_totals = (
 def nonnegative_ints(values):
     return all(type(value) is int and value >= 0 for value in values)
 
-def valid_observation(fast, work, message, gc, socket, trap_result):
+def valid_observation(fast, work, message, gc, socket, trap_result, gc_roots):
     local_reasons = fast.get("decline_reasons") if isinstance(fast, dict) else None
     local_states = (
         message.get("mailbox_target_states")
@@ -605,6 +615,8 @@ def valid_observation(fast, work, message, gc, socket, trap_result):
         and set(socket) == expected_socket
         and isinstance(trap_result, dict)
         and set(trap_result) == expected_trap_result
+        and isinstance(gc_roots, dict)
+        and set(gc_roots) == expected_running_process_gc_roots
         and nonnegative_ints(
             fast.get(name) for name in ("attempts", "accepts", "declines")
         )
@@ -618,6 +630,7 @@ def valid_observation(fast, work, message, gc, socket, trap_result):
         and nonnegative_ints(gc.values())
         and nonnegative_ints(socket.values())
         and nonnegative_ints(trap_result.values())
+        and nonnegative_ints(gc_roots.values())
         and fast.get("declines") == sum(local_reasons.values())
         and fast.get("attempts")
         == fast.get("accepts", -1) + fast.get("declines", -1)
@@ -657,6 +670,12 @@ def valid_observation(fast, work, message, gc, socket, trap_result):
         >= socket.get("bytes_to_charlist_input_bytes", 0)
         and socket.get("binary_payload_proper_list_branches", -1)
         <= socket.get("bytes_to_charlist_invocations", -1)
+        and gc_roots.get("running_process_root_slots")
+        == gc_roots.get("x_register_root_slots", -1)
+           + gc_roots.get("y_stack_root_slots", -1)
+           + gc_roots.get("other_root_slots", -1)
+        and gc_roots.get("running_process_root_slots", -1)
+        <= gc.get("root_slots_presented", -1)
     )
 
 if (
@@ -669,6 +688,7 @@ if (
         garbage_collection,
         socket_list_construction,
         trap_result_ownership,
+        running_process_gc_roots,
     )
     or not isinstance(schedulers, list)
     or len(schedulers) != expected_schedulers
@@ -682,6 +702,7 @@ if (
             "garbage_collection",
             "socket_list_construction",
             "trap_result_ownership",
+            "running_process_gc_roots",
         }
         or item.get("scheduler_index") != index
         or not valid_observation(
@@ -691,6 +712,7 @@ if (
             item.get("garbage_collection"),
             item.get("socket_list_construction"),
             item.get("trap_result_ownership"),
+            item.get("running_process_gc_roots"),
         )
         for index, item in enumerate(schedulers)
     )
@@ -710,6 +732,10 @@ print(
     f"socket_list_cells={socket_list_construction['list_cells_constructed']} "
     f"trap_local_adoptions={trap_result_ownership['certified_local_adoptions']} "
     f"trap_home_copies={trap_result_ownership['home_copy_operations']} "
+    f"running_gc_roots={running_process_gc_roots['running_process_root_slots']} "
+    f"running_gc_x_roots={running_process_gc_roots['x_register_root_slots']} "
+    f"running_gc_y_roots={running_process_gc_roots['y_stack_root_slots']} "
+    f"running_gc_other_roots={running_process_gc_roots['other_root_slots']} "
     f"fast_resume_attempts={fast_resume['attempts']} "
     f"registered_socket={reasons.get('registered_socket', 0)}",
     file=sys.stderr,

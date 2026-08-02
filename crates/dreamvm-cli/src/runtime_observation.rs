@@ -7,8 +7,8 @@ use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
 use dreamvm_sched::Scheduler;
 use dreamvm_sched::fast_resume_observation::{FastResumeDeclineReason, FastResumeSnapshot};
 use dreamvm_sched::runtime_observation::{
-    GcObservationSnapshot, SocketListConstructionCounts, take_gc_observation,
-    take_socket_list_construction_counts,
+    GcObservationSnapshot, RunningProcessGcRootSnapshot, SocketListConstructionCounts,
+    take_gc_observation, take_socket_list_construction_counts,
 };
 use dreamvm_sched::trap_result_observation::TrapResultOwnershipSnapshot;
 use dreamvm_sched::work_observation::SchedulerWorkSnapshot;
@@ -25,6 +25,7 @@ pub(crate) struct StoppedRuntimeObservation {
     garbage_collection: GcObservationSnapshot,
     socket_list_construction: SocketListConstructionCounts,
     trap_result_ownership: TrapResultOwnershipSnapshot,
+    running_process_gc_roots: RunningProcessGcRootSnapshot,
 }
 
 impl StoppedRuntimeObservation {
@@ -41,6 +42,7 @@ impl StoppedRuntimeObservation {
             garbage_collection: take_gc_observation(),
             socket_list_construction: take_socket_list_construction_counts(),
             trap_result_ownership: scheduler.trap_result_ownership_observation(),
+            running_process_gc_roots: scheduler.running_process_gc_root_observation(),
         }
     }
 }
@@ -55,6 +57,7 @@ struct RuntimeObservationReport {
     garbage_collection: GarbageCollectionReport,
     socket_list_construction: SocketListConstructionReport,
     trap_result_ownership: TrapResultOwnershipReport,
+    running_process_gc_roots: RunningProcessGcRootReport,
     schedulers: Vec<SchedulerObservationReport>,
 }
 
@@ -67,6 +70,7 @@ struct SchedulerObservationReport {
     garbage_collection: GarbageCollectionReport,
     socket_list_construction: SocketListConstructionReport,
     trap_result_ownership: TrapResultOwnershipReport,
+    running_process_gc_roots: RunningProcessGcRootReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +171,17 @@ struct TrapResultOwnershipReport {
     certified_local_adoptions: u64,
     home_copy_operations: u64,
     home_copy_words: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct RunningProcessGcRootReport {
+    running_process_collections: u64,
+    x_register_root_slots: u64,
+    y_stack_root_slots: u64,
+    other_root_slots: u64,
+    running_process_root_slots: u64,
+    max_x_register_extent: u64,
+    max_y_stack_extent: u64,
 }
 
 fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
@@ -428,6 +443,29 @@ fn trap_result_ownership_report(
     }
 }
 
+fn running_process_gc_root_report(
+    snapshot: RunningProcessGcRootSnapshot,
+) -> RunningProcessGcRootReport {
+    let report = RunningProcessGcRootReport {
+        running_process_collections: snapshot.running_process_collections(),
+        x_register_root_slots: snapshot.x_register_root_slots(),
+        y_stack_root_slots: snapshot.y_stack_root_slots(),
+        other_root_slots: snapshot.other_root_slots(),
+        running_process_root_slots: snapshot.running_process_root_slots(),
+        max_x_register_extent: snapshot.max_x_register_extent(),
+        max_y_stack_extent: snapshot.max_y_stack_extent(),
+    };
+    assert_eq!(
+        report.running_process_root_slots,
+        report
+            .x_register_root_slots
+            .saturating_add(report.y_stack_root_slots)
+            .saturating_add(report.other_root_slots),
+        "running-process GC roots must reconcile with their composition"
+    );
+    report
+}
+
 fn report_from_snapshots(
     scheduler_count: usize,
     snapshots: &[StoppedRuntimeObservation],
@@ -444,6 +482,7 @@ fn report_from_snapshots(
     let mut garbage_collection = GcObservationSnapshot::default();
     let mut socket_list_construction = SocketListConstructionCounts::default();
     let mut trap_result_ownership = TrapResultOwnershipSnapshot::default();
+    let mut running_process_gc_roots = RunningProcessGcRootSnapshot::default();
     for snapshot in snapshots {
         fast_resume.merge_from(snapshot.fast_resume);
         scheduler_work.merge_from(snapshot.scheduler_work);
@@ -451,6 +490,7 @@ fn report_from_snapshots(
         garbage_collection.merge_from(snapshot.garbage_collection);
         socket_list_construction.merge_from(snapshot.socket_list_construction);
         trap_result_ownership.merge_from(snapshot.trap_result_ownership);
+        running_process_gc_roots.merge_from(snapshot.running_process_gc_roots);
     }
 
     let schedulers = snapshots
@@ -466,6 +506,9 @@ fn report_from_snapshots(
                 snapshot.socket_list_construction,
             ),
             trap_result_ownership: trap_result_ownership_report(snapshot.trap_result_ownership),
+            running_process_gc_roots: running_process_gc_root_report(
+                snapshot.running_process_gc_roots,
+            ),
         })
         .collect();
 
@@ -478,6 +521,7 @@ fn report_from_snapshots(
         garbage_collection: garbage_collection_report(garbage_collection),
         socket_list_construction: socket_list_construction_report(socket_list_construction),
         trap_result_ownership: trap_result_ownership_report(trap_result_ownership),
+        running_process_gc_roots: running_process_gc_root_report(running_process_gc_roots),
         schedulers,
     }
 }
@@ -525,6 +569,7 @@ mod tests {
             garbage_collection: GcObservationSnapshot::default(),
             socket_list_construction: SocketListConstructionCounts::default(),
             trap_result_ownership: TrapResultOwnershipSnapshot::default(),
+            running_process_gc_roots: RunningProcessGcRootSnapshot::default(),
         }
     }
 
@@ -556,6 +601,10 @@ mod tests {
         );
         assert_eq!(
             value["trap_result_ownership"]["certified_local_adoptions"],
+            0
+        );
+        assert_eq!(
+            value["running_process_gc_roots"]["running_process_root_slots"],
             0
         );
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
