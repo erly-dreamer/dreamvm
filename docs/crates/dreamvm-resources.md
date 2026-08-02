@@ -24,6 +24,23 @@ The mutation queue is capped at 1024 pending requests per VM. Saturation is
 reported loudly as `system_limit` rather than allowing control traffic to grow
 memory without bound while the runtime owner is delayed.
 
+## Cross-scheduler coordination
+
+`cross_sched` owns the runtime-neutral transport and activity primitives shared
+by the process and scheduler layers. `Channel<T>` carries scheduler-owned
+control records through a minimal MPSC queue. `CrossSchedulerActivity` tracks
+routes with one sequentially consistent generation per source scheduler. Each
+generation occupies its own 128-byte-aligned slot, so unrelated scheduler
+threads do not exchange ownership of one route-hot cache line. Quiescence code
+captures the complete generation vector; any changed source makes the fence run
+another settling round.
+
+The source index is a scheduler-set construction invariant. A tracker has one
+cell per scheduler, and a process table records only into the cell matching its
+installed home. The multi-scheduler runtime creates the shared tracker. A
+single-scheduler runtime does not install cross-scheduler routing or pay the
+recording cost.
+
 ## Typed resources
 
 `Resource<T>` wraps a `T: Send + Sync + 'static` in a reference-counted system

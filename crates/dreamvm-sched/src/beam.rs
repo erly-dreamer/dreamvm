@@ -2687,7 +2687,7 @@ impl Scheduler {
         senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&dreamvm_term::Pid) -> usize + Send + Sync>,
-        activity_generation: Arc<std::sync::atomic::AtomicU64>,
+        activity: Arc<dreamvm_resources::CrossSchedulerActivity>,
         quiescence_wakes: Vec<Arc<std::sync::atomic::AtomicBool>>,
     ) {
         self.kernel.install_host_op_router(
@@ -2695,7 +2695,7 @@ impl Scheduler {
             senders,
             notifies,
             home_of,
-            activity_generation,
+            activity,
             quiescence_wakes,
         );
     }

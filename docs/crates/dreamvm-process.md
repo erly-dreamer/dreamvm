@@ -246,6 +246,13 @@ producer in the shard immediately before incrementing that count, so a
 concurrent sender cannot skip the authoritative map during that window. A
 single-scheduler VM avoids the directory altogether.
 
+Every route that leaves a table also advances that table's source-owned
+activity generation. The generation cells are cache-line-separated in the
+shared `CrossSchedulerActivity` tracker, so active schedulers do not contend on
+one VM-wide atomic. This accounting remains sequentially consistent because
+the scheduler's applied-quiescence fence compares the complete source vector
+before it can report a stable round.
+
 `Inbox::pending_message_len` and `pending_signal_len` include entries still in
 that outer staging buffer. A native process may also attach a generation-local
 bridge tracker to its rare state. `Process::pending_*_len` combines these stores

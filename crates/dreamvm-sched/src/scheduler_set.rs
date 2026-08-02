@@ -463,7 +463,7 @@ fn wire_scheduler_refs(
         .map(|scheduler| scheduler.crashdump_target())
         .collect();
     scheds[0].install_crashdump_targets(crashdump_targets);
-    let cross_sched_activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
 
     // Every scheduler shares one producer directory. Process messages and
     // signals resolve through it without mutably borrowing the owning process
@@ -502,7 +502,7 @@ fn wire_scheduler_refs(
             );
             sched
                 .process_table_mut()
-                .install_cross_sched_activity_generation(Arc::clone(&cross_sched_activity));
+                .install_cross_sched_activity(Arc::clone(&cross_sched_activity));
             // Install the producer directory and publish processes that existed
             // before sibling wiring. Later spawns publish themselves. Directory
             // absence is the delivery path's liveness check, so every live

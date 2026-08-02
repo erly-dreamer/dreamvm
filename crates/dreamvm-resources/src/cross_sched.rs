@@ -30,7 +30,7 @@ use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 #[cfg(not(loom))]
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 // Under `cfg(loom)` the `Mutex`/`Arc`/`RwLock`/atomics are loom's model-checked
@@ -40,7 +40,7 @@ use std::sync::{
 #[cfg(loom)]
 use loom::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 /// The seq_trace message-token a cross-scheduler [`CrossSchedSignal::Send`]
@@ -1028,9 +1028,66 @@ impl std::fmt::Debug for MigrationOverride {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Channel<T> -- the MPSC transport for each scheduler inbox.
-// ---------------------------------------------------------------------------
+// CrossSchedulerActivity - source-owned quiescence generations.
+
+/// Per-source generations for work routed between sibling schedulers.
+///
+/// Every scheduler advances only the cell matching its home index. Padding
+/// keeps concurrently active sources off the same 64-byte or 128-byte cache
+/// line, while a quiescence fence snapshots every source to detect work which
+/// crossed the scheduler boundary during its round. Sequential consistency is
+/// retained from the original VM-wide generation counter: this type changes
+/// the counter topology, not the fence's ordering contract.
+pub struct CrossSchedulerActivity {
+    sources: Box<[PaddedActivityGeneration]>,
+}
+
+// 128-byte spacing is conservative across the 64-byte and 128-byte cache-line
+// sizes used by DREAM's supported development and deployment hosts. The
+// allocation is tiny (one cell per scheduler), and avoiding false sharing on
+// this route-hot counter is more important than packing it densely.
+#[repr(align(128))]
+struct PaddedActivityGeneration(AtomicU64);
+
+impl CrossSchedulerActivity {
+    /// Create one source-owned activity generation per scheduler.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `schedulers` is zero. A live scheduler set always has at
+    /// least one participant.
+    #[must_use]
+    pub fn new(schedulers: usize) -> Self {
+        assert!(schedulers > 0, "activity tracking needs a scheduler");
+        let sources = (0..schedulers)
+            .map(|_| PaddedActivityGeneration(AtomicU64::new(0)))
+            .collect();
+        Self { sources }
+    }
+
+    /// Record one cross-scheduler route initiated by `source_home`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `source_home` is not a scheduler represented by this
+    /// tracker. Scheduler-set wiring installs matching home indices and tracker
+    /// width as one construction invariant.
+    #[inline]
+    pub fn record(&self, source_home: usize) {
+        self.sources[source_home].0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Capture every source generation for a quiescence round.
+    #[must_use]
+    pub fn snapshot(&self) -> Box<[u64]> {
+        self.sources
+            .iter()
+            .map(|source| source.0.load(Ordering::SeqCst))
+            .collect()
+    }
+}
+
+// Channel<T> - the MPSC transport for each scheduler inbox.
 
 struct ChannelInner<T> {
     queue: Mutex<Vec<T>>,
@@ -1123,6 +1180,52 @@ impl<T> Receiver<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_scheduler_activity_tracks_sources_independently() {
+        let activity = CrossSchedulerActivity::new(3);
+
+        activity.record(0);
+        activity.record(2);
+        activity.record(2);
+
+        assert_eq!(&*activity.snapshot(), &[1, 0, 2]);
+    }
+
+    #[test]
+    fn cross_scheduler_activity_separates_source_cache_lines() {
+        let activity = CrossSchedulerActivity::new(2);
+        let first = std::ptr::addr_of!(activity.sources[0]) as usize;
+        let second = std::ptr::addr_of!(activity.sources[1]) as usize;
+
+        assert_eq!(first % 128, 0);
+        assert_eq!(second - first, 128);
+    }
+
+    #[test]
+    fn cross_scheduler_activity_preserves_concurrent_source_increments() {
+        const INCREMENTS: usize = 10_000;
+        let activity = std::sync::Arc::new(CrossSchedulerActivity::new(2));
+        let writers: Vec<_> = (0..2)
+            .map(|source| {
+                let activity = std::sync::Arc::clone(&activity);
+                std::thread::spawn(move || {
+                    for _ in 0..INCREMENTS {
+                        activity.record(source);
+                    }
+                })
+            })
+            .collect();
+
+        for writer in writers {
+            writer.join().expect("activity writer");
+        }
+
+        assert_eq!(
+            &*activity.snapshot(),
+            &[INCREMENTS as u64, INCREMENTS as u64]
+        );
+    }
 
     fn off(term: Term) -> OffHeapTerm {
         OffHeapTerm::detach(&term)

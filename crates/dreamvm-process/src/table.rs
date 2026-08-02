@@ -49,7 +49,6 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::inbox::{NifSendReservation, StagedEntry, StagedSignal};
@@ -61,8 +60,8 @@ use crate::message_observation::{
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, NativeSpawner};
 use dreamvm_mailbox::SweepAction;
-use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
+use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
@@ -2390,10 +2389,12 @@ pub struct CrossSchedOutbox {
     /// many such hops per request, so the per-hop park latency compounded into a
     /// stall under load (the multi-scheduler inbound-IO bug).
     wake_home: Option<Box<dyn Fn(usize) + Send + Sync>>,
-    /// VM-wide generation advanced whenever this table routes work to a
-    /// sibling. Quiescence fences use stable generations to detect causal work
-    /// sent back to a scheduler that already reached the prior round.
-    activity_generation: Option<Arc<AtomicU64>>,
+    /// Per-source generations advanced whenever this table routes work to a
+    /// sibling. This table owns the cell selected by `home`, so concurrent
+    /// scheduler routes do not contend on one cache line. Quiescence fences
+    /// snapshot every cell to detect causal work sent back to a scheduler that
+    /// already reached the prior round.
+    activity: Option<Arc<CrossSchedulerActivity>>,
 }
 
 impl std::fmt::Debug for CrossSchedOutbox {
@@ -2408,8 +2409,8 @@ impl std::fmt::Debug for CrossSchedOutbox {
 impl CrossSchedOutbox {
     #[inline]
     fn record_activity(&self) {
-        if let Some(generation) = &self.activity_generation {
-            generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(activity) = &self.activity {
+            activity.record(self.home);
         }
     }
 }
@@ -5001,7 +5002,7 @@ impl ProcessTable {
             senders,
             home_of,
             wake_home: None,
-            activity_generation: None,
+            activity: None,
         });
         // Stamp this scheduler's home into every timer ref this wheel mints, so a
         // cross-scheduler `cancel_timer` / `read_timer` (issued after the arming
@@ -5012,13 +5013,14 @@ impl ProcessTable {
         self.timers.set_arming_home(home);
     }
 
-    /// Install the VM-wide cross-scheduler activity generation.
+    /// Install the VM-wide cross-scheduler activity tracker.
     ///
-    /// Scheduler-set construction installs one shared counter in every table.
-    /// Bare process-table tests leave it absent.
-    pub fn install_cross_sched_activity_generation(&mut self, generation: Arc<AtomicU64>) {
+    /// Scheduler-set construction installs one shared tracker in every table.
+    /// Each table writes only its home cell. Bare process-table tests leave it
+    /// absent.
+    pub fn install_cross_sched_activity(&mut self, activity: Arc<CrossSchedulerActivity>) {
         if let Some(outbox) = &mut self.cross_sched {
-            outbox.activity_generation = Some(generation);
+            outbox.activity = Some(activity);
         }
     }
 

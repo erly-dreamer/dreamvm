@@ -542,15 +542,18 @@ reference. Acknowledged and deferred process-home APIs retain the typed
 An external-ingress quiescence marker is applied rather than merely consumed.
 At one scheduler it completes after admitted process effects have run. At more
 than one, the marker fans out across the scheduler set; every worker settles,
-and a VM-wide cross-scheduler activity generation starts another round when
-that settling work routed a delivery or migration after an earlier worker had
-already arrived. A stopped worker drops its marker and fails the waiter instead
-of leaving it blocked. An offline worker services this fence control work
-without resuming ordinary process pulling; this matters when a process migrates
-away between effect routing and application but its prior owner still belongs
-to the barrier. Node-wide reads independently wait for every scheduler's
-contribution, so a delayed sibling cannot turn a complete post-fence read into
-a plausible partial result.
+and a vector of source-owned cross-scheduler activity generations starts
+another round when that settling work routed a delivery or migration after an
+earlier worker had already arrived. The final worker captures that vector while
+holding the fence acknowledgement mutex. It cannot take a stale snapshot,
+pause, and then complete after another worker routes work and arrives. A
+stopped worker drops its marker and fails the waiter instead of leaving it
+blocked. An offline worker services this fence control work without resuming
+ordinary process pulling; this matters when a process migrates away between
+effect routing and application but its prior owner still belongs to the
+barrier. Node-wide reads independently wait for every scheduler's contribution,
+so a delayed sibling cannot turn a complete post-fence read into a plausible
+partial result.
 
 Host calls into BEAM are submitted as typed operations with one-shot replies.
 For a local direct call, the scheduler resolves the destination once, installs

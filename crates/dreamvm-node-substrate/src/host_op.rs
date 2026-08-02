@@ -151,7 +151,7 @@ struct QuiescenceState {
     acknowledged: bool,
     participants: Option<usize>,
     arrived: usize,
-    activity_generation: u64,
+    activity_generations: Box<[u64]>,
     handles: usize,
 }
 
@@ -163,7 +163,7 @@ impl QuiescenceAck {
                 acknowledged: false,
                 participants: None,
                 arrived: 0,
-                activity_generation: 0,
+                activity_generations: Box::new([]),
                 handles: 1,
             }),
             std::sync::Condvar::new(),
@@ -240,14 +240,23 @@ impl QuiescenceAck {
     /// scheduler distributes one marker to every sibling; recipients see
     /// `false` and only retain their local marker.
     #[doc(hidden)]
-    pub fn arm(&self, participants: usize, activity_generation: u64) -> bool {
+    pub fn arm_with_snapshot<F>(&self, participants: usize, snapshot: F) -> bool
+    where
+        F: FnOnce() -> Box<[u64]>,
+    {
         assert!(participants > 0, "a quiescence fence needs a scheduler");
         let mut state = self.0.0.lock().expect("quiescence fence mutex poisoned");
         if state.participants.is_some() {
             return false;
         }
+        let activity_generations = snapshot();
+        assert_eq!(
+            activity_generations.len(),
+            participants,
+            "activity snapshot must have one generation per scheduler"
+        );
         state.participants = Some(participants);
-        state.activity_generation = activity_generation;
+        state.activity_generations = activity_generations;
         true
     }
 
@@ -257,21 +266,36 @@ impl QuiescenceAck {
     /// and the last arriving scheduler must distribute another round. A stable
     /// round acknowledges the fence.
     #[doc(hidden)]
-    pub fn finish_round(&self, activity_generation: u64) -> bool {
+    pub fn finish_round_with_snapshot<F>(&self, snapshot: F) -> bool
+    where
+        F: FnOnce() -> Box<[u64]>,
+    {
         let (state, wake) = &*self.0;
         let mut state = state.lock().expect("quiescence fence mutex poisoned");
         if state.acknowledged {
             return false;
         }
-        let participants = *state.participants.get_or_insert(1);
+        let participants = state
+            .participants
+            .expect("quiescence fence must be armed before finishing a round");
         state.arrived += 1;
         debug_assert!(state.arrived <= participants);
         if state.arrived != participants {
             return false;
         }
-        if state.activity_generation != activity_generation {
+        // The final participant captures activity only after taking the same
+        // mutex that serialized every earlier arrival. Taking this snapshot at
+        // the call site allowed a would-be final scheduler to pause, let a
+        // sibling route and arrive, then finish with a stale generation.
+        let activity_generations = snapshot();
+        assert_eq!(
+            activity_generations.len(),
+            participants,
+            "activity snapshot must have one generation per scheduler"
+        );
+        if state.activity_generations != activity_generations {
             state.arrived = 0;
-            state.activity_generation = activity_generation;
+            state.activity_generations = activity_generations;
             return true;
         }
         state.acknowledged = true;
@@ -1167,8 +1191,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(waiter.wait()).unwrap());
 
-        assert!(marker.arm(1, 0));
-        assert!(!marker.finish_round(0));
+        assert!(marker.arm_with_snapshot(1, || vec![0].into_boxed_slice()));
+        assert!(!marker.finish_round_with_snapshot(|| vec![0].into_boxed_slice()));
 
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
     }
@@ -1193,12 +1217,69 @@ mod tests {
 
         let applied = QuiescenceAck::new();
         let applied_marker = applied.clone();
-        assert!(applied_marker.arm(1, 0));
-        assert!(!applied_marker.finish_round(0));
+        assert!(applied_marker.arm_with_snapshot(1, || vec![0].into_boxed_slice()));
+        assert!(!applied_marker.finish_round_with_snapshot(|| vec![0].into_boxed_slice()));
         assert_eq!(
             applied.wait_timeout(Duration::from_secs(1)),
             QuiescenceWaitOutcome::Applied
         );
+    }
+
+    #[test]
+    fn quiescence_snapshots_only_when_arming_and_finishing() {
+        let ack = QuiescenceAck::new();
+        let snapshots = std::sync::atomic::AtomicUsize::new(0);
+
+        assert!(ack.arm_with_snapshot(2, || {
+            snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vec![0, 0].into_boxed_slice()
+        }));
+        assert!(!ack.arm_with_snapshot(2, || {
+            panic!("an already-armed participant must not take a snapshot")
+        }));
+        assert!(!ack.finish_round_with_snapshot(|| {
+            panic!("a non-final participant must not take a snapshot")
+        }));
+        assert!(!ack.finish_round_with_snapshot(|| {
+            snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            vec![0, 0].into_boxed_slice()
+        }));
+
+        assert_eq!(snapshots.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(ack.is_acknowledged());
+    }
+
+    #[test]
+    fn quiescence_repeats_after_any_source_changes_before_final_arrival() {
+        let ack = QuiescenceAck::new();
+        assert!(ack.arm_with_snapshot(2, || vec![0, 0].into_boxed_slice()));
+
+        assert!(!ack.finish_round_with_snapshot(|| {
+            panic!("a non-final participant must not take a snapshot")
+        }));
+        assert!(ack.finish_round_with_snapshot(|| vec![0, 1].into_boxed_slice()));
+        assert!(!ack.is_acknowledged());
+
+        assert!(!ack.finish_round_with_snapshot(|| {
+            panic!("a non-final participant must not take a snapshot")
+        }));
+        assert!(!ack.finish_round_with_snapshot(|| vec![0, 1].into_boxed_slice()));
+        assert!(ack.is_acknowledged());
+    }
+
+    #[test]
+    fn quiescence_final_snapshot_is_taken_under_ack_mutex() {
+        let ack = QuiescenceAck::new();
+        assert!(ack.arm_with_snapshot(1, || vec![0].into_boxed_slice()));
+
+        assert!(!ack.finish_round_with_snapshot(|| {
+            assert!(matches!(
+                ack.0.0.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            vec![0].into_boxed_slice()
+        }));
+        assert!(ack.is_acknowledged());
     }
 
     #[test]

@@ -86,6 +86,14 @@ DREAM closes the resulting races in three ways:
 Migration control messages and scheduler-owned timer access are routed by an
 explicit scheduler index and are not forwarded as process delivery.
 
+Every routed cross-scheduler record advances a sequentially consistent
+generation owned by its source scheduler. Source cells are cache-line-separated
+so ordinary distributed execution does not serialize all schedulers through a
+single atomic cache line. Applied-quiescence fences snapshot the complete
+generation vector only after the final participant takes the acknowledgement
+mutex. A source change during a round therefore forces another round without
+allowing a pre-lock snapshot to miss work routed before the final arrival.
+
 These rules also preserve message order. A process migrates only between slots,
 after sends from its previous slot have been staged. Its next slot cannot send
 from the new scheduler until installation is complete. The migration-stable

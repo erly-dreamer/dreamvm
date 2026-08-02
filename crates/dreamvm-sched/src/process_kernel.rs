@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
     ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
-use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
+use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
@@ -114,7 +114,7 @@ struct HostOpRouter {
     senders: Vec<std::sync::mpsc::Sender<HostOp>>,
     notifies: Vec<Arc<tokio::sync::Notify>>,
     home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
-    activity_generation: Arc<AtomicU64>,
+    activity: Arc<CrossSchedulerActivity>,
     quiescence_wakes: Vec<Arc<AtomicBool>>,
 }
 
@@ -459,7 +459,7 @@ impl ProcessKernel {
         senders: Vec<std::sync::mpsc::Sender<HostOp>>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
-        activity_generation: Arc<AtomicU64>,
+        activity: Arc<CrossSchedulerActivity>,
         quiescence_wakes: Vec<Arc<AtomicBool>>,
     ) {
         self.host_op_router = Some(HostOpRouter {
@@ -467,7 +467,7 @@ impl ProcessKernel {
             senders,
             notifies,
             home_of,
-            activity_generation,
+            activity,
             quiescence_wakes,
         });
     }
@@ -1246,15 +1246,12 @@ impl ProcessKernel {
 
     /// Accept a quiescence marker and fan its first round across the scheduler set.
     pub(crate) fn accept_quiescence_fence(&mut self, ack: dreamvm_node_substrate::QuiescenceAck) {
-        let (participants, generation) = self.host_op_router.as_ref().map_or((1, 0), |router| {
-            (
-                router.senders.len(),
-                router.activity_generation.load(Ordering::SeqCst),
-            )
-        });
-        if ack.arm(participants, generation)
-            && let Some(router) = &self.host_op_router
-        {
+        let armed = if let Some(router) = &self.host_op_router {
+            ack.arm_with_snapshot(router.senders.len(), || router.activity.snapshot())
+        } else {
+            ack.arm_with_snapshot(1, || vec![0].into_boxed_slice())
+        };
+        if armed && let Some(router) = &self.host_op_router {
             for (home, ((sender, notify), wake)) in router
                 .senders
                 .iter()
@@ -1279,10 +1276,12 @@ impl ProcessKernel {
     /// a scheduler routed new sibling work during the one that just finished.
     pub(crate) fn finish_quiescence_fences(&mut self) {
         for ack in std::mem::take(&mut self.pending_quiescence_acks) {
-            let generation = self.host_op_router.as_ref().map_or(0, |router| {
-                router.activity_generation.load(Ordering::SeqCst)
-            });
-            if ack.finish_round(generation) {
+            let repeat = if let Some(router) = &self.host_op_router {
+                ack.finish_round_with_snapshot(|| router.activity.snapshot())
+            } else {
+                ack.finish_round_with_snapshot(|| vec![0].into_boxed_slice())
+            };
+            if repeat {
                 if let Some(router) = &self.host_op_router {
                     for ((sender, notify), wake) in router
                         .senders
