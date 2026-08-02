@@ -1,0 +1,124 @@
+//! Public ETS identifier, traversal-anchor, and wrapper-error differential.
+
+mod support;
+
+use support::{
+    assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
+};
+
+const PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+outcome(Fun) ->
+    try Fun() of
+        Value -> {value, Value}
+    catch
+        Class:Reason -> {Class, Reason}
+    end.
+
+stack_outcome(Fun) ->
+    try Fun() of
+        Value -> {value, Value}
+    catch
+        Class:Reason:Stack ->
+            [{Module, Function, Args, _Location} | _] = Stack,
+            {Class, Reason, {Module, Function, Args}}
+    end.
+
+info_case(Label, Table) ->
+    io:format("info_~s|~0p~n",
+              [Label,
+               {outcome(fun() -> ets:info(Table) end),
+                outcome(fun() -> ets:info(Table, size) end)}]).
+
+terminal_next(Table, Key) ->
+    case ets:next(Table, Key) of
+        '$end_of_table' -> Key;
+        Next -> terminal_next(Table, Next)
+    end.
+
+navigation_case(Type) ->
+    Table = ets:new(ets_error_navigation, [Type, public]),
+    true = ets:insert(Table, [{1, one}, {3, three}]),
+    Missing =
+        {outcome(fun() -> ets:next(Table, 2) end),
+         outcome(fun() -> ets:prev(Table, 2) end),
+         outcome(fun() -> ets:next_lookup(Table, 2) end),
+         outcome(fun() -> ets:prev_lookup(Table, 2) end)},
+    NextEnd = terminal_next(Table, ets:first(Table)),
+    PrevEnd = case Type of
+                  ordered_set -> ets:first(Table);
+                  _ -> NextEnd
+              end,
+    NoNeighbor =
+        {outcome(fun() -> ets:next(Table, NextEnd) end),
+         outcome(fun() -> ets:prev(Table, PrevEnd) end),
+         outcome(fun() -> ets:next_lookup(Table, NextEnd) end),
+         outcome(fun() -> ets:prev_lookup(Table, PrevEnd) end)},
+    io:format("navigation_~s|~0p|~0p~n", [Type, Missing, NoNeighbor]),
+    true = ets:delete(Table).
+
+main(_) ->
+    info_case("integer", 123),
+    info_case("tuple", {bad, id}),
+    info_case("binary", <<1>>),
+    info_case("empty_list", []),
+    info_case("list", [bad]),
+    info_case("ordinary_reference", make_ref()),
+    info_case("missing_atom", ets_error_missing),
+    Stale = ets:new(ets_error_stale, [set]),
+    true = ets:delete(Stale),
+    info_case("stale_tid", Stale),
+
+    lists:foreach(fun navigation_case/1,
+                  [set, bag, duplicate_bag, ordered_set]),
+
+    MatchSpec = [{{'$1', '_'}, [], ['$1']}],
+    io:format("repair_bad_continuation|~0p~n",
+              [stack_outcome(
+                 fun() -> ets:repair_continuation(bad_continuation, MatchSpec) end)]),
+    HashShape = {fake_table, 0, 0, make_ref(), [], 0},
+    io:format("repair_bad_match_spec|~0p~n",
+              [stack_outcome(
+                 fun() -> ets:repair_continuation(HashShape, bad_match_spec) end)]),
+    halt(0).
+"#;
+
+#[test]
+fn ets_bounded_error_semantics_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("ets-error-semantics", ".escript", PROBE);
+    let otp_out = run_otp_escript(&otp_root, &script, &[]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[]);
+    let otp = result_lines(&otp_out);
+    let dream = result_lines(&dream_out);
+
+    assert_eq!(
+        otp,
+        vec![
+            "info_integer|{{error,badarg},{error,badarg}}",
+            "info_tuple|{{error,badarg},{error,badarg}}",
+            "info_binary|{{error,badarg},{error,badarg}}",
+            "info_empty_list|{{error,badarg},{error,badarg}}",
+            "info_list|{{error,badarg},{error,badarg}}",
+            "info_ordinary_reference|{{error,badarg},{error,badarg}}",
+            "info_missing_atom|{{value,undefined},{value,undefined}}",
+            "info_stale_tid|{{value,undefined},{value,undefined}}",
+            "navigation_set|{{error,badarg},{error,badarg},{error,badarg},{error,badarg}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
+            "navigation_bag|{{error,badarg},{error,badarg},{error,badarg},{error,badarg}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
+            "navigation_duplicate_bag|{{error,badarg},{error,badarg},{error,badarg},{error,badarg}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
+            "navigation_ordered_set|{{value,3},{value,1},{value,{3,[{3,three}]}},{value,{1,[{1,one}]}}}|{{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'},{value,'$end_of_table'}}",
+            "repair_bad_continuation|{error,function_clause,{ets,repair_continuation,[bad_continuation,[{{'$1','_'},[],['$1']}]]}}",
+            "repair_bad_match_spec|{error,badarg,{ets,match_spec_compile,[bad_match_spec]}}",
+        ],
+        "sanity: pinned OTP ETS error baseline changed:\n{otp:#?}\nfull output:\n{otp_out}",
+    );
+    assert_result_lines_match(
+        &dream,
+        &otp,
+        &dream_out,
+        "DREAM ETS error semantics diverged from pinned OTP",
+    );
+}

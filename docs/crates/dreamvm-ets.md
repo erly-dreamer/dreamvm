@@ -91,6 +91,15 @@ full `first` plus `next` walk quadratic in the table. Finding the anchor by
 hash and stepping to the next position reproduces OTP's shape, so a full walk
 is linear.
 
+That anchor lookup is also observable error semantics. On `set`, `bag`, and
+`duplicate_bag`, `next/2`, `prev/2`, `next_lookup/2`, and `prev_lookup/2`
+raise `badarg` when the supplied anchor is absent. A present anchor with no
+neighbor returns `'$end_of_table'`. `ordered_set` does not require the anchor
+to exist: it searches by comparison and returns the next or previous ordered
+key. The hash backend decides presence and successor under one storage read
+lock, including retained safe-fixtable tombstones, so concurrent mutation
+cannot collapse an absent-anchor error into a terminal result.
+
 Hash-table iteration order is insertion order. OTP does not promise any
 iteration order for hash-backed tables, so portable code and differential
 tests must not depend on the sequence; what DREAM does guarantee, as C BEAM
@@ -326,6 +335,15 @@ and ordinary references are invalid identifiers and raise `badarg`.
 `EtsError` is the Rust boundary type. BEAM-facing dispatch converts it to the
 OTP exception shape, including EEP-54 `error_info` causes where OTP exposes a
 specific reason such as access, position, table type, or system limit.
+
+The public `ets:info/1,2` boundary returns `undefined` only for a missing named
+atom or stale ETS magic-reference tid. Integers, tuples, binaries, lists, and
+ordinary references are invalid table identifiers and raise `badarg` even
+though the registry retains numeric IDs for internal Rust callers.
+`repair_continuation/2` preserves the OTP Erlang wrapper boundary: a term that
+does not match a continuation clause raises `function_clause` with
+`ets:repair_continuation/2` as the top frame, while a shaped continuation with
+an invalid match specification retains the `match_spec_compile/1` `badarg`.
 
 Do not replace a specific ETS error with a generic `badarg` merely because the
 exception class is the same. The cause map is observable to BEAM code and is

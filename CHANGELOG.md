@@ -70,6 +70,10 @@ handle—its name atom or ETS magic-reference tid—without leaking an internal
 numeric ID. `tab2file/3` option failures are ordinary error tuples, missing
 names and stale tids return `badtab`, invalid identifiers still raise
 `badarg`, and validation failures leave an existing destination untouched.
+`ets:info/1,2` now rejects invalid identifier shapes instead of treating them
+as missing, hash-backed navigation raises `badarg` for an absent anchor while
+retaining `'$end_of_table'` for a present terminal anchor, and malformed
+`repair_continuation/2` calls report OTP's wrapper `function_clause` frame.
 
 Process edge behavior now matches OTP when monitor tags, exit cleanup, and
 timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor

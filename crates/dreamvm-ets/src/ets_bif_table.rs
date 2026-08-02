@@ -16,6 +16,7 @@ use std::sync::RwLock;
 use dreamvm_error::Exception;
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
+use crate::match_spec::{compile_match_spec, term_to_list};
 use crate::registry::{EtsRegistry, TableId, parse_table_options};
 use crate::table::{WriteConcurrency, atom_term, effective_write_concurrency};
 
@@ -431,11 +432,11 @@ fn shim_info_1(
     // OTP `erl_db.c::ets_info_1`: when the table does not exist, return the
     // atom `undefined` (not badarg). All other errors surface as badarg.
     // OTP source: `erts_db_find_table` returns NULL -> BIF returns `am_undefined`.
-    match ets
-        .read()
-        .expect("ets registry lock poisoned")
-        .info_all(&args[0], caller)
-    {
+    let registry = ets.read().expect("ets registry lock poisoned");
+    if !matches!(args[0].view(), ReprView::Atom(_)) && !registry.is_ets_tid(&args[0]) {
+        return Err(crate::EtsError::BadArg.into_exception());
+    }
+    match registry.info_all(&args[0], caller) {
         Ok(v) => Ok(v),
         Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
         Err(e) => Err(e.into_exception()),
@@ -457,11 +458,11 @@ fn shim_info_2(
     // OTP source: `erts_db_find_table` returns NULL -> BIF returns `am_undefined`.
     // Verified: `observer_cli_lib:render_menu/2` pattern-matches `undefined`
     // from `ets:info(schema, owner)` when mnesia is not running.
-    match ets
-        .read()
-        .expect("ets registry lock poisoned")
-        .info_item(&args[0], caller, key_str)
-    {
+    let registry = ets.read().expect("ets registry lock poisoned");
+    if !matches!(args[0].view(), ReprView::Atom(_)) && !registry.is_ets_tid(&args[0]) {
+        return Err(crate::EtsError::BadArg.into_exception());
+    }
+    match registry.info_item(&args[0], caller, key_str) {
         Ok(v) => Ok(v),
         Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
         Err(e) => Err(e.into_exception()),
@@ -951,10 +952,65 @@ fn shim_repair_continuation_2(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    ets.read()
-        .expect("ets registry lock poisoned")
+    if matches!(args[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "$end_of_table") {
+        return Ok(args[0].clone());
+    }
+    if !repair_continuation_wrapper_shape(&args[0]) {
+        return Err(
+            Exception::function_clause_no_interner().with_synthetic_top_frame(
+                atom_term("ets"),
+                atom_term("repair_continuation"),
+                list_from_vec(args.to_vec()),
+            ),
+        );
+    }
+
+    let registry = ets.read().expect("ets registry lock poisoned");
+    if !registry.is_compiled_ms(&args[1]) && compile_match_spec(&args[1]).is_err() {
+        return Err(crate::EtsError::BadArg
+            .into_exception()
+            .with_synthetic_top_frame(
+                atom_term("ets"),
+                atom_term("match_spec_compile"),
+                list_from_vec(vec![args[1].clone()]),
+            ));
+    }
+    registry
         .repair_continuation(&args[0], &args[1])
         .map_err(|e| e.into_exception())
+}
+
+/// Whether `cont` reaches an OTP `repair_continuation/2` wrapper body.
+///
+/// OTP accepts its two guarded 6/8-tuples. DREAM additionally accepts its own
+/// opaque 3-tuple continuation, preserving the representation produced by
+/// `select/3`; every other shape fails in the Erlang wrapper before match-spec
+/// compilation.
+fn repair_continuation_wrapper_shape(cont: &Term) -> bool {
+    let ReprView::Tuple(elements) = cont.view() else {
+        return false;
+    };
+    match elements.len() {
+        3 => {
+            matches!(elements[0].view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "$dream_ets_cont")
+                && term_to_list(&elements[1]).is_some()
+                && matches!(elements[2].view(), ReprView::Int(limit) if limit > 0)
+        }
+        6 => {
+            matches!(elements[1].view(), ReprView::Int(_) | ReprView::BigInt(_))
+                && matches!(elements[2].view(), ReprView::Int(_) | ReprView::BigInt(_))
+                && term_to_list(&elements[4]).is_some()
+                && matches!(elements[5].view(), ReprView::Int(_) | ReprView::BigInt(_))
+        }
+        8 => {
+            matches!(elements[3].view(), ReprView::Int(_) | ReprView::BigInt(_))
+                && term_to_list(&elements[5]).is_some()
+                && matches!(elements[6].view(), ReprView::Int(_) | ReprView::BigInt(_))
+                && matches!(elements[7].view(), ReprView::Int(_) | ReprView::BigInt(_))
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2788,6 +2844,62 @@ mod tests {
     }
 
     #[test]
+    fn repair_continuation_bad_shape_raises_wrapper_function_clause() {
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let args = vec![atom_arg("bad_continuation"), raw_match_spec()];
+        let exception = dispatch_ets_error(&table, &ets, "repair_continuation", &args);
+
+        assert!(matches!(exception.value.view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "function_clause"));
+        let (module, function, frame_args) = exception
+            .synthetic_top_frame
+            .as_deref()
+            .expect("wrapper failure must identify ets:repair_continuation/2");
+        assert!(matches!(module.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ets"));
+        assert!(matches!(function.view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "repair_continuation"));
+        assert_eq!(frame_args, &list_from_vec(args));
+    }
+
+    #[test]
+    fn repair_continuation_bad_match_spec_keeps_compile_badarg_frame() {
+        let table = EtsBifTable::new();
+        let ets = make_ets();
+        let ordinary_reference = Term::reference(
+            test_domain()
+                .mint_ref([902, 0, 0])
+                .expect("ordinary reference"),
+        );
+        let shaped = Term::tuple(vec![
+            atom_arg("fake_table"),
+            Term::int(0),
+            Term::int(0),
+            ordinary_reference,
+            Term::nil(),
+            Term::int(0),
+        ]);
+        let bad_match_spec = atom_arg("bad_match_spec");
+        let exception = dispatch_ets_error(
+            &table,
+            &ets,
+            "repair_continuation",
+            &[shaped, bad_match_spec.clone()],
+        );
+
+        assert!(matches!(exception.value.view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "badarg"));
+        let (module, function, frame_args) = exception
+            .synthetic_top_frame
+            .as_deref()
+            .expect("match-spec failure must identify ets:match_spec_compile/1");
+        assert!(matches!(module.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ets"));
+        assert!(matches!(function.view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "match_spec_compile"));
+        assert_eq!(frame_args, &list_from_vec(vec![bad_match_spec]));
+    }
+
+    #[test]
     fn match_spec_run_dispatch_threads_caller_pid_to_self() {
         // `ets:match_spec_run_r/3` is a BIF and must run under the calling
         // process context. This pins the registered `ets:*` dispatch path, not
@@ -2894,6 +3006,59 @@ mod tests {
             ),
             other => panic!("expected `undefined` atom, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn info_rejects_non_ets_identifiers_in_both_arities() {
+        let ets = make_ets();
+        let ordinary_reference = Term::reference(
+            test_domain()
+                .mint_ref([901, 0, 0])
+                .expect("ordinary reference"),
+        );
+        let invalid = vec![
+            Term::int(123),
+            Term::tuple(vec![atom_arg("bad"), atom_arg("id")]),
+            Term::binary(vec![1]),
+            Term::nil(),
+            Term::cons(atom_arg("bad"), Term::nil()),
+            ordinary_reference,
+        ];
+
+        for table in invalid {
+            let one = shim_info_1(&caller_pid(), std::slice::from_ref(&table), &ets)
+                .expect_err("invalid info/1 identifier must raise badarg");
+            assert!(
+                format!("{one:?}").contains("badarg"),
+                "info/1 must reject {table:?}"
+            );
+            let two = shim_info_2(&caller_pid(), &[table.clone(), atom_arg("size")], &ets)
+                .expect_err("invalid info/2 identifier must raise badarg");
+            assert!(
+                format!("{two:?}").contains("badarg"),
+                "info/2 must reject {table:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn info_returns_undefined_for_a_stale_real_ets_tid() {
+        let ets = make_ets();
+        let tid = shim_new_2(
+            &caller_pid(),
+            &[atom_arg("stale_info_tid"), Term::nil()],
+            &ets,
+        )
+        .expect("create anonymous table");
+        shim_delete_1(&caller_pid(), std::slice::from_ref(&tid), &ets)
+            .expect("delete anonymous table");
+
+        let one = shim_info_1(&caller_pid(), std::slice::from_ref(&tid), &ets)
+            .expect("stale ETS tid is structurally valid");
+        let two = shim_info_2(&caller_pid(), &[tid, atom_arg("size")], &ets)
+            .expect("stale ETS tid is structurally valid");
+        assert!(matches!(one.view(), ReprView::Atom(atom) if atom.atom().as_str() == "undefined"));
+        assert!(matches!(two.view(), ReprView::Atom(atom) if atom.atom().as_str() == "undefined"));
     }
 
     #[test]

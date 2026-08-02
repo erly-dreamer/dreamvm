@@ -89,6 +89,11 @@
 //! unnamed table. That returned handle is immediately valid for lookup and
 //! every other ETS operation; the registry's numeric [`TableId`] never crosses
 //! the BEAM boundary.
+//! Public table arguments accept a named-table atom or an ETS magic-reference
+//! tid. In particular, `ets:info/1,2` returns `undefined` for a missing name or
+//! stale ETS tid but raises `badarg` for ordinary references and other term
+//! shapes. Hash-backed `next`/`prev` navigation also requires its anchor to be
+//! present; ordered tables accept a missing anchor and search by term order.
 //!
 //! # Runtime stance and limitations
 //!

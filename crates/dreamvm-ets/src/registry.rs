@@ -1073,13 +1073,15 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
-    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
+    /// Returns [`EtsError::BadArg`] when a hash-backed table does not contain
+    /// `key`, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access. Ordered tables
+    /// accept a missing key and search for its ordered successor.
     pub fn next(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(t.next(&key).unwrap_or_else(end_of_table))
+        Ok(t.next_checked(&key)?.unwrap_or_else(end_of_table))
     }
 
     /// Return the last key or `'$end_of_table'`.
@@ -1103,13 +1105,15 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
-    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
+    /// Returns [`EtsError::BadArg`] when a hash-backed table does not contain
+    /// `key`, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access. Ordered tables
+    /// accept a missing key and search for its ordered predecessor.
     pub fn prev(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(t.prev(&key).unwrap_or_else(end_of_table))
+        Ok(t.prev_checked(&key)?.unwrap_or_else(end_of_table))
     }
 
     // -----------------------------------------------------------------------
@@ -1171,13 +1175,15 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
-    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
+    /// Returns [`EtsError::BadArg`] when a hash-backed table does not contain
+    /// `key`, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access. Ordered tables
+    /// accept a missing key and search for its ordered successor.
     pub fn next_lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(t.next_lookup(&key)))
+        Ok(key_lookup_pair(t.next_lookup_checked(&key)?))
     }
 
     /// Return `{PrevKey, [Object]}` for the key before `key`, or
@@ -1187,13 +1193,15 @@ impl EtsRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
-    /// [`EtsError::AccessDenied`] if `caller` lacks read access.
+    /// Returns [`EtsError::BadArg`] when a hash-backed table does not contain
+    /// `key`, [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks read access. Ordered tables
+    /// accept a missing key and search for its ordered predecessor.
     pub fn prev_lookup(&self, tid: &Term, caller: &DreamPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(t.prev_lookup(&key)))
+        Ok(key_lookup_pair(t.prev_lookup_checked(&key)?))
     }
 
     // -----------------------------------------------------------------------

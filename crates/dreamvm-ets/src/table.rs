@@ -769,11 +769,29 @@ impl Shards {
     /// Matches the single-map [`Table::next`] semantics for the absent-key case
     /// (a key not in the table has no successor).
     fn next_key(&self, key: &Term) -> Option<Term> {
-        self.next_from(key, hash_key_at)
+        self.next_key_checked(key).ok().flatten()
+    }
+
+    /// Checked hash traversal used by the public ETS navigation BIFs.
+    ///
+    /// `Err(BadArg)` means the anchor was absent; `Ok(None)` means the anchor
+    /// was present but had no live successor. Keeping both outcomes under the
+    /// same shard read lock avoids turning a concurrent erase into a false
+    /// end-of-table result.
+    fn next_key_checked(&self, key: &Term) -> Result<Option<Term>, EtsError> {
+        self.next_from_checked(key, hash_key_at)
     }
 
     fn next_lookup(&self, key: &Term, arena: &mut Arena) -> Option<(Term, Vec<Term>)> {
-        self.next_from(key, |map, index| {
+        self.next_lookup_checked(key, arena).ok().flatten()
+    }
+
+    fn next_lookup_checked(
+        &self,
+        key: &Term,
+        arena: &mut Arena,
+    ) -> Result<Option<(Term, Vec<Term>)>, EtsError> {
+        self.next_from_checked(key, |map, index| {
             let (found, objects) = map.get_index(index).expect("live index in range");
             copy_lookup_entry(found.as_term(), objects, arena)
         })
@@ -787,14 +805,18 @@ impl Shards {
     /// anchor -- `get_index_of` sees the retained slot -- which is what keeps a
     /// fixed delete-while-traversing loop able to continue, exactly as OTP's
     /// `has_key` matches a pseudo-deleted entry that `next_live` then skips.
-    fn next_from<R>(&self, key: &Term, project: impl FnOnce(&ShardMap, usize) -> R) -> Option<R> {
+    fn next_from_checked<R>(
+        &self,
+        key: &Term,
+        project: impl FnOnce(&ShardMap, usize) -> R,
+    ) -> Result<Option<R>, EtsError> {
         let shard_index = self.idx(key);
         let anchor = {
             let map = self.shards[shard_index].read().unwrap();
             match map.get_index_of(key) {
                 // Found in its shard, and a live successor follows it there.
                 Some(at) => match hash_live_index_from(&map, at + 1) {
-                    Some(next) => return Some(project(&map, next)),
+                    Some(next) => return Ok(Some(project(&map, next))),
                     None => true,
                 },
                 // Not in its shard => not in the table at all.
@@ -802,11 +824,11 @@ impl Shards {
             }
         };
         if !anchor {
-            return None;
+            return Err(EtsError::BadArg);
         }
         // `key` was the last live entry in its shard: the successor is the first
         // live entry of a later shard.
-        self.live_from_shard(shard_index + 1, 0, project)
+        Ok(self.live_from_shard(shard_index + 1, 0, project))
     }
 
     /// Project the first live entry at or after (`from_shard`, `from_index`),
@@ -2336,6 +2358,23 @@ impl Table {
         }
     }
 
+    /// Checked form of [`Self::next`] for the public `ets:next/2` BIF.
+    ///
+    /// Hash tables require a present anchor and return `BadArg` when it is
+    /// absent. Ordered tables search by comparison and therefore accept an
+    /// absent anchor. `Ok(None)` always means a valid anchor/search with no
+    /// successor.
+    pub(crate) fn next_checked(&self, key: &Term) -> Result<Option<Term>, EtsError> {
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                hash_next_after_checked(&map, key)
+            }
+            TableBackend::ShardedHash(shards) => shards.next_key_checked(key),
+            _ => Ok(self.next(key)),
+        }
+    }
+
     /// Return the key before `key` in iteration order.
     ///
     /// For `ordered_set`: returns the greatest key less than `key` in BEAM term
@@ -2367,6 +2406,19 @@ impl Table {
                     .max()
                     .map(|k| k.as_term().clone())
             }),
+        }
+    }
+
+    /// Checked form of [`Self::prev`] with the same hash-anchor distinction as
+    /// [`Self::next_checked`]. Hash `prev` is OTP's alias of hash `next`.
+    pub(crate) fn prev_checked(&self, key: &Term) -> Result<Option<Term>, EtsError> {
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                hash_next_after_checked(&map, key)
+            }
+            TableBackend::ShardedHash(shards) => shards.next_key_checked(key),
+            _ => Ok(self.prev(key)),
         }
     }
 
@@ -2437,6 +2489,26 @@ impl Table {
         }
     }
 
+    /// Checked combined successor lookup for the public `next_lookup/2` BIF.
+    pub(crate) fn next_lookup_checked(
+        &self,
+        key: &Term,
+    ) -> Result<Option<(Term, Vec<Term>)>, EtsError> {
+        let mut arena = Arena::current();
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                let next = hash_next_index_after_checked(&map, key)?;
+                Ok(next.map(|index| {
+                    let (found, objects) = map.get_index(index).expect("live index in range");
+                    copy_lookup_entry(found.as_term(), objects, &mut arena)
+                }))
+            }
+            TableBackend::ShardedHash(shards) => shards.next_lookup_checked(key, &mut arena),
+            _ => Ok(self.next_lookup(key)),
+        }
+    }
+
     /// Return the predecessor key and all of its objects in one storage read.
     pub(crate) fn prev_lookup(&self, key: &Term) -> Option<(Term, Vec<Term>)> {
         let mut arena = Arena::current();
@@ -2457,6 +2529,27 @@ impl Table {
                     .max_by(|left, right| left.0.cmp(right.0))
                     .map(|(key, objects)| copy_lookup_entry(key.as_term(), objects, &mut arena))
             }),
+        }
+    }
+
+    /// Checked combined predecessor lookup. Hash `prev_lookup` aliases the
+    /// same checked successor operation as `next_lookup`, matching OTP.
+    pub(crate) fn prev_lookup_checked(
+        &self,
+        key: &Term,
+    ) -> Result<Option<(Term, Vec<Term>)>, EtsError> {
+        let mut arena = Arena::current();
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                let next = hash_next_index_after_checked(&map, key)?;
+                Ok(next.map(|index| {
+                    let (found, objects) = map.get_index(index).expect("live index in range");
+                    copy_lookup_entry(found.as_term(), objects, &mut arena)
+                }))
+            }
+            TableBackend::ShardedHash(shards) => shards.next_lookup_checked(key, &mut arena),
+            _ => Ok(self.prev_lookup(key)),
         }
     }
 
@@ -3512,13 +3605,21 @@ fn copy_lookup_entry(key: &Term, objects: &[Stored], arena: &mut Arena) -> (Term
 /// Neither step scans the table, which is what keeps a full `first` + `next`
 /// traversal linear rather than quadratic.
 fn hash_next_index_after(map: &ShardMap, key: &Term) -> Option<usize> {
-    let anchor = map.get_index_of(key)?;
-    hash_live_index_from(map, anchor + 1)
+    hash_next_index_after_checked(map, key).ok().flatten()
+}
+
+fn hash_next_index_after_checked(map: &ShardMap, key: &Term) -> Result<Option<usize>, EtsError> {
+    let anchor = map.get_index_of(key).ok_or(EtsError::BadArg)?;
+    Ok(hash_live_index_from(map, anchor + 1))
 }
 
 /// [`hash_next_index_after`], projected to the successor key itself.
 fn hash_next_after(map: &ShardMap, key: &Term) -> Option<Term> {
     hash_next_index_after(map, key).map(|index| hash_key_at(map, index))
+}
+
+fn hash_next_after_checked(map: &ShardMap, key: &Term) -> Result<Option<Term>, EtsError> {
+    Ok(hash_next_index_after_checked(map, key)?.map(|index| hash_key_at(map, index)))
 }
 
 /// Erase `key`'s whole row, returning the objects removed (`None` if the key
@@ -3921,6 +4022,52 @@ mod tests {
         let third = t.next(&second).unwrap();
         assert_eq!(third, key(3));
         assert!(t.next(&third).is_none());
+    }
+
+    #[test]
+    fn checked_hash_navigation_separates_missing_anchor_from_terminal_anchor() {
+        for table_type in [TableType::Set, TableType::Bag, TableType::DuplicateBag] {
+            for table in [make_table(table_type), make_table_rwc(table_type)] {
+                table.insert_one(tuple_obj(1, 10)).unwrap();
+                table.insert_one(tuple_obj(3, 30)).unwrap();
+
+                assert_eq!(table.next_checked(&key(2)), Err(EtsError::BadArg));
+                assert_eq!(table.prev_checked(&key(2)), Err(EtsError::BadArg));
+                assert_eq!(table.next_lookup_checked(&key(2)), Err(EtsError::BadArg));
+                assert_eq!(table.prev_lookup_checked(&key(2)), Err(EtsError::BadArg));
+
+                let mut terminal = table.first().expect("two-row table has a first key");
+                while let Some(next) = table.next(&terminal) {
+                    terminal = next;
+                }
+                assert_eq!(table.next_checked(&terminal), Ok(None));
+                assert_eq!(table.prev_checked(&terminal), Ok(None));
+                assert_eq!(table.next_lookup_checked(&terminal), Ok(None));
+                assert_eq!(table.prev_lookup_checked(&terminal), Ok(None));
+            }
+        }
+    }
+
+    #[test]
+    fn checked_ordered_navigation_accepts_a_missing_anchor() {
+        for table in [
+            make_table(TableType::OrderedSet),
+            make_table_rwc(TableType::OrderedSet),
+        ] {
+            table.insert_one(tuple_obj(1, 10)).unwrap();
+            table.insert_one(tuple_obj(3, 30)).unwrap();
+
+            assert_eq!(table.next_checked(&key(2)), Ok(Some(key(3))));
+            assert_eq!(table.prev_checked(&key(2)), Ok(Some(key(1))));
+            assert_eq!(
+                table.next_lookup_checked(&key(2)),
+                Ok(Some((key(3), vec![tuple_obj(3, 30)])))
+            );
+            assert_eq!(
+                table.prev_lookup_checked(&key(2)),
+                Ok(Some((key(1), vec![tuple_obj(1, 10)])))
+            );
+        }
     }
 
     #[test]
