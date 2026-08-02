@@ -3616,8 +3616,8 @@ fn supported_options() -> Term {
 ///
 /// Report the five platform features named by OTP. These values describe
 /// DREAM's host, not every facility available in the operating system: IPv6
-/// stream/datagram sockets work, while SCTP, local sockets, network namespace
-/// opens, and socket sendfile are not hosted yet.
+/// stream/datagram sockets and blocking socket sendfile work, while SCTP,
+/// local sockets, and network namespace opens are not hosted yet.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
 pub fn bif_ps_supports_0() -> Result<Term, Exception> {
     Ok(term_list([
@@ -3625,7 +3625,7 @@ pub fn bif_ps_supports_0() -> Result<Term, Exception> {
         capability(atom("ipv6"), true),
         capability(atom("local"), false),
         capability(atom("netns"), false),
-        capability(atom("sendfile"), false),
+        capability(atom("sendfile"), true),
     ]))
 }
 
@@ -3662,8 +3662,8 @@ fn is_supported_feature(name: &str) -> bool {
         // OTP treats these as supported query categories. An empty category
         // list means DREAM currently supports no members of that category.
         "ioctl_requests" | "ioctl_flags" | "options" | "msg_flags" | "protocols" => true,
-        "ipv6" => true,
-        "sctp" | "local" | "netns" | "sendfile" => false,
+        "ipv6" | "sendfile" => true,
+        "sctp" | "local" | "netns" => false,
         _ => false,
     }
 }
@@ -7271,6 +7271,24 @@ mod tests {
         assert_eq!(
             bif_ps_supports_2_inner(atom("options"), atom("tcp")).expect("TCP option list"),
             named_capabilities(SUPPORTED_TCP_OPTIONS)
+        );
+    }
+
+    #[test]
+    fn blocking_sendfile_backend_is_advertised() {
+        assert_eq!(
+            bif_ps_is_supported_1_inner(atom("sendfile")).expect("capability query"),
+            atom("true")
+        );
+        assert_eq!(
+            bif_ps_supports_0_inner().expect("capability list"),
+            term_list([
+                capability(atom("sctp"), false),
+                capability(atom("ipv6"), true),
+                capability(atom("local"), false),
+                capability(atom("netns"), false),
+                capability(atom("sendfile"), true),
+            ])
         );
     }
 

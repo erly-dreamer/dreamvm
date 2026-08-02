@@ -4,10 +4,10 @@
 //!
 //! `prim_file:sendfile(Fd, Socket, Offset, Bytes, ChunkSize, Headers, Trailers, Flags)`
 //! transfers `Bytes` bytes from the open file `Fd` starting at `Offset` to
-//! the TCP socket `Socket`. The `ChunkSize`, `Headers`, `Trailers`, and
-//! `Flags` arguments are no-op'd in modern OTP (the sendfile/8 clause that
-//! accepts non-empty Headers / Trailers / Flags returns `{error, enotsup}`;
-//! DREAM does the same). Returns `{ok, BytesSent}` or `{error, Reason}`.
+//! the TCP socket `Socket`. `ChunkSize` and `Flags` are no-ops on the native
+//! path in modern OTP. The sendfile/8 clause requires empty Headers and
+//! Trailers and otherwise returns `{error, enotsup}`; DREAM does the same.
+//! Returns `{ok, BytesSent}` or `{error, Reason}`.
 //!
 //! `Bytes = 0` means "send the whole file from Offset to EOF", matching OTP's
 //! `sendfile_1/4` which maps 0 -> `(1 bsl 63) - 1`. `Bytes` must be an integer:
@@ -45,6 +45,7 @@ use std::sync::Arc;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
+use erly_file_host_core::posix::io_error_to_posix;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -96,6 +97,99 @@ pub fn bif_prim_file_internal_get_nif_resource_1(fd_term: Term) -> Result<Term, 
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Send a named file over a DREAM classic TCP socket.
+///
+/// This is the interpreter seam for `file:sendfile/2`. DREAM's classic socket
+/// is a resource rather than the port or `{'$inet', Module, Handle}` shape
+/// matched by OTP's `file.erl`, so the public call must reach the already
+/// implemented native transfer before that wrapper performs its socket-shape
+/// case. Filename decoding is synchronous; opening, transferring, and closing
+/// the file run together on the dirty-I/O worker.
+///
+/// # Errors
+///
+/// Raises `system_limit` when the bounded dirty-I/O pool cannot admit the
+/// transfer. Filename and filesystem failures remain `{error, Reason}` values.
+pub fn sendfile_path(filename: &Term, socket: &Term) -> Result<NativeOutcome, Exception> {
+    let Ok(path) = crate::path::extract_path(filename) else {
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
+    };
+    let Some(socket_fd) = dreamvm_bif_inet::extract_socket_fd(socket) else {
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
+    };
+
+    crate::trap::trap_io_cancellable(move |_token| {
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+        };
+        match file.metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                return error_term(posix_atom(PosixError::Eisdir));
+            }
+            Ok(_) => {}
+            Err(error) => return error_term(posix_atom(io_error_to_posix(&error))),
+        }
+        match transfer_blocking(&file, &socket_fd, 0, 0) {
+            Ok(sent) => crate::reply::ok_u64(sent),
+            Err(posix) => error_term(posix_atom(posix)),
+        }
+    })
+}
+
+/// Send from a raw file descriptor over a DREAM classic TCP socket.
+///
+/// This mirrors `file:sendfile/5`'s option validation before delegating to the
+/// same `prim_file:sendfile/8` implementation used by the internal path. Only
+/// `{chunk_size, Integer}` affects wrapper validation; the compiled native
+/// backend does not use the fallback chunk size, matching OTP.
+///
+/// # Errors
+///
+/// Raises `function_clause` for a malformed raw descriptor and `system_limit`
+/// when the bounded dirty-I/O pool cannot admit the transfer. Public argument
+/// and host failures remain `{error, Reason}` values.
+pub fn sendfile_handle(
+    fd: &Term,
+    socket: &Term,
+    offset: &Term,
+    bytes: &Term,
+    opts: &Term,
+) -> Result<NativeOutcome, Exception> {
+    if !valid_public_options(opts) {
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
+    }
+    let chunk_size = Term::from(1_i64 << 20);
+    let empty = Term::nil();
+    sendfile(fd, socket, offset, bytes, &chunk_size, &empty, &empty, opts)
+}
+
+/// Reproduce `proplists:get_value(chunk_size, Opts, Default)` followed by
+/// `is_integer/1` in OTP's `file:sendfile/5` wrapper.
+fn valid_public_options(opts: &Term) -> bool {
+    let mut current = opts;
+    loop {
+        match current.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(head, tail) => {
+                if let ReprView::Atom(key) = head.view()
+                    && key.atom().as_str() == "chunk_size"
+                {
+                    return false;
+                }
+                if let ReprView::Tuple(elements) = head.view()
+                    && elements.len() == 2
+                    && matches!(elements[0].view(), ReprView::Atom(key) if key.atom().as_str() == "chunk_size")
+                {
+                    return matches!(elements[1].view(), ReprView::Int(_) | ReprView::BigInt(_));
+                }
+                current = tail;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// `prim_file:sendfile(Fd, Socket, Offset, Bytes, ChunkSize, Headers, Trailers, Flags)`
 ///
 /// OTP reference: `prim_file:sendfile/8`.
@@ -110,9 +204,9 @@ pub(crate) fn sendfile(
     trailers: &Term,
     _flags: &Term,
 ) -> Result<NativeOutcome, Exception> {
-    // OTP prim_file.erl:438: the clause with non-empty Headers / Trailers /
-    // Flags returns {error, enotsup}. The supported clause requires `[], [], _`
-    // for those three. We follow the same guard here.
+    // OTP prim_file.erl:438: the supported clause requires `[], [], _` for
+    // Headers, Trailers, and Flags respectively. Only non-empty Headers or
+    // Trailers fall through to `{error, enotsup}`; Flags remain ignored.
     if !is_nil(headers) || !is_nil(trailers) {
         return Ok(NativeOutcome::Return(error_term(atom_enotsup())));
     }
@@ -362,4 +456,35 @@ fn posix_atom(p: PosixError) -> Atom {
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(name: &str) -> Term {
+        Term::atom(Atom::from_utf8(name.as_bytes()).expect("test atom"))
+    }
+
+    #[test]
+    fn public_sendfile_options_match_file_wrapper_validation() {
+        assert!(valid_public_options(&Term::nil()));
+        assert!(valid_public_options(&Term::cons(
+            Term::tuple(vec![atom("other"), atom("value")]),
+            Term::nil(),
+        )));
+        assert!(valid_public_options(&Term::cons(
+            Term::tuple(vec![atom("chunk_size"), Term::from(-1_i64)]),
+            Term::nil(),
+        )));
+        assert!(!valid_public_options(&Term::cons(
+            atom("chunk_size"),
+            Term::nil(),
+        )));
+        assert!(!valid_public_options(&Term::cons(
+            Term::tuple(vec![atom("chunk_size"), atom("large")]),
+            Term::nil(),
+        )));
+        assert!(!valid_public_options(&atom("not_a_list")));
+    }
 }

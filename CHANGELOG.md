@@ -81,6 +81,11 @@ OTP's exact wrapper semantics: minimal signed two's-complement octets are fed
 to the unsigned backend. RSA, DSS, and DH component lists also match OTP's
 integer-headed whole-list conversion and mixed-list error ordering.
 
+Sendfile capability discovery now advertises the compiled blocking modern
+socket backend. Public `file:sendfile/2,5` also reaches the existing native
+transfer for DREAM's classic socket resource, preserving OTP's byte counts,
+payloads, option validation, and filesystem error shapes.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

@@ -1472,6 +1472,9 @@ main(_) ->
          socket:is_supported(options, {otp, domain}),
          socket:is_supported(msg_flags, unknown)},
     io:format("supports_common=~0p~n", [Common]),
+    io:format("supports_sendfile=~0p~n",
+              [{proplists:get_value(sendfile, S0),
+                socket:is_supported(sendfile)}]),
     %% is_supported(sctp) is a BUILD capability of the host's OTP compile
     %% (libsctp present or not), not a version contract; print it on its
     %% own line so the strict differential stays build-independent.
@@ -2402,6 +2405,8 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let otp = otp_line(&otp_root, &script, "supports_common=");
     let dream = dream_line(&script, "supports_common=");
     let dream_contract = dream_line(&script, "dream_contract=");
+    let otp_sendfile = otp_line(&otp_root, &script, "supports_sendfile=");
+    let dream_sendfile = dream_line(&script, "supports_sendfile=");
 
     let otp_sctp = otp_line(&otp_root, &script, "supports_sctp=");
     let dream_sctp = dream_line(&script, "supports_sctp=");
@@ -2414,6 +2419,15 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     assert_eq!(
         dream, otp,
         "DREAM socket capability query shapes/common answers diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+    assert_eq!(
+        otp_sendfile.as_deref(),
+        Some("supports_sendfile={true,true}"),
+        "sanity: pinned OTP sendfile capability changed"
+    );
+    assert_eq!(
+        dream_sendfile, otp_sendfile,
+        "DREAM must advertise its compiled blocking socket sendfile backend"
     );
     // is_supported(sctp) tracks the host OTP's build capability (libsctp at
     // compile time), not the 29.0.1 version contract; DREAM stays `false`
@@ -2466,7 +2480,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     };
     let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],[],[],[],false,true,false,false}}"
+        "dream_contract={{{{true,false,false,true}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],[],[],[],false,true,false,false}}"
     );
     assert_eq!(
         dream_contract.as_deref(),

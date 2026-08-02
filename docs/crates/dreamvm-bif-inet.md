@@ -232,7 +232,8 @@ protocol to that VM's real `socket_registry` process, so
 `socket:info/1` reports the socket's identity, owner, lifecycle state, and
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
-actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, boolean options
+actual smaller host surface: IPv6, IP/TCP/UDP, blocking sendfile, socket
+metadata, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
 IPv4 packet lifetime and type of service, the IPv6 unicast hop limit, the IPv6
@@ -451,10 +452,11 @@ claims that the behavior is permanently out of scope.
   class, hop limit, packet info); IP-level send ancillary is a separate lane, so
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
   error rather than reaching the wire. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
-  `sendv`, socket sendfile, ioctl, SCTP peeloff, local-domain sockets, raw and
-  seqpacket sockets, and opening an existing host descriptor are not
-  implemented. These operations succeed in applicable configurations of
-  standard OTP.
+  `sendv`, ioctl, SCTP peeloff, local-domain sockets, raw and seqpacket sockets,
+  and opening an existing host descriptor are not implemented. Blocking
+  `socket:sendfile/5` is implemented and advertised; its `nowait` /
+  partial-continuation form is not. These operations succeed in applicable
+  configurations of standard OTP.
 
 ## Unsafe code
 

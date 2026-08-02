@@ -18792,6 +18792,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
         }
 
+        // DREAM classic inet sockets are resources, not OTP ports or
+        // `{'$inet', Module, Handle}` tuples. The interpreted `file.erl`
+        // sendfile wrapper has no case for that representation, even though
+        // the native `prim_file:sendfile/8` backend can transfer through it.
+        // Intercept only that classic-resource shape; modern `{'$socket', Ref}`
+        // handles and functional fallbacks continue through OTP's wrapper.
+        let classic_sendfile = matches!((func_name, arity), ("sendfile", 2 | 5))
+            && dreamvm_bif_inet::extract_socket_fd(&args[1]).is_some()
+            && (arity == 2 || is_prim_file_descriptor_term(&args[0]));
+        if classic_sendfile {
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            let outcome = if arity == 2 {
+                dreamvm_bif_file::sendfile_path(&args[0], &args[1])
+            } else {
+                dreamvm_bif_file::sendfile_handle(&args[0], &args[1], &args[2], &args[3], &args[4])
+            };
+            return Some(match outcome {
+                Ok(NativeOutcome::Return(value)) => self.finish_intercept_value(value, is_tail),
+                Ok(NativeOutcome::Trap(future)) => self.bif_trap_step(future, is_tail),
+                Ok(NativeOutcome::Except(error)) | Err(error) => Err(InterpError::Exception(error)),
+                Ok(NativeOutcome::Yielding(_)) => {
+                    unreachable!("file:sendfile does not yield CPU continuations")
+                }
+                Ok(NativeOutcome::AwaitMailbox(_)) => {
+                    unreachable!("file:sendfile does not await a mailbox")
+                }
+                Ok(NativeOutcome::ApplyFunCall { .. }) => {
+                    unreachable!("file:sendfile is not a higher-order BIF")
+                }
+            });
+        }
+
         // Async file BIFs (pread/pwrite) return `NativeOutcome::Trap` and cannot
         // go through the sync-only `dispatch_file_bif` -> `finish_intercept_value`
         // path.  We intercept them here and handle Trap correctly.

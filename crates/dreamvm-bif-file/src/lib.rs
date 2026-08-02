@@ -41,8 +41,8 @@
 //!   a prim_file fd tuple, used by `io:format/3` and cross-crate tests.
 //! - [`list_dir_detached`]: process-free `prim_file:list_dir/1` adapter for
 //!   direct filesystem tests.
-//! - [`copy_paths`]: the interpreter integration seam for scheduler-safe
-//!   `file:copy/2,3` calls whose source and destination are filenames.
+//! - [`copy_paths`], [`sendfile_path`], and [`sendfile_handle`]: interpreter
+//!   integration seams for scheduler-safe public file transfers.
 //!
 //! ## Related crates
 //!
@@ -101,6 +101,7 @@ pub use encoding::{
 };
 pub use ops::{list_dir_detached, virtual_read_file_info};
 pub use reply::{VirtualFileInfo, VirtualFileType};
+pub use sendfile::{sendfile_handle, sendfile_path};
 
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
 /// accepting both the immediate small-int and the boxed-bignum representations.

@@ -1,0 +1,120 @@
+//! Public classic-socket `file:sendfile/2,5` differential against pinned OTP.
+//!
+//! DREAM represents classic inet sockets as resources rather than ports or
+//! `{'$inet', Module, Handle}` tuples. OTP's `file.erl` wrapper dispatches only
+//! those standard shapes, so the native classic-sendfile implementation must
+//! be reached at the public wrapper boundary without changing the socket term.
+
+mod support;
+
+use support::{
+    assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
+};
+
+const PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+main(_) ->
+    Path = filename:join(
+             "/tmp",
+             "dream-file-sendfile-" ++ integer_to_list(erlang:unique_integer([positive]))),
+    Content = <<"classic-sendfile-payload-0123456789">>,
+    ok = file:write_file(Path, Content),
+    run_case(Path, Content, whole),
+    run_case(Path, Content, partial),
+    run_case(Path, Content, bad_option),
+    run_case(Path ++ ".missing", Content, missing),
+    ok = file:delete(Path),
+    halt(0).
+
+run_case(Path, Content, Mode) ->
+    {Offset, Count, Expected} =
+        case Mode of
+            whole -> {0, 0, Content};
+            partial -> {9, 12, binary:part(Content, 9, 12)};
+            bad_option -> {0, 0, <<>>};
+            missing -> {0, 0, <<>>}
+        end,
+    {ok, Listener} = gen_tcp:listen(
+                       0, [binary, {active, false}, {ip, {127,0,0,1}},
+                           {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listener),
+    Parent = self(),
+    spawn(fun() ->
+        {ok, Client} = gen_tcp:connect(
+                         {127,0,0,1}, Port, [binary, {active, false}], 5000),
+        Received = recv_all(Client, byte_size(Expected), <<>>),
+        ok = gen_tcp:close(Client),
+        Parent ! {received, Mode, Received}
+    end),
+    {ok, Socket} = gen_tcp:accept(Listener, 5000),
+    Result =
+        try
+            case Mode of
+                whole -> file:sendfile(Path, Socket);
+                partial ->
+                    {ok, Fd} = file:open(Path, [read, raw, binary]),
+                    R = file:sendfile(Fd, Socket, Offset, Count,
+                                      [{chunk_size, 4}]),
+                    ok = file:close(Fd),
+                    R;
+                bad_option ->
+                    {ok, Fd} = file:open(Path, [read, raw, binary]),
+                    R = file:sendfile(Fd, Socket, Offset, Count,
+                                      [{chunk_size, invalid}]),
+                    ok = file:close(Fd),
+                    R;
+                missing ->
+                    file:sendfile(Path, Socket)
+            end
+        catch
+            error:{case_clause, _} -> case_clause;
+            Class:Reason -> {Class, Reason}
+        end,
+    ok = gen_tcp:close(Socket),
+    ok = gen_tcp:close(Listener),
+    Received = receive
+        {received, Mode, Bytes} -> Bytes
+    after 5000 -> timeout
+    end,
+    io:format("file_sendfile_~p|~0p|~0p~n",
+              [Mode, Result,
+               {Received =:= Expected,
+                case Received of timeout -> timeout; _ -> byte_size(Received) end}]).
+
+recv_all(_Socket, Want, Acc) when byte_size(Acc) >= Want -> Acc;
+recv_all(Socket, Want, Acc) ->
+    case gen_tcp:recv(Socket, Want - byte_size(Acc), 5000) of
+        {ok, Data} -> recv_all(Socket, Want, <<Acc/binary, Data/binary>>);
+        {error, _} -> Acc
+    end.
+"#;
+
+#[test]
+fn classic_file_sendfile_wrappers_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("file-sendfile-parity", ".escript", PROBE);
+    let otp_out = run_otp_escript(&otp_root, &script, &[]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[]);
+    let otp = result_lines(&otp_out);
+    let dream = result_lines(&dream_out);
+
+    assert_eq!(
+        otp,
+        vec![
+            "file_sendfile_whole|{ok,35}|{true,35}",
+            "file_sendfile_partial|{ok,12}|{true,12}",
+            "file_sendfile_bad_option|{error,badarg}|{true,0}",
+            "file_sendfile_missing|{error,enoent}|{true,0}",
+        ],
+        "sanity: pinned OTP classic file sendfile baseline changed:\n{otp:#?}"
+    );
+    assert_result_lines_match(
+        &dream,
+        &otp,
+        &dream_out,
+        "DREAM public classic-socket file:sendfile behavior diverged from pinned OTP",
+    );
+}
