@@ -1537,9 +1537,11 @@ pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<T
         name: "process-jit-loop-rec-no-current-pid",
     })?;
     drain_signals(ctx, caller)?;
-    Ok(ctx
+    let peeked = ctx
         .current_process_mut_or(caller)
-        .and_then(|proc| proc.inbox.peek_current().cloned()))
+        .and_then(|proc| proc.inbox.peek_current().cloned());
+    dreamvm_process::observe_selective_receive_scan!(ctx.table, peeked.is_some());
+    Ok(peeked)
 }
 
 /// Advance the receive save pointer after a non-matching message.
@@ -1646,24 +1648,24 @@ pub fn process_jit_remove_message(
     // Consolidated current-process access: consume the matched message's token
     // AND disarm the receive-after timer in a single keyed borrow (mirrors the
     // interpreter `op_remove_message`); the wheel entry is cancelled just after.
-    let (arrived_token, armed_timer) = ctx
-        .with_current_process(caller, |proc| {
-            let token = match proc.consume_current_msg_token() {
-                dreamvm_process::MsgToken::Undefined => None,
-                dreamvm_process::MsgToken::Nil => {
-                    proc.reset_seq_trace_token();
-                    None
-                }
-                dreamvm_process::MsgToken::Token(token) => {
-                    let arrived = (*token).clone();
-                    proc.apply_inbound_seq_trace_token(*token);
-                    Some(arrived)
-                }
-            };
-            let armed = proc.take_armed_receive_timer();
-            (token, armed)
-        })
-        .unwrap_or((None, None));
+    let consumed = ctx.with_current_process(caller, |proc| {
+        let token = match proc.consume_current_msg_token() {
+            dreamvm_process::MsgToken::Undefined => None,
+            dreamvm_process::MsgToken::Nil => {
+                proc.reset_seq_trace_token();
+                None
+            }
+            dreamvm_process::MsgToken::Token(token) => {
+                let arrived = (*token).clone();
+                proc.apply_inbound_seq_trace_token(*token);
+                Some(arrived)
+            }
+        };
+        let armed = proc.take_armed_receive_timer();
+        (token, armed)
+    });
+    dreamvm_process::observe_selective_receive_removal!(ctx.table, consumed.is_some());
+    let (arrived_token, armed_timer) = consumed.unwrap_or((None, None));
     if let Some(token) = arrived_token {
         dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
             ctx.table,
@@ -26868,6 +26870,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             None
         };
+        dreamvm_process::observe_selective_receive_scan!(
+            optional self.proc_ctx.as_mut(),
+            peeked.is_some()
+        );
 
         if let Some(msg) = peeked {
             // When an alias-holder scans a message that is
@@ -33604,6 +33610,25 @@ mod tests {
             process_jit_loop_rec_peek(&mut ctx).expect("second peek"),
             Some(Term::int(20))
         );
+        process_jit_remove_message(&mut ctx, &Term::int(20)).expect("remove matched message");
+        assert_eq!(
+            process_jit_loop_rec_peek(&mut ctx).expect("remaining message peek"),
+            Some(Term::int(10))
+        );
+        process_jit_loop_rec_end(&mut ctx).expect("advance past remaining message");
+        assert_eq!(
+            process_jit_loop_rec_peek(&mut ctx).expect("empty peek"),
+            None
+        );
+        drop(ctx);
+
+        #[cfg(feature = "test-observability")]
+        {
+            let snapshot = process_table.message_observation();
+            assert_eq!(snapshot.selective_receive_scans(), 5);
+            assert_eq!(snapshot.selective_receive_scan_hits(), 4);
+            assert_eq!(snapshot.selective_receive_removals(), 1);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -49896,6 +49921,44 @@ mod tests {
             "selective receive did not return `go` within 10 resume slots; \
              the scheduler is not resuming through the non-matching messages correctly"
         );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn selective_receive_observer_accounts_interpreter_scans_and_removal() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = selective_receive_go_module(&atom_table);
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let go = atom_table.intern("go").unwrap();
+        {
+            let proc = process_table.get_mut(&caller).expect("spawned process");
+            for value in 0..3 {
+                proc.push_with_token(Term::int(value), None);
+            }
+            proc.push_with_token(Term::atom_indexed(go.clone()), None);
+        }
+
+        let mut process = Process::new(resident_test_pid(&process_table, &caller));
+        let returned = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx))
+                .run()
+                .expect("selective receive must complete")
+        };
+        assert_eq!(returned, Term::atom_indexed(go));
+
+        let snapshot = process_table.message_observation();
+        assert_eq!(snapshot.selective_receive_scans(), 4);
+        assert_eq!(snapshot.selective_receive_scan_hits(), 4);
+        assert_eq!(snapshot.selective_receive_removals(), 1);
     }
 
     // -----------------------------------------------------------------------
