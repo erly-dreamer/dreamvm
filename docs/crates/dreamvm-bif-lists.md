@@ -75,6 +75,15 @@ Behavior must match the `lists` module from the OTP version pinned in
 - `concat/1` converts a bignum element through `integer_to_list/1` like any
   other integer, because its `thing_to_list/1` clause guards on `is_integer(X)`
   rather than on the term's representation.
+- `concat/1` preserves OTP's clause boundary: a non-list outer argument or an
+  unsupported element type raises `function_clause`, while an improper list
+  element reaches the append boundary and raises `badarg`.
+- `flatten/2` accepts OTP 29's shallow list shape for its tail (`[]` or any
+  cons), preserving an improper tail exactly; a bare non-list tail still fails
+  the guard with `function_clause`.
+- `min/1` and `max/1` use arithmetic comparison. Numerically equal integer and
+  float values do not replace the accumulator, so the first representative is
+  returned (`[1, 1.0]` yields `1`, while `[1.0, 1]` yields `1.0`).
 - `seq/2,3` bound a sequence by element *count*, never by endpoint magnitude:
   OTP's arithmetic is arbitrary precision, so `seq(1 bsl 70, (1 bsl 70) + 2)`
   is an ordinary three-element list of bignums. A count DREAM cannot build, and

@@ -498,10 +498,12 @@ fn append_1_inner(term: Term) -> Result<Term, Exception> {
 ///
 /// # Errors
 ///
-/// Raises `badarg` on any other element type.
+/// A non-list outer argument and an unsupported element type raise
+/// `function_clause`. A list element with an improper tail reaches
+/// `flatmap/2`'s append boundary and raises `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "concat", arity = 1, cost = 3)]
 pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&things).ok_or_else(Exception::badarg_no_interner)?;
+    let elems = term_to_vec(&things).ok_or_else(Exception::function_clause_no_interner)?;
     // Collect all codepoints via thing_to_list for each element.
     let mut codepoints: Vec<Term> = Vec::new();
     for elem in elems {
@@ -515,7 +517,9 @@ pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
 /// Converts one element to its codepoint sequence and appends to `out`:
 /// an integer yields its decimal representation, an atom yields the UTF-8
 /// codepoints of its name, and a list is appended as-is (string passthrough).
-/// Raises `badarg` on any other type.
+/// Raises `function_clause` on an unsupported type. An improper list remains
+/// a list under OTP 29's shallow `is_list/1` test, but fails with `badarg`
+/// when `flatmap/2` tries to append it.
 fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     match elem.into_repr_owned() {
         ReprOwned::Atom(a) => {
@@ -565,7 +569,7 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
             out.extend(inner);
             Ok(())
         }
-        _ => Err(Exception::badarg_no_interner()),
+        _ => Err(Exception::function_clause_no_interner()),
     }
 }
 
@@ -648,11 +652,12 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
 ///
 /// # Errors
 ///
-/// OTP's only clause guards `is_list(List), is_list(Tail)`, so a non-list
-/// `List` or `Tail` fails the guard and raises `function_clause`, not `badarg`
-/// (verified against OTP 29.0.1).
+/// OTP 29's `is_list/1` guard is shallow: `[]` and every cons term pass,
+/// including an improper list such as `[a|b]`. The tail is therefore retained
+/// exactly rather than traversed or repaired. A non-list/non-cons `List` or
+/// `Tail` fails the guard and raises `function_clause`, not `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 2, cost = 3)]
-pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
+pub fn bif_flatten_2(list: Term, mut tail: Term) -> Result<Term, Exception> {
     if !matches!(tail.view(), ReprView::Nil | ReprView::Cons(_, _)) {
         return Err(Exception::function_clause_no_interner());
     }
@@ -660,11 +665,13 @@ pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
     // `do_flatten` validates `List` (function_clause on a non-list / improper
     // tail), matching OTP's `is_list(List)` guard + `do_flatten` clauses.
     do_flatten(list, &mut result)?;
-    // Append the tail elements. The tail was already guarded to be a list
-    // above; an improper tail (e.g. `[a|b]`) likewise raises function_clause.
-    let tail_elems = term_to_vec(&tail).ok_or_else(Exception::function_clause_no_interner)?;
-    result.extend(tail_elems);
-    Ok(vec_to_list(result))
+    // Build the flattened prefix directly onto the original tail. In
+    // particular, `[3|tail]` must remain improper rather than being rejected
+    // or reconstructed as a proper list.
+    for elem in result.into_iter().rev() {
+        tail = Term::cons(elem, tail);
+    }
+    Ok(tail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,9 +1461,10 @@ pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
 
 /// `lists:min/1`: return the minimum element of a non-empty list.
 ///
-/// Uses BEAM term ordering. A single head clause matches `[H|T]`, so every
-/// invalid input (an empty list or a non-list) raises `function_clause`, not
-/// `badarg` (verified against OTP 28.3).
+/// Uses BEAM arithmetic term ordering. Numerically equal integers and floats
+/// compare equal, and the strict OTP loop therefore retains the first
+/// representative. A single head clause matches `[H|T]`, so every invalid
+/// input (an empty list or a non-list) raises `function_clause`, not `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "min", arity = 1, cost = 3)]
 pub fn bif_min_1(list: Term) -> Result<Term, Exception> {
     extremum(&list, std::cmp::Ordering::Less)
@@ -1489,7 +1497,7 @@ fn extremum(list: &Term, keep: std::cmp::Ordering) -> Result<Term, Exception> {
             }
             ReprView::Cons(head, tail) => {
                 best = Some(match best {
-                    Some(b) if head.cmp(b) != keep => b,
+                    Some(b) if head.cmp_arith(b) != keep => b,
                     _ => head,
                 });
                 cur = tail;
@@ -1506,9 +1514,10 @@ fn extremum(list: &Term, keep: std::cmp::Ordering) -> Result<Term, Exception> {
 
 /// `lists:max/1`: return the maximum element of a non-empty list.
 ///
-/// Uses BEAM term ordering. A single head clause matches `[H|T]`, so every
-/// invalid input (an empty list or a non-list) raises `function_clause`, not
-/// `badarg` (verified against OTP 28.3).
+/// Uses BEAM arithmetic term ordering. Numerically equal integers and floats
+/// compare equal, and the strict OTP loop therefore retains the first
+/// representative. A single head clause matches `[H|T]`, so every invalid
+/// input (an empty list or a non-list) raises `function_clause`, not `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "max", arity = 1, cost = 3)]
 pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
     extremum(&list, std::cmp::Ordering::Greater)

@@ -70,6 +70,9 @@ static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam"
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
+// Public-MFA differential oracle for lists:min/max numeric representatives,
+// concat exception classes, and flatten/2 improper-tail preservation.
+static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
 // Two-live-VM CA-cache isolation probe. The public_key calls resolve to
 // DREAM's native leaves; the fixture supplies a normal bytecode entry point so
 // the regression runs through the scheduler's current-VM installation.
@@ -1838,6 +1841,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
+        "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
         "exc_sweep" => EXC_SWEEP_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
@@ -2572,6 +2576,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "json_encode2_decode3",
         "jump_test",
         "kill_uncatchable_in_receive",
+        "lists_parity_edges",
         "logger_calls",
         "logger_olp_probe",
         "mailbox_cap_fifo_intact",

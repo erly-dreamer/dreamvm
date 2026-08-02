@@ -15,6 +15,8 @@
 //! lists:subtract([1], [1.0])-> [1]
 //! lists:keyfind(1, 1, [{1.0, a}]) -> {1.0, a}  (==)
 //! lists:keysort(1, [{1.0,a},{1,b}]) -> [{1.0,a},{1,b}]  (stable on ==-keys)
+//! lists:min([1.0, 1])      -> 1.0     (strict `<` keeps first on arithmetic tie)
+//! lists:max([1, 1.0])      -> 1       (strict `>` keeps first on arithmetic tie)
 //! ```
 //!
 //! The surviving representative on `==`-equal-but-`=:=`-distinct elements
@@ -115,6 +117,26 @@ fn member_exact_match_succeeds() {
         call("member", &[float(1.0), list(vec![float(1.0)])]).unwrap(),
         atom("true")
     );
+}
+
+// ---------------------------------------------------------------------------
+// min/1, max/1 -- arithmetic order with the first representative on a tie
+// ---------------------------------------------------------------------------
+
+#[test]
+fn min_and_max_keep_first_numeric_representative() {
+    for function in ["min", "max"] {
+        assert_eq!(
+            call(function, &[list(vec![int(1), float(1.0)])]).unwrap(),
+            int(1),
+            "lists:{function}([1, 1.0]) must retain the first integer"
+        );
+        assert_eq!(
+            call(function, &[list(vec![float(1.0), int(1)])]).unwrap(),
+            float(1.0),
+            "lists:{function}([1.0, 1]) must retain the first float"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -191,6 +191,26 @@ fn flatten_2_non_list_arg_is_function_clause() {
 }
 
 #[test]
+fn flatten_2_preserves_improper_cons_tail() {
+    // OTP 29's is_list/1 guard is shallow: a cons passes even when its final
+    // tail is not []. flatten/2 must attach the flattened prefix without
+    // traversing or repairing that tail.
+    let improper_tail = cons(int(3), atom("tail"));
+    let got = call(
+        "flatten",
+        &[list(vec![int(1), list(vec![int(2)])]), improper_tail],
+    )
+    .unwrap();
+    assert_eq!(got, cons(int(1), cons(int(2), cons(int(3), atom("tail")))));
+
+    assert_eq!(
+        call("flatten", &[nil(), cons(int(3), atom("tail"))]).unwrap(),
+        cons(int(3), atom("tail")),
+        "an empty flattened prefix returns the exact improper tail"
+    );
+}
+
+#[test]
 fn flatten_1_deep_still_works() {
     // Regression guard: flatten([1,[2,[3,[4]]],5]) -> [1,2,3,4,5].
     let deep = list(vec![
@@ -438,6 +458,20 @@ fn prefix_2_empty_against_improper_is_true() {
 // `integer_to_list/1` clause a small one does. Probed on OTP 29.0.1:
 //   lists:concat([1 bsl 62])  -> "4611686018427387904"
 // ---------------------------------------------------------------------------
+
+#[test]
+fn concat_outer_and_element_failures_keep_distinct_otp_reasons() {
+    // The outer concat/1 clause and thing_to_list/1 both fail by clause.
+    assert_function_clause("concat", &[atom("not_a_list")]);
+    assert_function_clause("concat", &[cons(atom("a"), atom("bad_outer_tail"))]);
+    assert_function_clause("concat", &[list(vec![tup(vec![])])]);
+
+    // An improper string passes thing_to_list/1's shallow list guard, then
+    // flatmap's append operation raises badarg.
+    let err = expect_exc("concat", &[list(vec![cons(int(1), int(2))])]);
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("badarg"));
+}
 
 /// Charlist codepoints as an `i64` vector, for readable assertions.
 fn charlist_bytes(t: &Term) -> Vec<i64> {
