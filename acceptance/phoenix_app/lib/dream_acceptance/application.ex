@@ -16,24 +16,38 @@ defmodule DreamAcceptance.Application do
     # the `/counter` route (the Rust counter view) can mount immediately.
     load_dreamvm_liveview_adapter()
 
-    children = [
-      {Phoenix.PubSub, name: DreamAcceptance.PubSub},
-      # Telemetry hit counter -- starts before the endpoint so its handler is
-      # attached before any request can emit the feature event.
-      DreamAcceptance.FeatureMetrics,
-      # Owns the named public ETS table used by `/api/work`.
-      DreamAcceptance.WorkTable,
-      # The ordinary Elixir GenServer called by native code. It starts before
-      # the pool manager because the manager's callbacks use it.
-      DreamAcceptance.ConfigServer,
-      pool_manager_spec(),
-      doc_watcher_spec(),
-      DreamAcceptanceWeb.Presence,
-      DreamAcceptanceWeb.Endpoint
-    ]
+    children =
+      [
+        {Phoenix.PubSub, name: DreamAcceptance.PubSub},
+        # Telemetry hit counter -- starts before the endpoint so its handler is
+        # attached before any request can emit the feature event.
+        DreamAcceptance.FeatureMetrics,
+        # Owns the named public ETS table used by `/api/work`.
+        DreamAcceptance.WorkTable,
+        # The ordinary Elixir GenServer called by native code. It starts before
+        # the pool manager because the manager's callbacks use it.
+        DreamAcceptance.ConfigServer
+      ] ++
+        native_child_specs() ++
+        [
+          DreamAcceptanceWeb.Presence,
+          DreamAcceptanceWeb.Endpoint
+        ]
 
     opts = [strategy: :one_for_one, name: DreamAcceptance.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  # Native services are additive DREAM extensions. The C BEAM differential
+  # oracle runs the same application modules but cannot provide
+  # `dreamvm:spawn_native/3`, so it keeps the shared Phoenix tree and omits the
+  # DREAM-only children.
+  defp native_child_specs do
+    if :erlang.function_exported(:dreamvm, :spawn_native, 3) do
+      [pool_manager_spec(), doc_watcher_spec()]
+    else
+      []
+    end
   end
 
   # This child is implemented in Rust, but uses an ordinary OTP child spec.
