@@ -139,8 +139,9 @@ v0.1 ships:
   `SubstrateEvent::Message(t)`, acquires `NodeSubstrateGuard`, dispatches; all
   other event types ignored.
 - **Re-exports**: `IoHostError`, `IoRequest`, `IoSink` from `erly-io-host-core`.
-- **Unit tests** in `tests/io_host.rs`: all request shapes, deep iolists,
-  latin1, shutdown/re-registration against a real `erly-node-tokio` `Node`.
+- **Unit tests** in `tests/io_host.rs`: all request shapes, atom/binary format
+  terms, split-leaf UTF-8, deep iolists, latin1, shutdown/re-registration
+  against a real `erly-node-tokio` `Node`.
 - **Real-OTP integration test** in `tests/realotp.rs`: OTP node issues
   `io_request` via the gleader-RPC mechanism; sink text asserted. ADR-0036
   "owns" posture.
@@ -158,8 +159,9 @@ tokio task.
 
 ## Test strategy
 
-- **Unit tests** (`tests/io_host.rs`, 20 tests): request shapes, deep
-  iolists, latin1, shutdown/re-registration via a real
+- **Unit tests** (`tests/io_host.rs`, 21 tests): request shapes, atom/binary
+  format terms, split-leaf UTF-8, deep iolists, latin1,
+  shutdown/re-registration via a real
   `erly-node-tokio` `Node`.
 - **Real-OTP differential** (`tests/realotp.rs`, 1 test): real OTP peer
   issues `io_request` via `io:format/2` with the Rust io host as

@@ -7,6 +7,9 @@
 %%   - kind = "format": evaluate <args_source> (an Erlang expression yielding
 %%     the list of args), run io_lib:format(<format>, Args), capture the
 %%     rendered text.
+%%   - kind = "format_chardata": run the same formatter but capture the
+%%     flattened chardata as ETF. This preserves integers that are not Unicode
+%%     scalars, which the text/UTF-8 capture cannot represent.
 %%   - kind = "write":  evaluate <args_source> to a single term, run
 %%     io_lib:write(Term) (<format> is ignored, conventionally "-").
 %%
@@ -15,8 +18,10 @@
 %%     <description>\t<output_hex>\t<args_etf_hex>
 %%
 %% where:
-%%   - <output_hex>   = hex of the UTF-8 bytes of the rendered output. The
-%%                      Rust side compares its own render to this byte-for-byte.
+%%   - <output_hex>   = hex of the UTF-8 bytes for format/write, or hex of
+%%                      term_to_binary(flattened chardata) for
+%%                      format_chardata. The Rust side compares the matching
+%%                      representation byte-for-byte.
 %%   - <args_etf_hex> = hex of term_to_binary(Args) so the Rust side can
 %%                      decode the exact same Term values (erly-io-lib depends
 %%                      only on erly-etf, so it cannot parse Erlang source).
@@ -60,6 +65,23 @@ run_case("format", Format, ArgsSource) ->
                 Bin = unicode:characters_to_binary(Rendered),
                 ArgsBin = term_to_binary(Args),
                 io_lib:format("~s\t~s", [hex(Bin), hex(ArgsBin)])
+            catch
+                Class:Reason ->
+                    lists:flatten(io_lib:format("error:~p:~p", [Class, Reason]))
+            end;
+        {ok, _} ->
+            "error:args_not_a_list";
+        {error, Reason} ->
+            lists:flatten(io_lib:format("error:parse:~p", [Reason]))
+    end;
+run_case("format_chardata", Format, ArgsSource) ->
+    case parse_term(ArgsSource) of
+        {ok, Args} when is_list(Args) ->
+            try
+                Rendered = lists:flatten(io_lib:format(Format, Args)),
+                RenderedBin = term_to_binary(Rendered),
+                ArgsBin = term_to_binary(Args),
+                io_lib:format("~s\t~s", [hex(RenderedBin), hex(ArgsBin)])
             catch
                 Class:Reason ->
                     lists:flatten(io_lib:format("error:~p:~p", [Class, Reason]))

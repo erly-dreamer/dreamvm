@@ -1,11 +1,19 @@
 use erly_etf::{BitBinary, EtfFloat, Term};
-use erly_io_lib::{format, write};
+use erly_io_lib::{format, format_chardata, write};
 
 fn f(v: f64) -> Term {
     Term::Float(EtfFloat::try_from(v).unwrap())
 }
 fn i(v: i32) -> Term {
     Term::Integer(v)
+}
+fn pow2_bigint(bit: usize, sign: erly_etf::Sign) -> Term {
+    let mut digits = vec![0; bit / 8 + 1];
+    digits[bit / 8] = 1 << (bit % 8);
+    Term::BigInt(erly_etf::BigInt { sign, digits })
+}
+fn raw_bigint(digits: Vec<u8>, sign: erly_etf::Sign) -> Term {
+    Term::BigInt(erly_etf::BigInt { sign, digits })
 }
 fn atom(s: &str) -> Term {
     Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
@@ -70,6 +78,260 @@ fn strings_and_fields() {
     assert_eq!(format("~3c", &[i(65)]).unwrap(), "AAA");
     assert_eq!(format("~~", &[]).unwrap(), "~");
     assert_eq!(format("~n", &[]).unwrap(), "\n");
+}
+
+#[test]
+fn arbitrary_pad_terms_match_otp_chardata() {
+    // `io_lib_format:pad_char/2` accepts the pad argument without type or
+    // scalar validation. It is only emitted when the field needs padding.
+    assert_eq!(format("~..*w", &[atom("foo"), i(42)]).unwrap(), "42");
+    for unused in [i(0x110000), i(-1), i(0xD800)] {
+        assert_eq!(format("~..*w", &[unused, i(42)]).unwrap(), "42");
+    }
+
+    let binary_pad = Term::Binary(b"xy".to_vec());
+    assert_eq!(
+        format("~5..*w", &[binary_pad.clone(), i(42)]).unwrap(),
+        "xyxyxy42"
+    );
+    assert_eq!(
+        format_chardata("~5..*w", &[binary_pad.clone(), i(42)]).unwrap(),
+        list(vec![
+            binary_pad.clone(),
+            binary_pad.clone(),
+            binary_pad,
+            Term::SmallInteger(b'4'),
+            Term::SmallInteger(b'2'),
+        ])
+    );
+
+    let atom_pad = atom("foo");
+    assert_eq!(
+        format_chardata("~5..*w", &[atom_pad.clone(), i(42)]).unwrap(),
+        list(vec![
+            atom_pad.clone(),
+            atom_pad.clone(),
+            atom_pad.clone(),
+            Term::SmallInteger(b'4'),
+            Term::SmallInteger(b'2'),
+        ])
+    );
+    assert!(matches!(
+        format("~5..*w", &[atom_pad.clone(), i(42)]),
+        Err(erly_io_lib::IoLibError::InvalidOutputChardata { value }) if value == atom_pad
+    ));
+
+    let nonscalar = i(0x110000);
+    assert_eq!(
+        format_chardata("~5..*w", &[nonscalar.clone(), i(42)]).unwrap(),
+        list(vec![
+            nonscalar.clone(),
+            nonscalar.clone(),
+            nonscalar,
+            Term::SmallInteger(b'4'),
+            Term::SmallInteger(b'2'),
+        ])
+    );
+
+    let list_pad = list(vec![si(b'x'), list(vec![si(b'y')])]);
+    assert_eq!(
+        format_chardata("~5..*w", &[list_pad, i(42)]).unwrap(),
+        list(vec![
+            si(b'x'),
+            si(b'y'),
+            si(b'x'),
+            si(b'y'),
+            si(b'x'),
+            si(b'y'),
+            si(b'4'),
+            si(b'2'),
+        ])
+    );
+    assert_eq!(
+        format_chardata("~5..*w", &[Term::Nil, i(42)]).unwrap(),
+        list(vec![si(b'4'), si(b'2')]),
+        "empty-list pad elements disappear under lists:flatten"
+    );
+
+    let deep_pad = nest_chardata(si(b'x'), 50_000);
+    assert_eq!(
+        format_chardata("~3..*w", &[deep_pad, i(42)]).unwrap(),
+        list(vec![si(b'x'), si(b'4'), si(b'2')])
+    );
+    let improper_pad = Term::List {
+        elements: vec![si(b'x')],
+        tail: Box::new(atom("bad_tail")),
+    };
+    assert!(matches!(
+        format_chardata("~3..*w", &[improper_pad, i(42)]),
+        Err(erly_io_lib::IoLibError::InvalidOutputChardata { value })
+            if value == atom("bad_tail")
+    ));
+}
+
+#[test]
+fn unicode_char_control_preserves_io_lib_chardata() {
+    // OTP's io_lib_format:char/5 returns [C] without validating that C is a
+    // Unicode scalar. The unicode io device performs that validation later.
+    // Preserve those integers in the chardata surface: replacing them with
+    // U+FFFD would turn a device-side badarg into successful output.
+    let args = [i(-1), i(0), i(0xD7FF), i(0xD800), i(0x10FFFF), i(0x110000)];
+    assert_eq!(
+        format_chardata("A~tc~tc~tc~tc~tc~tcZ", &args).unwrap(),
+        list(vec![
+            Term::SmallInteger(b'A'),
+            i(-1),
+            i(0),
+            i(0xD7FF),
+            i(0xD800),
+            i(0x10FFFF),
+            i(0x110000),
+            Term::SmallInteger(b'Z'),
+        ])
+    );
+
+    for invalid in [-1, 0xD800, 0x110000] {
+        assert!(
+            matches!(
+                format("~tc", &[i(invalid)]),
+                Err(erly_io_lib::IoLibError::InvalidUnicodeCodepoint { value })
+                    if value == i(invalid)
+            ),
+            "the String convenience surface must reject invalid scalar {invalid}"
+        );
+    }
+    for valid in [0, 0xD7FF, 0xE000, 0x10FFFF] {
+        assert!(
+            format("~tc", &[i(valid)]).is_ok(),
+            "valid scalar boundary {valid} must still render"
+        );
+    }
+
+    for huge in [
+        pow2_bigint(100, erly_etf::Sign::Positive),
+        pow2_bigint(100, erly_etf::Sign::Negative),
+    ] {
+        assert_eq!(
+            format_chardata("~tc", std::slice::from_ref(&huge)).unwrap(),
+            list(vec![huge.clone()]),
+            "io_lib chardata must preserve arbitrary-precision integers"
+        );
+        assert!(
+            matches!(
+                format("~tc", std::slice::from_ref(&huge)),
+                Err(erly_io_lib::IoLibError::InvalidUnicodeCodepoint { value })
+                    if value == huge
+            ),
+            "the String surface must classify an arbitrary-precision integer as a non-scalar"
+        );
+    }
+
+    let extreme_integers = [
+        pow2_bigint(127, erly_etf::Sign::Positive),
+        pow2_bigint(127, erly_etf::Sign::Negative),
+        raw_bigint(vec![0xFF; 16], erly_etf::Sign::Positive),
+        raw_bigint(vec![0xFF; 16], erly_etf::Sign::Negative),
+    ];
+    for huge in extreme_integers {
+        assert_eq!(
+            format_chardata("~tc", std::slice::from_ref(&huge)).unwrap(),
+            list(vec![huge.clone()])
+        );
+        assert!(matches!(
+            format("~tc", std::slice::from_ref(&huge)),
+            Err(erly_io_lib::IoLibError::InvalidUnicodeCodepoint { value })
+                if value == huge
+        ));
+    }
+
+    let redundant_a = raw_bigint(vec![b'A', 0, 0, 0, 0], erly_etf::Sign::Positive);
+    assert_eq!(
+        format("~tc", std::slice::from_ref(&redundant_a)).unwrap(),
+        "A"
+    );
+    assert_eq!(
+        format_chardata("~tc", std::slice::from_ref(&redundant_a)).unwrap(),
+        list(vec![redundant_a.clone()]),
+        "valid scalar conversion must not normalize the chardata term"
+    );
+
+    let negative_zero = raw_bigint(vec![0; 20], erly_etf::Sign::Negative);
+    assert_eq!(
+        format("~tc", std::slice::from_ref(&negative_zero)).unwrap(),
+        "\0"
+    );
+    assert_eq!(
+        format_chardata("~tc", std::slice::from_ref(&negative_zero)).unwrap(),
+        list(vec![negative_zero])
+    );
+
+    let negative_redundant_a = raw_bigint(vec![b'A', 0, 0], erly_etf::Sign::Negative);
+    assert!(matches!(
+        format("~tc", std::slice::from_ref(&negative_redundant_a)),
+        Err(erly_io_lib::IoLibError::InvalidUnicodeCodepoint { value })
+            if value == negative_redundant_a
+    ));
+}
+
+#[test]
+fn arbitrary_precision_integer_controls_match_otp() {
+    // Captured from pinned OTP's io_lib_format integer/field paths. Data
+    // integers are never narrowed to the bounded i64 representation used for
+    // widths and depths.
+    let cases = [
+        (
+            pow2_bigint(127, erly_etf::Sign::Positive),
+            "170141183460469231731687303715884105728",
+            "80000000000000000000000000000000",
+            "\0",
+        ),
+        (
+            pow2_bigint(127, erly_etf::Sign::Negative),
+            "-170141183460469231731687303715884105728",
+            "-80000000000000000000000000000000",
+            "\0",
+        ),
+        (
+            raw_bigint(vec![0xFF; 16], erly_etf::Sign::Positive),
+            "340282366920938463463374607431768211455",
+            "ffffffffffffffffffffffffffffffff",
+            "ÿ",
+        ),
+        (
+            raw_bigint(vec![0xFF; 16], erly_etf::Sign::Negative),
+            "-340282366920938463463374607431768211455",
+            "-ffffffffffffffffffffffffffffffff",
+            "\u{1}",
+        ),
+    ];
+
+    for (value, decimal, lowercase_hex, character) in cases {
+        assert_eq!(format("~b", std::slice::from_ref(&value)).unwrap(), decimal);
+        assert_eq!(
+            format("~.16b", std::slice::from_ref(&value)).unwrap(),
+            lowercase_hex
+        );
+        assert_eq!(
+            format("~.16B", std::slice::from_ref(&value)).unwrap(),
+            lowercase_hex.to_ascii_uppercase()
+        );
+
+        let signed = lowercase_hex.starts_with('-');
+        let unsigned_hex = lowercase_hex.strip_prefix('-').unwrap_or(lowercase_hex);
+        let expected_prefixed = if signed {
+            format!("-0x{unsigned_hex}")
+        } else {
+            format!("0x{unsigned_hex}")
+        };
+        assert_eq!(
+            format("~.16x", &[value.clone(), atom("0x")]).unwrap(),
+            expected_prefixed
+        );
+        assert_eq!(
+            format("~c", std::slice::from_ref(&value)).unwrap(),
+            character
+        );
+    }
 }
 
 #[test]
@@ -290,6 +552,134 @@ fn error_paths() {
             control: 'z',
             offset: 2
         })
+    ));
+}
+
+#[test]
+fn malformed_pad_and_extreme_dynamic_fields_are_typed_errors() {
+    for result in [
+        std::panic::catch_unwind(|| format("~..", &[])),
+        std::panic::catch_unwind(|| format_chardata("~..", &[]).map(|_| String::new())),
+    ] {
+        assert!(result.is_ok(), "a missing second-dot pad must never panic");
+        assert!(matches!(
+            result.expect("checked"),
+            Err(erly_io_lib::IoLibError::UnterminatedControl { offset: 0 })
+        ));
+    }
+
+    for format_string in ["~*w", "~-*w"] {
+        assert!(matches!(
+            format(format_string, &[i(i32::MIN), i(42)]),
+            Err(erly_io_lib::IoLibError::FieldValueOverflow { .. })
+        ));
+    }
+    for (format_string, value) in [("~*w", i(42)), ("~*c", i('x' as i32)), ("~*n", i(0))] {
+        assert!(matches!(
+            format(format_string, &[i(i32::MAX), value]),
+            Err(erly_io_lib::IoLibError::RenderedOutputLimitExceeded { .. })
+        ));
+    }
+    for format_string in ["~*.*w", "~*.*s"] {
+        let value = if format_string.ends_with('s') {
+            atom("a")
+        } else {
+            i(42)
+        };
+        assert!(matches!(
+            format(format_string, &[i(i32::MAX), i(i32::MIN), value.clone()]),
+            Err(erly_io_lib::IoLibError::BadPrecision {
+                value: value_at_error,
+                ..
+            }) if value_at_error == i64::from(i32::MIN)
+        ));
+        assert!(matches!(
+            format_chardata(format_string, &[i(i32::MAX), i(i32::MIN), value]),
+            Err(erly_io_lib::IoLibError::BadPrecision {
+                value: value_at_error,
+                ..
+            }) if value_at_error == i64::from(i32::MIN)
+        ));
+    }
+}
+
+#[test]
+fn ignored_i_and_n_fields_accept_arbitrary_integer_metadata() {
+    let positive = pow2_bigint(100, erly_etf::Sign::Positive);
+    let negative = pow2_bigint(100, erly_etf::Sign::Negative);
+    for huge in [positive, negative] {
+        assert_eq!(format("~*i", &[huge.clone(), i(42)]).unwrap(), "");
+        assert_eq!(format("~-*i", &[huge.clone(), i(42)]).unwrap(), "");
+        assert_eq!(format("~.*i", &[huge.clone(), i(42)]).unwrap(), "");
+        assert_eq!(format("~.*n", std::slice::from_ref(&huge)).unwrap(), "\n");
+        assert_eq!(format("~*.*i", &[huge.clone(), huge, i(42)]).unwrap(), "");
+    }
+    assert_eq!(format("~*i", &[i(i32::MIN), i(42)]).unwrap(), "");
+
+    for format_string in ["~*i", "~.*i", "~.*n"] {
+        assert!(matches!(
+            format(format_string, &[atom("not_integer"), i(42)]),
+            Err(erly_io_lib::IoLibError::BadModifierArgument { .. })
+        ));
+    }
+}
+
+#[test]
+fn negative_dynamic_precision_is_rejected_before_rendering() {
+    for (format_string, mut args) in [
+        ("~.*s", vec![i(-1), atom("a")]),
+        ("~.*c", vec![i(-1), i('a' as i32)]),
+        ("~.*~", vec![i(-1)]),
+        ("~.*w", vec![i(-1), i(42)]),
+    ] {
+        assert!(matches!(
+            format(format_string, &args),
+            Err(erly_io_lib::IoLibError::BadPrecision { value: -1, .. })
+        ));
+        assert!(matches!(
+            format_chardata(format_string, &args),
+            Err(erly_io_lib::IoLibError::BadPrecision { value: -1, .. })
+        ));
+        args[0] = i(0);
+        assert!(format(format_string, &args).is_ok());
+    }
+}
+
+#[test]
+fn rendered_output_limit_is_cumulative_and_charges_arbitrary_pad_terms() {
+    let many_controls = "~1048576c".repeat(17);
+    let args = vec![i('x' as i32); 17];
+    assert!(matches!(
+        format(&many_controls, &args),
+        Err(erly_io_lib::IoLibError::RenderedOutputLimitExceeded {
+            limit: 16_777_216,
+            ..
+        })
+    ));
+
+    let large_pad = Term::Binary(vec![b'x'; 1024]);
+    assert!(matches!(
+        format_chardata("~16386..*w", &[large_pad, i(42)]),
+        Err(erly_io_lib::IoLibError::RenderedOutputLimitExceeded {
+            limit: 16_777_216,
+            ..
+        })
+    ));
+    assert_eq!(
+        format_chardata("~5..*w", &[Term::Binary(b"xy".to_vec()), i(42)]).unwrap(),
+        list(vec![
+            Term::Binary(b"xy".to_vec()),
+            Term::Binary(b"xy".to_vec()),
+            Term::Binary(b"xy".to_vec()),
+            si(b'4'),
+            si(b'2'),
+        ])
+    );
+
+    let marker_after_near_limit = format!("~{}c~5.3w", 16_777_213);
+    assert!(matches!(
+        format(&marker_after_near_limit, &[i('x' as i32), i(12345)]),
+        Err(erly_io_lib::IoLibError::RenderedOutputLimitExceeded { .. })
     ));
 }
 

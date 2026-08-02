@@ -34,13 +34,28 @@
 //!
 //! ## Main entry points
 //!
-//! - [`format`](fn@format): `io_lib:format/2` / `fwrite/2`. Interprets a
+//! - [`format`](fn@format): an owned-`String` convenience surface over
+//!   `io_lib:format/2` / `fwrite/2`. Interprets a
 //!   format string against a slice of term arguments. The full
 //!   control-sequence set is supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b
 //!   ~x ~X ~# ~+ ~n ~i ~~`) with field-width, precision, pad-char, and
 //!   left-adjust modifiers, the `~*` argument-supplied numeric modifier,
 //!   and the `t` (unicode) and `l` modifiers. Defaults the host printable
 //!   range to [`PrintableRange::Latin1`].
+//! - [`format_chardata`](fn@format_chardata): the OTP-boundary form. Returns
+//!   flattened Erlang chardata and preserves non-scalar integers emitted by
+//!   unicode `~tc` and arbitrary non-list leaves repeated from a dynamic pad
+//!   slot, while recursively flattening list pads and dropping empty-list pads
+//!   like OTP's `lists:flatten/1`. A downstream unicode io device can then
+//!   validate the leaves as OTP does. The `String`
+//!   surface returns [`IoLibError::InvalidUnicodeCodepoint`] or
+//!   [`IoLibError::InvalidOutputChardata`] when such output cannot be
+//!   represented instead of fabricating replacement text.
+//!   Formatting is cumulatively bounded to 16,777,216 allocation units per
+//!   call; scalar text costs one unit per element and preserved terms include
+//!   their recursively cloned nodes and owned byte payloads. Exceeding the
+//!   bound returns [`IoLibError::RenderedOutputLimitExceeded`] before a
+//!   repeated arbitrary pad term is cloned.
 //! - [`format_with_printable_range`](fn@format_with_printable_range): as
 //!   [`format()`], but the caller supplies the host [`PrintableRange`]
 //!   (`io:printable_range/0`, set by the `+pc` emulator flag) that the
@@ -65,8 +80,8 @@
 //! mismatch come back as [`IoLibError`] values rather than panics.
 //! Unlimited `~w` and single-line `~p` term traversal uses heap-backed
 //! continuation frames, so valid deeply nested compounds do not consume the
-//! native call stack. The API returns an owned `String`; it does not write
-//! partial output through a fallible caller-provided writer.
+//! native call stack. The API returns an owned `String` or flattened chardata;
+//! it does not write partial output through a fallible caller-provided writer.
 //!
 //! Two `io_lib` features are out of scope: the `~p`/`~P` multi-line
 //! column-breaking layout (only the single-line form is rendered), and
@@ -85,5 +100,7 @@ pub use error::IoLibError;
 // `format` / `write` take `Term` arguments, and
 // `IoLibError::WrongArgumentType` carries a `TermDescription`.
 pub use erly_etf::{Term, TermDescription};
-pub use format::{format, format_with_printable_range};
+pub use format::{
+    format, format_chardata, format_chardata_with_printable_range, format_with_printable_range,
+};
 pub use write::{PrintableRange, write, write_limited};

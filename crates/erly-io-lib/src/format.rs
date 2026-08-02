@@ -16,6 +16,9 @@ use crate::error::IoLibError;
 use crate::float;
 use crate::write::{self, PrintableRange};
 
+/// Cumulative allocation bound for one rendered output.
+const MAX_RENDERED_OUTPUT_UNITS: usize = 16 * 1024 * 1024;
+
 /// Field-width adjustment.
 #[derive(Clone, Copy, PartialEq)]
 enum Adjust {
@@ -30,7 +33,9 @@ struct Spec {
     width: Option<i32>,
     adjust: Adjust,
     precision: Option<i32>,
-    pad: char,
+    /// OTP accepts any term in the pad slot. The term is only interpreted as
+    /// output chardata when a field actually needs padding.
+    pad: Term,
     /// `true` for the `t` (unicode) modifier. Affects `~c` byte-masking and
     /// `~s`/`~p` string handling; the renderer is otherwise codepoint-based.
     unicode: bool,
@@ -47,6 +52,15 @@ struct Spec {
     cseq_start: usize,
 }
 
+enum RawFieldValue {
+    /// A digit run. `None` means it exceeded `i64`, which is still acceptable
+    /// for metadata ignored by the eventual control.
+    Literal(Option<i64>),
+    /// An argument-supplied integer retained exactly until control semantics
+    /// determine whether narrowing is needed.
+    Dynamic(Term),
+}
+
 /// Render `format` against `args`. Entry point for `io_lib:format/2`.
 ///
 /// Uses the default host printable range ([`PrintableRange::Latin1`], i.e.
@@ -58,10 +72,20 @@ struct Spec {
 /// Returns an [`IoLibError`] when the format string contains an
 /// unterminated or unrecognised control sequence, when the arguments do
 /// not match the control sequences (wrong count, wrong type, or a value
-/// out of range), or when a nested chardata argument exceeds the
-/// recursion cap.
+/// out of range), or when a nested chardata argument is malformed.
 pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
     format_with_printable_range(format, args, PrintableRange::Latin1)
+}
+
+/// Render `format` to flattened OTP chardata.
+///
+/// Unlike the owned-`String` [`format()`] convenience surface, this preserves
+/// every integer produced by unicode `~tc`, including negative integers,
+/// surrogates, and values above U+10FFFF. That matches
+/// `io_lib_format:char/5`; validation belongs to the unicode io device that
+/// later consumes the chardata.
+pub fn format_chardata(format: &str, args: &[Term]) -> Result<Term, IoLibError> {
+    format_chardata_with_printable_range(format, args, PrintableRange::Latin1)
 }
 
 /// Render `format` against `args` with an explicit host [`PrintableRange`].
@@ -75,15 +99,36 @@ pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
 ///
 /// Returns an [`IoLibError`] under the same conditions as [`format()`]: a
 /// malformed format string, an argument count or type mismatch, a value
-/// out of range, or a nested chardata argument that exceeds the recursion
-/// cap.
+/// out of range, or a malformed nested chardata argument.
 pub fn format_with_printable_range(
     format: &str,
     args: &[Term],
     range: PrintableRange,
 ) -> Result<String, IoLibError> {
+    render_chardata(format, args, range)?.into_string()
+}
+
+/// Render `format` to flattened OTP chardata with an explicit host printable
+/// range.
+///
+/// This is the chardata counterpart of [`format_with_printable_range`]. It
+/// preserves non-scalar integers from unicode `~tc` for the downstream io
+/// device to validate.
+pub fn format_chardata_with_printable_range(
+    format: &str,
+    args: &[Term],
+    range: PrintableRange,
+) -> Result<Term, IoLibError> {
+    render_chardata(format, args, range)?.into_term()
+}
+
+fn render_chardata(
+    format: &str,
+    args: &[Term],
+    range: PrintableRange,
+) -> Result<RenderedChardata, IoLibError> {
     let bytes = format.as_bytes();
-    let mut out = String::new();
+    let mut out = RenderedChardata::default();
     let mut arg_idx = 0usize;
     let mut i = 0usize;
 
@@ -98,6 +143,7 @@ pub fn format_with_printable_range(
             i += literal_len;
             // ASCII `~` always starts on a UTF-8 boundary, as does the end.
             out.push_str(&format[literal_start..i]);
+            out.check_limit()?;
             continue;
         }
         // Control sequence beginning at the `~`.
@@ -106,6 +152,7 @@ pub fn format_with_printable_range(
         let (spec, next_i) = collect_cseq(format, i, args, &mut arg_idx, cseq_start)?;
         i = next_i;
         render_control(&mut out, &spec, args, &mut arg_idx, range)?;
+        out.check_limit()?;
     }
 
     if arg_idx != args.len() {
@@ -114,6 +161,393 @@ pub fn format_with_printable_range(
         });
     }
     Ok(out)
+}
+
+#[derive(Default)]
+struct RenderedChardata {
+    pieces: Vec<ChardataPiece>,
+    allocation_units: usize,
+    limit_exceeded_at: Option<usize>,
+}
+
+enum ChardataPiece {
+    Text(String),
+    Term(Term),
+}
+
+impl RenderedChardata {
+    fn charge(&mut self, units: usize) -> bool {
+        if self.limit_exceeded_at.is_some() {
+            return false;
+        }
+        let attempted = self.allocation_units.saturating_add(units);
+        if attempted > MAX_RENDERED_OUTPUT_UNITS {
+            self.limit_exceeded_at = Some(attempted);
+            return false;
+        }
+        self.allocation_units = attempted;
+        true
+    }
+
+    fn check_limit(&self) -> Result<(), IoLibError> {
+        if let Some(attempted) = self.limit_exceeded_at {
+            Err(IoLibError::RenderedOutputLimitExceeded {
+                attempted,
+                limit: MAX_RENDERED_OUTPUT_UNITS,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() || !self.charge(text.chars().count()) {
+            return;
+        }
+        if let Some(ChardataPiece::Text(last)) = self.pieces.last_mut() {
+            last.push_str(text);
+        } else {
+            self.pieces.push(ChardataPiece::Text(text.to_owned()));
+        }
+    }
+
+    fn push_repeated_integer(&mut self, value: &Term, count: i32) {
+        self.push_repeated_term(value, count);
+    }
+
+    fn push_repeated_term(&mut self, value: &Term, count: i32) {
+        let count = count.max(0) as usize;
+        let units = term_clone_units(value).saturating_mul(count);
+        if !self.charge(units) {
+            return;
+        }
+        self.pieces
+            .extend(std::iter::repeat_with(|| ChardataPiece::Term(value.clone())).take(count));
+    }
+
+    fn push_repeated_char(&mut self, value: char, count: i32) {
+        let count = count.max(0) as usize;
+        if count > 0 && self.charge(count) {
+            let text = std::iter::repeat_n(value, count).collect::<String>();
+            if let Some(ChardataPiece::Text(last)) = self.pieces.last_mut() {
+                last.push_str(&text);
+            } else {
+                self.pieces.push(ChardataPiece::Text(text));
+            }
+        }
+    }
+
+    fn into_string(self) -> Result<String, IoLibError> {
+        self.check_limit()?;
+        let mut pieces = self.pieces;
+        if pieces.len() == 1 {
+            return match pieces.pop().expect("length checked") {
+                ChardataPiece::Text(text) => Ok(text),
+                ChardataPiece::Term(value) => rendered_term_to_string(&value).ok_or_else(|| {
+                    if matches!(
+                        value,
+                        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+                    ) {
+                        IoLibError::InvalidUnicodeCodepoint { value }
+                    } else {
+                        IoLibError::InvalidOutputChardata { value }
+                    }
+                }),
+            };
+        }
+        let mut out = String::new();
+        for piece in pieces {
+            match piece {
+                ChardataPiece::Text(text) => out.push_str(&text),
+                ChardataPiece::Term(value) => {
+                    let text = rendered_term_to_string(&value).ok_or_else(|| {
+                        if matches!(
+                            value,
+                            Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+                        ) {
+                            IoLibError::InvalidUnicodeCodepoint {
+                                value: value.clone(),
+                            }
+                        } else {
+                            IoLibError::InvalidOutputChardata {
+                                value: value.clone(),
+                            }
+                        }
+                    })?;
+                    out.push_str(&text);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn into_term(self) -> Result<Term, IoLibError> {
+        self.check_limit()?;
+        let mut elements = Vec::new();
+        for piece in self.pieces {
+            match piece {
+                ChardataPiece::Text(text) => {
+                    elements.extend(text.chars().map(scalar_term));
+                }
+                ChardataPiece::Term(value) => flatten_rendered_list(value, &mut elements)?,
+            }
+        }
+        if elements.is_empty() {
+            Ok(Term::Nil)
+        } else {
+            Ok(Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            })
+        }
+    }
+}
+
+/// Apply the `lists:flatten/1` step in the public `format_chardata` contract.
+/// Binaries and all other non-list leaves remain exact terms; proper nested
+/// lists disappear into the surrounding flat list, and improper list tails
+/// are typed errors rather than silently becoming ordinary elements.
+fn flatten_rendered_list(value: Term, out: &mut Vec<Term>) -> Result<(), IoLibError> {
+    enum Work {
+        Element(Term),
+        Tail(Term),
+    }
+
+    let mut pending = vec![Work::Element(value)];
+    while let Some(work) = pending.pop() {
+        match work {
+            Work::Element(mut value) => match &mut value {
+                Term::Nil => {}
+                Term::List { elements, tail } => {
+                    let elements = std::mem::take(elements);
+                    let tail = std::mem::replace(tail, Box::new(Term::Nil));
+                    pending.push(Work::Tail(*tail));
+                    pending.extend(elements.into_iter().rev().map(Work::Element));
+                }
+                _ => out.push(value),
+            },
+            Work::Tail(mut value) => match &mut value {
+                Term::Nil => {}
+                Term::List { elements, tail } => {
+                    let elements = std::mem::take(elements);
+                    let tail = std::mem::replace(tail, Box::new(Term::Nil));
+                    pending.push(Work::Tail(*tail));
+                    pending.extend(elements.into_iter().rev().map(Work::Element));
+                }
+                _ => return Err(IoLibError::InvalidOutputChardata { value }),
+            },
+        }
+    }
+    Ok(())
+}
+
+fn scalar_term(value: char) -> Term {
+    let value = value as u32;
+    if let Ok(value) = u8::try_from(value) {
+        Term::SmallInteger(value)
+    } else {
+        Term::Integer(value as i32)
+    }
+}
+
+/// Conservative allocation footprint for cloning one exact chardata term.
+///
+/// Every term node is one unit, and owned byte payloads add one unit per
+/// byte. This is deliberately about the clone performed by `into_term`, not
+/// whether the value will later prove to be valid device chardata.
+fn term_clone_units(term: &Term) -> usize {
+    let over_limit = MAX_RENDERED_OUTPUT_UNITS + 1;
+    let mut units = 0usize;
+    let mut pending = vec![term];
+    while let Some(term) = pending.pop() {
+        units = units.saturating_add(1);
+        if units > MAX_RENDERED_OUTPUT_UNITS {
+            return over_limit;
+        }
+        match term {
+            Term::BigInt(value) => units = units.saturating_add(value.digits.len()),
+            Term::Tuple(elements) => {
+                if elements.len() > MAX_RENDERED_OUTPUT_UNITS.saturating_sub(units) {
+                    return over_limit;
+                }
+                pending.extend(elements);
+            }
+            Term::List { elements, tail } => {
+                if elements.len().saturating_add(1)
+                    > MAX_RENDERED_OUTPUT_UNITS.saturating_sub(units)
+                {
+                    return over_limit;
+                }
+                pending.push(tail);
+                pending.extend(elements);
+            }
+            Term::Binary(bytes) => units = units.saturating_add(bytes.len()),
+            Term::BitBinary(bytes) => units = units.saturating_add(bytes.bytes().len()),
+            Term::Map(pairs) => {
+                let children = pairs.len().saturating_mul(2);
+                if children > MAX_RENDERED_OUTPUT_UNITS.saturating_sub(units) {
+                    return over_limit;
+                }
+                for (key, value) in pairs {
+                    pending.push(key);
+                    pending.push(value);
+                }
+            }
+            Term::NativeRecord(record) => {
+                if record.fields.len() > MAX_RENDERED_OUTPUT_UNITS.saturating_sub(units) {
+                    return over_limit;
+                }
+                pending.extend(record.fields.iter().map(|(_, value)| value));
+            }
+            Term::NewFun(fun) => {
+                if fun.free_vars.len() > MAX_RENDERED_OUTPUT_UNITS.saturating_sub(units) {
+                    return over_limit;
+                }
+                pending.extend(&fun.free_vars);
+            }
+            Term::SmallInteger(_)
+            | Term::Integer(_)
+            | Term::Float(_)
+            | Term::Atom(_)
+            | Term::Nil
+            | Term::Pid(_)
+            | Term::Port(_)
+            | Term::Reference(_)
+            | Term::Export(_) => {}
+        }
+        if units > MAX_RENDERED_OUTPUT_UNITS {
+            return over_limit;
+        }
+    }
+    units
+}
+
+fn integer_scalar(value: &Term) -> Option<char> {
+    match value {
+        Term::SmallInteger(value) => char::from_u32(u32::from(*value)),
+        Term::Integer(value) => u32::try_from(*value).ok().and_then(char::from_u32),
+        Term::BigInt(value) => bigint_scalar(value),
+        _ => None,
+    }
+}
+
+fn bigint_scalar(value: &erly_etf::BigInt) -> Option<char> {
+    let significant = value
+        .digits
+        .iter()
+        .rposition(|digit| *digit != 0)
+        .map_or(&[][..], |last| &value.digits[..=last]);
+    if significant.is_empty() {
+        return Some('\0');
+    }
+    if value.sign == erly_etf::Sign::Negative || significant.len() > 3 {
+        return None;
+    }
+    let magnitude = significant
+        .iter()
+        .rev()
+        .fold(0_u32, |value, digit| (value << 8) | u32::from(*digit));
+    char::from_u32(magnitude)
+}
+
+fn rendered_term_to_string(term: &Term) -> Option<String> {
+    struct ListFrame<'a> {
+        elements: &'a [Term],
+        next: usize,
+        tail: &'a Term,
+    }
+
+    let mut out = String::new();
+    let mut frames = Vec::<ListFrame<'_>>::new();
+    let mut current = Some(term);
+    let mut pending_utf8 = Vec::new();
+    loop {
+        if let Some(item) = current.take() {
+            match item {
+                Term::Nil => {}
+                Term::Binary(bytes) => append_rendered_utf8(bytes, &mut out, &mut pending_utf8)?,
+                Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => {
+                    if !pending_utf8.is_empty() {
+                        return None;
+                    }
+                    out.push(integer_scalar(item)?);
+                }
+                Term::List { elements, tail } => {
+                    if let Some(first) = elements.first() {
+                        frames.push(ListFrame {
+                            elements,
+                            next: 1,
+                            tail,
+                        });
+                        current = Some(first);
+                        continue;
+                    }
+                    match tail.as_ref() {
+                        Term::Nil => {}
+                        tail @ (Term::Binary(_) | Term::List { .. }) => {
+                            current = Some(tail);
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                return pending_utf8.is_empty().then_some(out);
+            };
+            if frame.next < frame.elements.len() {
+                current = Some(&frame.elements[frame.next]);
+                frame.next += 1;
+                break;
+            }
+            let tail = frame.tail;
+            frames.pop();
+            match tail {
+                Term::Nil => {}
+                tail @ (Term::Binary(_) | Term::List { .. }) => {
+                    current = Some(tail);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn append_rendered_utf8(bytes: &[u8], out: &mut String, pending: &mut Vec<u8>) -> Option<()> {
+    let mut remaining = bytes;
+    if !pending.is_empty() {
+        let sequence_len: usize = match pending[0] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return None,
+        };
+        let needed = sequence_len.checked_sub(pending.len())?;
+        let taken = needed.min(remaining.len());
+        pending.extend_from_slice(&remaining[..taken]);
+        remaining = &remaining[taken..];
+        if pending.len() < sequence_len {
+            return Some(());
+        }
+        out.push_str(std::str::from_utf8(pending).ok()?);
+        pending.clear();
+    }
+    match std::str::from_utf8(remaining) {
+        Ok(text) => out.push_str(text),
+        Err(error) => {
+            let valid = error.valid_up_to();
+            out.push_str(std::str::from_utf8(&remaining[..valid]).ok()?);
+            if error.error_len().is_some() {
+                return None;
+            }
+            pending.extend_from_slice(&remaining[valid..]);
+        }
+    }
+    Some(())
 }
 
 /// Parse one control sequence (everything after the `~`). Mirrors
@@ -127,54 +561,40 @@ fn collect_cseq(
 ) -> Result<(Spec, usize), IoLibError> {
     let bytes = fmt.as_bytes();
 
-    // Field width: optional leading `-`, then `*` (argument) or digits.
-    let (width, adjust);
+    // Field width: optional leading `-`, then `*` (argument) or digits. Keep
+    // the integer exact until the control is known: `~i` consumes but ignores
+    // both fields, including arbitrary-precision integers.
     let mut neg = false;
     if i < bytes.len() && bytes[i] == b'-' {
         neg = true;
         i += 1;
     }
-    let (fw, ni) = field_value(fmt, i, args, arg_idx)?;
+    let (raw_width, ni) = field_value(fmt, i, args, arg_idx)?;
     i = ni;
-    match fw {
-        Some(v) => {
-            let signed = if neg { -v } else { v };
-            if signed < 0 {
-                width = Some(-signed);
-                adjust = Adjust::Left;
-            } else {
-                width = Some(signed);
-                adjust = Adjust::Right;
-            }
-        }
-        None => {
-            width = None;
-            adjust = Adjust::Right;
-        }
-    }
 
     // Precision: `.` then `*` or digits.
-    let mut precision = None;
+    let mut raw_precision = None;
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         let (p, ni) = field_value(fmt, i, args, arg_idx)?;
         i = ni;
-        precision = p;
+        raw_precision = p;
     }
 
     // Pad char: `.` then `*` (argument) or a literal char.
-    let mut pad = ' ';
+    let mut pad = scalar_term(' ');
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         if i < bytes.len() && bytes[i] == b'*' {
             i += 1;
             let arg = take_arg(args, arg_idx, '.')?;
-            let pv = int_arg(arg, '.')?;
-            let pb = u8::try_from(pv).map_err(|_| IoLibError::PadCharOutOfRange { value: pv })?;
-            pad = pb as char;
+            pad = arg.clone();
         } else {
+            if i >= bytes.len() {
+                return Err(IoLibError::UnterminatedControl { offset: cseq_start });
+            }
             let ch = next_char(fmt, i);
-            pad = ch;
+            pad = scalar_term(ch);
             i += ch.len_utf8();
         }
     }
@@ -216,6 +636,45 @@ fn collect_cseq(
     let control = next_char(fmt, i);
     i += control.len_utf8();
 
+    let (width, adjust) = if control == 'i' {
+        (None, Adjust::Right)
+    } else {
+        resolve_width(raw_width, neg)?
+    };
+    let precision = if matches!(control, 'i' | 'n') {
+        None
+    } else {
+        resolve_precision(raw_precision)?
+    };
+
+    if let Some(value) = precision
+        && value < 0
+        && matches!(
+            control,
+            '~' | 'c'
+                | 's'
+                | 'w'
+                | 'p'
+                | 'W'
+                | 'P'
+                | 'e'
+                | 'f'
+                | 'g'
+                | 'b'
+                | 'B'
+                | 'x'
+                | 'X'
+                | '+'
+                | '#'
+        )
+    {
+        return Err(IoLibError::BadPrecision {
+            control,
+            value: i64::from(value),
+            expected: "a non-negative integer",
+        });
+    }
+
     Ok((
         Spec {
             width,
@@ -239,42 +698,94 @@ fn field_value(
     i: usize,
     args: &[Term],
     arg_idx: &mut usize,
-) -> Result<(Option<i32>, usize), IoLibError> {
+) -> Result<(Option<RawFieldValue>, usize), IoLibError> {
     let bytes = fmt.as_bytes();
     if i < bytes.len() && bytes[i] == b'*' {
         let arg = take_arg(args, arg_idx, '*')?;
-        let v = int_arg(arg, '*')?;
-        let v32 = i32::try_from(v).map_err(|_| IoLibError::FieldValueOverflow {
-            control: '*',
-            value: v,
-        })?;
-        return Ok((Some(v32), i + 1));
+        if !matches!(
+            arg,
+            Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+        ) {
+            return Err(IoLibError::BadModifierArgument {
+                got: erly_etf::describe_term(arg),
+            });
+        }
+        return Ok((Some(RawFieldValue::Dynamic(arg.clone())), i + 1));
     }
     if i < bytes.len() && bytes[i].is_ascii_digit() {
         let mut j = i;
-        let mut v: i64 = 0;
+        let mut v = Some(0_i64);
         while j < bytes.len() && bytes[j].is_ascii_digit() {
             v = v
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(i64::from(bytes[j] - b'0')))
-                .ok_or(IoLibError::FieldValueOverflow {
-                    control: '?',
-                    value: i64::MAX,
-                })?;
+                .and_then(|value| value.checked_mul(10))
+                .and_then(|value| value.checked_add(i64::from(bytes[j] - b'0')));
             j += 1;
         }
-        let v32 = i32::try_from(v).map_err(|_| IoLibError::FieldValueOverflow {
-            control: '?',
-            value: v,
-        })?;
-        return Ok((Some(v32), j));
+        return Ok((Some(RawFieldValue::Literal(v)), j));
     }
     Ok((None, i))
 }
 
+fn resolve_width(
+    raw: Option<RawFieldValue>,
+    negate: bool,
+) -> Result<(Option<i32>, Adjust), IoLibError> {
+    let Some(raw) = raw else {
+        return Ok((None, Adjust::Right));
+    };
+    let value = resolve_field_i64(raw)?;
+    let signed = if negate {
+        value.checked_neg().ok_or(IoLibError::FieldValueOverflow {
+            control: '*',
+            value,
+        })?
+    } else {
+        value
+    };
+    let (magnitude, adjust) = if signed < 0 {
+        (
+            signed.checked_neg().ok_or(IoLibError::FieldValueOverflow {
+                control: '*',
+                value: signed,
+            })?,
+            Adjust::Left,
+        )
+    } else {
+        (signed, Adjust::Right)
+    };
+    let magnitude = i32::try_from(magnitude).map_err(|_| IoLibError::FieldValueOverflow {
+        control: '*',
+        value: magnitude,
+    })?;
+    Ok((Some(magnitude), adjust))
+}
+
+fn resolve_precision(raw: Option<RawFieldValue>) -> Result<Option<i32>, IoLibError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = resolve_field_i64(raw)?;
+    let value = i32::try_from(value).map_err(|_| IoLibError::FieldValueOverflow {
+        control: '*',
+        value,
+    })?;
+    Ok(Some(value))
+}
+
+fn resolve_field_i64(raw: RawFieldValue) -> Result<i64, IoLibError> {
+    match raw {
+        RawFieldValue::Literal(Some(value)) => Ok(value),
+        RawFieldValue::Literal(None) => Err(IoLibError::FieldValueOverflow {
+            control: '?',
+            value: i64::MAX,
+        }),
+        RawFieldValue::Dynamic(value) => int_arg(&value, '*'),
+    }
+}
+
 /// Dispatch and render a single control sequence.
 fn render_control(
-    out: &mut String,
+    out: &mut RenderedChardata,
     spec: &Spec,
     args: &[Term],
     arg_idx: &mut usize,
@@ -283,10 +794,10 @@ fn render_control(
     let c = spec.control;
     match c {
         '~' => {
-            out.push_str(&char_field('~', spec)?);
+            push_char_field(out, '~', spec)?;
         }
         'n' => {
-            out.push_str(&newline_field(spec)?);
+            push_newline_field(out, spec)?;
         }
         'i' => {
             // Ignore the next argument.
@@ -294,23 +805,28 @@ fn render_control(
         }
         'c' => {
             let arg = take_arg(args, arg_idx, 'c')?;
-            let code = int_arg(arg, 'c')?;
-            let ch = if spec.unicode {
-                char::from_u32(code as u32).unwrap_or('\u{FFFD}')
+            if spec.unicode {
+                if !matches!(
+                    arg,
+                    Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+                ) {
+                    return Err(IoLibError::wrong_type('c', "an integer", arg));
+                }
+                push_unicode_char_field(out, arg, spec)?;
             } else {
-                ((code & 0xFF) as u8) as char
-            };
-            out.push_str(&char_field(ch, spec)?);
+                let ch = integer_latin1_byte(arg, 'c')? as char;
+                push_char_field(out, ch, spec)?;
+            }
         }
         's' => {
             let arg = take_arg(args, arg_idx, 's')?;
             let s = string_arg(arg, spec.unicode)?;
-            out.push_str(&string_field(&s, spec)?);
+            push_string_field(out, &s, spec)?;
         }
         'w' => {
             let arg = take_arg(args, arg_idx, 'w')?;
             let s = write::write_mode(arg, -1, spec.map_sort);
-            out.push_str(&term_field(&s, spec));
+            push_term_field(out, &s, spec)?;
         }
         'W' => {
             let arg = take_arg(args, arg_idx, 'W')?;
@@ -321,13 +837,13 @@ fn render_control(
                 value: dv,
             })?;
             let s = write::write_mode(arg, depth, spec.map_sort);
-            out.push_str(&term_field(&s, spec));
+            push_term_field(out, &s, spec)?;
         }
         'p' => {
             let arg = take_arg(args, arg_idx, 'p')?;
             let s =
                 write::print_single_line(arg, -1, spec.strings, spec.unicode, spec.map_sort, range);
-            out.push_str(&term_field(&s, spec));
+            push_term_field(out, &s, spec)?;
         }
         'P' => {
             let arg = take_arg(args, arg_idx, 'P')?;
@@ -345,7 +861,7 @@ fn render_control(
                 spec.map_sort,
                 range,
             );
-            out.push_str(&term_field(&s, spec));
+            push_term_field(out, &s, spec)?;
         }
         'e' => {
             let arg = take_arg(args, arg_idx, 'e')?;
@@ -360,7 +876,7 @@ fn render_control(
                 });
             }
             let body = float::float_e(f, p);
-            out.push_str(&fixed_float_field(&body, spec));
+            push_fixed_float_field(out, &body, spec)?;
         }
         'f' => {
             let arg = take_arg(args, arg_idx, 'f')?;
@@ -374,7 +890,7 @@ fn render_control(
                 });
             }
             let body = float::float_f(f, p);
-            out.push_str(&fixed_float_field(&body, spec));
+            push_fixed_float_field(out, &body, spec)?;
         }
         'g' => {
             let arg = take_arg(args, arg_idx, 'g')?;
@@ -388,7 +904,7 @@ fn render_control(
                 });
             }
             let body = float::float_g(f, p);
-            out.push_str(&fixed_float_field(&body, spec));
+            push_fixed_float_field(out, &body, spec)?;
         }
         'b' => integer_radix(out, spec, args, arg_idx, 'b', None, true)?,
         'B' => integer_radix(out, spec, args, arg_idx, 'B', None, false)?,
@@ -416,6 +932,41 @@ fn render_control(
     Ok(())
 }
 
+/// Unicode `io_lib_format:char/5` field handling. `C` deliberately remains
+/// an integer: OTP repeats and pads it without applying Unicode scalar-value
+/// validation at this layer.
+fn push_unicode_char_field(
+    out: &mut RenderedChardata,
+    code: &Term,
+    spec: &Spec,
+) -> Result<(), IoLibError> {
+    let (data_count, pad_count) = match (spec.width, spec.precision) {
+        (None, None) => (1, 0),
+        (Some(field), None) => (field, 0),
+        (None, Some(precision)) => (precision, 0),
+        (Some(field), Some(precision)) if field >= precision => (
+            precision,
+            checked_field_difference(field, precision, spec.control)?,
+        ),
+        (Some(width), Some(precision)) => {
+            return Err(IoLibError::FieldWidthBelowPrecision {
+                control: spec.control,
+                width,
+                precision,
+            });
+        }
+    };
+
+    if spec.adjust == Adjust::Right {
+        push_padding(out, &spec.pad, pad_count);
+    }
+    out.push_repeated_integer(code, data_count);
+    if spec.adjust == Adjust::Left {
+        push_padding(out, &spec.pad, pad_count);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Integer directives
 // ---------------------------------------------------------------------------
@@ -423,7 +974,7 @@ fn render_control(
 /// `~b`/`~B`/`~+`/`~#`: render an integer in the precision-supplied base.
 /// `self_prefix` true means prepend "<base>#" (the `~+`/`~#` forms).
 fn integer_radix(
-    out: &mut String,
+    out: &mut RenderedChardata,
     spec: &Spec,
     args: &[Term],
     arg_idx: &mut usize,
@@ -432,30 +983,28 @@ fn integer_radix(
     lowercase: bool,
 ) -> Result<(), IoLibError> {
     let arg = take_arg(args, arg_idx, control)?;
-    let n = int_arg(arg, control)?;
     let base = base_from_precision(spec.precision, control)?;
-    let mut digits = render_radix(n, base, lowercase);
+    let mut digits = render_integer_radix(arg, base, lowercase, control)?;
     if self_prefix.is_some() {
         insert_base_prefix(&mut digits, base);
     }
-    push_term_field_no_precision(out, &digits, spec);
+    push_term_field_no_precision(out, &digits, spec)?;
     Ok(())
 }
 
 /// `~x`/`~X`: integer with a caller-supplied prefix.
 fn integer_with_prefix(
-    out: &mut String,
+    out: &mut RenderedChardata,
     spec: &Spec,
     arg: &Term,
     control: char,
     prefix: &str,
     lowercase: bool,
 ) -> Result<(), IoLibError> {
-    let n = int_arg(arg, control)?;
     let base = base_from_precision(spec.precision, control)?;
-    let mut digits = render_radix(n, base, lowercase);
+    let mut digits = render_integer_radix(arg, base, lowercase, control)?;
     insert_integer_prefix(&mut digits, prefix);
-    push_term_field_no_precision(out, &digits, spec);
+    push_term_field_no_precision(out, &digits, spec)?;
     Ok(())
 }
 
@@ -520,6 +1069,59 @@ fn render_radix(n: i64, base: u32, lowercase: bool) -> String {
     buf.iter().rev().collect()
 }
 
+fn render_integer_radix(
+    integer: &Term,
+    base: u32,
+    lowercase: bool,
+    control: char,
+) -> Result<String, IoLibError> {
+    match integer {
+        Term::SmallInteger(value) => Ok(render_radix(i64::from(*value), base, lowercase)),
+        Term::Integer(value) => Ok(render_radix(i64::from(*value), base, lowercase)),
+        Term::BigInt(value) => Ok(render_bigint_radix(value, base, lowercase)),
+        _ => Err(IoLibError::wrong_type(control, "an integer", integer)),
+    }
+}
+
+/// Render an ETF arbitrary-precision integer without narrowing its value.
+///
+/// ETF stores the magnitude in little-endian base 256. Repeated in-place
+/// division converts that magnitude to OTP's requested base while retaining
+/// the wire sign (except that either signed representation of zero renders as
+/// `0`).
+fn render_bigint_radix(value: &erly_etf::BigInt, base: u32, lowercase: bool) -> String {
+    let mut magnitude = value.digits.clone();
+    while magnitude.last() == Some(&0) {
+        magnitude.pop();
+    }
+    if magnitude.is_empty() {
+        return "0".to_string();
+    }
+
+    let mut rendered = Vec::new();
+    while !magnitude.is_empty() {
+        let mut remainder = 0_u32;
+        for digit in magnitude.iter_mut().rev() {
+            let dividend = (remainder << 8) | u32::from(*digit);
+            *digit = (dividend / base) as u8;
+            remainder = dividend % base;
+        }
+        let digit = char::from_digit(remainder, base).expect("base and remainder are valid");
+        rendered.push(if lowercase {
+            digit
+        } else {
+            digit.to_ascii_uppercase()
+        });
+        while magnitude.last() == Some(&0) {
+            magnitude.pop();
+        }
+    }
+    if value.sign == erly_etf::Sign::Negative {
+        rendered.push('-');
+    }
+    rendered.iter().rev().collect()
+}
+
 fn prefix_arg_to_string(arg: &Term, control: char) -> Result<String, IoLibError> {
     match arg {
         Term::Atom(a) => Ok(a.as_str().to_string()),
@@ -549,76 +1151,107 @@ fn prefix_arg_to_string(arg: &Term, control: char) -> Result<String, IoLibError>
 // ---------------------------------------------------------------------------
 
 /// `io_lib_format:term/6`: pad/truncate a pre-rendered term to the field.
-fn term_field(s: &str, spec: &Spec) -> String {
+fn push_term_field(out: &mut RenderedChardata, s: &str, spec: &Spec) -> Result<(), IoLibError> {
     if spec.width.is_none() && spec.precision.is_none() {
-        return s.to_owned();
+        out.push_str(s);
+        return Ok(());
     }
-    let len = s.chars().count() as i32;
+    let len = field_text_length(s, spec.control)?;
     match (spec.width, spec.precision) {
         (None, None) => unreachable!("handled before length calculation"),
-        (None, Some(p)) => term_pad(s, len, p, p, spec.pad, spec.adjust),
+        (None, Some(p)) => push_term_pad(out, s, len, p, p, spec)?,
         (Some(f), p0) => {
             let p = match p0 {
                 None => f,
                 Some(pp) => pp.min(f),
             }
             .min(len);
-            term_pad(s, len, f, p, spec.pad, spec.adjust)
+            push_term_pad(out, s, len, f, p, spec)?;
         }
     }
+    Ok(())
 }
 
 /// Integer directives (`~b`/`~B`/`~x`/`~X`/`~#`/`~+`) consume the precision
 /// as the radix, so OTP's `unprefixed_integer`/`prefixed_integer` pass
 /// precision `none` to `term`. Only the field width pads.
-fn push_term_field_no_precision(out: &mut String, s: &str, spec: &Spec) {
+fn push_term_field_no_precision(
+    out: &mut RenderedChardata,
+    s: &str,
+    spec: &Spec,
+) -> Result<(), IoLibError> {
     if spec.width.is_none() {
         out.push_str(s);
-        return;
+        return Ok(());
     }
-    let len = s.chars().count() as i32;
-    let field = match spec.width {
+    let len = field_text_length(s, spec.control)?;
+    match spec.width {
         None => unreachable!("handled before length calculation"),
         Some(f) => {
             let p = f.min(len);
-            term_pad(s, len, f, p, spec.pad, spec.adjust)
+            push_term_pad(out, s, len, f, p, spec)?;
         }
-    };
-    out.push_str(&field);
+    }
+    Ok(())
 }
 
-fn term_pad(s: &str, len: i32, f: i32, p: i32, pad: char, adjust: Adjust) -> String {
+fn push_term_pad(
+    out: &mut RenderedChardata,
+    s: &str,
+    len: i32,
+    f: i32,
+    p: i32,
+    spec: &Spec,
+) -> Result<(), IoLibError> {
     if len > p {
         // Overflow: P pad chars (the `chars($*, P)` -- `*` overflow marker).
-        adjust_string("*".repeat(p.max(0) as usize), f - p, pad, adjust)
+        let pad_count = checked_field_difference(f, p, spec.control)?;
+        push_adjusted_repeated_char(out, '*', p, pad_count, &spec.pad, spec.adjust);
     } else {
-        adjust_string(s.to_owned(), f - len, pad, adjust)
+        let pad_count = checked_field_difference(f, len, spec.control)?;
+        push_adjusted_text(out, s, pad_count, &spec.pad, spec.adjust);
     }
+    Ok(())
 }
 
 /// `io_lib_format:string/6`.
-fn string_field(s: &str, spec: &Spec) -> Result<String, IoLibError> {
+fn push_string_field(out: &mut RenderedChardata, s: &str, spec: &Spec) -> Result<(), IoLibError> {
     if spec.width.is_none() && spec.precision.is_none() {
-        return Ok(s.to_owned());
+        out.push_str(s);
+        return Ok(());
     }
-    let n = s.chars().count() as i32;
-    Ok(match (spec.width, spec.precision) {
+    let n = field_text_length(s, spec.control)?;
+    match (spec.width, spec.precision) {
         (None, None) => unreachable!("handled before length calculation"),
-        (Some(f), None) => string_field_pad(s, f, n, spec.pad, spec.adjust),
-        (None, Some(p)) => string_field_pad(s, p, n, spec.pad, Adjust::Left),
+        (Some(f), None) => {
+            push_string_field_pad(out, s, f, n, &spec.pad, spec.adjust, spec.control)?
+        }
+        (None, Some(p)) => {
+            push_string_field_pad(out, s, p, n, &spec.pad, Adjust::Left, spec.control)?
+        }
         (Some(f), Some(p)) if f >= p => {
             if f > p {
+                let outer_pad = checked_field_difference(f, p, spec.control)?;
                 if n > p {
-                    adjust_string(truncate(s, p), f - p, spec.pad, spec.adjust)
+                    push_adjusted_text(out, &truncate(s, p), outer_pad, &spec.pad, spec.adjust);
                 } else if n < p {
-                    let mut data = s.to_owned();
-                    data.extend(std::iter::repeat_n(spec.pad, (p - n) as usize));
-                    adjust_string(data, f - p, spec.pad, spec.adjust)
+                    if spec.adjust == Adjust::Right {
+                        push_padding(out, &spec.pad, outer_pad);
+                    }
+                    out.push_str(s);
+                    push_padding(
+                        out,
+                        &spec.pad,
+                        checked_field_difference(p, n, spec.control)?,
+                    );
+                    if spec.adjust == Adjust::Left {
+                        push_padding(out, &spec.pad, outer_pad);
+                    }
                 } else {
-                    adjust_string(s.to_owned(), f - p, spec.pad, spec.adjust)
+                    push_adjusted_text(out, s, outer_pad, &spec.pad, spec.adjust);
                 }
             } else {
-                string_field_pad(s, f, n, spec.pad, spec.adjust)
+                push_string_field_pad(out, s, f, n, &spec.pad, spec.adjust, spec.control)?;
             }
         }
         (Some(width), Some(precision)) => {
@@ -628,17 +1261,33 @@ fn string_field(s: &str, spec: &Spec) -> Result<String, IoLibError> {
                 precision,
             });
         }
-    })
+    }
+    Ok(())
 }
 
-fn string_field_pad(s: &str, f: i32, n: i32, pad: char, adjust: Adjust) -> String {
+fn push_string_field_pad(
+    out: &mut RenderedChardata,
+    s: &str,
+    f: i32,
+    n: i32,
+    pad: &Term,
+    adjust: Adjust,
+    control: char,
+) -> Result<(), IoLibError> {
     if n > f {
-        truncate(s, f)
+        out.push_str(&truncate(s, f));
     } else if n < f {
-        adjust_string(s.to_owned(), f - n, pad, adjust)
+        push_adjusted_text(
+            out,
+            s,
+            checked_field_difference(f, n, control)?,
+            pad,
+            adjust,
+        );
     } else {
-        s.to_owned()
+        out.push_str(s);
     }
+    Ok(())
 }
 
 fn truncate(s: &str, n: i32) -> String {
@@ -650,13 +1299,20 @@ fn truncate(s: &str, n: i32) -> String {
 }
 
 /// `io_lib_format:char/5`.
-fn char_field(c: char, spec: &Spec) -> Result<String, IoLibError> {
-    Ok(match (spec.width, spec.precision) {
-        (None, None) => c.to_string(),
-        (Some(f), None) => repeat_char(c, f),
-        (None, Some(p)) => repeat_char(c, p),
+fn push_char_field(out: &mut RenderedChardata, c: char, spec: &Spec) -> Result<(), IoLibError> {
+    match (spec.width, spec.precision) {
+        (None, None) => out.push_repeated_char(c, 1),
+        (Some(f), None) => out.push_repeated_char(c, f),
+        (None, Some(p)) => out.push_repeated_char(c, p),
         (Some(f), Some(p)) if f >= p => {
-            adjust_string(repeat_char(c, p), f - p, spec.pad, spec.adjust)
+            push_adjusted_repeated_char(
+                out,
+                c,
+                p,
+                checked_field_difference(f, p, spec.control)?,
+                &spec.pad,
+                spec.adjust,
+            );
         }
         (Some(width), Some(precision)) => {
             return Err(IoLibError::FieldWidthBelowPrecision {
@@ -665,54 +1321,106 @@ fn char_field(c: char, spec: &Spec) -> Result<String, IoLibError> {
                 precision,
             });
         }
-    })
+    }
+    Ok(())
 }
 
 /// `io_lib_format:newline/4`. The precision is ignored, as OTP ignores it;
 /// a left adjustment has no clause at all.
-fn newline_field(spec: &Spec) -> Result<String, IoLibError> {
+fn push_newline_field(out: &mut RenderedChardata, spec: &Spec) -> Result<(), IoLibError> {
     match (spec.width, spec.adjust) {
-        (None, _) => Ok("\n".to_string()),
-        (Some(f), Adjust::Right) => Ok(repeat_char('\n', f)),
-        (Some(_), Adjust::Left) => Err(IoLibError::LeftAdjustedNewline),
+        (None, _) => out.push_repeated_char('\n', 1),
+        (Some(f), Adjust::Right) => {
+            out.push_repeated_char('\n', f);
+        }
+        (Some(_), Adjust::Left) => return Err(IoLibError::LeftAdjustedNewline),
     }
+    Ok(())
 }
 
 /// Float `~e`/`~f`/`~g` field: OTP passes `F` as the precision to `term`
 /// (`term(Body, F, Adj, F, Pad, latin1)`), so the field both pads and
 /// truncates at the field width.
-fn fixed_float_field(body: &str, spec: &Spec) -> String {
+fn push_fixed_float_field(
+    out: &mut RenderedChardata,
+    body: &str,
+    spec: &Spec,
+) -> Result<(), IoLibError> {
     match spec.width {
-        None => body.to_string(),
+        None => out.push_str(body),
         Some(f) => {
-            let len = body.chars().count() as i32;
+            let len = field_text_length(body, spec.control)?;
             let p = f.min(len);
-            term_pad(body, len, f, p, spec.pad, spec.adjust)
+            push_term_pad(out, body, len, f, p, spec)?;
         }
     }
+    Ok(())
 }
 
-fn repeat_char(c: char, n: i32) -> String {
-    std::iter::repeat_n(c, n.max(0) as usize).collect()
+fn field_text_length(text: &str, control: char) -> Result<i32, IoLibError> {
+    i32::try_from(text.chars().count()).map_err(|_| IoLibError::FieldValueOverflow {
+        control,
+        value: i64::from(i32::MAX) + 1,
+    })
 }
 
-/// `io_lib_format:adjust/3`: pad on the right for left-adjust, left for
-/// right-adjust.
-fn adjust_string(mut data: String, pad_count: i32, pad: char, adjust: Adjust) -> String {
-    if pad_count <= 0 {
-        return data;
-    }
-    let padding: String = std::iter::repeat_n(pad, pad_count as usize).collect();
+fn checked_field_difference(left: i32, right: i32, control: char) -> Result<i32, IoLibError> {
+    let value = left
+        .checked_sub(right)
+        .ok_or(IoLibError::FieldValueOverflow {
+            control,
+            value: i64::from(left) - i64::from(right),
+        })?;
+    Ok(value)
+}
+
+fn push_adjusted_text(
+    out: &mut RenderedChardata,
+    data: &str,
+    pad_count: i32,
+    pad: &Term,
+    adjust: Adjust,
+) {
     match adjust {
         Adjust::Left => {
-            data.push_str(&padding);
-            data
+            out.push_str(data);
+            push_padding(out, pad, pad_count);
         }
         Adjust::Right => {
-            let mut out = padding;
-            out.push_str(&data);
-            out
+            push_padding(out, pad, pad_count);
+            out.push_str(data);
         }
+    }
+}
+
+fn push_adjusted_repeated_char(
+    out: &mut RenderedChardata,
+    data: char,
+    data_count: i32,
+    pad_count: i32,
+    pad: &Term,
+    adjust: Adjust,
+) {
+    match adjust {
+        Adjust::Left => {
+            out.push_repeated_char(data, data_count);
+            push_padding(out, pad, pad_count);
+        }
+        Adjust::Right => {
+            push_padding(out, pad, pad_count);
+            out.push_repeated_char(data, data_count);
+        }
+    }
+}
+
+fn push_padding(out: &mut RenderedChardata, pad: &Term, count: i32) {
+    if count <= 0 {
+        return;
+    }
+    if let Some(character) = integer_scalar(pad) {
+        out.push_repeated_char(character, count);
+    } else {
+        out.push_repeated_term(pad, count);
     }
 }
 
@@ -736,8 +1444,9 @@ fn take_arg<'a>(
     Ok(a)
 }
 
-/// Extract an integer value (the modifier `*`, `~c` codepoint, depth, radix
-/// integers). Handles SmallInteger/Integer/BigInt(within i64).
+/// Extract a bounded integer control value (the modifier `*`, pad character,
+/// or depth). Data integers for `~c` and radix directives must not use this
+/// narrowing path.
 fn int_arg(arg: &Term, control: char) -> Result<i64, IoLibError> {
     match arg {
         Term::SmallInteger(v) => Ok(i64::from(*v)),
@@ -756,22 +1465,41 @@ fn int_arg(arg: &Term, control: char) -> Result<i64, IoLibError> {
     }
 }
 
+/// OTP's plain `~c` applies `band 255` to an arbitrary-size integer.
+fn integer_latin1_byte(arg: &Term, control: char) -> Result<u8, IoLibError> {
+    match arg {
+        Term::SmallInteger(value) => Ok(*value),
+        Term::Integer(value) => Ok((value & 0xFF) as u8),
+        Term::BigInt(value) => {
+            let low = value.digits.first().copied().unwrap_or(0);
+            Ok(match value.sign {
+                erly_etf::Sign::Positive => low,
+                erly_etf::Sign::Negative => low.wrapping_neg(),
+            })
+        }
+        _ => Err(IoLibError::wrong_type(control, "an integer", arg)),
+    }
+}
+
 fn bigint_to_i64(arg: &Term) -> Option<i64> {
     let Term::BigInt(b) = arg else { return None };
-    let mut mag: i128 = 0;
-    let mut shift = 0u32;
-    for (i, &d) in b.digits.iter().enumerate() {
-        if i >= 16 {
-            return None;
-        }
-        mag |= i128::from(d) << shift;
-        shift += 8;
+    let significant = b
+        .digits
+        .iter()
+        .rposition(|digit| *digit != 0)
+        .map_or(&[][..], |last| &b.digits[..=last]);
+    if significant.len() > 8 {
+        return None;
     }
-    let signed = match b.sign {
-        erly_etf::Sign::Negative => -mag,
-        erly_etf::Sign::Positive => mag,
-    };
-    i64::try_from(signed).ok()
+    let magnitude = significant
+        .iter()
+        .rev()
+        .fold(0_u64, |value, digit| (value << 8) | u64::from(*digit));
+    match b.sign {
+        erly_etf::Sign::Positive => i64::try_from(magnitude).ok(),
+        erly_etf::Sign::Negative if magnitude == 1_u64 << 63 => Some(i64::MIN),
+        erly_etf::Sign::Negative => i64::try_from(magnitude).ok().map(|value| -value),
+    }
 }
 
 fn float_arg(arg: &Term, control: char) -> Result<f64, IoLibError> {

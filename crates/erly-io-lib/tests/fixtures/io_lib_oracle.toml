@@ -10,9 +10,9 @@
 # Schema:
 #   [[entry]]
 #   description   -- human-readable label for the input case
-#   kind          -- "format" (io_lib:format/2) or "write" (io_lib:write/1)
+#   kind          -- "format", "format_chardata", or "write"
 #   format        -- the format string ('-' for write cases)
-#   output_hex    -- hex of the UTF-8 bytes OTP rendered
+#   output_hex    -- rendered UTF-8, or chardata ETF for format_chardata
 #   args_etf_hex  -- hex of term_to_binary(Args) (the exact Term values)
 
 [[entry]]
@@ -1003,11 +1003,116 @@ output_hex = "E298BA"
 args_etf_hex = "836C00000001620000263A6A"
 
 [[entry]]
+description = "tc chardata: negative integer preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C0000000162FFFFFFFF6A"
+args_etf_hex = "836C0000000162FFFFFFFF6A"
+
+[[entry]]
+description = "tc chardata: surrogate preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C00000001620000D8006A"
+args_etf_hex = "836C00000001620000D8006A"
+
+[[entry]]
+description = "tc chardata: arbitrary positive integer preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C000000016E0D00000000000000000000000000106A"
+args_etf_hex = "836C000000016E0D00000000000000000000000000106A"
+
+[[entry]]
+description = "tc chardata: arbitrary negative integer preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C000000016E0D01000000000000000000000000106A"
+args_etf_hex = "836C000000016E0D01000000000000000000000000106A"
+
+[[entry]]
+description = "tc chardata: positive 2^127 preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C000000016E1000000000000000000000000000000000806A"
+args_etf_hex = "836C000000016E1000000000000000000000000000000000806A"
+
+[[entry]]
+description = "tc chardata: negative 2^127 preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C000000016E1001000000000000000000000000000000806A"
+args_etf_hex = "836C000000016E1001000000000000000000000000000000806A"
+
+[[entry]]
+description = "tc chardata: positive 2^128-1 preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C000000016E1000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+args_etf_hex = "836C000000016E1000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+
+[[entry]]
+description = "tc chardata: negative 2^128-1 preserved"
+kind = "format_chardata"
+format = "~tc"
+output_hex = "836C000000016E1001FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+args_etf_hex = "836C000000016E1001FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+
+[[entry]]
+description = "tc chardata: scalar boundaries and above-max integer preserved in mixed output"
+kind = "format_chardata"
+format = "A~tc~tc~tc~tc~tcZ"
+output_hex = "836C0000000761416100620000D7FF620000E000620010FFFF6200110000615A6A"
+args_etf_hex = "836C000000056100620000D7FF620000E000620010FFFF62001100006A"
+
+[[entry]]
 description = "c: latin1 masked (same codepoint)"
 kind = "format"
 format = "~c"
 output_hex = "3A"
 args_etf_hex = "836C00000001620000263A6A"
+
+[[entry]]
+description = "c: positive 2^128-1 masks to 255"
+kind = "format"
+format = "~c"
+output_hex = "C3BF"
+args_etf_hex = "836C000000016E1000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+
+[[entry]]
+description = "c: negative 2^128-1 masks to 1"
+kind = "format"
+format = "~c"
+output_hex = "01"
+args_etf_hex = "836C000000016E1001FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+
+[[entry]]
+description = "b: positive 2^127 renders without narrowing"
+kind = "format"
+format = "~b"
+output_hex = "313730313431313833343630343639323331373331363837333033373135383834313035373238"
+args_etf_hex = "836C000000016E1000000000000000000000000000000000806A"
+
+[[entry]]
+description = "b: negative 2^127 renders without narrowing"
+kind = "format"
+format = "~b"
+output_hex = "2D313730313431313833343630343639323331373331363837333033373135383834313035373238"
+args_etf_hex = "836C000000016E1001000000000000000000000000000000806A"
+
+[[entry]]
+description = "B: positive 2^128-1 renders in uppercase hexadecimal"
+kind = "format"
+format = "~.16B"
+output_hex = "4646464646464646464646464646464646464646464646464646464646464646"
+args_etf_hex = "836C000000016E1000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6A"
+
+[[entry]]
+description = "x: negative 2^128-1 retains caller prefix after sign"
+kind = "format"
+format = "~.16x"
+output_hex = "2D30786666666666666666666666666666666666666666666666666666666666666666"
+args_etf_hex = "836C000000026E1001FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6B000230786A"
 
 [[entry]]
 description = "ts: utf-8 binary decoded"
@@ -1045,11 +1150,144 @@ output_hex = "312E3233652B34"
 args_etf_hex = "836C0000000261034640C81CD6C8B439586A"
 
 [[entry]]
+description = "star precision: i32 minimum remains safe when control ignores field"
+kind = "format"
+format = "~.*i"
+output_hex = ""
+args_etf_hex = "836C000000026280000000612A6A"
+
+[[entry]]
+description = "ignored i width: i32 minimum remains safe"
+kind = "format"
+format = "~*i"
+output_hex = ""
+args_etf_hex = "836C000000026280000000612A6A"
+
+[[entry]]
+description = "ignored i width: arbitrary positive integer"
+kind = "format"
+format = "~*i"
+output_hex = ""
+args_etf_hex = "836C000000026E0D0000000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored i width: arbitrary negative integer"
+kind = "format"
+format = "~*i"
+output_hex = ""
+args_etf_hex = "836C000000026E0D0100000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored left-marked i width: arbitrary positive integer"
+kind = "format"
+format = "~-*i"
+output_hex = ""
+args_etf_hex = "836C000000026E0D0000000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored left-marked i width: arbitrary negative integer"
+kind = "format"
+format = "~-*i"
+output_hex = ""
+args_etf_hex = "836C000000026E0D0100000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored i precision: arbitrary positive integer"
+kind = "format"
+format = "~.*i"
+output_hex = ""
+args_etf_hex = "836C000000026E0D0000000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored i precision: arbitrary negative integer"
+kind = "format"
+format = "~.*i"
+output_hex = ""
+args_etf_hex = "836C000000026E0D0100000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored i width and precision: arbitrary integers"
+kind = "format"
+format = "~*.*i"
+output_hex = ""
+args_etf_hex = "836C000000036E0D00000000000000000000000000106E0D0100000000000000000000000010612A6A"
+
+[[entry]]
+description = "ignored n precision: arbitrary positive integer"
+kind = "format"
+format = "~.*n"
+output_hex = "0A"
+args_etf_hex = "836C000000016E0D00000000000000000000000000106A"
+
+[[entry]]
+description = "ignored n precision: arbitrary negative integer"
+kind = "format"
+format = "~.*n"
+output_hex = "0A"
+args_etf_hex = "836C000000016E0D01000000000000000000000000106A"
+
+[[entry]]
 description = "literal pad char: ~5..0s"
 kind = "format"
 format = "[~5..0s]"
 output_hex = "5B30303061625D"
 args_etf_hex = "836C000000016B000261626A"
+
+[[entry]]
+description = "dynamic atom pad remains unused without field width"
+kind = "format"
+format = "~..*w"
+output_hex = "3432"
+args_etf_hex = "836C000000027703666F6F612A6A"
+
+[[entry]]
+description = "dynamic non-scalar pad remains unused without field width"
+kind = "format"
+format = "~..*w"
+output_hex = "3432"
+args_etf_hex = "836C000000026200110000612A6A"
+
+[[entry]]
+description = "dynamic binary pad repeats the complete binary term"
+kind = "format"
+format = "~5..*w"
+output_hex = "7879787978793432"
+args_etf_hex = "836C000000026D000000027879612A6A"
+
+[[entry]]
+description = "dynamic list pad repeats the complete list term"
+kind = "format"
+format = "~5..*w"
+output_hex = "7879787978793432"
+args_etf_hex = "836C000000026C000000016B000278796A612A6A"
+
+[[entry]]
+description = "dynamic nested list pad flattens in chardata"
+kind = "format_chardata"
+format = "~5..*w"
+output_hex = "836B00087879787978793432"
+args_etf_hex = "836C000000026C0000000261786B0001796A612A6A"
+
+[[entry]]
+description = "dynamic empty list pad disappears in chardata"
+kind = "format_chardata"
+format = "~5..*w"
+output_hex = "836B00023432"
+args_etf_hex = "836C000000026A612A6A"
+
+[[entry]]
+description = "dynamic atom pad chardata is preserved when used"
+kind = "format_chardata"
+format = "~5..*w"
+output_hex = "836C000000057703666F6F7703666F6F7703666F6F613461326A"
+args_etf_hex = "836C000000027703666F6F612A6A"
+
+[[entry]]
+description = "dynamic non-scalar pad chardata is preserved when used"
+kind = "format_chardata"
+format = "~5..*w"
+output_hex = "836C00000005620011000062001100006200110000613461326A"
+args_etf_hex = "836C000000026200110000612A6A"
 
 [[entry]]
 description = "bit binary: ~w renders <<N:Size>>"

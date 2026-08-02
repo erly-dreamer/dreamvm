@@ -94,6 +94,27 @@ fn put_chars_format(text: &str) -> Term {
     ])
 }
 
+fn put_chars_format_term(format: Term) -> Term {
+    put_chars_format_term_with_args(format, Term::Nil)
+}
+
+fn put_chars_format_term_with_args(format: Term, args: Term) -> Term {
+    put_chars_format_term_with_encoding("unicode", format, args)
+}
+
+fn put_chars_format_term_with_encoding(encoding: &str, format: Term, args: Term) -> Term {
+    Term::Tuple(vec![
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::from_utf8(encoding.as_bytes()).expect("test encoding atom")),
+        Term::Atom(Atom::known("io_lib")),
+        Term::Atom(Atom::known("format")),
+        Term::List {
+            elements: vec![format, args],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
 /// `{put_chars, unicode, io_lib, format, ["~p", [Atom]]}` -- the full
 /// control-sequence set is now rendered via erly_io_lib (~p prints the atom).
 fn put_chars_p_format() -> Term {
@@ -283,6 +304,138 @@ async fn supported_formatted_put_chars_replies_ok() {
 }
 
 #[tokio::test]
+async fn atom_and_binary_format_terms_follow_io_lib_scan_rules() {
+    let node = test_node();
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    for format in [
+        Term::Atom(Atom::known("foo")),
+        Term::Binary(vec![0xC3, 0xA9]),
+    ] {
+        let event = io_request_msg_from(from.clone(), mref.clone(), put_chars_format_term(format));
+        handle_mailbox_event(&mut io, &node, event)
+            .await
+            .expect("handle");
+        assert_reply(&mut mailbox, &mref, ok_term());
+    }
+
+    for encoding in ["unicode", "latin1"] {
+        let binary_item = Term::List {
+            elements: vec![Term::Binary(vec![0xC3, 0xA9])],
+            tail: Box::new(Term::Nil),
+        };
+        let event = io_request_msg_from(
+            from.clone(),
+            mref.clone(),
+            put_chars_format_term_with_encoding(encoding, binary_item, Term::Nil),
+        );
+        handle_mailbox_event(&mut io, &node, event)
+            .await
+            .expect("handle");
+        assert_reply(&mut mailbox, &mref, ok_term());
+    }
+
+    let broken_control = Term::List {
+        elements: vec![Term::SmallInteger(b'~'), Term::Binary(b"w".to_vec())],
+        tail: Box::new(Term::Nil),
+    };
+    let args = Term::List {
+        elements: vec![Term::Integer(42)],
+        tail: Box::new(Term::Nil),
+    };
+    let event = io_request_msg_from(
+        from.clone(),
+        mref.clone(),
+        put_chars_format_term_with_args(broken_control, args),
+    );
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+    assert_reply(
+        &mut mailbox,
+        &mref,
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("format")),
+        ]),
+    );
+
+    let literal_pad = Term::List {
+        elements: vec![
+            Term::SmallInteger(b'~'),
+            Term::SmallInteger(b'5'),
+            Term::SmallInteger(b'.'),
+            Term::SmallInteger(b'.'),
+            Term::Binary(b"xy".to_vec()),
+            Term::SmallInteger(b'w'),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let args = Term::List {
+        elements: vec![Term::Integer(42)],
+        tail: Box::new(Term::Nil),
+    };
+    let event = io_request_msg_from(
+        from.clone(),
+        mref.clone(),
+        put_chars_format_term_with_args(literal_pad, args),
+    );
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+    assert_reply(&mut mailbox, &mref, ok_term());
+
+    let top_level_ff = Term::List {
+        elements: vec![Term::Binary(vec![0xFF])],
+        tail: Box::new(Term::Nil),
+    };
+    let event = io_request_msg_from(
+        from.clone(),
+        mref.clone(),
+        put_chars_format_term_with_encoding("latin1", top_level_ff, Term::Nil),
+    );
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+    assert_reply(
+        &mut mailbox,
+        &mref,
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("format")),
+        ]),
+    );
+
+    let nested_ff = Term::List {
+        elements: vec![Term::List {
+            elements: vec![Term::Binary(vec![0xFF])],
+            tail: Box::new(Term::Nil),
+        }],
+        tail: Box::new(Term::Nil),
+    };
+    let event = io_request_msg_from(
+        from,
+        mref.clone(),
+        put_chars_format_term_with_encoding("latin1", nested_ff, Term::Nil),
+    );
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+    assert_reply(&mut mailbox, &mref, ok_term());
+
+    assert_eq!(
+        texts.lock().unwrap().as_slice(),
+        &["foo", "Ã©", "é", "Ã©", "xyxyxy42", "ÿ"]
+    );
+}
+
+#[tokio::test]
 async fn unsupported_top_level_request_replies_error_request() {
     let node = test_node();
     let sink = SeenSink::default();
@@ -426,8 +579,8 @@ async fn double_registration_fails() {
 // F-0004: deep iolists (nested charlist/binary) decoded as chardata
 // -----------------------------------------------------------------------
 
-/// `["hello ", "world"]` as a Term: a proper list whose elements are
-/// themselves proper lists of integer codepoints.
+/// `["hello ", <<E2>>, [<<82>>], <<AC>>, "world"]`: nested binary leaves
+/// split the UTF-8 encoding of U+20AC.
 fn nested_charlist_put_chars() -> Term {
     fn char_list(s: &str) -> Term {
         Term::List {
@@ -439,7 +592,16 @@ fn nested_charlist_put_chars() -> Term {
         Term::Atom(Atom::known("put_chars")),
         Term::Atom(Atom::known("unicode")),
         Term::List {
-            elements: vec![char_list("hello "), char_list("world")],
+            elements: vec![
+                char_list("hello "),
+                Term::Binary(vec![0xE2]),
+                Term::List {
+                    elements: vec![Term::Binary(vec![0x82])],
+                    tail: Box::new(Term::Nil),
+                },
+                Term::Binary(vec![0xAC]),
+                char_list("world"),
+            ],
             tail: Box::new(Term::Nil),
         },
     ])
@@ -484,7 +646,7 @@ async fn nested_charlist_put_chars_decoded() {
         .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
-    assert_eq!(texts.lock().unwrap().as_slice(), &["hello world"]);
+    assert_eq!(texts.lock().unwrap().as_slice(), &["hello €world"]);
 }
 
 #[tokio::test]

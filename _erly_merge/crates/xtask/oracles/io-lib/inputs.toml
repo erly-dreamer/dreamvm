@@ -950,10 +950,100 @@ format = "~tc"
 args_source = "[9786]"
 
 [[input]]
+description = "tc chardata: negative integer preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[-1]"
+
+[[input]]
+description = "tc chardata: surrogate preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[16#D800]"
+
+[[input]]
+description = "tc chardata: arbitrary positive integer preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[1 bsl 100]"
+
+[[input]]
+description = "tc chardata: arbitrary negative integer preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[-(1 bsl 100)]"
+
+[[input]]
+description = "tc chardata: positive 2^127 preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[1 bsl 127]"
+
+[[input]]
+description = "tc chardata: negative 2^127 preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[-(1 bsl 127)]"
+
+[[input]]
+description = "tc chardata: positive 2^128-1 preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[(1 bsl 128)-1]"
+
+[[input]]
+description = "tc chardata: negative 2^128-1 preserved"
+kind = "format_chardata"
+format = "~tc"
+args_source = "[-((1 bsl 128)-1)]"
+
+[[input]]
+description = "tc chardata: scalar boundaries and above-max integer preserved in mixed output"
+kind = "format_chardata"
+format = "A~tc~tc~tc~tc~tcZ"
+args_source = "[0,16#D7FF,16#E000,16#10FFFF,16#110000]"
+
+[[input]]
 description = "c: latin1 masked (same codepoint)"
 kind = "format"
 format = "~c"
 args_source = "[9786]"
+
+[[input]]
+description = "c: positive 2^128-1 masks to 255"
+kind = "format"
+format = "~c"
+args_source = "[(1 bsl 128)-1]"
+
+[[input]]
+description = "c: negative 2^128-1 masks to 1"
+kind = "format"
+format = "~c"
+args_source = "[-((1 bsl 128)-1)]"
+
+[[input]]
+description = "b: positive 2^127 renders without narrowing"
+kind = "format"
+format = "~b"
+args_source = "[1 bsl 127]"
+
+[[input]]
+description = "b: negative 2^127 renders without narrowing"
+kind = "format"
+format = "~b"
+args_source = "[-(1 bsl 127)]"
+
+[[input]]
+description = "B: positive 2^128-1 renders in uppercase hexadecimal"
+kind = "format"
+format = "~.16B"
+args_source = "[(1 bsl 128)-1]"
+
+[[input]]
+description = "x: negative 2^128-1 retains caller prefix after sign"
+kind = "format"
+format = "~.16x"
+args_source = "[-((1 bsl 128)-1), \"0x\"]"
 
 [[input]]
 description = "ts: utf-8 binary decoded"
@@ -989,6 +1079,72 @@ kind = "format"
 format = "~.*g"
 args_source = "[3, 12345.678]"
 
+[[input]]
+description = "star precision: i32 minimum remains safe when control ignores field"
+kind = "format"
+format = "~.*i"
+args_source = "[-2147483648, 42]"
+
+[[input]]
+description = "ignored i width: i32 minimum remains safe"
+kind = "format"
+format = "~*i"
+args_source = "[-2147483648, 42]"
+
+[[input]]
+description = "ignored i width: arbitrary positive integer"
+kind = "format"
+format = "~*i"
+args_source = "[1 bsl 100, 42]"
+
+[[input]]
+description = "ignored i width: arbitrary negative integer"
+kind = "format"
+format = "~*i"
+args_source = "[-(1 bsl 100), 42]"
+
+[[input]]
+description = "ignored left-marked i width: arbitrary positive integer"
+kind = "format"
+format = "~-*i"
+args_source = "[1 bsl 100, 42]"
+
+[[input]]
+description = "ignored left-marked i width: arbitrary negative integer"
+kind = "format"
+format = "~-*i"
+args_source = "[-(1 bsl 100), 42]"
+
+[[input]]
+description = "ignored i precision: arbitrary positive integer"
+kind = "format"
+format = "~.*i"
+args_source = "[1 bsl 100, 42]"
+
+[[input]]
+description = "ignored i precision: arbitrary negative integer"
+kind = "format"
+format = "~.*i"
+args_source = "[-(1 bsl 100), 42]"
+
+[[input]]
+description = "ignored i width and precision: arbitrary integers"
+kind = "format"
+format = "~*.*i"
+args_source = "[1 bsl 100, -(1 bsl 100), 42]"
+
+[[input]]
+description = "ignored n precision: arbitrary positive integer"
+kind = "format"
+format = "~.*n"
+args_source = "[1 bsl 100]"
+
+[[input]]
+description = "ignored n precision: arbitrary negative integer"
+kind = "format"
+format = "~.*n"
+args_source = "[-(1 bsl 100)]"
+
 # ---------------------------------------------------------------------------
 # Literal pad char
 # ---------------------------------------------------------------------------
@@ -998,6 +1154,54 @@ description = "literal pad char: ~5..0s"
 kind = "format"
 format = "[~5..0s]"
 args_source = "[\"ab\"]"
+
+[[input]]
+description = "dynamic atom pad remains unused without field width"
+kind = "format"
+format = "~..*w"
+args_source = "[foo,42]"
+
+[[input]]
+description = "dynamic non-scalar pad remains unused without field width"
+kind = "format"
+format = "~..*w"
+args_source = "[16#110000,42]"
+
+[[input]]
+description = "dynamic binary pad repeats the complete binary term"
+kind = "format"
+format = "~5..*w"
+args_source = "[<<\"xy\">>,42]"
+
+[[input]]
+description = "dynamic list pad repeats the complete list term"
+kind = "format"
+format = "~5..*w"
+args_source = "[[\"xy\"],42]"
+
+[[input]]
+description = "dynamic nested list pad flattens in chardata"
+kind = "format_chardata"
+format = "~5..*w"
+args_source = "[[$x,[$y]],42]"
+
+[[input]]
+description = "dynamic empty list pad disappears in chardata"
+kind = "format_chardata"
+format = "~5..*w"
+args_source = "[[],42]"
+
+[[input]]
+description = "dynamic atom pad chardata is preserved when used"
+kind = "format_chardata"
+format = "~5..*w"
+args_source = "[foo,42]"
+
+[[input]]
+description = "dynamic non-scalar pad chardata is preserved when used"
+kind = "format_chardata"
+format = "~5..*w"
+args_source = "[16#110000,42]"
 
 # ---------------------------------------------------------------------------
 # Bit binary (partial binary) via ~w and ~p

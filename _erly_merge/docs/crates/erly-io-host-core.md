@@ -74,16 +74,40 @@ Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`).
 
 ## Chardata decoding
 
-- 3-element `{put_chars, Encoding, Chars}`: accepts deep iolists (nested proper
-  lists of integer codepoints and binaries), mirroring
-  `unicode:characters_to_binary` chardata semantics. Binary leaves are decoded
-  as UTF-8.
+- 3-element `{put_chars, Encoding, Chars}`: accepts arbitrarily deep iolists
+  of integer codepoints and binaries, including a final binary improper tail,
+  mirroring `unicode:characters_to_binary` chardata semantics. The iterative
+  cursor stack grows with nesting depth rather than consuming the native call
+  stack. `unicode` binary leaves decode as UTF-8; `latin1` leaves map every byte
+  to the same-numbered codepoint. Adjacent unicode binary leaves are one UTF-8
+  byte stream across empty and nested-list separators, so a multibyte scalar
+  may be split between leaves; an integer boundary or end of input requires
+  the current scalar to be complete.
 - 2-element `{put_chars, Chars}` (backward compat): decodes the binary as
   latin1 (each byte is a codepoint), not UTF-8, matching the wire encoding OTP
   sends when `dflag_unicode_io` is false (`stdlib/src/io.erl:1786-1789`).
 - MFA form `{put_chars, Enc, io_lib, format | fwrite, [Fmt, Args]}`: rendered
-  via `erly_io_lib::format` (the full control-sequence set). Render failure
-  produces `IoRequest::PutCharsFailed { error_reason: function_atom }`.
+  via `erly_io_lib::format_chardata` (the full control-sequence set), then
+  validated as unicode chardata at the host/device seam. This preserves OTP's
+  split for unicode `~tc`: `io_lib` may return an arbitrary-precision or
+  negative integer, surrogate, or above-U+10FFFF integer, but the device
+  rejects it and the host replies `{error, format | fwrite}`. Render or
+  conversion failure produces
+  `IoRequest::PutCharsFailed { error_reason: function_atom }`.
+  `Fmt` follows `io_lib_format:scan/2` independently of `Enc`: atoms scan as
+  `atom_to_list`, top-level binaries scan as `binary_to_list` (raw bytes), and
+  proper lists scan integer syntax while preserving nested list/binary terms
+  as opaque literal chardata. A nested term cannot supply width, precision,
+  modifiers, or the final control character to a top-level `~`; the exact OTP
+  exception is the second-dot pad slot, which accepts any term and is rewritten
+  to a dynamically woven pad argument. Improper lists, literal-interrupted
+  controls outside that slot, and non-format terms fail the MFA. Each top-level
+  non-integer list element is validated independently: binary elements must be
+  complete UTF-8 regardless of output `Enc`, but their original bytes are then
+  rendered under that output encoding (`<<C3,A9>>` becomes `é` for `unicode`
+  and `Ã©` for `latin1`). A nested list remains one opaque chardata item, so
+  its binary leaves stream together and are converted under the output
+  encoding.
 - MFA form `{put_chars, Enc, io_lib, write, [Term]}`: rendered via
   `erly_io_lib::write`.
 - 4-element BC form `{put_chars, M, F, As}`: produced by `bc_req` in
@@ -122,11 +146,12 @@ the pattern every mailbox-owning substrate-generic host must use; see
   2-element legacy latin1, MFA via io_lib:format / fwrite / write).
 - `IoRequest::Other(Term)` for unrecognised request shapes: preserved for sink
   observability, replied with `{error, request}`.
-- `{requests, [...]}` batch: decoded recursively; host dispatches each
-  sub-request to the sink individually and short-circuits on the first failure,
-  never dispatching subsequent sub-requests. Mirrors OTP's `putc_requests/4`
-  short-circuit at `group.erl:669-678`. Sinks see individual sub-request events,
-  not a single `Requests` event.
+- `{requests, [...]}` batch: nested wrappers are flattened iteratively in wire
+  order; the host dispatches each leaf request to the sink individually and
+  short-circuits with that leaf's exact error on the first failure, never
+  dispatching subsequent leaves. Mirrors OTP's `putc_requests/4` short-circuit
+  at `group.erl:669-678`. Sinks see individual leaf events, not a `Requests`
+  event.
 - `IoRequest::PutCharsFailed { error_reason }`: produced on chardata decode
   failure or MFA render failure; carries the OTP-faithful error reason for the
   reply. Sink observes the failure variant before the host sends the reply.
@@ -207,15 +232,19 @@ v0.1 ships:
 - **`IoHost<M, S>` and `IoHostError<E>`** public API as declared above.
 - **`IoSink` trait** and **`IoRequest` enum**.
 - **Chardata decoding** for all OTP-standard `put_chars` shapes.
-- **`{requests, [...]}` batch** decoded recursively, dispatched per-sub-request
-  with short-circuit on first error (OTP `putc_requests/4` semantics).
+- **`{requests, [...]}` batch** flattened iteratively and dispatched per leaf,
+  preserving wire order and the first leaf's exact error while short-circuiting
+  all later leaves (OTP `putc_requests/4` semantics).
 - **`IoRequest::PutCharsFailed`** with OTP-faithful error reason (chardata decode
   failure: `{put_chars, Enc, Chars}`; MFA render failure: function atom).
 - **4-tuple BC MFA** `{put_chars, M, F, As}` handled as `latin1` MFA form.
 - **`IoRequest::Other(Term)`** for unrecognised requests (replied `{error, request}`).
-- **Unit tests** covering all request shapes, deep iolists, latin1, shutdown
-  and re-registration (tests live in `erly-io-host-blocking` and
-  `erly-io-host-tokio`; the core has no concrete-node test dependency).
+- **Unit tests** covering all request shapes, atom/binary/list format-term scan
+  rules, split-leaf UTF-8, deep iolists and 50,000-level nested request batches
+  on a small native stack, latin1, shutdown and re-registration. Protocol-only
+  cases live in this crate;
+  concrete-node coverage lives in `erly-io-host-blocking` and
+  `erly-io-host-tokio`.
 
 ## Performance budget
 
@@ -238,7 +267,17 @@ Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034).
 - **Unit tests** in `erly-io-host-blocking/tests/io_host.rs` and
   `erly-io-host-tokio/tests/io_host.rs`: all request shapes, deep iolists,
   latin1, shutdown/re-registration; driven via `MockMailbox` / `AsyncMailbox`
-  without a dist connection.
+  without a dist connection. Core protocol tests additionally pin unicode
+  `~tc` device validation (including arbitrary-precision integers), encoding-
+  specific binary decoding (including scalars split across nested leaves),
+  `io_lib_format:scan/2` atom/binary/list format terms, improper binary tails,
+  independent top-level versus nested-list binary scan validation across
+  unicode/latin1, noncanonical signed BigInt zero, a 50,000-level iolist, and a 50,000-level
+  request batch on a 128 KiB native stack. A 100,000-token alternating
+  literal/integer format regression pins the structured scanner's linear,
+  small-stack traversal. Both concrete bridges route
+  split-leaf scalars and valid/invalid atom/binary/list format terms through a
+  real node and assert sink text plus exact replies.
 - **Real-OTP bridge integration tests** in
   `erly-io-host-blocking/tests/realotp.rs` and
   `erly-io-host-tokio/tests/realotp.rs`: real OTP node issues `io_request`

@@ -12,9 +12,9 @@ A sans-io port of OTP's output-formatting library `io_lib`: the
 `io_lib:format/2` (= `io_lib:fwrite/2`) control-sequence
 interpreter, `io_lib:write/1,2`, and the depth-limited
 pretty-print path behind `~p`/`~P`. Input is a format string
-plus a slice of `erly_etf::Term` arguments; output is a rendered
-`String`. The crate decides nothing about *where* the output
-goes -- it is a pure renderer, the inverse of the `erly-etf`
+plus a slice of `erly_etf::Term` arguments; output is either a rendered
+`String` or flattened Erlang chardata. The crate decides nothing about
+*where* the output goes -- it is a pure renderer, the inverse of the `erly-etf`
 decoder and the canonical OTP rendering the host crates need
 when a remote node sends `{put_chars, unicode, io_lib, format,
 [Fmt, Args]}`.
@@ -47,6 +47,21 @@ A single sans-io crate exposing:
   `format`, but the caller supplies the host `PrintableRange`
   (`io:printable_range/0`, set by the `+pc` emulator flag) that
   the `t`-modified `~tp`/`~tP` controls consult.
+- `format_chardata(format, args) -> Result<Term, IoLibError>` and
+  `format_chardata_with_printable_range(format, args, range)` -- the
+  OTP-boundary form for group-leader hosts. Returns a flattened proper
+  character list and preserves every integer emitted by unicode `~tc`, even
+  when it is arbitrary-precision, negative, a surrogate, or above U+10FFFF.
+  OTP's
+  `io_lib_format:char/5` preserves those integers and leaves validation to the
+  unicode io device. It likewise preserves arbitrary non-list leaves from the
+  second-dot pad slot if padding is actually needed, while applying the
+  oracle's `lists:flatten/1` contract to list pads (nested proper lists flatten,
+  empty lists disappear, and improper lists fail). An unused pad is never
+  validated.
+  The owned-`String` functions return `InvalidUnicodeCodepoint` or
+  `InvalidOutputChardata` for unrepresentable output instead of fabricating
+  replacement text.
 - Re-exports of `Term` and `TermDescription` from `erly-etf`:
   `format` / `write` take `&[Term]`, and
   `IoLibError::WrongArgumentType` carries a `TermDescription`. A caller
@@ -71,7 +86,13 @@ A single sans-io crate exposing:
   precision (`FieldWidthBelowPrecision`, `io_lib_format:string/6` and
   `char/5` guard on `F >= P`) and a left-adjusted `~n` field
   (`LeftAdjustedNewline`, `newline/4` has a `right` clause only).
-  Rendering those rather than erroring would be coercion.
+  Rendering those rather than erroring would be coercion. It also carries
+  `InvalidUnicodeCodepoint { value: Term }` for the owned-`String` conversion
+  of unicode `~tc`; the exact arbitrary-precision integer is retained. This is
+  not an `io_lib` rejection, and callers needing OTP's raw chardata use
+  `format_chardata`. `InvalidOutputChardata { value: Term }` serves the same
+  role for an arbitrary pad term that was emitted but cannot form a Rust
+  `String`.
 
 `~w` and `~p` render all seventeen `Term` variants: the three
 integer shapes (`SmallInteger`, `Integer`, `BigInt`), `Float`,
@@ -121,6 +142,18 @@ printable (e.g. CJK) and renders such lists as `"..."`; under
 The `chars_limit` half of the `t`-routing (the `T` option's character
 budget) is out of scope; the printability-range half is implemented
 via `format_with_printable_range`.
+
+Integer data controls (`~b`/`~B`/`~x`/`~X`/`~+`/`~#`) render the full
+arbitrary-precision ETF integer by base-256 long division. Plain `~c` likewise
+accepts arbitrary-precision integers and applies OTP's exact `band 255`
+masking. Numeric control metadata used by a directive, such as dynamic width,
+precision, and depth, uses a bounded integer conversion. Metadata ignored by
+the eventual control remains an exact integer: `~i` accepts arbitrary integer
+width and precision, and `~n` accepts arbitrary integer precision, while still
+rejecting non-integers. The second-dot pad slot is deliberately not numeric:
+OTP accepts any term, repeats it once per required pad unit, and does not
+inspect it when no padding is required; the public chardata surface then
+flattens list terms as described above.
 
 ### Pretty-print (`~p`/`~P`) layout
 
@@ -180,8 +213,8 @@ output.
 Benchmark deferred with trigger per ADR 0015: revisit if a caller
 renders large terms on a hot path.
 
-The public surface returns an owned `String`; it does not expose a
-caller-supplied writer. There is therefore no fallible-writer state
+The public surface returns an owned `String` or flattened chardata; it does not
+expose a caller-supplied writer. There is therefore no fallible-writer state
 or partially committed external output to unwind. A malformed
 control or invalid depth argument is rejected before that control's
 term traversal; if a later control fails, the private partial
@@ -256,7 +289,7 @@ spell something they were given (enforced by
 
 ## Definition of done
 
-- [x] `format`, `write`, `write_limited` public surface.
+- [x] `format`, `format_chardata`, `write`, `write_limited` public surface.
 - [x] Full control-sequence set (single-line `~p`).
 - [x] Typed `IoLibError` for malformed input (no coercion).
 - [x] Differential oracle against OTP `io_lib:format/2` +
@@ -268,7 +301,7 @@ spell something they were given (enforced by
 
 ## Test strategy
 
-**`tests/api.rs`** (30 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (37 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported
@@ -276,6 +309,16 @@ directives, `BadPrecision` variants (`~e`/`~f`/`~g`/`~b`),
 `BadModifierArgument` (`~*` with non-integer), rejected `Binary`
 prefix for `~x`/`~X`, `FieldValueOverflow` on out-of-range field
 widths.
+Malformed second-dot pad slots and extreme dynamic width/precision arithmetic
+are catch-unwind tested to return typed errors in both debug and release
+semantics; field differences use checked arithmetic before repetition or
+allocation. Every format call has a cumulative 16,777,216 allocation-unit
+output bound. Each scalar text element is one unit; exact terms retained in
+chardata are charged for every recursively cloned term node and owned payload
+byte, so repeated arbitrary pad terms are rejected before cloning when their
+full footprint would cross the bound. Crossing it returns the distinct
+`RenderedOutputLimitExceeded` error; `FieldValueOverflow` remains reserved for
+numeric values that cannot fit the renderer's `i32` field representation.
 The two clause-shaped errors, `FieldWidthBelowPrecision` and
 `LeftAdjustedNewline`, are each tested alongside their valid
 neighbours -- `~5.3s` and `~-0n` render, `~3.5s` and `~-5n` do not --
@@ -283,12 +326,16 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (150 entries) and feeds each
-captured scenario through the pure renderers, asserting byte-for-byte
-equality with the OTP-produced reference output. Runs by default
+`tests/fixtures/io_lib_oracle.toml` (184 entries) and feeds each
+captured scenario through the pure renderers, asserting byte-for-byte text or
+term-for-term flattened-chardata equality with the OTP-produced reference
+output. Runs by default
 (committed fixture; no toolchain needed at test time). Oracle coverage
 includes the `t` modifier (`~tc` unicode codepoint, `~ts` UTF-8
-binary decode), `*` precision (`~.*f`, `~.*e`, `~.*g`), literal pad
+binary decode), arbitrary-precision integer data controls and plain `~c`
+masking, arbitrary ignored `~i`/`~n` metadata, arbitrary unused and repeated
+dynamic pad terms (including flattened nested/empty list pads), `*` precision
+(`~.*f`, `~.*e`, `~.*g`), literal pad
 char (`~5..0s`), bit-binary rendering via `~w`/`~p`, local-port
 rendering via `write`/`~w`/`~p`, the field-width-against-precision
 cases that neighbour `FieldWidthBelowPrecision`, and the

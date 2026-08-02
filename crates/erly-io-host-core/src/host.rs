@@ -209,32 +209,28 @@ impl<M, S: IoSink> IoHost<M, S> {
         substrate: &mut Sub,
         env: IoEnvelope,
     ) -> Result<(), SubErr<Sub>> {
-        let reply = match &env.request {
-            // Batch: iterate sub-requests sequentially. Call sink.handle for
-            // each sub-request individually and stop at the first failure.
-            // This mirrors OTP's putc_requests/4 short-circuit at
-            // group.erl:669-678: a failure for any sub-request aborts the
-            // batch and the sink never observes subsequent sub-requests.
-            IoRequest::Requests { requests } => {
-                let mut batch_reply = IoReply::Ok;
-                for sub in requests {
-                    let sub_reply = IoReply::for_request(sub);
-                    self.sink.handle(sub);
-                    if sub_reply != IoReply::Ok {
-                        batch_reply = sub_reply;
-                        break;
-                    }
-                }
-                batch_reply
-            }
-            req => {
-                let reply = IoReply::for_request(req);
-                self.sink.handle(req);
-                reply
-            }
-        };
+        let reply = self.dispatch_request(&env.request);
         self.send_io_reply(substrate, &env.from, env.reply_as, reply)?;
         Ok(())
+    }
+
+    /// Dispatch leaf requests in wire order, flattening nested batches and
+    /// stopping at the first error. The explicit work stack keeps arbitrary
+    /// nesting off the native call stack.
+    fn dispatch_request(&mut self, request: &IoRequest) -> IoReply {
+        let mut pending = vec![request];
+        while let Some(request) = pending.pop() {
+            if let IoRequest::Requests { requests } = request {
+                pending.extend(requests.iter().rev());
+                continue;
+            }
+            let reply = IoReply::for_leaf(request);
+            self.sink.handle(request);
+            if reply != IoReply::Ok {
+                return reply;
+            }
+        }
+        IoReply::Ok
     }
 
     /// Send `{io_reply, ReplyAs, Reply}` to `from`.
@@ -283,21 +279,11 @@ enum IoReply {
 }
 
 impl IoReply {
-    fn for_request(request: &IoRequest) -> Self {
+    fn for_leaf(request: &IoRequest) -> Self {
         match request {
             IoRequest::PutChars { .. } => IoReply::Ok,
             IoRequest::PutCharsFailed { error_reason } => IoReply::ErrorTerm(error_reason.clone()),
-            IoRequest::Requests { requests } => {
-                // All-ok check: used only for top-level Requests that bypass
-                // the sequential dispatch path (should not occur at runtime --
-                // dispatch handles Requests specially -- but is used in
-                // is_supported for nested batch detection).
-                if requests.iter().all(IoRequest::is_supported) {
-                    IoReply::Ok
-                } else {
-                    IoReply::ErrorRequest
-                }
-            }
+            IoRequest::Requests { .. } => IoReply::ErrorRequest,
             IoRequest::Other(_) => IoReply::ErrorRequest,
         }
     }

@@ -52,6 +52,30 @@ pub enum IoLibError {
         got: TermDescription,
     },
 
+    /// The owned-`String` convenience surface encountered an integer emitted
+    /// by unicode `~tc` that is not a Unicode scalar value.
+    ///
+    /// OTP's `io_lib:format/2` itself preserves the integer in its returned
+    /// chardata; the later unicode io-device conversion rejects it. Use
+    /// `format_chardata` when that separation matters. A Rust `String` cannot
+    /// represent the value, so `format` fails instead of fabricating U+FFFD.
+    #[error("unicode `~tc` emitted non-scalar codepoint {value:?}")]
+    InvalidUnicodeCodepoint {
+        /// The exact integer term `io_lib_format:char/5` emitted.
+        value: Term,
+    },
+
+    /// The owned-`String` convenience surface encountered non-chardata that
+    /// OTP preserved in its raw io-list result (for example an atom used as a
+    /// field pad). [`crate::format_chardata`] retains that exact non-list leaf
+    /// for the downstream io device after applying OTP's `lists:flatten`
+    /// contract; a Rust `String` cannot represent it.
+    #[error("formatter emitted invalid output chardata {value:?}")]
+    InvalidOutputChardata {
+        /// The exact pad/output term that could not be converted.
+        value: Term,
+    },
+
     /// A numeric modifier (field width / precision via `*`, or an explicit
     /// `~Nc` repeat count) required an integer argument but got another type.
     #[error("modifier `*` requires an integer argument, got {got}")]
@@ -66,17 +90,28 @@ pub enum IoLibError {
         expected: &'static str,
     },
 
-    /// A digit-run field value or `*`-supplied integer overflowed `i32`. OTP
-    /// uses arbitrary-precision integers for field widths; we surface an error
-    /// rather than silently wrapping or truncating.
+    /// A digit-run field value, `*`-supplied integer, absolute width, or field
+    /// padding difference overflowed `i32`. OTP uses arbitrary-precision
+    /// integers for fields; we surface an error rather than wrapping or
+    /// truncating.
     #[error("field value {value} overflows i32 in control sequence `~{control}`")]
     FieldValueOverflow { control: char, value: i64 },
 
-    /// The pad character argument (from `~*.*X` or a literal byte) is outside
-    /// the u8 range (0..=255). OTP's latin1 pad-char handling only accepts
-    /// single-byte values.
-    #[error("pad character value {value} is out of range (expected 0..=255)")]
-    PadCharOutOfRange { value: i64 },
+    /// Rendering would exceed the crate's cumulative output-allocation bound.
+    ///
+    /// The renderer permits at most 16,777,216 allocation units per call. A
+    /// scalar text element is one unit; an exact term retained in chardata is
+    /// charged for its complete recursively cloned term shape and byte
+    /// payload. Repeated arbitrary pad terms are charged before cloning.
+    #[error(
+        "rendered output requires {attempted} allocation units, exceeding the {limit}-unit limit"
+    )]
+    RenderedOutputLimitExceeded {
+        /// The first cumulative size that crossed the bound.
+        attempted: usize,
+        /// The fixed per-render allocation-unit bound.
+        limit: usize,
+    },
 
     /// A `~s`, `~c` or `~~` directive carried a field width smaller than its
     /// precision. OTP's `io_lib_format:string/6` and `char/5` guard their

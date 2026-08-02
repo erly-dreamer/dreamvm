@@ -3,9 +3,10 @@
 //! The probe runs each curated case through real OTP `io_lib:format/2`
 //! (kind = "format") or `io_lib:write/1` (kind = "write") and emits two hex
 //! blobs per case: the rendered output bytes, and the ETF encoding of the
-//! argument terms. The Rust oracle test decodes the args via `erly_etf`,
-//! renders them with `erly_io_lib::format`/`write`, and compares the result
-//! to the committed OTP output byte-for-byte.
+//! argument terms. `format_chardata` cases capture the flattened output term
+//! as ETF instead, preserving non-scalar integers. The Rust oracle test
+//! decodes the args via `erly_etf`, renders them through the corresponding
+//! erly-io-lib surface, and compares the result to committed OTP output.
 //!
 //! Emitting the args as ETF (rather than re-parsing the Erlang source on the
 //! Rust side) keeps erly-io-lib dependency-free of any source parser: it
@@ -120,9 +121,9 @@ pub fn gen_io_lib_oracle() -> Result<(), String> {
          # Schema:\n\
          #   [[entry]]\n\
          #   description   -- human-readable label for the input case\n\
-         #   kind          -- \"format\" (io_lib:format/2) or \"write\" (io_lib:write/1)\n\
+         #   kind          -- \"format\", \"format_chardata\", or \"write\"\n\
          #   format        -- the format string ('-' for write cases)\n\
-         #   output_hex    -- hex of the UTF-8 bytes OTP rendered\n\
+         #   output_hex    -- rendered UTF-8, or chardata ETF for format_chardata\n\
          #   args_etf_hex  -- hex of term_to_binary(Args) (the exact Term values)\n",
     );
     let count = entries.len();

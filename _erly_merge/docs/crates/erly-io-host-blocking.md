@@ -137,8 +137,10 @@ v0.1 ships:
 - **`handle_mailbox_event`**: lifts `MailboxEvent` -> `SubstrateEvent` and
   dispatches.
 - **Re-exports**: `IoHostError`, `IoRequest`, `IoSink` from `erly-io-host-core`.
-- **Unit tests** in `tests/io_host.rs`: all request shapes, deep iolists,
-  latin1, shutdown/re-registration against a real `erly-node-blocking` `Node`.
+- **Unit tests** in `tests/io_host.rs`: all request shapes, nested-batch order
+  and exact inner failure propagation, atom/binary format terms, split-leaf
+  UTF-8, deep iolists, latin1, and shutdown/re-registration against a real
+  `erly-node-blocking` `Node`.
 - **Real-OTP integration test** in `tests/realotp.rs`: OTP node issues
   `io_request` via the gleader-RPC mechanism; sink text asserted.
 
@@ -155,8 +157,9 @@ blocking thread.
 
 ## Test strategy
 
-- **Unit tests** (`tests/io_host.rs`, 23 tests): request shapes, deep
-  iolists, latin1, shutdown/re-registration via a real
+- **Unit tests** (`tests/io_host.rs`, 25 tests): request shapes, nested-batch
+  ordering and failure propagation, atom/binary format terms, split-leaf UTF-8,
+  deep iolists, latin1, shutdown/re-registration via a real
   `erly-node-blocking` `Node`.
 - **Real-OTP differential** (`tests/realotp.rs`, 1 test): real OTP peer
   issues `io_request` via `io_ansi:fwrite` (OTP-29-gated gleader-RPC);
