@@ -78,18 +78,33 @@ counter() {
 }
 
 dream_eval() { # <s> <expr>
-    "$DREAM_CLI_BIN" erl +S "$1" -noshell -pa "$FIXTURES" -pa "$FIXTURES/otp" \
+    "$DREAM_CLI_BIN" erl +S "$1" -noshell -pa "$BENCH_EBIN" \
         -eval "$2"
 }
 
 otp_eval() { # <s> <expr>
-    "$ERL" +S "$1" +sbwt none -noshell -pa "$FIXTURES" -pa "$FIXTURES/otp" \
+    "$ERL" +S "$1" +sbwt none -noshell -pa "$BENCH_EBIN" \
         -eval "$2"
 }
 
 fail=0
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# Stage only the declared benchmark modules. The flat fixture directory also
+# contains kernel-colliding probes such as global.beam; putting that directory
+# first on either VM's code path prevents the kernel global_name_server from
+# starting and turns every row into a boot failure.
+BENCH_EBIN="$tmp/ebin"
+mkdir -p "$BENCH_EBIN"
+for fixture in fib ping_pong_bench g1_counter; do
+    source_beam="$FIXTURES/$fixture.beam"
+    [[ -f "$source_beam" ]] || {
+        echo "error: required benchmark fixture missing: $source_beam" >&2
+        exit 1
+    }
+    cp "$source_beam" "$BENCH_EBIN/"
+done
 
 # --- per-S boot baselines --------------------------------------------------
 declare -A DBI DBC CBI CBC
@@ -127,10 +142,10 @@ row() {
     fi
 
     run_counters "$d_out" "$DREAM_CLI_BIN" erl +S "$s" -noshell \
-        -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval "$expr" \
+        -pa "$BENCH_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: dream perf run failed"; fail=1; return; }
     run_counters "$c_out" "$ERL" +S "$s" +sbwt none -noshell \
-        -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval "$expr" \
+        -pa "$BENCH_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: otp perf run failed"; fail=1; return; }
 
     local d_i c_i d_c c_c
