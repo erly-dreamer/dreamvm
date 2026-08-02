@@ -32,6 +32,15 @@ full sweep. A comma or space separates multiple names:
 SUBSYSTEM_ROWS=counters_add REPEAT=7 scripts/perf-subsystems.sh
 ```
 
+Pin both the correctness and counter processes when collecting a focused
+host-local comparison. Each scheduler count has an independent CPU set so the
+four-scheduler control can use distinct physical cores:
+
+```console
+CPU_SET_S1=0 CPU_SET_S4=0-3 SUBSYSTEM_ROWS=counters_add \
+  REPEAT=7 scripts/perf-subsystems.sh
+```
+
 The script also accepts per-row size variables such as `SOCK_PKTSIZE`,
 `ETF_ITERS`, and `TIMER_N`. Keep a workload comfortably above the boot floor;
 the report marks rows whose boot share is too large for a useful comparison.

@@ -28,6 +28,7 @@
 #   scripts/perf-subsystems.sh                      # default row set
 #   REPEAT=7 scripts/perf-subsystems.sh
 #   SUBSYSTEM_ROWS=counters_add scripts/perf-subsystems.sh
+#   CPU_SET_S1=0 CPU_SET_S4=0-3 scripts/perf-subsystems.sh
 #   DREAM_CLI_BIN=/path/dreamvm scripts/perf-subsystems.sh
 #   SOCK_COUNT=40 ETF_ITERS=2000 ... (per-row size overrides, see below)
 #
@@ -71,11 +72,16 @@ ETF_ITERS="${ETF_ITERS:-500}"
 TIMER_N="${TIMER_N:-200000}"
 COUNTER_WORKERS="${COUNTER_WORKERS:-4}"
 COUNTER_PER="${COUNTER_PER:-3000000}"
+CPU_SET_S1="${CPU_SET_S1:-}"
+CPU_SET_S4="${CPU_SET_S4:-}"
 
 [[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
 [[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "error: openssl not available (needed for the TLS row cert)" >&2; exit 1; }
+if [[ -n "$CPU_SET_S1$CPU_SET_S4" ]]; then
+    command -v taskset >/dev/null || { echo "error: taskset not available" >&2; exit 1; }
+fi
 
 fail=0
 tmp="$(mktemp -d)"
@@ -120,9 +126,31 @@ openssl req -x509 -newkey rsa:2048 -keyout "$KEY" -out "$CERT" -days 2 -nodes \
     -subj "/CN=localhost" >/dev/null 2>&1 \
     || { echo "error: openssl could not mint the TLS cert" >&2; exit 1; }
 
-run_counters() { # <outfile> -- <cmd...>
-    local out="$1"; shift
-    perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- "$@" >/dev/null 2>&1
+cpu_set() { # <schedulers>
+    local variable="CPU_SET_S$1"
+    printf '%s' "${!variable:-}"
+}
+
+run_vm() { # <schedulers> <cmd...>
+    local s="$1" cpus; shift
+    cpus="$(cpu_set "$s")"
+    if [[ -n "$cpus" ]]; then
+        taskset -c "$cpus" "$@"
+    else
+        "$@"
+    fi
+}
+
+run_counters() { # <outfile> <schedulers> <cmd...>
+    local out="$1" s="$2" cpus; shift 2
+    cpus="$(cpu_set "$s")"
+    if [[ -n "$cpus" ]]; then
+        perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- \
+            taskset -c "$cpus" "$@" >/dev/null 2>&1
+    else
+        perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- \
+            "$@" >/dev/null 2>&1
+    fi
 }
 
 counter() { # <file> <event-prefix>
@@ -139,11 +167,13 @@ counter() { # <file> <event-prefix>
 }
 
 dream_eval() { # <s> <expr>
-    timeout 120 "$DREAM_CLI_BIN" erl +S "$1" -noshell -pz "$SUBSYS_EBIN" -eval "$2"
+    run_vm "$1" timeout 120 "$DREAM_CLI_BIN" erl +S "$1" -noshell \
+        -pz "$SUBSYS_EBIN" -eval "$2"
 }
 
 otp_eval() { # <s> <expr>
-    timeout 120 "$ERL" +S "$1" +sbwt none -noshell -pz "$SUBSYS_EBIN" -eval "$2"
+    run_vm "$1" timeout 120 "$ERL" +S "$1" +sbwt none -noshell \
+        -pz "$SUBSYS_EBIN" -eval "$2"
 }
 
 # --- per-S boot baselines --------------------------------------------------
@@ -151,8 +181,8 @@ declare -A DBI DBC CBI CBC
 S_LEVELS="1 4"
 echo "boot baselines per +S level (subtracted from same-S rows):"
 for s in $S_LEVELS; do
-    run_counters "$tmp/dboot_$s" "$DREAM_CLI_BIN" erl +S "$s" -noshell -eval 'halt(0).'
-    run_counters "$tmp/cboot_$s" "$ERL" +S "$s" +sbwt none -noshell -eval 'halt(0).'
+    run_counters "$tmp/dboot_$s" "$s" "$DREAM_CLI_BIN" erl +S "$s" -noshell -eval 'halt(0).'
+    run_counters "$tmp/cboot_$s" "$s" "$ERL" +S "$s" +sbwt none -noshell -eval 'halt(0).'
     DBI[$s]="$(counter "$tmp/dboot_$s" instructions)"
     DBC[$s]="$(counter "$tmp/dboot_$s" cycles)"
     CBI[$s]="$(counter "$tmp/cboot_$s" instructions)"
@@ -181,10 +211,10 @@ row() {
         return
     fi
 
-    run_counters "$d_out" "$DREAM_CLI_BIN" erl +S "$s" -noshell \
+    run_counters "$d_out" "$s" "$DREAM_CLI_BIN" erl +S "$s" -noshell \
         -pz "$SUBSYS_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: dream perf run failed"; fail=1; return; }
-    run_counters "$c_out" "$ERL" +S "$s" +sbwt none -noshell \
+    run_counters "$c_out" "$s" "$ERL" +S "$s" +sbwt none -noshell \
         -pz "$SUBSYS_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: otp perf run failed"; fail=1; return; }
 
@@ -241,6 +271,7 @@ echo "ratio = (DREAM - DREAM_boot@S) / (CBEAM - CBEAM_boot@S), lower is better."
 echo "Read instruction and cycle ratios together. OTP uses +sbwt none; DREAM uses default parking."
 echo "REPEAT=$REPEAT."
 echo "SUBSYSTEM_ROWS=$SUBSYSTEM_ROWS."
+echo "CPU_SET_S1=${CPU_SET_S1:-unrestricted}; CPU_SET_S4=${CPU_SET_S4:-unrestricted}."
 echo "Networking rows are a bulk stream over one connection (COUNT=50, large packets;"
 echo "COUNT=50 is the retained row definition for comparisons)."
 
