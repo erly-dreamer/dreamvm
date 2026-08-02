@@ -99,7 +99,7 @@ unsafe-arena = ["dreamvm-interp/unsafe-arena"]
 # Compile generated-probe diagnostics that would add native hot-path work.
 # This is intentionally non-default and is enabled only by focused generated
 # executables which assert exact execution-tier selection.
-test-observability = []
+test-observability = ["dreamvm-interp/test-observability"]
 
 # Per ADR 0009 §4: the default build forbids unsafe_code (enforced via
 # `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs).

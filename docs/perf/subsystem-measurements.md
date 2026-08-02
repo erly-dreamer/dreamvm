@@ -78,7 +78,11 @@ lowering, compilation, and warmup work before the script reports counters per
 32-bit field. The result must remain identical, interpreter native counters
 must stay at zero, and every JIT process must prove both a cache insertion and
 native completion. These checks prevent interpreter fallback from being
-reported as JIT work.
+reported as JIT work. The opt-in dispatch counters also require every complete
+field to have one match attempt, helper entry, unique-context projection, and
+cursor commit. Each full walk adds one terminal attempt and rollback, while a
+shared-context fallback fails the measurement. Allocation and re-box evidence
+remains in the focused `stats_alloc` meter rather than these event counters.
 
 Instructions can guide preliminary work while the host has light concurrent
 activity. Treat cycles, branch misses, task clock, and any final conclusion as

@@ -57,7 +57,9 @@ class PerfBitmatchWalkTests(unittest.TestCase):
         result = MODULE.parse_probe_output(
             "mode=jit bytes=16 iterations=3 fields=12 result=123 "
             "warmup_cache_insertions=1 warmup_native_completions=9 "
-            "measurement_native_completions=3\n"
+            "measurement_native_completions=3 match_attempts=15 "
+            "helper_core_entries=15 unique_projections=15 shared_fallbacks=0 "
+            "cursor_commits=12 mismatch_rollbacks=3\n"
         )
         MODULE.validate_probe(result, "jit", 16, 3)
         self.assertEqual(result.fields, 12)
@@ -66,21 +68,48 @@ class PerfBitmatchWalkTests(unittest.TestCase):
         result = MODULE.parse_probe_output(
             "mode=interp bytes=16 iterations=3 fields=12 result=123 "
             "warmup_cache_insertions=0 warmup_native_completions=0 "
-            "measurement_native_completions=1\n"
+            "measurement_native_completions=1 match_attempts=15 "
+            "helper_core_entries=15 unique_projections=15 shared_fallbacks=0 "
+            "cursor_commits=12 mismatch_rollbacks=3\n"
         )
         with self.assertRaisesRegex(MODULE.MeasurementError, "unexpectedly recorded"):
             MODULE.validate_probe(result, "interp", 16, 3)
 
     def test_control_pair_accepts_different_counters_with_same_result(self) -> None:
-        control = MODULE.ProbeResult("jit", 16, 0, 0, 123, 1, 9, 0)
-        workload = MODULE.ProbeResult("jit", 16, 3, 12, 123, 1, 9, 3)
+        control = MODULE.ProbeResult("jit", 16, 0, 0, 123, 1, 9, 0, 0, 0, 0, 0, 0, 0)
+        workload = MODULE.ProbeResult(
+            "jit", 16, 3, 12, 123, 1, 9, 3, 15, 15, 15, 0, 12, 3
+        )
         MODULE.validate_control_pair(control, workload)
 
     def test_control_pair_rejects_a_semantic_result_change(self) -> None:
-        control = MODULE.ProbeResult("jit", 16, 0, 0, 123, 1, 9, 0)
-        workload = MODULE.ProbeResult("jit", 16, 3, 12, 124, 1, 9, 3)
+        control = MODULE.ProbeResult("jit", 16, 0, 0, 123, 1, 9, 0, 0, 0, 0, 0, 0, 0)
+        workload = MODULE.ProbeResult(
+            "jit", 16, 3, 12, 124, 1, 9, 3, 15, 15, 15, 0, 12, 3
+        )
         with self.assertRaisesRegex(MODULE.MeasurementError, "different results"):
             MODULE.validate_control_pair(control, workload)
+
+    def test_probe_output_rejects_event_field_shape_drift(self) -> None:
+        with self.assertRaisesRegex(MODULE.MeasurementError, "fields differ"):
+            MODULE.parse_probe_output(
+                "mode=jit bytes=16 iterations=3 fields=12 result=123 "
+                "warmup_cache_insertions=1 warmup_native_completions=9 "
+                "measurement_native_completions=3 match_attempts=15 "
+                "helper_core_entries=15 unique_projections=15 shared_fallbacks=0 "
+                "cursor_commits=12\n"
+            )
+
+    def test_probe_validation_rejects_event_value_drift(self) -> None:
+        result = MODULE.parse_probe_output(
+            "mode=jit bytes=16 iterations=3 fields=12 result=123 "
+            "warmup_cache_insertions=1 warmup_native_completions=9 "
+            "measurement_native_completions=3 match_attempts=15 "
+            "helper_core_entries=15 unique_projections=14 shared_fallbacks=1 "
+            "cursor_commits=12 mismatch_rollbacks=3\n"
+        )
+        with self.assertRaisesRegex(MODULE.MeasurementError, "event shape differs"):
+            MODULE.validate_probe(result, "jit", 16, 3)
 
     def test_report_normalizes_medians_per_field(self) -> None:
         samples = {
@@ -122,6 +151,7 @@ class PerfBitmatchWalkTests(unittest.TestCase):
         self.assertIn("interp            6.000", report)
         self.assertIn("jit               2.000", report)
         self.assertIn("JIT/interpreter instruction ratio: 0.333333", report)
+        self.assertIn("each walk required N+1 attempts", report)
 
 
 if __name__ == "__main__":

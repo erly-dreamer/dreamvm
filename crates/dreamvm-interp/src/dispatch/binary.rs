@@ -41,6 +41,120 @@ use dreamvm_term::{
 };
 use smallvec::SmallVec;
 
+#[cfg(feature = "test-observability")]
+use std::cell::Cell;
+
+/// Exact caller-thread counters for one focused `bs_match` measurement.
+///
+/// This surface exists only with `test-observability`. Normal builds compile
+/// out both the storage and every recording call on the binary-match hot path.
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BsMatchObservability {
+    /// Interpreter or native-shim `bs_match` dispatch entries.
+    pub match_attempts: u64,
+    /// Entries into the shared command-semantics helper.
+    pub helper_core_entries: u64,
+    /// Attempts that projected a uniquely owned context for in-place work.
+    pub unique_projections: u64,
+    /// Attempts that cloned a shared context before running the helper.
+    pub shared_fallbacks: u64,
+    /// Successful helpers whose advanced cursor became observable.
+    pub cursor_commits: u64,
+    /// Mismatching helpers that restored the saved cursor.
+    pub mismatch_rollbacks: u64,
+}
+
+/// One focused binary-match event recorded by interpreter or JIT dispatch.
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BsMatchObservabilityEvent {
+    /// A `bs_match` handler or native shim was entered.
+    MatchAttempt,
+    /// The shared command helper was entered.
+    HelperCoreEntry,
+    /// A unique context was projected for in-place mutation.
+    UniqueProjection,
+    /// A shared context required the clone-and-commit fallback.
+    SharedFallback,
+    /// A successful command list committed its advanced cursor.
+    CursorCommit,
+    /// A command mismatch restored the saved cursor.
+    MismatchRollback,
+}
+
+#[cfg(feature = "test-observability")]
+struct BsMatchObservabilityCells {
+    match_attempts: Cell<u64>,
+    helper_core_entries: Cell<u64>,
+    unique_projections: Cell<u64>,
+    shared_fallbacks: Cell<u64>,
+    cursor_commits: Cell<u64>,
+    mismatch_rollbacks: Cell<u64>,
+}
+
+#[cfg(feature = "test-observability")]
+thread_local! {
+    static BS_MATCH_OBSERVABILITY: BsMatchObservabilityCells =
+        const { BsMatchObservabilityCells {
+            match_attempts: Cell::new(0),
+            helper_core_entries: Cell::new(0),
+            unique_projections: Cell::new(0),
+            shared_fallbacks: Cell::new(0),
+            cursor_commits: Cell::new(0),
+            mismatch_rollbacks: Cell::new(0),
+        } };
+}
+
+/// Record one caller-thread event for the focused binary-match probe.
+///
+/// The JIT shim calls this same surface so interpreter and native execution
+/// use one event vocabulary. It is absent when `test-observability` is off.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+#[inline]
+pub fn record_bs_match_observability(event: BsMatchObservabilityEvent) {
+    BS_MATCH_OBSERVABILITY.with(|counters| {
+        let counter = match event {
+            BsMatchObservabilityEvent::MatchAttempt => &counters.match_attempts,
+            BsMatchObservabilityEvent::HelperCoreEntry => &counters.helper_core_entries,
+            BsMatchObservabilityEvent::UniqueProjection => &counters.unique_projections,
+            BsMatchObservabilityEvent::SharedFallback => &counters.shared_fallbacks,
+            BsMatchObservabilityEvent::CursorCommit => &counters.cursor_commits,
+            BsMatchObservabilityEvent::MismatchRollback => &counters.mismatch_rollbacks,
+        };
+        counter.set(counter.get().wrapping_add(1));
+    });
+}
+
+/// Read the focused binary-match counters for the calling thread.
+#[cfg(feature = "test-observability")]
+#[inline]
+pub fn bs_match_observability_snapshot() -> BsMatchObservability {
+    BS_MATCH_OBSERVABILITY.with(|counters| BsMatchObservability {
+        match_attempts: counters.match_attempts.get(),
+        helper_core_entries: counters.helper_core_entries.get(),
+        unique_projections: counters.unique_projections.get(),
+        shared_fallbacks: counters.shared_fallbacks.get(),
+        cursor_commits: counters.cursor_commits.get(),
+        mismatch_rollbacks: counters.mismatch_rollbacks.get(),
+    })
+}
+
+/// Reset the focused binary-match counters for the calling thread.
+#[cfg(feature = "test-observability")]
+#[inline]
+pub fn reset_bs_match_observability() {
+    BS_MATCH_OBSERVABILITY.with(|counters| {
+        counters.match_attempts.set(0);
+        counters.helper_core_entries.set(0);
+        counters.unique_projections.set(0);
+        counters.shared_fallbacks.set(0);
+        counters.cursor_commits.set(0);
+        counters.mismatch_rollbacks.set(0);
+    });
+}
+
 /// Deferred `bs_match` register writes, applied only on full match success.
 ///
 /// A single match rarely binds more than a handful of fields (a `<<F:32,
@@ -199,6 +313,9 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
     ctx: &Operand,
     commands: &[BsMatchCommand],
 ) -> Result<(), InterpError> {
+    #[cfg(feature = "test-observability")]
+    record_bs_match_observability(BsMatchObservabilityEvent::MatchAttempt);
+
     let ctx_reg = ctx_register(ctx)?;
 
     // Fast path: advance a uniquely-owned context in place (no clone / re-box).
@@ -216,7 +333,11 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
     // advanced context + extracted values back only on full success.
     let value = eval_operand(ctx, process)?;
     let mut working = match value.as_match_context() {
-        Some(c) => c.clone(),
+        Some(c) => {
+            #[cfg(feature = "test-observability")]
+            record_bs_match_observability(BsMatchObservabilityEvent::SharedFallback);
+            c.clone()
+        }
         None => {
             // The ctx register did not hold a match context. The compiler
             // always pairs bs_match with a preceding bs_start_match, so this
@@ -228,17 +349,10 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
         }
     };
 
-    // Pending register writes; applied only on full success.
-    let mut writes = MatchWrites::new();
-
-    for cmd in commands {
-        match run_command(&mut working, cmd, &mut writes)? {
-            CommandOutcome::Continue => {}
-            CommandOutcome::Fail => {
-                return branch_fail(process, module, fail);
-            }
-        }
-    }
+    let writes = match run_bs_match_commands(&mut working, commands)? {
+        Some(writes) => writes,
+        None => return branch_fail(process, module, fail),
+    };
 
     // Commit: advanced context back to its register, then extracted values.
     store_register(ctx_reg, Term::match_context(working), process)?;
@@ -290,6 +404,8 @@ fn run_match_in_place<P: SchedulingPolicy>(
             Some(c) => c,
             None => return Ok(InPlaceOutcome::NotApplicable),
         };
+        #[cfg(feature = "test-observability")]
+        record_bs_match_observability(BsMatchObservabilityEvent::UniqueProjection);
         match run_bs_match_commands(mctx, commands)? {
             Some(writes) => writes,
             None => return Ok(InPlaceOutcome::Failed),
@@ -339,6 +455,9 @@ pub fn run_bs_match_commands(
     ctx: &mut BinaryMatchContext,
     commands: &[BsMatchCommand],
 ) -> Result<Option<MatchWrites>, InterpError> {
+    #[cfg(feature = "test-observability")]
+    record_bs_match_observability(BsMatchObservabilityEvent::HelperCoreEntry);
+
     let saved_pos = ctx.bit_pos();
     let mut writes = MatchWrites::new();
     for cmd in commands {
@@ -349,10 +468,14 @@ pub fn run_bs_match_commands(
                 // never moved. Nothing is committed.
                 ctx.set_bit_pos(saved_pos)
                     .expect("saved cursor position came from this context");
+                #[cfg(feature = "test-observability")]
+                record_bs_match_observability(BsMatchObservabilityEvent::MismatchRollback);
                 return Ok(None);
             }
         }
     }
+    #[cfg(feature = "test-observability")]
+    record_bs_match_observability(BsMatchObservabilityEvent::CursorCommit);
     Ok(Some(writes))
 }
 
@@ -1737,5 +1860,59 @@ fn raise_or_branch<P: SchedulingPolicy>(
     } else {
         process.ip = resolve_label(module, fail)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "test-observability"))]
+mod observability_tests {
+    use std::sync::Arc;
+
+    use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
+    use dreamvm_term::BinaryMatchContext;
+
+    use super::{
+        BsMatchObservability, BsMatchObservabilityEvent, bs_match_observability_snapshot,
+        record_bs_match_observability, reset_bs_match_observability, run_bs_match_commands,
+    };
+
+    #[test]
+    fn one_field_records_one_commit_then_one_rollback() {
+        reset_bs_match_observability();
+        let mut context = BinaryMatchContext::from_bytes(Arc::from([0_u8, 0, 0, 7]));
+        let commands = [BsMatchCommand::Integer {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: 32,
+            unit: 1,
+            dst: Register::X(0),
+        }];
+
+        for expected_match in [true, false] {
+            record_bs_match_observability(BsMatchObservabilityEvent::MatchAttempt);
+            record_bs_match_observability(BsMatchObservabilityEvent::UniqueProjection);
+            assert_eq!(
+                run_bs_match_commands(&mut context, &commands)
+                    .expect("command core must stay infallible")
+                    .is_some(),
+                expected_match,
+            );
+        }
+
+        assert_eq!(
+            bs_match_observability_snapshot(),
+            BsMatchObservability {
+                match_attempts: 2,
+                helper_core_entries: 2,
+                unique_projections: 2,
+                shared_fallbacks: 0,
+                cursor_commits: 1,
+                mismatch_rollbacks: 1,
+            }
+        );
+        reset_bs_match_observability();
+        assert_eq!(
+            bs_match_observability_snapshot(),
+            BsMatchObservability::default()
+        );
     }
 }

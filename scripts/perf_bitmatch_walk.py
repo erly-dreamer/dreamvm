@@ -48,6 +48,12 @@ class ProbeResult:
     warmup_cache_insertions: int
     warmup_native_completions: int
     measurement_native_completions: int
+    match_attempts: int
+    helper_core_entries: int
+    unique_projections: int
+    shared_fallbacks: int
+    cursor_commits: int
+    mismatch_rollbacks: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -185,6 +191,12 @@ def parse_probe_output(text: str) -> ProbeResult:
         "warmup_cache_insertions",
         "warmup_native_completions",
         "measurement_native_completions",
+        "match_attempts",
+        "helper_core_entries",
+        "unique_projections",
+        "shared_fallbacks",
+        "cursor_commits",
+        "mismatch_rollbacks",
     }
     if set(values) != expected:
         raise MeasurementError(
@@ -212,6 +224,31 @@ def validate_probe(result: ProbeResult, mode: str, bytes: int, iterations: int) 
     if result.fields != expected_fields:
         raise MeasurementError(
             f"probe field count {result.fields} does not match {expected_fields}"
+        )
+    expected_attempts = expected_fields + iterations
+    expected_events = {
+        "match_attempts": expected_attempts,
+        "helper_core_entries": expected_attempts,
+        "unique_projections": expected_attempts,
+        "shared_fallbacks": 0,
+        "cursor_commits": expected_fields,
+        "mismatch_rollbacks": iterations,
+    }
+    actual_events = {
+        key: getattr(result, key)
+        for key in (
+            "match_attempts",
+            "helper_core_entries",
+            "unique_projections",
+            "shared_fallbacks",
+            "cursor_commits",
+            "mismatch_rollbacks",
+        )
+    }
+    if actual_events != expected_events:
+        raise MeasurementError(
+            f"probe binary-match event shape differs: "
+            f"expected={expected_events} actual={actual_events}"
         )
     if mode == "jit":
         if result.warmup_cache_insertions <= 0 or result.warmup_native_completions <= 0:
@@ -363,6 +400,8 @@ def render(samples: dict[str, list[dict[str, float]]], fields: int, repeat: int)
             f"{per_field['jit']['cycles'] / per_field['interp']['cycles']:.6f}",
             "tier evidence: interp native counters stayed zero; JIT cache insertion and "
             "native completion were required in every process",
+            "binary-match evidence: each walk required N+1 attempts, helper entries, "
+            "and unique projections, with N commits, one rollback, and zero shared fallback",
             "classification: instructions are preliminary under light concurrency; cycles, "
             "branch misses, task clock, and final claims require a quiet host",
         ]

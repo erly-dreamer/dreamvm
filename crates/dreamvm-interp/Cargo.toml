@@ -16,6 +16,9 @@ unsafe-arena = [
 # depends on this crate and implements the hook; the top-level runtime registers
 # it without introducing a dependency cycle. Default builds omit the seam.
 unsafe-jit = []
+# Compile focused binary-match dispatch counters. The normal interpreter and
+# shipped JIT omit both the counters and their hot-path recording calls.
+test-observability = []
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

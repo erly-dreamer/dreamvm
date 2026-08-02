@@ -148,6 +148,33 @@ mod enabled {
         value
     }
 
+    fn validate_walk_events(
+        events: dreamvm_interp::BsMatchObservability,
+        fields: usize,
+        iterations: usize,
+    ) -> Result<(), String> {
+        let fields = u64::try_from(fields).map_err(|_| "field count exceeds u64".to_owned())?;
+        let iterations =
+            u64::try_from(iterations).map_err(|_| "iteration count exceeds u64".to_owned())?;
+        let attempts = fields
+            .checked_add(iterations)
+            .ok_or_else(|| "expected match-attempt count overflowed u64".to_owned())?;
+        let expected = dreamvm_interp::BsMatchObservability {
+            match_attempts: attempts,
+            helper_core_entries: attempts,
+            unique_projections: attempts,
+            shared_fallbacks: 0,
+            cursor_commits: fields,
+            mismatch_rollbacks: iterations,
+        };
+        if events != expected {
+            return Err(format!(
+                "bit-match event shape changed: expected {expected:?}, got {events:?}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), String> {
         let options = Options::parse()?;
         let atoms = AtomTable::default();
@@ -195,6 +222,8 @@ mod enabled {
             }
         }
 
+        dreamvm_interp::reset_bs_match_observability();
+
         let input_bytes = seed_bytes(options.bytes);
         let expected = expected_sum(&input_bytes);
         let input = Term::binary(input_bytes);
@@ -225,8 +254,10 @@ mod enabled {
             .checked_div(4)
             .and_then(|per_iteration| per_iteration.checked_mul(options.iterations))
             .ok_or_else(|| "field count overflowed usize".to_owned())?;
+        let match_events = dreamvm_interp::bs_match_observability_snapshot();
+        validate_walk_events(match_events, fields, options.iterations)?;
         println!(
-            "mode={} bytes={} iterations={} fields={} result={} warmup_cache_insertions={} warmup_native_completions={} measurement_native_completions={}",
+            "mode={} bytes={} iterations={} fields={} result={} warmup_cache_insertions={} warmup_native_completions={} measurement_native_completions={} match_attempts={} helper_core_entries={} unique_projections={} shared_fallbacks={} cursor_commits={} mismatch_rollbacks={}",
             options.mode.name(),
             options.bytes,
             options.iterations,
@@ -235,6 +266,12 @@ mod enabled {
             warmup_cache_insertions,
             warmup_native_completions,
             measurement_native_completions,
+            match_events.match_attempts,
+            match_events.helper_core_entries,
+            match_events.unique_projections,
+            match_events.shared_fallbacks,
+            match_events.cursor_commits,
+            match_events.mismatch_rollbacks,
         );
         Ok(())
     }

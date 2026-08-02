@@ -2275,6 +2275,11 @@ mod shims_impl {
         cmds_ptr: u64,
         cmds_len: u64,
     ) -> u64 {
+        #[cfg(feature = "test-observability")]
+        dreamvm_interp::record_bs_match_observability(
+            dreamvm_interp::BsMatchObservabilityEvent::MatchAttempt,
+        );
+
         // SAFETY: cmds_ptr/cmds_len describe the pinned command slice produced by
         // `State::pin_bs_commands`, kept alive for the compiled code's lifetime.
         let commands: &[BsMatchCommand] = unsafe {
@@ -2287,9 +2292,13 @@ mod shims_impl {
         let in_place = {
             // SAFETY: frame is valid; the borrow does not escape this block.
             match unsafe { reg_slot_mut(frame, ctx_enc) } {
-                Some(slot) => slot
-                    .match_context_mut_unique()
-                    .map(|mctx| dreamvm_interp::run_bs_match_commands(mctx, commands)),
+                Some(slot) => slot.match_context_mut_unique().map(|mctx| {
+                    #[cfg(feature = "test-observability")]
+                    dreamvm_interp::record_bs_match_observability(
+                        dreamvm_interp::BsMatchObservabilityEvent::UniqueProjection,
+                    );
+                    dreamvm_interp::run_bs_match_commands(mctx, commands)
+                }),
                 None => None,
             }
         };
@@ -2315,7 +2324,13 @@ mod shims_impl {
         // SAFETY: frame is valid.
         let value = unsafe { decode_operand(frame, ctx_enc) };
         let mut working = match value.as_match_context() {
-            Some(c) => c.clone(),
+            Some(c) => {
+                #[cfg(feature = "test-observability")]
+                dreamvm_interp::record_bs_match_observability(
+                    dreamvm_interp::BsMatchObservabilityEvent::SharedFallback,
+                );
+                c.clone()
+            }
             None => {
                 // SAFETY: frame is valid.
                 unsafe { (*frame).status = JITFRAME_DEOPT };
@@ -3361,6 +3376,13 @@ fn helper_address(helper: dreamvm_native_code::NativeHelper) -> usize {
 mod tests {
     use std::ptr;
 
+    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+    use std::sync::Arc;
+
+    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+    use dreamvm_ir::{BsFieldFlags, BsMatchCommand, Register};
+    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+    use dreamvm_term::BinaryMatchContext;
     use dreamvm_term::{Term, fixnum::FIXNUM_MAX};
 
     use crate::frame::{
@@ -3368,6 +3390,8 @@ mod tests {
         JitFrame, X_REG_COUNT,
     };
 
+    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+    use super::shim_bs_match;
     use super::{
         runtime_helper_bindings, shim_bif1, shim_bs_get_binary2, shim_filter_rem_ne_zero,
         shim_process_exit_wait_timeout, shim_store_bool, shim_store_int,
@@ -3417,6 +3441,51 @@ mod tests {
             status: JITFRAME_OK,
             exception_ptr: ptr::null_mut(),
         }
+    }
+
+    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+    #[test]
+    fn bs_match_counter_marks_the_shared_context_fallback() {
+        dreamvm_interp::reset_bs_match_observability();
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::match_context(BinaryMatchContext::from_bytes(Arc::from([0_u8, 0, 0, 7])));
+        let sibling = x[0].clone();
+        let commands = [BsMatchCommand::Integer {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: 32,
+            unit: 1,
+            dst: Register::X(1),
+        }];
+        let mut frame = frame_for(&mut x);
+
+        assert_eq!(
+            shim_bs_match(
+                &mut frame,
+                0,
+                0,
+                commands.as_ptr().expose_provenance() as u64,
+                commands.len() as u64,
+            ),
+            0
+        );
+        assert_eq!(
+            dreamvm_interp::bs_match_observability_snapshot(),
+            dreamvm_interp::BsMatchObservability {
+                match_attempts: 1,
+                helper_core_entries: 1,
+                unique_projections: 0,
+                shared_fallbacks: 1,
+                cursor_commits: 1,
+                mismatch_rollbacks: 0,
+            }
+        );
+        assert_eq!(
+            sibling.as_match_context().unwrap().bit_pos(),
+            0,
+            "fallback must not mutate the shared sibling"
+        );
+        assert_eq!(x[1], Term::int(7));
     }
 
     /// `shim_store_bool` caches immediate `true` and `false` atoms in

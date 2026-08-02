@@ -137,6 +137,12 @@ use dispatch_trace::{
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use dispatch::binary::{
+    BsMatchObservability, BsMatchObservabilityEvent, bs_match_observability_snapshot,
+    record_bs_match_observability, reset_bs_match_observability,
+};
 /// The shared `bs_match` command core (interpreter in-place path + the JIT
 /// `shim_bs_match`). See [`dispatch::binary::run_bs_match_commands`].
 pub use dispatch::binary::{MatchWrites as BsMatchWrites, run_bs_match_commands};
