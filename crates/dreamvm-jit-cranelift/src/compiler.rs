@@ -13739,7 +13739,9 @@ fn plan_native_targets(
     if policy.force_inline_only {
         return Ok(HashSet::new());
     }
-    let mut counts: HashMap<u32, usize> = HashMap::new();
+    // The first rejected repeated callee becomes the source entry's typed
+    // rejection provenance, so visit candidates in canonical label order.
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
     for instr in slice {
         if let Instruction::Call { label, .. } = instr {
             *counts.entry(label.0).or_insert(0) += 1;
@@ -20345,13 +20347,31 @@ mod tests {
     struct DeterminismProduct {
         object: Vec<u8>,
         manifest: Vec<u8>,
+        rejections: Vec<u8>,
     }
 
     fn read_determinism_product(directory: &Path) -> DeterminismProduct {
         DeterminismProduct {
             object: std::fs::read(directory.join("module.o")).expect("child object"),
             manifest: std::fs::read(directory.join("module.manifest")).expect("child manifest"),
+            rejections: std::fs::read(directory.join("module.rejections"))
+                .expect("child rejection provenance"),
         }
+    }
+
+    fn rejection_provenance_snapshot(plan: &ArtifactModulePlan) -> Vec<u8> {
+        let mut snapshot = String::new();
+        for (entry_label, rejection) in &plan.rejection_provenance {
+            snapshot.push_str(&format!(
+                "{entry_label}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}\n",
+                rejection.phase(),
+                rejection.reason(),
+                rejection.detail(),
+                rejection.source(),
+                rejection.dependency_entry_label(),
+            ));
+        }
+        snapshot.into_bytes()
     }
 
     fn run_determinism_child(
@@ -20459,6 +20479,8 @@ mod tests {
         runtime.runtime_profile = runtime_profile;
         let key = static_artifact_key(module.metadata.source_identity, runtime)
             .expect("real fixture must admit a production key");
+        let plan = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("real fixture must produce a static plan");
         let product = emit_static_module_artifact(&module, &key, &bif_table)
             .expect("production emission")
             .expect("fixture must contain admitted definitions");
@@ -20475,6 +20497,11 @@ mod tests {
             product.manifest().canonical_bytes(),
         )
         .expect("child manifest output");
+        std::fs::write(
+            output.join("module.rejections"),
+            rejection_provenance_snapshot(&plan),
+        )
+        .expect("child rejection provenance output");
     }
 
     #[test]
@@ -20560,6 +20587,53 @@ mod tests {
         assert_ne!(
             first.manifest, changed_key.manifest,
             "the exact persistent key must affect the canonical manifest"
+        );
+    }
+
+    #[test]
+    fn otp_rejection_provenance_is_canonical_across_processes() {
+        let temp = tempfile::tempdir().expect("rejection determinism temp directory");
+        let first_root = temp.path().join("first");
+        let second_root = temp.path().join("second");
+        std::fs::create_dir_all(&first_root).expect("first fixture root");
+        std::fs::create_dir_all(&second_root).expect("second fixture root");
+        let first_fixture = first_root.join("maps.beam");
+        let second_fixture = second_root.join("renamed-maps.bin");
+        let fixture_bytes = dreamvm_test_fixtures::fixture_bytes("otp/maps");
+        std::fs::write(&first_fixture, fixture_bytes).expect("first fixture copy");
+        std::fs::write(&second_fixture, fixture_bytes).expect("second fixture copy");
+
+        let first = run_determinism_child(
+            &first_fixture,
+            &first_root.join("output"),
+            &first_root,
+            false,
+            0,
+            0,
+            false,
+            "rejection-determinism",
+        );
+        let second = run_determinism_child(
+            &second_fixture,
+            &second_root.join("output"),
+            &second_root,
+            false,
+            4096,
+            4096,
+            true,
+            "rejection-determinism",
+        );
+
+        assert_eq!(
+            first.rejections, second.rejections,
+            "fresh-process hash seeds and compiler state must not change typed rejection provenance"
+        );
+        let snapshot = String::from_utf8(first.rejections).expect("ASCII rejection snapshot");
+        let maps_filtermap_rejection = snapshot.lines().find(|line| line.starts_with("95\t"));
+        assert_eq!(
+            maps_filtermap_rejection,
+            Some("95\tAdmission\tUnsupportedOpcode\t\"CallFun2\"\tNone\tNone"),
+            "the real maps corpus case must select the rejection from the lowest-label repeated callee"
         );
     }
 
