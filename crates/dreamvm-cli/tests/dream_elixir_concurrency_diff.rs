@@ -101,6 +101,16 @@ struct Run {
     timed_out: bool,
 }
 
+/// Wall-clock ceiling for the DREAM leg of the concurrency battery.
+///
+/// Measured across nine preflight runs: 71, 71, 75, 77, 80, 91, 95, 95s, and
+/// 123s on a loaded host. The 120s it replaces sat barely above the observed
+/// spread, so a busy afternoon decided the outcome.
+///
+/// Sized like its siblings: the ceiling fails a hung `dreamvm elixir`, and
+/// against a ~80s baseline five minutes is hung.
+const DREAM_CONCURRENCY_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     let start = Instant::now();
     let mut child = cmd
@@ -310,8 +320,7 @@ B.t("tsup.start_child", fn ->
 end)
 B.t("tsup.children_count", fn ->
   for _ <- 1..3, do: Task.Supervisor.start_child(tsup, fn -> Process.sleep(100) end)
-  Process.sleep(10)
-  length(Task.Supervisor.children(tsup)) >= 3
+  B.until(fn -> length(Task.Supervisor.children(tsup)) >= 3 end)
 end)
 B.t("tsup.async_nolink_ok", fn ->
   task = Task.Supervisor.async_nolink(tsup, fn -> :result end)
@@ -339,8 +348,7 @@ B.t("tsup.temporary_default", fn ->
   {:ok, pid} = Task.Supervisor.start_child(tsup, fn -> exit(:crashed) end)
   ref = Process.monitor(pid)
   receive do {:DOWN, ^ref, _, _, _} -> :ok after 500 -> :timeout end
-  Process.sleep(30)
-  length(Task.Supervisor.children(tsup)) <= before
+  B.until(fn -> length(Task.Supervisor.children(tsup)) <= before end)
 end)
 B.t("tsup.terminate_child", fn ->
   {:ok, pid} = Task.Supervisor.start_child(tsup, fn -> Process.sleep(1000) end)
@@ -380,8 +388,7 @@ B.t("gs.init_ignore", fn -> GenServer.start(GS, :ignore_me) end)
 B.t("gs.init_stop", fn -> GenServer.start(GS, {:stop_me, :nope}) end)
 B.t("gs.init_continue", fn ->
   {:ok, pid} = GenServer.start_link(GS, {:cont, %{}})
-  Process.sleep(20)
-  GenServer.call(pid, :get)
+  B.until(fn -> m = GenServer.call(pid, :get); m[:continued] && m end)
 end)
 B.t("gs.call_get", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{a: 1})
@@ -390,14 +397,12 @@ end)
 B.t("gs.cast_put", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
   GenServer.cast(pid, {:put, :x, 9})
-  Process.sleep(10)
-  GenServer.call(pid, :get)
+  B.until(fn -> m = GenServer.call(pid, :get); m[:x] && m end)
 end)
 B.t("gs.info_tick", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
   send(pid, :tick)
-  Process.sleep(10)
-  GenServer.call(pid, :get)
+  B.until(fn -> m = GenServer.call(pid, :get); m[:ticked] && m end)
 end)
 B.t("gs.async_reply", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
@@ -410,8 +415,7 @@ end)
 B.t("gs.reply_continue", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
   GenServer.call(pid, {:reply_cont, :rv})
-  Process.sleep(10)
-  GenServer.call(pid, :get)
+  B.until(fn -> m = GenServer.call(pid, :get); m[:call_continued] && m end)
 end)
 B.t("gs.reply_hibernate", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
@@ -430,7 +434,7 @@ B.t("gs.call_timeout", fn ->
 end)
 B.t("gs.call_noproc", fn ->
   pid = spawn(fn -> :ok end)
-  Process.sleep(10)
+  B.until(fn -> not Process.alive?(pid) end)
   try do
     GenServer.call(pid, :get)
   catch
@@ -520,9 +524,8 @@ B.t("sup.permanent_restart_normal", fn ->
   {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
   p1 = Process.whereis(:pw)
   GenServer.cast(:pw, :normal_stop)
-  Process.sleep(50)
-  p2 = Process.whereis(:pw)
-  restarted = is_pid(p2) and p2 != p1
+  p2 = B.until(fn -> case Process.whereis(:pw) do p when is_pid(p) and p != p1 -> p; _ -> nil end end)
+  restarted = is_pid(p2)
   Supervisor.stop(sup)
   restarted
 end)
@@ -540,9 +543,8 @@ B.t("sup.transient_abnormal_restart", fn ->
   {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
   p1 = Process.whereis(:tw2)
   GenServer.cast(:tw2, :crash)
-  Process.sleep(50)
-  p2 = Process.whereis(:tw2)
-  r = is_pid(p2) and p2 != p1
+  p2 = B.until(fn -> case Process.whereis(:tw2) do p when is_pid(p) and p != p1 -> p; _ -> nil end end)
+  r = is_pid(p2)
   Supervisor.stop(sup)
   r
 end)
@@ -690,7 +692,7 @@ B.t("dyn.crash_restart", fn ->
   spec = %{id: DW, start: {DW, :start_link, [%{}]}, restart: :permanent}
   {:ok, pid} = DynamicSupervisor.start_child(sup, spec)
   GenServer.cast(pid, :crash)
-  Process.sleep(50)
+  B.until(fn -> DynamicSupervisor.count_children(sup).active >= 1 end)
   cc = DynamicSupervisor.count_children(sup)
   DynamicSupervisor.stop(sup)
   cc.active
@@ -715,7 +717,7 @@ B.t("agent.cast", fn ->
   {:ok, a} = Agent.start_link(fn -> [] end)
   Agent.cast(a, fn s -> [1 | s] end)
   Agent.cast(a, fn s -> [2 | s] end)
-  Process.sleep(20)
+  B.until(fn -> length(Agent.get(a, & &1)) == 2 end)
   r = Agent.get(a, & &1)
   Agent.stop(a)
   r
@@ -783,7 +785,7 @@ fn elixir_concurrency_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(120));
+    let actual = run_bounded(dream, DREAM_CONCURRENCY_TIMEOUT);
 
     assert!(
         !actual.timed_out,
