@@ -2568,6 +2568,9 @@ fn malformed_dream_toml_is_a_usage_error() {
 // `crashdump` subcommand (v0.5 Z2)
 // ---------------------------------------------------------------------------
 
+const PINNED_OTP_MINIMAL_DUMP: &[u8] =
+    include_bytes!("../../../../erly/crates/erly-crashdump/tests/fixtures/minimal.dump");
+
 /// Write a real CBOR crashdump (via the shared `dreamvm-logging` writer) to a
 /// fresh temp file and return its path. Using the production writer keeps the
 /// CLI test honest end-to-end: it reads exactly what the VM would write.
@@ -2606,6 +2609,34 @@ fn crashdump_reads_real_cbor_and_prints_json() {
         .stdout(predicate::str::contains("DREAMVM_CRASHDUMP"))
         .stdout(predicate::str::contains("Received SIGUSR1"))
         .stdout(predicate::str::contains("acceptance_counter"));
+}
+
+#[test]
+fn crashdump_reads_real_otp_text_and_preserves_quoted_atom_names() {
+    let source = std::str::from_utf8(PINNED_OTP_MINIMAL_DUMP).expect("UTF-8 OTP fixture");
+    assert!(
+        source.contains("\n'X'\n"),
+        "fixture must carry a quoted atom"
+    );
+    assert!(
+        source.contains("\n'\\\\'\n"),
+        "fixture must carry an escaped-backslash atom"
+    );
+    let path = support::tempfile("cli-otp-crashdump", ".dump", PINNED_OTP_MINIMAL_DUMP);
+
+    let assertion = dreamvm_cli()
+        .args(["crashdump", path.to_str().unwrap()])
+        .assert()
+        .success();
+    let json: serde_json::Value =
+        serde_json::from_slice(&assertion.get_output().stdout).expect("CLI JSON output");
+    let atoms = json["atoms"]["atoms"]
+        .as_array()
+        .expect("serialized OTP atom table");
+    assert!(atoms.iter().any(|atom| atom == "X"));
+    assert!(atoms.iter().any(|atom| atom == "\\"));
+    assert!(!atoms.iter().any(|atom| atom == "X'"));
+    assert!(!atoms.iter().any(|atom| atom == "\\\\'"));
 }
 
 #[test]

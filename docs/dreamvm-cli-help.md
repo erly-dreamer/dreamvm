@@ -21,7 +21,7 @@ the complete options accepted by one command.
 | Inspect a BEAM file | `dreamvm inspect` |
 | Probe another node | `dreamvm cluster` |
 | Check a local installation | `dreamvm doctor` |
-| Read a DREAM crashdump | `dreamvm crashdump` |
+| Read a DREAM or OTP crashdump | `dreamvm crashdump` |
 | Check native Rust code | `dreamvm lint` |
 
 ## Create a project
@@ -390,9 +390,11 @@ $ dreamvm crashdump erl_crash.dump | jq '.header.slogan'
 This command reads DREAM's CBOR crashdump format or an OTP
 `erl_crash.dump` text file and prints JSON. OTP text keeps the
 `erly-crashdump` section model, so fields such as the slogan live below
-`.header`; DREAM CBOR keeps DREAM's own schema. See [Operator
-observability](operator-observability.md) for dump configuration and
-diagnostic workflows.
+`.header`; DREAM CBOR keeps DREAM's own schema. Atom-table values in the JSON
+are the decoded identities: OTP's display quotes and escapes are removed, so
+an atom written as `'X'` appears as `"X"`, not `"X'"`. See [Operator
+observability](operator-observability.md) for dump configuration and diagnostic
+workflows.
 
 ### Check native Rust code
 

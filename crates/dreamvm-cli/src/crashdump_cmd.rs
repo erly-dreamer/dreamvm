@@ -4,7 +4,8 @@
 //! The CBOR model, writer, reader, and JSON render live in `dreamvm-logging`.
 //! OTP text parsing uses `erly-crashdump` directly so each format retains its
 //! native typed projection. [`run`] keeps diagnostics on stderr and writes only
-//! the rendered dump to stdout.
+//! the rendered dump to stdout. Atom-table JSON carries decoded atom identity,
+//! without OTP's display quotes or escapes.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -80,6 +81,9 @@ fn render_otp_text_dump(bytes: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    const PINNED_OTP_MINIMAL_DUMP: &[u8] =
+        include_bytes!("../../../../erly/crates/erly-crashdump/tests/fixtures/minimal.dump");
+
     const OTP_TEXT_DUMP: &[u8] = b"=erl_crash_dump:0.5\n\
 Mon Jan  1 00:00:00 2025\n\
 Slogan: test crash\n\
@@ -111,5 +115,29 @@ crash\n\
         assert_eq!(json["header"]["slogan"], "test crash");
         assert_eq!(json["header"]["atom_count"], 5);
         assert_eq!(json["atoms"]["atoms"][1], "erlang");
+    }
+
+    #[test]
+    fn real_otp_text_dump_json_preserves_quoted_atom_identity() {
+        let source = std::str::from_utf8(PINNED_OTP_MINIMAL_DUMP).expect("UTF-8 OTP fixture");
+        assert!(
+            source.contains("\n'X'\n"),
+            "fixture must carry a quoted atom"
+        );
+        assert!(
+            source.contains("\n'\\\\'\n"),
+            "fixture must carry an escaped-backslash atom"
+        );
+
+        let rendered = render_otp_text_dump(PINNED_OTP_MINIMAL_DUMP)
+            .expect("pinned OTP minimal.dump should render");
+        let json: serde_json::Value = serde_json::from_str(&rendered).expect("JSON output");
+        let atoms = json["atoms"]["atoms"]
+            .as_array()
+            .expect("serialized OTP atom table");
+        assert!(atoms.iter().any(|atom| atom == "X"));
+        assert!(atoms.iter().any(|atom| atom == "\\"));
+        assert!(!atoms.iter().any(|atom| atom == "X'"));
+        assert!(!atoms.iter().any(|atom| atom == "\\\\'"));
     }
 }

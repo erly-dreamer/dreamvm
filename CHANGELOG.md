@@ -93,6 +93,9 @@ reset, distribution, exits, and scheduler migration now share that model.
 Atom-table inventories and crashdumps now follow each VM's own atom admission
 order. A co-resident VM that interned the same canonical atom earlier can no
 longer reorder another VM's diagnostics.
+The `dreamvm crashdump` OTP-text path now decodes quoted atom rows before
+rendering JSON. Quote delimiters and escaped backslashes from real
+`erl_crash.dump` files no longer become part of the reported atom identity.
 
 `erlang:system_flag(dirty_cpu_schedulers_online, N)` now validates OTP's
 positive configured bounds, returns the previous per-VM count, and updates

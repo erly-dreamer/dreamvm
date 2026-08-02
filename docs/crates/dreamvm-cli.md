@@ -69,6 +69,12 @@ without becoming eligible for an overlay. The boundary is described in the
 | `build` | Assemble selected Rust and BEAM projects into an application-specific executable. |
 | `lint` | Scan native Rust source for DREAM-specific mistakes. |
 
+The `crashdump` OTP-text path preserves atom identity rather than the source
+display token. For example, `'X'` and `'\\'` in `erl_crash.dump` become
+JSON strings `"X"` and `"\\"`; quote delimiters and escapes do not leak into
+operator output. Binary acceptance uses erly's pinned real OTP `minimal.dump`
+fixture to keep that contract aligned with the format parser.
+
 Do not duplicate every flag here. `dreamvm <command> --help` defines the live
 surface; the command-line guide explains ordinary use, and the
 [`dream.toml` reference](../dream-toml-schema.md) documents persistent
@@ -765,8 +771,8 @@ Tests are grouped by the boundary they protect:
 - unit tests cover parsers, launch-prefix assembly, basename dispatch, project
   generation, lints, release discovery, health probes, and lifecycle helpers;
 - CLI integration tests cover help, output streams, exit status, compatibility
-  entry behavior, generated native projects, builds, and real `.beam`
-  execution;
+  entry behavior, generated native projects, builds, real `.beam` execution,
+  and real OTP-text crashdump-to-JSON rendering;
 - generated-project AOT tests release-link committed fixtures, prove retained
   current-generation entries complete natively with pinned C BEAM results,
   compare scheduler-scale retained reduction charging with exact-source typed
