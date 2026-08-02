@@ -14,6 +14,10 @@ The binary-match ownership follow-up and refreshed subsystem rows are in
 [bitmatch-ownership-repair-2026-08-02.md](runs/bitmatch-ownership-repair-2026-08-02.md).
 The rejected shared-command follow-up is in
 [bitmatch-shared-command-rejection-2026-08-02.md](runs/bitmatch-shared-command-rejection-2026-08-02.md).
+The retained startup and multi-VM AOT matrix is in
+[aot-multivm-startup-2026-08-02.md](runs/aot-multivm-startup-2026-08-02.md).
+The bounded native-cost observation is in
+[native-cost-encode-hex-2026-08-02.md](runs/native-cost-encode-hex-2026-08-02.md).
 
 ## CPU instruction baseline
 
@@ -104,6 +108,15 @@ improvement does not satisfy the retain rule's independent instruction gate.
 Backend-specific fixed-field lowering and an SSA cursor remain closed for this
 subject.
 
+The retained startup and multi-VM matrix separates native execution value from
+boot. At N=20 with the minimal runtime, AOT uses 77.93% fewer instructions and
+49.01% fewer cycles than interpretation by the warm boundary. At ready, it is
+within 0.09% of interpreter instructions. The OTP profile instead pays 4.53%
+more AOT instructions and 7.00% more cycles at ready. The same overhead appears
+in the dynamic-JIT and process-per-VM controls. Current AOT is a hot-code win,
+not a time-to-first-boot accelerator. Clone versus fresh bundle construction
+does not clear a reuse gate, so loader and bundle reuse remain unimplemented.
+
 ## Wall-clock microbenchmarks
 
 The maintained throughput harness reported these boot-subtracted DREAM to OTP
@@ -191,6 +204,12 @@ fix, and profiles the shared monitored-call lifecycle. Use
 resident service, and cross-runtime comparison rules are described in
 [Performance at the Rust and BEAM boundary](../rust-interop/15-performance.md).
 
+The observational native-cost campaign classifies `binary:encode_hex/1` as
+growing physical work: about 648 fixed instructions plus 23.303 instructions
+per input byte over the tested range, with R squared `0.9999998908`. Its
+explicit authoritative reduction policy remains unchanged, and the evidence
+packet emits no policy recommendation.
+
 ## Jiffy native path
 
 The current split record is
@@ -227,6 +246,8 @@ The current measured gaps are:
 - Jiffy decode term construction, result ownership, and GC live-box tracking;
 - binary parsing remains above OTP, but the tested shared-command
   specialization does not clear its instruction gate;
+- native-tier setup adds roughly 4.5% instructions and 7% cycles to the
+  measured OTP ready boundary for both AOT and dynamic JIT;
 - a fresh mixed-application latency run on the v0.8 codebase; and
 - a full release basket covering application, scaling, memory, and startup.
 
