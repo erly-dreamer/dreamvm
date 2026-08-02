@@ -10,6 +10,7 @@ use dreamvm_sched::runtime_observation::{
     GcObservationSnapshot, SocketListConstructionCounts, take_gc_observation,
     take_socket_list_construction_counts,
 };
+use dreamvm_sched::trap_result_observation::TrapResultOwnershipSnapshot;
 use dreamvm_sched::work_observation::SchedulerWorkSnapshot;
 use serde::Serialize;
 
@@ -23,6 +24,7 @@ pub(crate) struct StoppedRuntimeObservation {
     message_path: MessageSnapshot,
     garbage_collection: GcObservationSnapshot,
     socket_list_construction: SocketListConstructionCounts,
+    trap_result_ownership: TrapResultOwnershipSnapshot,
 }
 
 impl StoppedRuntimeObservation {
@@ -38,6 +40,7 @@ impl StoppedRuntimeObservation {
             message_path: scheduler.process_table().message_observation(),
             garbage_collection: take_gc_observation(),
             socket_list_construction: take_socket_list_construction_counts(),
+            trap_result_ownership: scheduler.trap_result_ownership_observation(),
         }
     }
 }
@@ -51,6 +54,7 @@ struct RuntimeObservationReport {
     message_path: MessagePathReport,
     garbage_collection: GarbageCollectionReport,
     socket_list_construction: SocketListConstructionReport,
+    trap_result_ownership: TrapResultOwnershipReport,
     schedulers: Vec<SchedulerObservationReport>,
 }
 
@@ -62,6 +66,7 @@ struct SchedulerObservationReport {
     message_path: MessagePathReport,
     garbage_collection: GarbageCollectionReport,
     socket_list_construction: SocketListConstructionReport,
+    trap_result_ownership: TrapResultOwnershipReport,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +160,13 @@ struct SocketListConstructionReport {
     list_cells_constructed: u64,
     binary_payload_list_prefix_branches: u64,
     binary_payload_proper_list_branches: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct TrapResultOwnershipReport {
+    certified_local_adoptions: u64,
+    home_copy_operations: u64,
+    home_copy_words: u64,
 }
 
 fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
@@ -406,6 +418,16 @@ fn socket_list_construction_report(
     }
 }
 
+fn trap_result_ownership_report(
+    snapshot: TrapResultOwnershipSnapshot,
+) -> TrapResultOwnershipReport {
+    TrapResultOwnershipReport {
+        certified_local_adoptions: snapshot.certified_local_adoptions(),
+        home_copy_operations: snapshot.home_copy_operations(),
+        home_copy_words: snapshot.home_copy_words(),
+    }
+}
+
 fn report_from_snapshots(
     scheduler_count: usize,
     snapshots: &[StoppedRuntimeObservation],
@@ -421,12 +443,14 @@ fn report_from_snapshots(
     let mut message_path = MessageSnapshot::default();
     let mut garbage_collection = GcObservationSnapshot::default();
     let mut socket_list_construction = SocketListConstructionCounts::default();
+    let mut trap_result_ownership = TrapResultOwnershipSnapshot::default();
     for snapshot in snapshots {
         fast_resume.merge_from(snapshot.fast_resume);
         scheduler_work.merge_from(snapshot.scheduler_work);
         message_path.merge_from(snapshot.message_path);
         garbage_collection.merge_from(snapshot.garbage_collection);
         socket_list_construction.merge_from(snapshot.socket_list_construction);
+        trap_result_ownership.merge_from(snapshot.trap_result_ownership);
     }
 
     let schedulers = snapshots
@@ -441,6 +465,7 @@ fn report_from_snapshots(
             socket_list_construction: socket_list_construction_report(
                 snapshot.socket_list_construction,
             ),
+            trap_result_ownership: trap_result_ownership_report(snapshot.trap_result_ownership),
         })
         .collect();
 
@@ -452,6 +477,7 @@ fn report_from_snapshots(
         message_path: message_path_report(message_path),
         garbage_collection: garbage_collection_report(garbage_collection),
         socket_list_construction: socket_list_construction_report(socket_list_construction),
+        trap_result_ownership: trap_result_ownership_report(trap_result_ownership),
         schedulers,
     }
 }
@@ -498,6 +524,7 @@ mod tests {
             message_path: MessageSnapshot::default(),
             garbage_collection: GcObservationSnapshot::default(),
             socket_list_construction: SocketListConstructionCounts::default(),
+            trap_result_ownership: TrapResultOwnershipSnapshot::default(),
         }
     }
 
@@ -525,6 +552,10 @@ mod tests {
         assert_eq!(value["garbage_collection"]["minor_requests"], 0);
         assert_eq!(
             value["socket_list_construction"]["list_cells_constructed"],
+            0
+        );
+        assert_eq!(
+            value["trap_result_ownership"]["certified_local_adoptions"],
             0
         );
         assert_eq!(schedulers[0]["garbage_collection"]["minor_requests"], 0);
@@ -565,7 +596,6 @@ mod tests {
             list_cells_constructed: 4,
             ..SocketListConstructionCounts::default()
         };
-
         let mut second = empty_snapshot();
         second.garbage_collection = GcObservationSnapshot {
             major_requests: 1,

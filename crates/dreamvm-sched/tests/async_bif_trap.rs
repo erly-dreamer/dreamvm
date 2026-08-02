@@ -156,17 +156,21 @@ fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex)
 /// Listen on an ephemeral port via the real `gen_tcp:listen/2` BIF and return
 /// `(listener_resource_term, port)`. Runs inside the caller's tokio context.
 fn make_listener(bif_table: &BifTable) -> (Term, u16) {
+    make_listener_with_mode(bif_table, b"binary")
+}
+
+fn make_listener_with_mode(bif_table: &BifTable, mode: &[u8]) -> (Term, u16) {
     let listen_ref = bif_table
         .lookup("gen_tcp", "listen", 2)
         .expect("gen_tcp:listen/2 registered");
     // Open in binary mode: OTP's gen_tcp default is `list`, and these trap
     // tests assert binary recv payloads. A real binary-wanting consumer asks
     // for `binary` explicitly; the accepted socket inherits the listener mode.
-    let binary_opts = Term::cons(
-        Term::atom(erly_symbols::Atom::from_utf8(b"binary").expect("atom")),
+    let mode_opts = Term::cons(
+        Term::atom(erly_symbols::Atom::from_utf8(mode).expect("atom")),
         Term::nil(),
     );
-    let listen_args = vec![Term::from(0i64), binary_opts];
+    let listen_args = vec![Term::from(0i64), mode_opts];
     let listen_res = expect_term(bif_table.dispatch(listen_ref, &listen_args));
     let listener = match listen_res.view() {
         ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
@@ -223,10 +227,14 @@ fn assert_ok_bytes(result: &Term, expect: &[u8]) {
 /// the client end (so the test can send data / close to drive the resume).
 /// Asserts the receiver is `TrapWaiting` before returning.
 fn setup_recv_parked() -> (Scheduler, dreamvm_term::Pid, StdTcpStream) {
+    setup_recv_parked_with_mode(b"binary")
+}
+
+fn setup_recv_parked_with_mode(mode: &[u8]) -> (Scheduler, dreamvm_term::Pid, StdTcpStream) {
     let bif_table = bif_table_with_inet();
     let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
     dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
-    let (listener, port) = make_listener(&bif_table);
+    let (listener, port) = make_listener_with_mode(&bif_table, mode);
     let client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
     let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
     let server_sock = match &expect_term(
@@ -338,6 +346,59 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
     let result = drive_until_exit(&mut sched, &receiver, 200)
         .expect("receiver must resume once data arrives");
     assert_ok_bytes(&result, b"realdata");
+}
+
+/// A real passive `{mode, list}` receive builds its charlist during trap resume
+/// and adopts that process-local result without a second home copy.
+#[cfg(feature = "test-observability")]
+#[test]
+fn passive_list_recv_adopts_resume_built_charlist_once() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+    dreamvm_bif_inet::reset_socket_list_construction_counts();
+    let (mut sched, receiver, mut client) = setup_recv_parked_with_mode(b"list");
+
+    client.write_all(b"resume-local").expect("client send");
+    client.flush().ok();
+    let result = drive_until_exit(&mut sched, &receiver, 200)
+        .expect("list receiver resumes after data arrives");
+    let ReprView::Tuple(fields) = result.view() else {
+        panic!("recv must return {{ok, Data}}, got {result:?}");
+    };
+    assert_eq!(fields.len(), 2);
+    assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
+    let mut bytes = Vec::new();
+    let mut cursor = fields[1].clone();
+    loop {
+        match cursor.view() {
+            ReprView::Cons(head, tail) => {
+                let ReprView::Int(byte) = head.view() else {
+                    panic!("charlist head must be a byte integer");
+                };
+                bytes.push(u8::try_from(byte).expect("charlist byte"));
+                cursor = tail.clone();
+            }
+            ReprView::Nil => break,
+            other => panic!("recv payload must be a proper charlist, got {other:?}"),
+        }
+    }
+    assert_eq!(bytes, b"resume-local");
+
+    let ownership = sched.trap_result_ownership_observation();
+    assert_eq!(ownership.certified_local_adoptions(), 1);
+    assert_eq!(ownership.home_copy_operations(), 0);
+    assert_eq!(ownership.home_copy_words(), 0);
+    let construction = dreamvm_bif_inet::take_socket_list_construction_counts();
+    assert_eq!(construction.bytes_to_charlist_invocations, 1);
+    assert_eq!(
+        construction.bytes_to_charlist_input_bytes,
+        bytes.len() as u64
+    );
+    assert_eq!(construction.list_cells_constructed, bytes.len() as u64);
 }
 
 /// REGRESSION (b): a monitor DOWN arriving for a trap-parked process must NOT
@@ -712,6 +773,58 @@ fn exit_interrupt_delivers_completed_trap_result() {
         matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "a2_completed_result"),
         "the completed op's REAL result must reach the survivor, got {result:?}"
     );
+}
+
+/// The exit-interrupt poll carries the same process-local ownership proof as
+/// ordinary trap draining. A completed `trap_io_build` result is therefore
+/// adopted once even when a survivable exit signal wins the wake race.
+#[cfg(feature = "test-observability")]
+#[test]
+fn exit_interrupt_adopts_completed_process_local_result() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+    let (mut sched, receiver, _client) = setup_recv_parked();
+    sched
+        .process_table_mut()
+        .get_mut(&receiver)
+        .expect("receiver in table")
+        .flags
+        .trap_exit = true;
+
+    dreamvm_resources::async_bif::set_current_pid(receiver.clone());
+    let outcome = dreamvm_bif_inet::trap_io_build(async { [7_i64, 8, 9] }, |values| {
+        values.into_iter().rev().fold(Term::nil(), |tail, value| {
+            Term::cons(Term::int(value), tail)
+        })
+    })
+    .expect("process-local test trap");
+    dreamvm_resources::async_bif::clear_current_pid();
+    let NativeOutcome::Trap(trap) = outcome else {
+        panic!("expected process-local trap, got {outcome:?}");
+    };
+    sched
+        .process_table_mut()
+        .get_mut(&receiver)
+        .expect("receiver in table")
+        .pending_trap = Some(trap);
+
+    push_abnormal_exit(&mut sched, &receiver);
+    sched.wake_for_signal(receiver.clone());
+    let result = drive_until_exit(&mut sched, &receiver, 50)
+        .expect("receiver resumes with the process-local result");
+    let (_, tail) = result.as_cons().expect("first list cell");
+    let (_, tail) = tail.as_cons().expect("second list cell");
+    let (_, tail) = tail.as_cons().expect("third list cell");
+    assert!(tail.is_nil(), "completed result remains a proper list");
+
+    let ownership = sched.trap_result_ownership_observation();
+    assert_eq!(ownership.certified_local_adoptions(), 1);
+    assert_eq!(ownership.home_copy_operations(), 0);
+    assert_eq!(ownership.home_copy_words(), 0);
 }
 
 /// A2 counterpart: an exit signal that lands while the op is STILL PENDING

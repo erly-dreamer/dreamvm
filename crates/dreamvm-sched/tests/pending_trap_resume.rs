@@ -29,6 +29,54 @@ fn trapping_bif(_args: &[Term]) -> NativeOutcome {
     NativeOutcome::Trap(future)
 }
 
+#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+fn generic_compound_trapping_bif(_args: &[Term]) -> NativeOutcome {
+    NativeOutcome::Trap(Box::pin(async {
+        Ok([1_i64, 2, 3]
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, value| {
+                Term::cons(Term::int(value), tail)
+            }))
+    }))
+}
+
+#[cfg(feature = "test-observability")]
+fn process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
+    fn dead() -> Result<Term, dreamvm_error::Exception> {
+        Ok(Term::nil())
+    }
+
+    dreamvm_resources::native_trap::trap_future_with_process_local_build(
+        async { [1_i64, 2, 3] },
+        |values| {
+            Ok(values.into_iter().rev().fold(Term::nil(), |tail, value| {
+                Term::cons(Term::int(value), tail)
+            }))
+        },
+        dead,
+    )
+    .expect("test runs inside an entered Tokio runtime")
+}
+
+#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+fn large_process_local_trapping_bif(_args: &[Term]) -> NativeOutcome {
+    fn dead() -> Result<Term, dreamvm_error::Exception> {
+        Ok(Term::nil())
+    }
+
+    dreamvm_resources::native_trap::trap_future_with_process_local_build(
+        async { (0_i64..512).collect::<Vec<_>>() },
+        |values| {
+            Ok(values.into_iter().rev().fold(Term::nil(), |tail, value| {
+                Term::cons(Term::int(value), tail)
+            }))
+        },
+        dead,
+    )
+    .expect("test runs inside an entered Tokio runtime")
+}
+
 /// Build a module whose single function calls `test:trap_bif/0` via `CallExt`.
 ///
 /// IR shape:
@@ -83,6 +131,33 @@ fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, max_slots: usize) -> Term {
         }
     }
     panic!("process did not exit within {max_slots} slots");
+}
+
+#[cfg(feature = "test-observability")]
+fn scheduler_with_trap_bif(trap_bif: BifFn) -> (Scheduler, Pid) {
+    let atoms = AtomTable::default();
+    let mut bif_table = BifTable::new();
+    bif_table.extend_entries(std::iter::once(dreamvm_error::BifRegistration::manual(
+        "test",
+        "trap_bif",
+        0u32,
+        0u32,
+        trap_bif,
+        dreamvm_error::BifCostMetadata::legacy(),
+        env!("CARGO_PKG_NAME"),
+        module_path!(),
+    )));
+    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    let (module, entry_fun) = trap_bif_module(&atoms);
+    let pid = scheduler.spawn(
+        module,
+        EntryPoint {
+            function: entry_fun,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    (scheduler, pid)
 }
 
 /// Verify that a BIF returning `NativeOutcome::Trap(future)` parks the process in
@@ -159,6 +234,13 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
         "process should exit with the future result (42) in X[0]"
     );
 
+    #[cfg(feature = "test-observability")]
+    {
+        let ownership = sched.trap_result_ownership_observation();
+        assert_eq!(ownership.certified_local_adoptions(), 0);
+        assert_eq!(ownership.home_copy_operations(), 1);
+    }
+
     // Verify pending_trap is cleared after resume.
     {
         let table = sched.process_table();
@@ -167,4 +249,94 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
             "process must not be in table after clean exit"
         );
     }
+}
+
+/// A compound result built by the process-local trap constructor is already in
+/// the resuming process's young arena. The scheduler adopts it into X0 without
+/// running the generic deep-copy ownership boundary a second time.
+#[cfg(feature = "test-observability")]
+#[test]
+fn process_local_compound_trap_result_is_adopted_once() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _entered = runtime.enter();
+    let (mut sched, pid) = scheduler_with_trap_bif(process_local_trapping_bif as BifFn);
+
+    assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
+    let exit_val = drive_to_exit(&mut sched, &pid, 10);
+    let (_, tail) = exit_val.as_cons().expect("first list cell");
+    let (_, tail) = tail.as_cons().expect("second list cell");
+    let (_, tail) = tail.as_cons().expect("third list cell");
+    assert!(tail.is_nil(), "compound result remains a proper list");
+
+    let ownership = sched.trap_result_ownership_observation();
+    assert_eq!(ownership.certified_local_adoptions(), 1);
+    assert_eq!(ownership.home_copy_operations(), 0);
+    assert_eq!(ownership.home_copy_words(), 0);
+}
+
+/// A generic compound trap remains copy-by-default even when its future happens
+/// to build while the process arena is installed. Only the explicit
+/// process-local constructor may certify direct adoption.
+#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+#[test]
+fn generic_compound_trap_result_keeps_home_copy_boundary() {
+    let (mut sched, pid) = scheduler_with_trap_bif(generic_compound_trapping_bif as BifFn);
+    assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
+    let exit_val = drive_to_exit(&mut sched, &pid, 10);
+    assert!(
+        exit_val.as_cons().is_some(),
+        "generic compound result survives"
+    );
+
+    let ownership = sched.trap_result_ownership_observation();
+    assert_eq!(ownership.certified_local_adoptions(), 0);
+    assert_eq!(ownership.home_copy_operations(), 1);
+    assert!(
+        ownership.home_copy_words() >= 6,
+        "three generic cons cells must allocate at least six home-copy words"
+    );
+}
+
+/// Adopting a process-local result removes only the redundant ownership copy.
+/// Its physical young-region words remain visible to the ordinary GC peak and
+/// `max_heap_size` enforcement.
+#[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+#[test]
+fn process_local_adoption_still_enforces_max_heap_size() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _entered = runtime.enter();
+    let (mut sched, pid) = scheduler_with_trap_bif(large_process_local_trapping_bif as BifFn);
+    {
+        let process = sched
+            .process_table_mut()
+            .get_mut(&pid)
+            .expect("spawned process");
+        process.flags.max_heap_size = Some(128);
+        process.flags.max_heap_size_kill = true;
+        process.flags.max_heap_size_error_logger = false;
+    }
+
+    assert!(matches!(sched.run_one(), RunResult::Waiting(_)));
+    let mut killed = false;
+    for _ in 0..20 {
+        match sched.run_one() {
+            RunResult::Exited(exited, dreamvm_process::ExitReason::Abnormal(reason), _)
+                if exited == pid
+                    && matches!(reason.view(), dreamvm_term::ReprView::Atom(atom)
+                    if atom.atom().as_str() == "killed") =>
+            {
+                killed = true;
+                break;
+            }
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    assert!(
+        killed,
+        "the adopted 1,024-word list must exceed max_heap_size=128"
+    );
+    let ownership = sched.trap_result_ownership_observation();
+    assert_eq!(ownership.certified_local_adoptions(), 1);
+    assert_eq!(ownership.home_copy_operations(), 0);
 }

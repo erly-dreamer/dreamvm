@@ -36822,9 +36822,10 @@ mod tests {
         let mut context = Context::from_waker(waker);
         let deadline = Instant::now() + Duration::from_secs(2);
         let reply = loop {
-            let (poll, sends) = dreamvm_resources::native_trap::collect_resume_sends(|| {
-                trap.as_mut().poll(&mut context)
-            });
+            let (poll, sends, _result_residency) =
+                dreamvm_resources::native_trap::collect_resume_effects(|| {
+                    trap.as_mut().poll(&mut context)
+                });
             for send in sends {
                 assert_eq!(send.from, caller, "warning send retains the trapped caller");
                 let _ = process_table.deliver_send(&send.from, &send.to, &send.message, true);

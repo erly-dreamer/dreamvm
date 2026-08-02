@@ -242,12 +242,13 @@ compiled with it. On the non-distributed daemon path, each scheduler thread
 returns one stopped snapshot carrying fast-resume decisions, productive and
 empty slots, migration lifecycles, cross-home signals, message admissions,
 mailbox target states, exact copy and detach work, collection requests and
-movement, and the socket lists built on that scheduler thread. Collection and
-socket state is thread-local, so each scheduler takes it before returning; the
-owner cannot recover it after joining the thread. The owner joins fresh and
-shim-created siblings before merging snapshots. The report retains each
-snapshot in scheduler-index order as well as the merged totals, so load,
-movement, and cross-home work remain visible. If
+movement, socket lists built on that scheduler thread, and trap-result local
+adoptions versus home-copy operations and words. Collection and socket state is
+thread-local, so each scheduler takes it before returning; the owner cannot
+recover it after joining the thread. The owner joins fresh and shim-created
+siblings before merging snapshots. The report retains each snapshot in
+scheduler-index order as well as the merged totals, so load, movement, and
+cross-home work remain visible. If
 `DREAMVM_PERF_RUNTIME_JSON` names an absolute path, completed shutdown writes a
 deterministic `dreamvm-runtime-observation-v1` JSON report there. Missing
 scheduler snapshots, inconsistent accounting, and output failures fail loudly.

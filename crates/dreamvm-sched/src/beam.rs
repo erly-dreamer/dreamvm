@@ -14,6 +14,8 @@ pub mod drive_ledger;
 pub mod fast_resume_observation;
 #[cfg(feature = "test-observability")]
 pub mod work_observation;
+#[cfg(feature = "test-observability")]
+pub mod trap_result_observation;
 mod environment;
 pub mod fiber;
 mod io;
@@ -830,6 +832,11 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     work_observation: crate::work_observation::SchedulerWorkCounters,
 
+    /// Scheduler-local trap-result ownership counters.
+    #[cfg(feature = "test-observability")]
+    trap_result_observation:
+        crate::trap_result_observation::TrapResultOwnershipCounters,
+
     /// Sibling run-queue handles and cursor used by idle stealing.
     ///
     /// `None` when there is no sibling to steal from. [`SchedulerSet`] installs
@@ -1315,6 +1322,9 @@ impl Scheduler {
                 crate::fast_resume_observation::FastResumeCounters::default(),
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
+            #[cfg(feature = "test-observability")]
+            trap_result_observation:
+                crate::trap_result_observation::TrapResultOwnershipCounters::default(),
             // No siblings at construction; SchedulerSet installs the steal state
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
@@ -1486,6 +1496,9 @@ impl Scheduler {
                 crate::fast_resume_observation::FastResumeCounters::default(),
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
+            #[cfg(feature = "test-observability")]
+            trap_result_observation:
+                crate::trap_result_observation::TrapResultOwnershipCounters::default(),
             // SchedulerSet installs the steal state after building all siblings
             // (it needs every sibling's stealers + notifies first).
             steal: None,
@@ -2465,6 +2478,22 @@ impl Scheduler {
         &mut self,
     ) -> crate::work_observation::SchedulerWorkSnapshot {
         self.work_observation.take()
+    }
+
+    /// Snapshot this stopped scheduler's trap-result ownership counters.
+    #[cfg(feature = "test-observability")]
+    pub fn trap_result_ownership_observation(
+        &self,
+    ) -> crate::trap_result_observation::TrapResultOwnershipSnapshot {
+        self.trap_result_observation.snapshot()
+    }
+
+    /// Take and reset this stopped scheduler's trap-result ownership counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_trap_result_ownership_observation(
+        &mut self,
+    ) -> crate::trap_result_observation::TrapResultOwnershipSnapshot {
+        self.trap_result_observation.take()
     }
 
     /// Borrow the `ProcessTable`.

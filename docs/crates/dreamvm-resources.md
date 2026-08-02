@@ -345,9 +345,9 @@ Independent or recreated VMs receive independent instances:
   count, bounded per-VM Tokio admission, and the bounded standard-worker
   fallback for drives without Tokio;
 - `native_trap`: workspace-internal result-slot, completion-wake,
-  cancellation, and resume-time construction for async and blocking native
-  traps. It is public so sibling BIF crates can share it, but it is not a
-  supported Rust SDK contract;
+  cancellation, resume-time construction, and explicit result-residency
+  disposition for async and blocking native traps. It is public so sibling BIF
+  crates can share it, but it is not a supported Rust SDK contract;
 - `vm_services`: the single type-erased logging bridge attached by the
   scheduler layer; and
 - `build_info`: immutable assembled-executable provenance, including each
@@ -461,8 +461,12 @@ Tokio's blocking workers when a runtime is entered, or on the VM's bounded
 standard-worker fallback otherwise. Both paths publish owned Rust data before
 waking the scheduler; the resumed process constructs its BEAM result while its
 arena is installed. Higher layers own operation-specific errors and result
-terms. Runtime hosts which already own a reply or mailbox protocol use the
-same plain-data producer below the trap wrapper, passing an explicit VM
+terms. The generic constructor retains the copy-by-default disposition. The
+narrow process-local constructor certifies its ready result only after its
+builder runs inside the scheduler-scoped resume collector; a pending poll
+cannot leak that certification into another process. Runtime hosts which
+already own a reply or mailbox protocol use the same plain-data producer below
+the trap wrapper, passing an explicit VM
 accounting handle and retaining the cancellation guard for the service's
 lifetime. Tokio's own blocking queue is unbounded, so DREAM admits at most the
 configured worker allowance plus a short per-VM queue; host-lent runtimes with

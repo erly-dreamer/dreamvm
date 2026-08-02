@@ -443,6 +443,7 @@ scheduler_work = payload.get("scheduler_work")
 message_path = payload.get("message_path")
 garbage_collection = payload.get("garbage_collection")
 socket_list_construction = payload.get("socket_list_construction")
+trap_result_ownership = payload.get("trap_result_ownership")
 schedulers = payload.get("schedulers")
 reasons = fast_resume.get("decline_reasons") if isinstance(fast_resume, dict) else None
 expected_reasons = {
@@ -564,6 +565,11 @@ expected_socket = {
     "binary_payload_list_prefix_branches",
     "binary_payload_proper_list_branches",
 }
+expected_trap_result = {
+    "certified_local_adoptions",
+    "home_copy_operations",
+    "home_copy_words",
+}
 states = (
     message_path.get("mailbox_target_states")
     if isinstance(message_path, dict)
@@ -577,7 +583,7 @@ fast_totals = (
 def nonnegative_ints(values):
     return all(type(value) is int and value >= 0 for value in values)
 
-def valid_observation(fast, work, message, gc, socket):
+def valid_observation(fast, work, message, gc, socket, trap_result):
     local_reasons = fast.get("decline_reasons") if isinstance(fast, dict) else None
     local_states = (
         message.get("mailbox_target_states")
@@ -597,6 +603,8 @@ def valid_observation(fast, work, message, gc, socket):
         and set(gc) == expected_gc
         and isinstance(socket, dict)
         and set(socket) == expected_socket
+        and isinstance(trap_result, dict)
+        and set(trap_result) == expected_trap_result
         and nonnegative_ints(
             fast.get(name) for name in ("attempts", "accepts", "declines")
         )
@@ -609,6 +617,7 @@ def valid_observation(fast, work, message, gc, socket):
         and nonnegative_ints(local_states.values())
         and nonnegative_ints(gc.values())
         and nonnegative_ints(socket.values())
+        and nonnegative_ints(trap_result.values())
         and fast.get("declines") == sum(local_reasons.values())
         and fast.get("attempts")
         == fast.get("accepts", -1) + fast.get("declines", -1)
@@ -659,6 +668,7 @@ if (
         message_path,
         garbage_collection,
         socket_list_construction,
+        trap_result_ownership,
     )
     or not isinstance(schedulers, list)
     or len(schedulers) != expected_schedulers
@@ -671,6 +681,7 @@ if (
             "message_path",
             "garbage_collection",
             "socket_list_construction",
+            "trap_result_ownership",
         }
         or item.get("scheduler_index") != index
         or not valid_observation(
@@ -679,6 +690,7 @@ if (
             item.get("message_path"),
             item.get("garbage_collection"),
             item.get("socket_list_construction"),
+            item.get("trap_result_ownership"),
         )
         for index, item in enumerate(schedulers)
     )
@@ -696,6 +708,8 @@ print(
     f"gc_moved_words="
     f"{garbage_collection['minor_promoted_words'] + garbage_collection['major_evacuated_words']} "
     f"socket_list_cells={socket_list_construction['list_cells_constructed']} "
+    f"trap_local_adoptions={trap_result_ownership['certified_local_adoptions']} "
+    f"trap_home_copies={trap_result_ownership['home_copy_operations']} "
     f"fast_resume_attempts={fast_resume['attempts']} "
     f"registered_socket={reasons.get('registered_socket', 0)}",
     file=sys.stderr,

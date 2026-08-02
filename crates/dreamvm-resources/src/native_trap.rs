@@ -57,33 +57,58 @@ pub struct TrapResumeSend {
     pub message: Term,
 }
 
+/// Provenance of a completed trap result relative to the process being resumed.
+///
+/// Generic traps default to [`NeedsHomeCopy`](Self::NeedsHomeCopy). Only a trap
+/// adapter whose final term builder runs inside the scheduler-installed
+/// resuming arena may certify [`BuiltInResumingYoung`](Self::BuiltInResumingYoung).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum TrapResultResidency {
+    /// The result may contain pointers owned by another process or by detached
+    /// storage and must cross the ordinary `copy_into` ownership boundary.
+    #[default]
+    NeedsHomeCopy,
+    /// The complete result graph was built while the resuming process's young
+    /// arena was installed and can be adopted directly into its register bank.
+    BuiltInResumingYoung,
+}
+
+#[derive(Default)]
+struct TrapResumeEffects {
+    sends: Vec<TrapResumeSend>,
+    result_residency: TrapResultResidency,
+}
+
 thread_local! {
-    static TRAP_RESUME_SENDS: RefCell<Option<Vec<TrapResumeSend>>> =
+    static TRAP_RESUME_EFFECTS: RefCell<Option<TrapResumeEffects>> =
         const { RefCell::new(None) };
 }
 
-/// Poll one trap while collecting process effects staged by its completion
-/// builder.
+/// Poll one trap while collecting process effects and result provenance staged
+/// by its completion builder.
 ///
 /// The scheduler is the sole production caller. Keeping collection scoped to
 /// the poll means a worker cannot acquire process-table authority, and a
 /// pending trap cannot leak effects into a later process's resume.
 #[doc(hidden)]
-pub fn collect_resume_sends<R>(poll: impl FnOnce() -> R) -> (R, Vec<TrapResumeSend>) {
-    TRAP_RESUME_SENDS.with(|slot| {
+pub fn collect_resume_effects<R>(
+    poll: impl FnOnce() -> R,
+) -> (R, Vec<TrapResumeSend>, TrapResultResidency) {
+    TRAP_RESUME_EFFECTS.with(|slot| {
         assert!(
             slot.borrow().is_none(),
-            "trap resume send collector installed recursively"
+            "trap resume effect collector installed recursively"
         );
-        *slot.borrow_mut() = Some(Vec::new());
+        *slot.borrow_mut() = Some(TrapResumeEffects::default());
     });
     let result = poll();
-    let sends = TRAP_RESUME_SENDS.with(|slot| {
+    let effects = TRAP_RESUME_EFFECTS.with(|slot| {
         slot.borrow_mut()
             .take()
-            .expect("trap resume send collector disappeared")
+            .expect("trap resume effect collector disappeared")
     });
-    (result, sends)
+    (result, effects.sends, effects.result_residency)
 }
 
 /// Stage an ordinary process send from a trap completion builder.
@@ -93,14 +118,28 @@ pub fn collect_resume_sends<R>(poll: impl FnOnce() -> R) -> (R, Vec<TrapResumeSe
 /// process environment.
 #[doc(hidden)]
 pub fn stage_resume_send(from: dreamvm_term::Pid, to: Term, message: Term) -> bool {
-    TRAP_RESUME_SENDS.with(|slot| {
+    TRAP_RESUME_EFFECTS.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let Some(sends) = slot.as_mut() else {
+        let Some(effects) = slot.as_mut() else {
             return false;
         };
-        sends.push(TrapResumeSend { from, to, message });
+        effects.sends.push(TrapResumeSend { from, to, message });
         true
     })
+}
+
+/// Certify that the current ready trap result was built in the resuming
+/// process's installed young arena.
+///
+/// The marker is ignored off-slot, where there is no process ownership transfer
+/// and the trap adapter returns synchronously. Production callers are restricted
+/// to the process-local builder constructor below.
+fn certify_result_built_in_resuming_young() {
+    TRAP_RESUME_EFFECTS.with(|slot| {
+        if let Some(effects) = slot.borrow_mut().as_mut() {
+            effects.result_residency = TrapResultResidency::BuiltInResumingYoung;
+        }
+    });
 }
 
 /// Result produced when a parked native operation resumes.
@@ -301,6 +340,7 @@ fn finish_slot_trap<T, B>(
     guard: Option<CancelOnDrop>,
     build: B,
     dead: fn() -> TrapResult,
+    result_residency: TrapResultResidency,
 ) -> NativeOutcome
 where
     T: Send + 'static,
@@ -316,14 +356,22 @@ where
         match poll_slot(&slot, || producer.is_finished()) {
             SlotPoll::Ready(data) => {
                 let build = build.take().expect("trap build consumed twice");
-                Poll::Ready(build(data))
+                let result = build(data);
+                if result_residency == TrapResultResidency::BuiltInResumingYoung {
+                    certify_result_built_in_resuming_young();
+                }
+                Poll::Ready(result)
             }
             SlotPoll::Dead => {
                 tracing::warn!(
                     target: "dreamvm_resources::trap",
                     "trap task ended without publishing a result; using the caller's dead-task result"
                 );
-                Poll::Ready(dead())
+                let result = dead();
+                if result_residency == TrapResultResidency::BuiltInResumingYoung {
+                    certify_result_built_in_resuming_young();
+                }
+                Poll::Ready(result)
             }
             SlotPoll::Pending => Poll::Pending,
         }
@@ -353,13 +401,53 @@ where
     T: Send + 'static,
     B: FnOnce(T) -> TrapResult + Send + 'static,
 {
+    trap_future_with_residency(io, build, dead, TrapResultResidency::NeedsHomeCopy)
+}
+
+/// Drive an async future whose final term is built in the resuming process.
+///
+/// This is the narrow ownership-transfer counterpart to [`trap_future_with`].
+/// The worker still carries only plain Rust data. When the operation traps, the
+/// scheduler polls its completion with the target process's young arena
+/// installed, so the final builder result can be adopted without a second deep
+/// copy. Off-slot calls remain synchronous and do not publish a residency
+/// marker.
+///
+/// The builder must construct the complete process-local result during this
+/// call. Its plain input and captured state must not import terms borrowed from
+/// another process arena. Immutable off-heap values may still be shared through
+/// their ordinary term representation.
+#[doc(hidden)]
+pub fn trap_future_with_process_local_build<F, T, B>(
+    io: F,
+    build: B,
+    dead: fn() -> TrapResult,
+) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    B: FnOnce(T) -> TrapResult + Send + 'static,
+{
+    trap_future_with_residency(io, build, dead, TrapResultResidency::BuiltInResumingYoung)
+}
+
+fn trap_future_with_residency<F, T, B>(
+    io: F,
+    build: B,
+    dead: fn() -> TrapResult,
+    result_residency: TrapResultResidency,
+) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    B: FnOnce(T) -> TrapResult + Send + 'static,
+{
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(h) => h,
         Err(_) => return Err(Exception::badarg_no_interner()),
     };
 
     if async_bif::owning_pid_attribution().is_some() {
-        // Spawn only the host work. Term construction remains on resume.
         let wake = socket_delivery::waker();
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let store = Arc::clone(&slot);
@@ -367,13 +455,21 @@ where
             let data = io.await;
             store_and_wake(&store, &wake, data);
         });
-        tracing::trace!(target: "dreamvm_resources::trap", "trap_future_armed");
+        match result_residency {
+            TrapResultResidency::NeedsHomeCopy => {
+                tracing::trace!(target: "dreamvm_resources::trap", "trap_future_armed");
+            }
+            TrapResultResidency::BuiltInResumingYoung => {
+                tracing::trace!(target: "dreamvm_resources::trap", "process_local_trap_future_armed");
+            }
+        }
         Ok(finish_slot_trap(
             slot,
             TrapProducer::Tokio(join_handle),
             None,
             build,
             dead,
+            result_residency,
         ))
     } else {
         assert_off_scheduler_slot();
@@ -456,7 +552,14 @@ where
     })?;
     let (slot, producer) = task.into_parts();
     tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
-    Ok(finish_slot_trap(slot, producer, Some(guard), build, dead))
+    Ok(finish_slot_trap(
+        slot,
+        producer,
+        Some(guard),
+        build,
+        dead,
+        TrapResultResidency::NeedsHomeCopy,
+    ))
 }
 
 /// Assert that a synchronous fallback cannot be running inside DREAM's scheduler.
@@ -521,6 +624,77 @@ mod tests {
                 Poll::Pending => panic!("blocking trap did not complete"),
             }
         }
+    }
+
+    async fn await_trap_with_residency(mut trap: TrapFuture) -> (TrapResult, TrapResultResidency) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let (poll, sends, residency) = collect_resume_effects(|| trap.as_mut().poll(&mut cx));
+            assert!(sends.is_empty(), "test trap does not stage sends");
+            match poll {
+                Poll::Ready(result) => return (result, residency),
+                Poll::Pending if Instant::now() < deadline => {
+                    assert_eq!(
+                        residency,
+                        TrapResultResidency::NeedsHomeCopy,
+                        "a pending poll must not certify a result"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Poll::Pending => panic!("trap did not complete"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn process_local_builder_certifies_only_its_ready_compound_result() {
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_future_with_process_local_build(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                vec![1_i64, 2, 3]
+            },
+            |values| {
+                Ok(values.into_iter().rev().fold(Term::nil(), |tail, value| {
+                    Term::cons(Term::int(value), tail)
+                }))
+            },
+            closed_dead,
+        )
+        .expect("process-local work traps under a slot");
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("expected process-local Trap, got {outcome:?}");
+        };
+
+        let (result, residency) = await_trap_with_residency(trap).await;
+        assert_eq!(
+            residency,
+            TrapResultResidency::BuiltInResumingYoung,
+            "the ready process-local builder result carries its ownership proof"
+        );
+        let result = result.expect("builder succeeds");
+        let (_, tail) = result.as_cons().expect("first list cell");
+        let (_, tail) = tail.as_cons().expect("second list cell");
+        let (_, tail) = tail.as_cons().expect("third list cell");
+        assert!(tail.is_nil(), "builder returns a proper three-cell list");
+
+        // A later ordinary trap starts with a fresh effect collector. The
+        // process-local certification cannot leak through thread-local state.
+        let outcome = trap_future_with(async { detached_ok_atom() }, materialize, closed_dead)
+            .expect("ordinary work traps under a slot");
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("expected ordinary Trap, got {outcome:?}");
+        };
+        let (result, residency) = await_trap_with_residency(trap).await;
+        assert_eq!(result.expect("ordinary trap succeeds"), ok_atom());
+        assert_eq!(
+            residency,
+            TrapResultResidency::NeedsHomeCopy,
+            "generic trap results retain the copy-by-default contract"
+        );
+        async_bif::clear_current_pid();
     }
 
     /// The shared future-spawn arm resolves a trap first-polled mid-flight.

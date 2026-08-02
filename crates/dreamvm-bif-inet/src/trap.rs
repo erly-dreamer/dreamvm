@@ -69,7 +69,7 @@ where
     T: Send + 'static,
     B: FnOnce(T) -> Term + Send + 'static,
 {
-    dreamvm_resources::native_trap::trap_future_with(
+    dreamvm_resources::native_trap::trap_future_with_process_local_build(
         future,
         move |data| Ok(build(data)),
         closed_dead,

@@ -3701,6 +3701,7 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
         assert!(scheduler["message_path"].is_object());
         assert!(scheduler["garbage_collection"].is_object());
         assert!(scheduler["socket_list_construction"].is_object());
+        assert!(scheduler["trap_result_ownership"].is_object());
     }
     let fast_resume = &report["fast_resume"];
     let attempts = fast_resume["attempts"].as_u64().unwrap();
@@ -3756,6 +3757,7 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
                 .as_u64()
                 .unwrap()
     );
+    assert!(report["trap_result_ownership"].is_object());
 }
 
 #[cfg(unix)]

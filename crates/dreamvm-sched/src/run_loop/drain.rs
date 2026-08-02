@@ -6543,8 +6543,8 @@ impl Scheduler {
             };
             // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
             // `Pin<&mut dyn Future>`, which implements `Future::poll`.
-            let (poll_result, resume_sends) =
-                dreamvm_resources::native_trap::collect_resume_sends(|| {
+            let (poll_result, resume_sends, result_residency) =
+                dreamvm_resources::native_trap::collect_resume_effects(|| {
                     fut.as_mut().poll(&mut noop_cx)
                 });
             #[cfg(feature = "unsafe-arena")]
@@ -6563,7 +6563,7 @@ impl Scheduler {
                     continue;
                 }
                 std::task::Poll::Ready(outcome) => {
-                    self.resolve_ready_trap(&pid, outcome);
+                    self.resolve_ready_trap(&pid, outcome, result_residency);
                 }
             }
         }
@@ -6644,7 +6644,11 @@ impl Scheduler {
                     let reason = dreamvm_resources::rust_panic_reason(
                         "fiber yielded without recording a park desire",
                     );
-                    self.resolve_ready_trap(pid, Err(Exception::exit(reason)));
+                    self.resolve_ready_trap(
+                        pid,
+                        Err(Exception::exit(reason)),
+                        dreamvm_resources::native_trap::TrapResultResidency::NeedsHomeCopy,
+                    );
                 }
             }
             std::task::Poll::Ready(outcome) => {
@@ -6652,7 +6656,11 @@ impl Scheduler {
                 // {rust_panic, Msg} exit): `resolve_ready_trap` injects
                 // `X[0]`/the exception, the ip is the synthetic `Return`, and
                 // the process exits through the existing normal/abnormal paths.
-                self.resolve_ready_trap(pid, outcome);
+                self.resolve_ready_trap(
+                    pid,
+                    outcome,
+                    dreamvm_resources::native_trap::TrapResultResidency::NeedsHomeCopy,
+                );
             }
         }
     }
@@ -7664,7 +7672,12 @@ impl Scheduler {
     /// polls once during an exit interrupt and delivers an already-completed operation's real
     /// outcome instead of clobbering it with `{error, closed}`).
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
-    fn resolve_ready_trap(&mut self, pid: &DreamPid, outcome: Result<Term, Exception>) {
+    fn resolve_ready_trap(
+        &mut self,
+        pid: &DreamPid,
+        outcome: Result<Term, Exception>,
+        result_residency: dreamvm_resources::native_trap::TrapResultResidency,
+    ) {
         let Some(pid_term) = self.kernel.table.resident_pid(pid) else {
             return;
         };
@@ -7689,29 +7702,39 @@ impl Scheduler {
         proc.status = ProcessStatus::Runnable;
         match outcome {
             Ok(result) => {
-                // Home the trap result into the resuming process's young
-                // region so it remains reclaimable. A
-                // recv result already built in-region during the poll is
-                // re-homed here into the same region; the transient copy remains
-                // reclaimable.
-                // A cross-process trap reply (`io:get_line` charlist,
-                // `process_info` list) built in the OWNER's region is deep-
-                // copied here into the resuming process's region -- the same
-                // no-dangling-pointer discipline `copy_message_home` follows.
-                // Without the arena feature, `copy_into` is a clone.
-                // `young_region_ptr` addresses the
-                // move-stable `Region` struct, so re-reading it here (after
-                // the caller's poll) returns the same region the poll built
-                // into -- the process is parked, no GC ran in between.
-                #[cfg(feature = "unsafe-arena")]
-                // SAFETY: the copied result is installed in x0 of this same
-                // parked process before it can run or collect. The intervening
-                // socket-mode check cannot schedule a collection, and the
-                // register bank is part of this heap's GC root set.
-                let mut dest = unsafe { proc.heap.young_arena() };
-                #[cfg(not(feature = "unsafe-arena"))]
-                let mut dest = dreamvm_term::Arena::off_heap();
-                let result = result.copy_into(&mut dest);
+                // A process-local completion builder ran under this parked
+                // process's installed arena, so its certified result can move
+                // directly into X0. Every unmarked result keeps the ordinary
+                // ownership boundary: cross-process trap replies such as
+                // `io:get_line` and `process_info` may point into the OWNER's
+                // region and must be copied into the requester.
+                let result = match result_residency {
+                    dreamvm_resources::native_trap::TrapResultResidency::BuiltInResumingYoung => {
+                        #[cfg(feature = "test-observability")]
+                        self.trap_result_observation
+                            .record_certified_local_adoption();
+                        result
+                    }
+                    dreamvm_resources::native_trap::TrapResultResidency::NeedsHomeCopy => {
+                        #[cfg(feature = "test-observability")]
+                        let young_before = proc.heap.young_len();
+                        let result = {
+                            #[cfg(feature = "unsafe-arena")]
+                            // SAFETY: the copied result is installed in x0 of this same
+                            // parked process before it can run or collect. The intervening
+                            // socket-mode check cannot schedule a collection, and the
+                            // register bank is part of this heap's GC root set.
+                            let mut dest = unsafe { proc.heap.young_arena() };
+                            #[cfg(not(feature = "unsafe-arena"))]
+                            let mut dest = dreamvm_term::Arena::off_heap();
+                            result.copy_into(&mut dest)
+                        };
+                        #[cfg(feature = "test-observability")]
+                        self.trap_result_observation
+                            .record_home_copy(proc.heap.young_len().saturating_sub(young_before));
+                        result
+                    }
+                };
                 // A `gen_tcp:connect` socket defaults to `{active, true}`
                 // (OTP `connect_options/2`). The connect trap future runs on
                 // a tokio worker thread where the per-VM socket-delivery
@@ -8036,8 +8059,8 @@ impl Scheduler {
         // SAFETY: the parked process remains exclusively table-owned through
         // this poll; the guard drops before lifecycle changes.
         let arena_guard = unsafe { proc.heap.install_arena() };
-        let (poll_result, resume_sends) =
-            dreamvm_resources::native_trap::collect_resume_sends(|| {
+        let (poll_result, resume_sends, result_residency) =
+            dreamvm_resources::native_trap::collect_resume_effects(|| {
                 if let Some(fut) = proc.pending_trap.as_mut() {
                     fut.as_mut().poll(&mut noop_cx)
                 } else {
@@ -8062,7 +8085,7 @@ impl Scheduler {
                 target: "dreamvm_sched::trap_resume",
                 "trap_exit_interrupt_delivers_completed_result",
             );
-            self.resolve_ready_trap(pid, outcome);
+            self.resolve_ready_trap(pid, outcome, result_residency);
             return;
         }
 

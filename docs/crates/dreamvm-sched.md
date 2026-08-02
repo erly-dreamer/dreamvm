@@ -457,6 +457,16 @@ exception into the saved interpreter state, and re-enqueues the process. Exit
 cleanup cancels and reaps a pending trap. Trap candidates are indexed; do not
 replace that with a full process-table scan.
 
+Ready results carry an explicit ownership disposition. The default path deep
+copies the complete value into the resuming process, which remains mandatory
+for cross-process replies such as `process_info` and `io:get_line`. A native
+completion builder that runs under the scheduler-installed resuming arena may
+certify the complete result as already young-resident; only that certified path
+installs the value directly in X0. Normal completion and the exit-interrupt poll
+carry the same disposition. In both cases X0 becomes a GC root before the
+process can run or collect, and the physical young occupancy remains subject to
+the ordinary collection and `max_heap_size` checks.
+
 Trap futures are manually polled with a noop waker. Constructors must observe
 completion through repeated direct polls without relying on a runtime wake or
 Tokio cooperative-budget replenishment. Prefer a spawned producer plus a
@@ -718,7 +728,7 @@ Scheduler events, trace messages, monitor messages, `process_info`,
 shape is visible to BEAM code. Changes require the real-OTP differential
 oracles described by ADR 0016.
 
-The nondefault `dreamvm-sched/test-observability` feature adds two
+The nondefault `dreamvm-sched/test-observability` feature adds
 scheduler-local counter sets and forwards the process, collection, and socket
 builder observers needed by the stopped runtime packet. Fast-resume counters
 record each inline
@@ -759,6 +769,11 @@ intentionally unsupported because the counters are plain scheduler-owned
 integers. Caller-thread collection and socket-builder snapshots must likewise
 be taken inside each scheduler thread before it exits; joining the thread first
 cannot recover thread-local state.
+
+Trap-result ownership counters report certified local adoptions, generic home
+copy operations, and the young-region words allocated by those copies. They
+make a removed ownership pass visible without inferring it from later GC
+movement.
 
 This contract covers the inline same-process and switch-to-receiver gates. It
 does not observe the type-erased `unsafe-jit` in-region probe. That raw-pointer
