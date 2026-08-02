@@ -72,6 +72,19 @@ use erly_symbols::NodeName;
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 
+#[cfg(feature = "test-observability")]
+type StoppedFastResumeObservation = dreamvm_sched::fast_resume_observation::FastResumeSnapshot;
+#[cfg(not(feature = "test-observability"))]
+type StoppedFastResumeObservation = ();
+
+#[cfg(feature = "test-observability")]
+fn stopped_fast_resume_observation(scheduler: &Scheduler) -> StoppedFastResumeObservation {
+    scheduler.fast_resume_observation()
+}
+
+#[cfg(not(feature = "test-observability"))]
+fn stopped_fast_resume_observation(_scheduler: &Scheduler) -> StoppedFastResumeObservation {}
+
 /// The ceiling on the dirty/offload trap pool -- tokio's blocking pool, where
 /// every `#[bif(flavor = dirty_cpu | dirty_io)]` body and every `spawn_blocking`
 /// trap runs (v0.8 F2).
@@ -4496,6 +4509,16 @@ async fn run_node(
                 );
             });
         }
+        #[cfg(feature = "test-observability")]
+        {
+            let mut observations = vec![scheduler.fast_resume_observation()];
+            shim_siblings.shutdown(&mut observations);
+            crate::fast_resume_observation::write_if_requested(
+                scheduler_counts.total,
+                &observations,
+            );
+        }
+        #[cfg(not(feature = "test-observability"))]
         shim_siblings.shutdown();
         boot_sigterm_watch.abort();
         return Ok(exit_code);
@@ -4661,6 +4684,9 @@ async fn run_node(
     // K-A: the distributed path stays N=1 (the shim was run single-threaded, so
     // `shim_siblings` is inert here). Wind it down explicitly so the binding is
     // consumed on this path too -- a no-op for the empty handle.
+    #[cfg(feature = "test-observability")]
+    shim_siblings.shutdown(&mut Vec::new());
+    #[cfg(not(feature = "test-observability"))]
     shim_siblings.shutdown();
 
     // B-DIST: qualify a bare node name (`-sname x` / a short `--name x`) into the
@@ -6908,7 +6934,7 @@ struct ShimSiblings {
     /// parked in `park_for_io` wakes immediately and observes `stop`.
     inbox_notifies: Vec<std::sync::Arc<tokio::sync::Notify>>,
     /// The running sibling thread join handles.
-    handles: Vec<std::thread::JoinHandle<()>>,
+    handles: Vec<std::thread::JoinHandle<StoppedFastResumeObservation>>,
     /// The shared steal-enable gate for the whole scheduler set. Retained so
     /// the serving loop can apply the `DREAM_SERVING_STEAL` override when it
     /// reuses the shim's sibling threads.
@@ -6951,7 +6977,10 @@ impl ShimSiblings {
     /// parked sibling wakes and returns, then join (bounded -- a genuinely wedged
     /// sibling must not hang shutdown, so on the deadline we detach and let process
     /// exit reap it).
-    fn shutdown(self) {
+    fn shutdown(
+        self,
+        #[cfg(feature = "test-observability")] observations: &mut Vec<StoppedFastResumeObservation>,
+    ) {
         use std::sync::atomic::Ordering;
         if let Some(dynamic_dist) = &self.dynamic_dist {
             debug_assert!(matches!(
@@ -6970,6 +6999,11 @@ impl ShimSiblings {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             if h.is_finished() {
+                #[cfg(feature = "test-observability")]
+                if let Ok(observation) = h.join() {
+                    observations.push(observation);
+                }
+                #[cfg(not(feature = "test-observability"))]
                 let _ = h.join();
             }
         }
@@ -7056,7 +7090,7 @@ fn run_erl_shim_flags_scaled(
         )),
         endpoint_notifies,
     };
-    let handles: Vec<std::thread::JoinHandle<()>> = siblings
+    let handles: Vec<std::thread::JoinHandle<StoppedFastResumeObservation>> = siblings
         .into_iter()
         .zip(endpoints)
         .enumerate()
@@ -7075,7 +7109,7 @@ fn run_erl_shim_flags_scaled(
                     dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
                     loop {
                         if stop_sib.load(Ordering::Relaxed) {
-                            return;
+                            break;
                         }
                         // The dormant distribution-owner gate is deliberately
                         // one phase atomic read. It does not touch the endpoint
@@ -7137,19 +7171,20 @@ fn run_erl_shim_flags_scaled(
                         match result {
                             RunResult::Drained => {
                                 if stop_sib.load(Ordering::Relaxed) {
-                                    return;
+                                    break;
                                 }
                                 sib.park_for_io_public(10);
                             }
                             RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
                                 if dynamic_dist.phase() == DynamicDistWorkerPhase::Dormant =>
                             {
-                                return;
+                                break;
                             }
                             RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {}
                             _ => {}
                         }
                     }
+                    stopped_fast_resume_observation(&sib)
                 })
                 .expect("spawn sibling scheduler thread")
         })
@@ -10411,10 +10446,10 @@ async fn drive_scheduler_until_signal(
                 drive_done_signal.store(true, Ordering::Release);
             };
 
-        loop {
+        'drive: loop {
             if stop_drive.load(Ordering::Relaxed) {
                 finish(None, &mut on_demand, &mut scheduler);
-                return;
+                break 'drive;
             }
             // Teardown phase: apply kernel env hooks once, then deliver
             // shutdown signals to app masters.  Hooks run before
@@ -10499,7 +10534,7 @@ async fn drive_scheduler_until_signal(
             for _ in 0..1024 {
                 if stop_drive.load(Ordering::Relaxed) {
                     finish(None, &mut on_demand, &mut scheduler);
-                    return;
+                    break 'drive;
                 }
                 if dynamic_dist_cadence.check_due()
                     && let Some(dist) = on_demand.as_mut()
@@ -10518,7 +10553,7 @@ async fn drive_scheduler_until_signal(
                         // Teardown is complete.
                         if teardown_started {
                             finish(None, &mut on_demand, &mut scheduler);
-                            return;
+                            break 'drive;
                         }
                         // Idle with live work parked (e.g. a process blocked
                         // in `receive` awaiting a socket packet): PARK instead
@@ -10558,7 +10593,7 @@ async fn drive_scheduler_until_signal(
                         // this event on the interactive tty.
                         daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
                         finish(Some(1), &mut on_demand, &mut scheduler);
-                        return;
+                        break 'drive;
                     }
                     RunResult::HaltRequested(code) => {
                         let os_code = halt_code_for_exit(code);
@@ -10568,12 +10603,13 @@ async fn drive_scheduler_until_signal(
                             "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                         );
                         finish(Some(os_code as i32), &mut on_demand, &mut scheduler);
-                        return;
+                        break 'drive;
                     }
                     _ => {}
                 }
             }
         }
+        stopped_fast_resume_observation(&scheduler)
     };
 
     // Multi-scheduler R6: spawn one OS thread per SIBLING scheduler (none at
@@ -10601,7 +10637,7 @@ async fn drive_scheduler_until_signal(
         .iter()
         .map(|s| s.scheduler_inbox_notify())
         .collect();
-    let sibling_handles: Vec<std::thread::JoinHandle<()>> = siblings
+    let sibling_handles: Vec<std::thread::JoinHandle<StoppedFastResumeObservation>> = siblings
         .into_iter()
         .enumerate()
         .map(|(i, mut sib)| {
@@ -10618,7 +10654,7 @@ async fn drive_scheduler_until_signal(
                     dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
                     loop {
                         if stop_sib.load(Ordering::Relaxed) {
-                            return;
+                            break;
                         }
                         // `run_one_gated` honours `schedulers_online`: an offline
                         // sibling (id > online count) evacuates its runnable work
@@ -10631,17 +10667,18 @@ async fn drive_scheduler_until_signal(
                             // interval, never a hang).
                             RunResult::Drained => {
                                 if stop_sib.load(Ordering::Relaxed) {
-                                    return;
+                                    break;
                                 }
                                 sib.park_for_io_public(10);
                             }
                             // A sibling that observes the shared halt winds down.
                             RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
-                                return;
+                                break;
                             }
                             _ => {}
                         }
                     }
+                    stopped_fast_resume_observation(&sib)
                 })
                 .expect("spawn sibling scheduler drive thread")
         })
@@ -10778,10 +10815,16 @@ async fn drive_scheduler_until_signal(
     // the serve phase while the task above handles signals and deadlines on a
     // Tokio worker. When the loop returns, every fiber is dropped on the same
     // thread that first polled it.
+    #[cfg(feature = "test-observability")]
+    let primary_observation = tokio::task::block_in_place(drive_scheduler);
+    #[cfg(not(feature = "test-observability"))]
     tokio::task::block_in_place(drive_scheduler);
     shutdown_task
         .await
         .expect("scheduler shutdown coordinator task must not panic");
+
+    #[cfg(feature = "test-observability")]
+    let mut fast_resume_observations = vec![primary_observation];
 
     // Wind the sibling drive threads down (R6, none at N=1) BEFORE the tokio
     // runtime is dropped at the end of this stack. Set `stop`, then poke every
@@ -10808,6 +10851,11 @@ async fn drive_scheduler_until_signal(
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if h.is_finished() {
+            #[cfg(feature = "test-observability")]
+            if let Ok(observation) = h.join() {
+                fast_resume_observations.push(observation);
+            }
+            #[cfg(not(feature = "test-observability"))]
             let _ = h.join();
         }
         // else: drop(h) detaches -- left for process-exit reaping.
@@ -10818,7 +10866,13 @@ async fn drive_scheduler_until_signal(
     // tear them down with the same wake-then-bounded-join discipline (and BEFORE
     // the tokio runtime is dropped). Inert (empty handles) on the BUILD / N=1 / dist
     // paths -- there `shim_siblings` was already wound down or never populated.
+    #[cfg(feature = "test-observability")]
+    shim_siblings.shutdown(&mut fast_resume_observations);
+    #[cfg(not(feature = "test-observability"))]
     shim_siblings.shutdown();
+
+    #[cfg(feature = "test-observability")]
+    crate::fast_resume_observation::write_if_requested(n, &fast_resume_observations);
 
     // Return the exit code recorded by the scheduler loop, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);

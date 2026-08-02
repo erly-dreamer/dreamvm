@@ -684,8 +684,13 @@ fn cli_dep_line(profile: ManifestRuntimeProfile) -> String {
         ManifestRuntimeProfile::Otp => ", \"embedded-otp\"",
         ManifestRuntimeProfile::Elixir => ", \"embedded-otp\", \"embedded-elixir\"",
     };
+    let observation_feature = if cfg!(feature = "test-observability") {
+        ", \"test-observability\""
+    } else {
+        ""
+    };
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"unsafe-arena\", \"unsafe-jit\", \"alloc-jemalloc\"{runtime_features}] }}\n\
+        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"unsafe-arena\", \"unsafe-jit\", \"alloc-jemalloc\"{runtime_features}{observation_feature}] }}\n\
          dreamvm-native-code = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native-code\" }}\n",
         cli_version(),
         cli_version(),
@@ -2300,6 +2305,9 @@ fn static_artifact_runtime_identity(
             features.insert("embedded-otp".to_owned());
             features.insert("embedded-elixir".to_owned());
         }
+    }
+    if cfg!(feature = "test-observability") {
+        features.insert("test-observability".to_owned());
     }
     Ok(dreamvm_native_code::RuntimeIdentity {
         otp_release: env!("DREAM_SUPPORTED_OTP_RELEASE").to_owned(),
@@ -4089,6 +4097,21 @@ mod tests {
             "dreamvm-native = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }}",
             env!("CARGO_PKG_VERSION")
         )));
+    }
+
+    #[test]
+    fn generated_cargo_toml_inherits_only_this_build_commands_observer() {
+        let toml = generate_cargo_toml(
+            &BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap(),
+            Path::new("/workspace"),
+            Path::new("/workspace/build/dreamvm"),
+        );
+
+        assert_eq!(
+            toml.contains("\"test-observability\""),
+            cfg!(feature = "test-observability"),
+            "an assembled executable must inherit observation exactly when its generator has it"
+        );
     }
 
     #[test]

@@ -3668,6 +3668,44 @@ fn boot_then_sigterm(
     unreachable!("loop body returns or panics on the final attempt")
 }
 
+#[cfg(all(unix, feature = "test-observability"))]
+#[test]
+fn non_distributed_daemon_writes_merged_fast_resume_observation() {
+    let temp = tempfile::tempdir().expect("create output directory");
+    let output = temp.path().join("fast-resume.json");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let (status, stdout, stderr) = boot_then_sigterm("observed daemon", || {
+        let mut command = std::process::Command::new(&bin);
+        command
+            .args(["daemon", "--", "+S", "2"])
+            .env("DREAMVM_PERF_FAST_RESUME_JSON", &output);
+        command
+    });
+
+    assert!(
+        status.success(),
+        "observed daemon must stop cleanly, got {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&output).expect("daemon must write the requested report"),
+    )
+    .expect("report must be JSON");
+    assert_eq!(report["schema"], "dreamvm-fast-resume-v1");
+    assert_eq!(report["scheduler_count"], 2);
+    let attempts = report["attempts"].as_u64().unwrap();
+    let accepts = report["accepts"].as_u64().unwrap();
+    let declines = report["declines"].as_u64().unwrap();
+    assert_eq!(attempts, accepts + declines);
+    let reasons = report["decline_reasons"].as_object().unwrap();
+    assert_eq!(
+        reasons.len(),
+        dreamvm_sched::fast_resume_observation::FastResumeDeclineReason::ALL.len()
+    );
+    assert!(reasons.contains_key("registered_socket"));
+    assert!(reasons.contains_key("native_message_delivery"));
+    assert!(reasons.contains_key("pending_port_message"));
+}
+
 #[cfg(unix)]
 #[test]
 fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {

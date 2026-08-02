@@ -234,6 +234,26 @@ be polled during boot and must never move to another OS thread afterward.
 Tokio workers remain available for asynchronous I/O, signals, and shutdown
 coordination; they do not own scheduler state.
 
+The nondefault `test-observability` feature forwards the scheduler's
+fast-resume counters into the assembled-host boundary. A `dreamvm build`
+executable inherits this feature only when the build-command executable itself
+was compiled with it. On the non-distributed daemon path, each scheduler thread
+returns its stopped snapshot to the daemon owner. The owner joins fresh and
+shim-created siblings before merging snapshots. If
+`DREAMVM_PERF_FAST_RESUME_JSON` names an absolute path, completed shutdown
+writes a deterministic `dreamvm-fast-resume-v1` JSON report there. The report
+contains the scheduler count, attempts, accepts, total declines, and every
+named first decline reason, including zero-valued reasons. Missing scheduler
+snapshots, inconsistent accounting, and output failures fail loudly.
+
+This observer deliberately excludes the configured distributed-daemon path.
+That path has different scheduler ownership and is not used by the assembled
+Phoenix saturation rig. The feature adds plain counter increments and split
+guard branches to the observed scheduler path, so its report attributes a
+matched diagnostic run and must not be used as the headline throughput leg.
+Without the feature, generated manifests omit it and the daemon has no output
+path check, snapshot carriage, aggregation, or file write.
+
 The immutable atom table is selected before scheduler construction. An
 explicit `+t` value is validated through `AtomLimit` and wins over the cgroup
 memory advisory; without `+t`, the advisory may choose a smaller checked
@@ -704,6 +724,8 @@ The composition features are:
   needed to generate portable assembly projects;
 - `unsafe-arena` and `unsafe-jit`, which forward the measured runtime feature
   gates to their implementation crates;
+- `test-observability`, which forwards maintainer-only scheduler counters and
+  deterministic non-distributed daemon output;
 - `alloc-jemalloc` and `alloc-mimalloc`, which are mutually exclusive global
   allocator choices; and
 - `oom-hook`, an off-by-default hook that still requires Rust's unstable
