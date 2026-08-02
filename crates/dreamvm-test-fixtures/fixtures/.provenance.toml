@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-02T18:43:18Z"
-git_commit       = "90d5d8abec5288a68eaee40f604a47cfbb5ac35a"
+generated_at     = "2026-08-02T19:15:53Z"
+git_commit       = "c48ac86a662a176d21c5e3f2e0ca0a379706d430"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -202,6 +202,7 @@ json_encode2_decode3 = "66f81d920622c5c74d423de7c4112eb3c84e84e334a3f6b9fcf4eb26
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
 lattice_loop = "08fa0a4cd645d722188746303f31f20289ee3040756b152fc0505a2817e295ef"
+lists_ho_oracle = "f2702bc56a548c831406d6525a8dafc7e2707bf05fe1796b76c215126a5fcf2b"
 lists_parity_edges = "8c04ff391599cbcf6a54c74577176bedb5bb23e8fe7de65755ca7cc56c912c9d"
 logger_calls = "f2867bd54fb3be3e8c30d03b43074539f7f0f431e7f0371f306dc94a8a56d6c7"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"

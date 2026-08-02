@@ -1478,6 +1478,12 @@ static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.bea
 // otp/maps.beam preloaded. Source: sources/ho_bif_oracle_ext.erl. OTP 29.0.1.
 static HO_BIF_ORACLE_EXT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle_ext.beam");
 
+// Exact closure fixture for every `ho_only` row in
+// dreamvm-bif-lists/tests/oracles/lists_oracle.toml. The test-harness replay
+// dispatches each export through the scheduler and applies the shared exact
+// value/exception assertion. Source: sources/lists_ho_oracle.erl. OTP 29.0.1.
+static LISTS_HO_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/lists_ho_oracle.beam");
+
 // Preemption and park-survival coverage for yieldable native higher-order BIFs.
 // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.1.
 static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
@@ -2315,6 +2321,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "ho_bif_oracle_ext" => HO_BIF_ORACLE_EXT_BEAM,
+        "lists_ho_oracle" => LISTS_HO_ORACLE_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
         "otp/dict" => OTP_DICT_BEAM,
@@ -2615,6 +2622,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "jump_test",
         "kill_uncatchable_in_receive",
         "lists_parity_edges",
+        "lists_ho_oracle",
         "logger_calls",
         "logger_olp_probe",
         "mailbox_cap_fifo_intact",

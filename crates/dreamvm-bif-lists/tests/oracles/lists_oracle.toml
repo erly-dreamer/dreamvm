@@ -1132,12 +1132,12 @@ expected_value = "[]"
 #
 # These BIFs take a Fun argument and are dispatched via HO_BIF_REGISTRY /
 # HoBifTable, not BifTable. The oracle test (tests/oracle.rs) skips entries
-# where `ho_only = true`; expected values are confirmed correct against the
-# pinned OTP by `cargo xtask gen-lists-oracle` spot-checks (see ADR 0008).
+# where `ho_only = true`; `dreamvm-test-harness/tests/lists_ho_oracle.rs`
+# executes every one through its exact real closure and the scheduled VM.
 #
 # The `args` field is left empty for HO entries: the fun literal cannot be
-# serialised in the current term-notation format, and the TOML entry's purpose
-# is to document the canonical OTP value for future .beam-fixture-driven tests.
+# serialised in the current term-notation format. The corresponding export in
+# `lists_ho_oracle.beam` owns that input shape for executable replay.
 #
 # OTP source: lib/stdlib/src/lists.erl
 # Verified against OTP 29.0.1.

@@ -134,6 +134,12 @@ The crate's unit tests cover:
 - every supported term-notation form and its malformed boundaries;
 - placeholder binding and range errors.
 
+The `lists_ho_oracle` integration test is the workspace-level consumer for
+`dreamvm-bif-lists` entries that require a real closure. It discovers every
+`ho_only` row in the committed lists oracle, loads the matching pinned-OTP
+fixture, runs it through the scheduler, and uses `assert_matches_oracle` for an
+exact return or exception comparison.
+
 Consuming crates provide the end-to-end proof that their committed oracle
 files decode and match DREAM execution. Run:
 

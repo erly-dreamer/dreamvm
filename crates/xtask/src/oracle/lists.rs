@@ -40,8 +40,10 @@
 //! ho_bif_oracle.rs` end-to-end driver), so the generic `apply(lists, 'F',
 //! [Args])` path cannot reconstruct the call from `args = []`. They are the
 //! canonical `curated` case: the generator does NOT drive OTP for an
-//! `ho_only` entry and reads its value through verbatim. Closing this residual
-//! needs the interp-driven HO harness tracked in the backlog.
+//! `ho_only` entry and reads its value through verbatim. The scheduled
+//! `dreamvm-test-harness/tests/lists_ho_oracle.rs` replay independently executes
+//! every curated row through its exact committed closure fixture; this
+//! generator's non-HO capture path remains unchanged.
 
 use std::process::Command;
 

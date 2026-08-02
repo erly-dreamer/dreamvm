@@ -96,6 +96,10 @@ reset, distribution, exits, and scheduler migration now share that model.
 Atom-table inventories and crashdumps now follow each VM's own atom admission
 order. A co-resident VM that interned the same canonical atom earlier can no
 longer reorder another VM's diagnostics.
+Every higher-order row in the committed `lists` differential oracle now runs
+through a real pinned-OTP closure fixture and the scheduled interpreter. The
+ten rows that the layer-local BIF runner must skip are no longer accepted on
+the strength of adjacent broad tests alone.
 The `dreamvm crashdump` OTP-text path now decodes quoted atom rows before
 rendering JSON. Quote delimiters and escaped backslashes from real
 `erl_crash.dump` files no longer become part of the reported atom identity.

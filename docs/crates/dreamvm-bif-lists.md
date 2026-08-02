@@ -113,8 +113,11 @@ The verification layers answer different questions:
 - `tests/error_class.rs`, `edge_cases.rs`, and `cross_type_numeric.rs` pin
   clause failures, improper-list behavior, mixed numeric equality, and stable
   representative ordering.
-- `dreamvm/tests/ho_bif_oracle.rs` drives higher-order functions through real
-  loaded closures in the VM.
+- `dreamvm-test-harness/tests/lists_ho_oracle.rs` discovers and replays every
+  `ho_only` row from the lists oracle through exact committed closures and the
+  scheduled VM, comparing the complete OTP-authored return or exception.
+- `dreamvm/tests/ho_bif_oracle.rs` provides broader higher-order behavior and
+  stress coverage through real loaded closures in the VM.
 - `dreamvm/tests/ho_bif_preempt.rs` proves long operations yield and callbacks
   can park and resume without losing continuation state.
 - `dreamvm-bif-lists/tests/member_continuation.rs` pins the exact
@@ -145,9 +148,9 @@ The verification layers answer different questions:
   the real-bytecode suite covers multi-stage fairness, tail return, and a late
   improper-RHS `badarg`.
 - `cargo xtask gen-lists-oracle` regenerates the pure-BIF oracle after an OTP
-  bump. Higher-order rows in that file are reference inputs; the full-VM tests
-  own DREAM execution because adding the interpreter as this crate's dev
-  dependency would create a cycle.
+  bump. Higher-order rows in that file are executed by the test-harness replay
+  because adding the interpreter as this crate's dev dependency would create a
+  cycle.
 
 Run the crate tests for local work and `just gate` before committing. Changes
 to OTP-visible behavior also need the relevant full-VM differential.

@@ -43,8 +43,8 @@
 //!     shared `dream_oracle_fmt:fmt/1`) and cross-checks each exception
 //!     class + reason from OTP. The 10 `ho_only = true` entries are the curated
 //!     carve-out (their `fun` argument is not stored in the TOML, so the generic
-//!     `apply` path cannot reconstruct the call -- they are read through
-//!     verbatim until the interp-driven HO harness lands).
+//!     `apply` path cannot reconstruct the call). They are read through here and
+//!     executed exactly by the scheduled test-harness higher-order replay.
 //!   - `gen-maps-oracle`      (maps_oracle.toml) -- drives each entry's
 //!     `otp_expr` (a complete Erlang expression: constructs the canonical map
 //!     input, calls `maps:F(...)`, applies the projection the consuming test

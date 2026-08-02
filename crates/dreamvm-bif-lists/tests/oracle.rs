@@ -28,11 +28,11 @@
 //! 3. Adding that dependency chain would create a layer-7 -> layer-6 dev-dep
 //!    cycle (dreamvm-interp depends on dreamvm-bif-lists; not the reverse).
 //!
-//! The HO expected values are confirmed correct against pinned OTP by the
-//! `gen-lists-oracle` xtask spot-checks. End-to-end dispatch is covered by
-//! the scheduler G1 behaviour tests (e.g., `lists:all/2` via
-//! `supervisor:check_startspec`). The residual C.2 item is a lists-owned
-//! differential oracle that drives each HO BIF through a real closure.
+//! The HO expected values are executed separately by
+//! `dreamvm-test-harness/tests/lists_ho_oracle.rs`. That test discovers every
+//! `ho_only` row, loads the committed real closure fixture, drives the call
+//! through the scheduler, and applies the shared exact value/exception oracle
+//! assertion.
 
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::NativeOutcome;
@@ -58,8 +58,8 @@ struct ListsOracleEntry {
     expected_reason: Option<String>,
     /// When `true`, this entry is for a higher-order BIF that routes through
     /// `HoBifTable`, not `BifTable`. The oracle test skips these entries; the
-    /// expected values are verified by `cargo xtask gen-lists-oracle` spot-checks
-    /// against the pinned OTP. See the module-level doc for the rationale.
+    /// expected values are replayed through real closures by the workspace-level
+    /// higher-order oracle test. See the module-level doc for the rationale.
     #[serde(default)]
     ho_only: bool,
 }
@@ -113,7 +113,7 @@ fn lists_oracle_passes() {
     for entry in &oracle.entries {
         // Higher-order BIF entries route through HoBifTable, not BifTable.
         // They require a real interpreter + closure; skip in this test.
-        // Expected values are verified by `gen-lists-oracle` xtask spot-checks.
+        // The workspace-level higher-order oracle test executes these rows.
         if entry.ho_only {
             ho_skipped += 1;
             continue;
