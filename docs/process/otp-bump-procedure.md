@@ -73,8 +73,8 @@ The following crates have committed oracle artifacts:
 
 - `dreamvm-bif-erlang`: `bif_oracle.toml`, `zlib_oracle.toml`
 - `dreamvm-interp`: `interp_oracle.toml`
-- `dreamvm-process`: `process_oracle.toml`
-- `dreamvm-mailbox`: `mailbox_oracle.toml`
+- `dreamvm-process`: `process_oracle.toml` (including mailbox/receive-order
+  behavior owned by the process runtime)
 - `dreamvm-messaging`: `tests/fixtures/messaging_oracle.etf`
 - `dreamvm-sched`: `gc_stress_oracle.toml`
 - `dreamvm-bif-lists`: `lists_oracle.toml`

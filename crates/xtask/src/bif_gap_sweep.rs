@@ -406,6 +406,9 @@ fn known_bifs() -> MfaSet {
     for e in dreamvm_bif_file::BIF_REGISTRY {
         set.insert(e.module, e.function, e.arity);
     }
+    for e in dreamvm_bif_jiffy::BIF_REGISTRY {
+        set.insert(e.module, e.function, e.arity);
+    }
     // `dreamvm-bif-pg` uses a different dispatch shape (host-process
     // style) that doesn't expose a flat `BIF_REGISTRY` slice; pg's
     // `pg:*` functions are routed through `PgHostBifDispatch`. Mirror
@@ -551,6 +554,12 @@ mod tests {
         );
         // maps:get/2 from dreamvm-bif-maps.
         assert!(known.contains("maps", "get", 2), "maps:get/2 must be known");
+        // jiffy:decode/2 from dreamvm-bif-jiffy. The sweep used to omit this
+        // registry even though xtask already links it for duplicate checks.
+        assert!(
+            known.contains("jiffy", "decode", 2),
+            "jiffy:decode/2 must be known"
+        );
         // pg:get_members/2 -- hard-coded host-dispatch mirror.
         assert!(
             known.contains("pg", "get_members", 2),

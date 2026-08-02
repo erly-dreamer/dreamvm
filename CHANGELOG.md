@@ -91,6 +91,13 @@ MFA across unknown ciphers, key families and curves, public-key algorithms and
 digests, RSA crypt directions, `supports/1`, and `bytes_to_integer/1`.
 `strong_rand_bytes/1` also rejects sizes above `INT_MAX` before allocation.
 
+OTP oracle tooling now recursively canonicalizes maps and round-trips nested
+partial-bit binaries, shares the interpreter JSON fixture path inventory, and
+reports runtime errors distinctly from malformed oracle entries. Trace fixture
+rewrites and the BIF gap inventory now cover their complete registered
+surfaces. The orphaned mailbox-value-crate generator has been retired; mailbox
+and selective-receive parity remain owned by the maintained process oracle.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

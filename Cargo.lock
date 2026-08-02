@@ -7201,6 +7201,7 @@ dependencies = [
  "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-test-fixtures",
+ "dreamvm-test-harness",
  "dreamvm-test-toolchain",
  "erly-beam-format",
  "erly-symbols",

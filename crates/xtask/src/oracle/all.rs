@@ -57,14 +57,6 @@
 //!                             runs it in verify-only mode. The 2 curated status
 //!                             entries are the carve-out -- their ProcessStatus
 //!                             projection is not BEAM-observable from a one-liner)
-//!   dreamvm-mailbox        -- gen-mailbox-oracle  (mailbox_oracle.toml; FULL
-//!                             regenerator -- drives each of the 15 entries'
-//!                             otp_expr (same oracle_tag -> otp_expr harness as
-//!                             maps/process) and authors expected_value as a
-//!                             {consumed,remaining} or {first,second,remaining}
-//!                             tuple. All 15 entries are deterministic; no curated
-//!                             entries. The aggregate sweep runs it in verify-only
-//!                             mode so the worktree stays clean)
 //!   dreamvm-sched          -- gen-gc-oracle       (gc_stress_oracle.toml; FULL
 //!                             regenerator for the gc_stress oracle -- drives each
 //!                             of the 4 entries' otp_expr (the gc_stress recurrence
@@ -160,9 +152,9 @@ use super::{
     gen_logger_oracle, gen_pg_oracle, verify_application_oracle, verify_asn1_oracle,
     verify_bif_oracle, verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle,
     verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
-    verify_jiffy_oracle, verify_lists_oracle, verify_loader_oracle, verify_mailbox_oracle,
-    verify_maps_oracle, verify_messaging_oracle, verify_persistent_term_oracle,
-    verify_process_oracle, verify_zlib_oracle, verify_zstd_oracle,
+    verify_jiffy_oracle, verify_lists_oracle, verify_loader_oracle, verify_maps_oracle,
+    verify_messaging_oracle, verify_persistent_term_oracle, verify_process_oracle,
+    verify_zlib_oracle, verify_zstd_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -238,16 +230,6 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "gen-process-oracle",
             "dreamvm-process",
             verify_process_oracle,
-        ),
-        // verify-only: regenerates in memory from OTP (driving each entry's
-        // otp_expr -- the {consumed, remaining} tuple projection) and compares
-        // byte-for-byte, never writes, so the aggregate sweep does not dirty the
-        // worktree. `gen-mailbox-oracle` remains the real (writing) regenerator.
-        // All 15 entries are otp_regen; no curated entries.
-        (
-            "gen-mailbox-oracle",
-            "dreamvm-mailbox",
-            verify_mailbox_oracle,
         ),
         (
             "gen-messaging-oracle",

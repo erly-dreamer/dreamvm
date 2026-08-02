@@ -32,7 +32,9 @@
 //!   `recv_marker:recv_and_match`). Omitting the field defaults to `false`.
 
 use dreamvm_term::Term;
-use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};
+use dreamvm_test_harness::{
+    CallResult, OracleEntry, assert_matches_oracle, gen_oracle_input, load_oracle,
+};
 
 // ---------------------------------------------------------------------------
 // Extended oracle entry -- reads fixture and function extra fields.
@@ -191,10 +193,7 @@ fn interp_oracle_passes() {
         // Some fixtures call into OTP stdlib modules not in the harness baseline
         // (otp/lists and otp/maps). Load extras before the fixture so CallExt
         // dispatch resolves them at call time without a code-path lookup.
-        if fixture_name == "json_decode_unicode"
-            || fixture_name == "json_differential"
-            || fixture_name == "json_encode2_decode3"
-        {
+        if gen_oracle_input::interp_fixture_requires_otp_json(fixture_name) {
             harness
                 .load_fixture("otp/json")
                 .expect("otp/json.beam must load for the json fixtures");

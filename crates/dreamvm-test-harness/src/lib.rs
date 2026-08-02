@@ -469,7 +469,8 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 ///
 /// `expected_value` and `expected_reason` are parsed via
 /// [`parse_term_notation`], which covers integers, bignums, floats, atoms
-/// (bare and quoted), proper lists, tuples, and binaries. `Pid(N)` / `Ref(N)`
+/// (bare and quoted), proper lists, tuples, maps, binaries, and formatter-style
+/// partial-bit binaries. `Pid(N)` / `Ref(N)`
 /// placeholders are *not* resolvable here: this entry point supplies empty
 /// bindings, so an entry whose expected term contains a live pid/ref will
 /// fail to parse. Entries that carry live pid or ref placeholders cannot be
@@ -532,6 +533,17 @@ pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
                     entry.name, exc.value
                 );
             }
+        }
+
+        // A VM failure is not an oracle-schema failure. Keep this distinct
+        // from the malformed-entry arm so a runtime regression identifies the
+        // actual error that displaced the expected BEAM exception.
+        (Err(error), None, Some(expected_class)) => {
+            panic!(
+                "oracle entry {:?}: expected BEAM exception of class \
+                 {expected_class:?}, got VM error: {error}",
+                entry.name
+            );
         }
 
         // Mismatch: expected Ok but got Err.
@@ -1212,16 +1224,15 @@ impl<'a> Parser<'a> {
     }
 
     // -----------------------------------------------------------------------
-    // Binary: `<<>>`, `<<1,2,3>>`, `<<"text">>`, or a mix `<<"GET", 32>>`
+    // Binary: `<<>>`, `<<1,2,3>>`, `<<"text">>`, or `<<255,5:3>>`
     // -----------------------------------------------------------------------
 
     /// Parse a binary literal in BEAM `<<...>>` notation.
     ///
     /// Supports a comma-separated sequence of byte integers (`0..=255`) and
     /// double-quoted string literals (each character contributing its UTF-8
-    /// bytes). This is the byte-granular subset DREAM's `Repr::Binary`
-    /// represents; bit-size segments (`<<X:4>>`) are not supported (DREAM has
-    /// no bitstring representation yet -- see dreamvm-term's binary deferral).
+    /// bytes). The final segment may use the canonical formatter's partial-bit
+    /// form `Value:Bits`, where `Bits` is `1..=7` and `Value` fits that width.
     fn parse_binary(&mut self) -> Result<Term, ParseError> {
         // Consume the opening `<<`.
         self.expect_byte(b'<')?;
@@ -1229,6 +1240,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
 
         let mut bytes: Vec<u8> = Vec::new();
+        let mut partial_bits: Option<u8> = None;
 
         // Empty binary `<<>>`.
         if self.peek() == Some(b'>') {
@@ -1287,7 +1299,48 @@ impl<'a> Parser<'a> {
                             "byte value {n} out of range 0..=255 in binary literal"
                         )));
                     }
-                    bytes.push(n as u8);
+                    self.skip_ws();
+                    if self.peek() == Some(b':') {
+                        self.pos += 1;
+                        self.skip_ws();
+                        let bits_start = self.pos;
+                        while self.pos < self.input.len()
+                            && self.input.as_bytes()[self.pos].is_ascii_digit()
+                        {
+                            self.pos += 1;
+                        }
+                        if bits_start == self.pos {
+                            return Err(ParseError(
+                                "missing bit width after ':' in binary literal".to_string(),
+                            ));
+                        }
+                        let bits_text = &self.input[bits_start..self.pos];
+                        let bits: u8 = bits_text.parse().map_err(|_| {
+                            ParseError(format!(
+                                "malformed bit width {bits_text:?} in binary literal"
+                            ))
+                        })?;
+                        if !(1..=7).contains(&bits) {
+                            return Err(ParseError(format!(
+                                "partial bit width {bits} out of range 1..=7 in binary literal"
+                            )));
+                        }
+                        if n >= (1u16 << bits) {
+                            return Err(ParseError(format!(
+                                "partial bit value {n} does not fit in {bits} bits"
+                            )));
+                        }
+                        bytes.push((n as u8) << (8 - bits));
+                        partial_bits = Some(bits);
+                        self.skip_ws();
+                        if self.peek() != Some(b'>') {
+                            return Err(ParseError(
+                                "partial-bit segment must be the final binary segment".to_string(),
+                            ));
+                        }
+                    } else {
+                        bytes.push(n as u8);
+                    }
                 }
                 Some(b) => {
                     return Err(ParseError(format!(
@@ -1324,7 +1377,13 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Term::binary(bytes))
+        match partial_bits {
+            Some(bits) => {
+                let bit_len = ((bytes.len() - 1) * 8 + usize::from(bits)) as u64;
+                Ok(Term::bitstring(bytes.into(), 0, bit_len))
+            }
+            None => Ok(Term::binary(bytes)),
+        }
     }
 }
 
@@ -1384,11 +1443,11 @@ fn string_segment_byte(ch: char, column: usize) -> Result<u8, ParseError> {
 // gen_oracle_input helpers
 // ---------------------------------------------------------------------------
 
-/// Curated input builders used by xtask oracle-generation subcommands.
+/// Shared inputs and fixture-loading decisions used by oracle generators.
 ///
-/// These are the single source of truth for what inputs each oracle covers.
-/// The xtask `gen-<crate>-oracle` subcommands consume these builders to
-/// produce the input sets they drive against `erl -noshell`.
+/// These keep OTP-side generation and DREAM-side replay aligned where both
+/// need the same inventory. The xtask `gen-<crate>-oracle` subcommands consume
+/// the input builders to produce the sets they drive against `erl -noshell`.
 pub mod gen_oracle_input {
     use crate::Term;
 
@@ -1426,6 +1485,17 @@ pub mod gen_oracle_input {
     /// table.  The xtask command interns them against a live OTP node.
     pub fn common_atoms() -> &'static [&'static str] {
         &["true", "false", "ok", "error", "undefined"]
+    }
+
+    /// Whether an interpreter fixture calls OTP's committed `json.beam`.
+    ///
+    /// Both the OTP-side generator and DREAM-side consumer use this predicate
+    /// so their fixture code paths cannot silently drift apart.
+    pub fn interp_fixture_requires_otp_json(fixture: &str) -> bool {
+        matches!(
+            fixture,
+            "json_decode_unicode" | "json_differential" | "json_encode2_decode3"
+        )
     }
 }
 
@@ -1745,6 +1815,23 @@ expected_exception = "error"
     }
 
     #[test]
+    #[should_panic(expected = "got VM error: unknown module")]
+    fn assert_matches_oracle_reports_non_call_vm_error() {
+        let result = CallResult {
+            result: Err(VmError::UnknownModule("missing_fixture".to_string())),
+        };
+        let entry = OracleEntry {
+            name: "vm_error_instead_of_exception".to_string(),
+            args: Vec::new(),
+            expected_value: None,
+            expected_exception: Some("error".to_string()),
+            expected_reason: Some("undef".to_string()),
+        };
+
+        assert_matches_oracle(&result, &entry);
+    }
+
+    #[test]
     fn oracle_entry_without_expected_reason_deserializes() {
         // `expected_reason` is optional so class-only captures remain valid.
         let toml_str = r#"
@@ -1806,6 +1893,20 @@ expected_exception = "error"
         assert!(atoms.contains(&"false"));
         assert!(atoms.contains(&"ok"));
         assert!(atoms.contains(&"error"));
+    }
+
+    #[test]
+    fn interp_json_fixture_code_path_inventory_is_shared() {
+        for fixture in [
+            "json_decode_unicode",
+            "json_differential",
+            "json_encode2_decode3",
+        ] {
+            assert!(gen_oracle_input::interp_fixture_requires_otp_json(fixture));
+        }
+        assert!(!gen_oracle_input::interp_fixture_requires_otp_json(
+            "factorial"
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -2114,6 +2215,32 @@ expected_exception = "error"
     fn parse_term_notation_parses_single_byte_binary() {
         let result = parse_term_notation("<<255>>").unwrap();
         assert_eq!(result, Term::binary(vec![255u8]));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_formatter_partial_bit_tail() {
+        let result = parse_term_notation("<<255, 5:3>>").unwrap();
+        let expected = Term::bitstring(vec![255, 0b1010_0000].into(), 0, 11);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_term_notation_parses_nested_map_with_partial_bit_tail() {
+        let result = parse_term_notation("#{outer => #{bits => <<1, 2:2>>}}").unwrap();
+        let bits = Term::bitstring(vec![1, 0b1000_0000].into(), 0, 10);
+        let inner = Term::map_from_pairs(vec![(make_atom_term("bits").unwrap(), bits)]);
+        let expected = Term::map_from_pairs(vec![(make_atom_term("outer").unwrap(), inner)]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_term_notation_rejects_non_tail_or_invalid_partial_segments() {
+        for invalid in ["<<1:0>>", "<<1:8>>", "<<8:3>>", "<<1:3, 2>>"] {
+            assert!(
+                parse_term_notation(invalid).is_err(),
+                "formatter-only partial segment syntax must reject {invalid:?}"
+            );
+        }
     }
 
     #[test]

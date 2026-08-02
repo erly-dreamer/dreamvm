@@ -69,17 +69,6 @@
 //!     invariant), which `is_process_alive/1` flattens to a lossy boolean, so
 //!     authoring them from OTP would weaken the assertion -- read through
 //!     verbatim, manually verified against `erl_proc_sig_queue.c`.
-//!   - `gen-mailbox-oracle`   (mailbox_oracle.toml) -- FULL regenerator via the
-//!     same `oracle_tag` -> `otp_expr` harness. Each of the 15 entries carries an
-//!     `otp_expr` that sends messages to self, runs the exact receive sequence,
-//!     and evaluates to a `dream_oracle_fmt:fmt/1`-rendered tuple of all the
-//!     BEAM-observable scalars the consuming test compares: `{ConsumedValue,
-//!     RemainingQueueLen}` for one-consumed entries, `{First, Second,
-//!     RemainingQueueLen}` for two-consumed entries. The `suspend` atom marks the
-//!     after-0 no-match path. All 15 entries are deterministic (pure integer
-//!     arithmetic determined by the send sequence); there are no curated entries.
-//!     The consuming test was updated from per-field named fields to the canonical
-//!     `expected_value` tuple field.
 //!   - `gen-gc-oracle`        (gc_stress_oracle.toml) -- FULL regenerator for the
 //!     gc_stress oracle. Each of the 4 entries carries an `otp_expr` that inlines
 //!     the gc_stress recurrence (`F = fun F(0,A)->A; F(N,A) when N>0 -> F(N-1,
@@ -248,7 +237,6 @@ mod jiffy;
 mod lists;
 mod loader;
 mod logger;
-mod mailbox;
 mod maps;
 mod messaging;
 mod persistent_term;
@@ -287,8 +275,6 @@ pub(crate) use lists::verify_lists_oracle;
 pub use loader::gen_loader_oracle;
 pub(crate) use loader::verify_loader_oracle;
 pub use logger::gen_logger_oracle;
-pub use mailbox::gen_mailbox_oracle;
-pub(crate) use mailbox::verify_mailbox_oracle;
 pub use maps::gen_maps_oracle;
 pub(crate) use maps::verify_maps_oracle;
 pub use messaging::gen_messaging_oracle;
@@ -337,14 +323,14 @@ pub(crate) fn workspace_root() -> Result<PathBuf, String> {
 ///      churn the file purely cosmetically.
 ///
 /// `dream_oracle_fmt:fmt/1` renders every binary as numeric bytes (with a
-/// trailing `N:Bits` segment for a sub-byte tail) and every list element-by-
-/// element, deferring only atoms / integers / floats / pids to `~p`. The result
-/// is the canonical notation the DREAM-side `parse_term_notation` consumes.
+/// trailing `N:Bits` segment for a sub-byte tail), and recursively formats
+/// tuples, maps, and lists, deferring only scalar terms to `~p`. The result is
+/// the canonical notation the DREAM-side `parse_term_notation` consumes.
 ///
 /// Shared by the interp and BIF oracle regenerators (both author term values
 /// from OTP output -- ADR 0008 amendment).
 pub(crate) fn compile_term_formatter() -> Result<tempfile::TempDir, String> {
-    const FORMATTER_SRC: &str = r#"-module(dream_oracle_fmt).
+    const FORMATTER_SRC: &str = r##"-module(dream_oracle_fmt).
 -export([fmt/1]).
 fmt(T) -> lists:flatten(f(T)).
 f(B) when is_bitstring(B) ->
@@ -358,13 +344,16 @@ f(B) when is_bitstring(B) ->
   ["<<", lists:join(",", Head ++ Tail), ">>"];
 f(T) when is_tuple(T) ->
   ["{", lists:join(",", [f(E) || E <- tuple_to_list(T)]), "}"];
+f(M) when is_map(M) ->
+  Pairs = maps:to_list(M),
+  ["#{", lists:join(",", [[f(K), "=>", f(V)] || {K,V} <- Pairs]), "}"];
 f(L) when is_list(L) -> fmt_list(L, []);
 f(T) -> io_lib:format("~p", [T]).
 fmt_list([], Acc) -> ["[", lists:join(",", lists:reverse(Acc)), "]"];
 fmt_list([H|T], Acc) when is_list(T); T =:= [] -> fmt_list(T, [f(H)|Acc]);
 fmt_list([H|T], Acc) ->
   ["[", lists:join(",", lists:reverse([f(H)|Acc])), "|", f(T), "]"].
-"#;
+"##;
 
     let dir = tempfile::Builder::new()
         .prefix("dream-oracle-fmt-")
@@ -435,4 +424,32 @@ pub(crate) fn read_pinned_otp_version(workspace_root: &Path) -> Result<String, S
                 mise_path.display()
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_formatter_recurses_through_maps() {
+        let formatter = compile_term_formatter().expect("compile canonical formatter");
+        let output = Command::new("mise")
+            .args(["exec", "--", "erl", "-noshell", "-pa"])
+            .arg(formatter.path())
+            .args([
+                "-eval",
+                "io:format(\"~s\", [dream_oracle_fmt:fmt(#{outer => [<<65>>, <<5:3>>]})]), halt().",
+            ])
+            .output()
+            .expect("run canonical formatter under pinned OTP");
+        assert!(
+            output.status.success(),
+            "formatter probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rendered = String::from_utf8(output.stdout).expect("formatter output is UTF-8");
+        assert_eq!(rendered, "#{outer=>[<<65>>,<<5:3>>]}");
+        dreamvm_test_harness::parse_term_notation(&rendered)
+            .expect("canonical nested map and partial-bit output must round-trip");
+    }
 }

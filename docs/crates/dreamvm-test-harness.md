@@ -60,9 +60,9 @@ Individual crates own their oracle files and any extended entry fields they
 need. Generator commands live in `xtask`; the harness does not invoke OTP or
 write fixtures.
 
-`gen_oracle_input` contains the small shared input sets used by generator
-commands. Keep behavior-specific input selection with the crate whose oracle
-uses it.
+`gen_oracle_input` contains small shared input sets and cross-side fixture-load
+predicates used by generators and consumers. Keep behavior-specific input
+selection with the crate whose oracle uses it.
 
 ## Term notation
 
@@ -76,7 +76,9 @@ oracle files into `Term` values. It supports:
 - tuples;
 - maps such as `#{}` and `#{a => 1}`, whose keys are sorted into BEAM term
   order with a later duplicate key winning, matching `maps:from_list/1`;
-- byte-oriented binaries such as `<<1, 2, 255>>` and `<<"GET">>`.
+- byte-oriented binaries such as `<<1, 2, 255>>` and `<<"GET">>`;
+- canonical partial-bit binaries such as `<<255, 5:3>>`, with a final
+  `Value:Bits` segment whose width is `1..=7`.
 
 Quoted atoms and the string segments of a binary accept the escape grammar
 `erl_scan` defines, which is the grammar OTP's `~p` emits: the named escapes
@@ -94,9 +96,11 @@ supplies their concrete values through `TermBindings`. Plain
 silently.
 
 The notation intentionally covers oracle needs rather than all Erlang syntax.
-It does not currently parse bitstring segments, strings as charlists, or general
-Erlang expressions. Add a form when an executable oracle needs it and pin both
-successful and malformed inputs in parser tests.
+It does not parse general bit-syntax specifications, strings as charlists, or
+general Erlang expressions. Partial-bit syntax is restricted to the final
+numeric segment emitted by the canonical oracle formatter. Add a form when an
+executable oracle needs it and pin both successful and malformed inputs in
+parser tests.
 
 Parsing failures return `ParseError`; malformed oracle text must not panic the
 test process before the caller can report which entry failed.

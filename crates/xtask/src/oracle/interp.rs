@@ -300,10 +300,9 @@ fn drive_fixture(
         "-pa".into(),
         fmt_dir.display().to_string(),
     ];
-    // json_decode_unicode / json_differential call into json.beam (otp/json);
-    // add it to the path (mirrors the DREAM-side test's extra
-    // load_fixture("otp/json")).
-    if fixture == "json_decode_unicode" || fixture == "json_differential" {
+    // These fixtures call into json.beam (otp/json). The shared predicate also
+    // drives the DREAM-side load_fixture("otp/json") decision.
+    if dreamvm_test_harness::gen_oracle_input::interp_fixture_requires_otp_json(fixture) {
         args.push("-pa".into());
         args.push(fixtures_dir.join("otp").display().to_string());
     }

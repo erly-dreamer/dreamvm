@@ -99,7 +99,7 @@ Oracle generation + verification (ADR 0008):
   - **Spot-checkers** drive `erl -noshell` (or `iex`) over a
     representative subset and confirm the committed oracle still matches
     the canonical implementation, without rewriting the file. The set:
-    `gen-counters-oracle`, `gen-process-oracle`, `gen-mailbox-oracle`,
+    `gen-counters-oracle`, `gen-process-oracle`,
     `gen-gc-oracle`, `gen-maps-oracle`, `gen-persistent-term-oracle`,
     `gen-code-server-oracle`, `gen-ets-oracle`, `gen-pg-oracle`,
     `gen-application-oracle`, `gen-logger-oracle`,
@@ -110,6 +110,9 @@ Oracle generation + verification (ADR 0008):
     the `dreamvm-messaging` differential as one ETF transcript. Its `--verify`
     mode compares a stable protocol projection because runtime pids, refs,
     node names, and connection ids are intentionally opaque.
+  - Receive queues and selective receive are owned by `dreamvm-process`; their
+    maintained mailbox differential is therefore part of
+    `gen-process-oracle`. There is no separate mailbox-value-crate oracle.
   - `gen-maps-oracle` is the next conversion target but is blocked: its
     inputs are not in the TOML (`args = []`); the consuming test builds
     each map keyed by an `oracle_tag`, so a TOML-only regenerator cannot
