@@ -66,23 +66,58 @@ def diagnostic_event(message: str, **fields: object) -> str:
     )
 
 
+def ready_native_observation(
+    definition: object, **overrides: int
+) -> dict[str, object]:
+    snapshot = {
+        field: 0 for field in HARNESS.READY_NATIVE_DEFINITION_COUNTER_FIELDS
+    }
+    snapshot.update(overrides)
+    return {
+        "selector": {
+            "raw_beam_sha256": definition.raw_beam_sha256,
+            "entry_label": definition.entry_label,
+            "role": definition.role,
+        },
+        "snapshot": snapshot,
+        "site_counts_zero": True,
+    }
+
+
 def ready_marker(subject: dict[str, object]) -> str:
     ready_counters = subject["counters"]["ready"]
+    fields = {
+        "message": HARNESS.READY_BOUNDARY_MESSAGE,
+        "schema_version": 1,
+        "phase": "ready",
+        "pid": subject["pid"],
+        "execution": subject["execution"],
+        "runtime": subject["runtime"],
+        "bundle": subject["bundle"],
+        "vm_count": subject["vm_count"],
+        "elapsed_us": subject["timings_us"]["boundaries"]["ready"],
+        **ready_counters,
+    }
+    native = subject.get("ready_native_definition")
+    if native is not None:
+        fields.update(
+            {
+                "ready_native_raw_beam_sha256": native["selector"][
+                    "raw_beam_sha256"
+                ],
+                "ready_native_entry_label": native["selector"]["entry_label"],
+                "ready_native_role": native["selector"]["role"],
+                "ready_native_site_counts_zero": native["site_counts_zero"],
+                **{
+                    f"ready_native_{field}": native["snapshot"][field]
+                    for field in HARNESS.READY_NATIVE_DEFINITION_COUNTER_FIELDS
+                },
+            }
+        )
     return json.dumps(
         {
             "target": HARNESS.READY_BOUNDARY_TARGET,
-            "fields": {
-                "message": HARNESS.READY_BOUNDARY_MESSAGE,
-                "schema_version": 1,
-                "phase": "ready",
-                "pid": subject["pid"],
-                "execution": subject["execution"],
-                "runtime": subject["runtime"],
-                "bundle": subject["bundle"],
-                "vm_count": subject["vm_count"],
-                "elapsed_us": subject["timings_us"]["boundaries"]["ready"],
-                **ready_counters,
-            },
+            "fields": fields,
         }
     )
 
@@ -117,6 +152,57 @@ class PerfAotMultivmTest(unittest.TestCase):
             HARNESS.csv_choices("aot,guess", HARNESS.EXECUTIONS)
         with self.assertRaises(Exception):
             HARNESS.csv_positive_integers("1,0")
+
+    def test_ready_native_definition_parser_is_exact_and_role_bounded(self) -> None:
+        digest = "AB" * 32
+        entry = HARNESS.ready_native_definition(f"{digest}:17:entry")
+        fused = HARNESS.ready_native_definition(f"{'cd' * 32}:23:fused-call")
+
+        self.assertEqual(entry.raw_beam_sha256, digest.lower())
+        self.assertEqual(entry.entry_label, 17)
+        self.assertEqual(entry.role, "entry")
+        self.assertEqual(fused.role, "fused-call")
+        for rejected in (
+            f"{'00' * 31}:1:entry",
+            f"{'gg' * 32}:1:entry",
+            f"{'00' * 32}:-1:entry",
+            f"{'00' * 32}:4294967296:entry",
+            f"{'00' * 32}:1:fused-body",
+            f"{'00' * 32}:1",
+        ):
+            with self.subTest(rejected=rejected), self.assertRaises(Exception):
+                HARNESS.ready_native_definition(rejected)
+
+    def test_ready_native_definition_cli_selects_one_in_process_scenario(self) -> None:
+        definition = f"{'78' * 32}:41:fused-call"
+        args = HARNESS.arguments(
+            [
+                "--execution-modes",
+                "dynamic",
+                "--runtime-profiles",
+                "otp",
+                "--bundle-strategies",
+                "clone",
+                "--vm-counts",
+                "1",
+                "--process-topologies",
+                "in-process",
+                "--ready-native-definition",
+                definition,
+            ]
+        )
+
+        self.assertEqual(
+            HARNESS.ready_native_definition_scenario(args),
+            HARNESS.Scenario("dynamic", "otp", "clone", 1),
+        )
+        args.execution_modes = HARNESS.EXECUTIONS
+        with self.assertRaisesRegex(ValueError, "exactly one execution mode"):
+            HARNESS.ready_native_definition_scenario(args)
+        args.execution_modes = ("dynamic",)
+        args.process_topologies = ("separate-sequential",)
+        with self.assertRaisesRegex(ValueError, "in-process only"):
+            HARNESS.ready_native_definition_scenario(args)
 
     def test_fixture_uses_only_the_committed_rec_mutual_module(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -168,6 +254,17 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertIn("const PROTOCOL_STEPS", source)
         self.assertNotIn("dreamvm::Vm", source)
 
+    def test_subject_template_installs_fail_closed_definition_probe_before_vms(self) -> None:
+        source = HARNESS.SUBJECT_MAIN.read_text(encoding="utf-8")
+
+        self.assertLess(
+            source.index("NativeBoundaryProbe::install"),
+            source.index("let mut bundle_build_us"),
+        )
+        self.assertIn("NativeSourceLocation::BeamInstruction { offset: u64::MAX }", source)
+        self.assertIn("impossible native site selector recorded", source)
+        self.assertIn('"fused-call" => Ok(Self::FusedCall)', source)
+
     def test_subject_template_separates_minimal_and_otp_counter_contracts(self) -> None:
         source = HARNESS.SUBJECT_MAIN.read_text(encoding="utf-8")
 
@@ -192,6 +289,38 @@ class PerfAotMultivmTest(unittest.TestCase):
         accepted["counter_classification"] = "observational"
         with self.assertRaisesRegex(ValueError, "classification"):
             HARNESS.validate_subject_payload(accepted, scenario, "warm-call")
+
+    def test_subject_payload_joins_only_the_requested_ready_definition(self) -> None:
+        scenario = HARNESS.Scenario("dynamic", "otp", "clone", 1)
+        definition = HARNESS.ReadyNativeDefinition("12" * 32, 17, "entry")
+        accepted = payload(scenario, "ready")
+        accepted["ready_native_definition"] = ready_native_observation(
+            definition,
+            dynamic_entry_attempts=2,
+            native_completions=2,
+        )
+
+        self.assertIs(
+            HARNESS.validate_subject_payload(
+                accepted, scenario, "ready", definition
+            ),
+            accepted,
+        )
+        with self.assertRaisesRegex(ValueError, "unrequested"):
+            HARNESS.validate_subject_payload(accepted, scenario, "ready")
+        with self.assertRaisesRegex(ValueError, "site counts"):
+            accepted["ready_native_definition"]["site_counts_zero"] = False
+            HARNESS.validate_subject_payload(
+                accepted, scenario, "ready", definition
+            )
+        accepted["ready_native_definition"]["site_counts_zero"] = True
+        accepted["ready_native_definition"]["snapshot"][
+            "native_resumes"
+        ] = -1
+        with self.assertRaisesRegex(ValueError, "invalid counts"):
+            HARNESS.validate_subject_payload(
+                accepted, scenario, "ready", definition
+            )
 
     def test_subject_payload_omits_boundaries_after_terminal_phase(self) -> None:
         scenario = HARNESS.Scenario("dynamic", "minimal", "factory", 8)
@@ -721,6 +850,41 @@ class PerfAotMultivmTest(unittest.TestCase):
         )
         self.assertEqual(capture["diagnostics"]["unique_modules"], 1)
 
+    def test_ready_loader_capture_joins_exact_definition_snapshot(self) -> None:
+        scenario = HARNESS.Scenario("dynamic", "otp", "clone", 1)
+        definition = HARNESS.ReadyNativeDefinition("34" * 32, 23, "fused-call")
+        subject = payload(scenario, "ready")
+        subject["ready_native_definition"] = ready_native_observation(
+            definition,
+            dynamic_entry_attempts=4,
+            native_completions=3,
+            native_deoptimizations=1,
+        )
+        transcript = ready_marker(subject) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = pathlib.Path(directory) / "ready.jsonl"
+
+            def run_subject(*args: object, **kwargs: object) -> dict[str, object]:
+                self.assertEqual(kwargs["ready_native_definition"], definition)
+                log_path.write_text(transcript, encoding="utf-8")
+                return {"wall_ms": 10.0, "subject": subject, "resources": {}}
+
+            with mock.patch.object(HARNESS, "run_subject", side_effect=run_subject):
+                capture = HARNESS.capture_ready_loader_resource(
+                    {mode: pathlib.Path(f"/{mode}") for mode in HARNESS.EXECUTIONS},
+                    scenario,
+                    30.0,
+                    {},
+                    log_path,
+                    definition,
+                )
+
+        self.assertEqual(
+            capture["boundary"]["ready_native_definition"],
+            subject["ready_native_definition"],
+        )
+
     def test_ready_loader_capture_rejects_later_rec_mutual_work(self) -> None:
         scenario = HARNESS.Scenario("dynamic", "minimal", "clone", 1)
         subject = payload(scenario, "ready")
@@ -777,6 +941,31 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertEqual(command[-1], "--hold")
         self.assertIn("20", command)
         self.assertIn("jit-trigger", command)
+
+    def test_subject_command_adds_definition_selector_only_at_ready(self) -> None:
+        executables = {
+            mode: pathlib.Path("/fallback") for mode in HARNESS.EXECUTIONS
+        }
+        scenario = HARNESS.Scenario("dynamic", "otp", "clone", 1)
+        definition = HARNESS.ReadyNativeDefinition("56" * 32, 31, "fused-call")
+
+        command = HARNESS.subject_command(
+            executables,
+            scenario,
+            "ready",
+            hold=True,
+            ready_native_definition=definition,
+        )
+
+        self.assertEqual(command[-6:], definition.subject_arguments())
+        self.assertIn("--hold", command)
+        with self.assertRaisesRegex(ValueError, "requires --through ready"):
+            HARNESS.subject_command(
+                executables,
+                scenario,
+                "warm-call",
+                ready_native_definition=definition,
+            )
 
     def test_perf_launches_coordinator_before_it_forks_children(self) -> None:
         scenario = HARNESS.Scenario(

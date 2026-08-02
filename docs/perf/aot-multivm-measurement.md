@@ -123,6 +123,62 @@ A custom
 recursive removal and rejects the ownership root itself, outside paths, and
 symlink escapes.
 
+## Exact Ready definition attribution
+
+`--ready-native-definition RAW_BEAM_SHA256:ENTRY_LABEL:ROLE` replaces the
+performance matrix with one held, in-process Ready capture. Select exactly one
+execution mode, runtime profile, bundle strategy, process topology, and VM
+count. The initial interface accepts `entry` and `fused-call`; every other
+role fails before the subject starts.
+
+The generated subject installs one process-wide `NativeBoundaryProbe` before
+it constructs a runtime bundle or VM. Its selector combines the exact raw BEAM
+SHA-256, entry label, and role with an impossible BEAM source offset and
+impossible external target. The latter dimensions deliberately cannot match a
+real site. The subject fails if any callsite or BIF-body phase count is nonzero.
+It retains only definition-level static attempts, dynamic attempts, native
+completions, native deoptimizations, and native resumes.
+
+The terminal Ready trace marker and stdout subject record both carry the same
+selector and snapshot. The harness joins them to the same PID, scenario,
+counters, and elapsed boundary before writing a schema-v1 diagnostic report.
+Normal matrix subjects, markers, and schema-v3 reports omit this optional
+object entirely.
+
+After the compiler-determinism fix and this harness change are integrated,
+stage the nine exact selector rows as tab-separated name, raw digest, entry
+label, and role fields. Run one fresh build followed by provenance-checked
+reuse for the remaining rows:
+
+```bash
+selector_file=<on-disk-path>/otp-ready-native-definitions.tsv
+report_root=<on-disk-path>/otp-ready-native-definitions
+mkdir -p "$report_root"
+first=1
+while IFS=$'\t' read -r name raw_beam_sha256 entry_label role; do
+  reuse=()
+  if (( first == 0 )); then
+    reuse=(--reuse-generated --skip-cli-build)
+  fi
+  python3 scripts/perf-aot-multivm.py \
+    --execution-modes dynamic \
+    --runtime-profiles otp \
+    --bundle-strategies clone \
+    --process-topologies in-process \
+    --vm-counts 1 \
+    --ready-native-definition \
+      "${raw_beam_sha256}:${entry_label}:${role}" \
+    --report "$report_root/${name}.json" \
+    "${reuse[@]}"
+  first=0
+done < "$selector_file"
+```
+
+Do not infer an invocation count from diagnostic dump filenames. Repeated
+compilations of one definition can replace the same file. The selected Ready
+snapshot is the route-count authority; persisted CLIF or machine records are
+identity and code evidence.
+
 ## Process and phase model
 
 One subject process starts the selected number of VMs sequentially and retains
@@ -230,9 +286,13 @@ The JSON report retains:
 Module populations and their digests must match across execution modes for
 every runtime, bundle, and VM-count scenario. This is a hard gate, not an
 observational comparison. OTP JIT counters remain observational and do not
-tier-certify a particular function. The same-run join does not supply JIT-hook
-identity, per-hook catalog reconciliation, generation binding, dispatch-slot,
-or typed runtime-fallback observations.
+tier-certify a particular function. Normal same-run loader joins do not supply
+JIT-hook identity, per-hook catalog reconciliation, generation binding,
+dispatch-slot, or typed runtime-fallback observations. The opt-in exact Ready
+definition report adds attempt, completion, deoptimization, and resume
+attribution for one durable definition. It still does not observe hook
+construction, catalog reconciliation, generation binding, or dispatch-slot
+state.
 
 The perf parser rejects event runtime below 99 percent. Instruction counts
 remain useful physical-work evidence under light host activity. Wall, cycle,

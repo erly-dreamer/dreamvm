@@ -4,7 +4,12 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write as _};
 use std::time::{Duration, Instant};
 
+use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 use dreamvm_native::embed::{SchedulerTopology, Vm, VmConfig};
+use dreamvm_native_code::{
+    NativeBoundaryProbe, NativeBoundarySelector, NativeBoundarySnapshot, NativeFunctionIdentity,
+    NativeFunctionRole, NativeSourceLocation, SharedNativeDefinitionIdentity,
+};
 use serde_json::{Value, json};
 
 mod aot {
@@ -95,6 +100,74 @@ enum Phase {
     WarmCall,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadyNativeRole {
+    Entry,
+    FusedCall,
+}
+
+impl ReadyNativeRole {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "entry" => Ok(Self::Entry),
+            "fused-call" => Ok(Self::FusedCall),
+            _ => Err(format!(
+                "unsupported --ready-native-role {value:?}; expected entry or fused-call"
+            )),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Entry => "entry",
+            Self::FusedCall => "fused-call",
+        }
+    }
+
+    const fn native_role(self) -> NativeFunctionRole {
+        match self {
+            Self::Entry => NativeFunctionRole::Entry,
+            Self::FusedCall => NativeFunctionRole::FusedCall,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReadyNativeDefinition {
+    raw_beam_sha256: RawBeamSha256,
+    entry_label: u32,
+    role: ReadyNativeRole,
+}
+
+impl ReadyNativeDefinition {
+    fn selector(self) -> NativeBoundarySelector {
+        let definition = SharedNativeDefinitionIdentity::new(
+            BeamSourceIdentity::RawBeam(self.raw_beam_sha256),
+            NativeFunctionIdentity::new(self.entry_label, self.role.native_role()),
+        );
+        NativeBoundarySelector::new(
+            definition,
+            NativeSourceLocation::BeamInstruction { offset: u64::MAX },
+            "dreamvm_ready_definition_probe_impossible_module",
+            "dreamvm_ready_definition_probe_impossible_function",
+            u32::MAX,
+        )
+    }
+}
+
+fn parse_raw_beam_sha256(value: &str) -> Result<RawBeamSha256, String> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("--ready-native-raw-beam-sha256 requires exactly 64 hex digits".to_owned());
+    }
+    let mut digest = [0_u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&value[start..start + 2], 16)
+            .map_err(|error| format!("invalid raw BEAM SHA-256: {error}"))?;
+    }
+    Ok(RawBeamSha256::new(digest))
+}
+
 impl Phase {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
@@ -127,6 +200,7 @@ struct Arguments {
     hold: bool,
     coordinated: bool,
     child_index: Option<usize>,
+    ready_native_definition: Option<ReadyNativeDefinition>,
 }
 
 fn arguments() -> Result<Arguments, String> {
@@ -138,6 +212,9 @@ fn arguments() -> Result<Arguments, String> {
     let mut hold = false;
     let mut coordinated = false;
     let mut child_index = None;
+    let mut ready_native_raw_beam_sha256 = None;
+    let mut ready_native_entry_label = None;
+    let mut ready_native_role = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -175,15 +252,50 @@ fn arguments() -> Result<Arguments, String> {
             "--coordinated" => coordinated = true,
             "--child-index" => {
                 let value = args.next().ok_or("--child-index requires a value")?;
-                child_index = Some(
-                    value
-                        .parse::<usize>()
-                        .map_err(|error| format!("invalid --child-index value {value:?}: {error}"))?,
-                );
+                child_index =
+                    Some(value.parse::<usize>().map_err(|error| {
+                        format!("invalid --child-index value {value:?}: {error}")
+                    })?);
+            }
+            "--ready-native-raw-beam-sha256" => {
+                let value = args
+                    .next()
+                    .ok_or("--ready-native-raw-beam-sha256 requires a value")?;
+                ready_native_raw_beam_sha256 = Some(parse_raw_beam_sha256(&value)?);
+            }
+            "--ready-native-entry-label" => {
+                let value = args
+                    .next()
+                    .ok_or("--ready-native-entry-label requires a value")?;
+                ready_native_entry_label = Some(value.parse::<u32>().map_err(|error| {
+                    format!("invalid --ready-native-entry-label value {value:?}: {error}")
+                })?);
+            }
+            "--ready-native-role" => {
+                let value = args.next().ok_or("--ready-native-role requires a value")?;
+                ready_native_role = Some(ReadyNativeRole::parse(&value)?);
             }
             _ => return Err(format!("unknown argument {flag:?}")),
         }
     }
+    let ready_native_definition = match (
+        ready_native_raw_beam_sha256,
+        ready_native_entry_label,
+        ready_native_role,
+    ) {
+        (None, None, None) => None,
+        (Some(raw_beam_sha256), Some(entry_label), Some(role)) => Some(ReadyNativeDefinition {
+            raw_beam_sha256,
+            entry_label,
+            role,
+        }),
+        _ => {
+            return Err(
+                "ready native-definition observation requires raw BEAM SHA-256, entry label, and role"
+                    .to_owned(),
+            );
+        }
+    };
     let parsed = Arguments {
         execution: execution.ok_or("missing --execution")?,
         runtime: runtime.ok_or("missing --runtime")?,
@@ -193,6 +305,7 @@ fn arguments() -> Result<Arguments, String> {
         hold,
         coordinated,
         child_index,
+        ready_native_definition,
     };
     if parsed.coordinated {
         if parsed.vm_count != 1 {
@@ -209,6 +322,14 @@ fn arguments() -> Result<Arguments, String> {
         }
     } else if parsed.child_index.is_some() {
         return Err("--child-index requires --coordinated".to_owned());
+    }
+    if parsed.ready_native_definition.is_some() {
+        if parsed.coordinated {
+            return Err("ready native-definition observation is in-process only".to_owned());
+        }
+        if parsed.through != Phase::Ready {
+            return Err("ready native-definition observation requires --through ready".to_owned());
+        }
     }
     Ok(parsed)
 }
@@ -237,6 +358,82 @@ impl Counters {
             "static_completions": self.static_completions,
             "dynamic_completions": self.dynamic_completions,
             "cache_insertions": self.cache_insertions,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReadyNativeDefinitionObservation {
+    selector: ReadyNativeDefinition,
+    snapshot: NativeBoundarySnapshot,
+}
+
+impl ReadyNativeDefinitionObservation {
+    fn new(
+        selector: ReadyNativeDefinition,
+        snapshot: NativeBoundarySnapshot,
+    ) -> Result<Self, String> {
+        for (name, count) in [
+            ("native_callsite_hits", snapshot.native_callsite_hits),
+            (
+                "interpreter_callsite_hits",
+                snapshot.interpreter_callsite_hits,
+            ),
+            ("bif_dispatches", snapshot.bif_dispatches),
+            (
+                "argument_materializations",
+                snapshot.argument_materializations,
+            ),
+            (
+                "reduction_cost_evaluations",
+                snapshot.reduction_cost_evaluations,
+            ),
+            ("reduction_precharges", snapshot.reduction_precharges),
+            ("extra_reduction_drains", snapshot.extra_reduction_drains),
+            ("tuple_validations", snapshot.tuple_validations),
+            ("backend_validations", snapshot.backend_validations),
+            (
+                "resource_term_validations",
+                snapshot.resource_term_validations,
+            ),
+            (
+                "resource_type_validations",
+                snapshot.resource_type_validations,
+            ),
+            ("resource_downcasts", snapshot.resource_downcasts),
+            ("index_validations", snapshot.index_validations),
+            ("increment_validations", snapshot.increment_validations),
+            ("atomic_updates", snapshot.atomic_updates),
+            ("bif_ok_results", snapshot.bif_ok_results),
+            (
+                "interpreter_result_installs",
+                snapshot.interpreter_result_installs,
+            ),
+        ] {
+            if count != 0 {
+                return Err(format!(
+                    "impossible native site selector recorded {name}={count}"
+                ));
+            }
+        }
+        Ok(Self { selector, snapshot })
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "selector": {
+                "raw_beam_sha256": self.selector.raw_beam_sha256.to_string(),
+                "entry_label": self.selector.entry_label,
+                "role": self.selector.role.as_str(),
+            },
+            "snapshot": {
+                "static_entry_attempts": self.snapshot.static_entry_attempts,
+                "dynamic_entry_attempts": self.snapshot.dynamic_entry_attempts,
+                "native_completions": self.snapshot.native_completions,
+                "native_deoptimizations": self.snapshot.native_deoptimizations,
+                "native_resumes": self.snapshot.native_resumes,
+            },
+            "site_counts_zero": true,
         })
     }
 }
@@ -291,23 +488,57 @@ fn record_boundary(
     snapshot
 }
 
-fn emit_ready_boundary(args: &Arguments, elapsed_us: u64, counters: Counters) {
-    tracing::trace!(
-        target: "dreamvm_perf_aot_multivm::boundary",
-        schema_version = 1_u64,
-        phase = "ready",
-        pid = u64::from(std::process::id()),
-        execution = args.execution.as_str(),
-        runtime = args.runtime.as_str(),
-        bundle = args.bundle.as_str(),
-        vm_count = args.vm_count as u64,
-        elapsed_us,
-        static_attempts = counters.static_attempts,
-        static_completions = counters.static_completions,
-        dynamic_completions = counters.dynamic_completions,
-        cache_insertions = counters.cache_insertions,
-        "AOT multi-VM ready boundary"
-    );
+fn emit_ready_boundary(
+    args: &Arguments,
+    elapsed_us: u64,
+    counters: Counters,
+    native: Option<ReadyNativeDefinitionObservation>,
+) {
+    if let Some(native) = native {
+        let raw_beam_sha256 = native.selector.raw_beam_sha256.to_string();
+        tracing::trace!(
+            target: "dreamvm_perf_aot_multivm::boundary",
+            schema_version = 1_u64,
+            phase = "ready",
+            pid = u64::from(std::process::id()),
+            execution = args.execution.as_str(),
+            runtime = args.runtime.as_str(),
+            bundle = args.bundle.as_str(),
+            vm_count = args.vm_count as u64,
+            elapsed_us,
+            static_attempts = counters.static_attempts,
+            static_completions = counters.static_completions,
+            dynamic_completions = counters.dynamic_completions,
+            cache_insertions = counters.cache_insertions,
+            ready_native_raw_beam_sha256 = raw_beam_sha256.as_str(),
+            ready_native_entry_label = u64::from(native.selector.entry_label),
+            ready_native_role = native.selector.role.as_str(),
+            ready_native_static_entry_attempts = native.snapshot.static_entry_attempts,
+            ready_native_dynamic_entry_attempts = native.snapshot.dynamic_entry_attempts,
+            ready_native_native_completions = native.snapshot.native_completions,
+            ready_native_native_deoptimizations = native.snapshot.native_deoptimizations,
+            ready_native_native_resumes = native.snapshot.native_resumes,
+            ready_native_site_counts_zero = true,
+            "AOT multi-VM ready boundary"
+        );
+    } else {
+        tracing::trace!(
+            target: "dreamvm_perf_aot_multivm::boundary",
+            schema_version = 1_u64,
+            phase = "ready",
+            pid = u64::from(std::process::id()),
+            execution = args.execution.as_str(),
+            runtime = args.runtime.as_str(),
+            bundle = args.bundle.as_str(),
+            vm_count = args.vm_count as u64,
+            elapsed_us,
+            static_attempts = counters.static_attempts,
+            static_completions = counters.static_completions,
+            dynamic_completions = counters.dynamic_completions,
+            cache_insertions = counters.cache_insertions,
+            "AOT multi-VM ready boundary"
+        );
+    }
 }
 
 fn assert_answers(phase: Phase, answers: &[i64], expected: i64, vm_count: usize) {
@@ -588,9 +819,7 @@ fn run_coordinated(
                 &[step.argument],
                 Duration::from_secs(30),
             )
-            .map_err(|error| {
-                format!("rec_mutual:mf({}) failed: {error}", step.argument)
-            })?;
+            .map_err(|error| format!("rec_mutual:mf({}) failed: {error}", step.argument))?;
         let expected = if step.argument == 20 { 6_765 } else { 1 };
         if answer != expected {
             return Err(format!(
@@ -648,6 +877,14 @@ fn run() -> Result<(), String> {
     if args.execution != Execution::Interpreter {
         dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
     }
+    let ready_native_probe = args
+        .ready_native_definition
+        .map(|selector| {
+            NativeBoundaryProbe::install(selector.selector())
+                .map(|probe| (selector, probe))
+                .map_err(|error| format!("cannot install ready native-definition probe: {error}"))
+        })
+        .transpose()?;
 
     let mut bundle_build_us = Vec::new();
     let shared_bundle = if args.bundle == BundleStrategy::Clone {
@@ -685,7 +922,16 @@ fn run() -> Result<(), String> {
     let mut counters = BTreeMap::new();
     let mut answers: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let ready = record_boundary(Phase::Ready, started, &mut timings, &mut counters);
-    emit_ready_boundary(&args, timings[Phase::Ready.as_str()], ready);
+    let ready_native_definition = ready_native_probe
+        .as_ref()
+        .map(|(selector, probe)| ReadyNativeDefinitionObservation::new(*selector, probe.snapshot()))
+        .transpose()?;
+    emit_ready_boundary(
+        &args,
+        timings[Phase::Ready.as_str()],
+        ready,
+        ready_native_definition,
+    );
     if args.coordinated {
         return run_coordinated(&args, &vms[0], linked_count, started, ready);
     }
@@ -743,7 +989,7 @@ fn run() -> Result<(), String> {
     }
 
     assert_minimal_tiers(&args, ready, first, pre_jit, trigger, warm);
-    let payload = json!({
+    let mut payload = json!({
         "schema_version": 1,
         "pid": std::process::id(),
         "topology": "in-process",
@@ -773,6 +1019,12 @@ fn run() -> Result<(), String> {
             "observational; OTP boot and background work may contribute"
         },
     });
+    if let Some(observation) = ready_native_definition {
+        payload
+            .as_object_mut()
+            .expect("subject payload is an object")
+            .insert("ready_native_definition".to_owned(), observation.json());
+    }
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{payload}").map_err(|error| error.to_string())?;
     stdout.flush().map_err(|error| error.to_string())?;

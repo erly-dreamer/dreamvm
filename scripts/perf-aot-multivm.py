@@ -71,6 +71,14 @@ COUNTER_FIELDS = (
     "dynamic_completions",
     "cache_insertions",
 )
+READY_NATIVE_DEFINITION_ROLES = ("entry", "fused-call")
+READY_NATIVE_DEFINITION_COUNTER_FIELDS = (
+    "static_entry_attempts",
+    "dynamic_entry_attempts",
+    "native_completions",
+    "native_deoptimizations",
+    "native_resumes",
+)
 PROTOCOL_STEPS = (
     (1, "first_call", 2, True),
     (2, "pre_jit", 2, False),
@@ -104,6 +112,26 @@ class Scenario(NamedTuple):
             f"{self.topology}/{self.execution}/{self.runtime}/"
             f"{self.bundle}/vms-{self.vm_count}"
         )
+
+
+class ReadyNativeDefinition(NamedTuple):
+    raw_beam_sha256: str
+    entry_label: int
+    role: str
+
+    def subject_arguments(self) -> list[str]:
+        return [
+            "--ready-native-raw-beam-sha256",
+            self.raw_beam_sha256,
+            "--ready-native-entry-label",
+            str(self.entry_label),
+            "--ready-native-role",
+            self.role,
+        ]
+
+    @property
+    def slug(self) -> str:
+        return f"{self.raw_beam_sha256}-{self.entry_label}-{self.role}"
 
 
 def fail(message: str) -> NoReturn:
@@ -189,6 +217,35 @@ def csv_positive_integers(value: str) -> tuple[int, ...]:
     if not values or any(number <= 0 for number in values):
         raise argparse.ArgumentTypeError("VM counts must be positive")
     return values
+
+
+def ready_native_definition(value: str) -> ReadyNativeDefinition:
+    parts = value.split(":")
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError(
+            "must be RAW_BEAM_SHA256:ENTRY_LABEL:ROLE"
+        )
+    raw_beam_sha256, entry_label_text, role = parts
+    if len(raw_beam_sha256) != 64:
+        raise argparse.ArgumentTypeError("raw BEAM SHA-256 must contain 64 hex digits")
+    try:
+        bytes.fromhex(raw_beam_sha256)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "raw BEAM SHA-256 must contain only hex digits"
+        ) from error
+    try:
+        entry_label = int(entry_label_text, 10)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("entry label must be a decimal integer") from error
+    if not 0 <= entry_label <= 0xFFFF_FFFF:
+        raise argparse.ArgumentTypeError("entry label must fit u32")
+    if role not in READY_NATIVE_DEFINITION_ROLES:
+        raise argparse.ArgumentTypeError(
+            f"unsupported native role {role!r}; expected one of "
+            f"{', '.join(READY_NATIVE_DEFINITION_ROLES)}"
+        )
+    return ReadyNativeDefinition(raw_beam_sha256.lower(), entry_label, role)
 
 
 def owned_work_root(candidate: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
@@ -278,6 +335,8 @@ dreamvm-native = { path = ".dreamvm/source/dreamvm/crates/dreamvm-native" }
 dreamvm-interp = { path = ".dreamvm/source/dreamvm/crates/dreamvm-interp", features = ["unsafe-jit"] }
 dreamvm-jit-cranelift = { path = ".dreamvm/source/dreamvm/crates/dreamvm-jit-cranelift", features = ["unsafe-jit", "test-observability"] }
 dreamvm-logging = { path = ".dreamvm/source/dreamvm/crates/dreamvm-logging" }
+dreamvm-loader = { path = ".dreamvm/source/dreamvm/crates/dreamvm-loader" }
+dreamvm-native-code = { path = ".dreamvm/source/dreamvm/crates/dreamvm-native-code", features = ["test-observability"] }
 serde_json = "1"
 tracing = "0.1"
 
@@ -392,6 +451,7 @@ def subject_command(
     through: str,
     *,
     hold: bool = False,
+    ready_native_definition: ReadyNativeDefinition | None = None,
 ) -> list[str]:
     if scenario.topology != "in-process":
         raise ValueError("subject_command only accepts in-process scenarios")
@@ -410,6 +470,10 @@ def subject_command(
     ]
     if hold:
         command.append("--hold")
+    if ready_native_definition is not None:
+        if through != "ready":
+            raise ValueError("native-definition observation requires --through ready")
+        command.extend(ready_native_definition.subject_arguments())
     return command
 
 
@@ -473,7 +537,45 @@ def coordinator_command(
     return command
 
 
-def validate_subject_payload(payload: Any, scenario: Scenario, through: str) -> dict[str, Any]:
+def validate_ready_native_definition_payload(
+    payload: Any,
+    expected: ReadyNativeDefinition,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict) or set(payload) != {
+        "selector",
+        "snapshot",
+        "site_counts_zero",
+    }:
+        raise ValueError("ready native-definition observation is malformed")
+    selector = payload.get("selector")
+    expected_selector = {
+        "raw_beam_sha256": expected.raw_beam_sha256,
+        "entry_label": expected.entry_label,
+        "role": expected.role,
+    }
+    if selector != expected_selector:
+        raise ValueError(
+            "ready native-definition selector mismatch: "
+            f"{selector!r} != {expected_selector!r}"
+        )
+    snapshot = payload.get("snapshot")
+    if not isinstance(snapshot, dict) or set(snapshot) != set(
+        READY_NATIVE_DEFINITION_COUNTER_FIELDS
+    ):
+        raise ValueError("ready native-definition snapshot is malformed")
+    if any(type(value) is not int or value < 0 for value in snapshot.values()):
+        raise ValueError("ready native-definition snapshot contains invalid counts")
+    if payload.get("site_counts_zero") is not True:
+        raise ValueError("ready native-definition site counts are not zero")
+    return payload
+
+
+def validate_subject_payload(
+    payload: Any,
+    scenario: Scenario,
+    through: str,
+    ready_native_definition: ReadyNativeDefinition | None = None,
+) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise ValueError("subject must emit schema version 1")
     expected = {
@@ -519,15 +621,30 @@ def validate_subject_payload(payload: Any, scenario: Scenario, through: str) -> 
             raise ValueError(f"subject counter snapshot {name!r} is malformed")
         if any(not isinstance(value, int) or value < 0 for value in snapshot.values()):
             raise ValueError(f"subject counter snapshot {name!r} is negative")
+    observed_ready_definition = payload.get("ready_native_definition")
+    if ready_native_definition is None:
+        if observed_ready_definition is not None:
+            raise ValueError("subject reported an unrequested native-definition observation")
+    else:
+        validate_ready_native_definition_payload(
+            observed_ready_definition, ready_native_definition
+        )
     return payload
 
 
-def decode_subject_line(line: str, scenario: Scenario, through: str) -> dict[str, Any]:
+def decode_subject_line(
+    line: str,
+    scenario: Scenario,
+    through: str,
+    ready_native_definition: ReadyNativeDefinition | None = None,
+) -> dict[str, Any]:
     try:
         payload = json.loads(line)
     except json.JSONDecodeError as error:
         raise ValueError(f"subject emitted malformed JSON: {error}") from error
-    return validate_subject_payload(payload, scenario, through)
+    return validate_subject_payload(
+        payload, scenario, through, ready_native_definition
+    )
 
 
 def parse_proc_resources(
@@ -1199,8 +1316,15 @@ def run_subject(
     *,
     hold: bool = False,
     log_path: pathlib.Path | None = None,
+    ready_native_definition: ReadyNativeDefinition | None = None,
 ) -> dict[str, Any]:
-    command = subject_command(executables, scenario, through, hold=hold)
+    command = subject_command(
+        executables,
+        scenario,
+        through,
+        hold=hold,
+        ready_native_definition=ready_native_definition,
+    )
     subject_env = dict(env)
     if log_path is not None:
         log_path.unlink(missing_ok=True)
@@ -1235,7 +1359,9 @@ def run_subject(
             raise ValueError(f"subject emitted {len(lines)} nonempty stdout lines")
         return {
             "wall_ms": elapsed_ms,
-            "subject": decode_subject_line(lines[0], scenario, through),
+            "subject": decode_subject_line(
+                lines[0], scenario, through, ready_native_definition
+            ),
         }
 
     process = subprocess.Popen(
@@ -1254,7 +1380,9 @@ def run_subject(
             raise ValueError("held subject timed out before its boundary")
         line = process.stdout.readline()
         elapsed_ms = (time.monotonic_ns() - started) / 1_000_000
-        payload = decode_subject_line(line, scenario, through)
+        payload = decode_subject_line(
+            line, scenario, through, ready_native_definition
+        )
         resources = proc_resources(process.pid)
         process.stdin.write("\n")
         process.stdin.flush()
@@ -1395,13 +1523,29 @@ def validate_ready_loader_capture(
     if not isinstance(ready_counters, dict):
         raise ValueError("loader capture subject omitted its ready counter snapshot")
     expected.update(ready_counters)
+    ready_native_definition = subject.get("ready_native_definition")
+    if ready_native_definition is not None:
+        selector = ready_native_definition["selector"]
+        snapshot = ready_native_definition["snapshot"]
+        expected.update(
+            {
+                "ready_native_raw_beam_sha256": selector["raw_beam_sha256"],
+                "ready_native_entry_label": selector["entry_label"],
+                "ready_native_role": selector["role"],
+                "ready_native_site_counts_zero": True,
+                **{
+                    f"ready_native_{field}": snapshot[field]
+                    for field in READY_NATIVE_DEFINITION_COUNTER_FIELDS
+                },
+            }
+        )
     for field, value in expected.items():
         if fields.get(field) != value:
             raise ValueError(
                 f"ready boundary marker {field} mismatch: "
                 f"{fields.get(field)!r} != {value!r}"
             )
-    return {
+    boundary = {
         "target": READY_BOUNDARY_TARGET,
         "message": READY_BOUNDARY_MESSAGE,
         "line": line_number,
@@ -1409,6 +1553,9 @@ def validate_ready_loader_capture(
         "elapsed_us": fields["elapsed_us"],
         "counters": {field: fields[field] for field in COUNTER_FIELDS},
     }
+    if ready_native_definition is not None:
+        boundary["ready_native_definition"] = ready_native_definition
+    return boundary
 
 
 def parse_ready_loader_diagnostics(text: str) -> dict[str, Any]:
@@ -1468,6 +1615,7 @@ def capture_ready_loader_resource(
     timeout: float,
     env: Mapping[str, str],
     log_path: pathlib.Path,
+    ready_native_definition: ReadyNativeDefinition | None = None,
 ) -> dict[str, Any]:
     measured = run_subject(
         executables,
@@ -1477,6 +1625,7 @@ def capture_ready_loader_resource(
         env,
         hold=True,
         log_path=log_path,
+        ready_native_definition=ready_native_definition,
     )
     text = log_path.read_text(encoding="utf-8")
     boundary = validate_ready_loader_capture(text, scenario, measured["subject"])
@@ -1677,6 +1826,30 @@ def subject_binding(
     }
 
 
+def ready_native_definition_scenario(args: argparse.Namespace) -> Scenario:
+    dimensions = {
+        "execution mode": args.execution_modes,
+        "runtime profile": args.runtime_profiles,
+        "bundle strategy": args.bundle_strategies,
+        "VM count": args.vm_counts,
+        "process topology": args.process_topologies,
+    }
+    multiple = [name for name, values in dimensions.items() if len(values) != 1]
+    if multiple:
+        raise ValueError(
+            "ready native-definition observation requires exactly one "
+            + ", ".join(multiple)
+        )
+    if args.process_topologies != ("in-process",):
+        raise ValueError("ready native-definition observation is in-process only")
+    return Scenario(
+        args.execution_modes[0],
+        args.runtime_profiles[0],
+        args.bundle_strategies[0],
+        args.vm_counts[0],
+    )
+
+
 def arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=pathlib.Path)
@@ -1715,6 +1888,15 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--skip-resources", action="store_true")
     parser.add_argument("--reuse-generated", action="store_true")
     parser.add_argument("--skip-cli-build", action="store_true")
+    parser.add_argument(
+        "--ready-native-definition",
+        type=ready_native_definition,
+        metavar="RAW_BEAM_SHA256:ENTRY_LABEL:ROLE",
+        help=(
+            "run one exact-definition Ready diagnostic instead of the performance "
+            "matrix; requires one selected in-process scenario"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1725,7 +1907,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     if sys.platform != "linux":
         fail("the generated multi-VM lane currently requires Linux")
     required = ["cargo", "git", "mise"]
-    if not args.skip_perf:
+    if not args.skip_perf and args.ready_native_definition is None:
         required.append("perf")
     for command in required:
         if shutil.which(command) is None:
@@ -1739,7 +1921,12 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         work_root = owned_work_root(args.work_root or default_root / "work", target)
     except ValueError as error:
         fail(str(error))
-    report_path = (args.report or default_root / "report.json").resolve()
+    default_report = (
+        default_root / "ready-native-definition-report.json"
+        if args.ready_native_definition is not None
+        else default_root / "report.json"
+    )
+    report_path = (args.report or default_report).resolve()
     if not args.reuse_generated:
         work_root = reset_owned_work_root(work_root, target)
     work_root.mkdir(parents=True, exist_ok=True)
@@ -1801,6 +1988,80 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         bound_subject_binding = current_subject_binding
 
     generated_env = detached_runtime_env()
+    if args.ready_native_definition is not None:
+        try:
+            scenario = ready_native_definition_scenario(args)
+        except ValueError as error:
+            fail(str(error))
+        diagnostic_root = work_root / "diagnostics"
+        diagnostic_root.mkdir(exist_ok=True)
+        log_path = (
+            diagnostic_root
+            / f"ready-native-{args.ready_native_definition.slug}.jsonl"
+        )
+        print(
+            f"perf-aot-multivm: ready native definition {scenario.key}",
+            file=sys.stderr,
+        )
+        try:
+            capture = capture_ready_loader_resource(
+                executables,
+                scenario,
+                args.timeout,
+                generated_env,
+                log_path,
+                args.ready_native_definition,
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+            fail(f"{scenario.key}: {error}")
+        report = {
+            "schema_version": 1,
+            "subject": "generated-aot-multivm-ready-native-definition",
+            "generated_at_utc": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+            ),
+            "source": bound_subject_binding["cli_binding"]["source"],
+            "configuration": {
+                "scenario": scenario.key,
+                "through": "ready",
+                "selector": args.ready_native_definition._asdict(),
+                "scheduler_topology_per_vm": {"total": 1, "online": 1},
+            },
+            "build": build,
+            "bound_provenance": {
+                "manifest": artifact_inventory(reuse_manifest),
+                "binding": bound_subject_binding,
+            },
+            "artifacts": {
+                "aot": artifact_inventory(executables["aot"]),
+                "fallback": artifact_inventory(executables["dynamic"]),
+                "generated_archives": generated_archive_provenance(eject),
+            },
+            "run": {
+                "log_path": os.fspath(log_path),
+                "log_sha256": sha256_file(log_path),
+                **capture,
+            },
+            "limitations": [
+                "This is definition-attribution evidence, not performance evidence.",
+                "The impossible source-site selector must keep every callsite and body counter at zero.",
+                "OTP Ready work can execute one selected definition many times; the snapshot is cumulative through the terminal marker.",
+            ],
+        }
+        write_json(report_path, report)
+        print(f"perf-aot-multivm: wrote {report_path}", file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "report": os.fspath(report_path),
+                    "scenario": scenario.key,
+                    "selector": args.ready_native_definition._asdict(),
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+
     wall_runs = []
     sequence = 0
     for repetition in range(1, args.wall_repetitions + 1):
