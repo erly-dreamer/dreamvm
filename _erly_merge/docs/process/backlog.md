@@ -36,6 +36,36 @@ entries for implementation detail. ("ADR 0035" below refers to
 dreamvm's ADR numbering, which collides with this repo's ADR 0035
 (inbound spawn-request seam); the two are unrelated decisions.)
 
+- **`erly-node-{blocking,tokio}` do not auto-reply `badopt` to a bad
+  spawn request.** `erly-erldist` no longer fails the whole
+  control-message decode on spawn `Opts` shapes OTP accepts: an improper
+  or non-list list, a map-valued `{max_heap_size,_}`, and a non-atom
+  `{priority,_}` used to surface as `BadFraming` and kill a connection
+  OTP keeps alive. The improper tail now reaches
+  `SpawnOpts::improper_tail` and `SpawnOption::GroupLeader` (an option
+  OTP does not have) is gone.
+
+  What remains: both node crates still surface `NodeEvent::SpawnRequest`
+  to the host for a request OTP would refuse outright. OTP's receiver
+  answers `spawn_reply` with `badopt`, keeps the connection, and never
+  surfaces the request at all. Today's behaviour is strictly better than
+  the connection death it replaced, so this is a parity gap rather than a
+  regression -- but full parity wants the node to refuse before the host
+  ever sees it. Needs its own design and tests in BOTH node crates, which
+  is why it was not folded into the codec change.
+
+  Verified against OTP-29.0.2: `erts_parse_spawn_opts`
+  (`erts/emulator/beam/erl_process.c:12222-12434`) returns only `0`,
+  `-1`, or `1`; `dist.c:2930-2935` folds every non-zero into `am_badopt`,
+  so its `if (opts_error > 1) goto invalid_message` guard is dead code and
+  an improper `Opts` never kills a connection. `invalid_message` is
+  reserved for structural faults (control-tuple arity, non-external
+  ref/pid, malformed MFA).
+
+  NOTE: no preflight has been run on this shape in either repo -- the
+  session that landed it ended at its token budget. `cargo check
+  --workspace --all-targets` and `just gate` passed; nothing else.
+
 - **dreamvm ADR 0035 (pluggable transport trait).** Shipped.
   `DistConnection<S = TcpStream>` and `TlsDistConnection<S =
   TcpStream>` parameterise over `S: AsyncRead + AsyncWrite + Unpin +
