@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{
-    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -378,13 +378,26 @@ fn phase6_endpoint_binds_on_https_port() {
         "phase6 https probe: HTTPS port {https_port} must accept a TCP connection."
     );
 
-    // The load-bearing assertion: a real TLS handshake completes. Runs
-    // inside the same multi-thread runtime that drove the boot, so the
-    // server-side `transport_accept` trap can resolve while the client
-    // drives the handshake.
-    let handshake = runtime.block_on(async {
+    // The load-bearing assertion: a real TLS handshake completes. The Tokio
+    // runtime drives the socket futures, but it does not drive BEAM processes.
+    // Keep this scheduler on its current OS thread while the client runs on a
+    // Tokio worker so the server-side accept and handshake traps can resume.
+    let handshake = runtime.spawn(async move {
         tokio::time::timeout(Duration::from_secs(10), tls_handshake(https_port, leaf_der)).await
     });
+    let drive_deadline = Instant::now() + Duration::from_secs(15);
+    while !handshake.is_finished() && Instant::now() < drive_deadline {
+        if matches!(sched.run_one(), RunResult::Drained) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(
+        handshake.is_finished(),
+        "phase6 https probe: scheduler did not drive the TLS client to completion"
+    );
+    let handshake = runtime
+        .block_on(handshake)
+        .expect("phase6 https probe: TLS client task must not panic");
     match handshake {
         Ok(Ok(())) => {}
         Ok(Err(e)) => panic!(
