@@ -44,6 +44,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
+#[cfg(feature = "test-observability")]
+use dreamvm_native_code::{NativeBoundaryEvent, record_native_boundary_event};
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
 
@@ -123,6 +125,8 @@ where
     if elems.len() != 2 {
         return Err(Exception::badarg_no_interner());
     }
+    #[cfg(feature = "test-observability")]
+    record_native_boundary_event(NativeBoundaryEvent::TupleValidation);
     let backend = match elems[0].view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "atomics" => Backend::Atomics,
@@ -131,16 +135,24 @@ where
         },
         _ => return Err(Exception::badarg_no_interner()),
     };
+    #[cfg(feature = "test-observability")]
+    record_native_boundary_event(NativeBoundaryEvent::BackendValidation);
     let ReprView::Resource(res) = elems[1].view() else {
         return Err(Exception::badarg_no_interner());
     };
+    #[cfg(feature = "test-observability")]
+    record_native_boundary_event(NativeBoundaryEvent::ResourceTermValidation);
     if res.type_name() != std::any::type_name::<CountersResource>() {
         return Err(Exception::badarg_no_interner());
     }
+    #[cfg(feature = "test-observability")]
+    record_native_boundary_event(NativeBoundaryEvent::ResourceTypeValidation);
     let any_ref: &dyn Any = res.as_erased_any();
     let res_ref = any_ref
         .downcast_ref::<CountersResource>()
         .ok_or_else(Exception::badarg_no_interner)?;
+    #[cfg(feature = "test-observability")]
+    record_native_boundary_event(NativeBoundaryEvent::ResourceDowncast);
     f(backend, res_ref)
 }
 
@@ -347,7 +359,11 @@ pub fn bif_counters_get(ref_term: Term, index: Term) -> Result<Term, Exception> 
 pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::IndexValidation);
         let delta = incr_arg(&incr)?;
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::IncrementValidation);
         // fetch_add wraps on overflow (two's-complement), matching OTP's
         // `incr + read` truncated to 64 bits.
         //
@@ -365,7 +381,12 @@ pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term,
         // (see the module perf note); on x86 this instruction is `LOCK XADD`
         // regardless of ordering, so the win here is on weakly-ordered ISAs.
         c.cells[idx].fetch_add(delta, Ordering::Relaxed);
-        Ok(ok())
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::AtomicUpdate);
+        let result = ok();
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::BifOkResult);
+        Ok(result)
     })
 }
 

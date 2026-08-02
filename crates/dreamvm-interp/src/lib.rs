@@ -103,6 +103,12 @@ use dreamvm_ir::{
     Label, Operand, Register,
 };
 use dreamvm_mailbox::SweepAction;
+#[cfg(feature = "test-observability")]
+use dreamvm_native_code::{
+    NativeBoundaryEvent, NativeBoundaryScope, NativeFunctionIdentity, NativeFunctionRole,
+    NativeSourceLocation, SharedNativeDefinitionIdentity, enter_native_boundary_callsite,
+    record_native_boundary_event,
+};
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{
     DebugFuture, ExitDelivery, LocalPidKey, OutgoingMonitorTarget, ProcessTable, Signal,
@@ -112,6 +118,27 @@ use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
 };
 use thiserror::Error;
+
+#[cfg(feature = "test-observability")]
+fn enter_interpreter_external_callsite(
+    module: &DreamModule,
+    ip: usize,
+    dest: &ExtFunc,
+) -> Option<NativeBoundaryScope> {
+    let function = module.function_at_ip(ip)?;
+    let definition = SharedNativeDefinitionIdentity::new(
+        module.metadata.source_identity,
+        NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
+    );
+    let offset = u64::try_from(ip).expect("BEAM instruction offset must fit u64");
+    Some(enter_native_boundary_callsite(
+        definition,
+        NativeSourceLocation::BeamInstruction { offset },
+        dest.module.atom().as_str(),
+        dest.function.atom().as_str(),
+        dest.arity,
+    ))
+}
 
 mod code_service;
 pub mod cpu_topology;
@@ -9043,9 +9070,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         bif: BifRef,
         args: &[Term],
     ) -> NativeOutcome {
-        self.charge_raw_reductions(bif_table.reduction_cost(bif, args));
+        let reduction_cost = bif_table.reduction_cost(bif, args);
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ReductionCostEvaluation);
+        self.charge_raw_reductions(reduction_cost);
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ReductionPrecharge);
         let outcome = with_caught_dispatch(|| bif_table.dispatch_for_process(bif, args, &self.pid));
-        self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
+        let extra_reductions = dreamvm_error::extra_reductions::take_extra_reductions();
+        self.charge_raw_reductions(extra_reductions);
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ExtraReductionDrain);
         outcome
     }
 
@@ -9062,7 +9097,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         args: &[Term],
         loaded_resource_call: dreamvm_resources::LoadedResourceCallCapability,
     ) -> NativeOutcome {
-        self.charge_raw_reductions(bif_table.reduction_cost(bif, args));
+        let reduction_cost = bif_table.reduction_cost(bif, args);
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ReductionCostEvaluation);
+        self.charge_raw_reductions(reduction_cost);
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ReductionPrecharge);
         let outcome = with_caught_dispatch(|| {
             bif_table.dispatch_for_process_with_loaded_resource(
                 bif,
@@ -9071,7 +9111,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 loaded_resource_call,
             )
         });
-        self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
+        let extra_reductions = dreamvm_error::extra_reductions::take_extra_reductions();
+        self.charge_raw_reductions(extra_reductions);
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ExtraReductionDrain);
         outcome
     }
 }
@@ -23391,6 +23434,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 is_tail,
             );
         }
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::BifDispatch);
         trace_dispatch(
             trace_label,
             module_name,
@@ -23407,6 +23452,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: SmallVec<[Term; 4]> = (0..arg_count)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
+        #[cfg(feature = "test-observability")]
+        record_native_boundary_event(NativeBoundaryEvent::ArgumentMaterialization);
         // Chain B (f): call_count + call trace event (unconditional count
         // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
         dreamvm_bif_erlang::trace::call_profile_enter(
@@ -23443,6 +23490,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 self.process.x_regs[0] = result;
+                #[cfg(feature = "test-observability")]
+                record_native_boundary_event(NativeBoundaryEvent::InterpreterResultInstall);
                 // A.3: erlang:yield/0 forces a reschedule by zeroing fcalls
                 // (fcalls lives here, not in bif-erlang). OTP bif.c yield_0.
                 if module_name == "erlang" && func_name == "yield" && dest_arity == 0 {
@@ -23856,6 +23905,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "test-observability")]
+        let native_boundary_scope =
+            enter_interpreter_external_callsite(module, self.process.ip, dest);
+        #[cfg(feature = "test-observability")]
+        if native_boundary_scope.is_some() {
+            record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
+        }
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExt; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
@@ -24314,6 +24370,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        #[cfg(feature = "test-observability")]
+        let native_boundary_scope =
+            enter_interpreter_external_callsite(module, self.process.ip, dest);
+        #[cfg(feature = "test-observability")]
+        if native_boundary_scope.is_some() {
+            record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
+        }
         // Borrow the MFA name views directly from `dest`. `dest` is rooted in
         // the dispatch loop's loop-local `module` Arc (see `run`'s `module_arc`),
         // NOT in `self.cur_module`, so these `&str` views stay valid across the

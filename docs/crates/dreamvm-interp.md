@@ -513,6 +513,21 @@ static native attempts and completions. Focused tests cover the complete
 predicate and mid-flight takeover; the generated cases are representative
 semantic proofs rather than an exhaustive authority cross-product.
 
+The separate nondefault `test-observability` feature also exposes exact
+interpreter-side native-boundary attribution. `CallExt` and `CallExtOnly`
+derive a definition identity from the loaded module generation and containing
+function entry, then hold an exact BEAM-offset and target-MFA scope through the
+shared dispatch funnel. A selected static BIF records dispatch, argument
+materialization, reduction-cost evaluation and precharge, post-body extra-cost
+drain, and successful X0 result installation. Mismatched nested callsites mask
+an outer scope instead of inheriting its attribution.
+
+All scope construction and recording calls are compiled out unless the
+feature is enabled. The observer is maintainer-only route evidence, has one
+process-wide owner, and is not a production telemetry or performance surface.
+The real `subsys_counters` fixture pins the complete interpreter path and
+proves that a selector mismatch remains empty.
+
 ## Dependency boundaries
 
 The interpreter consumes lowered IR, terms, BIF registries, process tables,
@@ -527,6 +542,8 @@ In particular:
 - module generations and code paths belong to `dreamvm-code-server`;
 - term representation and GC belong to `dreamvm-term` and `dreamvm-gc`;
 - BIF behavior belongs to the relevant `dreamvm-bif-*` crate;
+- exact native-boundary identity and observation belongs to the optional
+  lower-layer `dreamvm-native-code` dependency;
 - JIT compilation belongs to `dreamvm-jit-cranelift`.
 
 The interpreter may install `dreamvm-resources`' workspace-internal loaded-call
@@ -580,6 +597,12 @@ paths:
 ```console
 cargo test -p dreamvm-interp --features unsafe-arena
 cargo test -p dreamvm-interp --features unsafe-jit
+```
+
+Exact native-boundary attribution additionally requires:
+
+```console
+cargo test -p dreamvm-interp --features test-observability
 ```
 
 The most useful focused coverage includes:

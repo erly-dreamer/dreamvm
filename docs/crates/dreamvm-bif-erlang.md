@@ -405,6 +405,22 @@ The crate uses `unsafe_code = "deny"`; only those audited modules may open a
 local `allow(unsafe_code)`. The optional `unsafe-arena` feature forwards the
 workspace's alternate term representation and is not an additional FFI owner.
 
+## Focused native-boundary observation
+
+The nondefault `test-observability` feature lets a maintainer join one exact
+external BEAM callsite to successful phases inside `counters:add/3`. The body
+records tuple shape, backend tag, resource term, concrete resource type,
+downcast, index, increment, atomic update, and cached `ok` construction only
+after each phase succeeds. Attribution is still owned by the exact callsite
+scope entered by the interpreter, so other counters operations and direct Rust
+dispatches cannot contribute to a selected site.
+
+The feature forwards the process-wide observer from `dreamvm-native-code`, a
+lower-layer diagnostic owner. Default builds omit the optional dependency and
+all recording calls. These counters establish route and phase evidence for
+focused probes; they are not a production telemetry API or a benchmark timing
+subject.
+
 ## Dependency boundaries
 
 This crate depends on term, error, process, mailbox, resource, timer, GC, ETF,
@@ -418,6 +434,8 @@ Subsystem behavior should remain in its lower owner when one exists:
 - external-term encoding comes from `dreamvm-etf` and `erly-etf`;
 - process and signal semantics come from `dreamvm-process`;
 - files and ports are owned by `dreamvm-bif-file` and `dreamvm-port`;
+- exact native-boundary selector and event vocabulary comes from the optional
+  lower-layer `dreamvm-native-code` observer;
 - trace data structures and match specifications come from `dreamvm-trace`;
 - host async and accounting services come from `dreamvm-resources`.
 
@@ -499,6 +517,12 @@ When changing optional representations or regex behavior, also run:
 ```console
 cargo test -p dreamvm-bif-erlang --features c-pcre2
 cargo test -p dreamvm-bif-erlang --features unsafe-arena
+```
+
+Exact counters-boundary instrumentation additionally requires:
+
+```console
+cargo test -p dreamvm-bif-erlang --features test-observability
 ```
 
 The most useful focused suites are:

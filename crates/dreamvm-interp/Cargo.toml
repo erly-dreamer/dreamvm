@@ -17,8 +17,14 @@ unsafe-arena = [
 # it without introducing a dependency cycle. Default builds omit the seam.
 unsafe-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
-# shipped JIT omit both the counters and their hot-path recording calls.
-test-observability = []
+# shipped JIT omit both the counters and their hot-path recording calls. The
+# forwarded native-boundary observer attributes an exact external call through
+# argument materialization, BIF accounting, the selected body, and X0 install.
+test-observability = [
+    "dep:dreamvm-native-code",
+    "dreamvm-native-code/test-observability",
+    "dreamvm-bif-erlang/test-observability",
+]
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
@@ -89,6 +95,7 @@ dreamvm-logging = { path = "../dreamvm-logging" }
 # `dreamvm_mailbox::SweepAction`. Downward edge (L7 -> L5); mailbox does not
 # depend on interp -- no cycle.
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+dreamvm-native-code = { path = "../dreamvm-native-code", optional = true }
 # dreamvm:native_info/1 aggregates the native-import registry's dangling imports
 # (`dreamvm_nif::imports::dangling_imports`), which the E2 layering breadcrumb
 # notes is NOT discoverable from the code-server side. Downward edge (L7 -> L5);
