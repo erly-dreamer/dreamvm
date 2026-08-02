@@ -108,6 +108,20 @@ WORKLOADS = (
             "float-register instructions are outside dynamic native admission"
         ),
     ),
+    Workload(
+        name="retained-binary-parse",
+        fixture_name="subsys_binparse",
+        mfa="subsys_binparse:run/2",
+        arguments=("1048576", "200"),
+        boot_arguments=("0", "0"),
+        expected_answer="{1048576,33816576,4096,4097,1044480}",
+        boot_answer="{0,0,0,0,0}",
+        execution="retained-static",
+        classification_evidence=(
+            "generated static-catalog certification observes native bit-match "
+            "completion, exact reductions, rollback, and typed fallback"
+        ),
+    ),
 )
 
 

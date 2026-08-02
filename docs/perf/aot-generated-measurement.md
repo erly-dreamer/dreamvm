@@ -52,15 +52,18 @@ The report contains:
 - per-process minor faults, major faults, resident RSS, and peak RSS sampled
   from Linux procfs at the readiness handoff;
 - `instructions:u` for a retained `rec_mutual:mf(40)` workload and a sustained
-  typed-bytecode `float_arith:fadd_repeat(5000000)` workload, each with its
+  typed-bytecode `float_arith:fadd_repeat(5000000)` workload, plus the retained
+  `subsys_binparse:run(1048576, 200)` binary-parse workload. Each has its
   zero-work baseline subtracted for retained-AOT, fallback, and pinned OTP
   executables; and
 - explicit execution classification and the generated-release certification
   evidence that pins each workload to retained static text or typed bytecode.
 
 The retained fixture result must be `102334155` and the typed-fallback result
-must be `true` on retained-AOT DREAM, fallback DREAM, and OTP before counter
-rows run. The two generated executables use DREAM's default scheduler policy.
+must be `true`. The binary-parse result must be
+`{1048576,33816576,4096,4097,1044480}`. All results must match on retained-AOT
+DREAM, fallback DREAM, and OTP before counter rows run. The two generated
+executables use DREAM's default scheduler policy.
 The OTP scheduler pin follows the existing counter convention and prevents
 idle scheduler work from dominating its baseline.
 
