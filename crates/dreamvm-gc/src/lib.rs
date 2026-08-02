@@ -98,6 +98,8 @@ mod collector;
 mod heap;
 mod hook;
 mod node_accounting;
+#[cfg(feature = "test-observability")]
+mod observability;
 mod rootset;
 mod stats;
 
@@ -214,5 +216,7 @@ pub fn take_young_capacity_request() -> Option<usize> {
 }
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use node_accounting::GcAccounting;
+#[cfg(feature = "test-observability")]
+pub use observability::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
 pub use rootset::Rootset;
 pub use stats::{GcStats, gc_cost};

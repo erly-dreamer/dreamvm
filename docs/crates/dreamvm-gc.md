@@ -195,6 +195,36 @@ claim of negligible overhead.
 `GcAccounting` aggregates completed collections and reclaimed words for
 `erlang:statistics(garbage_collection)`.
 
+### Focused collection observation
+
+The non-default `test-observability` feature exposes caller-thread reset and
+take operations for exact collection counters. Request counts are recorded at
+the public minor, major, and hibernate entries. Pass counts are recorded only
+by the collector cores, after policy has selected the pass, so a minor request
+that escalates reports one minor request, one escalation, and one major/full
+sweep pass without double-counting wrapper calls. Root slots are the mutable
+slots in a runtime `Rootset`, or the value occurrences in a snapshot entry's
+root slice. They are counted once at the request boundary, including when a
+minor request escalates, and are not the terms reached recursively from those
+slots.
+
+Young and old kept and dropped words have exactly the source-generation and
+shallow BEAM-word meaning of `GcStats`. Minor promoted words are the surviving
+young words transferred to old by a completed minor pass. Major evacuated
+words are all surviving young and old words transferred to the fresh young
+generation by a completed full sweep. With `unsafe-arena`, these are physical
+region words copied by the Cheney collector. In the safe snapshot model there
+are no tagged pointers or physical evacuation: the same counters describe the
+BEAM-word claims of survivor occurrences moved between the model's generation
+vectors. Taking a snapshot resets the calling thread's counters; no term
+contents or addresses are retained.
+
+Builds without `test-observability` contain neither the caller-thread storage
+nor recording calls. The measurement surface does not change collector policy,
+root discovery, movement, or reclamation. Stopped caller-thread snapshots can
+be combined with `GcObservationSnapshot::merge_from`; the domain-owned merge
+uses saturating field-wise addition and retains no thread or term identity.
+
 `GcStats::elapsed` is the wall-clock time for the whole pass. The collector
 cores (`gc_minor_arena`, `gc_minor_refs`, `gc_major_arena`, `gc_major_refs`)
 leave it zero and each public entry point fills it, so every one of `gc_minor`,

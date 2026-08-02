@@ -584,6 +584,11 @@ impl ProcessHeap {
     /// escalates to a major sweep when old space is full or the configured minor
     /// count has been reached.
     pub fn gc_minor(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_request(
+            crate::observability::GcRequestKind::Minor,
+            roots.len(),
+        );
         // Adapt the value-slice convenience API to the borrowed-slot core.
         // Used by the standalone heap tests and benches, which build roots as
         // owned `Vec<Term>` / array literals. The live VM path uses
@@ -603,6 +608,11 @@ impl ProcessHeap {
         roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
     ) -> GcStats {
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_request(
+            crate::observability::GcRequestKind::Minor,
+            roots.len(),
+        );
         #[cfg(feature = "unsafe-arena")]
         {
             self.gc_minor_arena(roots, hook)
@@ -632,6 +642,8 @@ impl ProcessHeap {
         // lockstep (the sizes/triggers are unchanged; only the mechanism moves
         // to a Cheney scan).
         if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
+            #[cfg(feature = "test-observability")]
+            crate::observability::record_minor_escalation();
             let mut stats = self.gc_major_arena(roots, hook);
             stats.elapsed = start.elapsed();
             return stats;
@@ -708,13 +720,19 @@ impl ProcessHeap {
         );
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
 
-        GcStats {
+        let stats = GcStats {
             young_kept,
             young_dropped,
             old_kept: 0,
             old_dropped: 0,
             elapsed: start.elapsed(),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_completed_pass(
+            crate::observability::GcPassKind::Minor,
+            &stats,
+        );
+        stats
     }
 
     /// Minor-GC core over borrowed root references.
@@ -723,6 +741,8 @@ impl ProcessHeap {
 
         if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
             // Escalate to major GC.
+            #[cfg(feature = "test-observability")]
+            crate::observability::record_minor_escalation();
             let mut stats = self.gc_major_refs(roots, hook);
             stats.elapsed = start.elapsed();
             return stats;
@@ -772,13 +792,19 @@ impl ProcessHeap {
 
         debug_assert_eq!(kept + dropped, young_before);
 
-        GcStats {
+        let stats = GcStats {
             young_kept: kept_words,
             young_dropped: dropped_words,
             old_kept: 0,
             old_dropped: 0,
             elapsed: start.elapsed(),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_completed_pass(
+            crate::observability::GcPassKind::Minor,
+            &stats,
+        );
+        stats
     }
 
     /// Collect both snapshot generations into one fresh young generation.
@@ -788,6 +814,11 @@ impl ProcessHeap {
     /// hook. The old generation is discarded and the minor counter resets.
     /// Runtime integration should use [`gc_major_roots`](Self::gc_major_roots).
     pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_request(
+            crate::observability::GcRequestKind::Major,
+            roots.len(),
+        );
         let refs: Vec<&Term> = roots.iter().collect();
         let start = Instant::now();
         let mut stats = self.gc_major_refs(&refs, hook);
@@ -802,6 +833,11 @@ impl ProcessHeap {
         roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
     ) -> GcStats {
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_request(
+            crate::observability::GcRequestKind::Major,
+            roots.len(),
+        );
         #[cfg(feature = "unsafe-arena")]
         {
             let start = Instant::now();
@@ -891,13 +927,19 @@ impl ProcessHeap {
         self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.word_len());
         self.minor_gc_count = 0;
 
-        GcStats {
+        let stats = GcStats {
             young_kept,
             young_dropped,
             old_kept,
             old_dropped,
             elapsed: std::time::Duration::ZERO,
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_completed_pass(
+            crate::observability::GcPassKind::MajorFullSweep,
+            &stats,
+        );
+        stats
     }
 
     /// Inner major-GC logic (no timing), over borrowed root references.
@@ -963,13 +1005,19 @@ impl ProcessHeap {
         // Reset minor GC counter.
         self.minor_gc_count = 0;
 
-        GcStats {
+        let stats = GcStats {
             young_kept,
             young_dropped,
             old_kept,
             old_dropped,
             elapsed: std::time::Duration::ZERO,
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_completed_pass(
+            crate::observability::GcPassKind::MajorFullSweep,
+            &stats,
+        );
+        stats
     }
 
     /// Hibernate: run a full GC and collapse the heap to the minimal footprint.
@@ -996,6 +1044,11 @@ impl ProcessHeap {
     /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
     /// [`gc_major`][ProcessHeap::gc_major].
     pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_request(
+            crate::observability::GcRequestKind::Hibernate,
+            roots.len(),
+        );
         let start = Instant::now();
         let refs: Vec<&Term> = roots.iter().collect();
         let mut stats = self.gc_major_refs(&refs, hook);
@@ -1019,6 +1072,11 @@ impl ProcessHeap {
         roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
     ) -> GcStats {
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_request(
+            crate::observability::GcRequestKind::Hibernate,
+            roots.len(),
+        );
         // The fullsweep discarded the old heap (survivors in young, `old_limit ==
         // 0`); hibernate compacts to the minimal footprint by shrinking the young
         // limit to the INITIAL_HEAP_SIZE floor. See [`hibernate`].
@@ -3160,5 +3218,126 @@ mod tests {
                 "with fullsweep_after=0 every collection is a fullsweep; counter never climbs"
             );
         }
+    }
+
+    #[cfg(all(feature = "test-observability", not(feature = "unsafe-arena")))]
+    #[test]
+    fn snapshot_gc_observation_counts_requests_passes_roots_and_words_exactly() {
+        use crate::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
+
+        reset_gc_observation();
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(1);
+
+        let old_live = Term::cons(int(1), Term::nil());
+        let old_dead = Term::cons(int(2), Term::nil());
+        heap.alloc(old_live.clone());
+        heap.alloc(old_dead.clone());
+        heap.alloc(Term::cons(int(3), Term::nil()));
+        heap.gc_minor(&[old_live.clone(), old_dead], None);
+
+        let young_live = Term::cons(int(4), Term::nil());
+        heap.alloc(young_live.clone());
+        heap.gc_minor(&[old_live.clone(), young_live.clone()], None);
+        heap.gc_major(&[old_live.clone(), young_live], None);
+        heap.hibernate(&[old_live], None);
+
+        assert_eq!(
+            take_gc_observation(),
+            GcObservationSnapshot {
+                minor_requests: 2,
+                major_requests: 1,
+                hibernate_requests: 1,
+                minor_escalations: 1,
+                minor_passes: 1,
+                major_full_sweep_passes: 3,
+                root_slots_presented: 7,
+                young_kept_words: 12,
+                young_dropped_words: 4,
+                old_kept_words: 2,
+                old_dropped_words: 2,
+                minor_promoted_words: 4,
+                major_evacuated_words: 10,
+            }
+        );
+        assert_eq!(take_gc_observation(), GcObservationSnapshot::default());
+
+        heap.gc_major(&[], None);
+        reset_gc_observation();
+        assert_eq!(take_gc_observation(), GcObservationSnapshot::default());
+    }
+
+    #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+    #[test]
+    fn arena_gc_observation_counts_requests_passes_roots_and_words_exactly() {
+        use crate::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
+
+        reset_gc_observation();
+        let mut heap = ProcessHeap::new();
+        heap.set_max_minor_gcs(1);
+        let arena = install_for_test(&mut heap);
+
+        let mut old_live = Term::cons(int(1), Term::nil());
+        let mut old_dead = Term::cons(int(2), Term::nil());
+        let initial_dead = Term::cons(int(3), Term::nil());
+        {
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut old_live);
+            roots.push(&mut old_dead);
+            heap.gc_minor_roots(&mut roots, None);
+        }
+
+        let mut young_live = Term::cons(int(4), Term::nil());
+        {
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut old_live);
+            roots.push(&mut young_live);
+            heap.gc_minor_roots(&mut roots, None);
+        }
+        {
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut old_live);
+            roots.push(&mut young_live);
+            heap.gc_major_roots(&mut roots, None);
+        }
+        {
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut old_live);
+            heap.hibernate_roots(&mut roots, None);
+        }
+
+        assert_eq!(
+            take_gc_observation(),
+            GcObservationSnapshot {
+                minor_requests: 2,
+                major_requests: 1,
+                hibernate_requests: 1,
+                minor_escalations: 1,
+                minor_passes: 1,
+                major_full_sweep_passes: 3,
+                root_slots_presented: 7,
+                young_kept_words: 12,
+                young_dropped_words: 4,
+                old_kept_words: 2,
+                old_dropped_words: 2,
+                minor_promoted_words: 4,
+                major_evacuated_words: 10,
+            }
+        );
+        assert_eq!(take_gc_observation(), GcObservationSnapshot::default());
+
+        {
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut old_live);
+            heap.gc_major_roots(&mut roots, None);
+        }
+        reset_gc_observation();
+        assert_eq!(take_gc_observation(), GcObservationSnapshot::default());
+
+        drop(arena);
+        std::mem::forget(old_live);
+        std::mem::forget(old_dead);
+        std::mem::forget(initial_dead);
+        std::mem::forget(young_live);
     }
 }
