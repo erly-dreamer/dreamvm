@@ -168,7 +168,11 @@ Reporting + lifecycle:
   both the static object and finalized live JIT producers, requires their
   source identity, definition, MFA navigation, backend family, comparison key,
   recipe, source table, semantic decisions, canonical completed CLIF, and
-  Cranelift version to match, then persists both strict records through
+  Cranelift version to match. It separately projects helper catalog identities
+  and their source sites, and requires the static, live, and comparison-key
+  helper ABI fingerprints to agree. Its stdout certificate reports the shared
+  CLIF hash, source and decision counts, and each helper ordinal with its BEAM
+  or synthetic attribution before persisting both strict records through
   `NativeDiagnosticDirectory`. The reference helper and BIF ABI fingerprints
   must match the inventories linked into xtask before compilation. The output
   path must be absent or empty before compilation. Producer policy, placement,
@@ -290,7 +294,8 @@ Reporting + lifecycle:
   loaded and lowered with the complete built-in BIF table. Its static and live
   `.ndg` records are decoded, checked across every required matched dimension,
   and passed through the inspector renderer without starting an external
-  disassembler.
+  disassembler. The proof requires one `BsMatch` helper at a real BEAM source
+  site and corrupts that helper identity to prove the comparison fails closed.
 - **No differential oracle for xtask itself.** Per ADR 0008's
   "Optional" category, xtask has no independently-BEAM-observable
   behaviour; the oracle discipline applies to the crates it generates

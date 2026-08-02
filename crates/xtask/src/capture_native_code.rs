@@ -15,7 +15,8 @@ use dreamvm_jit_cranelift::{
 use dreamvm_native_code::{
     ArtifactKeyDigest, ArtifactManifest, ArtifactManifestDecodeLimits, Fingerprint,
     NativeDiagnosticDirectory, NativeDiagnosticRecord, NativeFunctionIdentity, NativeFunctionRole,
-    RuntimeIdentity, helper_abi_fingerprint,
+    NativeHelper, NativeSemanticDecision, NativeSourceId, NativeSourceLocation, RuntimeIdentity,
+    helper_abi_fingerprint,
 };
 
 pub(crate) fn cmd_capture_native_code(args: &[String]) -> Result<(), String> {
@@ -26,6 +27,21 @@ pub(crate) fn cmd_capture_native_code(args: &[String]) -> Result<(), String> {
         captured.selected.entry_label()
     );
     println!("comparison-digest: {}", captured.comparison);
+    println!(
+        "matched-dimensions: canonical-clif source-table semantic-decisions runtime-helper-identities"
+    );
+    println!("canonical-clif-sha256: {}", captured.proof.canonical_clif);
+    println!("source-sites: {}", captured.proof.source_sites);
+    println!("semantic-decisions: {}", captured.proof.semantic_decisions);
+    println!("runtime-helper-abi: {}", captured.proof.helper_abi);
+    for (index, helper) in captured.proof.runtime_helpers.iter().enumerate() {
+        println!(
+            "runtime-helper[{index}]: helper={:?} ordinal={} source={}",
+            helper.helper,
+            helper.helper.ordinal().get(),
+            helper_source(helper.source)
+        );
+    }
     println!("static-record: {}", captured.static_path.display());
     println!("live-record: {}", captured.live_path.display());
     Ok(())
@@ -283,8 +299,23 @@ impl std::error::Error for CaptureNativeCodeError {}
 struct CaptureResult {
     selected: NativeFunctionIdentity,
     comparison: ArtifactKeyDigest,
+    proof: MatchedDiagnosticProof,
     static_path: PathBuf,
     live_path: PathBuf,
+}
+
+struct MatchedDiagnosticProof {
+    canonical_clif: Fingerprint,
+    source_sites: usize,
+    semantic_decisions: usize,
+    helper_abi: Fingerprint,
+    runtime_helpers: Vec<MatchedRuntimeHelper>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MatchedRuntimeHelper {
+    helper: NativeHelper,
+    source: NativeSourceLocation,
 }
 
 fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, CaptureNativeCodeError> {
@@ -332,7 +363,7 @@ fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, Captur
 
     let static_record = exactly_one_definition("static", static_batch)?;
     let live_record = exactly_one_definition("live", live_batch)?;
-    validate_matched_pair(&static_record, &live_record, selected, key.digest())?;
+    let proof = validate_matched_pair(&static_record, &live_record, selected, key.digest())?;
 
     ensure_output_ready(&options.output)?;
     let directory = NativeDiagnosticDirectory::create(&options.output)
@@ -347,9 +378,25 @@ fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, Captur
     Ok(CaptureResult {
         selected,
         comparison: key.digest(),
+        proof,
         static_path: static_write.path().to_owned(),
         live_path: live_write.path().to_owned(),
     })
+}
+
+fn helper_source(source: NativeSourceLocation) -> String {
+    match source {
+        NativeSourceLocation::BeamInstruction { offset } => format!("beam-offset={offset}"),
+        NativeSourceLocation::Synthetic {
+            kind,
+            nearest_beam_offset,
+        } => format!(
+            "synthetic={kind:?},nearest-beam-offset={}",
+            nearest_beam_offset
+                .map(|offset| offset.to_string())
+                .unwrap_or_else(|| "none".to_owned())
+        ),
+    }
 }
 
 fn read_input(kind: &'static str, path: &Path) -> Result<Vec<u8>, CaptureNativeCodeError> {
@@ -476,7 +523,7 @@ fn validate_matched_pair(
     live_record: &NativeDiagnosticRecord,
     selected: NativeFunctionIdentity,
     comparison: ArtifactKeyDigest,
-) -> Result<(), CaptureNativeCodeError> {
+) -> Result<MatchedDiagnosticProof, CaptureNativeCodeError> {
     let NativeDiagnosticRecord::Definition(static_definition) = static_record else {
         return Err(CaptureNativeCodeError::RejectionRecord("static"));
     };
@@ -505,11 +552,28 @@ fn validate_matched_pair(
                 .is_some_and(|key| key.digest() == comparison),
         "comparison-key",
     )?;
+    let comparison_helper_abi = static_definition
+        .comparison_artifact
+        .as_ref()
+        .expect("matched comparison key is present")
+        .decode_key()
+        .dimensions()
+        .runtime
+        .helper_abi;
+    let static_helper_abi = static_definition.producer.dimensions().runtime.helper_abi;
+    let live_helper_abi = live_definition.producer.dimensions().runtime.helper_abi;
+    require_match(
+        static_helper_abi == live_helper_abi && static_helper_abi == comparison_helper_abi,
+        "runtime-helper-abi",
+    )?;
     require_match(static_definition.recipe == live_definition.recipe, "recipe")?;
     require_match(
         static_definition.sources == live_definition.sources,
         "source-table",
     )?;
+    let static_helpers = runtime_helpers(static_definition)?;
+    let live_helpers = runtime_helpers(live_definition)?;
+    require_match(static_helpers == live_helpers, "runtime-helper-identities")?;
     require_match(
         static_definition.decisions == live_definition.decisions,
         "semantic-decisions",
@@ -523,7 +587,43 @@ fn validate_matched_pair(
             == live_definition.producer.dimensions().compiler.version,
         "cranelift-version",
     )?;
-    Ok(())
+    Ok(MatchedDiagnosticProof {
+        canonical_clif: static_definition.evidence.canonical_clif.sha256(),
+        source_sites: static_definition.sources.len(),
+        semantic_decisions: static_definition.decisions.len(),
+        helper_abi: static_helper_abi,
+        runtime_helpers: static_helpers,
+    })
+}
+
+fn runtime_helpers(
+    definition: &dreamvm_native_code::NativeDefinitionDiagnostic,
+) -> Result<Vec<MatchedRuntimeHelper>, CaptureNativeCodeError> {
+    definition
+        .decisions
+        .iter()
+        .filter_map(|decision| match decision {
+            NativeSemanticDecision::HelperCall { source, helper } => Some((*source, *helper)),
+            _ => None,
+        })
+        .map(|(source, helper)| {
+            source_location(&definition.sources, source)
+                .map(|source| MatchedRuntimeHelper { helper, source })
+        })
+        .collect()
+}
+
+fn source_location(
+    sources: &[dreamvm_native_code::NativeSourceSite],
+    id: NativeSourceId,
+) -> Result<NativeSourceLocation, CaptureNativeCodeError> {
+    sources
+        .iter()
+        .find(|source| source.id() == id)
+        .map(|source| source.origin())
+        .ok_or(CaptureNativeCodeError::PairMismatch(
+            "runtime-helper-source-mapping",
+        ))
 }
 
 fn require_match(condition: bool, dimension: &'static str) -> Result<(), CaptureNativeCodeError> {
@@ -669,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn real_sum32_capture_persists_and_renders_a_matched_pair() {
+    fn real_sum32_capture_certifies_the_matched_native_front_halves() {
         let root = tempfile::tempdir().unwrap();
         let beam_path = root.path().join("jit_bitmatch.beam");
         fs::write(
@@ -710,13 +810,35 @@ mod tests {
             NativeDiagnosticRecord::decode(&fs::read(&result.static_path).unwrap()).unwrap();
         let live_record =
             NativeDiagnosticRecord::decode(&fs::read(&result.live_path).unwrap()).unwrap();
-        validate_matched_pair(
+        let proof = validate_matched_pair(
             &static_record,
             &live_record,
             result.selected,
             result.comparison,
         )
         .unwrap();
+        assert_eq!(proof.canonical_clif, result.proof.canonical_clif);
+        assert_eq!(proof.source_sites, result.proof.source_sites);
+        assert_eq!(proof.semantic_decisions, result.proof.semantic_decisions);
+        assert_eq!(proof.helper_abi, result.proof.helper_abi);
+        assert_eq!(proof.helper_abi, helper_abi_fingerprint());
+        assert_eq!(proof.runtime_helpers, result.proof.runtime_helpers);
+        assert!(proof.source_sites > 0);
+        assert!(proof.semantic_decisions > 0);
+        assert!(proof.runtime_helpers.iter().any(|helper| {
+            helper.helper == NativeHelper::BsStartMatch
+                && matches!(helper.source, NativeSourceLocation::BeamInstruction { .. })
+        }));
+        let bs_match_helpers = proof
+            .runtime_helpers
+            .iter()
+            .filter(|helper| helper.helper == NativeHelper::BsMatch)
+            .collect::<Vec<_>>();
+        assert_eq!(bs_match_helpers.len(), 1);
+        assert!(matches!(
+            bs_match_helpers[0].source,
+            NativeSourceLocation::BeamInstruction { .. }
+        ));
         let NativeDiagnosticRecord::Definition(static_definition) = &static_record else {
             panic!("static capture must be a definition");
         };
@@ -735,6 +857,39 @@ mod tests {
             static_definition.evidence.placement,
             live_definition.evidence.placement
         );
+
+        let mut helper_drift = live_record.clone();
+        let NativeDiagnosticRecord::Definition(drifted_definition) = &mut helper_drift else {
+            unreachable!("live capture is a definition");
+        };
+        let bs_match = drifted_definition
+            .decisions
+            .iter_mut()
+            .find(|decision| {
+                matches!(
+                    decision,
+                    NativeSemanticDecision::HelperCall {
+                        helper: NativeHelper::BsMatch,
+                        ..
+                    }
+                )
+            })
+            .expect("sum32 must select the bs-match helper");
+        let NativeSemanticDecision::HelperCall { helper, .. } = bs_match else {
+            unreachable!("selected decision is a helper call");
+        };
+        *helper = NativeHelper::BsGetBinary2;
+        assert!(matches!(
+            validate_matched_pair(
+                &static_record,
+                &helper_drift,
+                result.selected,
+                result.comparison,
+            ),
+            Err(CaptureNativeCodeError::PairMismatch(
+                "runtime-helper-identities"
+            ))
+        ));
 
         let static_render =
             crate::inspect_native_code::render_definition_for_capture_test(&static_record).unwrap();

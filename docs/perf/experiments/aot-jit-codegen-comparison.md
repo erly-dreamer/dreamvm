@@ -67,7 +67,11 @@ The landed seam performs the first paired comparison:
 - `cargo xtask capture-native-code` strictly loads one raw module, derives a
   current key from a reference runtime identity, compiles one exact Entry
   definition through static and live producers, verifies the shared evidence,
-  and persists both canonical `.ndg` records.
+  and persists both canonical `.ndg` records. Its matched certificate exposes
+  canonical CLIF, source-table, semantic-decision, and runtime-helper equality
+  as separate dimensions. Helper calls carry stable catalog ordinals and exact
+  source attribution; static, live, and comparison identities must also share
+  the helper ABI fingerprint.
 
 The complete object emitter consumes every current recipe family and retains
 per-definition code sizes, materials, local contexts, and relocations in the
