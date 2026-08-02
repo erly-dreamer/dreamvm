@@ -51,6 +51,16 @@ Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
 subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)
 and [the ideal-code study](ideal/README.md) describe the exact procedure.
+The fixed-work `pingpong.escript` and `gs_pingpong.escript` message rigs emit
+one stable record in this form:
+
+```text
+schema=dreamvm-perf-v1 workload=pingpong requested=N completed=N elapsed_ms=T
+```
+
+The `gs_pingpong` record uses `workload=gs_pingpong`. Harnesses must reject a
+sample unless `requested` and `completed` are equal; `elapsed_ms` retains the
+same timed workload boundary as the earlier human-readable output.
 For Phoenix saturation attribution, set `ROUNDTRIPS_PER_CLIENT` on
 `scripts/perf-phoenix-liveview-load.sh`. The harness then requires the same
 positive per-client completion count and zero errors on both VMs instead of
