@@ -3,8 +3,9 @@
 This campaign separates AOT execution value from VM startup, bundle
 construction, and process-level sharing. Retained AOT materially reduces the
 work of the measured recursive module, but it does not improve realistic OTP
-boot. No loader-reuse or shared-bundle implementation clears the evidence gate
-from this result.
+boot. No archive or catalog-reuse implementation clears the evidence gate.
+The repeated boot JIT work does clear the narrower gate for a diagnostic-only
+boot-closure inventory and publication-contract study.
 
 ## Subject and method
 
@@ -93,6 +94,16 @@ At N=20 OTP ready, AOT adds 4.34% instructions and 6.11% cycles, while dynamic
 JIT adds 4.28% and 7.18%. The repeated overhead outside the shared address
 space argues against an in-process bundle-clone explanation.
 
+Current application AOT does not cover the boot closure. Before ready, every
+OTP-profile VM reports exactly 636 dynamic native completions and 9 cache
+insertions in both AOT and dynamic modes. The totals scale exactly to 12,720
+completions and 180 insertions at N=20. Loader diagnostics also put
+resolve, prepare, and publish at roughly 50% of N=1 ready and 46% of N=20
+ready. Parse and lower are nested inside prepare and account for roughly 41%
+and 38%, so they must not be added to the prepare total. These are credible
+ceilings for diagnostic boot-closure coverage, not evidence that the current
+application catalog accelerates boot.
+
 ## Process-per-VM control
 
 Simultaneous startup is an operational latency result, not a direct peer for
@@ -123,9 +134,12 @@ PSS for every tier.
 - Do not implement process-global bundle reuse or loader reuse from this
   campaign. Clone versus factory construction is too small, and the startup
   gate does not clear.
-- Route the next startup investigation to native-tier boot/setup work shared
-  by AOT and JIT. Attribute catalog installation, hook creation, dispatch
-  setup, and any unrelated boot compilation before proposing a change.
+- Open only a diagnostic inventory for the exact observed boot closure. Record
+  admission coverage, rejection reasons, native and material sizes, fallback
+  needs, catalog installation, hook creation, dispatch setup, and unrelated
+  boot compilation.
+- Keep loader-integrated runtime AOT closed until that inventory establishes
+  useful coverage and a written exact-generation publication contract exists.
 - Keep one-process-many-VMs as the preferred memory topology. AOT does not
   remove the per-process runtime and allocator cost.
 

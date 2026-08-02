@@ -115,7 +115,11 @@ within 0.09% of interpreter instructions. The OTP profile instead pays 4.53%
 more AOT instructions and 7.00% more cycles at ready. The same overhead appears
 in the dynamic-JIT and process-per-VM controls. Current AOT is a hot-code win,
 not a time-to-first-boot accelerator. Clone versus fresh bundle construction
-does not clear a reuse gate, so loader and bundle reuse remain unimplemented.
+does not clear a reuse gate, so archive and catalog reuse remain unimplemented.
+Exactly 636 dynamic native completions and 9 cache insertions recur per VM
+before OTP ready, which opens diagnostic boot-closure coverage and
+publication-contract research. Loader-integrated runtime AOT remains gated on
+that inventory.
 
 ## Wall-clock microbenchmarks
 
