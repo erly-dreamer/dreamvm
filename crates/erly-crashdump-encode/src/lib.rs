@@ -38,6 +38,11 @@
 //! loaded modules, and atom table, then renders the OTP text format
 //! section by section.
 //!
+//! Atom-table entries follow OTP's `%T` rendering exactly. Names that satisfy
+//! the emulator's ASCII/Latin-1 bare-atom predicate stay unquoted; every other
+//! name gets surrounding single quotes with OTP's quote, backslash, control,
+//! octal, and UTF-8 handling.
+//!
 //! If you are coming from Rust and have not worked with Erlang crash
 //! dumps: this crate does the rendering step only. The host runtime (a
 //! real BEAM VM, or a BEAM-compatible VM such as DREAM) builds the
@@ -611,6 +616,10 @@ fn encode_module(out: &mut String, module: &LoadedModuleEntry) {
 
 /// Encode the `=atoms` section (erl_crash_dump.c:690), one atom per line
 /// in atom-table-index order, matching the reader's `AtomTable`.
+///
+/// `atom.c::dump_atoms` renders each entry through `%T`, whose
+/// `erl_printf_term.c::print_atom_name` implementation selects the bare form
+/// or writes surrounding single quotes and the crashdump escape grammar.
 fn encode_atoms(out: &mut String, dump: &CrashDump<'_>) {
     out.push_str("=atoms\n");
     for atom in &dump.atoms.atoms {
@@ -619,14 +628,55 @@ fn encode_atoms(out: &mut String, dump: &CrashDump<'_>) {
 }
 
 fn encode_atom_table_entry(out: &mut String, name: &str) {
-    // `crashdump_viewer:get_atom/1` strips one leading quote. Use that
-    // OTP-compatible marker when a raw atom line would look like a
-    // section header, or when the atom itself begins with a quote.
-    if name.starts_with('=') || name.starts_with('\'') {
-        out.push('\'');
+    if !atom_name_needs_quotes(name) {
+        out.push_str(name);
+        out.push('\n');
+        return;
     }
-    out.push_str(name);
+
+    out.push('\'');
+    for ch in name.chars() {
+        match ch {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            other if (other as u32) < 32 || (128..=159).contains(&(other as u32)) => {
+                let _ = write!(out, "\\{:03o}", other as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
     out.push('\n');
+}
+
+/// OTP `erl_printf_term.c`'s `need_quote` predicate for `%T` atoms.
+///
+/// Unlike Erlang source canonicalisation, this does not quote reserved words
+/// and does quote `@`. The accepted letters are deliberately limited to the
+/// ASCII and Latin-1 ranges in OTP's `IS_LOWER` / `IS_UPPER` macros.
+fn atom_name_needs_quotes(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    !is_otp_latin1_lower(first)
+        || chars.any(|ch| !(ch.is_ascii_digit() || is_otp_latin1_letter(ch) || ch == '_'))
+}
+
+fn is_otp_latin1_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || is_otp_latin1_lower(ch)
+        || (('\u{c0}'..='\u{de}').contains(&ch) && ch != '\u{d7}')
+}
+
+fn is_otp_latin1_lower(ch: char) -> bool {
+    ch.is_ascii_lowercase() || (('\u{df}'..='\u{ff}').contains(&ch) && ch != '\u{f7}')
 }
 
 // ---------------------------------------------------------------------------
@@ -749,6 +799,36 @@ pub fn encode_binary_body(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atom_table_entries_match_otp_print_atom_name_grammar() {
+        let cases = [
+            ("safe_atom9", "safe_atom9\n"),
+            ("after", "after\n"),
+            ("café", "café\n"),
+            ("", "''\n"),
+            ("=sectionish", "'=sectionish'\n"),
+            ("nonode@nohost", "'nonode@nohost'\n"),
+            ("'leading", "'\\'leading'\n"),
+            ("embedded'quote", "'embedded\\'quote'\n"),
+            ("back\\slash", "'back\\\\slash'\n"),
+            ("line\nfeed", "'line\\nfeed'\n"),
+            ("form\u{c}feed", "'form\\ffeed'\n"),
+            ("tab\tstop", "'tab\\tstop'\n"),
+            ("return\rstop", "'return\\rstop'\n"),
+            ("back\u{8}space", "'back\\bspace'\n"),
+            ("vertical\u{b}tab", "'vertical\\vtab'\n"),
+            ("control\u{1}byte", "'control\\001byte'\n"),
+            ("c1\u{80}byte", "'c1\\200byte'\n"),
+            ("héllo 世界", "'héllo 世界'\n"),
+        ];
+
+        for (name, expected) in cases {
+            let mut encoded = String::new();
+            encode_atom_table_entry(&mut encoded, name);
+            assert_eq!(encoded, expected, "atom name {name:?}");
+        }
+    }
 
     #[test]
     fn binary_body_round_trips_size_and_payload() {

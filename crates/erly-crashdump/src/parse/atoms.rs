@@ -1,5 +1,8 @@
 //! Parser for the `=atoms` section.
 
+use std::borrow::Cow;
+use std::str::FromStr;
+
 use erly_symbols::Atom;
 
 use crate::error::CrashDumpError;
@@ -11,8 +14,10 @@ const ATOM_COUNT_CAP: u32 = 10_000_000;
 
 /// Parse atoms from the `=atoms` section body.
 ///
-/// Atoms are one per line. Quoted atoms have a leading `'` per OTP's
-/// `get_atom/1`; we strip quoting and store the bare content.
+/// Atoms are one per line. OTP renders atoms that need quoting with
+/// surrounding `'` delimiters and escapes their content with the grammar in
+/// `erts/emulator/beam/erl_printf_term.c::print_atom_name`; this parser
+/// recovers the original atom name before constructing [`Atom`].
 ///
 /// The cap check on `declared_count` stays a hard error: an over-cap
 /// value signals "this is not a crash dump" or an attacker-shaped
@@ -43,9 +48,18 @@ pub fn parse_atoms(
         if line.is_empty() {
             continue;
         }
-        // Quoted atoms have a leading `'`; strip it to get the bare name.
-        let name = line.strip_prefix('\'').unwrap_or(line);
-        match Atom::from_str(name) {
+        let name = match decode_atom_name(line) {
+            Ok(name) => name,
+            Err(detail) => {
+                warnings.push(ParseWarning {
+                    tag: WarningTag::Atoms,
+                    line: lineno as u32,
+                    detail,
+                });
+                continue;
+            }
+        };
+        match Atom::from_str(&name) {
             Ok(atom) => atoms.push(atom),
             Err(e) => warnings.push(ParseWarning {
                 tag: WarningTag::Atoms,
@@ -58,5 +72,65 @@ pub fn parse_atoms(
     Ok(AtomTable { atoms })
 }
 
-// Pull FromStr into scope for Atom.
-use std::str::FromStr;
+/// Decode the atom syntax emitted by `print_atom_name` in OTP crash dumps.
+///
+/// Bare names borrow from the source. Quoted names decode into an owned
+/// string because their delimiters and escapes are not part of the atom.
+fn decode_atom_name(line: &str) -> Result<Cow<'_, str>, String> {
+    if !line.starts_with('\'') {
+        return Ok(Cow::Borrowed(line));
+    }
+
+    let Some(inner) = line.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return Err("quoted atom is missing its closing single quote".to_string());
+    };
+
+    let mut decoded = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            if ch == '\'' {
+                return Err("quoted atom contains an unescaped single quote".to_string());
+            }
+            decoded.push(ch);
+            continue;
+        }
+
+        let Some(escape) = chars.next() else {
+            return Err("quoted atom ends with an incomplete escape".to_string());
+        };
+        match escape {
+            '\'' => decoded.push('\''),
+            '\\' => decoded.push('\\'),
+            'n' => decoded.push('\n'),
+            'f' => decoded.push('\u{c}'),
+            't' => decoded.push('\t'),
+            'r' => decoded.push('\r'),
+            'b' => decoded.push('\u{8}'),
+            'v' => decoded.push('\u{b}'),
+            first @ '0'..='7' => {
+                let Some(second @ '0'..='7') = chars.next() else {
+                    return Err("quoted atom has an incomplete octal escape".to_string());
+                };
+                let Some(third @ '0'..='7') = chars.next() else {
+                    return Err("quoted atom has an incomplete octal escape".to_string());
+                };
+                let value = first.to_digit(8).expect("matched octal digit") * 64
+                    + second.to_digit(8).expect("matched octal digit") * 8
+                    + third.to_digit(8).expect("matched octal digit");
+                let Some(codepoint) = char::from_u32(value).filter(|_| value <= u8::MAX as u32)
+                else {
+                    return Err(format!(
+                        "quoted atom octal escape \\{first}{second}{third} exceeds one byte"
+                    ));
+                };
+                decoded.push(codepoint);
+            }
+            other => {
+                return Err(format!("quoted atom contains unsupported escape \\{other}"));
+            }
+        }
+    }
+
+    Ok(Cow::Owned(decoded))
+}

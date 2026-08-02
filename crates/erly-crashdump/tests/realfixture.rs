@@ -55,6 +55,14 @@ fn minimal_dump_has_atoms() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
     assert!(!cd.atoms.atoms.is_empty(), "minimal.dump should have atoms");
+    assert!(
+        cd.atoms.atoms.iter().any(|atom| atom.as_str() == "X"),
+        "quoted atom 'X' should decode without source quotes"
+    );
+    assert!(
+        cd.atoms.atoms.iter().any(|atom| atom.as_str() == "\\"),
+        "quoted atom '\\\\' should decode its escaped backslash"
+    );
 }
 
 #[test]

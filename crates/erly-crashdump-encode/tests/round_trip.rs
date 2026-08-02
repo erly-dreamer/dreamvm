@@ -617,22 +617,41 @@ fn synthetic_special_atom_names_round_trip() {
     let mut first = baseline();
     first.atoms.atoms.push(Atom::known("=sectionish"));
     first.atoms.atoms.push(Atom::known("'already_prefixed"));
+    first.atoms.atoms.push(Atom::known("embedded'quote"));
+    first.atoms.atoms.push(Atom::known("back\\slash"));
+    first.atoms.atoms.push(Atom::known("line\nfeed"));
+    first.atoms.atoms.push(Atom::known("control\u{1}byte"));
+    first.atoms.atoms.push(Atom::known("c1\u{80}byte"));
+    first.atoms.atoms.push(Atom::known("héllo 世界"));
     first.atoms.atoms.push(Atom::known("caf\u{e9}"));
 
     let text = encode(&first);
     assert!(
-        text.contains("'=sectionish\n"),
-        "section-shaped atom names need the OTP quote prefix"
+        text.contains("'=sectionish'\n"),
+        "section-shaped atom names need OTP quote delimiters"
     );
     assert!(
-        text.contains("''already_prefixed\n"),
-        "leading-quote atom names need one extra OTP quote prefix"
+        text.contains("'\\'already_prefixed'\n"),
+        "leading-quote atom names need escaping inside OTP quote delimiters"
     );
+    assert!(text.contains("'embedded\\'quote'\n"));
+    assert!(text.contains("'back\\\\slash'\n"));
+    assert!(text.contains("'line\\nfeed'\n"));
+    assert!(text.contains("'control\\001byte'\n"));
+    assert!(text.contains("'c1\\200byte'\n"));
+    assert!(text.contains("'héllo 世界'\n"));
+    assert!(text.contains("\ncafé\n"), "safe Latin-1 remains unquoted");
 
     let second = from_bytes(text.as_bytes()).unwrap();
     let names: Vec<&str> = second.atoms.atoms.iter().map(|a| a.as_str()).collect();
     assert!(names.contains(&"=sectionish"));
     assert!(names.contains(&"'already_prefixed"));
+    assert!(names.contains(&"embedded'quote"));
+    assert!(names.contains(&"back\\slash"));
+    assert!(names.contains(&"line\nfeed"));
+    assert!(names.contains(&"control\u{1}byte"));
+    assert!(names.contains(&"c1\u{80}byte"));
+    assert!(names.contains(&"héllo 世界"));
     assert!(names.contains(&"caf\u{e9}"));
 }
 

@@ -583,6 +583,80 @@ fn minimal_dump_atoms() {
 }
 
 #[test]
+fn quoted_atom_lines_decode_otp_crashdump_escapes() {
+    let dump = "=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: quoted atoms\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 13\n\
+                 Calling Thread: scheduler:1\n\
+                 =atoms\n\
+                 ''\n\
+                 'X'\n\
+                 'quote\\'inside'\n\
+                 'back\\\\slash'\n\
+                 'line\\nfeed'\n\
+                 'form\\ffeed'\n\
+                 'tab\\tstop'\n\
+                 'return\\rstop'\n\
+                 'back\\bspace'\n\
+                 'vertical\\vtab'\n\
+                 'control\\001byte'\n\
+                 'c1\\200byte'\n\
+                 'héllo 世界'\n\
+                 =end\n";
+
+    let cd = from_bytes(dump.as_bytes()).expect("quoted atom dump should parse");
+    let names: Vec<_> = cd.atoms.atoms.iter().map(|atom| atom.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "",
+            "X",
+            "quote'inside",
+            "back\\slash",
+            "line\nfeed",
+            "form\u{c}feed",
+            "tab\tstop",
+            "return\rstop",
+            "back\u{8}space",
+            "vertical\u{b}tab",
+            "control\u{1}byte",
+            "c1\u{80}byte",
+            "héllo 世界",
+        ]
+    );
+    assert!(cd.parse_warnings().is_empty());
+}
+
+#[test]
+fn malformed_quoted_atom_lines_warn_and_do_not_fabricate_names() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: malformed quoted atoms\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 5\n\
+                 Calling Thread: scheduler:1\n\
+                 =atoms\n\
+                 valid\n\
+                 'unterminated\n\
+                 'bad\\q'\n\
+                 'bad\\12'\n\
+                 'bad'quote'\n\
+                 =end\n";
+
+    let cd = from_bytes(dump).expect("malformed atom rows should degrade to warnings");
+    let names: Vec<_> = cd.atoms.atoms.iter().map(|atom| atom.as_str()).collect();
+    assert_eq!(names, ["valid"]);
+    assert_eq!(cd.parse_warnings().len(), 4);
+    assert!(
+        cd.parse_warnings()
+            .iter()
+            .all(|warning| warning.tag == WarningTag::Atoms)
+    );
+}
+
+#[test]
 fn minimal_dump_no_distribution() {
     let dump = minimal_dump();
     let cd = from_bytes(&dump).expect("minimal dump should parse");

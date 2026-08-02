@@ -118,10 +118,13 @@ shape cited to OTP source:
 - **`=loaded_modules`** `Current code:` / `Old code:` totals +
   per-module `=mod:<Name>` (break.c).
 - **`=atoms`** one atom per line (erl_crash_dump.c).
-  Atom names that would otherwise be parsed as section headers, or
-  names that already begin with a quote, get the single-quote marker
-  that `crashdump_viewer:get_atom/1` strips when reading the atom
-  table.
+  `atom.c::dump_atoms` routes each entry through `%T`, so the encoder
+  mirrors `erl_printf_term.c::print_atom_name`: ASCII/Latin-1 names
+  satisfying its lowercase-start and alphanumeric-or-underscore tail
+  predicate stay bare; other names get surrounding single quotes.
+  Quoted content escapes quote, backslash, newline, form feed, tab,
+  carriage return, backspace, and vertical tab by name; other C0 and
+  C1 controls use three-digit octal; remaining UTF-8 is emitted raw.
 - **`=end`** termination sentinel, omitted for a truncated source dump.
 
 ### Identity formatting
@@ -202,8 +205,12 @@ Inputs are a `CrashDump` the caller constructs, not user-supplied
 bytes. The encoder is total and infallible: it renders whatever the
 snapshot carries. Field values that are themselves user-influenced
 (slogan text, registered names) are emitted verbatim; the encoder does
-not sanitise, because the reader and `crashdump_viewer` tolerate the
-same content the emulator would have written.
+not sanitise them, because the reader and `crashdump_viewer` tolerate
+the same content the emulator would have written. Atom-table names are
+the exception: they are identities rather than verbatim text fields,
+so the encoder applies OTP's display quoting and escaping to preserve
+their exact value without letting newlines or `=section`-shaped names
+change the dump grammar.
 
 ## Performance budget
 
@@ -234,8 +241,12 @@ same content the emulator would have written.
   fields survive the round-trip.
 - **Edge-case round-trip.** Synthetic mutations cover minimal empty
   dumps, empty port state, optional ETS fields, scheduler records with
-  blank optional fields, non-word-aligned ETS memory, atom names that
-  need the OTP quote marker, Unicode atom names, and
+  blank optional fields, non-word-aligned ETS memory, and atom names
+  spanning OTP's bare and quoted forms: `=section`-shaped and
+  leading-quote names, embedded quotes and backslashes, every named
+  control escape, three-digit C0/C1 octal, safe Latin-1 left bare, and
+  quoted raw UTF-8. Each encoded spelling re-parses to the original
+  atom identity. The same mutation set also covers
   `encode_binary_body` through the public `parse_binary` reader path
   (hex size, STANDARD base64). The edge cases assert the canonical form
   the reader can reconstruct when the text format cannot represent the

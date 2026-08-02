@@ -241,7 +241,11 @@ pub struct CrashDumpHeader {
 pub struct AtomTable {
     /// Atoms in the order they were emitted by the emulator
     /// (which is the order of the atom-table indices, not the
-    /// order of declaration).
+    /// order of declaration). OTP's source-level quote delimiters
+    /// are removed, and the escape grammar emitted by
+    /// `erl_printf_term.c::print_atom_name` is decoded before atom
+    /// construction: escaped quotes and backslashes, named control
+    /// escapes, three-digit octal escapes, and literal UTF-8.
     pub atoms: Vec<erly_symbols::Atom>,
 }
 
@@ -864,7 +868,14 @@ via `is_truncated()`.
   value (or accumulates via `load_all_terms`).
 - **Real fixtures.** Three committed crash dumps. Tests assert
   per-fixture: header field values, process count, ETS table
-  count, distribution shape.
+  count, distribution shape. The pinned `minimal.dump` atom table
+  includes quoted uppercase and escaped-backslash names; assertions
+  require the original names without OTP's display quoting.
+- **Quoted atom grammar.** Constructed inputs cover the full escape
+  subset emitted by `erl_printf_term.c::print_atom_name` (`\\'`,
+  `\\\\`, `\\n`, `\\f`, `\\t`, `\\r`, `\\b`, `\\v`, and
+  three-digit octal), the empty atom, raw UTF-8, and malformed quoted
+  rows degrading to `ParseWarning` rather than fabricated atom names.
 - **Differential oracle.** Per ADR 0008. Probe drives
   `crashdump_viewer` and emits a TOML digest; our parser's
   output matches. Regenerate via

@@ -37,6 +37,11 @@
 //! [`TermValue`] and [`HeapEntry`] variants document their individual
 //! tags.
 //!
+//! Atom-table rows use the atom display syntax emitted by OTP rather than
+//! carrying quotes as data. Quoted rows are decoded to their original names,
+//! including escaped quotes, backslashes, named control escapes, three-digit
+//! octal escapes, and literal UTF-8 code points.
+//!
 //! If you are coming from Rust: the crash dump is OTP's post-mortem
 //! snapshot, the input to `crashdump_viewer` and `observer`'s crash-dump
 //! mode. Real dumps are routinely truncated (the VM died mid-write) and
