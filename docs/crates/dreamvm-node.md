@@ -65,7 +65,10 @@ The root module is the supported import path:
 - `InboundAcceptor`: an owned listener that can complete one handshake on a
   caller-managed task when a lower-level integration needs it;
 - `PeerDirection`: whether DREAM accepted or dialed a peer;
-- `SeedDialOutcome`: newly connected and failed peers from a dial sweep; and
+- `SeedDialOutcome`: newly connected and failed peers from a dial sweep;
+- `PendingDistSendBatch`: one scheduler's outbound distribution sends, claimed
+  off its process table and detached from it, for a caller that drives the wire
+  by hand instead of calling a whole drive cycle; and
 - `NodeCoordError`: configuration, lifecycle, callback, and transport errors.
 
 `DreamNode::drive_scheduler_once` is the reusable scheduler-facing drive step.
@@ -500,6 +503,29 @@ startup latency while keeping the production serve cadence unchanged.
 own a distribution inbox directly. Such callers must drain the inbox
 themselves. Keeping only the socket poll alive produces a connected peer that
 does not deliver process messages.
+
+`PendingDistSendBatch::take_from` and `DreamNode::flush_dist_send_batch` are
+the outbound half of that same arrangement: one step of `drive_scheduler_once`
+exposed on its own, moving the scheduler's parked `pending_dist_sends` through
+this node's peer pool. A caller that polls the wire by hand owes this step too,
+because that queue is where every remote-target send lands: a BEAM `!` to a
+remote pid, and equally a Rust host's `HostOp::Send` with a remote `SendDest`.
+A pg scope's `discover` / `local_data` / `update` protocol traffic reaches
+distribution this way and no other, so the cross-node pg harnesses
+(`dreamvm-node/tests/pg_cross_node_convergence.rs`,
+`dreamvm-acceptance/tests/dynamic_member.rs`) depend on it. It exists so those
+harnesses do not re-derive the `DistSendTarget` routing arm; the opcode
+selection is protocol logic that must have exactly one implementation, and
+`drive_scheduler_once` now reaches the wire through the same pair.
+
+The claim and the flush are separate calls because the batch is detached from
+the scheduler that produced it: a caller whose process table sits behind a lock
+another thread also drives claims under that lock and releases it before
+awaiting the transport. That is the same split the multi-worker runtime already
+makes when a sibling scheduler publishes its sends to the peer-pool owner.
+`PendingDistSendBatch` is opaque, because the routing decision belongs to the
+node rather than to whoever claimed the batch. Claiming empties the queue, so a
+claimed batch that is never flushed is a batch of dropped sends.
 
 Registered process names live in `dreamvm-process::ProcessTable`, alongside the
 `register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The

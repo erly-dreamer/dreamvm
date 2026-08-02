@@ -33,6 +33,41 @@ pub(crate) struct DetachedDistSend {
     trace_token: Option<dreamvm_term::OffHeapTerm>,
 }
 
+/// One scheduler's outbound distribution sends, claimed off its process table
+/// and detached from it.
+///
+/// Produced by [`PendingDistSendBatch::take_from`] and consumed by
+/// [`DreamNode::flush_dist_send_batch`]. Opaque: the routing decision belongs
+/// to the node, not to whoever claimed the batch.
+///
+/// The two halves are separate so a caller can claim under whatever lock
+/// guards its process table and release it before awaiting the transport. That
+/// is the same split the multi-worker runtime makes when a sibling scheduler
+/// publishes its sends to the peer-pool owner.
+pub struct PendingDistSendBatch {
+    sends: Vec<DetachedDistSend>,
+    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+}
+
+impl PendingDistSendBatch {
+    /// Claim everything `bif_send` / `apply_host_send` has parked on this
+    /// scheduler's `pending_dist_sends` queue.
+    ///
+    /// Claiming empties the queue, so a claimed batch that is never flushed is
+    /// a batch of dropped sends.
+    pub fn take_from(scheduler: &mut Scheduler) -> Self {
+        let atom_table = scheduler.arc_atom_table();
+        let sends = detach_dist_sends(scheduler.process_table_mut().take_pending_dist_sends());
+        Self { sends, atom_table }
+    }
+
+    /// Whether the claim found nothing to send.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sends.is_empty()
+    }
+}
+
 /// Scheduler-independent form of distributed-spawn link reconciliation.
 ///
 /// The process-layer intent keeps an exit reason as a process-owned `Term` so
@@ -200,6 +235,47 @@ impl DreamNode {
     ) -> Result<usize, NodeCoordError> {
         self.drive_scheduler_once_with_read_window(scheduler, std::time::Duration::ZERO)
             .await
+    }
+
+    /// Route an already-claimed batch of outbound distribution sends through
+    /// this node's peer pool.
+    ///
+    /// This is one step of [`Self::drive_scheduler_once`] exposed on its own,
+    /// for a caller that drives the wire by hand -- polling peers and applying
+    /// inbound events itself rather than calling a whole drive cycle. Such a
+    /// caller still owes this step, because `ProcessTable::pending_dist_sends`
+    /// is where every remote-target send lands: a BEAM `Pid ! Msg` to a remote
+    /// pid, and equally a Rust host's `HostOp::Send` with a remote `SendDest`.
+    /// A pg scope's `discover` / `local_data` / `update` protocol traffic
+    /// reaches distribution this way and no other.
+    ///
+    /// The cross-node pg harnesses
+    /// (`dreamvm-node/tests/pg_cross_node_convergence.rs` and
+    /// `dreamvm-acceptance/tests/dynamic_member.rs`) are those callers, and
+    /// they route through here rather than re-deriving the [`DistSendTarget`]
+    /// arm: the opcode selection (`DOP_SEND` / `DOP_REG_SEND` /
+    /// `DOP_ALIAS_SEND`, each with its seq_trace `_TT` variant) is real
+    /// protocol logic, and a second copy of it living in a test harness would
+    /// drift from this one and start certifying the wrong wire shape.
+    ///
+    /// The claim is a separate step ([`PendingDistSendBatch::take_from`])
+    /// because the batch is detached from the scheduler that produced it. A
+    /// caller whose process table lives behind a lock another thread also
+    /// drives claims under that lock and releases it before awaiting here,
+    /// which is the same separation the multi-worker runtime already makes
+    /// when a sibling scheduler publishes its sends to the pool owner.
+    ///
+    /// [`DistSendTarget`]: dreamvm_process::DistSendTarget
+    ///
+    /// # Cancellation
+    ///
+    /// Not cancellation-safe: the batch is owned by this call, so dropping the
+    /// future drops whatever it had not yet written.
+    pub async fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) {
+        if batch.sends.is_empty() {
+            return;
+        }
+        flush_dist_sends(self, batch.sends, &batch.atom_table).await;
     }
 
     async fn drive_scheduler_once_with_read_window(
@@ -535,13 +611,8 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// failures are dropped for the same reason (a `{Name, Node}` target
 /// whose atoms are not in the table cannot identify a real peer).
 async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_sends();
-    if pending.is_empty() {
-        return;
-    }
-    let atom_table = scheduler.arc_atom_table();
-    let pending = detach_dist_sends(pending);
-    flush_dist_sends(node, pending, &atom_table).await;
+    node.flush_dist_send_batch(PendingDistSendBatch::take_from(scheduler))
+        .await;
 }
 
 /// Send a detached batch collected from any scheduler worker.

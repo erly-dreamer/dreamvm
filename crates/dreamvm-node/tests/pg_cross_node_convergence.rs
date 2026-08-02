@@ -48,7 +48,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::apply_events_to_table;
 use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
-use dreamvm_node::DreamNode;
+use dreamvm_node::{DreamNode, PendingDistSendBatch};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
@@ -162,22 +162,35 @@ struct PgNode {
 }
 
 impl PgNode {
-    /// One cluster service cycle: drive the wire and route inbound REG_SENDs
-    /// into the scope process's mailbox. The scheduler pump then drains that
-    /// mailbox into `handle_peer_message`, and the host's own outbound sends
-    /// ride the scheduler's distribution queue.
+    /// One cluster service cycle: drive the wire, route inbound REG_SENDs into
+    /// the scope process's mailbox, and flush the scope's own outbound sends.
+    ///
+    /// The scheduler pump drains the mailbox into `handle_peer_message`. The
+    /// outbound leg needs the explicit flush: a scope's `discover` /
+    /// `local_data` / `update` is a `HostOp::Send` with a remote `SendDest`,
+    /// so it parks on `ProcessTable::pending_dist_sends` exactly like a BEAM
+    /// `!` to a remote pid, and nothing moves it to the wire until someone
+    /// drains that queue. Production drains it inside
+    /// `DreamNode::drive_scheduler_once`; this hand-rolled pump reaches the
+    /// same routing through `PendingDistSendBatch` + `flush_dist_send_batch`.
+    /// The claim happens under the scheduler lock and the wire write after it
+    /// is released, so the background pump thread never waits on a socket.
     async fn pump(&mut self) {
         let _ = self
             .node
             .poll_all(&self.dist_tx)
             .await
             .expect("poll_all drives every peer");
-        let mut sched = self.sched.lock();
-        apply_events_to_table(
-            self.dist_rx.drain(),
-            sched.process_table_mut(),
-            &self.atom_table,
-        );
+        let outbound = {
+            let mut sched = self.sched.lock();
+            apply_events_to_table(
+                self.dist_rx.drain(),
+                sched.process_table_mut(),
+                &self.atom_table,
+            );
+            PendingDistSendBatch::take_from(&mut sched)
+        };
+        self.node.flush_dist_send_batch(outbound).await;
     }
 
     fn members(&self) -> Vec<ErlPid> {
