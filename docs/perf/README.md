@@ -99,8 +99,11 @@ the daemon stops cleanly and the report contains one accounted snapshot for
 every scheduler. The deterministic packet joins fast-resume decisions,
 productive and empty slots, pull and push migration lifecycles, cross-home
 signals, message admissions, mailbox target states, and exact copy and detach
-operations. It also reports runtime collection movement and passive socket-list
-construction. It retains merged totals and an ordered per-scheduler breakdown.
+operations. Alias staging, receiver revalidation and copying, monitor and alias
+lifecycle, receive timers, and selective-receive scans expose the protocol work
+that ordinary pid-send counters cannot see. The packet also reports runtime
+collection movement and passive socket-list construction. It retains merged
+totals and an ordered per-scheduler breakdown.
 Supplying `DREAM_BIN` requires an executable already built with that feature.
 The distributed daemon is outside this observer slice. Counter recording
 perturbs the observed paths, so use this report for attribution and retain a

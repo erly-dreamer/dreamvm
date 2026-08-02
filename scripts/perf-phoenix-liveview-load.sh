@@ -509,6 +509,26 @@ expected_message = {
     "payload_copy_operations",
     "token_label_copy_operations",
     "off_heap_detach_operations",
+    "alias_stage_attempts",
+    "alias_resident_stages",
+    "alias_transfer_stages",
+    "alias_dead_drops",
+    "alias_signal_detach_operations",
+    "alias_signal_detach_words",
+    "alias_receiver_revalidations",
+    "alias_conversions",
+    "alias_conversion_drops",
+    "alias_conversion_copy_operations",
+    "alias_conversion_copy_words",
+    "monitor_setups",
+    "demonitor_operations",
+    "alias_registrations",
+    "alias_removals",
+    "receive_timer_arms",
+    "receive_timer_cancellations",
+    "selective_receive_scans",
+    "selective_receive_scan_hits",
+    "selective_receive_removals",
 }
 expected_states = {
     "created",
@@ -602,6 +622,19 @@ def valid_observation(fast, work, message, gc, socket):
            + message.get("transfer_handoffs", -1)
            + message.get("dead_target_drops", -1)
         and message.get("mailbox_enqueues") == sum(local_states.values())
+        and message.get("alias_stage_attempts")
+        == message.get("alias_resident_stages", -1)
+           + message.get("alias_transfer_stages", -1)
+           + message.get("alias_dead_drops", -1)
+        and message.get("alias_receiver_revalidations")
+        == message.get("alias_conversions", -1)
+           + message.get("alias_conversion_drops", -1)
+        and message.get("alias_conversions")
+        == message.get("alias_conversion_copy_operations", -1)
+        and message.get("selective_receive_scan_hits", -1)
+        <= message.get("selective_receive_scans", -1)
+        and message.get("selective_receive_removals", -1)
+        <= message.get("selective_receive_scan_hits", -1)
         and gc.get("minor_requests")
         == gc.get("minor_passes", -1) + gc.get("minor_escalations", -1)
         and gc.get("major_full_sweep_passes")
@@ -658,6 +691,8 @@ print(
     f"transfers={message_path['transfer_handoffs']} "
     f"copies={message_path['payload_copy_operations']} "
     f"detaches={message_path['off_heap_detach_operations']} "
+    f"alias_conversions={message_path['alias_conversions']} "
+    f"receive_scans={message_path['selective_receive_scans']} "
     f"gc_moved_words="
     f"{garbage_collection['minor_promoted_words'] + garbage_collection['major_evacuated_words']} "
     f"socket_list_cells={socket_list_construction['list_cells_constructed']} "
