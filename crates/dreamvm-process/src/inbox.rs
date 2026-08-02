@@ -626,7 +626,7 @@ impl InboxProducer {
         // (`Some` -> INSTALL, `None` -> PRESERVE); project onto that two-state
         // slice of [`MsgToken`]. Three-state callers (a tokenless cross-scheduler
         // USER send that must RESET) go through [`Self::stage_message_token`].
-        self.stage_message_token(term, MsgToken::from_opt_boxed(token), priority)
+        self.stage_message_token(term, MsgToken::from_opt_boxed(token), priority);
     }
 
     /// Stage a message carrying the full three-state [`MsgToken`] (INSTALL /
@@ -640,11 +640,17 @@ impl InboxProducer {
     /// does. Arrival order among concurrent producers is the lock-acquisition
     /// order the `Mutex` serialises.
     pub fn stage_message_token(&self, term: Term, token: MsgToken, priority: bool) {
-        self.stage_detached_message_token(
-            dreamvm_term::OffHeapTerm::detach(&term),
-            token,
-            priority,
-        );
+        let _ = self.try_stage_message_token(term, token, priority);
+    }
+
+    /// Stage a message and report whether owner exit admitted it.
+    pub(crate) fn try_stage_message_token(
+        &self,
+        term: Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> bool {
+        self.stage_detached_message_token(dreamvm_term::OffHeapTerm::detach(&term), token, priority)
     }
 
     /// Reserve one NIF-send admission slot while the target is still alive.
@@ -668,18 +674,20 @@ impl InboxProducer {
     }
 
     /// Stage a message already detached by a cross-thread transport envelope.
+    ///
+    /// Returns `false` when owner exit already closed admission.
     pub(crate) fn stage_detached_message_token(
         &self,
         term: dreamvm_term::OffHeapTerm,
         token: MsgToken,
         priority: bool,
-    ) {
+    ) -> bool {
         let mut guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         guard.push(StagedEntry::Message {
             term,
@@ -691,6 +699,7 @@ impl InboxProducer {
         // observes a non-zero count is guaranteed to see the entry once it
         // acquires the lock.
         self.staged_len.store(guard.len(), Ordering::Release);
+        true
     }
 
     /// Stage a signal for the owning process. High-priority routing (a direct

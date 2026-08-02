@@ -530,10 +530,37 @@ depend on exact byte sizes. Changes should be measured with the
 `spawn_footprint`, `send_envelope`, `inbox_recv`, and `live_set_contains`
 benchmarks. Unsafe alternatives remain subject to ADR 0009.
 
+The nondefault `test-observability` feature adds plain counters to each
+`ProcessTable`. A runtime owner snapshots or takes them on the table's caller
+thread only after its drive loop stops, then merges stopped sibling snapshots.
+The local-delivery attempt contract covers `ProcessTable::send`, a terminal
+resident fast-user-send decision, and a resolved local target entering the
+shared routed-send seam. Every such attempt has exactly one outcome:
+
+- `resident_admissions` means the resident table accepted the message or its
+  I/O reply slot;
+- `transfer_handoffs` means a channel or migration-stable producer accepted
+  the transfer; and
+- `dead_target_drops` means the concrete local target was absent.
+
+`transfer_handoffs` does not claim that another scheduler completed delivery.
+The process layer cannot truthfully expose an end-to-end completion counter:
+a producer handoff, scheduler-channel handoff, and queued distributed send all
+return before their distinct owners finish. Actual resident mailbox enqueues
+and I/O reply interceptions are separate counters. Mailbox enqueues carry the
+target's exact lifecycle-state bucket, with mailbox-eligible and ordinary I/O
+trap waits separated. Payload `copy_into`, live sequence-token label
+`copy_into`, and `OffHeapTerm::detach` calls are counted only at the observed
+send-path call sites that actually invoke them. The counters do not inspect
+term contents or infer scheduler placement.
+
 ## Feature flags
 
 - `fault-inject` enables test hooks used to force narrow race windows. It is not
   a production behavior switch.
+- `test-observability` enables the stopped-table process/message counters used
+  by matched diagnostic runs. It is off by default and erases the counter
+  fields and record operations from ordinary builds.
 - `unsafe-arena` forwards the opt-in arena features used by the GC, mailbox,
   and error layers and permits the corresponding local copy boundary. It is off
   by default and must not change public semantics.

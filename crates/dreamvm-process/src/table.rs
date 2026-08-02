@@ -54,6 +54,10 @@ use std::sync::{Arc, RwLock};
 
 use crate::inbox::{NifSendReservation, StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
+#[cfg(feature = "test-observability")]
+use crate::message_observation::{
+    LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
+};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, NativeSpawner};
 use dreamvm_mailbox::SweepAction;
@@ -95,6 +99,19 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
             | CrossSchedSignal::GroupLeader { .. }
             | CrossSchedSignal::SystemTask { .. }
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossSchedRouteOutcome {
+    NotRouted,
+    TransferHandoff,
+    HandledWithoutTransfer,
+}
+
+impl CrossSchedRouteOutcome {
+    const fn handled(self) -> bool {
+        !matches!(self, Self::NotRouted)
+    }
 }
 use dreamvm_term::{
     AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, OffHeapTerm, Pid, Port as DreamPort,
@@ -2275,6 +2292,9 @@ pub struct ProcessTable {
     /// Optional ordinary receive-trace hook, called after a term becomes
     /// visible in a traced process's mailbox.
     receive_trace_hook: Option<ReceiveTraceHook>,
+    /// Caller-thread message counters read only after this table's drive stops.
+    #[cfg(feature = "test-observability")]
+    message_observation: MessageCounters,
 }
 
 impl Drop for ProcessTable {
@@ -2466,6 +2486,22 @@ impl ProcessTable {
         self.receive_trace_hook = Some(hook);
     }
 
+    /// Snapshot this table's message-path counters after its drive loop stops.
+    ///
+    /// The counters belong to this table's caller thread. Runtime owners merge
+    /// sibling snapshots only after joining or otherwise stopping every table
+    /// owner. A transfer handoff is producer admission, not delivery completion.
+    #[cfg(feature = "test-observability")]
+    pub fn message_observation(&self) -> MessageSnapshot {
+        self.message_observation.snapshot()
+    }
+
+    /// Take and reset this stopped table's message-path counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_message_observation(&mut self) -> MessageSnapshot {
+        self.message_observation.take()
+    }
+
     /// Notify the installed trace implementation that `msg` became visible in
     /// `target`'s mailbox. Delivery paths that fold signals directly into an
     /// inbox use this after releasing their process borrow.
@@ -2558,6 +2594,8 @@ impl ProcessTable {
             cross_sched: None,
             inbox_directory: None,
             receive_trace_hook: None,
+            #[cfg(feature = "test-observability")]
+            message_observation: MessageCounters::default(),
         }
     }
 
@@ -4198,6 +4236,9 @@ impl ProcessTable {
             return FastSend::Fallback;
         };
         let Some(proc) = self.processes.get_mut_by_key(target_key) else {
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
             return FastSend::DeadDrop;
         };
         if proc
@@ -4207,6 +4248,8 @@ impl ProcessTable {
             return FastSend::Fallback;
         }
         let trace_receive = proc.flags.trace_flags != 0;
+        #[cfg(feature = "test-observability")]
+        let mailbox_target_state = MailboxTargetState::from_process(proc);
         proc.push_msg_token_ref(msg, MsgToken::from_user_send(None));
         // Classified wake hint (ADR 0022 pt4 single-visibility-point applies: this
         // arm runs ONLY on the resident, same-scheduler fast lane -- the
@@ -4228,6 +4271,14 @@ impl ProcessTable {
         } else {
             None
         };
+        #[cfg(feature = "test-observability")]
+        {
+            self.message_observation
+                .record_local_delivery(LocalDeliveryOutcome::ResidentAdmission);
+            self.message_observation
+                .record_mailbox_enqueue(mailbox_target_state);
+            self.message_observation.record_payload_copy();
+        }
         if trace_receive {
             self.trace_message_enqueued(&exact_target, msg);
         }
@@ -4529,15 +4580,27 @@ impl ProcessTable {
         priority: bool,
     ) -> Option<Pid> {
         let target_pid = target.clone();
-        let target_key = self.packed_local_pid_key(&target)?;
+        let Some(target_key) = self.packed_local_pid_key(&target) else {
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
+            return None;
+        };
         // Sibling-owned (or mid-migration): route onto the home scheduler's inbox.
         // `try_route_cross_sched` re-checks residency + the home resolver and only
         // routes when the target is genuinely owned elsewhere; it returns `false`
         // at N=1 (no outbox) and for a self-owned target, so we fall through to the
         // local delivery below. The envelope owns one heap-independent copy for
         // the scheduler hop; the producer consumes that detached value directly.
-        if !self.home_is_local(&target_pid)
-            && self.try_route_cross_sched(CrossSchedSignal::Send {
+        if !self.home_is_local(&target_pid) {
+            #[cfg(feature = "test-observability")]
+            {
+                self.message_observation.record_off_heap_detach();
+                if matches!(&token, MsgToken::Token(_)) {
+                    self.message_observation.record_off_heap_detach();
+                }
+            }
+            let transfer = CrossSchedSignal::Send {
                 target: target_pid.clone(),
                 msg: dreamvm_term::OffHeapTerm::detach(msg),
                 // Carry the sender's three-state token across the scheduler seam
@@ -4546,11 +4609,24 @@ impl ProcessTable {
                 // resident branch below does -- not the prior tokenless PRESERVE.
                 token: token.clone().into_staged(&target_pid),
                 priority,
-            })
-        {
-            // The receiving scheduler wakes its own target on drain; nothing to
-            // push onto our `pending_wakeups` (the target is not in our table).
-            return Some(target);
+            };
+            match self.route_cross_sched(transfer) {
+                CrossSchedRouteOutcome::TransferHandoff => {
+                    // The receiving scheduler wakes its own target on drain;
+                    // nothing enters this table's pending wakeups.
+                    #[cfg(feature = "test-observability")]
+                    self.message_observation
+                        .record_local_delivery(LocalDeliveryOutcome::TransferHandoff);
+                    return Some(target);
+                }
+                CrossSchedRouteOutcome::HandledWithoutTransfer => {
+                    #[cfg(feature = "test-observability")]
+                    self.message_observation
+                        .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
+                    return Some(target);
+                }
+                CrossSchedRouteOutcome::NotRouted => {}
+            }
         }
         // `home_is_local` said "local" -- but it trusts the STATIC `home_of`
         // resolver (`pid.id() % N`), which does not track migration. A pid whose
@@ -4570,7 +4646,11 @@ impl ProcessTable {
                 self.inbox_directory.as_ref().and_then(|d| d.get(&target))
         {
             #[cfg(feature = "unsafe-arena")]
-            let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
+            let transient = {
+                #[cfg(feature = "test-observability")]
+                self.message_observation.record_payload_copy();
+                msg.copy_into(&mut dreamvm_term::Arena::off_heap())
+            };
             #[cfg(not(feature = "unsafe-arena"))]
             let transient = msg.clone();
             // Preserve the EEP-76 priority flag across the steal seam: a
@@ -4582,13 +4662,24 @@ impl ProcessTable {
             if let Some(outbox) = &self.cross_sched {
                 outbox.record_activity();
             }
-            producer.stage_message_token(transient, token, priority);
+            #[cfg(feature = "test-observability")]
+            self.message_observation.record_off_heap_detach();
+            let transfer_admitted = producer.try_stage_message_token(transient, token, priority);
+            #[cfg(not(feature = "test-observability"))]
+            let _ = transfer_admitted;
             if let Some(outbox) = &self.cross_sched {
                 outbox.senders[home].send(CrossSchedSignal::Wake { target: target_pid });
                 if let Some(wake) = &outbox.wake_home {
                     wake(home);
                 }
             }
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_local_delivery(if transfer_admitted {
+                    LocalDeliveryOutcome::TransferHandoff
+                } else {
+                    LocalDeliveryOutcome::DeadTargetDrop
+                });
             return Some(target);
         }
         // ADR 0022 point 4 (single visibility point) -- the resident direct push
@@ -4629,8 +4720,14 @@ impl ProcessTable {
             if wake_target_on_success {
                 self.pending_wakeups.push(target.clone());
             }
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_local_delivery(LocalDeliveryOutcome::ResidentAdmission);
             Some(target)
         } else {
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
             None
         }
     }
@@ -5035,23 +5132,27 @@ impl ProcessTable {
     /// `apply_dist_events` applies a `DistEvent`. At N=1 no outbox is installed,
     /// so this always returns `false` and the send stays byte-identical.
     pub fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
+        self.route_cross_sched(signal).handled()
+    }
+
+    fn route_cross_sched(&self, signal: CrossSchedSignal) -> CrossSchedRouteOutcome {
         let Some(outbox) = &self.cross_sched else {
-            return false;
+            return CrossSchedRouteOutcome::NotRouted;
         };
         let exact_target = signal.target();
         let Some(target) = self.project_local_pid(exact_target) else {
-            return false; // remote-node: the dist queue handles it, not a sibling.
+            return CrossSchedRouteOutcome::NotRouted;
         };
         // Physically resident here: do NOT route away (mirrors the residency-first
         // check in `home_is_local`). Closes the spawn-then-send race -- a freshly-
         // spawned child whose override is not yet published lives here and must be
         // delivered locally, not routed to the sibling its pure-resolver home names.
         if self.contains(&target) {
-            return false;
+            return CrossSchedRouteOutcome::NotRouted;
         }
         let home = (outbox.home_of)(exact_target);
         if home == outbox.home {
-            return false; // self-owned: local fast path.
+            return CrossSchedRouteOutcome::NotRouted;
         }
         // Sibling-owned. ADR 0022 splits DELIVERY from PLACEMENT. A DELIVERY
         // signal -- one that ends up in the target's `Inbox` as a message or a
@@ -5081,7 +5182,7 @@ impl ProcessTable {
         if let Some(wake) = &outbox.wake_home {
             wake(home);
         }
-        true
+        CrossSchedRouteOutcome::TransferHandoff
     }
 
     /// Route a DELIVERY signal to a target using the inbox DIRECTORY as the
@@ -5124,7 +5225,9 @@ impl ProcessTable {
         };
         if dir.get(&target).is_some() && is_cross_sched_delivery(&signal) {
             outbox.record_activity();
-            return self.deliver_cross_sched_via_producer(outbox, dir, signal);
+            return self
+                .deliver_cross_sched_via_producer(outbox, dir, signal)
+                .handled();
         }
         false
     }
@@ -5145,10 +5248,10 @@ impl ProcessTable {
         outbox: &CrossSchedOutbox,
         dir: &InboxDirectory,
         signal: CrossSchedSignal,
-    ) -> bool {
+    ) -> CrossSchedRouteOutcome {
         let target = signal.target().clone();
         let Some(target_key) = self.project_local_pid(&target) else {
-            return false;
+            return CrossSchedRouteOutcome::NotRouted;
         };
         // The Wake goes to the DIRECTORY's home (published synchronously at spawn /
         // migration), NOT the pure `home_of` -- so it reaches the scheduler the
@@ -5161,7 +5264,7 @@ impl ProcessTable {
             // no-op (drop) -- matching the old drain arms, which no-op'd when
             // `get_mut(target)` missed.
             match signal {
-                CrossSchedSignal::Link { .. } => return false,
+                CrossSchedSignal::Link { .. } => return CrossSchedRouteOutcome::NotRouted,
                 CrossSchedSignal::Monitor {
                     from,
                     mref,
@@ -5171,7 +5274,7 @@ impl ProcessTable {
             }
             // Existing non-link deliveries treat a dead target as handled: send
             // drops, and monitor has already emitted its single noproc DOWN.
-            return true;
+            return CrossSchedRouteOutcome::HandledWithoutTransfer;
         };
         match signal {
             CrossSchedSignal::Send {
@@ -5187,7 +5290,13 @@ impl ProcessTable {
                 // reset across the seam. EEP-76: a priority-alias send stages into
                 // the receiver's priority prefix (via the `priority` flag), not the
                 // tail; ordinary sends (`priority == false`) tail-append as before.
-                producer.stage_detached_message_token(msg, MsgToken::from_staged(token), priority)
+                if !producer.stage_detached_message_token(
+                    msg,
+                    MsgToken::from_staged(token),
+                    priority,
+                ) {
+                    return CrossSchedRouteOutcome::HandledWithoutTransfer;
+                }
             }
             CrossSchedSignal::Exit {
                 from,
@@ -5202,17 +5311,17 @@ impl ProcessTable {
             }
             CrossSchedSignal::Link { from, .. } => {
                 if !producer.stage_relationship_signal(Signal::Link { from }) {
-                    return false;
+                    return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             CrossSchedSignal::Unlink { from, id, .. } => {
                 if !producer.stage_relationship_signal(Signal::Unlink { from, id }) {
-                    return false;
+                    return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             CrossSchedSignal::UnlinkAck { from, id, .. } => {
                 if !producer.stage_relationship_signal(Signal::UnlinkAck { from, id }) {
-                    return false;
+                    return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             CrossSchedSignal::Monitor { from, mref, .. } => {
@@ -5221,12 +5330,12 @@ impl ProcessTable {
                     by: from.clone(),
                 }) {
                     self.deliver_noproc_down(outbox, dir, from, mref, target);
-                    return true;
+                    return CrossSchedRouteOutcome::HandledWithoutTransfer;
                 }
             }
             CrossSchedSignal::Demonitor { mref, .. } => {
                 if !producer.stage_relationship_signal(Signal::Demonitor { ref_id: mref }) {
-                    return false;
+                    return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             CrossSchedSignal::MonitorDown {
@@ -5269,7 +5378,7 @@ impl ProcessTable {
                 if !producer.stage_detached_signal(StagedSignal::system_task_detached(
                     request_id, requester, kind,
                 )) {
-                    return false;
+                    return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             // is_cross_sched_delivery gates this arm to the delivery variants only.
@@ -5284,7 +5393,7 @@ impl ProcessTable {
             dreamvm_resources::fault_inject::Point::AfterStageBeforeWake,
         );
         self.post_wake(outbox, wake_home, target);
-        true
+        CrossSchedRouteOutcome::TransferHandoff
     }
 
     /// Deliver an immediate `noproc` DOWN to `watcher` for a `Monitor` of a pid
@@ -7140,9 +7249,22 @@ impl ProcessTable {
         let trace_msg = if let Some(proc) = self.get_mut(target) {
             let trace = proc.flags.trace_flags != 0;
             let trace_msg = trace.then(|| msg.clone());
+            #[cfg(feature = "test-observability")]
+            let mailbox_target_state = MailboxTargetState::from_process(proc);
             proc.push_with_token(msg, None);
+            #[cfg(feature = "test-observability")]
+            {
+                self.message_observation
+                    .record_local_delivery(LocalDeliveryOutcome::ResidentAdmission);
+                self.message_observation
+                    .record_mailbox_enqueue(mailbox_target_state);
+                self.message_observation.record_payload_copy();
+            }
             trace_msg
         } else {
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
             return false;
         };
         if let Some(msg) = trace_msg {
@@ -7359,6 +7481,8 @@ impl ProcessTable {
                 // Copy it into the heap-independent off-heap `Box`-RAII form
                 // so it survives detached from any process arena (the same
                 // escape the message/ETS/exception boundaries already use).
+                #[cfg(feature = "test-observability")]
+                self.message_observation.record_off_heap_detach();
                 let reply = dreamvm_term::OffHeapTerm::detach(&fields[2]);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(reply);
@@ -7422,13 +7546,28 @@ impl ProcessTable {
                     }
                 }
                 // Slot filled; skip mailbox delivery entirely.
+                #[cfg(feature = "test-observability")]
+                self.message_observation.record_io_reply_intercept();
                 return true;
             }
             let trace_receive = proc.flags.trace_flags != 0;
+            #[cfg(feature = "test-observability")]
+            let mailbox_target_state = MailboxTargetState::from_process(proc);
+            #[cfg(feature = "test-observability")]
+            let copies_token_label = matches!(&token, MsgToken::Token(_));
             if priority {
                 proc.push_priority_msg_token_ref(msg, token);
             } else {
                 proc.push_msg_token_ref(msg, token);
+            }
+            #[cfg(feature = "test-observability")]
+            {
+                self.message_observation
+                    .record_mailbox_enqueue(mailbox_target_state);
+                self.message_observation.record_payload_copy();
+                if copies_token_label {
+                    self.message_observation.record_token_label_copy();
+                }
             }
             trace_receive
         } else {
@@ -11355,6 +11494,168 @@ mod tests {
         assert!(!ok, "send to dead PID must return false");
     }
 
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn message_observation_classifies_fast_resident_and_dead_local_routes() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
+
+        assert!(matches!(
+            t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(42_i64)),
+            FastSend::DeliveredPreflipped(_, _)
+        ));
+        let ghost = t
+            .identity_domain()
+            .mint_pid(9999, 9999)
+            .expect("valid absent local pid");
+        assert!(matches!(
+            t.try_deliver_local_pid_user_fast(&caller, &ghost, &Term::from(7_i64)),
+            FastSend::DeadDrop
+        ));
+
+        let snapshot = t.message_observation();
+        assert_eq!(snapshot.local_delivery_attempts(), 2);
+        assert_eq!(snapshot.classified_local_delivery_outcomes(), 2);
+        assert_eq!(snapshot.resident_admissions(), 1);
+        assert_eq!(snapshot.transfer_handoffs(), 0);
+        assert_eq!(snapshot.dead_target_drops(), 1);
+        assert_eq!(snapshot.mailbox_enqueues(), 1);
+        assert_eq!(
+            snapshot.mailbox_target_state(MailboxTargetState::Waiting),
+            1
+        );
+        assert_eq!(snapshot.wake_eligible_mailbox_enqueues(), 1);
+        assert_eq!(snapshot.payload_copy_operations(), 1);
+        assert_eq!(snapshot.token_label_copy_operations(), 0);
+        assert_eq!(snapshot.off_heap_detach_operations(), 0);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn message_observation_calls_a_channel_handoff_a_transfer_not_a_completion() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sender_table = ProcessTable::new(Arc::clone(&atoms));
+        let caller = sender_table.spawn(SpawnOpts::default());
+        let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
+            sender_table.arc_pid_gen(),
+            atoms,
+            sender_table.identity_domain().clone(),
+        );
+        let target = receiver_table.spawn(SpawnOpts::default());
+        let (sender_tx, _sender_rx) = Channel::<CrossSchedSignal>::new();
+        let (receiver_tx, receiver_rx) = Channel::<CrossSchedSignal>::new();
+        let routed_target = target.clone();
+        sender_table.install_cross_sched_outbox(
+            0,
+            vec![sender_tx, receiver_tx],
+            Box::new(move |pid| if pid == &routed_target { 1 } else { 0 }),
+        );
+
+        let delivered = sender_table
+            .deliver_send(
+                &caller,
+                &Term::pid(target.clone()),
+                &Term::from(9_i64),
+                false,
+            )
+            .unwrap();
+        assert_eq!(delivered, Some(target));
+        assert_eq!(receiver_rx.drain().len(), 1, "the handoff is observable");
+
+        let snapshot = sender_table.message_observation();
+        assert_eq!(snapshot.local_delivery_attempts(), 1);
+        assert_eq!(snapshot.classified_local_delivery_outcomes(), 1);
+        assert_eq!(snapshot.resident_admissions(), 0);
+        assert_eq!(snapshot.transfer_handoffs(), 1);
+        assert_eq!(snapshot.dead_target_drops(), 0);
+        assert_eq!(snapshot.mailbox_enqueues(), 0);
+        assert_eq!(snapshot.payload_copy_operations(), 0);
+        assert_eq!(snapshot.off_heap_detach_operations(), 1);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn message_observation_does_not_call_a_directory_dead_drop_a_handoff() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sender_table = ProcessTable::new(Arc::clone(&atoms));
+        let caller = sender_table.spawn(SpawnOpts::default());
+        let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
+            sender_table.arc_pid_gen(),
+            atoms,
+            sender_table.identity_domain().clone(),
+        );
+        let directory = Arc::new(InboxDirectory::new(sender_table.identity_domain().clone()));
+        sender_table.install_inbox_directory(Arc::clone(&directory));
+        receiver_table.install_inbox_directory(directory);
+        let target = receiver_table.spawn(SpawnOpts::default());
+        receiver_table.exit_process(&target, ExitReason::Normal);
+
+        let (sender_tx, _sender_rx) = Channel::<CrossSchedSignal>::new();
+        let (receiver_tx, receiver_rx) = Channel::<CrossSchedSignal>::new();
+        let routed_target = target.clone();
+        sender_table.install_cross_sched_outbox(
+            0,
+            vec![sender_tx, receiver_tx],
+            Box::new(move |pid| if pid == &routed_target { 1 } else { 0 }),
+        );
+
+        let delivered = sender_table
+            .deliver_send(
+                &caller,
+                &Term::pid(target.clone()),
+                &Term::from(10_i64),
+                false,
+            )
+            .unwrap();
+        assert_eq!(delivered, Some(target));
+        assert!(receiver_rx.drain().is_empty());
+
+        let snapshot = sender_table.message_observation();
+        assert_eq!(snapshot.local_delivery_attempts(), 1);
+        assert_eq!(snapshot.classified_local_delivery_outcomes(), 1);
+        assert_eq!(snapshot.resident_admissions(), 0);
+        assert_eq!(snapshot.transfer_handoffs(), 0);
+        assert_eq!(snapshot.dead_target_drops(), 1);
+        assert_eq!(snapshot.off_heap_detach_operations(), 1);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn message_observation_counts_exact_mailbox_copy_and_trap_wake_state() {
+        let mut t = table();
+        let target = t.spawn(SpawnOpts::default());
+        let target_proc = t.get_mut(&target).unwrap();
+        target_proc.status = ProcessStatus::TrapWaiting;
+        target_proc.trap_wants_mailbox = true;
+
+        assert!(t.send_with_token(&target, Term::from(11_i64), Some(SeqTraceToken::default())));
+        t.get_mut(&target).unwrap().trap_wants_mailbox = false;
+        assert!(t.send_with_token(&target, Term::from(12_i64), None));
+
+        let snapshot = t.take_message_observation();
+        assert_eq!(snapshot.local_delivery_attempts(), 0);
+        assert_eq!(snapshot.mailbox_enqueues(), 2);
+        assert_eq!(
+            snapshot.mailbox_target_state(MailboxTargetState::TrapWaitingMailbox),
+            1
+        );
+        assert_eq!(
+            snapshot.mailbox_target_state(MailboxTargetState::TrapWaitingOther),
+            1
+        );
+        assert_eq!(snapshot.wake_eligible_mailbox_enqueues(), 1);
+        assert_eq!(snapshot.payload_copy_operations(), 2);
+        assert_eq!(snapshot.token_label_copy_operations(), 1);
+        assert_eq!(t.message_observation(), MessageSnapshot::default());
+    }
+
     #[test]
     fn nif_send_reports_delivery_and_preserves_sequence_trace_state() {
         let mut t = table();
@@ -11547,6 +11848,16 @@ mod tests {
             0,
             "matched io_reply must NOT be pushed to the mailbox"
         );
+        #[cfg(feature = "test-observability")]
+        {
+            let snapshot = t.message_observation();
+            assert_eq!(snapshot.local_delivery_attempts(), 0);
+            assert_eq!(snapshot.mailbox_enqueues(), 0);
+            assert_eq!(snapshot.io_reply_intercepts(), 1);
+            assert_eq!(snapshot.payload_copy_operations(), 0);
+            assert_eq!(snapshot.token_label_copy_operations(), 0);
+            assert_eq!(snapshot.off_heap_detach_operations(), 1);
+        }
     }
 
     /// Unmatched io_reply (unknown ref): message goes to mailbox, slot unchanged.

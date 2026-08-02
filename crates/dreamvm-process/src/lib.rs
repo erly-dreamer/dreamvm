@@ -86,6 +86,8 @@
 //!   public semantics. Without it, the crate forbids unsafe Rust.
 //! - `fault-inject` enables test hooks for forcing narrow race windows. It is
 //!   not a production behavior switch.
+//! - `test-observability` enables maintainer-only stopped-table message-path
+//!   counters. It is off by default and adds no feature-off hot-path work.
 
 #![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
 
@@ -94,6 +96,8 @@ mod dist_spawn_cleanup_limit;
 pub mod inbox;
 pub mod inbox_directory;
 pub mod live_set;
+#[cfg(feature = "test-observability")]
+pub mod message_observation;
 pub mod name_registry;
 mod pending;
 mod pending_work_limits;

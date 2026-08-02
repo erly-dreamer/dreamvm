@@ -11,6 +11,9 @@ default = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]
+# Maintainer-only process/message path counters. Runtime owners snapshot the
+# plain per-table counters only after their scheduler drive loops stop.
+test-observability = []
 # Opt-in arena implementations in the GC, mailbox, and error layers. This is
 # off by default and remains subject to ADR 0009's evidence and audit rules.
 unsafe-arena = [
