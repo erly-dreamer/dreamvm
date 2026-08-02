@@ -2017,9 +2017,9 @@ fn prim_file_open_write_close_round_trip() {
     // Verify on-disk content.
     assert_eq!(fs::read(&path).unwrap(), b"hello world");
 
-    // Close is idempotent.
+    // OTP's closed NIF-resource state remains a tombstone and returns EINVAL.
     let close2 = expect_term((close_bif.func)(&[fd]));
-    assert_eq!(close2, atom_term("ok"));
+    assert_eq!(close2, tuple([atom_term("error"), atom_term("einval")]));
 }
 
 #[test]

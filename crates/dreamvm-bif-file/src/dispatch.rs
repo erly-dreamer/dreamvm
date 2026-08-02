@@ -33,7 +33,9 @@ use crate::ops::{
     bif_prim_file_write_file_3_shim, bif_prim_file_write_file_info_2_shim,
     bif_prim_file_write_file_info_3_shim,
 };
-use crate::sendfile::bif_prim_file_internal_get_nif_resource_1_shim;
+use crate::sendfile::{
+    bif_prim_file_get_handle_1_shim, bif_prim_file_internal_get_nif_resource_1_shim,
+};
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -386,6 +388,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 3,
         func: bif_prim_file_internal_get_nif_resource_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "get_handle",
+        arity: 1,
+        cost: 3,
+        func: bif_prim_file_get_handle_1_shim,
     },
     // -----------------------------------------------------------------------
     // erl_prim_loader

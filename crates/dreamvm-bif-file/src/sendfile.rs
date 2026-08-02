@@ -93,6 +93,24 @@ pub fn bif_prim_file_internal_get_nif_resource_1(fd_term: Term) -> Result<Term, 
     Ok(dreamvm_bif_inet::make_sendfile_file_handle(owned))
 }
 
+/// Return OTP's native-byte representation of the underlying Unix file
+/// descriptor. The public wrapper reaches the same controller-checked handle
+/// extraction seam as every other raw operation.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "get_handle", arity = 1, cost = 3)]
+pub fn bif_prim_file_get_handle_1(fd_term: Term) -> Result<Term, Exception> {
+    use std::os::fd::AsRawFd;
+
+    let handle = crate::handles::extract_handle(&fd_term)?;
+    let guard = handle
+        .file_ref()
+        .lock()
+        .expect("PrimFileHandle mutex poisoned in get_handle");
+    match &*guard {
+        Some(file) => Ok(Term::binary(file.as_raw_fd().to_ne_bytes().to_vec())),
+        None => Ok(error_term(Atom::from_utf8(b"einval").expect("static atom"))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------

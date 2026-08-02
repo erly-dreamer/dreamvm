@@ -72,7 +72,10 @@
 //! synchronous.
 //!
 //! This crate owns no process-table state. It maps terms to typed filesystem
-//! results and back.
+//! results and back. Raw descriptors do retain the opening process's VM-scoped
+//! identity: every handle extraction rejects a sibling with
+//! `error:not_on_controlling_process`, and the shared resource-owner registry
+//! closes the host descriptor when that process exits.
 
 #![forbid(unsafe_code)]
 

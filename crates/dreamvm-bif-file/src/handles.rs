@@ -53,12 +53,15 @@
 use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::cancel::CancelToken;
-use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
+use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwner};
+use dreamvm_term::{ErasedResource, Pid, ReprView, ResourceRef, Term};
 use erly_file::PosixError;
 use erly_file_host_core::posix::io_error_to_posix;
 use erly_symbols::Atom;
@@ -74,16 +77,33 @@ use crate::iolist::flatten_iolist;
 /// Stored as `Repr::Resource` inside the `data` field of a DREAM
 /// `#file_descriptor{module=prim_file}` tuple.
 pub(crate) struct PrimFileHandle {
-    /// The underlying file; `None` after `close` (idempotent).
-    file: Mutex<Option<File>>,
+    state: Arc<PrimFileState>,
+    /// VM-provenance-bearing pid of the process which opened the descriptor.
+    /// `None` exists only for detached native tests without a BEAM slot.
+    controller: Option<Pid>,
+    /// Keeps the weak owner-down registration live as long as the descriptor.
+    _owner_hook: Option<Resource<PrimFileOwnerHook>>,
 }
 
 impl PrimFileHandle {
-    /// Create a `PrimFileHandle` from an open `File`.
-    fn new(file: File) -> Arc<Self> {
-        Arc::new(Self {
-            file: Mutex::new(Some(file)),
-        })
+    /// Create a handle and bind it to the opening BEAM process, when present.
+    fn new(file: File, owner: Option<ResourceOwner>) -> Option<Arc<Self>> {
+        let state = Arc::new(PrimFileState::new(file));
+        let controller = owner.as_ref().map(ResourceOwner::pid);
+        let owner_hook = if let Some(owner) = owner {
+            let hook = Resource::new_unregistered(PrimFileOwnerHook {
+                state: Arc::clone(&state),
+            });
+            hook.track_owner(&owner).ok()?;
+            Some(hook)
+        } else {
+            None
+        };
+        Some(Arc::new(Self {
+            state,
+            controller,
+            _owner_hook: owner_hook,
+        }))
     }
 
     /// Produce a `ResourceRef` from this `Arc<PrimFileHandle>`.
@@ -96,14 +116,31 @@ impl PrimFileHandle {
     ///
     /// Used by `sendfile.rs` to `try_clone()` the `File` for the async
     /// sendfile task without duplicating the extraction/downcast logic.
-    pub(crate) fn file_ref(&self) -> &Mutex<Option<File>> {
-        &self.file
+    pub(crate) fn file_ref(&self) -> &PendingCloseMutex {
+        &self.state.file
+    }
+
+    fn require_controller(&self) -> Result<(), Exception> {
+        let Some(controller) = &self.controller else {
+            return Ok(());
+        };
+        let current = ResourceOwner::current().map_err(|_| not_on_controlling_process())?;
+        if current.pid().exact_local_identity_key() == controller.exact_local_identity_key() {
+            Ok(())
+        } else {
+            Err(not_on_controlling_process())
+        }
+    }
+
+    fn force_close(&self) -> bool {
+        self.state.force_close()
     }
 }
 
 impl ErasedResource for PrimFileHandle {
     fn is_closed(&self) -> bool {
-        self.file
+        self.state
+            .file
             .lock()
             .expect("PrimFileHandle mutex poisoned in is_closed")
             .is_none()
@@ -111,15 +148,124 @@ impl ErasedResource for PrimFileHandle {
 
     fn force_close(&self) {
         // Drop the File, which flushes any OS-level buffer and closes the fd.
-        let _ = self
-            .file
-            .lock()
-            .expect("PrimFileHandle mutex poisoned in force_close")
-            .take();
+        self.state.force_close();
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// File state shared with the owner-down hook and any in-flight operation.
+struct PrimFileState {
+    file: PendingCloseMutex,
+}
+
+impl PrimFileState {
+    fn new(file: File) -> Self {
+        Self {
+            file: PendingCloseMutex::new(file),
+        }
+    }
+
+    fn force_close(&self) -> bool {
+        self.file
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in force_close")
+            .take()
+            .is_some()
+    }
+
+    /// Mark the handle closed without waiting behind a dirty-I/O worker.
+    fn close_on_owner_down(&self) {
+        self.file.close_pending.store(true, Ordering::Release);
+        if let Ok(mut file) = self.file.inner.try_lock() {
+            file.take();
+        }
+    }
+}
+
+/// Mutex whose guard completes a pending owner-down close after dirty work.
+pub(crate) struct PendingCloseMutex {
+    inner: Mutex<Option<File>>,
+    close_pending: AtomicBool,
+}
+
+impl PendingCloseMutex {
+    fn new(file: File) -> Self {
+        Self {
+            inner: Mutex::new(Some(file)),
+            close_pending: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> LockResult<PendingCloseGuard<'_>> {
+        match self.inner.lock() {
+            Ok(guard) => Ok(PendingCloseGuard {
+                owner: self,
+                guard: Some(guard),
+            }),
+            Err(poisoned) => Err(PoisonError::new(PendingCloseGuard {
+                owner: self,
+                guard: Some(poisoned.into_inner()),
+            })),
+        }
+    }
+}
+
+pub(crate) struct PendingCloseGuard<'a> {
+    owner: &'a PendingCloseMutex,
+    guard: Option<MutexGuard<'a, Option<File>>>,
+}
+
+impl Deref for PendingCloseGuard<'_> {
+    type Target = Option<File>;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("file guard remains live")
+    }
+}
+
+impl DerefMut for PendingCloseGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("file guard remains live")
+    }
+}
+
+impl Drop for PendingCloseGuard<'_> {
+    fn drop(&mut self) {
+        if self.owner.close_pending.load(Ordering::Acquire)
+            && let Some(guard) = self.guard.as_mut()
+        {
+            guard.take();
+        }
+        // Unlock before the second check. This closes the race where owner-down
+        // set the pending bit after the first check but could not try_lock.
+        drop(self.guard.take());
+        if self.owner.close_pending.load(Ordering::Acquire)
+            && let Ok(mut file) = self.owner.inner.try_lock()
+        {
+            file.take();
+        }
+    }
+}
+
+struct PrimFileOwnerHook {
+    state: Arc<PrimFileState>,
+}
+
+impl NifResource for PrimFileOwnerHook {
+    const RESOURCE_NAME: &'static str = "prim_file_owner";
+
+    fn live_count() -> &'static AtomicUsize {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        &COUNT
+    }
+}
+
+impl OnOwnerDown for PrimFileOwnerHook {
+    fn on_owner_down(&self, _owner: &Pid) {
+        self.state.close_on_owner_down();
     }
 }
 
@@ -133,7 +279,8 @@ impl ErasedResource for PrimFileHandle {
 /// OTP reference: `prim_file:open/2` -> `open_nif/2`.
 pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
     let modes = parse_modes(modes)?;
-    Ok(blocking_open(path, modes, None))
+    let owner = ResourceOwner::current().ok();
+    Ok(blocking_open(path, modes, owner, None))
 }
 
 /// Open a file on the dirty-I/O pool when called from a scheduler slot.
@@ -142,10 +289,16 @@ pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
 /// owns only the host `open` and post-open metadata calls.
 pub(crate) fn open_trapped(path: PathBuf, modes: &Term) -> Result<NativeOutcome, Exception> {
     let modes = parse_modes(modes)?;
-    crate::trap::trap_io_cancellable(move |token| blocking_open(&path, modes, Some(&token)))
+    let owner = ResourceOwner::current().ok();
+    crate::trap::trap_io_cancellable(move |token| blocking_open(&path, modes, owner, Some(&token)))
 }
 
-fn blocking_open(path: &Path, modes: Modes, cancel: Option<&CancelToken>) -> Term {
+fn blocking_open(
+    path: &Path,
+    modes: Modes,
+    owner: Option<ResourceOwner>,
+    cancel: Option<&CancelToken>,
+) -> Term {
     let Modes {
         mut write,
         append,
@@ -222,7 +375,9 @@ fn blocking_open(path: &Path, modes: Modes, cancel: Option<&CancelToken>) -> Ter
             {
                 return error_posix_term(PosixError::Eisdir);
             }
-            let handle = PrimFileHandle::new(file);
+            let Some(handle) = PrimFileHandle::new(file, owner) else {
+                return error_posix_term(PosixError::Einval);
+            };
             let resource = Term::resource(handle.into_resource_ref());
             ok_file_descriptor(resource)
         }
@@ -301,7 +456,7 @@ pub(crate) fn write_trapped(fd_term: &Term, data: &Term) -> Result<NativeOutcome
 
 fn blocking_write(handle: &PrimFileHandle, bytes: &[u8], cancel: Option<&CancelToken>) -> Term {
     let mut guard = handle
-        .file
+        .file_ref()
         .lock()
         .expect("PrimFileHandle mutex poisoned in write");
     match guard.as_mut() {
@@ -342,12 +497,15 @@ fn write_all_cancellable(file: &mut File, mut bytes: &[u8], cancel: Option<&Canc
 /// Close the handle embedded in a `#file_descriptor{}` term.
 ///
 /// OTP reference: `prim_file:close/1` -> `close_nif/1`.
-/// Idempotent: closing an already-closed handle returns `ok`.
+/// Closing an already-closed handle returns `{error, einval}`.
 pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
     let handle = extract_handle(fd_term)?;
     // force_close drops the File, flushing and closing the underlying fd.
-    handle.force_close();
-    Ok(atom_ok())
+    Ok(if handle.force_close() {
+        atom_ok()
+    } else {
+        error_posix_term(PosixError::Einval)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -371,15 +529,19 @@ pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
 /// non-descriptor argument. `{error, badarg}` is the `file` module's own
 /// wrapper answer, not `prim_file`'s.
 pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> {
-    extract_handle_resource(term)?
+    let handle = extract_handle_resource(term)?
         .as_erased_any()
         .downcast_ref::<PrimFileHandle>()
-        .ok_or_else(Exception::function_clause_no_interner)
+        .ok_or_else(Exception::function_clause_no_interner)?;
+    handle.require_controller()?;
+    Ok(handle)
 }
 
 fn extract_handle_owned(term: &Term) -> Result<Arc<PrimFileHandle>, Exception> {
-    Arc::downcast::<PrimFileHandle>(extract_handle_resource(term)?.clone_any_arc())
-        .map_err(|_| Exception::function_clause_no_interner())
+    let handle = Arc::downcast::<PrimFileHandle>(extract_handle_resource(term)?.clone_any_arc())
+        .map_err(|_| Exception::function_clause_no_interner())?;
+    handle.require_controller()?;
+    Ok(handle)
 }
 
 fn extract_handle_resource(term: &Term) -> Result<&ResourceRef, Exception> {
@@ -533,6 +695,15 @@ fn atom_error() -> Term {
     )
 }
 
+fn not_on_controlling_process() -> Exception {
+    static CACHE: OnceLock<Atom> = OnceLock::new();
+    Exception::error(Term::atom(
+        CACHE
+            .get_or_init(|| Atom::from_utf8(b"not_on_controlling_process").expect("static atom"))
+            .clone(),
+    ))
+}
+
 /// `{ok, {file_descriptor, prim_file, Resource}}`.
 fn ok_file_descriptor(resource: Term) -> Term {
     let fd = Term::tuple(vec![atom_file_descriptor(), atom_prim_file(), resource]);
@@ -563,6 +734,28 @@ fn error_closed_term() -> Term {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+    use dreamvm_resources::{ResourceOwnerRegistry, resource_registry};
+    use dreamvm_term::VmIdentityDomain;
+    use tempfile::NamedTempFile;
+
+    fn open_fd(path: &Path) -> Term {
+        let modes = Term::cons(
+            Term::atom(Atom::from_utf8(b"read").unwrap()),
+            Term::cons(Term::atom(Atom::from_utf8(b"write").unwrap()), Term::nil()),
+        );
+        let reply = open(path, &modes).expect("open must return a value");
+        let ReprView::Tuple(reply) = reply.view() else {
+            panic!("expected open tuple")
+        };
+        reply[1].clone()
+    }
+
+    fn assert_not_controller(error: Exception) {
+        assert!(matches!(error.class, dreamvm_error::Class::Error));
+        assert!(
+            matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "not_on_controlling_process")
+        );
+    }
 
     #[test]
     fn unknown_proper_mode_elements_are_ignored_but_improper_tail_is_a_clause_error() {
@@ -585,5 +778,70 @@ mod mode_tests {
                 Term::int(5)
             ))
         );
+    }
+
+    #[test]
+    fn controller_identity_survives_slots_and_rejects_siblings_and_other_vms() {
+        let domain = VmIdentityDomain::new();
+        let owner = domain.mint_pid(10, 0).unwrap();
+        let sibling = domain.mint_pid(11, 0).unwrap();
+        let registry = Arc::new(ResourceOwnerRegistry::new(domain));
+        resource_registry::set_current_registry(Arc::clone(&registry));
+        resource_registry::set_current_process(owner.clone());
+
+        let temp = NamedTempFile::new().unwrap();
+        let fd = open_fd(temp.path());
+        assert!(extract_handle(&fd).is_ok(), "the opener remains controller");
+
+        resource_registry::clear_current_process();
+        resource_registry::set_current_process(owner.clone());
+        assert!(
+            extract_handle(&fd).is_ok(),
+            "a later scheduler slot with the same pid remains controller"
+        );
+        resource_registry::set_current_process(sibling);
+        assert_not_controller(match extract_handle(&fd) {
+            Ok(_) => panic!("sibling must not control the descriptor"),
+            Err(error) => error,
+        });
+
+        let other_domain = VmIdentityDomain::new();
+        let colliding_pid = other_domain.mint_pid(10, 0).unwrap();
+        let other_registry = Arc::new(ResourceOwnerRegistry::new(other_domain));
+        resource_registry::set_current_registry(other_registry);
+        resource_registry::set_current_process(colliding_pid);
+        assert_not_controller(match extract_handle(&fd) {
+            Ok(_) => panic!("same pid coordinates from another VM must not match"),
+            Err(error) => error,
+        });
+
+        resource_registry::clear_current_process();
+        resource_registry::clear_current_registry();
+    }
+
+    #[test]
+    fn owner_exit_closes_after_an_in_flight_file_guard_releases() {
+        let domain = VmIdentityDomain::new();
+        let owner = domain.mint_pid(20, 0).unwrap();
+        let registry = Arc::new(ResourceOwnerRegistry::new(domain));
+        resource_registry::set_current_registry(Arc::clone(&registry));
+        resource_registry::set_current_process(owner.clone());
+
+        let temp = NamedTempFile::new().unwrap();
+        let fd = open_fd(temp.path());
+        let handle = extract_handle(&fd).unwrap();
+        let guard = handle.file_ref().lock().unwrap();
+        assert!(guard.is_some());
+
+        assert_eq!(registry.fire_owner_down(&owner), 1);
+        assert!(guard.is_some(), "an in-flight operation retains its file");
+        drop(guard);
+        assert!(
+            handle.is_closed(),
+            "pending owner-down close completes on release"
+        );
+
+        resource_registry::clear_current_process();
+        resource_registry::clear_current_registry();
     }
 }

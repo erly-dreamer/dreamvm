@@ -101,6 +101,19 @@ record, and a `function_clause` is not caught by the surrounding
 `catch error:badarg`. The `{error, badarg}` value is the `file` module's own
 wrapper answer, not `prim_file`'s.
 
+A raw descriptor is controlled by the BEAM process which opened it. Sending the
+opaque `#file_descriptor{}` term to a sibling does not transfer that authority:
+`read`, `write`, positioned I/O, seek, sync, truncate, allocation advice,
+copy, sendfile handle extraction, and close all raise
+`error:not_on_controlling_process` before cloning the host descriptor or
+performing a filesystem effect. `read_handle_info/{1,2}` retains its broader
+OTP catch and turns that extraction error into `{error, badarg}`. Controller
+matching uses DREAM's exact VM-local PID identity rather than wire-level PID
+equality, so colliding numeric fields from another co-resident VM cannot gain
+access while scheduler migration of the original process remains transparent.
+There is no raw-file ownership-transfer extension because OTP exposes none.
+Closing a tombstone returns `{error, einval}`.
+
 Every `{error, Reason}` that reports an OS failure names the errno the syscall
 actually set, the way `erl_errno_id()` does for C BEAM. A socket error crossing
 `sendfile/8` therefore stays `econnreset` rather than collapsing to `eio`, and
@@ -201,6 +214,12 @@ ordering by carrying the validated byte result to the worker and opening the
 path before choosing between the write and `badarg` result. Directory workers
 return raw names; `list_dir/1` converts them and stages any `+fnuw` logger send
 when the original process resumes.
+`prim_file:open/2` captures its VM-scoped controller before parking and carries
+that capability to resource construction on the worker. The generic resource
+owner registry marks the descriptor closed when the opener exits. If dirty I/O
+currently holds the file guard, owner-down records a pending close without
+blocking the scheduler; the worker completes the close as it releases the
+guard.
 `prim_file:read_line/1` keeps scanning until newline or EOF with no fixed
 line-size cap, so the complete scan runs on the worker and checks cancellation
 between reads. For `file:copy/2,3`, the interpreter performs only the pure
@@ -271,6 +290,7 @@ DREAM and the `mise.toml`-pinned C BEAM:
 ```console
 cargo test -p dreamvm-bif-file
 cargo test -p dreamvm --test file_diff_oracle
+cargo test -p dreamvm-cli --test dream_prim_file_controller_diff
 just gate
 ```
 

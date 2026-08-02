@@ -113,6 +113,13 @@ RAM-file positional reads and writes now decode their offsets as signed
 32-bit values. Negative scalar, vector, and raw-driver positions return OTP's
 `einval` replies before indexing, allocation, or buffer mutation.
 
+Raw `prim_file` descriptors now retain the exact VM-local identity of their
+opening process. Sibling reads, writes, positioned I/O, seek, sync, truncate,
+copy, native-handle extraction, and close raise
+`not_on_controlling_process` before filesystem effects; opener exit closes the
+resource without blocking a scheduler behind in-flight dirty I/O. Closed
+descriptor close now returns OTP's `{error, einval}` tombstone result.
+
 OTP launcher and code-path edge semantics now match the pinned runtime when
 both `-sname` and `-name` occur, including the selected hostname qualification;
 when `code:where_is_file/2` names a directory; and when code-path
