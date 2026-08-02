@@ -32,6 +32,13 @@
 //! after checking read permission, a truncated size produces
 //! `[1 | "einval"]` without reading data or moving the cursor. Bytes after
 //! the first complete size word are ignored.
+//!
+//! Positional read and write commands carry a signed 32-bit position, matching
+//! OTP's `get_int32` decoder. Negative positions, including `i32::MIN`, return
+//! `[1 | "einval"]` before permission checks, indexing, buffer growth, or
+//! mutation. Nonnegative positions are converted to `usize` only after that
+//! validation. Scalar and vector `ram_file:pread` / `pwrite` calls share these
+//! raw command handlers.
 
 /// Op code: open with initial data (`<<1, Mode:32, Data/binary>>`).
 const RAM_FILE_OPEN: u8 = 1;
@@ -245,17 +252,27 @@ impl RamFilePort {
         RamReply::data(bytes)
     }
 
-    /// `RAM_FILE_PREAD`: `<<At:32, Sz:32>>`. Positional read (cursor unchanged).
+    /// `RAM_FILE_PREAD`: `<<At:32/signed, Sz:32>>`. Positional read (cursor
+    /// unchanged). Negative positions are rejected before access checks or
+    /// conversion to the host's unsigned indexing domain.
     fn op_pread(&mut self, args: &[u8]) -> RamReply {
+        if args.len() < 8 {
+            // Preserve DREAM's existing safe malformed-command ordering. OTP
+            // reads past truncated raw commands, so this case has no oracle.
+            if self.flags & RAM_FILE_MODE_READ == 0 {
+                return RamReply::error("ebadf");
+            }
+            return RamReply::error("einval");
+        }
+        let at = read_i32(args, 0);
+        if at < 0 {
+            return RamReply::error("einval");
+        }
         if self.flags & RAM_FILE_MODE_READ == 0 {
             return RamReply::error("ebadf");
         }
-        if args.len() < 8 {
-            return RamReply::error("einval");
-        }
-        let at = read_u32(args, 0) as usize;
         let len = read_u32(args, 4) as usize;
-        RamReply::data(self.read_at(at, len))
+        RamReply::data(self.read_at(at as usize, len))
     }
 
     /// `RAM_FILE_WRITE`: `<<Bytes/binary>>`. Writes at the cursor, growing the
@@ -270,18 +287,27 @@ impl RamFilePort {
         RamReply::number(n as i64)
     }
 
-    /// `RAM_FILE_PWRITE`: `<<At:32, Bytes/binary>>`. Positional write (cursor
-    /// unchanged); replies with the byte count written.
+    /// `RAM_FILE_PWRITE`: `<<At:32/signed, Bytes/binary>>`. Positional write
+    /// (cursor unchanged); replies with the byte count written. Negative
+    /// positions are rejected before access checks, allocation, or mutation.
     fn op_pwrite(&mut self, args: &[u8]) -> RamReply {
+        if args.len() < 4 {
+            // Preserve DREAM's existing safe malformed-command ordering. OTP
+            // reads past truncated raw commands, so this case has no oracle.
+            if self.flags & RAM_FILE_MODE_WRITE == 0 {
+                return RamReply::error("ebadf");
+            }
+            return RamReply::error("einval");
+        }
+        let at = read_i32(args, 0);
+        if at < 0 {
+            return RamReply::error("einval");
+        }
         if self.flags & RAM_FILE_MODE_WRITE == 0 {
             return RamReply::error("ebadf");
         }
-        if args.len() < 4 {
-            return RamReply::error("einval");
-        }
-        let at = read_u32(args, 0) as usize;
         let data = &args[4..];
-        self.write_at(at, data);
+        self.write_at(at as usize, data);
         RamReply::number(data.len() as i64)
     }
 
@@ -400,6 +426,15 @@ fn read_u32(buf: &[u8], off: usize) -> u32 {
         v = (v << 8) | *buf.get(off + i).unwrap_or(&0) as u32;
     }
     v
+}
+
+/// Read a signed 32-bit big-endian value at byte offset `off`.
+///
+/// OTP's `get_int32` returns a signed value for RAM-file positions. Positional
+/// commands must preserve that sign until after rejecting negatives; casting
+/// the raw word directly to `usize` turns them into multi-gigabyte offsets.
+fn read_i32(buf: &[u8], off: usize) -> i32 {
+    read_u32(buf, off) as i32
 }
 
 #[cfg(test)]
@@ -569,6 +604,82 @@ mod tests {
             f.take_pending(),
             vec![RamReply::data(b"hello world".to_vec())]
         );
+    }
+
+    #[test]
+    fn positional_offsets_use_signed_i32_without_negative_write_growth() {
+        let mut f = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_READ_WRITE().to_be_bytes());
+        open.extend_from_slice(b"abc");
+        f.command(&open);
+        f.take_pending();
+
+        let original = f.buf.clone();
+        let original_capacity = f.buf.capacity();
+        for at in [-1_i32, i32::MIN] {
+            let mut pread = vec![RAM_FILE_PREAD];
+            pread.extend_from_slice(&at.to_be_bytes());
+            pread.extend_from_slice(&1_u32.to_be_bytes());
+            assert!(f.command(&pread));
+            assert_eq!(f.take_pending(), vec![RamReply::error("einval")]);
+
+            let mut pwrite = vec![RAM_FILE_PWRITE];
+            pwrite.extend_from_slice(&at.to_be_bytes());
+            pwrite.extend_from_slice(b"x");
+            assert!(f.command(&pwrite));
+            assert_eq!(f.take_pending(), vec![RamReply::error("einval")]);
+
+            assert_eq!(f.buf, original, "position {at} mutated the buffer");
+            assert_eq!(
+                f.buf.capacity(),
+                original_capacity,
+                "position {at} changed the allocation"
+            );
+            assert_eq!(f.end, 3);
+            assert_eq!(f.cur, 0);
+        }
+
+        // Zero and the largest signed protocol position remain valid. The
+        // maximum read is safely beyond EOF and must not allocate.
+        let mut at_zero = vec![RAM_FILE_PREAD];
+        at_zero.extend_from_slice(&0_i32.to_be_bytes());
+        at_zero.extend_from_slice(&1_u32.to_be_bytes());
+        f.command(&at_zero);
+        assert_eq!(f.take_pending(), vec![RamReply::data(b"a".to_vec())]);
+
+        let mut at_max = vec![RAM_FILE_PREAD];
+        at_max.extend_from_slice(&i32::MAX.to_be_bytes());
+        at_max.extend_from_slice(&1_u32.to_be_bytes());
+        f.command(&at_max);
+        assert_eq!(f.take_pending(), vec![RamReply::data(Vec::new())]);
+        assert_eq!(f.buf.capacity(), original_capacity);
+
+        let mut write_zero = vec![RAM_FILE_PWRITE];
+        write_zero.extend_from_slice(&0_i32.to_be_bytes());
+        write_zero.extend_from_slice(b"z");
+        f.command(&write_zero);
+        assert_eq!(f.take_pending(), vec![RamReply::number(1)]);
+        assert_eq!(&f.buf[..f.end], b"zbc");
+    }
+
+    #[test]
+    fn negative_positional_offsets_precede_open_mode_errors() {
+        let mut f = RamFilePort::new(true);
+
+        let mut pread = vec![RAM_FILE_PREAD];
+        pread.extend_from_slice(&(-1_i32).to_be_bytes());
+        pread.extend_from_slice(&1_u32.to_be_bytes());
+        f.command(&pread);
+        assert_eq!(f.take_pending(), vec![RamReply::error("einval")]);
+
+        let mut pwrite = vec![RAM_FILE_PWRITE];
+        pwrite.extend_from_slice(&(-1_i32).to_be_bytes());
+        pwrite.extend_from_slice(b"x");
+        f.command(&pwrite);
+        assert_eq!(f.take_pending(), vec![RamReply::error("einval")]);
+        assert!(f.buf.is_empty());
+        assert_eq!(f.buf.capacity(), 0);
     }
 
     /// Truncate drops bytes from the cursor onward.

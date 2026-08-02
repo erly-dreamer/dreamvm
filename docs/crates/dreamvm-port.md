@@ -154,6 +154,13 @@ a DREAM resilience contract for malformed raw bytes, not an OTP parity claim:
 OTP's C driver reads four bytes without first proving they were supplied, so
 the truncated case has no defined oracle result.
 
+Positional RAM-file commands decode their four-byte position as a signed
+32-bit integer, as OTP's driver does. `-1` and `i32::MIN` therefore return the
+flat raw error reply `[1 | "einval"]` before permission checks, conversion to
+an in-memory index, allocation, or mutation. Zero through `i32::MAX` remain
+valid positions; scalar and vector `ram_file:pread` / `pwrite` calls inherit
+the same driver validation and their OTP wrapper-specific error envelopes.
+
 ## Compatibility limits
 
 - Non-Unix targets do not yet have verified equivalents for `arg0`, descriptor

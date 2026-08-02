@@ -102,6 +102,10 @@ positive configured bounds, returns the previous per-VM count, and updates
 `system_info(dirty_cpu_schedulers_online)`. The compatibility count remains
 separate from DREAM's actual worker topology.
 
+RAM-file positional reads and writes now decode their offsets as signed
+32-bit values. Negative scalar, vector, and raw-driver positions return OTP's
+`einval` replies before indexing, allocation, or buffer mutation.
+
 OTP launcher and code-path edge semantics now match the pinned runtime when
 both `-sname` and `-name` occur, including the selected hostname qualification;
 when `code:where_is_file/2` names a directory; and when code-path

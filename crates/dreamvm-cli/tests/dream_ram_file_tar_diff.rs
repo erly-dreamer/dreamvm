@@ -133,6 +133,72 @@ fn ram_file_read_path_matches_otp() {
     );
 }
 
+/// Raw `ram_file_drv` positional operations decode their position as signed
+/// i32. Negative positions are rejected by the driver as the flat byte-list
+/// reply `[1 | "einval"]`; zero and `i32::MAX` remain valid read positions.
+#[test]
+fn ram_file_raw_signed_positional_offsets_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: ram_file_raw_signed_positional_offsets_match_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "ram_raw_positional_signed.escript",
+        "call(P, Command) ->\n\
+         \x20\x20port_command(P, Command),\n\
+         \x20\x20receive {P,{data,Reply}} -> Reply end.\n\
+         main(_) ->\n\
+         \x20\x20P = open_port({spawn,\"ram_file_drv\"}, [binary]),\n\
+         \x20\x20_ = call(P, <<1,3:32,\"abc\">>),\n\
+         \x20\x20io:format(\"NEG1 ~p~n\", [call(P, <<17,-1:32,1:32>>)]),\n\
+         \x20\x20io:format(\"MIN ~p~n\", [call(P, <<17,-2147483648:32,1:32>>)]),\n\
+         \x20\x20io:format(\"ZERO ~p~n\", [call(P, <<17,0:32,1:32>>)]),\n\
+         \x20\x20io:format(\"MAX ~p~n\", [call(P, <<17,2147483647:32,1:32>>)]),\n\
+         \x20\x20io:format(\"PWRITE_NEG1 ~p~n\", [call(P, <<18,-1:32,\"x\">>)]),\n\
+         \x20\x20io:format(\"PWRITE_MIN ~p~n\", [call(P, <<18,-2147483648:32,\"x\">>)]),\n\
+         \x20\x20io:format(\"GET ~p~n\", [call(P, <<30>>)]),\n\
+         \x20\x20port_close(P).\n",
+    );
+}
+
+/// Scalar and vector `ram_file` APIs preserve the driver error taxonomy for
+/// negative signed positions. Rejected writes leave the in-memory file intact;
+/// zero and `i32::MAX` reads retain their ordinary nonnegative behavior.
+#[test]
+fn ram_file_public_signed_positional_offsets_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: ram_file_public_signed_positional_offsets_match_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "ram_public_positional_signed.escript",
+        "main(_) ->\n\
+         \x20\x20{ok,Fd} = ram_file:open(<<\"abc\">>, [read,write,binary]),\n\
+         \x20\x20io:format(\"PREAD_NEG1 ~p~n\", [ram_file:pread(Fd,-1,1)]),\n\
+         \x20\x20io:format(\"PREAD_MIN ~p~n\", [ram_file:pread(Fd,-2147483648,1)]),\n\
+         \x20\x20io:format(\"PREAD_ZERO ~p~n\", [ram_file:pread(Fd,0,1)]),\n\
+         \x20\x20io:format(\"PREAD_MAX ~p~n\", [ram_file:pread(Fd,2147483647,1)]),\n\
+         \x20\x20io:format(\"PREAD_VECTOR ~p~n\", [ram_file:pread(Fd,[{-1,1},{0,1}])]),\n\
+         \x20\x20io:format(\"PWRITE_NEG1 ~p~n\", [ram_file:pwrite(Fd,-1,<<\"x\">>)]),\n\
+         \x20\x20io:format(\"PWRITE_MIN ~p~n\", [ram_file:pwrite(Fd,-2147483648,<<\"x\">>)]),\n\
+         \x20\x20io:format(\"PWRITE_VECTOR ~p~n\", [ram_file:pwrite(Fd,[{-1,<<\"x\">>},{0,<<\"y\">>}])]),\n\
+         \x20\x20io:format(\"AFTER_REJECTS ~p~n\", [ram_file:get_file(Fd)]),\n\
+         \x20\x20io:format(\"PWRITE_ZERO ~p~n\", [ram_file:pwrite(Fd,0,<<\"z\">>)]),\n\
+         \x20\x20io:format(\"FINAL ~p~n\", [ram_file:get_file(Fd)]),\n\
+         \x20\x20ram_file:close(Fd).\n",
+    );
+}
+
 /// `ram_file` read/write/pread/truncate/get_file round-trip.
 #[test]
 fn ram_file_write_path_matches_otp() {
