@@ -76,6 +76,11 @@ both `-sname` and `-name` occur, including the selected hostname qualification;
 when `code:where_is_file/2` names a directory; and when code-path
 application-name matching classifies a bare `ebin` entry.
 
+Crypto public-key operations now accept negative `key_integer()` terms with
+OTP's exact wrapper semantics: minimal signed two's-complement octets are fed
+to the unsigned backend. RSA, DSS, and DH component lists also match OTP's
+integer-headed whole-list conversion and mixed-list error ordering.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

@@ -155,9 +155,13 @@ The parser validates either form once through a borrowed view, then constructs
 the bignum type required by the selected backend directly. In particular, RSA
 integer components move through native limbs instead of being serialized to
 bytes or copied through a second temporary bignum. Binary inputs retain their
-minimal direct decode. DREAM currently rejects negative integer forms as
-`badarg`; OTP first encodes those integers as minimal two's-complement bytes,
-so this remains an open public-wrapper parity gap rather than an OTP guarantee.
+minimal direct decode. For negative integers, DREAM follows OTP's Erlang
+wrapper exactly: it emits the minimal signed two's-complement octets (`-1` is
+`<<255>>`, `-128` is `<<128>>`, and `-129` is `<<255,127>>`) before the native
+backend interprets those octets as an unsigned magnitude. RSA, DSS, and DH
+component lists also preserve OTP's wrapper validation order: an integer first
+member converts the entire list and a later non-integer raises `badarith`, while
+a binary-headed mixed list reaches the backend and raises `badarg`.
 
 OTP keeps DH, EC, Edwards-curve, and provider-backed fixed-size key generation
 on the ordinary scheduler, so DREAM does too. RSA is different: finding two

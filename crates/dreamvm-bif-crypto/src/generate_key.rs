@@ -152,7 +152,7 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
 use crate::hash::{atom_badarg, atom_notsup};
-use crate::pubkey::{key_integer_to_biguint, to_rsa_biguint};
+use crate::pubkey::{key_integer_to_biguint, to_rsa_biguint, wrapped_key_integer_list_to_biguints};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -839,11 +839,13 @@ fn dh_generate(params: &Term, priv_term: &Term) -> Result<Term, Exception> {
 fn parse_dh_params(params: &Term) -> Result<(BigUint, BigUint), Exception> {
     // Accept both list `[P, G]` and tuple `{P, G}` forms.
     let items = collect_list(params)?;
-    if items.len() < 2 {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-    let p = key_integer_to_biguint(&items[0])?;
-    let g = key_integer_to_biguint(&items[1])?;
+    let mut components = wrapped_key_integer_list_to_biguints(&items, 2)?.into_iter();
+    let p = components
+        .next()
+        .expect("two DH parameter components were required");
+    let g = components
+        .next()
+        .expect("two DH parameter components were required");
     Ok((p, g))
 }
 
@@ -951,14 +953,12 @@ fn ed448_seed(priv_in: &Term) -> Result<Option<Vec<u8>>, Exception> {
 /// Big-endian bytes of the DSA domain params `[P, Q, G]` (three elements).
 fn dss_params(params: &Term) -> Result<Vec<Vec<u8>>, Exception> {
     let items = collect_list(params)?;
-    if items.len() < 3 {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-    items
-        .iter()
-        .take(3)
-        .map(|t| Ok(key_integer_to_biguint(t)?.to_bytes_be()))
-        .collect()
+    wrapped_key_integer_list_to_biguints(&items, 3).map(|components| {
+        components
+            .into_iter()
+            .map(|component| component.to_bytes_be())
+            .collect()
+    })
 }
 
 fn dispatch_generate_key_direct(

@@ -406,7 +406,9 @@ fn dh_compute_key_round_trip() {
     let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
 
     let p = bin_term(modp1536_p());
-    let g = int_term(2);
+    // OTP leaves a binary-headed parameter list untouched, so every consumed
+    // member must then be binary at the native boundary.
+    let g = bin_term(vec![2]);
     let params = || list2(p.clone(), g.clone());
 
     let (pub_a, priv_a) = unpack_tuple2(
@@ -458,7 +460,7 @@ fn dh_compute_key_fixed_kat() {
     let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
 
     let p = bin_term(modp1536_p());
-    let g = int_term(2);
+    let g = bin_term(vec![2]);
     let params = list2(p, g);
 
     // OthersPublic = 2^7777 mod P (OTP `crypto:mod_pow(2, 7777, P)`).

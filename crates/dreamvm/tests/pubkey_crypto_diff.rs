@@ -136,6 +136,12 @@ fn expected() -> Vec<(&'static str, &'static str)> {
         ("crypto_generate_key_rsa_shape", "true"),
         ("crypto_aes_gcm_roundtrip", "true"),
         ("crypto_aes_cbc_roundtrip", "true"),
+        // ---- negative key_integer wrapper conversion ----
+        // Exact ETF from the committed public-MFA fixture on OTP 29.0.1.
+        (
+            "crypto_negative_key_integer",
+            "8368076c000000096d00000001ff6d00000001806d00000002ff7f6d00000002ff016d00000002ff006d0000000280006d00000003ff7fff6d0000000880000000000000006d00000009ff7fffffffffffffff6a68026d0000004104f44b39759a2e6db723a6f90249972dfd08e95380f1fca470eacd1d03e5edf214befafccf223ca065f0a0db4eea93ff06a2116fca81f7a4a9436a8d917a02dede6d0000002000000000000000000000000000000000000000000000000000000000000000ff6d000000203dabe0c9d2184e797c2657698ade55312d42895f799d62b16935e347ba25e8cb7704747275657704747275656804770862616461726974687706626164617267770862616461726974687706626164617267680277066261646172677706626164617267",
+        ),
         // ---- error shapes ----
         ("crypto_hash_sha1_atom_is_badarg", "badarg"),
         ("pk_verify_wrong_sig_is_false_not_exception", "false_ok"),
@@ -395,6 +401,10 @@ do(crypto_aes_cbc_roundtrip, _Dir) ->
     Ct = crypto:crypto_one_time(aes_256_cbc, Key, IV, Plain, true),
     Pt = crypto:crypto_one_time(aes_256_cbc, Key, IV, Ct, false),
     bool(Pt =:= Plain);
+
+%% ---- negative key_integer wrapper conversion ----
+do(crypto_negative_key_integer, _Dir) ->
+    hex(term_to_binary(crypto_negative_key_integer:run()));
 
 %% ---- error shapes ----
 do(crypto_hash_sha1_atom_is_badarg, _Dir) ->
@@ -728,6 +738,23 @@ fn pubkey_crypto_surface_matches_otp() {
     )
     .expect("lower driver");
     sched.register_module(Arc::new(driver.clone()));
+
+    // The negative-key oracle is a committed real BEAM fixture. Lower it with
+    // the same merged BIF table so every crypto call exercises the public MFA
+    // intercept directly, then let the driver compare its exact ETF result.
+    let negative_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreamvm-test-fixtures/fixtures/crypto_negative_key_integer.beam");
+    let negative_beam = std::fs::read(&negative_fixture)
+        .unwrap_or_else(|error| panic!("read {}: {error}", negative_fixture.display()));
+    let negative_repr =
+        dreamvm_loader::parse_beam(&negative_beam).expect("parse negative key_integer fixture");
+    let negative_module: DreamModule = lower(
+        &negative_repr,
+        &TableLowerer(sched.atom_table()),
+        &dreamvm::build_bif_table(),
+    )
+    .expect("lower negative key_integer fixture");
+    sched.register_module(Arc::new(negative_module));
 
     let fixtures_str = fixtures.to_str().expect("utf8 fixtures path");
 
