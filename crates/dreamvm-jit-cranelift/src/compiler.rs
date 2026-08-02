@@ -54,6 +54,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "test-observability")]
+use std::sync::Mutex;
+#[cfg(feature = "test-observability")]
+use std::time::Instant;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::FinalizedRelocTarget;
@@ -101,6 +105,11 @@ use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
 use dreamvm_native_code::{
     NativeBoundaryEvent, NativeBoundaryScope, SharedNativeDefinitionIdentity,
     enter_native_boundary_callsite, enter_native_boundary_definition, record_native_boundary_event,
+};
+#[cfg(feature = "test-observability")]
+use dreamvm_native_code::{
+    NativeLiveCodeAddressRange, NativeLiveCodeEntry, NativeLiveCodeIndex, NativeLiveCodeIndexError,
+    NativeLiveCodeLifetime, NativeLiveCodeRunEpoch, NativeLiveCodeTime,
 };
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
@@ -317,6 +326,168 @@ impl NativeDiagnosticBatch {
         })?;
         self.records.push(record);
         Ok(())
+    }
+}
+
+/// Monotonic clock shared by one live-code capture and its samples.
+///
+/// The clock starts at construction. Give clones of the same value to the
+/// recorder and sampler so publication and sample times use one origin.
+#[cfg(feature = "test-observability")]
+#[derive(Debug, Clone)]
+pub struct NativeLiveCodeCaptureClock {
+    started: Instant,
+}
+
+#[cfg(feature = "test-observability")]
+impl NativeLiveCodeCaptureClock {
+    /// Start a new monotonic capture clock.
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+
+    /// Return the current capture-relative monotonic time in nanoseconds.
+    ///
+    /// Values saturate only after the `u64` nanosecond horizon. Saturation
+    /// preserves monotonicity without making the clock's unit ambiguous.
+    pub fn now(&self) -> NativeLiveCodeTime {
+        let elapsed = self.started.elapsed().as_nanos().min(u128::from(u64::MAX));
+        NativeLiveCodeTime::new(elapsed as u64)
+    }
+}
+
+/// Error returned when a caller snapshots one live-code capture.
+#[cfg(feature = "test-observability")]
+#[derive(Debug, thiserror::Error)]
+pub enum NativeLiveCodeCaptureError {
+    /// A prior panic poisoned the caller-owned recorder lock.
+    #[error("live-code recorder lock is poisoned")]
+    RecorderPoisoned,
+    /// Finalized entries do not form an unambiguous run-local index.
+    #[error(transparent)]
+    InvalidIndex(#[from] NativeLiveCodeIndexError),
+}
+
+/// Caller-owned inventory of finalized definitions from observed JIT compiles.
+///
+/// The recorder is inert unless it is explicitly attached to a
+/// [`JitCompiler`] and that compiler uses an observed diagnostic entry point.
+/// It records only after Cranelift finalizes a definition and returns its live
+/// address. Machine-code length comes from the same compiler evidence retained
+/// by [`NativeDiagnosticBatch`], so no perf-map or executable-mapping estimate
+/// enters the index.
+///
+/// Current `JITModule` code is never invalidated or freed before its compiler
+/// is dropped. Every recorded lifetime therefore has no retirement point and
+/// remains live through capture stop.
+#[cfg(feature = "test-observability")]
+#[derive(Debug, Clone)]
+pub struct NativeLiveCodeRecorder {
+    run_epoch: NativeLiveCodeRunEpoch,
+    clock: NativeLiveCodeCaptureClock,
+    entries: Arc<Mutex<Vec<NativeLiveCodeEntry>>>,
+}
+
+#[cfg(feature = "test-observability")]
+struct PendingNativeLiveCodePublication {
+    definition: NativeDiagnosticDefinition,
+    producer: NativeDiagnosticProducerIdentity,
+    range: NativeLiveCodeAddressRange,
+}
+
+#[cfg(feature = "test-observability")]
+impl NativeLiveCodeRecorder {
+    /// Create an empty recorder for one explicit run epoch and shared clock.
+    pub fn new(run_epoch: NativeLiveCodeRunEpoch, clock: NativeLiveCodeCaptureClock) -> Self {
+        Self {
+            run_epoch,
+            clock,
+            entries: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Return the exact run epoch carried by every eventual snapshot.
+    pub const fn run_epoch(&self) -> NativeLiveCodeRunEpoch {
+        self.run_epoch
+    }
+
+    /// Return a capture-relative timestamp from the recorder's shared clock.
+    pub fn now(&self) -> NativeLiveCodeTime {
+        self.clock.now()
+    }
+
+    /// Snapshot every finalized definition recorded so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeLiveCodeCaptureError::RecorderPoisoned`] if a prior
+    /// panic poisoned the recorder, or
+    /// [`NativeLiveCodeCaptureError::InvalidIndex`] if the accumulated ranges
+    /// are not a valid run-local index.
+    pub fn snapshot(&self) -> Result<NativeLiveCodeIndex, NativeLiveCodeCaptureError> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| NativeLiveCodeCaptureError::RecorderPoisoned)?
+            .clone();
+        Ok(NativeLiveCodeIndex::try_new(self.run_epoch, entries)?)
+    }
+
+    fn prepare_finalized(
+        &self,
+        capture: &DiagnosticDefinitionCapture,
+        code_ptr: *const u8,
+    ) -> Result<PendingNativeLiveCodePublication, JitError> {
+        let machine_size = capture
+            .pending_evidence
+            .as_ref()
+            .ok_or_else(|| JitError::DiagnosticCapture {
+                message: "finalized live-code definition has no machine evidence".to_owned(),
+            })?
+            .machine_code
+            .value()
+            .len();
+        let size = u64::try_from(machine_size).map_err(|_| JitError::DiagnosticCapture {
+            message: "finalized live-code size does not fit u64".to_owned(),
+        })?;
+        let range = NativeLiveCodeAddressRange::new(code_ptr as usize as u64, size)
+            .map_err(live_code_capture_error)?;
+        Ok(PendingNativeLiveCodePublication {
+            definition: capture.definition.clone(),
+            producer: capture.producer.clone(),
+            range,
+        })
+    }
+
+    fn record_published(
+        &self,
+        publication: PendingNativeLiveCodePublication,
+    ) -> Result<(), JitError> {
+        let lifetime =
+            NativeLiveCodeLifetime::new(self.clock.now(), None).map_err(live_code_capture_error)?;
+        let entry = NativeLiveCodeEntry::new(
+            &publication.definition,
+            &publication.producer,
+            publication.range,
+            lifetime,
+        )
+        .map_err(live_code_capture_error)?;
+        self.entries
+            .lock()
+            .map_err(|_| JitError::DiagnosticCapture {
+                message: "live-code recorder lock is poisoned".to_owned(),
+            })?
+            .push(entry);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-observability")]
+fn live_code_capture_error(error: NativeLiveCodeIndexError) -> JitError {
+    JitError::DiagnosticCapture {
+        message: error.to_string(),
     }
 }
 
@@ -1416,6 +1587,10 @@ pub struct JitCompiler {
     /// the runtime table's. Execution still places the process's own BIF table in
     /// the call-scoped native frame; this one is never called on the hot path.
     bif_table: Arc<BifTable>,
+    /// Explicit caller-owned finalized-definition recorder. Feature-off builds
+    /// contain neither this field nor a publication-path branch.
+    #[cfg(feature = "test-observability")]
+    live_code_recorder: Option<NativeLiveCodeRecorder>,
     /// Set after a [`JitError::FinalizePanicked`]: cranelift is not
     /// panic-safe, so a mid-finalize panic can leave the shared `JITModule`'s
     /// bookkeeping inconsistent. Once poisoned, every subsequent compile
@@ -1467,8 +1642,21 @@ impl JitCompiler {
             jit_module,
             producer_isa,
             bif_table,
+            #[cfg(feature = "test-observability")]
+            live_code_recorder: None,
             poisoned: false,
         })
+    }
+
+    /// Attach one caller-owned finalized-definition recorder.
+    ///
+    /// Only the observed diagnostic compile APIs emit the exact definition and
+    /// producer identities required by this recorder. Attach it before those
+    /// calls; ordinary compiler APIs remain allocation-free for diagnostics.
+    #[cfg(feature = "test-observability")]
+    pub fn with_live_code_recorder(mut self, recorder: NativeLiveCodeRecorder) -> Self {
+        self.live_code_recorder = Some(recorder);
+        self
     }
 
     /// Compile one function by name from `module` (no cross-module context).
@@ -1816,6 +2004,8 @@ impl JitCompiler {
                                 false,
                             ),
                             batch,
+                            #[cfg(feature = "test-observability")]
+                            live_code_recorder: self.live_code_recorder.clone(),
                         });
                     let mut compiled = compile_one_ext(
                         &mut self.jit_module,
@@ -1912,6 +2102,8 @@ impl JitCompiler {
                     false,
                 ),
                 batch,
+                #[cfg(feature = "test-observability")]
+                live_code_recorder: self.live_code_recorder.clone(),
             });
         let mut compiled = compile_one(
             &mut self.jit_module,
@@ -8284,6 +8476,8 @@ fn compile_one(
 struct LiveDiagnosticRequest<'a> {
     producer: NativeDiagnosticProducerIdentity,
     batch: &'a mut NativeDiagnosticBatch,
+    #[cfg(feature = "test-observability")]
+    live_code_recorder: Option<NativeLiveCodeRecorder>,
 }
 
 fn compile_process_one(
@@ -8467,8 +8661,20 @@ fn compile_one_ext(
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
     if let Some(capture) = capture.as_mut() {
-        capture.placement = Some(NativeCodePlacement::LiveAddress(code_ptr as u64));
+        capture.placement = Some(NativeCodePlacement::LiveAddress(code_ptr as usize as u64));
     }
+    #[cfg(feature = "test-observability")]
+    let live_code_publication = if let (Some(request), Some(capture)) =
+        (diagnostics.as_ref(), capture.as_ref())
+        && let Some(recorder) = request.live_code_recorder.as_ref()
+    {
+        Some((
+            recorder.clone(),
+            recorder.prepare_finalized(capture, code_ptr)?,
+        ))
+    } else {
+        None
+    };
     if let (Some(request), Some(capture)) = (diagnostics, capture) {
         request.batch.push(capture)?;
     }
@@ -8479,7 +8685,7 @@ fn compile_one_ext(
     ])
     .pop()
     .expect("single emitted body has one code binding");
-    Ok(publish_compiled(CompiledFunction {
+    let compiled = publish_compiled(CompiledFunction {
         code_ptr,
         func_id,
         name: func_ir.name.clone(),
@@ -8505,7 +8711,12 @@ fn compile_one_ext(
         .with_unique_external_site(unique_native_boundary_external_site(
             module, func_ir, instrs, ext,
         )),
-    }))
+    });
+    #[cfg(feature = "test-observability")]
+    if let Some((recorder, publication)) = live_code_publication {
+        recorder.record_published(publication)?;
+    }
+    Ok(compiled)
 }
 
 /// Batch-compile a recursion SCC (increment 2; `|S|=1` self-recursion is the
@@ -20530,6 +20741,110 @@ mod tests {
                 .expect("diagnostic encoding");
             NativeDiagnosticRecord::decode(&encoded).expect("strict diagnostic decoding");
         }
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn live_code_recorder_indexes_each_finalized_observed_definition() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_bitmatch", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.entry.0 == 2
+                    && function.name.atom().as_str() == "sum32"
+                    && function.arity == 2
+            })
+            .expect("jit_bitmatch:sum32/2 has entry label 2");
+        let identity = NativeFunctionIdentity::new(2, NativeFunctionRole::Entry);
+        let epoch = NativeLiveCodeRunEpoch::new([0x5a; 16]).expect("nonzero capture epoch");
+        let clock = NativeLiveCodeCaptureClock::start();
+        let recorder = NativeLiveCodeRecorder::new(epoch, clock.clone());
+        let capture_started = clock.now();
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new()))
+            .expect("test compiler")
+            .with_live_code_recorder(recorder.clone());
+        let mut expected = Vec::new();
+
+        for _ in 0..2 {
+            let mut diagnostics = NativeDiagnosticBatch::new(identity, &key);
+            compiler
+                .compile_function_with_diagnostics(
+                    &module,
+                    function.name.clone(),
+                    function.arity,
+                    &mut diagnostics,
+                )
+                .expect("observed live JIT compilation");
+            let [NativeDiagnosticRecord::Definition(definition)] = diagnostics.records() else {
+                panic!("observed compile must retain one definition");
+            };
+            let NativeCodePlacement::LiveAddress(address) = definition.evidence.placement else {
+                panic!("live diagnostic must retain finalized placement");
+            };
+            expected.push((
+                address,
+                u64::try_from(definition.evidence.machine_code.value().len())
+                    .expect("machine-code size fits u64"),
+                definition.definition.clone(),
+                definition.producer.clone(),
+            ));
+        }
+
+        let capture_stopped = recorder.now();
+        let index = recorder
+            .snapshot()
+            .expect("valid finalized live-code index");
+        assert_eq!(index.run_epoch(), epoch);
+        assert_eq!(index.entries().len(), expected.len());
+        for (address, size, definition, producer) in expected {
+            let entry = index
+                .entries()
+                .iter()
+                .find(|entry| entry.range().start() == address)
+                .expect("every finalized diagnostic enters the index");
+            assert!(size > 0);
+            assert_eq!(entry.range().size(), size);
+            assert_eq!(entry.range().end(), address + size);
+            assert!(entry.range().contains(address));
+            assert!(!entry.range().contains(address + size));
+            assert_eq!(entry.definition(), &definition);
+            assert_eq!(entry.producer(), &producer);
+            assert_eq!(entry.lifetime().retired(), None);
+            assert!(entry.lifetime().published() >= capture_started);
+            assert!(entry.lifetime().published() <= capture_stopped);
+        }
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn live_code_recorder_ignores_unobserved_compilation() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_bitmatch", &bif_table);
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.entry.0 == 2
+                    && function.name.atom().as_str() == "sum32"
+                    && function.arity == 2
+            })
+            .expect("jit_bitmatch:sum32/2 has entry label 2");
+        let epoch = NativeLiveCodeRunEpoch::new([0x6b; 16]).expect("nonzero capture epoch");
+        let recorder = NativeLiveCodeRecorder::new(epoch, NativeLiveCodeCaptureClock::start());
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new()))
+            .expect("test compiler")
+            .with_live_code_recorder(recorder.clone());
+
+        compiler
+            .compile_function(&module, function.name.clone(), function.arity)
+            .expect("ordinary live JIT compilation");
+
+        let index = recorder.snapshot().expect("empty recorder remains valid");
+        assert_eq!(index.run_epoch(), epoch);
+        assert!(index.entries().is_empty());
     }
 
     const AOT_DETERMINISM_CHILD_OUTPUT: &str = "DREAM_AOT_DETERMINISM_CHILD_OUTPUT";

@@ -62,6 +62,14 @@
     not(feature = "unsafe-jit"),
     doc = "- `leaf_jit_factory` builds the per-thread hook the interpreter drives\n  (requires the `unsafe-jit` feature)."
 )]
+#![cfg_attr(
+    feature = "test-observability",
+    doc = "- [`NativeLiveCodeRecorder`] inventories exact finalized definitions\n  from observed live diagnostic compiles."
+)]
+#![cfg_attr(
+    not(feature = "test-observability"),
+    doc = "- `NativeLiveCodeRecorder` inventories exact finalized definitions\n  from observed live diagnostic compiles (requires `test-observability`)."
+)]
 //! - [`JitCompiler`] lowers IR regions to Cranelift IR and native code.
 //! - [`JitCache`] maps exact module generations to compiled or
 //!   interpreter-only outcomes.
@@ -109,8 +117,6 @@ pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
     decode_static_artifact_material,
 };
-#[cfg(feature = "test-observability")]
-pub use compiler::dynamic_entry_native_completions;
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
     NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
@@ -123,6 +129,11 @@ pub use compiler::{
 };
 #[cfg(feature = "unsafe-jit")]
 pub use compiler::{CraneliftLeafJit, execute_jit, leaf_jit_factory};
+#[cfg(feature = "test-observability")]
+pub use compiler::{
+    NativeLiveCodeCaptureClock, NativeLiveCodeCaptureError, NativeLiveCodeRecorder,
+    dynamic_entry_native_completions,
+};
 pub use dispatch::{DispatchSlot, DispatchTable, dispatch_trampoline_hits};
 pub use static_catalog::{
     StaticBifInventoryError, StaticCatalogInstallError, StaticEntryFallback,
