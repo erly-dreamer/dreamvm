@@ -736,6 +736,24 @@ same-process or switch-to-receiver gate, followed by one acceptance or its exact
 first decline reason. Reasons distinguish an idle registered socket from
 native-message, port-message, and other I/O work.
 
+Running-process GC-root counters classify the exact mutable slots assembled by
+the ordinary slot-boundary collection path. They accumulate X-register slots,
+Y-stack slots, and every other root slot, plus collection count and the maximum
+X and Y extent presented by one collection. `running_process_root_slots` is
+derived from those mutually exclusive categories, so it always reconciles as
+`x_register_root_slots + y_stack_root_slots + other_root_slots`, including
+after stopped-scheduler merges. The `other` category includes the process
+dictionary, caught stacktrace, mailbox, exception and continuation state,
+pending process terms, and distribution terms that are present for a given
+collection. It is a measured remainder of the completed rootset rather than a
+separately inferred inventory.
+
+This domain intentionally excludes taskless system-task collection and the
+hibernate compaction path. Those paths assemble different roots outside the
+ordinary running-process seam. The forwarded `dreamvm-gc` collection observer
+continues to count all collector entries and therefore remains the aggregate
+domain when a diagnostic needs those collections too.
+
 Scheduler-work counters give a productive-slot denominator for queue and
 migration diagnostics:
 
@@ -763,12 +781,13 @@ even when a run reports many successful migrations.
 
 A runtime owner stops or joins every scheduler, takes each
 `Scheduler::take_fast_resume_observation` and
-`Scheduler::take_scheduler_work_observation` snapshot, and merges sibling
-snapshots with the corresponding `merge_from` method. Reading live siblings is
-intentionally unsupported because the counters are plain scheduler-owned
-integers. Caller-thread collection and socket-builder snapshots must likewise
-be taken inside each scheduler thread before it exits; joining the thread first
-cannot recover thread-local state.
+`Scheduler::take_scheduler_work_observation` snapshot, takes the
+`Scheduler::take_running_process_gc_root_observation` snapshot, and merges
+sibling snapshots with the corresponding `merge_from` method. Reading live
+siblings is intentionally unsupported because the counters are plain
+scheduler-owned integers. Caller-thread collection and socket-builder snapshots
+must likewise be taken inside each scheduler thread before it exits; joining
+the thread first cannot recover thread-local state.
 
 Trap-result ownership counters report certified local adoptions, generic home
 copy operations, and the young-region words allocated by those copies. They
@@ -782,16 +801,18 @@ adding shared atomic work to the native hot path.
 
 The feature perturbs the observed path with integer increments and finer-grained
 guard branches. Use it to attribute a matched diagnostic run, not in the
-headline throughput leg. Without the feature, both counter fields, all recording
-statements, and both snapshot APIs are removed by conditional compilation. No
-no-op recorder, atomic operation, or observation branch remains in an ordinary
-build. Focused contract checks are:
+headline throughput leg. Without the feature, all counter fields, recording
+statements, and snapshot APIs are removed by conditional compilation. No no-op
+recorder, atomic operation, or observation branch remains in an ordinary build.
+Focused contract checks are:
 
 ```bash
 cargo test -p dreamvm-sched --features test-observability \
   idle_registered_socket_has_its_own_first_decline_reason
 cargo test -p dreamvm-sched --features test-observability \
   work_observation_
+cargo test -p dreamvm-sched --features test-observability \
+  --test gc_root_observation
 cargo test -p dreamvm-sched --features test-observability \
   --test steal_on_idle imbalanced_workload_redistributes_across_idle_siblings
 ```

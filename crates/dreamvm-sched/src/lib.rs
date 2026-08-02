@@ -131,6 +131,7 @@ pub use spawn_child::{
 /// locked dependency graph merely to read thread-local counters at shutdown.
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 pub mod runtime_observation {
+    pub use crate::gc_root_observation::RunningProcessGcRootSnapshot;
     pub use dreamvm_bif_inet::{
         SocketListConstructionCounts, take_socket_list_construction_counts,
     };

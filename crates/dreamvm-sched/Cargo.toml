@@ -45,10 +45,10 @@ fault-inject = [
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]
-# Compile scheduler-local fast-resume plus work/migration counters and forward
-# the process, GC, and socket-builder observers used by stopped runtime packets.
-# All counters, recording statements, and snapshot APIs are absent from
-# ordinary builds.
+# Compile scheduler-local fast-resume, running-process GC-root, and
+# work/migration counters, then forward the process, GC, and socket-builder
+# observers used by stopped runtime packets. All counters, recording statements,
+# and snapshot APIs are absent from ordinary builds.
 test-observability = [
     "beam",
     "dreamvm-bif-inet/test-observability",

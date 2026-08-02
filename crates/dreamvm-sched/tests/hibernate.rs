@@ -203,6 +203,12 @@ fn hibernate3_parks_then_resumes_via_mfa_on_message() {
         sched.vm_registries().gc_accounting.totals().0 >= 1,
         "the completed hibernate full sweep must reach this VM's GC aggregate"
     );
+    #[cfg(feature = "test-observability")]
+    assert_eq!(
+        sched.running_process_gc_root_observation(),
+        Default::default(),
+        "hibernate collection must not be labeled as running-process collection"
+    );
 
     // Send a message and wake the parked process. A real in-VM `send` BIF both
     // delivers to the mailbox AND registers the wakeup; the direct table `send`

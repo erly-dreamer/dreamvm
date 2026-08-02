@@ -3209,6 +3209,20 @@ impl Scheduler {
                             heap_capacity_request.is_some(),
                         );
                         if should_gc {
+                            #[cfg(feature = "test-observability")]
+                            {
+                                let classified_roots = x_root_extent
+                                    .checked_add(y_gc_extent)
+                                    .expect("running-process X and Y root count overflow");
+                                let other_roots = roots.len().checked_sub(classified_roots).expect(
+                                    "running-process rootset must contain its X and Y extents",
+                                );
+                                self.gc_root_observation.record_collection(
+                                    x_root_extent,
+                                    y_gc_extent,
+                                    other_roots,
+                                );
+                            }
                             // Capture the pre-collection high-water occupancy for the
                             // `max_heap_size` check below; see `gc_peak_cell`.
                             gc_peak_cell.set(proc_heap.young_len() + proc_heap.old_len());

@@ -13,6 +13,8 @@ pub mod drive_ledger;
 #[cfg(feature = "test-observability")]
 pub mod fast_resume_observation;
 #[cfg(feature = "test-observability")]
+pub mod gc_root_observation;
+#[cfg(feature = "test-observability")]
 pub mod work_observation;
 #[cfg(feature = "test-observability")]
 pub mod trap_result_observation;
@@ -825,6 +827,14 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     fast_resume_observation: crate::fast_resume_observation::FastResumeCounters,
 
+    /// Scheduler-local ordinary running-process GC root composition.
+    ///
+    /// The field and every recording statement are compile-time absent unless
+    /// the nondefault `test-observability` feature is enabled. Hibernate and
+    /// taskless collection paths do not contribute.
+    #[cfg(feature = "test-observability")]
+    gc_root_observation: crate::gc_root_observation::RunningProcessGcRootCounters,
+
     /// Scheduler-local work, queue, and migration counters.
     ///
     /// The field and every recording statement are compile-time absent unless
@@ -1321,6 +1331,9 @@ impl Scheduler {
             fast_resume_observation:
                 crate::fast_resume_observation::FastResumeCounters::default(),
             #[cfg(feature = "test-observability")]
+            gc_root_observation:
+                crate::gc_root_observation::RunningProcessGcRootCounters::default(),
+            #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             #[cfg(feature = "test-observability")]
             trap_result_observation:
@@ -1494,6 +1507,9 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             fast_resume_observation:
                 crate::fast_resume_observation::FastResumeCounters::default(),
+            #[cfg(feature = "test-observability")]
+            gc_root_observation:
+                crate::gc_root_observation::RunningProcessGcRootCounters::default(),
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             #[cfg(feature = "test-observability")]
@@ -2459,6 +2475,27 @@ impl Scheduler {
         &mut self,
     ) -> crate::fast_resume_observation::FastResumeSnapshot {
         self.fast_resume_observation.take()
+    }
+
+    /// Snapshot this scheduler's ordinary running-process GC root composition.
+    ///
+    /// Counters are scheduler-local plain integers. Runtime owners merge
+    /// sibling snapshots only after joining or otherwise stopping every worker.
+    /// Hibernate and taskless collections belong to separate collection paths
+    /// and are intentionally excluded.
+    #[cfg(feature = "test-observability")]
+    pub fn running_process_gc_root_observation(
+        &self,
+    ) -> crate::gc_root_observation::RunningProcessGcRootSnapshot {
+        self.gc_root_observation.snapshot()
+    }
+
+    /// Take and reset this stopped scheduler's running-process GC root counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_running_process_gc_root_observation(
+        &mut self,
+    ) -> crate::gc_root_observation::RunningProcessGcRootSnapshot {
+        self.gc_root_observation.take()
     }
 
     /// Snapshot this stopped scheduler's work and migration counters.

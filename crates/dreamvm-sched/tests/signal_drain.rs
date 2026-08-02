@@ -779,6 +779,12 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
         collections_before + 1,
         "GC accounting must change before the success result is observable"
     );
+    #[cfg(feature = "test-observability")]
+    assert_eq!(
+        sched.running_process_gc_root_observation(),
+        Default::default(),
+        "taskless GC must not be labeled as running-process collection"
+    );
     assert_eq!(
         sched.process_table().get(&target).unwrap().inbox.peek_all(),
         vec![retained_message],

@@ -234,6 +234,14 @@ not contribute collection passes outside those snapshots. When a process
 migrates, later passes are attributed to its new scheduler thread; the merged
 total retains no process identity.
 
+This crate's root-slot total deliberately remains collection-wide: it includes
+ordinary running-process, hibernate, and taskless entries. The scheduler owns a
+separate `test-observability` snapshot at the ordinary running-process root
+assembly seam when a diagnostic needs the X-register, Y-stack, and other-root
+composition. Keeping that split in `dreamvm-sched` avoids teaching the collector
+about scheduler-specific root categories and prevents hibernate or taskless
+roots from being mislabeled as running-process roots.
+
 `GcStats::elapsed` is the wall-clock time for the whole pass. The collector
 cores (`gc_minor_arena`, `gc_minor_refs`, `gc_major_arena`, `gc_major_refs`)
 leave it zero and each public entry point fills it, so every one of `gc_minor`,
