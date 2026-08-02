@@ -99,6 +99,11 @@ static CRYPTO_WRAPPER_TAXONOMY_BEAM: &[u8] =
 // the regression runs through the scheduler's current-VM installation.
 static CACERTS_VM_ISOLATION_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/cacerts_vm_isolation_probe.beam");
+// Public-MFA differential oracle for dirty CPU scheduler compatibility state:
+// validation, prior-value return, live readback, proportional coupling to the
+// normal online count, and sibling-scheduler/VM ownership.
+static DIRTY_CPU_SCHEDULERS_ONLINE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dirty_cpu_schedulers_online.beam");
 // Real-bytecode fairness and package-parity probe for the password NIF
 // compatibility surface. Source: sources/password_fairness_probe.erl.
 static PASSWORD_FAIRNESS_PROBE_BEAM: &[u8] =
@@ -1870,6 +1875,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
         "crypto_wrapper_taxonomy" => CRYPTO_WRAPPER_TAXONOMY_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
+        "dirty_cpu_schedulers_online" => DIRTY_CPU_SCHEDULERS_ONLINE_BEAM,
         "exc_sweep" => EXC_SWEEP_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "export_table_gate" => EXPORT_TABLE_GATE_BEAM,
@@ -2505,6 +2511,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // delete_reload_target_v2 declares the same module and is intentionally
         // available only through fixture_bytes("delete_reload_target_v2").
         "dets_probe",
+        "dirty_cpu_schedulers_online",
         "dist_monitor_failure_probe",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().

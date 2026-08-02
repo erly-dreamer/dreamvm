@@ -21,6 +21,11 @@ fn erlc_path() -> Option<PathBuf> {
     erlc.is_file().then_some(erlc)
 }
 
+fn erl_path() -> Option<PathBuf> {
+    let erl = dreamvm_test::otp_root().ok()?.join("bin/erl");
+    erl.is_file().then_some(erl)
+}
+
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     let erl = dir.join(format!("{name}.erl"));
     std::fs::write(&erl, src).expect("write .erl");
@@ -2251,33 +2256,82 @@ fn system_flag_multi_scheduling_stub_returns_correct_atoms() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erlang:system_flag(dirty_cpu_schedulers_online, N)` accepts any
-/// non-negative integer and returns 0 (DREAM has no dirty schedulers).
+/// `erlang:system_flag(dirty_cpu_schedulers_online, N)` matches OTP's
+/// validation, previous-value return, live readback, and per-VM ownership.
+/// The observable count is compatibility state; DREAM still has no separate
+/// dirty-CPU execution pool.
 ///
-/// OTP source: `bif.c::system_flag_2` `am_dirty_cpu_schedulers_online` arm.
+/// OTP source: `bif.c::system_flag_2` `am_dirty_cpu_schedulers_online` arm and
+/// `erl_process.c::erts_set_schedulers_online(..., dirty_only = 1)`.
 #[test]
-fn system_flag_dirty_cpu_schedulers_online_stub_returns_zero() {
-    let Some(erlc) = erlc_path() else {
+fn system_flag_dirty_cpu_schedulers_online_differential_and_vm_isolation() {
+    let Some(erl) = erl_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-dcso");
+    std::fs::write(
+        dir.join("dirty_cpu_schedulers_online.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dirty_cpu_schedulers_online"),
+    )
+    .expect("write committed dirty-scheduler fixture");
 
-    compile(
-        &erlc,
-        &dir,
-        "sys_flag_dirty_cpu",
-        "-module(sys_flag_dirty_cpu).\n\
-         -export([run/0]).\n\
-         run() ->\n\
-             erlang:system_flag(dirty_cpu_schedulers_online, 4).\n",
+    // Run the exact same real BEAM module on the pinned C runtime with an
+    // explicit four-normal/four-dirty topology. The result is already ETF so
+    // the comparison includes every error and return shape without formatting.
+    let oracle_path = dir.join("dirty_cpu_oracle.etf");
+    let eval = format!(
+        "ok = file:write_file(\"{}\", dirty_cpu_schedulers_online:run()), halt().",
+        oracle_path.display()
     );
+    let otp = Command::new(&erl)
+        .args(["+S", "4:4", "+SDcpu", "4:4", "-noshell", "-pa"])
+        .arg(&dir)
+        .args(["-eval", &eval])
+        .output()
+        .expect("spawn pinned OTP dirty-scheduler oracle");
+    assert!(
+        otp.status.success(),
+        "OTP dirty-scheduler oracle failed:\n{}\n{}",
+        String::from_utf8_lossy(&otp.stdout),
+        String::from_utf8_lossy(&otp.stderr)
+    );
+    let oracle = std::fs::read(&oracle_path).expect("read dirty-scheduler oracle ETF");
 
-    let value = drive_caller(&dir, "sys_flag_dirty_cpu");
-    let ReprView::Int(n) = value.view() else {
-        panic!("expected integer, got {value:?}");
+    let value = drive_caller_with_scheduler_count(&dir, "dirty_cpu_schedulers_online", 4);
+    let ReprView::Binary(dream) = value.view() else {
+        panic!("expected ETF binary, got {value:?}");
     };
-    assert_eq!(n, 0, "dirty_cpu_schedulers_online must return 0, got {n}");
+    assert_eq!(dream, oracle.as_slice());
+
+    // Two co-resident DREAM VMs begin from the same configured count, but a
+    // mutation reached through real BEAM code in one does not leak to the
+    // other. Sibling schedulers within either VM share that VM's registry.
+    let mut vm_a = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut vm_b = Scheduler::new(AtomTable::default(), BifTable::new());
+    vm_b.set_scheduler_count(4);
+    let module_a = install_module(&mut vm_a, &dir, "dirty_cpu_schedulers_online");
+    let module_b = install_module(&mut vm_b, &dir, "dirty_cpu_schedulers_online");
+    let mut siblings = SchedulerSet::build_siblings_for(&mut vm_a, 4, false);
+    let mut vm_a_sibling = siblings.remove(0);
+
+    assert_eq!(
+        drive_function(&mut vm_a, module_a.clone(), "read"),
+        Term::int(4)
+    );
+    assert_eq!(
+        drive_function(&mut vm_b, module_b.clone(), "read"),
+        Term::int(4)
+    );
+    assert_eq!(
+        drive_function(&mut vm_a, module_a.clone(), "set_two"),
+        Term::int(4)
+    );
+    assert_eq!(
+        drive_function(&mut vm_a_sibling, module_a, "read"),
+        Term::int(2)
+    );
+    assert_eq!(drive_function(&mut vm_b, module_b, "read"), Term::int(4));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -200,6 +200,12 @@ including parked receivers, then forwards delivery and pid-query ingress that
 raced to its former table without dispatching ordinary process work there.
 Pinned residue remains its responsibility until none remains.
 
+The same shared environment owns dirty-CPU scheduler compatibility counts.
+DREAM initializes their total/online pair from the configured normal
+scheduler pair, isolates them between VMs, and shares mutations across sibling
+schedulers. These cells provide OTP `system_info` / `system_flag` behavior;
+they do not represent or control a separate dirty worker pool.
+
 Sibling process tables also share one process-admission counter and limit.
 Spawning on any worker consumes the VM's `+P` budget, and migration does not
 release or duplicate a slot. `erlang:system_info(process_limit)` therefore

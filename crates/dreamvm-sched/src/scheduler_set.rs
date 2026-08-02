@@ -822,6 +822,20 @@ mod tests {
         assert_eq!(set.len(), 4);
         assert_eq!(set.primary().scheduler_count(), 4);
         assert_eq!(set.primary().online_scheduler_count(), 2);
+        assert_eq!(
+            set.primary()
+                .vm_registries()
+                .dirty_cpu_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+        assert_eq!(
+            set.primary()
+                .vm_registries()
+                .dirty_cpu_schedulers_online
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
         let online: Vec<bool> = set.schedulers.iter().map(Scheduler::is_online).collect();
         assert_eq!(online, vec![true, true, false, false]);
     }

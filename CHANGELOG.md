@@ -94,6 +94,11 @@ Atom-table inventories and crashdumps now follow each VM's own atom admission
 order. A co-resident VM that interned the same canonical atom earlier can no
 longer reorder another VM's diagnostics.
 
+`erlang:system_flag(dirty_cpu_schedulers_online, N)` now validates OTP's
+positive configured bounds, returns the previous per-VM count, and updates
+`system_info(dirty_cpu_schedulers_online)`. The compatibility count remains
+separate from DREAM's actual worker topology.
+
 OTP launcher and code-path edge semantics now match the pinned runtime when
 both `-sname` and `-name` occur, including the selected hostname qualification;
 when `code:where_is_file/2` names a directory; and when code-path

@@ -961,16 +961,31 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   `dirty_io_scheds         = 10`                    (fixed default)
         // The CPU counts are clamped to `>= 1` and `<= schdlrs`.
         //
-        // DREAM mirrors OTP: dirty-CPU tracks the normal scheduler count
-        // (DREAM has no separate `online` notion, so online == count), and
-        // dirty-IO is the fixed OTP default of 10.
+        // DREAM has no separate dirty-CPU execution pool. It keeps a per-VM
+        // compatibility total initialized from the configured normal total
+        // and a mutable online readback for `system_flag(
+        // dirty_cpu_schedulers_online, N)`. These describe the BIF contract,
+        // not worker topology. Dirty-IO remains the fixed OTP default of 10.
         //
         // OTP source: `erl_bif_info.c::system_info_1` dirty-scheduler keys;
         // `erl_init.c::early_init` (defaults).
-        "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" => {
-            let n = ctx
-                .scheduler_info
-                .map(|s| s.scheduler_count as i64)
+        "dirty_cpu_schedulers" => {
+            let n = dreamvm_bif_erlang::current_vm()
+                .map(|vm| {
+                    vm.dirty_cpu_schedulers
+                        .load(std::sync::atomic::Ordering::Relaxed) as i64
+                })
+                .or_else(|| ctx.scheduler_info.map(|s| s.scheduler_count as i64))
+                .unwrap_or(1);
+            Some(Term::from(n))
+        }
+        "dirty_cpu_schedulers_online" => {
+            let n = dreamvm_bif_erlang::current_vm()
+                .map(|vm| {
+                    vm.dirty_cpu_schedulers_online
+                        .load(std::sync::atomic::Ordering::Relaxed) as i64
+                })
+                .or_else(|| ctx.scheduler_info.map(|s| s.online_count as i64))
                 .unwrap_or(1);
             Some(Term::from(n))
         }

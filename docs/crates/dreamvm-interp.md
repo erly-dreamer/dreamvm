@@ -64,6 +64,13 @@ carries the process table, code server and code path, ETS and persistent-term
 registries, ports, timers, tracing state, application environment, distribution
 queues, and the per-VM registries needed by process-aware BIFs.
 
+Scheduler information combines fixed slot metadata with live registry reads.
+In particular, `system_info(dirty_cpu_schedulers_online)` reads the mutable
+per-VM compatibility cell changed by `system_flag/2`, rather than recomputing
+the initial count from `SchedulerInfo`. Detached test contexts fall back to the
+slot snapshot. DREAM still has no separate dirty-CPU execution pool; this
+readback is an OTP-compatible state contract, not topology reporting.
+
 VM-specific state must arrive through this context or an explicit `Arc`.
 Independent VMs must not discover one another through a process-global cache.
 The typed `InitStartedGate`, `CodeLoadEpoch`, prepared-code registry, and BIF

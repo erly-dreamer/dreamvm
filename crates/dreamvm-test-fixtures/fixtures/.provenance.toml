@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-02T18:00:16Z"
-git_commit       = "bb32204e907cca3376e34d877731c08e1708b5f6"
+generated_at     = "2026-08-02T18:43:18Z"
+git_commit       = "90d5d8abec5288a68eaee40f604a47cfbb5ac35a"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -63,6 +63,7 @@ deep_SUITE = "c31c2a35ae16e6d8974bf6e2e0292177927ae9205e368e1c724830fe4075b67e"
 delete_reload_target = "938cb212b54dcf91dd622fe301ad68d43f6da5fb3e82ada6fca744fe9e876e00"
 delete_reload_target_v2 = "fce0ee5edcbb164888dccf576cd6fbf33542e52b15d99fea78f62f229a455341"
 dets_probe = "0961c5e8f8cd9bd358bbdbc0c9e933df9ee7acc588338f643e0d2ee4a5894f57"
+dirty_cpu_schedulers_online = "ccac2df5bc839a84e0ecbc9df75b882d7b18979f89d91200ac762992234a3608"
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"
 dist_exit_link_drv = "820bb1f65f3a13dd3d156ac5d21c49612371671da06da164850c65a3e2b17e6e"
 dist_monitor_failure_probe = "e23c69e0d43176dde13a39b2a2fbc27fdcb8dfa14353543ef5202251d1bbaa91"

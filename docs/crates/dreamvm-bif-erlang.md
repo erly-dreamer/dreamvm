@@ -312,6 +312,15 @@ work must capture an explicit `Arc`; it must not rely on scheduler-thread
 context. Independent `Vm` instances therefore receive independent mutable
 BIF state even when they share one OS process.
 
+Dirty-CPU scheduler counts use that same ownership. DREAM has no distinct
+dirty-CPU worker pool, so the fixed count is compatibility state initialized
+from the configured normal-scheduler total and the online count starts from
+the configured normal online count. `system_flag(dirty_cpu_schedulers_online,
+N)` accepts `1..=min(dirty_cpu_schedulers, schedulers_online)`, returns the
+prior count, and changes the value read by `system_info`; normal-scheduler
+online changes apply OTP's proportional adjustment. These transitions do not
+claim or alter a dirty execution topology.
+
 Trace-session fast-path counters are VM-owned derived state. Pattern updates
 maintain them on empty/non-empty transitions, and destroying a custom session
 retires every counter that session contributed while holding the trace-map

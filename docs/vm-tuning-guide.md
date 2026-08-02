@@ -163,6 +163,18 @@ The `vm.args` `+S` entry takes precedence over `[scheduler] schedulers` in
 `dream.toml`. The TOML setting configures the total only; use `vm.args` or the
 command-line form when the initial online count differs.
 
+### Dirty CPU scheduler readback
+
+DREAM does not currently run a separate dirty-CPU scheduler pool. For OTP
+compatibility, `erlang:system_info(dirty_cpu_schedulers)` starts at the
+configured normal scheduler total and `dirty_cpu_schedulers_online` starts at
+the configured normal online count. Calling
+`erlang:system_flag(dirty_cpu_schedulers_online, N)` accepts a positive value
+no greater than either that fixed total or `schedulers_online`, returns the
+previous value, and updates subsequent readback. Reducing or raising normal
+online schedulers adjusts the compatibility value proportionally, as OTP does.
+These values should not be interpreted as DREAM worker-thread topology.
+
 **Production recommendation**
 
 Leave unset (the default) unless pinning to a CPU quota in a container.

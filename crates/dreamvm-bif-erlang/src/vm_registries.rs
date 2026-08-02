@@ -428,6 +428,24 @@ pub struct VmRegistries {
     /// already been reduced below the total.
     pub total_schedulers: AtomicUsize,
 
+    /// Compatibility count reported by `system_info(dirty_cpu_schedulers)`.
+    ///
+    /// DREAM does not own a distinct dirty-CPU worker pool. Until it does, the
+    /// scheduler composition initializes this fixed per-VM count from the
+    /// configured normal-scheduler total, matching OTP's default dirty count
+    /// without claiming those execution threads exist. It is the upper bound
+    /// for [`Self::dirty_cpu_schedulers_online`].
+    pub dirty_cpu_schedulers: AtomicUsize,
+
+    /// Mutable compatibility readback for
+    /// `system_info(dirty_cpu_schedulers_online)`.
+    ///
+    /// Initialized from the configured initially-online scheduler count and
+    /// changed by `system_flag(dirty_cpu_schedulers_online, N)`. Sibling
+    /// schedulers share the cell; independent VMs do not. This state models
+    /// OTP's BIF contract only and does not gate DREAM execution topology.
+    pub dirty_cpu_schedulers_online: AtomicUsize,
+
     // -----------------------------------------------------------------------
     // Trace fast-path counters
     // -----------------------------------------------------------------------
@@ -802,6 +820,8 @@ impl VmRegistries {
             sched_wall_enabled_at: std::sync::Mutex::new(None),
             online_schedulers: AtomicUsize::new(1),
             total_schedulers: AtomicUsize::new(1),
+            dirty_cpu_schedulers: AtomicUsize::new(1),
+            dirty_cpu_schedulers_online: AtomicUsize::new(1),
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
             sessions_with_call_time: AtomicU64::new(0),

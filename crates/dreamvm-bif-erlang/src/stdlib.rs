@@ -1231,9 +1231,11 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   immediately. Callers (`cover`, `hipe`, `erts_debug`) treat `blocked` as
 ///   "safe to proceed" and unblock when done.
 ///
-/// - `dirty_cpu_schedulers_online` -- set the number of dirty-CPU schedulers
-///   that are online. DREAM has no dirty-CPU schedulers; any non-negative
-///   integer value is accepted and `0` is returned (the current count).
+/// - `dirty_cpu_schedulers_online` -- set the VM's dirty-CPU compatibility
+///   online count. Accepts positive integers no greater than either the fixed
+///   dirty-CPU count or the current normal online count, returns the prior
+///   value, and updates `system_info(dirty_cpu_schedulers_online)`. DREAM has
+///   no separate dirty-CPU execution pool; this is compatibility state only.
 ///
 /// - `schedulers_online` -- runtime-adjustable online scheduler count.
 ///   Values from one through the VM's configured scheduler count are accepted;
@@ -1402,10 +1404,31 @@ pub fn bif_system_flag_2(
                 }
 
                 "dirty_cpu_schedulers_online" => {
-                    // DREAM has no dirty-CPU schedulers. Accept any non-negative
-                    // integer and return 0 (the current online count).
-                    let _ = term_to_non_neg_integer(&value)?;
-                    Ok(Term::from(0_i64))
+                    // OTP's dirty-only `erts_set_schedulers_online` accepts
+                    // 1..=min(dirty_cpu_schedulers, schedulers_online), swaps
+                    // the online cell, and returns its prior value. DREAM has
+                    // no separate dirty worker pool, so this per-VM cell is
+                    // observable compatibility state and does not park or
+                    // activate worker threads.
+                    let n = term_to_non_neg_integer(&value)?;
+                    let prior = crate::vm_registries::with_current_or_fallback(|vm| {
+                        use std::sync::atomic::Ordering;
+                        let dirty_total = vm.dirty_cpu_schedulers.load(Ordering::Relaxed).max(1);
+                        let normal_online = vm.online_schedulers.load(Ordering::Relaxed).max(1);
+                        let max_online = dirty_total.min(normal_online) as i64;
+                        if n < 1 || n > max_online {
+                            return None;
+                        }
+                        Some(
+                            vm.dirty_cpu_schedulers_online
+                                .swap(n as usize, Ordering::AcqRel)
+                                as i64,
+                        )
+                    });
+                    match prior {
+                        Some(p) => Ok(Term::from(p)),
+                        None => Err(Exception::badarg_no_interner()),
+                    }
                 }
 
                 // ----------------------------------------------------------
@@ -1468,14 +1491,11 @@ pub fn bif_system_flag_2(
                 // `system_info(schedulers_online)` reads the live atomic, including
                 // later in this same reduction slot.
                 //
-                // Secondary divergence, scoped OUT of this lane: OTP also nudges
-                // `dirty_cpu_schedulers_online` proportionally on this call
-                // (erl_process.c:8321-8325, `dirty_no = dirty_online*onln_pct/100`).
-                // DREAM has no separate dirty-scheduler pool -- it reports the
-                // total scheduler count as a compat stand-in for the dirty keys --
-                // so replicating that rounding here would be a wrong-in-a-different-
-                // way approximation. The dirty reads stay stable; closing real
-                // dirty-scheduler accounting is its own gap.
+                // OTP also adjusts `dirty_cpu_schedulers_online`
+                // proportionally (`dirty_no = dirty_online*onln_pct/100`, with
+                // a floor of one). DREAM applies that transition to its
+                // compatibility readback cell without changing worker
+                // execution topology.
                 //
                 // OTP reference: erts/emulator/beam/bif.c::system_flag_2
                 // (am_schedulers_online, ERTS_SCHDLR_SSPND_DONE path);
@@ -1495,7 +1515,24 @@ pub fn bif_system_flag_2(
                         if n < 1 || n > total {
                             return None;
                         }
-                        Some(vm.online_schedulers.swap(n as usize, Ordering::AcqRel) as i64)
+                        let prior = vm.online_schedulers.swap(n as usize, Ordering::AcqRel);
+                        if prior != n as usize {
+                            let dirty_total =
+                                vm.dirty_cpu_schedulers.load(Ordering::Relaxed).max(1);
+                            let dirty_online = vm
+                                .dirty_cpu_schedulers_online
+                                .load(Ordering::Relaxed)
+                                .max(1);
+                            let total_pct = dirty_total * 100 / total as usize;
+                            let online_pct = n as usize * total_pct / prior.max(1);
+                            let adjusted = (dirty_online * online_pct / 100)
+                                .max(1)
+                                .min(dirty_total)
+                                .min(n as usize);
+                            vm.dirty_cpu_schedulers_online
+                                .store(adjusted, Ordering::Release);
+                        }
+                        Some(prior as i64)
                     });
                     match prior {
                         Some(p) => Ok(Term::from(p)),
@@ -9212,6 +9249,8 @@ mod phase4_iter_tests {
         let vm = Arc::new(crate::vm_registries::VmRegistries::new());
         vm.total_schedulers.store(4, Ordering::Relaxed);
         vm.online_schedulers.store(4, Ordering::Relaxed);
+        vm.dirty_cpu_schedulers.store(4, Ordering::Relaxed);
+        vm.dirty_cpu_schedulers_online.store(4, Ordering::Relaxed);
         crate::vm_registries::set_current_vm(Arc::clone(&vm));
 
         // Live OTP 29.0.1 @ +S 4: set 2 -> prior 4; set 1 -> prior 2.
@@ -9222,14 +9261,21 @@ mod phase4_iter_tests {
             2,
             "online cell must now read 2"
         );
+        assert_eq!(
+            vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
+            2,
+            "dirty compatibility count follows the normal reduction"
+        );
 
         let prior = sysflag(atom("schedulers_online"), Term::int(1)).unwrap();
         assert_eq!(int_of(prior), 2, "set 1 must return prior 2");
+        assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 1);
 
         // Raise back up to the full total: valid (1..=total), prior was 1.
         let prior = sysflag(atom("schedulers_online"), Term::int(4)).unwrap();
         assert_eq!(int_of(prior), 1, "set 4 must return prior 1");
         assert_eq!(vm.online_schedulers.load(Ordering::Relaxed), 4);
+        assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 4);
 
         // Out of range against the real total -> badarg (no mutation).
         assert!(
@@ -9256,6 +9302,52 @@ mod phase4_iter_tests {
         );
 
         crate::vm_registries::clear_current_vm();
+    }
+
+    #[test]
+    fn system_flag_dirty_cpu_schedulers_online_validates_swaps_and_isolates() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let int_of = |t: Term| match t.view() {
+            ReprView::Int(n) => n,
+            other => panic!("expected integer, got {other:?}"),
+        };
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        vm.total_schedulers.store(4, Ordering::Relaxed);
+        vm.online_schedulers.store(3, Ordering::Relaxed);
+        vm.dirty_cpu_schedulers.store(4, Ordering::Relaxed);
+        vm.dirty_cpu_schedulers_online.store(3, Ordering::Relaxed);
+
+        let prior = sysflag_on_vm(
+            Arc::clone(&vm),
+            atom("dirty_cpu_schedulers_online"),
+            Term::int(2),
+        )
+        .unwrap();
+        assert_eq!(int_of(prior), 3);
+        assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 2);
+
+        // The direct dirty setter is bounded by both the fixed dirty total and
+        // the current normal online count. Rejections do not mutate state.
+        for invalid in [Term::int(0), Term::int(-1), Term::int(4), atom("bad")] {
+            assert!(
+                sysflag_on_vm(
+                    Arc::clone(&vm),
+                    atom("dirty_cpu_schedulers_online"),
+                    invalid,
+                )
+                .is_err()
+            );
+            assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 2);
+        }
+
+        let other = Arc::new(crate::vm_registries::VmRegistries::new());
+        assert_eq!(
+            other.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
+            1,
+            "an independent VM keeps its own initial compatibility count"
+        );
     }
 
     // -- cpu_topology --

@@ -1915,6 +1915,9 @@ impl Scheduler {
     /// pool still creates all `N` scheduler workers; workers with ids above `M`
     /// enter through [`Self::run_one_gated`] and remain parked until
     /// `system_flag(schedulers_online, ...)` raises the online count.
+    /// The dirty-CPU compatibility total and online readback are initialized
+    /// to the same pair. They back `system_info` / `system_flag` only and do
+    /// not create or gate a separate worker topology.
     ///
     /// # Panics
     ///
@@ -1947,6 +1950,18 @@ impl Scheduler {
             .vm_registries
             .total_schedulers
             .store(total as usize, std::sync::atomic::Ordering::Relaxed);
+        // DREAM has no distinct dirty-CPU worker topology yet. Seed the
+        // per-VM compatibility total/online pair from OTP's default mapping so
+        // system_info/system_flag have coherent configured state without
+        // affecting which workers execute.
+        self.env
+            .vm_registries
+            .dirty_cpu_schedulers
+            .store(total as usize, std::sync::atomic::Ordering::Relaxed);
+        self.env
+            .vm_registries
+            .dirty_cpu_schedulers_online
+            .store(online as usize, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.
