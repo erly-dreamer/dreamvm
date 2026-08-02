@@ -225,7 +225,9 @@ class PerfAotMultivmTest(unittest.TestCase):
             (eject / "src").mkdir()
             (eject / "Cargo.toml").write_text(
                 "[package]\nname = \"probe\"\n\n[dependencies]\n"
-                "dreamvm-cli = { path = \"cli\" }\n\n[profile.release]\n",
+                "dreamvm-cli = { path = \"cli\" }\n"
+                "dreamvm-native-code = { path = \"native-code\" }\n\n"
+                "[profile.release]\n",
                 encoding="utf-8",
             )
             (eject / "src/main.rs").write_text("fn main() {}\n", encoding="ascii")
@@ -235,6 +237,12 @@ class PerfAotMultivmTest(unittest.TestCase):
             cargo = (eject / "Cargo.toml").read_text(encoding="utf-8")
             self.assertIn("dreamvm-native =", cargo)
             self.assertIn('features = ["unsafe-jit", "test-observability"]', cargo)
+            self.assertEqual(cargo.count("dreamvm-native-code ="), 1)
+            self.assertIn(
+                'dreamvm-native-code = { path = "native-code", '
+                'features = ["test-observability"] }',
+                cargo,
+            )
             self.assertLess(cargo.index("dreamvm-native ="), cargo.index("[profile.release]"))
             self.assertEqual(
                 (eject / "src/main.rs").read_bytes(), HARNESS.SUBJECT_MAIN.read_bytes()

@@ -336,7 +336,6 @@ dreamvm-interp = { path = ".dreamvm/source/dreamvm/crates/dreamvm-interp", featu
 dreamvm-jit-cranelift = { path = ".dreamvm/source/dreamvm/crates/dreamvm-jit-cranelift", features = ["unsafe-jit", "test-observability"] }
 dreamvm-logging = { path = ".dreamvm/source/dreamvm/crates/dreamvm-logging" }
 dreamvm-loader = { path = ".dreamvm/source/dreamvm/crates/dreamvm-loader" }
-dreamvm-native-code = { path = ".dreamvm/source/dreamvm/crates/dreamvm-native-code", features = ["test-observability"] }
 serde_json = "1"
 tracing = "0.1"
 
@@ -351,6 +350,20 @@ def install_measurement_subject(eject: pathlib.Path) -> None:
         raise ValueError(f"{cargo} has no release profile marker")
     if "dreamvm-jit-cranelift =" in text:
         raise ValueError(f"{cargo} already has measurement dependencies")
+    native_code_lines = [
+        line for line in text.splitlines() if line.startswith("dreamvm-native-code = ")
+    ]
+    if len(native_code_lines) != 1:
+        raise ValueError(
+            f"{cargo} must contain exactly one generated dreamvm-native-code dependency"
+        )
+    native_code = native_code_lines[0]
+    if not native_code.endswith(" }") or "features =" in native_code:
+        raise ValueError(f"{cargo} has an unexpected dreamvm-native-code dependency")
+    observed_native_code = (
+        native_code[:-2] + ', features = ["test-observability"] }'
+    )
+    text = text.replace(native_code, observed_native_code, 1)
     cargo.write_text(
         text.replace(marker, MEASUREMENT_DEPENDENCIES + marker, 1),
         encoding="utf-8",
