@@ -77,6 +77,11 @@ campaign, with a same-binary boot sample for every workload process.
 | counters add, +S1 | 12.574 B | 2.959 B | 4.25 | 3.44 | Retained direct checked lowering |
 | counters add, +S4 | 12.553 B | 2.972 B | 4.22 | 4.44 | Helper and term residual |
 
+The load-tolerant [passive socket list and GC observer](runs/socket-list-gc-observer-2026-08-02.md)
+attributes the list row to exactly 60,000,000 cons constructions followed by
+essentially one complete 120,000,000-word spine move. It rejects repeated
+evacuation and routes the next candidate to the builder and ownership boundary.
+
 The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
 making a TLS throughput decision.
