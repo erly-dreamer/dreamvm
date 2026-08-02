@@ -13,7 +13,7 @@ The [roadmap](../design/02-roadmap.md) owns milestone outcomes, the
 own implementation contracts. This page names the current portfolio rather
 than repeating those authorities.
 
-## Four focused arcs
+## Focused arcs
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
@@ -78,6 +78,24 @@ or between the AOT and JIT backends. The capability stays internal and absent
 from user-facing claims; public support reopens only for concrete demand,
 broader measured benefit, and a platform and lifecycle contract. See the [AOT
 plan](../plans/aot.md) and ADR 0038.
+
+### OTP performance gap closure - active
+
+The complete v0.8 baseline exposes order-of-magnitude gaps in Phoenix scheduler
+saturation, socket-list construction, process and message protocols,
+application compilation, binary parsing, and sieve. Performance work now begins
+with counter-first attribution rather than selecting another speculative
+optimization. The first tooling wave builds an exact live native-code lifetime
+index, native profile attribution, scheduler fast-resume decline counters, and
+term and GC ownership counters. The first investigation wave tests the Phoenix
+idle-socket and scheduler counterfactuals while decomposing socket-list and
+process/message work in parallel.
+
+The active plan continuously adds and re-ranks evidenced owners. It clears the
+10x class before treating 4x rows as the primary frontier, banks improvements
+before quiet-host baselines, and keeps AOT private as a deterministic
+inspection surface shared with JIT. See the
+[OTP performance gap closure plan](../plans/otp-performance-gap-closure.md).
 
 ## Parallel obligations
 

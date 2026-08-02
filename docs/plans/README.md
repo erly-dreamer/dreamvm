@@ -26,12 +26,16 @@ The current portfolio is:
   module emission, generated executable integration, retained runtime binding,
   three-tier differential proof, quiet-host measurement, and matched AOT/JIT
   diagnostics.
+- [OTP performance gap closure](otp-performance-gap-closure.md): run the
+  counter-first, self-expanding program that attributes and reduces the current
+  emergency and Red performance gaps without weakening OTP behavior.
 
 The AOT arc is closed and stays private under its completed product decision.
-Further NIF-cost automation remains paused, and the next program awaits an
-explicit direction rather than being inferred from this closeout.
+Further NIF-cost automation remains paused. Performance gap closure is the
+active implementation program and may use AOT as an inspection surface without
+reopening its product or startup boundary.
 
-The four plans are intentionally not release diaries. Completed implementation
+These plans are intentionally not release diaries. Completed implementation
 belongs in crate scopes and public documentation, durable decisions in ADRs,
 and experimental evidence in `docs/perf/`. Cross-cutting unfinished work that
 is not part of one of these active or paused programs belongs in the
@@ -43,8 +47,9 @@ plan. Its reopen conditions and experiment contract live in
 
 Other later-wave work remains routed to its existing authority:
 
-- measured runtime optimization to the [performance status](../perf/status.md),
-  experiments, and [backlog](../process/backlog.md);
+- measured runtime evidence to the [performance status](../perf/status.md) and
+  dated run records, with implementation ordered by the active performance
+  plan;
 - LiveView and compiler-observatory follow-ons to
   [Rust LiveView](../design/rust-liveview.md) and the
   [compiler observatory](../design/compiler-observatory.md);
