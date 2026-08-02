@@ -428,6 +428,19 @@ impl TlsDistState {
         self.push_lifecycle(DistConnectionEvent::TickSent);
         Ok(())
     }
+
+    /// Queue OTP's transition auxiliary tick without touching the socket.
+    ///
+    /// `dist_util:send_aux_tick/2` skips a visible peer only while it already
+    /// has pending output. Hidden peers always receive the auxiliary tick,
+    /// including while their output queue is backpressured.
+    pub(crate) fn enqueue_aux_tick(&mut self) -> Result<bool, TlsDistTokioError> {
+        if !self.peer_is_hidden() && !self.write_buf.is_empty() {
+            return Ok(false);
+        }
+        self.enqueue_tick()?;
+        Ok(true)
+    }
 }
 
 /// Rescale an outstanding deadline from `old` ticktime to `new`, preserving
@@ -650,6 +663,26 @@ where
     /// never blocks and never fails on a transport error.
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), TlsDistTokioError> {
         self.state.enqueue_message(msg)
+    }
+
+    /// Queue one OTP net-ticktime transition auxiliary tick without flushing.
+    ///
+    /// The tick stays in the ordinary output buffer for [`Self::try_flush`] or
+    /// the next poll cycle, so a backpressured peer never blocks the caller.
+    /// OTP skips visible peers which already have pending output and queues the
+    /// tick for hidden peers regardless of pending output.
+    ///
+    /// Returns `Ok(true)` when a tick was queued and `Ok(false)` for the
+    /// visible-peer/pending-output skip case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsDistTokioError::Closed`] after the connection closes.
+    pub fn enqueue_aux_tick(&mut self) -> Result<bool, TlsDistTokioError> {
+        if self.state.closed_signaled {
+            return Err(TlsDistTokioError::Closed);
+        }
+        self.state.enqueue_aux_tick()
     }
 
     /// NON-BLOCKING partial flush over TLS: encrypt and push as many queued bytes
@@ -1393,6 +1426,25 @@ mod tests {
             state.should_send_tick(),
             "the read baseline must advance with each tick"
         );
+    }
+
+    #[test]
+    fn auxiliary_tick_matches_otp_visibility_and_pending_output_rules() {
+        let (visible_conn, _) = make_connection_pair();
+        let mut visible = make_state_with_flags(
+            visible_conn,
+            DFlags::default().set(erly_erldist::DFlag::Published),
+        );
+        assert!(visible.enqueue_aux_tick().expect("idle visible aux tick"));
+        assert_eq!(visible.write_buf.len(), 4);
+        assert!(!visible.enqueue_aux_tick().expect("busy visible skip"));
+        assert_eq!(visible.write_buf.len(), 4);
+
+        let (hidden_conn, _) = make_connection_pair();
+        let mut hidden = make_state(hidden_conn);
+        hidden.write_buf.extend_from_slice(&[0xff]);
+        assert!(hidden.enqueue_aux_tick().expect("busy hidden aux tick"));
+        assert_eq!(hidden.write_buf.len(), 5);
     }
 
     #[test]

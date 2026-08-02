@@ -477,6 +477,19 @@ impl AsyncDistState {
         self.push_lifecycle(DistConnectionEvent::TickSent);
         Ok(())
     }
+
+    /// Queue OTP's transition auxiliary tick without touching the socket.
+    ///
+    /// `dist_util:send_aux_tick/2` skips a visible peer only while it already
+    /// has pending output. Hidden peers always receive the auxiliary tick,
+    /// including while their output queue is backpressured.
+    pub(crate) fn enqueue_aux_tick(&mut self) -> Result<bool, DistTokioError> {
+        if !self.peer_is_hidden() && !self.write_buf.is_empty() {
+            return Ok(false);
+        }
+        self.enqueue_tick()?;
+        Ok(true)
+    }
 }
 
 /// Scale `remaining` from an `old` net tick time onto a `new` one, preserving
@@ -828,6 +841,20 @@ mod tests {
             !state.should_send_tick(),
             "should_send_tick must return false for hidden peer once data has been read"
         );
+    }
+
+    #[test]
+    fn auxiliary_tick_matches_otp_visibility_and_pending_output_rules() {
+        let mut visible = make_state_with_flags(DFlags::default().set(DFlag::Published));
+        assert!(visible.enqueue_aux_tick().expect("idle visible aux tick"));
+        assert_eq!(visible.write_buf.len(), 4);
+        assert!(!visible.enqueue_aux_tick().expect("busy visible skip"));
+        assert_eq!(visible.write_buf.len(), 4);
+
+        let mut hidden = make_state_with_flags(DFlags::default());
+        hidden.write_buf.extend_from_slice(&[0xff]);
+        assert!(hidden.enqueue_aux_tick().expect("busy hidden aux tick"));
+        assert_eq!(hidden.write_buf.len(), 5);
     }
 
     /// `should_send_tick` returns true for an idle published peer after the

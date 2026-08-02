@@ -214,6 +214,26 @@ where
         self.state.enqueue_message(msg)
     }
 
+    /// Queue one OTP net-ticktime transition auxiliary tick without flushing.
+    ///
+    /// The tick stays in the ordinary output buffer for [`Self::try_flush`] or
+    /// the next poll cycle, so a backpressured peer never blocks the caller.
+    /// OTP skips visible peers which already have pending output and queues the
+    /// tick for hidden peers regardless of pending output.
+    ///
+    /// Returns `Ok(true)` when a tick was queued and `Ok(false)` for the
+    /// visible-peer/pending-output skip case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistTokioError::Closed`] after the connection closes.
+    pub fn enqueue_aux_tick(&mut self) -> Result<bool, DistTokioError> {
+        if self.state.closed_signaled {
+            return Err(DistTokioError::Closed);
+        }
+        self.state.enqueue_aux_tick()
+    }
+
     /// NON-BLOCKING partial flush: push as many queued bytes to the socket as it
     /// accepts right now, returning the number flushed (`0` if not writable).
     ///
