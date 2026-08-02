@@ -71,6 +71,13 @@
 //! decouples host behavior from a concrete scheduler, so the same host crates
 //! run over any runtime that implements the seam.
 //!
+//! The trait's synchronous `monitor` method is push-only: it mints and returns
+//! the reference before the scheduler applies the queued operation. If that
+//! operation targets an external pid while no distribution carrier exists,
+//! the scheduler resolves the returned reference with an immediate
+//! `DOWN(noconnection)`. Acknowledged process-home monitor APIs keep their
+//! typed `RemoteUnsupported` result instead.
+//!
 //! # Main entry points
 //!
 //! - [`DreamSubstrateTx`]: the [`NodeSubstrate`] implementation hosts drive.

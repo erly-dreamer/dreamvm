@@ -310,6 +310,11 @@ correlated ack, and teardown records are released. This keeps a fatal signal
 ahead of those operations from losing their terminal result or reordering an
 unlink handshake.
 
+Immediate pid-monitor completion uses one mailbox/wakeup/trace path with an
+explicit reason. An absent local pid resolves as `noproc`; an external pid
+which a push-only host monitor cannot route because distribution is unavailable
+resolves as `noconnection`. Neither terminal arm publishes monitor bookkeeping.
+
 A table-local link is different: while both process records are resident under
 one mutable owner, the table installs both halves atomically and does not also
 queue a duplicate receiver-side link operation. Routed links use the ordered

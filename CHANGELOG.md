@@ -70,6 +70,11 @@ Process edge behavior now matches OTP when monitor tags, exit cleanup, and
 timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor
 messages, registration rejects observably dead targets before publishing a
 name, and `read_timer/2` rejects the cancel-only `{info, Bool}` option.
+On an unnamed node, monitoring an external pid now returns a reference and
+immediately delivers `DOWN(noconnection)`, while the remote registered-name
+form retains OTP's `badarg`. Push-only Rust substrate monitors use the same
+terminal message; acknowledged process-home monitors retain their typed
+`RemoteUnsupported` result.
 
 OTP launcher and code-path edge semantics now match the pinned runtime when
 both `-sname` and `-name` occur, including the selected hostname qualification;

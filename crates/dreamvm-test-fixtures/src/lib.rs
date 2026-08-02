@@ -73,6 +73,10 @@ static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle
 // Public-MFA differential oracle for lists:min/max numeric representatives,
 // concat exception classes, and flatten/2 improper-tail preservation.
 static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
+// Remote-monitor differential on an unnamed node: external pid returns a ref
+// plus immediate noconnection, while {Name, RemoteNode} raises badarg.
+static REMOTE_MONITOR_UNNAMED_BEAM: &[u8] =
+    include_bytes!("../fixtures/remote_monitor_unnamed.beam");
 // Public-MFA differential oracle for max-based rand handler bit extraction,
 // including uniform_real_s refill, normal_s/1,3, and raw-state advancement.
 static RAND_MAX_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/rand_max_parity.beam");
@@ -1857,6 +1861,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
+        "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
         "crypto_info_completeness" => CRYPTO_INFO_COMPLETENESS_BEAM,
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
@@ -2703,6 +2708,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ref_reply_match",
         "release_restart_intercept_test",
         "remote_call_probe_helper",
+        "remote_monitor_unnamed",
         "resource_reference_test",
         "ring",
         "run_queue_probe",

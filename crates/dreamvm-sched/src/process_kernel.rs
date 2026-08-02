@@ -1432,7 +1432,19 @@ impl ProcessKernel {
                             }
                             Ok(ProcessEffectOutcome::Done)
                         }
-                        HostMonitorTarget::Pid(_) => Err(ProcessEffectError::RemoteUnsupported),
+                        HostMonitorTarget::Pid(pid) => {
+                            if ack.is_none() {
+                                self.table.deliver_immediate_pid_down_reason(
+                                    &from_key,
+                                    &ref_,
+                                    &pid,
+                                    "noconnection",
+                                );
+                                Ok(ProcessEffectOutcome::Done)
+                            } else {
+                                Err(ProcessEffectError::RemoteUnsupported)
+                            }
+                        }
                     }
                 };
                 if let Some(ack) = ack {
@@ -4356,6 +4368,50 @@ mod tests {
         assert_eq!(
             link_rx.blocking_recv().expect("link ack"),
             Err(ProcessEffectError::RemoteUnsupported)
+        );
+    }
+
+    #[test]
+    fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
+        let mut kernel = ProcessKernel::new();
+        let from = kernel.table.spawn(SpawnOpts::default());
+        let from_pid = kernel.table.get(&from).expect("live source").pid.clone();
+        let remote = DreamPid::external(ErlPid::new(
+            erly_symbols::Atom::known("peer@host"),
+            42,
+            0,
+            1,
+        ));
+        let monitor_ref = kernel
+            .table
+            .identity_domain()
+            .mint_ref([2, 0, 0])
+            .expect("valid monitor ref");
+
+        kernel.apply_host_op(HostOp::Monitor {
+            from: from_pid,
+            target: HostMonitorTarget::Pid(remote.clone()),
+            ref_: monitor_ref.clone(),
+            deferred: false,
+            ack: None,
+        });
+
+        let messages = kernel.table.get(&from).unwrap().inbox.peek_all();
+        assert_eq!(messages.len(), 1, "push-only monitor must resolve locally");
+        let ReprView::Tuple(elements) = messages[0].view() else {
+            panic!("DOWN must be a tuple, got {:?}", messages[0]);
+        };
+        assert_eq!(elements.len(), 5);
+        assert!(
+            matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
+        );
+        assert_eq!(elements[1], Term::reference(monitor_ref));
+        assert!(
+            matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "process")
+        );
+        assert_eq!(elements[3], Term::pid(remote));
+        assert!(
+            matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
         );
     }
 

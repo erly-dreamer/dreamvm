@@ -676,7 +676,10 @@ pub enum HostOp {
     /// publish the table-side bookkeeping directly. Async process homes first
     /// validate with `deferred`, then publish through [`Self::CommitMonitor`]
     /// as they return the handle. A remote target routes onto the distribution
-    /// monitor path in the drain.
+    /// monitor path in the drain. If no carrier exists, an acknowledged public
+    /// process-home operation returns `RemoteUnsupported`; the push-only
+    /// substrate form has already returned `ref_`, so the drain instead sends
+    /// that process an immediate `DOWN(noconnection)`.
     Monitor {
         /// The monitoring process.
         from: Pid,

@@ -7940,8 +7940,32 @@ impl ProcessTable {
         monitor_ref: &DreamRef,
         target_pid: &Pid,
     ) {
-        let noproc = erly_symbols::Atom::from_utf8(b"noproc").expect("static atom");
-        let reason = Term::atom_indexed(AtomIndex::pack(noproc, 0, 0));
+        self.deliver_immediate_pid_down_reason(observer_pid, monitor_ref, target_pid, "noproc");
+    }
+
+    /// Deliver an immediate `{'DOWN', Ref, process, Pid, Reason}` for a pid
+    /// monitor that resolves while it is being established.
+    ///
+    /// Local absent targets use `noproc`; an external target for which an
+    /// ackless host monitor has no distribution carrier uses `noconnection`.
+    /// The message is enqueued and traced through the same path in both cases,
+    /// and a waiting observer is made runnable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reason` is longer than 255 Unicode codepoints, or if building
+    /// the DOWN message needs to intern protocol atoms after the scheduler's
+    /// atom table has reached capacity.
+    pub fn deliver_immediate_pid_down_reason(
+        &mut self,
+        observer_pid: &Pid,
+        monitor_ref: &DreamRef,
+        target_pid: &Pid,
+        reason: &str,
+    ) {
+        let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
+            .expect("immediate DOWN reason atom must parse");
+        let reason = Term::atom_indexed(AtomIndex::pack(reason, 0, 0));
         let object = Term::pid(target_pid.clone());
         let down = crate::signal_queue::down_message_with_object(
             monitor_ref,

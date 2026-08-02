@@ -135,6 +135,11 @@ OTP's file layout exactly:
   Timer access keeps OTP's asymmetric option surface: `cancel_timer/2` accepts
   `{async, Bool}` and `{info, Bool}`, while `read_timer/2` accepts only
   `{async, Bool}` and rejects `{info, Bool}` with `badarg`.
+  On an unnamed node, `monitor(process, ExternalPid)` returns its reference and
+  immediately delivers `{'DOWN', Ref, process, ExternalPid, noconnection}`.
+  This is intentionally distinct from
+  `monitor(process, {Name, RemoteNode})`, which raises `badarg` until
+  distribution is started, matching the separate guards in OTP's `bif.c`.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
   this crate does not run EPMD or distribution sockets. The native-child BIF

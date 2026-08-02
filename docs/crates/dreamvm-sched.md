@@ -532,6 +532,13 @@ infallible after validation: local or sibling target loss becomes a linked
 uses its `noconnection` handling. There is no acknowledgement after commit for
 a cancelled future to abandon.
 
+The older synchronous substrate monitor is deliberately push-only: its
+reference has already been returned when the scheduler applies `HostOp`.
+If an external pid cannot be routed because the VM has no distribution
+identity, the drain delivers an immediate `DOWN(noconnection)` for that
+reference. Acknowledged and deferred process-home APIs retain the typed
+`RemoteUnsupported` error and do not receive a synthetic mailbox message.
+
 An external-ingress quiescence marker is applied rather than merely consumed.
 At one scheduler it completes after admitted process effects have run. At more
 than one, the marker fans out across the scheduler set; every worker settles,

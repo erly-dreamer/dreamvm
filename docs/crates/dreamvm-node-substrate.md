@@ -116,6 +116,13 @@ matching commit immediately before returning its handle or success. A dropped
 acknowledgement future therefore has nothing to roll back. Link commit maps a
 target lost after validation to the normal linked `noproc` exit path.
 
+The synchronous `NodeSubstrate::monitor` implementation instead returns its
+minted reference immediately and queues an ackless `HostOp::Monitor`. When an
+external pid cannot be routed because distribution is unavailable, the
+scheduler completes that already-returned reference with an immediate
+`DOWN(noconnection)`. The acknowledged async APIs continue to report
+`RemoteUnsupported` as a typed error without synthesizing a mailbox event.
+
 `HostOp::TerminateLocal` reclaims a process slot and publishes its exit to links
 and monitors. It is different from `HostOp::Exit`, which sends an exit signal
 that a trapping process may handle. Public process homes attach an optional

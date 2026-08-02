@@ -3330,21 +3330,22 @@ fn term_to_exit_reason(reason: &Term) -> ExitReason {
 
 /// `erlang:monitor/2` -- place a monitor from the calling process on `target`.
 ///
-/// Generates a fresh `Ref`, records the monitor in both `monitors_out`
-/// (on the caller) and `monitors_in` (on the target), pushes `Signal::Monitor`
-/// into the target's signal queue, and returns the `Ref`.
+/// Generates a fresh `Ref`, records a live monitor on the caller and target,
+/// and returns the `Ref`. A dead local target resolves immediately with
+/// `noproc`. An external pid on an unnamed node is also valid and resolves
+/// immediately with `noconnection`; the remote `{Name, Node}` form retains
+/// OTP's distinct unnamed-node `badarg` behavior.
 ///
-/// Only `process` monitors are supported at v0.3 (port/node monitors deferred
-/// to v0.4+).
+/// Only `process` monitors are accepted by this BIF.
 ///
 /// Raises `badarg` if `type` is not the atom `process`, or if `target` is not
-/// a `Pid`.
+/// a pid, registered-name atom, or `{Name, Node}` tuple accepted by OTP.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `monitor_2`.
 /// `erl_proc_sig_queue.h:179` -- `ERTS_SIG_Q_OP_MONITOR (3)`.
 ///
-/// Dead target: OTP delivers an immediate DOWN with reason `noproc`.
-/// At v0.3 we deliver an immediate DOWN into the caller's mailbox.
+/// Immediate terminal results are delivered into the caller's mailbox before
+/// this function returns, preserving monitor-reference and target identity.
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -3383,8 +3384,8 @@ fn bif_monitor_2(
 /// # Errors
 ///
 /// Returns `Err` with a `badarg` [`Exception`] when the local node is not
-/// distributed (OTP's `erts_dsig_prepare` `NOT_ALIVE` arm), or when
-/// `node_idx`'s atom fails to parse as a [`NodeName`].
+/// distributed (OTP's tuple-form precheck in `bif.c`), or when `node_idx`'s
+/// atom fails to parse as a [`NodeName`].
 pub fn setup_remote_name_monitor(
     table: &mut ProcessTable,
     watcher: &Pid,
@@ -3392,13 +3393,12 @@ pub fn setup_remote_name_monitor(
     node_idx: &dreamvm_term::AtomIndex,
     mref: &Ref,
 ) -> Result<(), Exception> {
-    // Distribution must be started. OTP's `erts_monitor` -> `erts_dsig_prepare`
-    // returns `ERTS_DSIG_PREP_NOT_ALIVE` when the node is not distributed, which
-    // the BIF maps to `BIF_ERROR(..., BADARG)`. So a remote-name monitor on a
-    // non-distributed node raises `error:badarg` -- it does NOT return a ref + a
-    // synchronous `noconnection` DOWN. Without this guard a non-distributed node
-    // queued a `PendingDistMonitor` the (absent) daemon never flushes, leaking a
-    // monitor that never fires.
+    // Distribution must be started. OTP's `bif.c::monitor` applies a dedicated
+    // `!erts_is_this_node_alive()` -> badarg precheck to `{Name, RemoteNode}`.
+    // That check does not apply to an external pid, which reaches
+    // `erts_dsig_prepare` and resolves with noconnection instead. Without this
+    // tuple-form guard DREAM would queue a `PendingDistMonitor` the absent
+    // daemon never flushes.
     if !crate::lifecycle::is_alive_override() {
         table.monitor_tags.remove(mref);
         return Err(Exception::badarg_no_interner());
@@ -3613,15 +3613,18 @@ pub(crate) fn monitor_setup(
             // handled by `nodedown`. A stale remote entry causes no harm at
             // v0.5 scale; the cleanup gap is a known deferred item.
             if is_remote {
-                // Distribution must be started (same `erts_dsig_prepare`
-                // NOT_ALIVE -> BADARG gate as the `{Name, Node}` remote form):
-                // `monitor(process, RemotePid)` on a non-distributed node raises
-                // `error:badarg`. Without this a non-distributed VM that somehow
-                // holds a remote pid (e.g. via `binary_to_term`) would queue a
-                // `PendingDistMonitor` the absent daemon never flushes.
+                // Unlike `{Name, RemoteNode}`, an external pid remains a valid
+                // monitor target before distribution starts. OTP installs the
+                // origin monitor, then `erts_dsig_prepare`'s NOT_ALIVE arm
+                // resolves it immediately with `noconnection`. Do the same
+                // without leaving pending-dist or outgoing-monitor state.
+                //
+                // OTP: `bif.c::monitor` sends the external-pid form through
+                // `erts_dsig_prepare`; the tuple form has a separate unnamed-
+                // node `badarg` guard before that path.
                 if !crate::lifecycle::is_alive_override() {
-                    table.monitor_tags.remove(&mref);
-                    return Err(Exception::badarg_no_interner());
+                    deliver_immediate_down(caller, &mref, &target, "noconnection", table);
+                    return Ok(term_ref);
                 }
                 // Remote pid: queue an outbound DOP_MONITOR_P. The daemon
                 // drains the queue between BEAM batches via
@@ -10939,6 +10942,14 @@ mod tests {
     }
 
     impl CurrentVmGuard {
+        fn unnamed() -> Self {
+            let previous = crate::vm_registries::current_vm();
+            crate::vm_registries::set_current_vm(Arc::new(
+                crate::vm_registries::VmRegistries::new(),
+            ));
+            Self { previous }
+        }
+
         fn with_scheduler_counts(total: usize, online: usize) -> Self {
             assert!(online <= total);
             let previous = crate::vm_registries::current_vm();
@@ -11334,7 +11345,7 @@ mod tests {
     }
 
     // C6: a remote-name monitor on a non-distributed node is `error:badarg`
-    // (OTP's NOT_ALIVE arm) and queues NOTHING -- no leaked monitor.
+    // (OTP's tuple-form unnamed-node precheck) and queues NOTHING.
     #[test]
     fn setup_remote_name_monitor_on_a_non_distributed_node_is_badarg() {
         let mut pt = make_table();
@@ -13420,6 +13431,54 @@ mod tests {
             caller_proc.inbox.message_len(),
             1,
             "dead-target monitor must deliver immediate DOWN to caller"
+        );
+    }
+
+    /// An external pid is a valid monitor target even before distribution is
+    /// started. OTP inserts the origin monitor, observes that no distribution
+    /// carrier exists, and immediately resolves it with `noconnection`.
+    ///
+    /// This deliberately differs from `{Name, RemoteNode}`, whose unnamed-node
+    /// gate remains `badarg` in both OTP and DREAM.
+    #[test]
+    fn monitor_2_external_pid_on_unnamed_node_returns_ref_and_noconnection_down() {
+        let _guard = CurrentVmGuard::unnamed();
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = pt.spawn(SpawnOpts::default());
+        let remote = external_pid(ErlPid::new(
+            erly_symbols::Atom::known("remote@host"),
+            0,
+            0,
+            0,
+        ));
+        let result = bif_monitor_2_inner(
+            &caller,
+            Term::atom_indexed(at.intern("process").unwrap()),
+            Term::pid(remote.clone()),
+            &mut pt,
+        )
+        .expect("an external pid remains a valid monitor target on an unnamed node");
+        let ReprView::Ref(monitor_ref) = result.view() else {
+            panic!("monitor/2 must return a reference, got {result:?}");
+        };
+
+        let messages = pt.get(&caller).unwrap().inbox.peek_all();
+        assert_eq!(messages.len(), 1, "monitor must resolve immediately");
+        let ReprView::Tuple(elements) = messages[0].view() else {
+            panic!("DOWN must be a tuple, got {:?}", messages[0]);
+        };
+        assert_eq!(elements.len(), 5);
+        assert!(is_atom_named(&elements[0], "DOWN"));
+        assert_eq!(elements[1], Term::reference(monitor_ref.clone()));
+        assert!(is_atom_named(&elements[2], "process"));
+        assert_eq!(elements[3], Term::pid(remote));
+        assert!(is_atom_named(&elements[4], "noconnection"));
+        assert!(
+            pt.get(&caller)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.monitors_out.contains_key(monitor_ref)),
+            "the immediately resolved monitor must not leave outgoing bookkeeping"
         );
     }
 

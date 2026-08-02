@@ -4866,9 +4866,23 @@ impl Scheduler {
         }
         match target {
             HostMonitorTarget::Pid(target_pid) => {
-                let outcome = self.apply_process_monitor(&from, &target_pid, ref_);
-                if let Some(ack) = ack {
-                    ack.complete(outcome);
+                let outcome = self.apply_process_monitor(&from, &target_pid, ref_.clone());
+                match (ack, outcome) {
+                    (Some(ack), outcome) => ack.complete(outcome),
+                    (None, Err(ProcessEffectError::RemoteUnsupported)) => {
+                        // `DreamSubstrateTx::monitor` is intentionally
+                        // push-only: it has already returned the reference and
+                        // has no acknowledgement channel on which to surface
+                        // this scheduler-side refusal. Match monitor/2 by
+                        // resolving that reference with an immediate DOWN.
+                        self.kernel.table.deliver_immediate_pid_down_reason(
+                            &from_key,
+                            &ref_,
+                            &target_pid,
+                            "noconnection",
+                        );
+                    }
+                    (None, _) => {}
                 }
                 return;
             }
@@ -9008,6 +9022,68 @@ mod migration_locality_tests {
         assert!(scheduler.holds_scheduler_local_state(&watcher));
         scheduler.process_table_mut().take_pending_dist_demonitors();
         assert!(!scheduler.holds_scheduler_local_state(&watcher));
+    }
+
+    #[test]
+    fn unnamed_scheduler_distinguishes_acked_and_ackless_remote_monitors() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let watcher = scheduler.process_table_mut().spawn(Default::default());
+        let remote = DreamPid::external(ErlPid::new(Atom::known("peer@host"), 9, 0, 1));
+
+        let acked_ref = scheduler
+            .vm_identity_domain()
+            .mint_ref([81, 0, 0])
+            .expect("valid local ref");
+        let (ack, ack_rx) = ProcessEffectAck::channel();
+        scheduler.apply_host_op(HostOp::Monitor {
+            from: watcher.clone(),
+            target: HostMonitorTarget::Pid(remote.clone()),
+            ref_: acked_ref,
+            deferred: false,
+            ack: Some(ack),
+        });
+        assert_eq!(
+            ack_rx.blocking_recv().expect("monitor acknowledgement"),
+            Err(ProcessEffectError::RemoteUnsupported)
+        );
+        assert!(
+            scheduler
+                .process_table()
+                .get(&watcher)
+                .unwrap()
+                .inbox
+                .message_is_empty(),
+            "the typed acked API reports the error instead of synthesizing DOWN"
+        );
+
+        let ackless_ref = scheduler
+            .vm_identity_domain()
+            .mint_ref([82, 0, 0])
+            .expect("valid local ref");
+        scheduler.apply_host_op(HostOp::Monitor {
+            from: watcher.clone(),
+            target: HostMonitorTarget::Pid(remote.clone()),
+            ref_: ackless_ref.clone(),
+            deferred: false,
+            ack: None,
+        });
+        let messages = scheduler
+            .process_table()
+            .get(&watcher)
+            .unwrap()
+            .inbox
+            .peek_all();
+        assert_eq!(messages.len(), 1);
+        let ReprView::Tuple(elements) = messages[0].view() else {
+            panic!("DOWN must be a tuple, got {:?}", messages[0]);
+        };
+        assert_eq!(elements.len(), 5);
+        assert_eq!(elements[1], Term::reference(ackless_ref));
+        assert_eq!(elements[3], Term::pid(remote));
+        assert!(matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection"));
     }
 
     #[test]
