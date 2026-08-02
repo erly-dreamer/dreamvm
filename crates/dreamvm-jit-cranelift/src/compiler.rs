@@ -1135,8 +1135,8 @@ pub fn ext_caller_lowerings() -> u64 {
 
 /// Count of static BIF `CallExt` sites lowered directly in native code.
 ///
-/// The first admitted case is `erlang:++/2`, used by ordinary list append and
-/// by the `callext_bif` perf row. Diagnostic only, `Relaxed`.
+/// Admitted cases include `erlang:++/2` and the exact checked
+/// `counters:add/3` tail window. Diagnostic only, `Relaxed`.
 static STATIC_BIF_CALLEXT_LOWERINGS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -1763,12 +1763,16 @@ impl JitCompiler {
         // targets, native-record opcodes (module-agnostic constraint), a nested
         // (non-head-level) cross-module call, or a callee not co-resident in this
         // thread's cache at compile time.
-        let head_has_ext = instrs.iter().any(|i| {
+        let head_has_ext = instrs.iter().enumerate().any(|(index, i)| {
             matches!(
                 i,
                 Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
             ) && !is_static_append_call_ext(i)
                 && !is_never_returning_error_call(i)
+                && !static_counters_add_tail_window(instrs, index, self.bif_table.as_ref())
+                    .is_some_and(|window| {
+                        window.tail_label == func_ir.entry.0 && window.tail_arity == func_ir.arity
+                    })
         });
         if head_has_ext && let Some(code_load_epoch) = code_load_epoch {
             match plan_ext_caller(
@@ -4717,6 +4721,9 @@ pub fn static_artifact_key(
 fn static_external_call_rejection(
     instructions: &[Instruction],
     start: usize,
+    entry_label: u32,
+    arity: u32,
+    bif_table: &BifTable,
 ) -> Option<StaticEntryRejection> {
     instructions
         .iter()
@@ -4724,7 +4731,11 @@ fn static_external_call_rejection(
         .find_map(|(index, instruction)| match instruction {
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
                 if !is_static_append_call_ext(instruction)
-                    && !is_never_returning_error_call(instruction) =>
+                    && !is_never_returning_error_call(instruction)
+                    && !static_counters_add_tail_window(instructions, index, bif_table)
+                        .is_some_and(|window| {
+                            window.tail_label == entry_label && window.tail_arity == arity
+                        }) =>
             {
                 Some(StaticEntryRejection {
                     phase: NativeRejectionPhase::Admission,
@@ -4852,7 +4863,13 @@ impl ArtifactModulePlanner<'_> {
     fn plan_ordinary(&mut self, function: &FunctionIr) {
         let (start, end) = function_instruction_range(self.module, function);
         let instrs = &self.module.instructions[start..end];
-        if let Some(rejection) = static_external_call_rejection(instrs, start) {
+        if let Some(rejection) = static_external_call_rejection(
+            instrs,
+            start,
+            function.entry.0,
+            function.arity,
+            self.bif_table,
+        ) {
             self.reject(function.entry.0, rejection);
             return;
         }
@@ -7660,6 +7677,104 @@ fn is_static_append_call_ext(instr: &Instruction) -> bool {
         && dest.bif_ref().is_some()
         && dest.module.atom().as_str() == "erlang"
         && dest.function.atom().as_str() == "++"
+}
+
+/// True iff this call names the checked stateful BIF selected by Gate C-1.
+fn is_static_counters_add_call_ext(instr: &Instruction) -> bool {
+    let Instruction::CallExt { arity, dest } = instr else {
+        return false;
+    };
+    *arity == 3
+        && dest.arity == 3
+        && dest.bif_ref().is_some()
+        && dest.module.atom().as_str() == "counters"
+        && dest.function.atom().as_str() == "add"
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StaticCountersAddTailWindow {
+    iteration_y: usize,
+    tail_label: u32,
+    tail_arity: u32,
+}
+
+/// Match the exact compiler-produced `subsys_counters:add_loop/2` effect window.
+///
+/// `counters:add/3` is not safe in a replayable leaf: after its atomic update,
+/// any later deopt would repeat the update. This window proves the saved loop
+/// counter is the only failable post-effect operand and that the remaining path
+/// is a local tail backedge. Lowering guards that counter before the update and
+/// makes the subtraction's later type guard and result store infallible, so
+/// every post-effect op is non-deoptimizing. Other `counters:add/3` shapes
+/// retain ordinary dispatch.
+fn static_counters_add_tail_window(
+    instrs: &[Instruction],
+    idx: usize,
+    bif_table: &BifTable,
+) -> Option<StaticCountersAddTailWindow> {
+    let prefix_start = idx.checked_sub(6)?;
+    let [
+        Instruction::Allocate {
+            stack_need: 2,
+            live: 2,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::Y(0),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(1),
+        },
+        Instruction::Move {
+            src: Operand::Literal(incr),
+            dst: Register::X(2),
+        },
+        Instruction::Move {
+            src: Operand::Literal(index),
+            dst: Register::X(1),
+        },
+        Instruction::Line { .. },
+    ] = instrs.get(prefix_start..idx)?
+    else {
+        return None;
+    };
+    if incr.as_int() != Some(1)
+        || index.as_int() != Some(1)
+        || !is_static_counters_add_call_ext(instrs.get(idx)?)
+    {
+        return None;
+    }
+
+    let end = idx.checked_add(6)?;
+    let [
+        Instruction::Line { .. },
+        Instruction::GcBif2 {
+            fail,
+            live: 0,
+            bif,
+            a: Operand::Register(Register::Y(0)),
+            b: Operand::Literal(one),
+            dst: Register::X(1),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::Y(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 2 },
+        Instruction::CallOnly { arity, label },
+    ] = instrs.get(idx + 1..end)?
+    else {
+        return None;
+    };
+    (fail.0 == 0
+        && one.as_int() == Some(1)
+        && matches!(bif_table.int_fast_op(*bif), Some(IntFastOp::Sub)))
+    .then_some(StaticCountersAddTailWindow {
+        iteration_y: 0,
+        tail_label: label.0,
+        tail_arity: *arity,
+    })
 }
 
 /// True for a `call_ext` / `call_ext_only` to `erlang:error/1` or
@@ -13079,6 +13194,63 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                if let Some(window) = static_counters_add_tail_window(instrs, idx, bif_table)
+                    && window.tail_label == self_loop.label
+                    && window.tail_arity == self_loop.arity
+                {
+                    // The update is observable and cannot use whole-region replay.
+                    // Guard the saved loop counter before calling the checked BIF
+                    // seam. The post-effect subtract may repeat the same type
+                    // predicate, but this preflight proves it cannot miss; the
+                    // lower bound also proves decrement stays a fixnum. The exact
+                    // window proves the remaining move/deallocate/backedge cannot
+                    // deopt after the atomic update.
+                    let (iteration, is_fixnum) = fixnum_operand_value(
+                        builder,
+                        frame_ptr,
+                        deopt_block,
+                        &FixnumOperand::YReg(window.iteration_y),
+                        &lattice,
+                        None,
+                    );
+                    let fixnum_ok = builder.create_block();
+                    builder.ins().brif(
+                        is_fixnum.expect("a Y-register preflight has a fixnum guard"),
+                        fixnum_ok,
+                        &[],
+                        deopt_block,
+                        &[],
+                    );
+                    builder.seal_block(fixnum_ok);
+                    builder.switch_to_block(fixnum_ok);
+                    let decrement_stays_i64 =
+                        builder
+                            .ins()
+                            .icmp_imm(IntCC::SignedGreaterThan, iteration, FIXNUM_MIN);
+                    let effect_safe = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(decrement_stays_i64, effect_safe, &[], deopt_block, &[]);
+                    builder.seal_block(effect_safe);
+                    builder.switch_to_block(effect_safe);
+                    STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let ret = call_helper!(
+                        builder,
+                        helper_abi,
+                        NativeHelper::CountersAddCallExt,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        zero,
+                        zero
+                    );
+                    let cont_block = builder.create_block();
+                    builder.ins().brif(ret, deopt_block, &[], cont_block, &[]);
+                    builder.switch_to_block(cont_block);
+                    builder.seal_block(cont_block);
+                    block_terminated = false;
+                    continue;
+                }
                 // W3b: a never-returning erlang:error/1 / nif_error/1 call-out can
                 // only raise. Jump to the deopt/unwind block (no lattice flush --
                 // same convention as the fixnum-guard-miss deopt): the interpreter
@@ -13572,7 +13744,7 @@ fn region_inlinable(
     // linear scan. Used only to prove the Y-stack is empty at a self-tail backedge
     // (S3b): the region-local scratch Y is not preserved across a yield.
     let mut y_open: usize = 0;
-    for instr in slice {
+    for (index, instr) in slice.iter().enumerate() {
         if let Instruction::Call { label, .. } = instr {
             // S3d: a `native`-marked callee is reached by a native JIT->JIT call,
             // NOT inlined -- it is a separate compiled function (validated + built
@@ -13681,6 +13853,15 @@ fn region_inlinable(
             } else {
                 return Err("CallOnly");
             }
+        } else if static_counters_add_tail_window(slice, index, bif_table).is_some_and(|window| {
+            inline_stack.len() == 1
+                && window.tail_arity == inline_stack[0].1
+                && label_map.get(&window.tail_label).is_some_and(|callee| {
+                    callee.name == inline_stack[0].0 && callee.arity == inline_stack[0].1
+                })
+        }) {
+            // The exact stateful tail window preflights every post-effect exit.
+            // Its self-tail `CallOnly` is validated separately below.
         } else if is_static_append_call_ext(instr) {
             // Static `erlang:++/2` is a BIF call_ext shape, not a user-module
             // cross-module call. The emitter lowers it through the dedicated
@@ -21436,7 +21617,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_aot_projection_retains_exact_external_rejection_provenance() {
+    fn offline_aot_projection_admits_exact_counters_add_tail_window() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("subsys_counters", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
@@ -21445,22 +21626,6 @@ mod tests {
             .iter()
             .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
             .expect("subsys_counters contains add_loop/2");
-        let (start, end) = function_instruction_range(&module, function);
-        let expected_offset = module.instructions[start..end]
-            .iter()
-            .enumerate()
-            .find_map(|(index, instruction)| match instruction {
-                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
-                    if dest.module.atom().as_str() == "counters"
-                        && dest.function.atom().as_str() == "add"
-                        && dest.arity == 3 =>
-                {
-                    Some(start + index)
-                }
-                _ => None,
-            })
-            .expect("add_loop/2 calls counters:add/3");
-
         let projection = project_static_module_aot(&module, &key, &bif_table)
             .expect("counter fixture must project");
         let entry = projection
@@ -21468,22 +21633,21 @@ mod tests {
             .iter()
             .find(|entry| entry.function() == "add_loop" && entry.arity() == 2)
             .expect("projection accounts for add_loop/2");
-        let StaticSourceEntryAdmission::Rejected(rejection) = entry.admission() else {
-            panic!("add_loop/2 must remain bytecode-only");
+        let StaticSourceEntryAdmission::Admitted(identity) = entry.admission() else {
+            panic!("add_loop/2 must use exact recursive native lowering");
         };
-        assert_eq!(rejection.phase(), NativeRejectionPhase::Admission);
-        assert_eq!(rejection.reason(), NativeRejectionReason::UnsupportedOpcode);
-        assert_eq!(
-            rejection.detail(),
-            "external call to counters:add/3 is outside static artifact admission"
-        );
-        assert_eq!(
-            rejection.source(),
-            Some(NativeSourceLocation::BeamInstruction {
-                offset: expected_offset as u64,
-            })
-        );
-        assert_eq!(rejection.dependency_entry_label(), None);
+        assert_eq!(identity.entry_label(), function.entry.0);
+        assert_eq!(identity.role(), NativeFunctionRole::Entry);
+        assert!(projection.definitions().iter().any(|definition| {
+            definition.identity()
+                == NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry)
+        }));
+        let artifact = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect("counter fixture artifact emission")
+            .expect("counter fixture has admitted native definitions");
+        assert!(artifact.manifest().definitions().iter().any(|definition| {
+            definition.identity() == *identity && definition.entry_ordinal().is_some()
+        }));
     }
 
     #[test]

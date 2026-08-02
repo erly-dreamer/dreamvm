@@ -123,7 +123,7 @@ native code.
   negotiation.
 - Opaque context/frame pointers and the native entry/target contract are
   nameable without a Cranelift dependency or unsafe invocation.
-- Helper identifiers have pinned transparent representations; all 69 current
+- Helper identifiers have pinned transparent representations; all 70 current
   semantic operations have explicit discriminants and audit order, and table
   validation rejects incompatible versions, short tables, wrong ordinals or
   signatures, and null addresses before generated code can run.
