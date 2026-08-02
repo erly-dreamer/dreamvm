@@ -35,20 +35,21 @@ standing requirement throughout development.
 
 ## Configuration defaults
 
-Defaults are the full-capability, OTP-faithful experience most users want. An
-advanced user who wants a smaller or more conservative build opts out by
-recompiling with reduced features; the default never asks an ordinary user to
-opt *in* to parity or performance.
+Defaults aim at the broadly useful OTP-faithful experience while respecting
+accepted backend and packaging decisions. Capabilities that require curated C
+dependencies remain explicit until their ADRs are amended; documentation must
+not describe an intended future package as today's manifest behavior.
 
 - The shipped `dreamvm` binary enables the JIT, the arena collector, the tuned
-  allocator, and the embedded OTP/Elixir runtime by default (ADR 0024). Full OTP
-  parity (including the C-backed regex and crypto tails) follows the same rule:
-  on by default in the shipped binary, gated only by the necessary-FFI
-  adjudication (ADR 0021), with a pure-Rust lean build available through
-  `--no-default-features`.
+  allocator, and the embedded OTP/Elixir runtime by default (ADR 0024).
+- The C-backed regex and crypto tails do **not** currently follow that rule.
+  ADRs 0026 and 0027 define `c-openssl` and `c-pcre2` as additive default-off
+  features, and the stock CLI does not forward them. A future full-parity
+  distribution feature needs an explicit packaging design and any necessary
+  ADR amendment; it is not a bare default-feature edit.
 - The `dreamvm-native` embedding crate keeps a compiles-anywhere default so
-  `cargo add` succeeds without a system C toolchain; the C-backed tail is a
-  `full` opt-in and a conservative interpreter is a `safe` opt-out.
+  `cargo add` succeeds without a system C toolchain; the C-backed tails remain
+  explicit feature opt-ins and a conservative interpreter is a `safe` opt-out.
 - Advanced-customization knobs are welcome, but the default is chosen for the
   majority, not the cautious minority.
 

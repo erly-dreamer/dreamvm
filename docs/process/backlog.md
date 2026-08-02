@@ -221,13 +221,6 @@ alone.
   identity keys in flat maps, ETS, registries, and Mnesia before choosing
   collection policy; preserve representation-independent BEAM Eq/Ord/Hash,
   the one-word `Term`, boxed-payload size guard, and same-domain hot paths.
-- **Resource recovery through ordinary ETF.** Match OTP's ordinary
-  `NEWER_REFERENCE_EXT` magic-reference path with a per-VM weak association
-  owned by the Rustler resource domain and ETF runtime integration. Encoding
-  records the association without adding a strong owner. Same-VM decoding
-  recovers a still-live payload; an expired association decodes as an ordinary
-  reference; another VM must never recover it. Cover all three outcomes and
-  prove that retaining only the encoded binary does not retain the resource.
 #### Measured lanes
 
 - Reopen the bounded CRIU/Firecracker checkpoint experiment only under the
@@ -395,18 +388,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Monitoring a remote pid without a distribution identity is dropped
-  silently.** `apply_process_monitor` in `dreamvm-sched` returns
-  `RemoteUnsupported` for an external target when the VM has no distribution
-  identity, before recording anything in `monitors_out`. Every substrate
-  monitor pushes `HostOp::Monitor` with no `ack`, and `apply_host_monitor`
-  discards the outcome, so the caller sees success and the reference never
-  fires. `erlang:monitor/2` delivers an immediate `noconnection` DOWN in the
-  equivalent situation. Newly reachable from the global registry host, which
-  now monitors remote registrations as well as local ones; the distributed
-  path itself is complete (`MONITOR_P` out, `MONITOR_P_EXIT` and nodedown
-  `noconnection` in). Either surface the refusal through an ack or synthesize
-  the `noconnection` DOWN the way the unreachable-peer path already does.
 - **Ejected example builds cache a vendored erly that nothing invalidates.**
   `dreamvm build --eject` extracts `dreamvm-cli`'s embedded source zip into
   `<eject>/.dreamvm/source/{dreamvm,erly}`, and the assembled workspace
@@ -443,27 +424,6 @@ first, and then rebuild DREAM against the result.
   Ed448 signing crate exists (`ed448-goldilocks` 0.14.x is still pre-release).
   Keep SLH-DSA under its separate dependency trigger and the optional-backend
   boundary established by ADRs 0026 and 0027.
-- **TLS post-handshake control substrate (Design A).** `ssl:export_key_materials/4`
-  (RFC5705 -- RADIUS/EAP, WebRTC, token binding), `update_keys/2`, canonical
-  `prf/5`, and the staged handshake (`handshake_continue/cancel`,
-  `{handshake, hello}`) all need the live rustls `Connection` after the
-  handshake. rustls 0.23.40 exposes the right primitives
-  (`ConnectionCommon::export_keying_material`, correct for TLS1.2/1.3, and
-  `refresh_traffic_keys`); the blocker is DREAM-side. At handshake completion
-  the `tokio_rustls` stream is consumed by `tokio::io::split` and, in active
-  mode, a detached reader task owns the read half (`resource.rs:~1113`), so no
-  `&Connection`/`&mut Connection` is reachable for a control BIF. **Design A:**
-  reader-mediated control path -- the reader owns the unsplit stream and services
-  export/update/refresh requests over a channel between reads (a `select!` over
-  the control channel alongside the read, mirroring the existing shutdown-notify
-  select), preserving the non-blocking recv/send property. Refresh mutates and
-  must then drive a flush so the `KeyUpdate` reaches the wire. (Design B --
-  KeyLog + hand-rolled exporter -- was rejected: duplicates rustls, has a TLS1.2
-  `server_random` export gap, and does nothing for `update_keys`.) Staged
-  handshake rides the same substrate; `sni_fun` already pauses at ClientHello on
-  the VM (`verify_fun.rs` / `tls.rs:~2088`) as partial precedent. This is an
-  ADDRESS-on-its-own-merits parity item, not consumer-gated; see
-  `otp-parity-gaps.md`.
 - **Argon2 direct-MFA version edge.** The reference C NIF accepts any `u32`
   version and includes it in the Argon2 initial hash. RustCrypto 0.5 models
   only versions 16 and 19. DREAM is exact for those versions (the package
@@ -471,58 +431,24 @@ first, and then rebuild DREAM against the result.
   integers. Revisit when the backend can represent a raw reference version;
   do not fork or locally reimplement Argon2 solely for this uncommon direct
   NIF-stub call.
-- **`rand` max-based `uniform_real_s`/`normal_s` divergence.** After the
-  `exs1024` seeded-sequence fix, `rand:uniform_s/1,2` is byte-identical to OTP 29
-  for all 8 algorithms. But `uniform_real_s/1` and `normal_s/1,2` still diverge
-  from OTP on the MAX-based algorithms (`exs64`, `exsplus`, `exs1024`): real on
-  the rare refill branch for the 64-bit-max algos, and broad for `normal_s`.
-  Pre-existing; affects the shipped `exs64`/`exsplus`, not just `exs1024`. Distinct
-  from the (now-fixed) seeded `uniform_s` item. Repro + analysis in the project
-  memory `project_rand_maxbased_real_normal_divergence`.
-- **Run a generated release `bin/<app>` wrapper directly.** DREAM boots releases
-  natively via `dreamvm daemon --release-root <rel>` (which replaces the generated
-  `bin/<app>` shell wrapper), so the native path already works and `OTP_VERSION` is
-  now packed. The remaining surface is the *alternate* path: a user invoking the
-  generated `bin/<app> foreground|start|ping|rpc|eval` script directly, which
-  requires DREAM to impersonate OTP's `bin/` + `erts-<ver>/bin/` tool layout.
-  Mostly launcher/PATH plumbing -- the runtime capabilities already exist (DREAM is
-  a busybox-style multi-call binary via argv0 for `erl`/`erlc`/`escript`/`elixir`/
-  `iex`; `erl_call` maps to the existing native `cluster rpc`/`cluster ping`).
-  Needs a `mix release` + `rebar3 release` `bin/<app>` differential. Medium.
+- **Generated-release residual tooling.** Exact-version Mix releases built with
+  `include_erts: false` now run through their unmodified `bin/<app>` scripts when
+  DREAM's compatibility directory leads `PATH`; `start`, `start_iex`, `eval`,
+  `rpc`, `remote`, `daemon`, and `daemon_iex` are covered, and the detached forms
+  use installed `run_erl`/`to_erl` entries. Remaining work is: an overlay or
+  documented rewrite for scripts that select a bundled C ERTS; `run_erl`'s
+  foreground and explicit custom-pipe forms; full standalone `erl_call`
+  compatibility; and the real `heart` watchdog below. Keep these as separate
+  sub-lanes rather than reopening generated-script execution generally.
 - **`heart` real watchdog.** Heartbeat-monitored auto-restart supervisor: needs a
   `HEART_COMMAND` exec + heartbeat-timeout substrate and the reboot-sentinel exit
   path (partial: the exit-1 reboot sentinel already exists for systemd/Docker).
   Today `-heart` is withheld from init_args, so `heart.erl` takes its "not
   configured" path with one startup warning (accept-and-warn, no hard error).
   Substrate item.
-- **`run_erl`/`to_erl` detached-console PTY.** FIFO + PTY plumbing for the
-  detached-console path; the existing `--pipe-to` run_erl-shaped FIFO wrapper is
-  the seam to build on. Needs PTY/unsafe consideration. Substrate item.
-- **`socket:sendfile` nowait + AF_UNIX follow-on.** The blocking `socket:sendfile`
-  path landed (`prim_socket:sendfile/5`, differential-locked). Remaining: the
-  nowait/`{select,_}` async path (`prim_socket:sendfile/4`) with a partial-send
-  continuation over inet's PrimSocketRegistry select machinery; and `sendfile`
-  over a modern `socket:open(local,...)` AF_UNIX socket (which needs modern-socket
-  AF_UNIX support first -- itself unimplemented, distinct from the landed classic
-  `gen_tcp {local,Path}`).
-- **`file:sendfile/2` over a gen_tcp socket -> `#Ref` case-clause.** Incidental
-  finding from the socket:sendfile lane (not yet chased): classic `file:sendfile/2`
-  over a `gen_tcp` socket hits "no case clause matching `#Ref`" in `file.erl`'s
-  `sendfile/8` fallback. Assess whether it shares the `#Ref`-shaped-file-handle
-  root cause with the (now-fixed) `internal_get_nif_resource` path; add a
-  differential.
-- **SSL staged handshake** (`handshake_continue/2`, `handshake_cancel/1`,
-  `{handshake, hello}`). The TLS post-handshake control substrate landed
-  (`export_key_materials`/`update_keys`/`prf`), but staged handshake does NOT ride
-  it: that substrate operates on a completed, split connection, whereas staged
-  handshake must PAUSE at the ClientHello DURING the accept-time handshake, before
-  the split and before the rustls `Connection` exists. The seam is the
-  `sni_fun`/`verify_fun` accept path (`dreamvm-bif-ssl` `tls.rs:~2088`), which
-  already pauses at ClientHello on the VM -- so precedent exists, but the general
-  staged API is a separate, larger accept-path surface. Used by SNI-based cert
-  selection and mid-handshake gating.
-- **Port-monitor DOWN edge fidelity.** `erlang:monitor(port,_)` landed with exact
-  common-case DOWN behaviour. Two edges remain: (1) the DOWN `Reason` is delivered
+- **Port-monitor DOWN edge fidelity.** Common-case
+  `erlang:monitor(port,_)` DOWN behavior is exact. Two edges remain: (1) the
+  DOWN `Reason` is delivered
   as `normal` for port close + child-EOF (OTP-correct: a child's nonzero exit
   rides a separate `{Port,{exit_status,N}}` message), but an owner-process CRASH
   reason (e.g. `boom`) is not threaded to the port DOWN -- DREAM delivers `normal`
@@ -530,24 +456,15 @@ first, and then rebuild DREAM against the result.
   sitting in the PortTable's pending queue from a concurrent port death
   (demonitor-AFTER-death race) isn't scavenged from that queue; flush-before-death
   (the common case) is exact. Both are `dreamvm-port`-scoped.
-- **`close` should honor `SO_LINGER {true,0}` (send RST).** A socket set with
-  `{linger, {true, 0}}` should send a TCP RST on `close`, not a graceful FIN.
-  DREAM's classic close goes through tokio's split write-half, which sends a FIN
-  on drop and ignores the linger option -- so a DREAM-to-DREAM escript can't force
-  a client RST (which is why the `econnreset` recv-reason proof is a unit test
-  driving a raw `socket2` peer, not an escript differential). `dreamvm-bif-inet`
-  scope doc documents it. Fix: honor `SO_LINGER` at close (e.g. `std::net`/`socket2`
-  setsockopt + a hard close path) so RST-on-close is observable.
-- **Proper SCTP support (`gen_sctp` + modern-socket SCTP).** The capability shape
-  is now parity (pinned OTP reports `sctp=false` on this host; DREAM matches,
-  locked). Real SCTP behaviour needs an actual SCTP socket type + protocol
-  semantics: `socket:open(inet, seqpacket, sctp)` returns `{ok,_}` on OTP (raw
-  kernel SCTP socket) vs `{error,{invalid,{type,seqpacket}}}` on DREAM;
-  `gen_sctp:open/1` returns `eprotonosupport` on OTP vs `eafnosupport` on DREAM
-  (the error-atom alignment is a small bounded sub-piece; full `gen_sctp` is
-  larger). Not bounded; its own lane if/when SCTP becomes a target.
-- **Unix-domain DATAGRAM sockets (`gen_udp`/`socket` `{local,Path}`).** Stream
-  `gen_tcp {local,Path}` landed; the datagram half returns `eafnosupport`. It is
+- **Proper SCTP support (`gen_sctp` + modern-socket SCTP).** The pinned OTP host
+  is SCTP-enabled: capability queries are true and
+  `socket:open(inet,seqpacket,sctp)` succeeds. DREAM advertises false and rejects
+  the socket type/protocol. Implement real SCTP rather than normalizing to an
+  error observed on an older reference build; differentials must snapshot the
+  pinned installation's build-time capability.
+- **Unix-domain DATAGRAM sockets (`gen_udp`/`socket` `{local,Path}`).** Classic
+  and modern stream paths, including modern sendfile, have landed; the datagram
+  half still returns `eafnosupport`. It is
   NOT a bounded mirror of the stream case -- `udp.rs` is inet-hardcoded down to the
   recv result type (`ReceivedDatagram = (SocketAddr,...)`, the active-mode reader,
   `connected`/`local_addr`), a critical path with extensive existing differentials
@@ -579,44 +496,23 @@ first, and then rebuild DREAM against the result.
   `#[ignore]` RED spec is on main (`crates/dreamvm-cli/tests/dream_uds_datagram_diff.rs`)
   -- the dedicated lane removes `#[ignore]` and makes it green. Real use:
   syslog `/dev/log`, systemd sd_notify.
-- **Socket-option residue** (after the kernel-write gap that closed the classic
-  setopts path):
-  (a) `{deliver, port}` active-mode delivery shape -- OTP delivers `{S,{data,Data}}`,
-  DREAM only models `{tcp,S,Data}`; the fix is in `dreamvm-resources`
-  `socket_delivery.rs` (cross-crate), a real observable divergence worth closing.
-  (b) `high_watermark`/`low_watermark` busy-port send flow control -- needs a
-  busy-port backpressure model DREAM doesn't have (design-gated). (c) Modern
-  `netns` -- silent no-move; needs privileged `setns(2)` (design-gated). `buffer`
-  and `delay_send` are faithful/perf-only, not gaps.
-- **Per-socket operation queues.** OTP's esock serializes same-class ops per
-  socket (current + queue); DREAM arms readiness for all waiters so concurrent
-  same-socket readers/writers race on the nonblocking retry. Observable only under
-  concurrent same-socket ops (uncommon). Fix = per-socket per-class wait queue in
-  `PrimSocketRegistry` (arm only the head, promote next on completion/cancel) -- a
-  substrate addition, its own lane.
-- **eldap / boot-eval scheduler wedge (real escript bug).** A second synchronous
-  `gen_tcp`-backed op after a successful one WEDGES when the run queue goes fully
-  quiescent between round-trips ("driver wedged after run queue drained"), on the
-  escript/`-eval`/`-run` boot path ONLY -- `dreamvm-sched` `boot_executor`
-  `drive_until_exit` wedge-detection at a legitimate passive `gen_tcp:recv` park,
-  NOT the daemon's `Scheduler::run`. Found by the eldap VERIFY sweep (open+bind
-  fine; the 2nd op -- search/close -- wedges); same family as the known gen_tcp
-  boot-eval quiescence deadlock. eldap protocol/encode is parity. Escripts doing
-  multi-op network sequences hang. Daemon-clean is architecturally implied but not
-  HW-confirmed (needs post-boot dist/rpc infra). Highest-value remaining parity
-  bug; repro in the `verify-apps` project memory.
-- **c-backend full-parity-by-default flip (ADR-gated).** The settled defaults
-  policy (`stewardship/posture.md`) ships the `dreamvm` binary with full OTP
-  parity -- including the C-backed `re` (PCRE2) and `crypto` (OpenSSL) exotic
-  tails -- on by default. Decided but NOT yet implemented; it is ADR-gated work,
-  not a bare Cargo edit: (1) ADR 0021 necessary-FFI adjudication for the
-  `c-pcre2` + `c-openssl` default flip (the CLI manifest already flags the flip as
-  gated on it); (2) static-link libpcre2 + OpenSSL for the single-binary
-  distribution; (3) add them to the from-source build prerequisites + the preflight
-  check; (4) move the safe-Rust-backed algorithms to the native default first
-  (X448 done; Ed448 stays c-openssl until `ed448-goldilocks` stabilizes). The
-  `dreamvm-native` embedding crate keeps its compiles-anywhere default (C tail =
-  `full` opt-in). `--no-default-features` remains the lean/safe opt-out.
+- **Modern raw and seqpacket socket types.** The modern host now supports Unix
+  streams but still rejects raw and seqpacket types. Match the pinned host's
+  capability and open/error behavior; keep Unix seqpacket separate from the
+  larger SCTP protocol lane below.
+- **Socket-option residue.** Accepted sockets already inherit their listener's
+  hosted descriptor options; `{deliver,port}` is implemented for TCP and UDP;
+  and `buffer` is observably faithful. Remaining correctness gaps are classic
+  `high_watermark`/`low_watermark` busy-port flow control and modern `netns`,
+  which accepts a path without entering the namespace. `delay_send` is only a
+  batching hint and remains outside the parity verdict. The broader modern
+  option/ancillary tail is enumerated in the inet crate scope and parity register.
+- **Stock-CLI full-parity forwarding feature (design required).** ADRs 0026 and
+  0027 keep `c-openssl` and `c-pcre2` default-off. The optional suites prove the
+  C tails, but the stock CLI does not forward either feature. If a single
+  full-parity distribution mode is wanted, design an explicit forwarding
+  feature, dependency/static packaging, prerequisite checks, and embedder
+  behavior without contradicting those ADRs. This is not a settled default flip.
 - **`busy_dist_port` system_monitor arm vs `async_dist` (minor nuance).** The
   `async_dist` flag now correctly skips dist-busy SUSPENSION. OTP's `busy_dist_port`
   system_monitor event is suspension-linked on the main path (so it too skips for
@@ -721,16 +617,6 @@ flake means the isolation is incomplete.
   in one process. That difference is worth remembering generally -- a
   shared-mutable-state bug in a test binary is invisible to the nextest path
   that preflight uses.
-- Re-audit the `socket:is_supported/1` capability table against what is
-  actually implemented. `prim_socket:sendfile/5` ships
-  (`dreamvm-bif-inet/src/socket_nif.rs`, `bif_ps_sendfile_5`), but the
-  capability table reports `sendfile => false` in both the map and the
-  single-key path, and the module comment still reads "socket sendfile are not
-  hosted yet". OTP on Linux answers `true` (`prim_socket_nif.c`, `HAVE_SENDFILE`),
-  so library code that branches on the capability takes its fallback path on
-  DREAM while the BIF it is probing for exists -- a silent divergence on a valid
-  input. Check every other flag in the same table for the same staleness,
-  `local` in particular, rather than fixing `sendfile` alone.
 - Correct two scope-doc claims that describe superseded behaviour. Both were
   found while triaging an audit round and neither was filed by the auditors.
   `dreamvm-persistent-term.md` still describes the table as
@@ -868,18 +754,15 @@ trigger.
   and integer keys already match.
 - **Native maps fast paths.** Restore native higher-order map iterators only if
   the performance bar measures a need; `maps.beam` works today.
-- **OTP install layout.** Add `OTP_VERSION`, standard root layout,
-  `erts-<version>` shims, `erl_call`, `heart`, `run_erl`, and `to_erl` when
-  external release tooling requires them. Add mise/asdf integration after the
-  layout stabilizes.
 - **Native coverage counters.** Add per-line `code:get_coverage` counters if
   real tooling observes the native path. The form-patch fallback currently
   serves Mix and rebar3 cover.
 - **Rand handler closures.** Complete handler-map fun values when the BIF
   surface can mint callable funs; seeded reproducibility already works.
-- **Distributed application takeover.** Add `global:trans` serialization when
-  a three-node partition/heal rolling-upgrade workflow needs it. This belongs
-  to a future global host, not NodeSubstrate.
+- **Distributed application takeover.** Add `global:trans` serialization in a
+  global-host/coordination lane and lock it with a three-node partition/heal
+  rolling-upgrade differential. This is a major parity substrate, not
+  consumer-triggered work and not NodeSubstrate's responsibility.
 - **Native pg acceptor oracle.** Revive the formal wire oracle only if the
   deliberately unwired native `PgHostBifDispatch` returns. Working `pg.beam`
   behavior already has cross-node coverage.
@@ -889,9 +772,10 @@ trigger.
   run on this host. The non-heal two-node and fragmented-table path
   `two_node_mnesia_frag_distributes_matching_otp` are covered; see
   [`mnesia.md`](../design/mnesia.md).
-- **Common Test breadth.** Add distributed `ct_peer`/`ct_master`, hook, cover,
-  event-handler, shell/vts, and soak differentials when those workflows become
-  release requirements.
+- **Common Test distributed/event breadth.** Core and deep/discovery suites,
+  hooks, nested parallel groups, `save_config`, skip behavior, and cover are
+  differential-tested. Add `ct_peer`/`ct_master`, broader event-handler,
+  shell/vts, and soak coverage.
 - **VM flags.** Wire `+Bd`/`+Bi`/`+Bc`, `+K`, and `+M*` when a real launcher
   needs them. Break mode requires a live-PTY-tested SIGINT design.
 - **`prim_tty:wcswidth/1`.** Coordinate the binary wchar input used by OTP with
@@ -942,13 +826,14 @@ trigger.
 - **Multi-tenant primitives.** Design atom partitions, ETS quotas, reduction
   budgets, sandboxing, and audit logs only for a concrete multi-tenant target.
   Current in-process DREAM is single-tenant.
-- **SCTP.** Match the pinned OTP build's `{error,eprotonosupport}`. Implement
-  `gen_sctp` if the supported reference build gains SCTP.
+- **SCTP.** The pinned reference build has SCTP now; implement modern SCTP and
+  `gen_sctp` and keep capability tests build-aware.
 - **Adversarial bytecode.** Harden for hostile input when production accepts
   untrusted BEAM files. Accidental malformed-input resilience remains required
   now; hostile-tenant isolation needs a separate process boundary.
-- **wxErlang.** Add wx bindings only for a product consumer and a deliberate
-  runtime-integration design. Rust applications may compose another GUI.
+- **wxErlang.** Design a deliberate feature-gated runtime integration for the
+  generated `wxe` surface and its wxWidgets/display dependencies. This remains
+  large host-gated work; it is not deferred until a product consumer appears.
 
 ## North star: erly NodeSubstrate convergence
 
@@ -1206,26 +1091,11 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   fails, just later -- while sizing them near typical cost converts every
   busy afternoon into a red preflight.
 
-### Distribution seq-trace and spawn parity (from the audrey pass)
+### Distribution seq-trace and spawn parity
 
-Items left open by the cross-crate distribution chunk, each with an
-evidence-backed design note in its commit history and
-`docs/upstream-footguns.md`. Two have shipped: the reverse link-death
-exit dropping the dying process's token, and the `DOP_SPAWN_REQUEST`
-spawn-options item -- both on 2026-08-02. The options item left the part
-of itself that lives in `erly-erldist` behind, which is the codec bullet
-below rather than a survival of the original. Ordinals are avoided here
-on purpose -- an earlier revision numbered the items and the numbering
-rotted the moment one landed.
-
-**Sequencing.** The spawn-options item shipped on 2026-08-02 and its
-bullet is gone; it restructured `DistEvent::SpawnRequest`
-(`dreamvm-resources/src/dist_inbox.rs`) and `PendingDistSpawnRequest`
-(`dreamvm-process/src/table.rs`) to carry the whole option list, so the
-spawn-token item is now the plain `trace_token` field-append it was
-ordered to be, and the `badopt` reply its seq-trace path has to attach to
-now exists. The erly half of the `set_net_ticktime` item runs free in
-parallel with anything.
+The remaining items share the current `DistEvent::SpawnRequest` /
+`PendingDistSpawnRequest` option-list representation and the behavior notes in
+`docs/upstream-footguns.md`.
 
 - **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
   `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
@@ -1236,17 +1106,9 @@ parallel with anything.
   trace has a hole rather than an obvious break, so this needs a
   differential against a live peer, not a unit assertion.
 
-- **Spawn-option `badopt` is now reachable but unproven end to end.** The
-  `erly-erldist` codec gaps this entry used to describe are FIXED (erly:
-  "stop rejecting spawn Opts shapes OTP accepts"). An improper or non-list
-  `Opts`, a map-valued `{max_heap_size,_}` and a non-atom `{priority,_}` no
-  longer fail the control-message decode, and `SpawnOption::GroupLeader` --
-  an option OTP does not have -- is gone. dreamvm consumes the new
-  `SpawnOptList` and routes the improper case to `badopt` via
-  `parse_dist_spawn_opts`.
-
-  What is missing is proof. Before the pair landed, dreamvm's improper-list
-  `badopt` grammar was unreachable, so no test has ever driven a real
+- **Spawn-option `badopt` needs end-to-end proof.** DREAM consumes
+  `SpawnOptList` and routes improper input to `badopt` through
+  `parse_dist_spawn_opts`, but no test has driven a real
   improper `Opts` across the wire and seen the reply. Add one to
   `dream_dist_spawn_opts_diff.rs` (both the improper-tail and the non-list
   shapes, asserting the peer stays in `nodes()` afterwards). Until then the
@@ -1260,72 +1122,6 @@ parallel with anything.
   all. Strictly better than the old connection death, so a parity gap rather
   than a regression. Needs its own design and tests in BOTH node crates,
   which is why it was not folded into the codec commit.
-
-- **`set_net_ticktime`.** The native `net_kernel` host answers
-  `get_net_ticktime` and has no setter, and a node-side setter alone
-  would be churn -- OTP has a real transition protocol.
-  `net_kernel_host.rs` is where the state machine belongs: milliseconds
-  on the gen_server call against seconds in the API, rounding up to a
-  multiple of tick intensity, `#tick{}` against `#tick_change{}`, an aux
-  ticker for the transition window, the main ticker notified only when
-  lengthening, and `{ongoing_change_to, T}` answering both a concurrent
-  set and a plain `ticktime` query.
-
-  Every element of that description was verified against
-  `lib/kernel/src/net_kernel.erl` on 2026-08-01. What the entry omits is
-  the fact that dominates its blast radius: **the tick loop is not in
-  this repo.** `erly-erldist-tokio`'s transport holds `net_ticktime` and
-  `tick_interval` as `pub(crate)` fields stamped at connect time with no
-  setter, and `erly-erldist-blocking` has the same shape -- so this is
-  the only one of the four that needs an erly change, a separate review,
-  and a version bump before dreamvm can consume it. Start the erly half
-  first; it is on the critical path and is independent of everything
-  else here. DREAM's own builder already documents the immutability
-  ("existing connections keep the interval negotiated when they were
-  established"), and the CLI daemon hardcodes 60 while parsing but never
-  using the `[kernel, {net_ticktime, T}]` sys.config tuple -- worth
-  wiring in the same change, since the hardcode makes the feature
-  untestable from the CLI.
-
-  Note also that `crates/dreamvm-host-runtime/tests/net_kernel_roundtrip.rs`
-  currently **pins the wrong answer** (`{error, not_supported}`). Updating
-  it is part of this item's change set, not a regression it causes.
-
-### A send does not move the seq-trace token's `LastCnt`; DREAM's does
-
-Found on 2026-08-02 while building the live differential for the reverse
-link-death token, against OTP-29 source and a running peer. Adjacent to
-the parity items above but a `dreamvm-process` fix, not a distribution
-one: it affects every path that calls `update_serial_for_send`.
-
-DREAM models the token's `serial_prev` / `serial_curr` pair as belonging
-to the token, so `SeqTraceToken::update_serial_for_send`
-(`dreamvm-process/src/process.rs`) does `serial_prev = serial_curr;
-serial_curr += 1`. OTP does not keep either number on the token. Both
-live on the process -- `p->seq_trace_clock` and `p->seq_trace_lastcnt`
-(`erl_process.h:1113`) -- and `seq_trace_update_serial`
-(`erl_trace.c:920`) writes `SERIAL = ++clock` while copying `LASTCNT`
-from `p->seq_trace_lastcnt` *unchanged*. Only a receive moves lastcnt:
-`msg_instrs.tab:195-198` sets `lastcnt = arriving serial` and
-`clock = max(clock, arriving serial)`.
-
-DREAM already models the receive side correctly
-(`Process::apply_inbound_seq_trace_token` cites those exact lines), so
-the two agree on the common shape -- receive, then send. They diverge on
-**consecutive sends without an intervening receive**: OTP emits
-`(lastcnt=S, S+1)`, `(lastcnt=S, S+2)`, `(lastcnt=S, S+3)` where DREAM
-emits `(S, S+1)`, `(S+1, S+2)`, `(S+2, S+3)`. A `seq_trace` tracer
-reconstructs causality from lastcnt, so a fan-out from one process
-renders as a chain in DREAM where OTP renders a star.
-
-The shape of the fix is to move the two counters off `SeqTraceToken` and
-onto the process, which is what OTP's field placement is telling you.
-`seq_trace:set_token(serial, {Prev, Curr})` and `seq_trace:reset_trace/0`
-write the same two process fields, so they move with them. The
-reverse-link-exit differential
-(`crates/dreamvm-cli/tests/dream_seq_trace_dist_link_exit_diff.rs`)
-deliberately does not compare lastcnt, and says so in its header; extend
-it when this lands.
 
 ## Recurring maintenance and research
 
