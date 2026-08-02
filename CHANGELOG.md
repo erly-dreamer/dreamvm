@@ -98,6 +98,12 @@ rewrites and the BIF gap inventory now cover their complete registered
 surfaces. The orphaned mailbox-value-crate generator has been retired; mailbox
 and selective-receive parity remain owned by the maintained process oracle.
 
+Crypto metadata now covers every hash and cipher advertised by `supports/1`,
+including SHA-512 truncations, SHAKE, BLAKE2, legacy ciphers, SM4 modes, and the
+generic AES-CFB8 alias. Complete public metadata maps are differentially
+checked against OTP 29.0.1, and advertised-inventory completeness is also
+checked with the optional OpenSSL backend enabled.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

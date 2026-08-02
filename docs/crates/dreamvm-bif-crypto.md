@@ -53,6 +53,15 @@ Keep `supports/0,1`, the accepted option parser, and the backend implementation
 in lockstep. Advertising an algorithm that later returns `notsup` is a
 compatibility bug.
 
+Metadata follows the same authority: every hash and cipher returned by
+`supports/1` has a pinned-OTP-compatible `hash_info/1` or `cipher_info/1` map.
+This includes SHA-512 truncations, SHAKE, BLAKE2, the legacy cipher families,
+and SM4 block, stream, and AEAD modes. The default and `c-openssl` builds
+advertise the same hash and cipher sets, so the optional backend does not add
+metadata-only capabilities. A generated real-BEAM differential enumerates the
+advertised lists on each runtime and compares every sorted `{Algorithm, Map}`
+row to OTP 29.0.1.
+
 The generic `aes_ofb` length-alias is the one cipher surface here that *exceeds*
 the pinned OTP: OTP 29.0.1 provides only the keyed `aes_{128,192,256}_ofb` forms
 and rejects `aes_ofb` at its provider lookup. It is a DREAM extension gated

@@ -80,6 +80,10 @@ static RAND_MAX_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/rand_max_parity
 // and first-element-dependent mixed-list validation.
 static CRYPTO_NEGATIVE_KEY_INTEGER_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_negative_key_integer.beam");
+// Public-MFA differential oracle requiring one metadata map for every hash and
+// cipher advertised through crypto:supports/1.
+static CRYPTO_INFO_COMPLETENESS_BEAM: &[u8] =
+    include_bytes!("../fixtures/crypto_info_completeness.beam");
 // Public-MFA differential oracle for crypto.erl wrapper clauses and native
 // provider error taxonomy, including exact structured reasons and stack tops.
 static CRYPTO_WRAPPER_TAXONOMY_BEAM: &[u8] =
@@ -1854,6 +1858,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
+        "crypto_info_completeness" => CRYPTO_INFO_COMPLETENESS_BEAM,
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
         "crypto_wrapper_taxonomy" => CRYPTO_WRAPPER_TAXONOMY_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
@@ -2477,6 +2482,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",
         "cross_module_try_caller",
+        "crypto_info_completeness",
         "crypto_negative_key_integer",
         "crypto_wrapper_taxonomy",
         "ct_hooks_cth",

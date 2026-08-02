@@ -75,6 +75,10 @@
 //! in the current build return `notsup` and are omitted from
 //! `crypto:supports/0,1`, so the capability surface never advertises an
 //! algorithm it cannot execute.
+//! `crypto:hash_info/1` and `crypto:cipher_info/1` cover that same advertised
+//! hash and cipher inventory. Their fixed map shapes and values match the
+//! pinned OTP build in both the default and `c-openssl` feature shapes; the
+//! optional backend does not widen these two metadata categories.
 //!
 //! Error class, argument validation order, encoded key and record shapes, and
 //! `crypto:supports/*` output are BEAM-visible contracts preserved against the
