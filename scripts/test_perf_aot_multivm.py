@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -53,6 +56,16 @@ def payload(
 
 
 class PerfAotMultivmTest(unittest.TestCase):
+    def held_process(self, scenario: object) -> mock.Mock:
+        process = mock.Mock()
+        process.stdin = mock.Mock()
+        process.stdout = mock.Mock()
+        process.stdout.readline.return_value = json.dumps(payload(scenario)) + "\n"
+        process.pid = 123
+        process.returncode = 0
+        process.communicate.return_value = ("", "")
+        return process
+
     def test_summarize_retains_samples_and_robust_spread(self) -> None:
         summary = HARNESS.summarize([10, 11, 12, 40, 9])
 
@@ -166,24 +179,46 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertEqual(
             [(row.bundle, row.execution) for row in odd],
             [
+                ("clone", "interpreter"),
                 ("clone", "aot"),
                 ("clone", "dynamic"),
-                ("clone", "interpreter"),
+                ("factory", "interpreter"),
                 ("factory", "aot"),
                 ("factory", "dynamic"),
-                ("factory", "interpreter"),
             ],
         )
         self.assertEqual(
             [(row.bundle, row.execution) for row in even],
             [
-                ("factory", "dynamic"),
                 ("factory", "aot"),
+                ("factory", "dynamic"),
                 ("factory", "interpreter"),
-                ("clone", "dynamic"),
                 ("clone", "aot"),
+                ("clone", "dynamic"),
                 ("clone", "interpreter"),
             ],
+        )
+
+    def test_scenario_order_rotates_every_selected_dimension(self) -> None:
+        first = HARNESS.scenario_order(
+            HARNESS.EXECUTIONS, HARNESS.RUNTIMES, HARNESS.BUNDLES, (1, 8), 1
+        )
+        second = HARNESS.scenario_order(
+            HARNESS.EXECUTIONS, HARNESS.RUNTIMES, HARNESS.BUNDLES, (1, 8), 2
+        )
+
+        self.assertEqual(
+            (first[0].execution, first[0].runtime, first[0].bundle, first[0].vm_count),
+            ("interpreter", "minimal", "clone", 1),
+        )
+        self.assertEqual(
+            (
+                second[0].execution,
+                second[0].runtime,
+                second[0].bundle,
+                second[0].vm_count,
+            ),
+            ("aot", "otp", "factory", 8),
         )
 
     def test_work_root_requires_owned_target_child(self) -> None:
@@ -248,6 +283,153 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertEqual(parsed["pss_kb"], 100000)
         self.assertEqual(parsed["shared_clean_kb"], 20000)
         self.assertEqual(parsed["private_dirty_kb"], 72000)
+
+    def test_held_subject_failures_always_kill_and_reap(self) -> None:
+        scenario = HARNESS.Scenario("interpreter", "minimal", "clone", 1)
+        failures = (
+            ("boundary timeout", None, None, None),
+            ("decode", "not json\n", None, None),
+            ("procfs", None, ValueError("procfs failed"), None),
+            ("stdin write", None, None, "write"),
+            ("stdin flush", None, None, "flush"),
+            ("communicate timeout", None, None, "communicate"),
+        )
+        for name, line, procfs_error, failure_point in failures:
+            with self.subTest(name=name):
+                process = self.held_process(scenario)
+                if line is not None:
+                    process.stdout.readline.return_value = line
+                if failure_point == "write":
+                    process.stdin.write.side_effect = OSError("write failed")
+                elif failure_point == "flush":
+                    process.stdin.flush.side_effect = OSError("flush failed")
+                elif failure_point == "communicate":
+                    process.communicate.side_effect = subprocess.TimeoutExpired(
+                        ["subject"], 1.0
+                    )
+                ready = [] if name == "boundary timeout" else [process.stdout]
+                resources = (
+                    mock.Mock(side_effect=procfs_error)
+                    if procfs_error is not None
+                    else mock.Mock(return_value={})
+                )
+                with (
+                    mock.patch.object(HARNESS.subprocess, "Popen", return_value=process),
+                    mock.patch.object(HARNESS.select, "select", return_value=(ready, [], [])),
+                    mock.patch.object(HARNESS, "proc_resources", resources),
+                    self.assertRaises((OSError, subprocess.TimeoutExpired, ValueError)),
+                ):
+                    HARNESS.run_subject(
+                        {mode: pathlib.Path("/subject") for mode in HARNESS.EXECUTIONS},
+                        scenario,
+                        "warm-call",
+                        1.0,
+                        {},
+                        hold=True,
+                    )
+                process.kill.assert_called_once_with()
+                process.wait.assert_called_once_with()
+
+    def test_malformed_held_subprocess_is_not_left_alive(self) -> None:
+        scenario = HARNESS.Scenario("interpreter", "minimal", "clone", 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            pid_path = root / "pid"
+            subject = root / "subject"
+            subject.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "import time\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['DREAM_TEST_PID']).write_text(str(os.getpid()))\n"
+                "print('not json', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="ascii",
+            )
+            subject.chmod(0o755)
+            env = {**os.environ, "DREAM_TEST_PID": os.fspath(pid_path)}
+
+            with self.assertRaisesRegex(ValueError, "malformed JSON"):
+                HARNESS.run_subject(
+                    {mode: subject for mode in HARNESS.EXECUTIONS},
+                    scenario,
+                    "warm-call",
+                    5.0,
+                    env,
+                    hold=True,
+                )
+
+            pid = int(pid_path.read_text(encoding="ascii"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_generated_archive_provenance_is_exact_and_profile_scoped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            fixture = root / "rec_mutual.beam"
+            application = root / ".dreamvm/applications/aot_probe-1.0.0.zip"
+            runtime = root / ".dreamvm/runtime/otp.zip"
+            fixture.write_bytes(b"fixture")
+            application.parent.mkdir(parents=True)
+            runtime.parent.mkdir(parents=True)
+            application.write_bytes(b"application archive")
+            runtime.write_bytes(b"runtime archive")
+
+            with mock.patch.object(HARNESS, "FIXTURE", fixture):
+                provenance = HARNESS.generated_archive_provenance(root)
+
+            self.assertEqual(provenance["fixture"]["bytes"], len(b"fixture"))
+            self.assertEqual(
+                provenance["application"]["identity"],
+                {"name": "aot_probe", "version": "1.0.0"},
+            )
+            self.assertEqual(
+                provenance["application"]["archive"]["sha256"],
+                HARNESS.sha256_file(application),
+            )
+            self.assertIsNone(
+                provenance["runtime_by_profile"]["minimal"]["archive"]
+            )
+            self.assertEqual(
+                provenance["runtime_by_profile"]["otp"]["archive"]["sha256"],
+                HARNESS.sha256_file(runtime),
+            )
+
+    def test_reuse_binding_rejects_any_stale_identity(self) -> None:
+        retained = {
+            "source": {"revision": "old", "dirty": False},
+            "subjects": {"aot": {"sha256": "abc"}},
+        }
+        current = {
+            "source": {"revision": "new", "dirty": False},
+            "subjects": {"aot": {"sha256": "abc"}},
+        }
+
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            HARNESS.require_exact_binding(retained, current, "subject provenance")
+        HARNESS.require_exact_binding(current, dict(current), "subject provenance")
+
+    def test_loader_population_and_digest_mismatch_is_a_hard_gate(self) -> None:
+        diagnostics = {
+            field: {"identity": "same"} for field in HARNESS.LOADER_MATCH_FIELDS
+        }
+        rows = [
+            {
+                "match_key": "minimal/clone/vms-1",
+                "execution": execution,
+                "diagnostics": dict(diagnostics),
+            }
+            for execution in HARNESS.EXECUTIONS
+        ]
+
+        gate = HARNESS.validate_matched_loader_runs(rows, HARNESS.EXECUTIONS)
+        self.assertEqual(gate["classification"], "hard matched-scenario gate")
+        rows[1]["diagnostics"] = {
+            **diagnostics,
+            "module_population_sha256": {"identity": "different"},
+        }
+        with self.assertRaisesRegex(ValueError, "population or digest mismatch"):
+            HARNESS.validate_matched_loader_runs(rows, HARNESS.EXECUTIONS)
 
     def test_decode_rejects_non_json_subject_output(self) -> None:
         scenario = HARNESS.Scenario("interpreter", "otp", "clone", 1)

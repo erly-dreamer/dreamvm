@@ -46,12 +46,19 @@ python3 scripts/perf-aot-multivm.py \
   --vm-counts 1,2,8,20 \
   --bundle-strategies clone,factory \
   --wall-repetitions 10 \
+  --resource-repetitions 7 \
   --perf-repetitions 7 \
   --perf-phases ready,jit-trigger,warm-call \
   --report <on-disk-path>/aot-multivm.json
 ```
 
-`--reuse-generated` reuses both copied measurement executables. A custom
+`--reuse-generated` reuses both copied measurement executables only when its
+retained provenance manifest exactly matches the current revision, dirty
+state, source inputs, generated catalog and archives, compiler, target,
+profile, release CLI, and subject hashes. `--skip-cli-build` likewise requires
+a matching provenance record written by an earlier harness-owned CLI build.
+This prevents a current report from inheriting stale executable identities.
+A custom
 `--work-root` must resolve to a child of the worktree Cargo target's
 `perf-aot-multivm` directory. The harness validates that ownership before any
 recursive removal and rejects the ownership root itself, outside paths, and
@@ -63,6 +70,9 @@ One subject process starts the selected number of VMs sequentially and retains
 all of them until the terminal boundary. Every VM explicitly uses one online
 scheduler and therefore owns a dedicated scheduler OS thread and a distinct
 thread-local JIT hook. Calls visit VMs in round-robin order.
+Repeated wall and resource samples rotate execution mode, runtime profile,
+bundle strategy, and VM population order so the interpreter and any one
+population do not permanently occupy the same measurement position.
 
 The bundle strategies have exact meanings:
 
@@ -108,15 +118,26 @@ loader populations remain hard gates.
 
 The JSON report retains:
 
-- build times and exact executable inventories;
+- the committed BEAM fixture identity, generated application and OTP runtime
+  archive identities, byte sizes, and SHA-256 digests, with an explicit absent
+  runtime archive for the minimal profile;
+- the subject target triple and release profile;
+- the clean first AOT subject build and incremental fallback subject build as
+  separately labeled timings, plus exact executable inventories;
 - ordered wall samples, cumulative subject timings, medians, and median
   absolute deviations;
 - subject counter snapshots at every completed boundary;
 - `instructions:u`, `cycles:u`, and `task-clock:u` cumulative perf rows;
-- process minor and major faults, RSS, PSS, peak RSS, and shared/private clean
-  and dirty memory at the held warm boundary; and
+- repeated process minor and major faults, RSS, PSS, peak RSS, and
+  shared/private clean and dirty memory at the held warm boundary, with raw
+  samples and robust summaries; and
 - aggregated code-loader resolve, archive read, parse, lower, prepare, and
   publish diagnostics.
+
+Module populations and their digests must match across execution modes for
+every runtime, bundle, and VM-count scenario. This is a hard gate, not an
+observational comparison. OTP JIT counters remain observational and do not
+tier-certify `rec_mutual`.
 
 The perf parser rejects event runtime below 99 percent. Instruction counts
 remain useful physical-work evidence under light host activity. Wall, cycle,
