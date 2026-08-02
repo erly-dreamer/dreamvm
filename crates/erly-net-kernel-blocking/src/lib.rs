@@ -99,7 +99,7 @@ pub use error::NetKernelClientError;
 pub use erly_net_kernel::{
     Active, AllowOutcome, AllowedNodes, Deliver, DistState, InetOpt, Linger, Mode, NameDomain,
     NameType, NetKernelError, NetTicktime, NetTicktimeChange, NodenameOutcome, Packet, Pid,
-    RpcEnvelope, SendTimeout, SetoptsOutcome, StartedKind, TermDescription,
+    SendTimeout, SetoptsOutcome, StartedKind, TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

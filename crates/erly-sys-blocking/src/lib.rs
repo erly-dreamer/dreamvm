@@ -104,8 +104,8 @@ pub use error::SysClientError;
 // and `Statistics::current_time`: without it a caller cannot name a
 // field of the `StatisticsReply` this crate hands back.
 pub use erly_sys::{
-    DateTime, LogFlag, LogReply, RpcEnvelope, Statistics, StatisticsFlag, StatisticsReply,
-    SysError, SysState, SysStatus, SysTimeout, TermDescription, TraceFlag,
+    DateTime, LogFlag, LogReply, Statistics, StatisticsFlag, StatisticsReply, SysError, SysState,
+    SysStatus, SysTimeout, TermDescription, TraceFlag,
 };
 
 // Re-export upstream dist / connection types callers compose with.

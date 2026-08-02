@@ -89,7 +89,7 @@ pub use error::PersistentTermTokioClientError;
 // API-stability commitment. The codec's `encode_*` / `parse_*` functions
 // are not forwarded: driving the codec by hand means taking the
 // `erly-persistent-term` dependency deliberately.
-pub use erly_persistent_term::{PersistentTermError, PersistentTermInfo, RpcEnvelope};
+pub use erly_persistent_term::{PersistentTermError, PersistentTermInfo};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

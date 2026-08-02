@@ -136,8 +136,10 @@ The crate re-exports all typed shapes from `erly-process-info` (`Item`,
 `BinaryRef`, `DictionaryEntry`, `GarbageCollection`, `LastCall`, `LastCalls`,
 `LinkTarget`, `MaxHeapSize`, `MessageQueueData`, `Mfa`, `MfaLocation`,
 `MonitorBy`, `MonitorTarget`, `ProcessPriority`, `ProcessStatus`,
-`RpcEnvelope`, `StackFrame`, `StackFrameArity`, `Suspending`) so
-live-client callers do not need a second dep to name these types.
+`StackFrame`, `StackFrameArity`, `Suspending`) so client callers do not
+need a second dep to name these types. `RpcEnvelope` is not among them:
+it is the encoders' return type and appears in no signature of this
+crate.
 
 ### Re-exports
 

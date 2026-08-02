@@ -68,9 +68,9 @@
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
-//! The codec types ([`PersistentTermInfo`], [`RpcEnvelope`], etc.) are
-//! re-exported so you do not need a separate `erly-persistent-term`
-//! dependency for the common cases.
+//! The codec's typed shapes ([`PersistentTermInfo`],
+//! [`PersistentTermError`]) are re-exported so you do not need a separate
+//! `erly-persistent-term` dependency to name what this client hands back.
 //!
 //! ## Related crates
 //!
@@ -101,7 +101,7 @@ pub use error::PersistentTermClientError;
 // API-stability commitment. The codec's `encode_*` / `parse_*` functions
 // are not forwarded: driving the codec by hand means taking the
 // `erly-persistent-term` dependency deliberately.
-pub use erly_persistent_term::{PersistentTermError, PersistentTermInfo, RpcEnvelope};
+pub use erly_persistent_term::{PersistentTermError, PersistentTermInfo};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

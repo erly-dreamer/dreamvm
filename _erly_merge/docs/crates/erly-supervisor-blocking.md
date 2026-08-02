@@ -161,11 +161,11 @@ was given -- including the types reachable one step further in, as a
 public field or variant payload of a type the client itself hands over:
 
 - The `erly-supervisor` codec's typed shapes (including
-  `SupervisorError`, `TermDescription`, `RpcEnvelope`) per ADR 0017's
-  API-stability commitment. The codec's `encode_*` / `parse_*` functions
-  and the `sup_local` / `sup_pid` term builders are not forwarded: a
-  caller driving the codec by hand takes the `erly-supervisor`
-  dependency deliberately.
+  `SupervisorError` and `TermDescription`) per ADR 0017's API-stability
+  commitment. The codec's `encode_*` / `parse_*` functions, the
+  `sup_local` / `sup_pid` term builders and the `RpcEnvelope` those
+  encoders return are not forwarded: a caller driving the codec by hand
+  takes the `erly-supervisor` dependency deliberately.
 - `ChildStart` specifically, because `ChildSpec::new(id, start)` is
   `ChildSpec`'s only constructor: without it `start_child_typed` cannot
   be called at all by a caller holding this crate alone. Exercised by

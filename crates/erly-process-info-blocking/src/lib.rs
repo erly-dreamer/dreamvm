@@ -121,8 +121,8 @@ pub use error::ProcessInfoClientError;
 pub use erly_process_info::{
     BinaryRef, DictionaryEntry, GarbageCollection, Item, LastCall, LastCalls, LinkTarget,
     MaxHeapSize, MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo,
-    ProcessInfoError, ProcessPriority, ProcessStatus, RpcEnvelope, StackFrame, StackFrameArity,
-    Suspending, TermDescription,
+    ProcessInfoError, ProcessPriority, ProcessStatus, StackFrame, StackFrameArity, Suspending,
+    TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

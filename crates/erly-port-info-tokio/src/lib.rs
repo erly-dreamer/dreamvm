@@ -60,9 +60,7 @@ pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
 // back, so a caller does not need a second dependency to name
 // something it was given.
 pub use erly_etf::Term;
-pub use erly_port_info::{
-    Item, Locking, PortInfo, PortInfoError, PortInfoItem, RpcEnvelope, TermDescription,
-};
+pub use erly_port_info::{Item, Locking, PortInfo, PortInfoError, PortInfoItem, TermDescription};
 pub use erly_rpc::{Rpc, ZeroCreation};
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use erly_symbols::{NodeName, Port};

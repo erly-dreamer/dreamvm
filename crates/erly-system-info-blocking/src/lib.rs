@@ -116,9 +116,9 @@ pub use erly_system_info::{
     MaxHeapSizeOptions, MaxHeapSizeSettings, MemorySnapshot, MemoryType,
     MicrostateAccountingAction, MultiSchedulingBlockState, MultiSchedulingState,
     MultiSchedulingStatus, NodeFilter, NodeInfo, NodeTypeInfo, NodesInfoOptions, OsFamily, OsType,
-    OsVersion, RpcEnvelope, SchedulerWallTime, SequentialTracer, Snif, StatisticsKey,
-    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey,
-    SystemInfoValue, SystemLogger, TermDescription, TimeOffset, TimeWarpMode,
+    OsVersion, SchedulerWallTime, SequentialTracer, Snif, StatisticsKey, StatisticsValue,
+    SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoError, SystemInfoKey, SystemInfoValue,
+    SystemLogger, TermDescription, TimeOffset, TimeWarpMode,
 };
 
 // Re-export upstream dist / connection types callers compose with.

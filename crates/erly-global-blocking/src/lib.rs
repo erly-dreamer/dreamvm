@@ -68,10 +68,12 @@
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
-//! The codec surface ([`erly_global::RpcEnvelope`],
-//! [`erly_global::GlobalError`], and the `encode_*` / `parse_*`
-//! functions) is re-exported so you do not need a separate
-//! `erly-global` dependency for the common cases.
+//! The codec's typed shapes ([`GlobalError`], [`LockId`],
+//! [`LockRetries`]) are re-exported so you do not need a separate
+//! `erly-global` dependency to name what this client hands back. The
+//! `encode_*` / `parse_*` functions and [`erly_global::RpcEnvelope`] they
+//! return are not: driving the codec by hand means taking the
+//! `erly-global` dependency.
 //!
 //! ## Related crates
 //!
@@ -101,7 +103,7 @@ pub use error::GlobalClientError;
 // `LockRetries`. Per ADR 0017's API-stability commitment. The codec's
 // `encode_*` / `parse_*` functions are not forwarded: driving the codec by
 // hand means taking the `erly-global` dependency deliberately.
-pub use erly_global::{GlobalError, LockId, LockRetries, RpcEnvelope};
+pub use erly_global::{GlobalError, LockId, LockRetries};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

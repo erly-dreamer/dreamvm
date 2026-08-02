@@ -113,7 +113,7 @@ pub use error::SupervisorClientError;
 pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpec,
     ChildSpecType, ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart,
-    RestartChildOk, RpcEnvelope, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout,
+    RestartChildOk, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout,
     TermDescription,
 };
 

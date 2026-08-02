@@ -201,7 +201,7 @@ crate's root, including the types reachable one step further in, as a
 public field or variant payload of a type the client itself hands over.
 The forwarded set is not identical to the blocking sibling's: both
 forward the codec's typed shapes only, but the blocking sibling also
-forwards `SupervisorError` and `RpcEnvelope`.
+forwards `SupervisorError`.
 
 - The `erly-supervisor` codec typed shapes, including `TermDescription`,
   `ChildStart` (the argument of `ChildSpec`'s only constructor) and

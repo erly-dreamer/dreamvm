@@ -99,9 +99,7 @@ pub use error::PortInfoClientError;
 // The codec's `encode_*` / `parse_*` functions are not forwarded: driving
 // the codec by hand means taking the `erly-port-info` dependency
 // deliberately.
-pub use erly_port_info::{
-    Item, Locking, PortInfo, PortInfoError, PortInfoItem, RpcEnvelope, TermDescription,
-};
+pub use erly_port_info::{Item, Locking, PortInfo, PortInfoError, PortInfoItem, TermDescription};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

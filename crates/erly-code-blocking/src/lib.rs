@@ -109,7 +109,7 @@ pub use erly_code::{
     AddPathOutcome, AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeError, CodeMode,
     DebugInfo, DelPathOutcome, DeleteResult, DocOutcome, DocSource, EnsureModulesLoadedOutcome,
     LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, ObjectCode, PathCache,
-    PathNameOrDir, PurgeResult, ReplacePathOutcome, RpcEnvelope, SetPathOutcome, SoftPurgeResult,
+    PathNameOrDir, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
     TermDescription,
 };
 

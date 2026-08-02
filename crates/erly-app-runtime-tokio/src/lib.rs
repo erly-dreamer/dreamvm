@@ -96,7 +96,7 @@ pub use error::AppRuntimeClientError;
 pub use erly_app_runtime::{
     AppEnv, AppKeys, AppRuntimeError, AppTimeout, ApplicationEntry, ApplicationKey,
     ApplicationKeyValue, AppsArg, ErrorKey, IntegerOrInfinity, ModCallback, PidOrModule,
-    RestartType, RpcEnvelope, SetEnvOpts, StartMode, StartPhase, TermDescription,
+    RestartType, SetEnvOpts, StartMode, StartPhase, TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

@@ -103,7 +103,7 @@ pub use erly_rpc::SpawnNotNegotiated;
 // `LockRetries`. Per ADR 0017's API-stability commitment. The codec's
 // `encode_*` / `parse_*` functions are not forwarded: driving the codec by
 // hand means taking the `erly-global` dependency deliberately.
-pub use erly_global::{GlobalError, LockId, LockRetries, RpcEnvelope};
+pub use erly_global::{GlobalError, LockId, LockRetries};
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.

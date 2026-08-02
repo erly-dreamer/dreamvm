@@ -69,9 +69,11 @@
 //! - `close` - async shutdown.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
-//! The codec helpers ([`erly_pg::default_scope`] and the `encode_*` /
-//! `parse_*` functions) are re-exported so you do not need a separate
-//! `erly-pg` dependency for the common cases.
+//! The codec's typed shapes ([`PgError`], [`LeaveOutcome`]) are
+//! re-exported so you do not need a separate `erly-pg` dependency to name
+//! what this client hands back. The codec's helpers
+//! ([`erly_pg::default_scope`] and the `encode_*` / `parse_*` functions)
+//! are not: reaching for those means taking the `erly-pg` dependency.
 //!
 //! ## Related crates
 //!
@@ -110,7 +112,7 @@ pub use erly_rpc::SpawnNotNegotiated;
 // codec's `encode_*` / `parse_*` functions and the `default_scope()`
 // helper are not forwarded: reaching for them means taking the `erly-pg`
 // dependency deliberately.
-pub use erly_pg::{LeaveOutcome, PgError, RpcEnvelope, TermDescription};
+pub use erly_pg::{LeaveOutcome, PgError, TermDescription};
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.
