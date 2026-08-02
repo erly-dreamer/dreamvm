@@ -28,10 +28,19 @@ host adapters, and focused integration tests.
 
 The optional `PgHostHandle` is bound to one exact active distribution
 incarnation. Runtime assembly first activates the `VmIdentityDomain`, then
-calls `PgHostHandle::spawn_in_domain` with that same domain. The host's
-internal pids, mailboxes, monitors, and registered scope state therefore carry
-the real node name and creation rather than a guessed creation or a second
-identity authority.
+calls `PgHostHandle::spawn_in_domain` with that same domain and the scheduler
+lanes (`PgSchedulerWiring`) the host gives each scope a resident process from.
+The host's pids, monitors, and registered scope state therefore carry the real
+node name and creation rather than a guessed creation or a second identity
+authority.
+
+Each scope is a real process in that scheduler's `ProcessTable`, and each owns
+its own `DreamSubstrateTx` bound to that pid. Both halves are correctness
+requirements rather than conveniences: a monitor, a name registration, or an
+outbound send from an identity the table does not know is dropped or refused,
+and a substrate shared across scopes would stamp the first scope's pid on every
+scope's protocol traffic, collapsing two scopes into one peer identity on the
+far side.
 
 A dormant or terminal domain is rejected with a typed error. Every later host
 command atomically verifies that the domain is still in the captured

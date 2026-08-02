@@ -52,6 +52,9 @@ dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 # BifTable, the second half of `Scheduler::new`.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# SpawnOpts: the harness spawns real member processes, because a pg scope
+# monitors every member and an unknown pid is answered with an immediate noproc.
+dreamvm-process = { path = "../dreamvm-process" }
 serde = { workspace = true }
 toml = { workspace = true }
 

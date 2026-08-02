@@ -1,6 +1,6 @@
-//! The async host task: owns the erly [`Node`] + a per-scope set of [`PgHost`]
-//! registries and runs the event loop that services commands and harvests
-//! notifications.
+//! The async host task: owns a per-scope set of [`PgHost`] registries, each
+//! bound to its own resident DREAM process, and runs the event loop that
+//! services commands and inbound mail.
 //!
 //! # Why one task multiplexes many scopes
 //!
@@ -9,54 +9,73 @@
 //! OTP's `pg` module), `pg:start_link/0` registers under the default scope `pg`,
 //! and `pg:join(Scope, ...)` routes to the `data_publisher` registered under
 //! `Scope`. A group joined in scope `s1` is therefore invisible in scope `s2`.
-//! Each `erly_pg_host_tokio::PgHost` is a self-contained registry (its own
-//! `groups` / `subscriptions` / `remote` maps), so the task keeps one `PgHost`
-//! per scope in `scopes` and dispatches each scope-bearing command to the
-//! registry it names, creating the registry lazily on first use. The default
-//! scope (`default_scope`, the atom passed to
-//! [`crate::PgHostHandle::spawn_in_domain`], conventionally `pg`) is pre-created so the
-//! existing single-scope consumers (Phoenix.PubSub uses the default `pg` scope)
-//! are unchanged.
+//! Each [`PgHost`] is a self-contained registry (its own `groups` /
+//! `subscriptions` / `remote` maps), so the task keeps one scope per entry in
+//! `scopes` and dispatches each scope-bearing command to the registry it names,
+//! creating the registry lazily on first use. The default scope
+//! (`default_scope`, the atom passed to [`crate::PgHostHandle::spawn_in_domain`],
+//! conventionally `pg`) is created up front so the existing single-scope
+//! consumers (Phoenix.PubSub uses the default `pg` scope) are unchanged.
 //!
-//! # Why the host needs its own erly `Node`
+//! # Why every scope owns a real resident pid
 //!
-//! [`PgHost`] is built on `erly_node_tokio::Node`: it monitors member pids via
-//! `Node::monitor` (auto-removing a pid from its groups when it exits), it
-//! delivers `{Ref, join|leave, Group, Pids}` notifications via `Node::send`,
-//! and it sends the cross-node discover / local_data / update protocol over
-//! `Node`. The DREAM coordinator (`dreamvm-node`) wraps `dreamvm-distribution`
-//! for the *wire* transport, but the host's pg-scope membership bookkeeping
-//! needs a `Node` of its own. That `Node` is created Mode-A (`Node::new`: no
-//! listener, no EPMD) under the *DREAM node's identity* so the local DREAM
-//! pids the BIFs hand in pass `PgHost`'s `ensure_local` check
-//! (`pid.node() == node.name()`). All scopes share the one host `Node`; each
-//! `PgHost` registers under its own distinct scope name, so they coexist
-//! without collision.
+//! [`PgHost`] is not a reply-only host. It monitors every member it is asked to
+//! `join`, it is registered under its scope name, and peers address it at its
+//! own `self_pid` -- that pid rides in the `Peer` field of the outbound
+//! `discover` / `local_data` / `update` terms, so a peer's reply comes straight
+//! back to it. Each of those jobs needs a pid the scheduler's `ProcessTable`
+//! actually knows about:
+//!
+//! - `apply_host_monitor` bails on `!is_alive(from)`, so a monitor taken from a
+//!   non-resident identity is dropped and the `MonitorDown` that reaps a dead
+//!   member never fires;
+//! - `ProcessTable::register_name` answers `ProcessNotAlive` for a non-resident
+//!   pid, and the drain discards the error, so the scope name never binds;
+//! - `apply_host_send` resolves `from` through `local_pid_key`, so an outbound
+//!   protocol send from a non-resident identity is dropped;
+//! - and a peer replying to that pid addresses a process with no mailbox.
+//!
+//! [`DreamSubstrateTx::spawn_local`] mints an identity and nothing else -- no
+//! `ProcessTable` slot, no mailbox -- so `PgHost::with_substrate` is the wrong
+//! constructor here. Each scope instead spawns a real [`PgScopeProcess`] through
+//! the scheduler's [`SpawnChildRequest`] round-trip (which is what makes scope
+//! creation `async`) and builds its registry with `PgHost::with_pid` around that
+//! pid, exactly as `global_host.rs` does for `global_name_server`.
+//!
+//! # Why every scope owns its own substrate
+//!
+//! [`DreamSubstrateTx`]'s recorded self-pid is first-wins, and it supplies the
+//! `from` on every outbound [`HostOp::Send`]. One substrate shared across scopes
+//! would therefore stamp every scope's protocol traffic with the *first* scope's
+//! pid; a peer records that sender as the scope's peer pid and replies straight
+//! to it, collapsing two scopes into one peer identity on the far side. So each
+//! scope gets its own [`DreamSubstrateTx::with_self_pid`] bound to its own
+//! resident pid. Nothing in a single-scope test can catch this, which is why it
+//! is stated here rather than left to the tests.
 //!
 //! # The notification sink
 //!
-//! `PgHost` notifications go to `SendTarget::LocalPid(subscriber)`. A DREAM
-//! subscriber pid has no `AsyncMailbox` subscribed inside this Node, so a
-//! direct send would silently drop (`Node::send` no-ops on an unknown local
-//! pid). The task therefore subscribes ONE dedicated *sink* mailbox and uses
-//! the sink pid as the `PgHost` subscriber for every DREAM subscription,
-//! recording `Ref -> DREAM-subscriber-pid`. One sink + one subscriber map serve
-//! every scope: erly refs are globally unique, so a notification's `Ref` routes
-//! to its DREAM subscriber regardless of which scope produced it. Each loop turn
-//! the task drains the sink, looks up the DREAM destination by the
-//! notification's `Ref`, and emits a [`HostEvent`] over the std-mpsc the
-//! scheduler drains. This is the same "tokio task feeds a `std::sync::mpsc`"
-//! shape the active-mode socket delivery path uses
-//! (`dreamvm_resources::socket_delivery`).
+//! `PgHost` delivers notifications to `SendTarget::LocalPid(subscriber)`. The
+//! task subscribes each scope's *own resident pid* as the `PgHost` subscriber
+//! and records `Ref -> (DREAM subscriber pid, scope)`, so a notification is
+//! delivered by the scheduler into the scope process's mailbox, arrives back
+//! here as ordinary inbound mail, and is routed to its DREAM subscriber as a
+//! [`HostEvent`]. Erly refs are globally unique, so one map serves every scope.
+//!
+//! Routing notifications through the scope process rather than sending them
+//! directly to the DREAM subscriber is deliberate for now: it keeps the
+//! [`crate::PgHostEvents`] read-out bridge -- and the scheduler-side delivery
+//! that consumes it -- unchanged across the substrate move. Sending straight to
+//! the subscriber (and retiring the map) is a later step.
 //!
 //! # Loop shape
 //!
 //! ```text
 //!   select! {
-//!     cmd  = command_rx.recv()       => service the command (route to scope)
-//!     ev   = any scope mailbox.recv() => peer protocol msg / member MonitorDown
+//!     cmd = command_rx.recv()   => service the command (route to scope)
+//!     msg = inbound_rx.recv()   => a scope process's mail: notification,
+//!                                  member DOWN, or peer protocol term
 //!   }
-//!   drain the sink mailbox -> forward notifications out as HostEvents
 //! ```
 //!
 //! Mirrors OTP `pg`'s scope `gen_server` loop, which interleaves
@@ -67,77 +86,137 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender as StdSender;
 
-use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{
-    CapturedMessage, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeError,
-    NodeSubstrate,
-};
-use erly_pg_host_tokio::{PgHost, PgHostError};
+use dreamvm_etf::dream_to_etf;
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox};
+use dreamvm_process::{PendingMessage, PendingMessageTracker, SpawnOpts};
+use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term as DreamTerm};
+use erly_etf::Term as EtfTerm;
+use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
+use erly_pg_host_core::{PgHost, PgHostError};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
-use futures_util::future::select_all;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::command::{HostCommand, HostEvent, PgOutbound};
+use crate::command::{HostCommand, HostEvent};
 use crate::error::HostRuntimeError;
+use crate::handle::PgSchedulerWiring;
+
+/// The erly host error the pg registries return once bound to DREAM's substrate.
+type PgError = PgHostError<dreamvm_node_substrate::SubstrateError>;
+
+/// One scope: its erly registry, the substrate that carries the registry's
+/// effects, and the resident DREAM process both are bound to.
+struct ScopeState {
+    /// The erly registry for this scope.
+    pg: PgHost<HostMailbox>,
+    /// This scope's own substrate, bound to `pid` as its send/reply origin.
+    tx: DreamSubstrateTx,
+}
+
+/// A mailbox term delivered to one scope's resident process.
+pub(crate) struct ScopeInbound {
+    /// The scope whose process received it.
+    scope: Atom,
+    /// The term, still accounted against the receiving process.
+    message: PendingMessage<OffHeapTerm>,
+}
+
+/// The inbound bridge between every scope's resident process and the host task.
+///
+/// One channel serves all scopes; each [`PgScopeProcess`] tags its own scope
+/// onto every term it forwards. The task holds the sender too (it hands clones
+/// to scopes created later), so the receiver never observes a closed channel.
+pub(crate) struct PgInbound {
+    tx: UnboundedSender<ScopeInbound>,
+    rx: UnboundedReceiver<ScopeInbound>,
+}
+
+impl PgInbound {
+    /// Build an empty inbound bridge.
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = unbounded_channel();
+        Self { tx, rx }
+    }
+}
+
+/// The resident DREAM process backing one pg scope.
+///
+/// Its `ProcessTable` pid is the identity the scope name resolves to, the
+/// identity `PgHost` monitors members from, and the `Peer` a remote scope
+/// replies to. Its only job is to forward mail to the host task: inbound peer
+/// protocol terms (a `REG_SEND` to `{Scope, Node}`), `{'DOWN', ...}` signals
+/// from the member monitors the registry took, and the registry's own
+/// notifications, which are addressed here and routed on by `Ref`.
+pub(crate) struct PgScopeProcess {
+    scope: Atom,
+    inbound_tx: UnboundedSender<ScopeInbound>,
+    pending: PendingMessageTracker,
+}
+
+impl PgScopeProcess {
+    fn new(scope: Atom, inbound_tx: UnboundedSender<ScopeInbound>) -> Self {
+        Self {
+            scope,
+            inbound_tx,
+            pending: PendingMessageTracker::new(),
+        }
+    }
+}
+
+impl RustProcess for PgScopeProcess {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
+    /// Forward an inbound mailbox term to the host task.
+    ///
+    /// Decoding stays on the task so the scheduler does minimal work. A send
+    /// failure means the task has ended, so the message is dropped; the scope
+    /// process is about to be torn down with it.
+    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
+        let _ = self.inbound_tx.send(ScopeInbound {
+            scope: self.scope.clone(),
+            message: self.pending.track(OffHeapTerm::detach(&msg)),
+        });
+        Vec::new()
+    }
+}
 
 /// Run the host event loop to completion.
 ///
-/// Owns `node` and the per-scope `scopes` registry map (seeded with
-/// `default_scope`), drains `command_rx` (commands from the sync DREAM side),
-/// services each scope's mailbox (inbound peer protocol + member monitor
-/// downs), and forwards membership notifications out over `event_tx`.
+/// Creates the `default_scope` registry up front, drains `command_rx` (commands
+/// from the sync DREAM side), services every scope process's mail, and forwards
+/// membership notifications out over `event_tx`.
 ///
 /// Returns when the command channel closes (every sender dropped) or a
 /// [`HostCommand::Shutdown`] arrives -- the supervising DREAM process owns both
 /// triggers, so the host's lifetime is tied to that process.
 pub(crate) async fn run(
-    node: Node,
     default_scope: Atom,
-    initial_pg: PgHost,
+    wiring: PgSchedulerWiring,
     mut command_rx: UnboundedReceiver<HostCommand>,
+    inbound: PgInbound,
     event_tx: StdSender<HostEvent>,
-    outbound_tx: StdSender<PgOutbound>,
 ) {
-    // One independent registry per scope. Seeded with the default scope so the
-    // single-scope consumers find their registry already present; further
-    // scopes are created lazily on first command (`scope_mut`).
-    let mut scopes: HashMap<Atom, PgHost> = HashMap::new();
-    scopes.insert(default_scope.clone(), initial_pg);
+    let PgInbound {
+        tx: inbound_tx,
+        rx: mut inbound_rx,
+    } = inbound;
 
-    // The dedicated notification sink: one mailbox that stands in as the
-    // PgHost subscriber for every DREAM subscription across every scope. Its
-    // pid never escapes this task; the per-subscription Ref maps it back to a
-    // DREAM pid. One sink serves all scopes because erly refs are globally
-    // unique.
-    let (sink_pid, mut sink_mb) = node
-        .spawn_local(MailboxOptions {
-            policy: MailboxOverflowPolicy::Unbounded,
-            trap_exit: false,
-        })
-        .await;
-
-    // Enable outbound capture on the host's Mode-A node: the host's
-    // self-initiated discover / local_data / update sends have no peer
-    // transport here (DREAM owns the wire), so erly would drop them. Capture
-    // queues them instead; we drain the queue each turn and forward each as a
-    // PgOutbound the coordinator re-emits over DREAM's distribution. This is
-    // what closes the cross-node convergence loop (ERLY-4 / G1).
-    node.enable_outbound_capture().await;
-
-    // The host pid is fixed for the host's lifetime; cache it once so the
-    // per-send hot path does no extra work.
-    let self_pid = node_self_pid(&scopes);
-
-    // The default scope name, cached for the outbound fallback. A captured
-    // `ToName` send carries its target scope name (`to_name`) directly; a
-    // captured `ToPid` send does not, so it falls back to the default scope.
-    // See `drain_outbound` for the erly-seam note on multi-scope `ToPid`.
-    let default_scope_name = default_scope.as_str().to_owned();
+    // One independent registry per scope, each on its own resident process.
+    // Seeded with the default scope so single-scope consumers find their
+    // registry already present; further scopes are created lazily (`scope_mut`).
+    let mut scopes: HashMap<Atom, ScopeState> = HashMap::new();
+    // A failure here means the scheduler is already gone. The loop below still
+    // runs so admitted commands resolve (each answers HostGone) instead of
+    // hanging on a reply that will never come.
+    let _ = scope_mut(&mut scopes, &default_scope, &wiring, &inbound_tx).await;
 
     // Ref -> (DREAM subscriber pid, scope). Populated on MonitorScope /
     // Monitor, pruned on Demonitor or SubscriberDown, and consulted when
-    // routing a harvested notification. The scope lets owner-exit cleanup
-    // cancel the reference in the registry that created it.
+    // routing a notification back out. The scope lets owner-exit cleanup cancel
+    // the reference in the registry that created it.
     let mut subscribers: HashMap<ErlRef, (ErlPid, Atom)> = HashMap::new();
 
     loop {
@@ -147,152 +226,78 @@ pub(crate) async fn run(
                     Some(HostCommand::Shutdown) | None => break,
                     Some(cmd) => {
                         service_command(
-                            &node, &mut scopes, &sink_pid, &mut subscribers, cmd,
+                            &mut scopes, &wiring, &inbound_tx, &mut subscribers, cmd,
                         ).await;
                     }
                 }
             }
-            serviced = recv_any_mailbox(&node, &mut scopes) => {
-                // `recv_any_mailbox` awaits the first ready mailbox across every
-                // scope and services the event against that scope's PgHost.
-                // `Ok(())`: an event was serviced (or there were no scopes to
-                // await). `Err(())`: a scope's mailbox closed (its node core is
-                // gone) -- end the loop.
-                if serviced.is_err() {
-                    break;
-                }
+            msg = inbound_rx.recv() => {
+                // This task holds a sender clone, so `None` is unreachable; treat
+                // it as an end-of-life signal rather than spinning on a closed
+                // channel.
+                let Some(msg) = msg else { break };
+                service_inbound(&mut scopes, &subscribers, &event_tx, msg);
             }
         }
-
-        // Harvest any notifications the PgHosts delivered to the shared sink
-        // during this turn and forward them to the scheduler keyed by DREAM
-        // subscriber.
-        drain_sink(&mut sink_mb, &subscribers, &event_tx);
-
-        // Drain any self-initiated outbound pg sends the hosts produced this
-        // turn (discover replies, mutual discover-back, broadcast deltas) and
-        // forward them to the coordinator for re-emission over the wire.
-        drain_outbound(&node, &default_scope_name, &self_pid, &outbound_tx).await;
     }
 }
 
-/// Await the first ready mailbox across every scope registry and service the
-/// event it yields against that scope's [`PgHost`].
+/// Route one scope process's mailbox term.
 ///
-/// Returns `Ok(())` when an event was serviced (or there were no scopes to
-/// await) and `Err(())` when a scope's mailbox closed (its node core is gone --
-/// the caller ends the loop). The `recv` futures borrow each `PgHost` mutably
-/// and disjointly via `iter_mut`; once `select_all` resolves we drop them and
-/// re-borrow only the winning scope to service its event against `node`.
-async fn recv_any_mailbox(node: &Node, scopes: &mut HashMap<Atom, PgHost>) -> Result<(), ()> {
-    if scopes.is_empty() {
-        // `select_all` panics on an empty iterator; never await an empty set.
-        // Park forever so `tokio::select!` keeps polling the command arm. The
-        // default scope is always seeded, so this is a defensive guard.
-        std::future::pending::<()>().await;
-        return Ok(());
-    }
-
-    // One `(scope, recv-future)` per registry. `iter_mut` hands out disjoint
-    // `&mut PgHost`, so the borrow checker accepts the concurrent futures.
-    let recvs: Vec<_> = scopes
-        .iter_mut()
-        .map(|(scope, pg)| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                let event = pg.mailbox().recv().await;
-                (scope, event)
-            })
-        })
-        .collect();
-
-    let ((scope, event), _idx, rest) = select_all(recvs).await;
-    // The losing futures still hold `&mut PgHost` borrows from `iter_mut`; drop
-    // them before re-borrowing the winning scope from `scopes`.
-    drop(rest);
-
-    match event {
-        Ok(ev) => {
-            // Inbound peer protocol or a member/peer MonitorDown for `scope`.
-            // Errors here are protocol decode failures on a single message;
-            // log-free drop keeps the host alive (OTP's data_publisher drops
-            // unrecognised info too). The `select_all` futures (and their
-            // borrows) are dropped now, so re-borrow only the winning scope.
-            let pg = scopes.get_mut(&scope).expect("winning scope is present");
-            let _ = erly_pg_host_tokio::handle_mailbox_event(pg, node, ev).await;
-            Ok(())
-        }
-        // Mailbox closed: the node core is gone. Nothing more can arrive.
-        Err(_) => Err(()),
-    }
-}
-
-/// Drain the node's captured outbound sends (shared across every scope) and
-/// forward each as a [`PgOutbound`] for the coordinator to re-emit as a REG_SEND
-/// to the scope name on the peer.
+/// Three shapes arrive here, in the order they are tried:
 ///
-/// Every captured send -- whether erly produced a directed `Send` to the peer's
-/// scope pid (`ToPid`, the discover reply / mutual discover-back / broadcast
-/// delta) or a `RegSend` to the scope name (`ToName`, the discover-on-connect
-/// probe) -- targets the peer's pg scope process. OTP's `data_publisher`
-/// addresses all of them to `{Scope, Node}`, so DREAM re-emits uniformly as a
-/// REG_SEND to the scope name on the captured peer node (OTP's
-/// `data_publisher:do_send/2`).
+/// 1. `{'DOWN', Ref, process, Object, Reason}` -- a member (or subscriber)
+///    monitor firing. [`PgHost::handle_event`] removes the dead pid from every
+///    group it was in and notifies subscribers, which is OTP `pg`'s
+///    `handle_info({'DOWN', ...})`.
+/// 2. `{Ref, join|leave, Group, Pids}` whose `Ref` is a known subscription --
+///    one of this host's own notifications, addressed to the scope process and
+///    routed on to its DREAM subscriber.
+/// 3. anything else -- an inbound peer protocol term
+///    (`discover` / `local_data` / `update`). A non-protocol term is dropped
+///    inside the registry, as OTP's `data_publisher` drops unrecognised info.
 ///
-/// # Per-scope routing of the captured send
-///
-/// A captured `ToName` send carries its target scope name directly in `to_name`
-/// (the peer's scope process is registered under the scope name), so DREAM
-/// re-emits to that exact name -- correct for any scope.
-///
-/// A captured `ToPid` send does NOT carry the scope: `erly_node_tokio`'s
-/// [`CapturedSend`] records only `peer` + `message`, with no originating-scope
-/// tag. With a single scope (the default `pg`, the overwhelming common case --
-/// Phoenix.PubSub) every `ToPid` belongs to it, so the default scope name is
-/// correct. A multi-scope deployment that drives cross-node `ToPid` convergence
-/// sends would need `CapturedSend` to carry the originating scope -- an
-/// erly-layer change (the seam), out of this crate's scope. Until then the
-/// `ToPid` fallback is the default scope name.
-async fn drain_outbound(
-    node: &Node,
-    default_scope_name: &str,
-    self_pid: &ErlPid,
-    outbound_tx: &StdSender<PgOutbound>,
+/// A term that does not convert to ETF is dropped: it cannot be any of the
+/// three.
+fn service_inbound(
+    scopes: &mut HashMap<Atom, ScopeState>,
+    subscribers: &HashMap<ErlRef, (ErlPid, Atom)>,
+    event_tx: &StdSender<HostEvent>,
+    inbound: ScopeInbound,
 ) {
-    for captured in node.drain_captured_outbound().await {
-        let (payload, from, scope_name) = match captured.message {
-            // A directed pid send: erly has no `from` (DOP_SEND carries none),
-            // so use the host's own pid, matching the `Peer` embedded in the
-            // term and what OTP's data_publisher sends from. The capture has no
-            // scope tag, so fall back to the default scope (see fn doc).
-            CapturedMessage::ToPid { payload, .. } => {
-                (payload, self_pid.clone(), default_scope_name.to_owned())
-            }
-            // A registered-name send already carries the host pid as `from` and
-            // the target scope name as `to_name`.
-            CapturedMessage::ToName {
-                payload,
-                from,
-                to_name,
-            } => (payload, from, to_name.as_str().to_owned()),
-        };
-        // A dropped receiver means the coordinator tore the bridge down (the
-        // host is shutting down anyway), so the send failing is benign.
-        let _ = outbound_tx.send(PgOutbound {
-            peer_node: captured.peer,
-            scope_name,
-            from,
-            term: payload,
-        });
+    let ScopeInbound { scope, message } = inbound;
+    let Some(state) = scopes.get_mut(&scope) else {
+        return;
+    };
+    let term = message.into_inner();
+    let Ok(etf) = dream_to_etf(term.as_term()) else {
+        return;
+    };
+
+    if let Some(event) = decode_monitor_down(&etf) {
+        let _ = state.pg.handle_event(&mut state.tx, event);
+        return;
     }
+    if let Some(ref_) = notification_ref(&etf)
+        && let Some((subscriber, _scope)) = subscribers.get(&ref_)
+    {
+        // The receiver is dropped only if the scheduler tore the bridge down;
+        // a send failure then means the host is shutting down anyway.
+        let _ = event_tx.send(HostEvent {
+            subscriber: subscriber.clone(),
+            notification: etf,
+        });
+        return;
+    }
+    let _ = state.pg.handle_peer_message(&mut state.tx, &etf);
 }
 
 /// Service one inbound command against the host, routing it to the scope it
 /// names (creating that scope's registry on first use), replying where required.
 async fn service_command(
-    node: &Node,
-    scopes: &mut HashMap<Atom, PgHost>,
-    sink_pid: &ErlPid,
+    scopes: &mut HashMap<Atom, ScopeState>,
+    wiring: &PgSchedulerWiring,
+    inbound_tx: &UnboundedSender<ScopeInbound>,
     subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
     cmd: HostCommand,
 ) {
@@ -307,11 +312,14 @@ async fn service_command(
             // data_publisher:update over the whole add set after validating
             // locality for every pid (`pg.erl::join/3` lines 236-241,
             // `ensure_local/1` lines 657-668); join_many mirrors that.
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let result = pg
-                .join_many(&mut sub, group, pids.clone())
-                .map_err(|e| map_host_error(e, &sub, &pids));
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+                let _ = reply.send(Err(HostRuntimeError::HostGone));
+                return;
+            };
+            let result = state
+                .pg
+                .join_many(&mut state.tx, group, pids.clone())
+                .map_err(|e| map_host_error(e, &state.tx, &pids));
             let _ = reply.send(result);
         }
         HostCommand::Leave {
@@ -325,12 +333,14 @@ async fn service_command(
             // list-path `not_joined` semantics (`pg.erl::leave/3` lines
             // 259-268). Map NotJoined to Ok(false) (the BIF emits the
             // `not_joined` atom); a non-local pid stays a typed error.
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let result = match pg.leave_many(&mut sub, &group, &pids) {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+                let _ = reply.send(Err(HostRuntimeError::HostGone));
+                return;
+            };
+            let result = match state.pg.leave_many(&mut state.tx, &group, &pids) {
                 Ok(()) => Ok(true),
                 Err(PgHostError::NotJoined { .. }) => Ok(false),
-                Err(e) => Err(map_host_error(e, &sub, &pids)),
+                Err(e) => Err(map_host_error(e, &state.tx, &pids)),
             };
             let _ = reply.send(result);
         }
@@ -339,16 +349,20 @@ async fn service_command(
             subscriber,
             reply,
         } => {
-            // Subscribe the sink, not the DREAM pid: notifications land in the
-            // sink mailbox and the Ref maps them back to `subscriber`.
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope.clone(), &mut sub);
-            let result = match pg.monitor_scope(&mut sub, sink_pid.clone()) {
+            // Subscribe the scope's own resident pid, not the DREAM pid:
+            // notifications land in the scope process's mailbox and the Ref
+            // maps them back to `subscriber` (see the module doc).
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+                let _ = reply.send(Err(HostRuntimeError::HostGone));
+                return;
+            };
+            let sink = state.pg.self_pid().clone();
+            let result = match state.pg.monitor_scope(&mut state.tx, sink) {
                 Ok((ref_, snapshot)) => {
                     subscribers.insert(ref_.clone(), (subscriber, scope));
                     Ok((ref_, snapshot))
                 }
-                Err(e) => Err(map_host_error(e, &sub, &[])),
+                Err(e) => Err(map_host_error(e, &state.tx, &[])),
             };
             let _ = reply.send(result);
         }
@@ -358,21 +372,26 @@ async fn service_command(
             subscriber,
             reply,
         } => {
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope.clone(), &mut sub);
-            let result = match pg.monitor(&mut sub, group, sink_pid.clone()) {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+                let _ = reply.send(Err(HostRuntimeError::HostGone));
+                return;
+            };
+            let sink = state.pg.self_pid().clone();
+            let result = match state.pg.monitor(&mut state.tx, group, sink) {
                 Ok((ref_, members)) => {
                     subscribers.insert(ref_.clone(), (subscriber, scope));
                     Ok((ref_, members))
                 }
-                Err(e) => Err(map_host_error(e, &sub, &[])),
+                Err(e) => Err(map_host_error(e, &state.tx, &[])),
             };
             let _ = reply.send(result);
         }
         HostCommand::Demonitor { scope, ref_, reply } => {
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let removed = pg.demonitor(&mut sub, ref_.clone());
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+                let _ = reply.send(false);
+                return;
+            };
+            let removed = state.pg.demonitor(&mut state.tx, ref_.clone());
             subscribers.remove(&ref_);
             let _ = reply.send(removed);
         }
@@ -382,13 +401,10 @@ async fn service_command(
                 .filter(|(_ref, (owner, _scope))| owner == &pid)
                 .map(|(ref_, (_owner, scope))| (ref_.clone(), scope.clone()))
                 .collect();
-            if !owned.is_empty() {
-                let mut sub = node.substrate().await;
-                for (ref_, scope) in owned {
-                    subscribers.remove(&ref_);
-                    if let Some(pg) = scopes.get_mut(&scope) {
-                        let _ = pg.demonitor(&mut sub, ref_);
-                    }
+            for (ref_, scope) in owned {
+                subscribers.remove(&ref_);
+                if let Some(state) = scopes.get_mut(&scope) {
+                    let _ = state.pg.demonitor(&mut state.tx, ref_);
                 }
             }
         }
@@ -401,69 +417,70 @@ async fn service_command(
             // `ets:lookup_element(Scope, Group, 2, [])` returns `[]` for an
             // absent group (`pg.erl:371`). Create-on-read keeps the scope set
             // monotonic without diverging.
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let _ = reply.send(pg.get_members(&group));
+            let members = match scope_mut(scopes, &scope, wiring, inbound_tx).await {
+                Some(state) => state.pg.get_members(&group),
+                None => Vec::new(),
+            };
+            let _ = reply.send(members);
         }
         HostCommand::GetLocalMembers {
             scope,
             group,
             reply,
         } => {
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let _ = reply.send(pg.get_local_members(&group));
+            let members = match scope_mut(scopes, &scope, wiring, inbound_tx).await {
+                Some(state) => state.pg.get_local_members(&group),
+                None => Vec::new(),
+            };
+            let _ = reply.send(members);
         }
         HostCommand::WhichGroups { scope, reply } => {
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let _ = reply.send(pg.which_groups());
+            let groups = match scope_mut(scopes, &scope, wiring, inbound_tx).await {
+                Some(state) => state.pg.which_groups(),
+                None => Vec::new(),
+            };
+            let _ = reply.send(groups);
         }
         HostCommand::EnablePeerBroadcast { scope } => {
-            // Register the scope name on the host's own erly node and probe
-            // currently-connected peers. On the Mode-A host node the registration
-            // is local bookkeeping and the discover probes target the host node's
-            // (empty) peer set; the cross-node wire is DREAM's distribution, which
-            // delivers inbound discover/local_data/update via `PeerMessage`. This
-            // call still flips the host into peer-broadcast mode so subsequent
-            // joins/leaves are eligible for `broadcast_update` once a peer is
-            // learned via the inbound path. Errors are dropped: a failed register
-            // (e.g. a duplicate name) leaves the host local-only, which is the
-            // safe degraded mode.
+            // Flip the scope into peer-broadcast mode so subsequent joins and
+            // leaves broadcast their delta. `enable_peer_broadcast` also
+            // registers the scope name, which scope creation has already done
+            // for the same pid; the table rejects that second binding and the
+            // drain discards the error, so the existing binding stands.
             //
-            // Mode-A host node has no distribution peers at enable time; the
-            // empty initial_peers slice is correct. Future peers arrive via
-            // inbound PeerConnected commands (erly-pg-host-core/src/host.rs:368).
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let _ = pg.enable_peer_broadcast(&mut sub, &[]);
+            // The initial_peers slice is empty: the peer set is DREAM's, not the
+            // host's, and peers arrive through `PeerConnected` (which the node
+            // coordinator drives from its pool, including for peers already
+            // connected at attach time). A register failure leaves the host
+            // local-only, the safe degraded mode.
+            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await {
+                let _ = state.pg.enable_peer_broadcast(&mut state.tx, &[]);
+            }
         }
         HostCommand::PeerMessage { scope, term } => {
-            // An inbound scope message from DREAM's wire (REG_SEND -> scope name
-            // -> host process mailbox -> here). Drive it through the right
-            // scope's peer-broadcast state machine exactly as a message
-            // delivered to that scope's own mailbox would be. A non-protocol
-            // term returns Ok(false); a decode failure on one message is dropped
-            // (OTP's data_publisher drops unrecognised info), keeping the host
-            // alive.
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let _ = pg.handle_peer_message(&mut sub, &term);
+            // An inbound scope message routed here by the caller rather than
+            // through the scope process's own mailbox. Drive it through the
+            // right scope's peer-broadcast state machine exactly as a mailbox
+            // delivery would. A non-protocol term returns Ok(false); a decode
+            // failure on one message is dropped (OTP's data_publisher drops
+            // unrecognised info), keeping the host alive.
+            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await {
+                let _ = state.pg.handle_peer_message(&mut state.tx, &term);
+            }
         }
         HostCommand::TrackedPeerMessage { scope, term } => {
             let term = term.into_inner();
-            let mut sub = node.substrate().await;
-            let pg = scope_mut(scopes, scope, &mut sub);
-            let _ = pg.handle_peer_message(&mut sub, &term);
+            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await {
+                let _ = state.pg.handle_peer_message(&mut state.tx, &term);
+            }
         }
         HostCommand::MemberDown { pid } => {
-            // A local member process exited. OTP's scope gen_server monitors
-            // every member and, on its `{'DOWN', ...}`, removes the pid from
-            // every group it was in -- once per occurrence -- notifying
-            // subscribers with a `leave` and broadcasting the delta
-            // (`pg.erl::handle_info({'DOWN', ...})`). On single-node DREAM the
-            // host's own erly node never sees the exit (the member is a
-            // scheduler process), so the scheduler drives this command.
+            // A local member process exited. Each scope now monitors its members
+            // from a resident pid, so the scheduler's own `{'DOWN', ...}` reaches
+            // the registry through `service_inbound` and is the primary route.
+            // This command remains the explicit entry point for a caller that
+            // observed the exit itself, and is idempotent against that route:
+            // whichever arrives second finds nothing left to remove.
             //
             // Per-occurrence removal matters: a pid joined N times to a group
             // is listed N times in `get_members`, and OTP fires N separate
@@ -471,13 +488,13 @@ async fn service_command(
             // `PgHost::leave` removes exactly one local occurrence and emits
             // one notification, so we call it once per occurrence, which
             // reproduces that shape exactly.
-            let mut sub = node.substrate().await;
-            for pg in scopes.values_mut() {
+            for state in scopes.values_mut() {
                 // Snapshot the groups first: `leave` mutates `groups` (it may
                 // prune an emptied group), so we cannot hold a borrow into it
                 // while leaving.
-                for group in pg.which_groups() {
-                    let occurrences = pg
+                for group in state.pg.which_groups() {
+                    let occurrences = state
+                        .pg
                         .get_local_members(&group)
                         .iter()
                         .filter(|p| **p == pid)
@@ -486,26 +503,26 @@ async fn service_command(
                         // Best-effort: a concurrent leave could race a count to
                         // zero; `leave` then returns NotJoined, which is benign
                         // here (the member is already gone from that group).
-                        let _ = pg.leave(&mut sub, &group, &pid);
+                        let _ = state.pg.leave(&mut state.tx, &group, &pid);
                     }
                 }
             }
         }
         HostCommand::PeerConnected { peer_node } => {
             // Node-level: a peer coming up affects every scope's overlay, so
-            // every scope's data_publisher sends its own discover on nodeup
-            // (erly-pg-host-core/src/host.rs:693-695). Fan out to all scopes.
-            let mut sub = node.substrate().await;
-            for pg in scopes.values_mut() {
-                let _ = pg.handle_event(&mut sub, SubstrateEvent::NodeUp(peer_node.clone()));
+            // every scope's data_publisher sends its own discover on nodeup.
+            // Fan out to all scopes.
+            for state in scopes.values_mut() {
+                let _ = state
+                    .pg
+                    .handle_event(&mut state.tx, SubstrateEvent::NodeUp(peer_node.clone()));
             }
         }
         HostCommand::PeerDisconnected { peer_node } => {
             // Node-level: a peer going down drops its contribution from every
             // scope's overlay. Fan out to all scopes.
-            let mut sub = node.substrate().await;
-            for pg in scopes.values_mut() {
-                let _ = pg.handle_peer_disconnected(&mut sub, &peer_node);
+            for state in scopes.values_mut() {
+                let _ = state.pg.handle_peer_disconnected(&mut state.tx, &peer_node);
             }
         }
         // Shutdown is handled in the loop (it breaks); reaching here is a
@@ -514,106 +531,147 @@ async fn service_command(
     }
 }
 
-/// Return a mutable reference to the registry for `scope`, creating it on first
-/// use.
+/// Return the state for `scope`, creating it on first use.
 ///
-/// A new scope is a fresh independent `PgHost` on the shared host node, exactly
-/// as OTP's `pg:start_link(Scope)` spins up a new `data_publisher` registered
-/// under `Scope`. Construction needs the substrate guard
-/// (`PgHost::with_substrate` spawns the scope's own mailbox); the caller already
-/// holds it for the command being serviced, so it threads it in. A construction
-/// failure is unreachable in practice (the substrate `spawn_local` does not
-/// fail on a live node); if it ever did, we would have no registry to serve, so
-/// we surface it as a panic on the host task rather than silently corrupting the
-/// scope map -- a host-task invariant violation, fail-fast per the resilience
-/// doc (this is host infrastructure, not user-supplied bytecode).
-fn scope_mut<'a>(
-    scopes: &'a mut HashMap<Atom, PgHost>,
+/// A new scope is a fresh independent registry on a fresh resident process,
+/// exactly as OTP's `pg:start_link(Scope)` spins up a new `data_publisher`
+/// registered under `Scope`.
+///
+/// Returns `None` only when the scheduler can no longer spawn the scope's
+/// process -- the VM is stopping, or its process limit is reached. Callers
+/// answer their pending reply rather than leaving it hanging.
+async fn scope_mut<'a>(
+    scopes: &'a mut HashMap<Atom, ScopeState>,
+    scope: &Atom,
+    wiring: &PgSchedulerWiring,
+    inbound_tx: &UnboundedSender<ScopeInbound>,
+) -> Option<&'a mut ScopeState> {
+    if !scopes.contains_key(scope) {
+        let state = create_scope(scope, wiring, inbound_tx).await?;
+        scopes.insert(scope.clone(), state);
+    }
+    scopes.get_mut(scope)
+}
+
+/// Spawn a scope's resident process and build the registry and substrate bound
+/// to it.
+///
+/// Ordering is load-bearing: the pid exists in the `ProcessTable` before either
+/// the substrate or the registry names it, so the monitors the registry takes
+/// and the sends it makes have an authoritative origin from the first
+/// operation.
+async fn create_scope(
+    scope: &Atom,
+    wiring: &PgSchedulerWiring,
+    inbound_tx: &UnboundedSender<ScopeInbound>,
+) -> Option<ScopeState> {
+    let pid = spawn_scope_process(scope.clone(), wiring, inbound_tx.clone()).await?;
+
+    // This scope's own substrate. Per-scope, never shared: `send_from` stamps
+    // this pid on every outbound protocol send, and that pid is the identity a
+    // peer records for this scope (see the module doc).
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        wiring.host_op_tx.clone(),
+        wiring.pid_gen.clone(),
+        wiring.atom_table.clone(),
+        pid.clone(),
+    );
+    // `HostMailbox` is the substrate's placeholder mailbox token: DREAM's real
+    // mailbox is the scheduler-owned process table, drained through the scope
+    // process rather than through `PgHost::mailbox`.
+    let pg = PgHost::<HostMailbox>::with_pid(pid.to_erly(), HostMailbox, scope.clone());
+
+    // Bind the scope name to the resident pid so a peer's REG_SEND to
+    // `{Scope, Node}` lands in this scope's mailbox. `with_pid` deliberately
+    // registers no name (an erly caller may register through another path), so
+    // the binding is ours to make, and making it here rather than waiting for
+    // `enable_peer_broadcast` means a scope is addressable from the moment it
+    // exists. A failure means the scheduler is gone; the scope is then inert,
+    // which is the correct degraded behaviour.
+    let _ = tx.register(scope.clone(), pid.to_erly());
+
+    Some(ScopeState { pg, tx })
+}
+
+/// Spawn one scope's resident [`PgScopeProcess`] on the scheduler thread.
+///
+/// The `RustProcess` is installed as a rust host in the same factory run, so the
+/// scheduler drives its mailbox from the moment the pid exists.
+async fn spawn_scope_process(
     scope: Atom,
-    sub: &mut erly_node_tokio::NodeSubstrateGuard<'_>,
-) -> &'a mut PgHost {
-    if !scopes.contains_key(&scope) {
-        let pg = PgHost::with_substrate(sub, scope.clone())
-            .expect("host node spawn_local does not fail on a live node");
-        scopes.insert(scope.clone(), pg);
-    }
-    scopes.get_mut(&scope).expect("scope just ensured present")
+    wiring: &PgSchedulerWiring,
+    inbound_tx: UnboundedSender<ScopeInbound>,
+) -> Option<DreamPid> {
+    let (request, reply) = SpawnChildRequest::new_async(Box::new(move |sched: &mut Scheduler| {
+        let (pid, host) = spawn_rust_process(
+            PgScopeProcess::new(scope, inbound_tx),
+            SpawnOpts::default(),
+            sched.process_table_mut(),
+        )
+        .map_err(|error| Box::new(error) as ChildSpawnError)?;
+        sched.install_rust_host(Box::new(host), "pg_scope");
+        Ok(pid)
+    }));
+    wiring.spawn_child_tx.send(request).ok()?;
+    // The lease is claimed immediately: the scope process has no initialization
+    // handshake, and its lifetime is the host task's, not a supervisor's.
+    Some(reply.await.ok()?.ok()?.claim())
 }
 
-/// The host pid: every scope's `PgHost` shares the host node, and the host's
-/// `self_pid` is the node-level pid embedded as `Peer` in outbound directed
-/// sends. The default scope is always seeded, so its `self_pid` is the host pid.
-fn node_self_pid(scopes: &HashMap<Atom, PgHost>) -> ErlPid {
-    scopes
-        .values()
-        .next()
-        .expect("default scope is seeded")
-        .self_pid()
-        .clone()
-}
-
-/// Drain the sink mailbox, mapping each `{Ref, action, Group, Pids}`
-/// notification to its DREAM subscriber and forwarding it as a [`HostEvent`].
+/// Decode a `{'DOWN', Ref, process, Object, Reason}` mailbox term into the
+/// [`SubstrateEvent::MonitorDown`] the registry dispatches on.
 ///
-/// A notification whose `Ref` is not in `subscribers` (a demonitor raced the
-/// notification) is dropped -- the subscription is gone, so there is no DREAM
-/// mailbox to deliver to. Non-`Message` events on the sink (the sink is never
-/// monitored or linked) are ignored. The sink is shared across scopes; the
-/// notification's `Ref` (globally unique) routes it to the right subscriber
-/// regardless of which scope produced it.
-fn drain_sink(
-    sink_mb: &mut erly_node_tokio::AsyncMailbox,
-    subscribers: &HashMap<ErlRef, (ErlPid, Atom)>,
-    event_tx: &StdSender<HostEvent>,
-) {
-    while let Ok(Some(event)) = sink_mb.try_recv() {
-        let MailboxEvent::Message(term) = event else {
-            continue;
-        };
-        let Some(ref_) = notification_ref(&term) else {
-            continue;
-        };
-        let Some((subscriber, _scope)) = subscribers.get(&ref_) else {
-            continue;
-        };
-        // The receiver is dropped only if the scheduler tore the bridge down;
-        // a send failure then means the host is shutting down anyway.
-        let _ = event_tx.send(HostEvent {
-            subscriber: subscriber.clone(),
-            notification: term,
-        });
+/// `Ref` is the key `handle_event` looks up -- it names the member monitor the
+/// registry took at `join`, or the subscriber monitor it took at
+/// `monitor_scope`. Returns `None` for any other term, which the caller then
+/// tries as a notification or a peer protocol message.
+fn decode_monitor_down(etf: &EtfTerm) -> Option<SubstrateEvent> {
+    let EtfTerm::Tuple(els) = etf else {
+        return None;
+    };
+    if els.len() != 5 {
+        return None;
     }
+    let EtfTerm::Atom(tag) = els.first()? else {
+        return None;
+    };
+    if tag.as_str() != "DOWN" {
+        return None;
+    }
+    let EtfTerm::Reference(ref_) = &els[1] else {
+        return None;
+    };
+    Some(SubstrateEvent::MonitorDown {
+        ref_: ref_.clone(),
+        target: try_from_down_object(&els[3])?,
+        reason: els[4].clone(),
+    })
 }
 
 /// Map a `PgHostError` from a `join_many` / `leave_many` to the typed
 /// [`HostRuntimeError`] the BIF surface consumes.
 ///
 /// `PgHostError::PidNotLocal` does not carry the offending pid, but the task
-/// owns the node identity and the pid list, so it identifies the first
+/// owns the scope's substrate and the pid list, so it identifies the first
 /// non-local pid here -- exactly the element OTP's `ensure_local/1`
 /// `lists:foreach` reports as `Bad` in `error:{nolocal, Bad}`. That typed pid
-/// lets the BIF build
-/// the `{nolocal, Pid}` reason without string-matching a flattened message.
-fn map_host_error(
-    err: PgHostError<NodeError>,
-    sub: &erly_node_tokio::NodeSubstrateGuard<'_>,
-    pids: &[ErlPid],
-) -> HostRuntimeError {
+/// lets the BIF build the `{nolocal, Pid}` reason without string-matching a
+/// flattened message.
+fn map_host_error(err: PgError, tx: &DreamSubstrateTx, pids: &[ErlPid]) -> HostRuntimeError {
     match err {
         PgHostError::PidNotLocal => {
             // Identify the first non-local pid so the BIF can build the typed
             // `{nolocal, Pid}` reason (pg.erl::ensure_local/1 lines 657-668).
-            // Use the substrate's `is_local_pid` to match what PgHost checked
-            // (erly-pg-host-core/src/host.rs:783-786).
+            // Use the substrate's `is_local_pid` to match what PgHost checked.
             let bad = pids
                 .iter()
-                .find(|p| !sub.is_local_pid(p))
+                .find(|p| !tx.is_local_pid(p))
                 .cloned()
                 .or_else(|| pids.first().cloned());
             match bad {
                 Some(pid) => HostRuntimeError::PidNotLocal { pid },
                 None => HostRuntimeError::Host {
-                    reason: PgHostError::<NodeError>::PidNotLocal.to_string(),
+                    reason: PgError::PidNotLocal.to_string(),
                 },
             }
         }
@@ -629,10 +687,10 @@ fn map_host_error(
 /// OTP `pg:notify/5` always builds the notification as a 4-tuple whose
 /// first element is the subscription reference; matching on that shape lets the
 /// task route by `Ref` without re-decoding the whole tuple.
-fn notification_ref(term: &erly_etf::Term) -> Option<ErlRef> {
+fn notification_ref(term: &EtfTerm) -> Option<ErlRef> {
     match term {
-        erly_etf::Term::Tuple(elems) if elems.len() == 4 => match &elems[0] {
-            erly_etf::Term::Reference(r) => Some(r.clone()),
+        EtfTerm::Tuple(elems) if elems.len() == 4 => match &elems[0] {
+            EtfTerm::Reference(r) => Some(r.clone()),
             _ => None,
         },
         _ => None,

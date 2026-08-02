@@ -1555,6 +1555,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
+ "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
@@ -1944,8 +1945,7 @@ dependencies = [
  "erly-global-host-core",
  "erly-io-host-core",
  "erly-node-substrate",
- "erly-node-tokio",
- "erly-pg-host-tokio",
+ "erly-pg-host-core",
  "erly-supervisor-host-core",
  "erly-symbols",
  "futures-util",
@@ -3586,15 +3586,6 @@ dependencies = [
  "erly-node-substrate",
  "erly-symbols",
  "thiserror",
-]
-
-[[package]]
-name = "erly-pg-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-pg-host-core",
 ]
 
 [[package]]

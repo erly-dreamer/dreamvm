@@ -20,11 +20,11 @@ pub enum HostRuntimeError {
 
     /// The VM restarted distribution after this pg host was created.
     ///
-    /// The host owns erly mailboxes, monitor tables, and a registered scope
-    /// process whose identities all belong to the bound incarnation. Reusing
-    /// those structures under a new creation would silently make local
-    /// identities stale, so callers must shut the old host down and create a
-    /// new one.
+    /// The host owns one resident process per scope, plus the monitor tables
+    /// and registered scope names bound to those pids -- identities that all
+    /// belong to the bound incarnation. Reusing those structures under a new
+    /// creation would silently make local identities stale, so callers must
+    /// shut the old host down and create a new one.
     #[error(
         "pg host is bound to {bound_node}/{bound_creation}, but the VM identity is now \
          {current_node}/{current_creation}; recreate the pg host"
@@ -40,19 +40,13 @@ pub enum HostRuntimeError {
         current_creation: u32,
     },
 
-    /// The erly `Node` backing the host failed to build.
-    #[error("host node build failed: {reason}")]
-    NodeBuild {
-        /// The build failure detail.
-        reason: String,
-    },
-
     /// The host task has stopped: the command channel is closed or a reply
     /// oneshot was dropped before the task answered.
     ///
     /// Seen when a query is issued after the supervising process exited (which
-    /// sends `Shutdown` and lets the task drop the erly node). The pg BIFs (C7)
-    /// map this to the `pg` server-down behaviour.
+    /// sends `Shutdown` and lets the task drop every scope registry), and when
+    /// the scheduler can no longer spawn a scope's resident process. The pg
+    /// BIFs (C7) map this to the `pg` server-down behaviour.
     #[error("pg host task is gone")]
     HostGone,
 
@@ -73,7 +67,7 @@ pub enum HostRuntimeError {
 
     /// `PgHost` rejected an operation other than the locality check (e.g. a
     /// `leave` for a pid that is not a member). The string is the
-    /// `erly_pg_host_tokio::PgHostError` display.
+    /// `erly_pg_host_core::PgHostError` display.
     #[error("pg host error: {reason}")]
     Host {
         /// The underlying host-error detail.

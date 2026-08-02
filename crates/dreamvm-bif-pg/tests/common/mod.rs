@@ -2,15 +2,18 @@
 //!
 //! # Why these tests need a scheduler
 //!
-//! Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
-//! `HostOp`s and a harness with no `ProcessTable` and no `Scheduler` is
-//! survivable -- there is nothing to drain. That stops being true with the
-//! substrate move (`docs/process/backlog.md`, "Move the pg host onto
-//! `DreamSubstrateTx`"): each scope gets a real resident pid, which makes scope
-//! creation a `SpawnChildRequest` round-trip. With nothing draining that
-//! request these tests would *hang* on the reply rather than fail, and a
-//! hanging preflight is far worse than a failing one. The pump is what keeps
-//! the failure mode ordinary.
+//! The pg host drives `DreamSubstrateTx`, and every scope it serves is a real
+//! process in a real `ProcessTable`: scope creation is a `SpawnChildRequest`
+//! round-trip, member monitors and scope-name registrations are `HostOp`s, and
+//! all of it needs something on the other end. With nothing draining those
+//! these tests would *hang* on a reply rather than fail, and a hanging
+//! preflight is far worse than a failing one. The pump is what keeps the
+//! failure mode ordinary.
+//!
+//! It is also why members come from [`SchedulerPump::member`] rather than from
+//! `mint_pid`: a monitor on a pid the table has never heard of is answered with
+//! an immediate `noproc` DOWN, so a fabricated member would be reaped the
+//! instant it joined.
 //!
 //! # Why the pump owns the scheduler on its own thread
 //!
@@ -20,29 +23,36 @@
 //! `run_one`. That is the mirror image of
 //! `dreamvm-host-runtime/tests/global_name_server_roundtrip.rs`, where the
 //! async side blocks and the test thread pumps: same two-thread topology, roles
-//! swapped.
+//! swapped. The scheduler stays behind a mutex so the test thread can still
+//! spawn member processes and read the wiring off it between pump turns.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::PgSchedulerWiring;
+use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler};
-use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
+use dreamvm_term::{NodeIdentityReservation, Pid as DreamPid, VmIdentityDomain};
 use erly_symbols::NodeName;
 
 /// A real [`Scheduler`] -- and so a real `ProcessTable` -- driven by a
 /// background thread for as long as this value lives.
 ///
-/// The scheduler is owned by the pump thread: nothing in these tests reads the
-/// process table directly, and handing it back through a lock would only invite
-/// a reader that races the drain. What the tests need is the identity domain
-/// the table mints from, which is what `spawn_in_domain` is given, so the pg
-/// host and the scheduler agree on one authority.
+/// The scheduler is shared with the pump thread through a mutex: the pump takes
+/// it for each `run_one`, and the test thread takes it to spawn a member or to
+/// read the pg host's wiring off it. Both the host and the scheduler mint from
+/// the one identity domain, so every pid in the test agrees on one authority.
 pub struct SchedulerPump {
+    scheduler: Arc<Mutex<Scheduler>>,
     identity_domain: VmIdentityDomain,
+    /// Member processes keyed by the test's own small id, so `member(1)` names
+    /// the same process every time it is asked for.
+    members: Mutex<HashMap<u32, DreamPid>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -69,18 +79,20 @@ impl SchedulerPump {
             .activate_distribution(&incarnation, &mut reservation)
             .expect("activate pg test identity");
 
+        let scheduler = Arc::new(Mutex::new(scheduler));
         let stop = Arc::new(AtomicBool::new(false));
         let pump_stop = Arc::clone(&stop);
+        let pump = Arc::clone(&scheduler);
         let thread = std::thread::Builder::new()
             .name("pg-test-scheduler-pump".to_owned())
             .spawn(move || {
-                let mut scheduler = scheduler;
                 while !pump_stop.load(Ordering::Relaxed) {
+                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
                     // `Drained` is not "nothing left to do" (see `RunResult`),
                     // it is "nothing runnable right now" -- the reply we are
                     // waiting for may still be in flight on a tokio worker. So
                     // a drain only stops the spin, it never ends the pump.
-                    if matches!(scheduler.run_one(), RunResult::Drained) {
+                    if matches!(result, RunResult::Drained) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -88,7 +100,9 @@ impl SchedulerPump {
             .expect("pg test scheduler pump thread spawns");
 
         Self {
+            scheduler,
             identity_domain,
+            members: Mutex::new(HashMap::new()),
             stop,
             thread: Some(thread),
         }
@@ -97,6 +111,39 @@ impl SchedulerPump {
     /// The identity authority the pumped scheduler's process table mints from.
     pub fn identity_domain(&self) -> &VmIdentityDomain {
         &self.identity_domain
+    }
+
+    /// The scheduler lanes the pg host needs to give each scope a resident
+    /// process in this same VM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pump thread panicked while holding the scheduler mutex.
+    pub fn wiring(&self) -> PgSchedulerWiring {
+        PgSchedulerWiring::from_scheduler(&self.scheduler.lock().expect("pg test scheduler mutex"))
+    }
+
+    /// The resident process this test calls `id`, spawning it on first use.
+    ///
+    /// Stable per `id`: a test that joins `member(1)` and later asserts on
+    /// `member(1)` is naming one process, not two.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pump thread panicked while holding the scheduler mutex.
+    pub fn member(&self, id: u32) -> DreamPid {
+        let mut members = self.members.lock().expect("pg test member map mutex");
+        if let Some(pid) = members.get(&id) {
+            return pid.clone();
+        }
+        let pid = self
+            .scheduler
+            .lock()
+            .expect("pg test scheduler mutex")
+            .process_table_mut()
+            .spawn(SpawnOpts::default());
+        members.insert(id, pid.clone());
+        pid
     }
 }
 

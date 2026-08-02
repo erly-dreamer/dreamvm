@@ -59,11 +59,10 @@ use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
-use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
+use dreamvm_host_runtime::PgHostHandle;
 use dreamvm_node::DreamNode;
 use dreamvm_process::SpawnOpts;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, ReprView};
 use erly_etf::Term as EtfTerm;
@@ -168,9 +167,9 @@ impl Drop for PumpedScheduler {
 /// One TLS-dist mesh node with a pg scope attached.
 ///
 /// Mirrors `partition_heal.rs`'s `MeshNode` shape, extended with a pg host and
-/// a pumped scheduler that owns the node's process table. The host is driven by
-/// `host_drive.drive(sched.lock().process_table_mut())` each pump cycle (the
-/// same `RustProcessHost` drive the pg_cross_node_convergence test uses).
+/// a pumped scheduler that owns the node's process table. The scope's own
+/// resident process carries the scope name and its mail, and the pump drives it,
+/// so this node holds no separate host-process drive handle.
 struct MeshPgNode {
     node: DreamNode,
     sched: PumpedScheduler,
@@ -178,7 +177,6 @@ struct MeshPgNode {
     name: NodeName,
     dist_tx: DistInboxSender,
     dist_rx: DistInboxReceiver,
-    host_drive: RustProcessHost<SupervisedPgHost>,
     pg: PgHostHandle,
     runtime: tokio::runtime::Handle,
 }
@@ -228,28 +226,33 @@ impl MeshPgNode {
         let scope_atom = erl_atom(SCOPE);
         let (pg, _events, outbound) = PgHostHandle::spawn_in_domain(
             identity_domain.clone(),
-            COOKIE,
             scope_atom.clone(),
+            dreamvm_host_runtime::PgSchedulerWiring::from_scheduler(&sched.lock()),
             runtime.clone(),
         )
         .expect("pg host task spawns");
         pg.enable_peer_broadcast().expect("enable_peer_broadcast");
 
-        // Supervised host process: registered under the scope name so inbound
-        // REG_SENDs from peers route to it via `apply_events_to_table`.
-        let supervised = SupervisedPgHost::new(pg.clone());
-        let host_drive = {
-            let mut guard = sched.lock();
-            let (host_pid, host_drive) =
-                spawn_rust_process(supervised, SpawnOpts::default(), guard.process_table_mut())
-                    .expect("test process capacity");
+        // The host binds the scope name to the scope's own resident process, so
+        // inbound REG_SENDs from peers route to it via `apply_events_to_table`.
+        // Scope creation is async; wait for the binding before the mesh forms.
+        {
             let scope_idx = atoms.intern(SCOPE).expect("intern scope name");
-            guard
-                .process_table_mut()
-                .register_name(scope_idx, host_pid)
-                .expect("register scope name");
-            host_drive
-        };
+            let mut bound = false;
+            for _ in 0..500 {
+                if sched
+                    .lock()
+                    .process_table()
+                    .whereis_name(&scope_idx)
+                    .is_some()
+                {
+                    bound = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(bound, "the pg host never registered its scope name");
+        }
 
         node.attach_pg_host(pg.clone(), outbound)
             .expect("pg host shares the node's exact identity");
@@ -263,17 +266,19 @@ impl MeshPgNode {
             name,
             dist_tx,
             dist_rx,
-            host_drive,
             pg,
             runtime: runtime.clone(),
         }
     }
 
-    fn local_member(&self, id: u32) -> DreamPid {
-        self.node
-            .identity_domain()
-            .mint_pid(id, 0)
-            .expect("active mesh identity mints the pg member")
+    /// A real, resident member process. Resident rather than merely minted: the
+    /// scope monitors every member it is asked to join, and DREAM answers a
+    /// monitor on an unknown pid with an immediate `noproc` DOWN.
+    fn local_member(&self, _id: u32) -> DreamPid {
+        self.sched
+            .lock()
+            .process_table_mut()
+            .spawn(SpawnOpts::default())
     }
 
     /// Spawn a bare process (for monitor_nodes subscriber).
@@ -294,12 +299,12 @@ impl MeshPgNode {
             .unwrap_or_default()
     }
 
-    /// One drive cycle: poll wire + route events + drive the pg host process.
+    /// One drive cycle: poll wire + route events into the scope process's
+    /// mailbox. The scheduler pump drains that mailbox into the host.
     async fn pump(&mut self) {
         let _ = self.node.poll_all(&self.dist_tx).await;
         let mut sched = self.sched.lock();
         apply_events_to_table(self.dist_rx.drain(), sched.process_table_mut(), &self.atoms);
-        self.host_drive.drive(sched.process_table_mut());
     }
 
     /// Accept one inbound peer via the C8 off-tick path (same as partition_heal.rs).

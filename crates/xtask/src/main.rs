@@ -3177,7 +3177,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-config", 7),
         ("dreamvm-logging", 7),
         // Layer 8: pg host adapter. Depends downward on dreamvm-rust-process /
-        // dreamvm-sched (7) + erly-pg-host-tokio; consumed same-layer by
+        // dreamvm-sched (7) + erly-pg-host-core; consumed same-layer by
         // dreamvm-bif-pg (8). Layer 9 would force bif-pg(8) to depend upward.
         ("dreamvm-host-runtime", 8),
         // Layer 9: cross-node hot reload 2PC coordinator (v0.5 D2). A pure

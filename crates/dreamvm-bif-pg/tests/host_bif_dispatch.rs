@@ -28,7 +28,6 @@ use tokio::runtime::Runtime;
 use common::SchedulerPump;
 
 const HOST_NODE: &str = "dream@127.0.0.1";
-const COOKIE: &str = "test_cookie";
 
 fn erl_atom(name: &str) -> ErlAtom {
     ErlAtom::from_utf8(name.as_bytes()).expect("valid atom")
@@ -59,11 +58,13 @@ struct TestDispatch {
 }
 
 impl TestDispatch {
+    /// The resident process this test calls `id`.
+    ///
+    /// Resident, not merely minted: the pg scope monitors every member it is
+    /// asked to join, and DREAM answers a monitor on an unknown pid with an
+    /// immediate `noproc` DOWN. See `common::SchedulerPump`.
     fn local_pid(&self, id: u32) -> DreamPid {
-        self.vm
-            .identity_domain()
-            .mint_pid(id, 0)
-            .expect("active pg test identity domain")
+        self.vm.member(id)
     }
 
     fn local_pid_term(&self, id: u32) -> Term {
@@ -123,8 +124,8 @@ fn mk_dispatch(rt: &Runtime) -> (TestDispatch, PgHostHandle, Arc<AtomTable>) {
     let vm = SchedulerPump::start(HOST_NODE);
     let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
         vm.identity_domain().clone(),
-        COOKIE,
         erl_atom("pg"),
+        vm.wiring(),
         rt.handle().clone(),
     )
     .expect("host task spawns");

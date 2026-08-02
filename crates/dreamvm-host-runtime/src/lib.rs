@@ -275,7 +275,9 @@ pub use supervisor_spec::{
 #[cfg(feature = "beam")]
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost, install_global_host};
 #[cfg(feature = "beam")]
-pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
+pub use handle::{
+    PgHostEvents, PgHostHandle, PgOutboundEvents, PgSchedulerWiring, SupervisedPgHost,
+};
 #[cfg(feature = "beam")]
 pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
 // The net_kernel host. Node event sentinels live in dreamvm-node-substrate so

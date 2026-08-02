@@ -47,10 +47,9 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::apply_events_to_table;
-use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
+use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
 use dreamvm_node::DreamNode;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
@@ -148,14 +147,13 @@ impl Drop for PumpedScheduler {
 }
 
 /// Everything a DREAM node needs to participate in the pg overlay: the
-/// coordinator, its pumped scheduler (which owns the shared process table), the
-/// supervising host process (driven each cycle so inbound REG_SENDs are fed
-/// into the host), and the host handle (for `join` / `get_members`).
+/// coordinator, its pumped scheduler (which owns the shared process table and
+/// drives each scope's resident process), and the host handle (for `join` /
+/// `get_members`).
 struct PgNode {
     node: DreamNode,
     sched: PumpedScheduler,
     atom_table: Arc<AtomTable>,
-    host_drive: RustProcessHost<SupervisedPgHost>,
     handle: PgHostHandle,
     runtime: tokio::runtime::Handle,
     // Shared inbox sender/receiver for chunk-3b inbox-based routing.
@@ -164,9 +162,10 @@ struct PgNode {
 }
 
 impl PgNode {
-    /// One cluster service cycle: drive the wire (route inbound REG_SENDs into
-    /// the host process mailbox + flush the host's outbound sends) then drive
-    /// the host process (feed routed terms into `handle_peer_message`).
+    /// One cluster service cycle: drive the wire and route inbound REG_SENDs
+    /// into the scope process's mailbox. The scheduler pump then drains that
+    /// mailbox into `handle_peer_message`, and the host's own outbound sends
+    /// ride the scheduler's distribution queue.
     async fn pump(&mut self) {
         let _ = self
             .node
@@ -179,7 +178,6 @@ impl PgNode {
             sched.process_table_mut(),
             &self.atom_table,
         );
-        self.host_drive.drive(sched.process_table_mut());
     }
 
     fn members(&self) -> Vec<ErlPid> {
@@ -188,11 +186,14 @@ impl PgNode {
             .expect("get_members")
     }
 
-    fn local_member(&self, id: u32) -> DreamPid {
-        self.node
-            .identity_domain()
-            .mint_pid(id, 0)
-            .expect("active node identity mints the test member")
+    /// A real, resident member process. Resident rather than merely minted: the
+    /// scope monitors every member it is asked to join, and DREAM answers a
+    /// monitor on an unknown pid with an immediate `noproc` DOWN.
+    fn local_member(&self, _id: u32) -> DreamPid {
+        self.sched
+            .lock()
+            .process_table_mut()
+            .spawn(dreamvm_process::SpawnOpts::default())
     }
 }
 
@@ -226,32 +227,37 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     rt.block_on(node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap()))
         .expect("activate DREAM distribution before pg host creation");
 
-    let (handle, _events, outbound) =
-        PgHostHandle::spawn_in_domain(identity_domain.clone(), COOKIE, erl_atom(SCOPE), rt.clone())
-            .expect("pg host task spawns");
+    let (handle, _events, outbound) = PgHostHandle::spawn_in_domain(
+        identity_domain.clone(),
+        erl_atom(SCOPE),
+        PgSchedulerWiring::from_scheduler(&sched.lock()),
+        rt.clone(),
+    )
+    .expect("pg host task spawns");
     handle
         .enable_peer_broadcast()
         .expect("enable_peer_broadcast");
 
-    // The supervised host process: registered under the scope name so inbound
-    // REG_SENDs to the scope resolve to it, and driven each cycle to feed terms
-    // into the host. Its drive handle is held by the PgNode.
-    let supervised = SupervisedPgHost::new(handle.clone());
-    let host_drive = {
-        let mut guard = sched.lock();
-        let (host_pid, host_drive) = spawn_rust_process(
-            supervised,
-            dreamvm_process::SpawnOpts::default(),
-            guard.process_table_mut(),
-        )
-        .expect("test process capacity");
+    // The scope's own resident process is what the host registered the scope
+    // name to, so an inbound REG_SEND to `{pg, Node}` resolves to it and the
+    // pump drives its mailbox. Wait for that binding before the cluster forms.
+    {
         let scope_idx = atom_table.intern(SCOPE).expect("intern scope");
-        guard
-            .process_table_mut()
-            .register_name(scope_idx, host_pid)
-            .expect("register scope name");
-        host_drive
-    };
+        let mut bound = false;
+        for _ in 0..500 {
+            if sched
+                .lock()
+                .process_table()
+                .whereis_name(&scope_idx)
+                .is_some()
+            {
+                bound = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bound, "the pg host never registered its scope name");
+    }
 
     node.attach_pg_host(handle.clone(), outbound)
         .expect("pg host shares the node's exact identity");
@@ -261,7 +267,6 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         node,
         sched,
         atom_table,
-        host_drive,
         handle,
         runtime: rt.clone(),
         dist_tx,

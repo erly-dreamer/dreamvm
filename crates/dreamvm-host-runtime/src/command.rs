@@ -170,10 +170,11 @@ pub enum HostCommand {
     /// forwarded here by `SupervisedPgHost::handle_message`).
     ///
     /// Maps to `PgHost::handle_peer_message`, driving the discover / local_data
-    /// / update peer-broadcast state machine. The cross-node wire is DREAM's
-    /// distribution, not the host's Mode-A erly node; this command is how an
-    /// inbound scope message reaches the host. Fire-and-forget (the host applies
-    /// it and may emit notifications drained via [`HostEvent`]).
+    /// / update peer-broadcast state machine. This is the entry point for a
+    /// caller that routed an inbound scope term itself; a term delivered to the
+    /// scope's registered process reaches the same state machine through that
+    /// process's mailbox. Fire-and-forget (the host applies it and may emit
+    /// notifications drained via [`HostEvent`]).
     ///
     /// OTP mapping: `data_publisher:handle_info({discover|local_data|update,
     /// ...})` -- inbound protocol messages delivered to the scope process.
@@ -198,11 +199,11 @@ pub enum HostCommand {
     /// on the member's `{'DOWN', ...}` message.
     ///
     /// Node-level (no scope): a member can belong to groups in any number of
-    /// scopes, so this fans out to every scope registry. On single-node DREAM
-    /// the host's own erly node never observes the DREAM process exit (the
-    /// member is a scheduler process, not an erly-node mailbox), so the
-    /// scheduler is the authority that drives this -- the
-    /// auto-removal-on-death the scope's member monitoring guarantees.
+    /// scopes, so this fans out to every scope registry. Each scope also
+    /// monitors its own members from its resident pid, so the scheduler's
+    /// `{'DOWN', ...}` reaches the registry on its own; this command is the
+    /// explicit entry point for a caller that observed the exit itself, and is
+    /// idempotent against that route.
     ///
     /// Fire-and-forget: the removal + subscriber `leave` notifications happen
     /// asynchronously (notifications are drained via [`HostEvent`]).
@@ -240,25 +241,23 @@ pub enum HostCommand {
     Shutdown,
 }
 
-/// A self-initiated pg protocol send the host produced for a peer, captured
-/// off the host's Mode-A erly node and surfaced to the DREAM coordinator so it
-/// can re-emit the term over DREAM's distribution.
+/// A self-initiated pg protocol send for a peer, surfaced to the DREAM
+/// coordinator so it can re-emit the term over DREAM's distribution.
 ///
-/// # Why this exists
+/// # Why this exists, and why nothing produces one today
 ///
-/// `PgHost` sends its `discover` / `local_data` / `update` terms via
-/// `Node::send(SendTarget::Remote*, ...)`. The host's erly node is Mode-A (no
-/// peer transport), so those sends are dropped at the erly layer -- DREAM owns
-/// the wire. With `Node::enable_outbound_capture` enabled, erly queues each such
-/// send instead of dropping it; the host task drains the queue every service
-/// cycle and forwards each as a [`PgOutbound`] over a [`std::sync::mpsc`] the
-/// coordinator drains -- the outbound twin of [`HostEvent`].
+/// `PgHost` sends its `discover` / `local_data` / `update` terms to remote
+/// targets. While the host ran on its own Mode-A erly node those sends had no
+/// peer transport and erly dropped them, so the host captured each one and
+/// handed it to the coordinator to re-emit as a `DOP_REG_SEND` to the scope
+/// name on `peer_node` -- the leg that closed the cross-node convergence loop.
 ///
-/// The coordinator re-emits each as a `DOP_REG_SEND` to the scope name on
-/// `peer_node` (the host's `discover` / `local_data` / `update` all target the
-/// peer's scope process, registered under the scope name). This is the leg that
-/// closes the cross-node convergence loop: without it a peer never learns this
-/// node's pg members.
+/// Each scope now drives DREAM's substrate directly, so those sends become
+/// `HostOp::Send` values with a remote `SendDest` and enter the same
+/// distribution queue a BEAM `!` uses. Re-emitting them as well would put every
+/// protocol term on the wire twice, so the host feeds nothing into this channel.
+/// The type and the coordinator's drain remain while the coordinator-side
+/// retirement lands separately.
 ///
 /// OTP mapping: `data_publisher.erl` sends these to `{Scope, Node}` via
 /// `erlang:send/2`, encoded as `DOP_REG_SEND` (`dist.c` `DOP_REG_SEND`).

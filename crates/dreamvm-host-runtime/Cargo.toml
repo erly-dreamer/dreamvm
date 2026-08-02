@@ -25,8 +25,7 @@ beam = [
     "dep:erly-file-host-core",
     "dep:erly-global-host-core",
     "dep:erly-io-host-core",
-    "dep:erly-node-tokio",
-    "dep:erly-pg-host-tokio",
+    "dep:erly-pg-host-core",
     "dep:inventory",
     "dep:tempfile",
     "dreamvm-rust-process/beam",
@@ -94,10 +93,10 @@ dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Layer 7 -> downward from layer 8; no cycle (code-server does not name
 # host-runtime).
 dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
-# The host scope server being adapted, plus the erly types its API speaks
-# (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
-erly-pg-host-tokio = { workspace = true, optional = true }
-erly-node-tokio = { workspace = true, optional = true }
+# ADR 0015: the substrate-generic pg scope registry DREAM drives directly over
+# DreamSubstrateTx, one registry per scope, each bound to its own resident
+# process (NOT erly-pg-host-tokio; DREAM is the BYO-substrate runtime).
+erly-pg-host-core = { workspace = true, optional = true }
 erly-node-substrate = { workspace = true }
 # v0.8 C1: the substrate-generic gen_server core -- the default service home.
 # DREAM drives this over DreamSubstrateTx (BYO-runtime; not the erly bridges).
@@ -132,10 +131,6 @@ tokio = { workspace = true }
 # task via `tracing::error!` (service name + payload) instead of letting it
 # vanish into a dropped JoinHandle.
 tracing = { workspace = true }
-# select_all: the pg host task multiplexes one mailbox per scope registry (the
-# per-scope `PgHost` each owns its own erly mailbox for member MonitorDowns and
-# inbound peer protocol), so the event loop awaits a ready mailbox across the
-# dynamic scope set rather than a single fixed mailbox.
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 tempfile = { workspace = true, optional = true }

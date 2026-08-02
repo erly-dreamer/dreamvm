@@ -10,7 +10,7 @@
 //!   PgHostHandle::join(...)  -> cmd ->     command_rx.recv()
 //!                            <- reply -    oneshot (await)
 //!                                          pg.join(...) / notify / broadcast
-//!   scheduler.drain_events() <- HostEvent  sink mailbox -> std::mpsc
+//!   scheduler.drain_events() <- HostEvent  scope mailbox -> std::mpsc
 //! ```
 //!
 //! - Commands flow over a `tokio::sync::mpsc` (the caller enqueues
@@ -21,17 +21,22 @@
 //! - Notifications flow back over a `std::sync::mpsc` the scheduler drains
 //!   ([`PgHostHandle::drain_events`]), modelled on the active-mode
 //!   socket_delivery path.
+//!
+//! Each scope the task serves is backed by a real DREAM process; the `task`
+//! module documents why, and why every scope owns its own substrate.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as std_channel};
 
-use dreamvm_process::{PendingMessage, PendingMessageTracker};
+use dreamvm_atom_table::AtomTable;
+use dreamvm_node_substrate::HostOpSender;
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator};
+use dreamvm_sched::{Scheduler, SpawnChildRequest};
 use dreamvm_term::{
     Pid as DreamPid, Ref as DreamRef, Term, VmActiveIdentityError, VmIdentityDomain, VmWireIdentity,
 };
 use erly_etf::Term as EtfTerm;
-use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
-use erly_pg_host_tokio::PgHost;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -39,7 +44,47 @@ use tokio::sync::oneshot;
 
 use crate::command::{HostCommand, HostEvent, PgOutbound, ScopeSnapshot};
 use crate::error::HostRuntimeError;
-use crate::task;
+use crate::task::{self, PgInbound};
+
+/// The scheduler-side channels and shared tables the pg host needs to give each
+/// scope a real resident process.
+///
+/// Every pg scope is a process in the scheduler's `ProcessTable`: that is what
+/// makes its member monitors fire, its scope-name registration land, and its
+/// outbound protocol sends carry an authoritative sender (see the `task`
+/// module's construction notes). Building one therefore needs both the trusted
+/// host-effect lane (`host_op_tx`) and the scheduler-owned spawn lane
+/// (`spawn_child_tx`); the pid generator and atom table are the VM-scoped
+/// authorities every substrate mints and converts through.
+///
+/// Build one with [`PgSchedulerWiring::from_scheduler`] rather than by hand
+/// wherever a `Scheduler` is in reach.
+#[derive(Clone)]
+pub struct PgSchedulerWiring {
+    /// Trusted native-host effect lane.
+    pub host_op_tx: HostOpSender,
+    /// VM-scoped pid generator.
+    pub pid_gen: Arc<PidGenerator>,
+    /// VM-scoped atom table.
+    pub atom_table: Arc<AtomTable>,
+    /// Scheduler-owned child-spawn lane: each scope's resident process is
+    /// created through it.
+    pub spawn_child_tx: StdSender<SpawnChildRequest>,
+}
+
+impl PgSchedulerWiring {
+    /// Take every lane from one scheduler, so the pg host and the thing that
+    /// drains its effects are guaranteed to be the same VM.
+    #[must_use]
+    pub fn from_scheduler(scheduler: &Scheduler) -> Self {
+        Self {
+            host_op_tx: scheduler.host_op_sender(),
+            pid_gen: scheduler.arc_pid_gen(),
+            atom_table: scheduler.arc_atom_table(),
+            spawn_child_tx: scheduler.spawn_child_sender(),
+        }
+    }
+}
 
 /// A nonblocking handle onto the supervised pg host task.
 ///
@@ -74,80 +119,57 @@ impl PgHostHandle {
     /// Spawn the host task on `runtime` and return the driving handle plus the
     /// event receiver the scheduler drains.
     ///
-    /// Builds a Mode-A erly [`Node`] under the identity domain's exact active
-    /// node name and creation (no listener, no EPMD --
-    /// the host's pg-scope bookkeeping needs a `Node` for member monitoring and
-    /// notification delivery, but the *wire* transport is the DREAM
-    /// coordinator's job), creates the *default*-scope [`PgHost`] for `scope`,
-    /// and spawns its drive task onto `runtime`.
+    /// Each pg scope the host serves is a real process in `wiring`'s scheduler:
+    /// the task spawns one through the scheduler's child-spawn lane and builds
+    /// that scope's registry and substrate around the resulting resident pid.
+    /// That is what makes the scope's member monitors fire, its scope-name
+    /// registration land, and its outbound protocol sends carry an
+    /// authoritative sender. The `task` module documents why nothing weaker
+    /// works.
     ///
     /// `scope` is the *default* scope (conventionally `pg`, matching OTP's
     /// `pg:start_link/0` default scope). It is the scope the scope-free
-    /// convenience methods target. Additional scopes are created on demand
-    /// inside the host task the first time a scope-explicit `*_in` method names
-    /// them, so a single spawned host serves every scope: one independent
-    /// registry per scope name, exactly as OTP `pg`'s multiple
-    /// `pg:start_link(Scope)` servers are independent.
+    /// convenience methods target, and it is created as the host task starts.
+    /// Additional scopes are created on demand inside the host task the first
+    /// time a scope-explicit `*_in` method names them, so a single spawned host
+    /// serves every scope: one independent registry per scope name, exactly as
+    /// OTP `pg`'s multiple `pg:start_link(Scope)` servers are independent.
     ///
-    /// The identity domain must already have an active, nonzero distribution
-    /// incarnation. A host cannot be rebound after distribution restarts:
-    /// shut it down and create a fresh host for the new incarnation.
+    /// `identity_domain` must be the domain `wiring`'s scheduler mints from, and
+    /// must already have an active, nonzero distribution incarnation. A host
+    /// cannot be rebound after distribution restarts: shut it down and create a
+    /// fresh host for the new incarnation.
     ///
     /// # Returns
     ///
     /// The driving handle, the membership-notification receiver
     /// ([`PgHostEvents`], the scheduler drains it), and the outbound-protocol
-    /// receiver ([`PgOutboundEvents`], the node coordinator drains it to re-emit
-    /// the host's `discover` / `local_data` / `update` sends over DREAM's
-    /// distribution, the leg that closes cross-node convergence).
+    /// receiver ([`PgOutboundEvents`]).
     ///
     /// # Errors
     ///
     /// Returns [`HostRuntimeError::IdentityDormant`] or
-    /// [`HostRuntimeError::IdentityTerminal`] when the domain is not active,
-    /// or [`HostRuntimeError::NodeBuild`] if the erly node fails to build.
+    /// [`HostRuntimeError::IdentityTerminal`] when the domain is not active.
     pub fn spawn_in_domain(
         identity_domain: VmIdentityDomain,
-        cookie: &str,
         scope: Atom,
+        wiring: PgSchedulerWiring,
         runtime: Handle,
     ) -> Result<(Self, PgHostEvents, PgOutboundEvents), HostRuntimeError> {
         let bound_identity = active_identity(&identity_domain)?;
 
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
+        // The outbound-capture leg retired with the host's private erly node:
+        // each scope's substrate now queues its `discover` / `local_data` /
+        // `update` sends straight into the scheduler's own distribution queue
+        // (`HostOp::Send` with a remote `SendDest`), so re-emitting them through
+        // the coordinator would send each twice. The receiver stays so the
+        // coordinator's drain compiles and runs unchanged; it simply has nothing
+        // to carry. See [`PgOutboundEvents`].
         let (outbound_tx, outbound_rx): (StdSender<PgOutbound>, StdReceiver<PgOutbound>) =
             std_channel();
-
-        // Build the node + host on the runtime. PgHost::with_substrate is sync
-        // but requires a substrate guard, which must be acquired inside the
-        // executor (node.substrate() is async). block_on is safe here because
-        // spawn_in_domain() is called from the synchronous setup path, not
-        // from within an async task.
-        //
-        // with_substrate replaces with_node (erly-pg-host-core/src/host.rs:195).
-        let cookie = cookie.to_owned();
-        let default_scope = scope.clone();
-        let host_identity = bound_identity.clone();
-        let (node, pg) = runtime.block_on(async move {
-            let config = host_node_config(
-                host_identity.node().clone(),
-                host_identity.creation(),
-                cookie,
-            );
-            let node = Node::new(config).map_err(|e| HostRuntimeError::NodeBuild {
-                reason: e.to_string(),
-            })?;
-            let pg = {
-                let mut sub = node.substrate().await;
-                PgHost::with_substrate(&mut sub, scope).map_err(|e| {
-                    HostRuntimeError::NodeBuild {
-                        reason: e.to_string(),
-                    }
-                })?
-            };
-            Ok::<_, HostRuntimeError>((node, pg))
-        })?;
+        drop(outbound_tx);
 
         // P2 exit-to-peers: unlike the mint-pid-first hosts (file/code/io/
         // global/net_kernel/erpc), the pg host's BEAM-visible ProcessTable pid
@@ -157,17 +179,17 @@ impl PgHostHandle {
         // pid to hand the watcher at task-start, and pg stays log-only on a
         // panic for now. Closing this needs a mint-pid-first restructure of the
         // pg spawn path (see the A1 report); `None` keeps today's behaviour.
+        let default_scope = scope.clone();
         crate::supervise::spawn_supervised(
             &runtime,
             "pg",
             None,
             task::run(
-                node,
                 default_scope.clone(),
-                pg,
+                wiring,
                 command_rx,
+                PgInbound::new(),
                 event_tx,
-                outbound_tx,
             ),
         );
 
@@ -318,9 +340,9 @@ impl PgHostHandle {
     /// # Errors
     ///
     /// Same identity and channel errors as [`Self::join_in`]. The host
-    /// subscribes its own internal sink pid, not `subscriber`, as
+    /// subscribes the scope's own resident pid, not `subscriber`, as
     /// `PgHost::monitor_scope`'s locality check target -- that pid is always
-    /// local to the host's own node, so this cannot fail with
+    /// local to this node, so this cannot fail with
     /// [`HostRuntimeError::PidNotLocal`] in practice. The realistic
     /// remaining failure is the underlying substrate `monitor` call, which
     /// surfaces as `Err(HostRuntimeError::Host { reason })`.
@@ -360,9 +382,9 @@ impl PgHostHandle {
     /// # Errors
     ///
     /// Same identity and channel errors as [`Self::join_in`]. The host
-    /// subscribes its own internal sink pid, not `subscriber`, as
+    /// subscribes the scope's own resident pid, not `subscriber`, as
     /// `PgHost::monitor`'s locality check target -- that pid is always local
-    /// to the host's own node, so this cannot fail with
+    /// to this node, so this cannot fail with
     /// [`HostRuntimeError::PidNotLocal`] in practice. The realistic
     /// remaining failure is the underlying substrate `monitor` call, which
     /// surfaces as `Err(HostRuntimeError::Host { reason })`.
@@ -621,12 +643,13 @@ impl PgHostHandle {
     /// Tell the host a local member process exited: reap it from every group
     /// in every scope and fire the resulting `leave` notifications.
     ///
-    /// Fire-and-forget. Driven by the scheduler when a process that joined a pg
-    /// group exits -- the auto-removal-on-death the scope guarantees. On
-    /// single-node DREAM the host's own erly node cannot observe the exit (the
-    /// member lives in the scheduler, not as an erly-node mailbox), so the
-    /// scheduler is the authority. Maps to `PgHost::leave` per group, which
-    /// removes the local occurrences and notifies subscribers, mirroring OTP's
+    /// Fire-and-forget, and no longer the primary route: each scope monitors
+    /// its members from its own resident pid, so the scheduler's `{'DOWN', ...}`
+    /// reaches the registry on its own. This stays as the explicit entry point
+    /// for a caller that observed the exit itself, and is idempotent against
+    /// that route -- whichever arrives second finds nothing left to remove.
+    /// Maps to `PgHost::leave` per group, which removes the local occurrences
+    /// and notifies subscribers, mirroring OTP's
     /// `handle_info({'DOWN', ...})` for a member process.
     ///
     /// # Errors
@@ -743,9 +766,19 @@ impl PgHostEvents {
 ///
 /// The node coordinator (`dreamvm-node`) drains this each service cycle and
 /// re-emits each [`PgOutbound`] as a `DOP_REG_SEND` to the scope name on the
-/// peer over DREAM's distribution. This is the outbound twin of [`PgHostEvents`]
-/// and the leg that closes the cross-node convergence loop (the host's Mode-A
-/// erly node cannot carry these itself).
+/// peer over DREAM's distribution.
+///
+/// # Currently empty by construction
+///
+/// This existed because the host's own erly node had no peer transport: it
+/// dropped every `discover` / `local_data` / `update` the registry sent, and the
+/// coordinator had to re-emit them from a capture queue.
+/// Now that each scope drives DREAM's substrate directly, those sends are
+/// `HostOp::Send` values with a remote `SendDest` and enter the same
+/// distribution queue a BEAM `!` uses. Feeding this channel as well would put
+/// each protocol term on the wire twice, so nothing is fed into it. The type and
+/// the coordinator's drain remain so the wiring is unchanged while the
+/// coordinator-side retirement lands separately.
 pub struct PgOutboundEvents {
     rx: StdReceiver<PgOutbound>,
 }
@@ -771,13 +804,15 @@ impl PgOutboundEvents {
 /// DREAM `ProcessTable` with a real pid. Its `RustProcessHost` drives it; when
 /// the host process exits (via `RustProcessHost::exit`, or the GC drop hook
 /// firing on the wrapping `Resource`), `Drop` sends a [`HostCommand::Shutdown`]
-/// so the async task stops and the erly `Node` is torn down. That is the
-/// start/link/monitor/shutdown/restart-on-crash tie the scope doc requires: the
-/// host task lives exactly as long as this DREAM process.
+/// so the async task stops and every scope's registry is dropped with it. That
+/// is the start/link/monitor/shutdown/restart-on-crash tie the scope doc
+/// requires: the host task lives exactly as long as this DREAM process.
 ///
-/// The host monitors group members through its erly node and removes them when
-/// it observes `DOWN`. Membership notifications are exposed separately through
-/// [`PgHostEvents`](crate::PgHostEvents) for the scheduler to deliver.
+/// Each scope monitors its own group members from its own resident process and
+/// removes them when it observes `DOWN`; a scope's mail therefore reaches the
+/// host task without passing through this process. Membership notifications are
+/// exposed separately through [`PgHostEvents`](crate::PgHostEvents) for the
+/// scheduler to deliver.
 pub struct SupervisedPgHost {
     handle: PgHostHandle,
     pending: PendingMessageTracker,
@@ -844,29 +879,5 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
             let _ = self.handle.tracked_peer_message(self.pending.track(etf));
         }
         Vec::new()
-    }
-}
-
-/// Build the Mode-A `NodeConfig` for the host's internal erly node.
-///
-/// The bind / EPMD addresses are placeholders: a Mode-A node binds nothing and
-/// registers nowhere (`Node::new` ignores them beyond validation), so the host
-/// task never opens a socket. The DREAM coordinator owns the real transport.
-///
-/// `creation` is the exact active creation captured from the VM identity
-/// domain. The host's self pid, mailboxes, monitors, and scope state are
-/// incarnation-bound and are never rewritten or rebound after construction.
-fn host_node_config(name: NodeName, creation: u32, cookie: String) -> NodeConfig {
-    NodeConfig {
-        name,
-        cookie,
-        mode: NodeMode::Hidden,
-        bind: "127.0.0.1:0".parse().expect("static placeholder addr"),
-        creation,
-        epmd_address: "127.0.0.1:4369".parse().expect("static placeholder addr"),
-        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
-        net_ticktime: std::time::Duration::from_secs(60),
-        outbound_queue_capacity: 64,
-        spawn_defer_timeout: None,
     }
 }

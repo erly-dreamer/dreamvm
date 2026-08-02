@@ -7,31 +7,40 @@
 //!
 //! 1. **Inbound:** a `DistMessage::RegSend` addressed to the scope name (exactly
 //!    what `data_publisher` on a peer sends) crosses the retained distribution
-//!    inbox and resolves to the scope's registered pid -- the supervised pg
-//!    host process -- whose `handle_message` converts the term to ETF and feeds
-//!    it into `PgHost::handle_peer_message`. We observe the remote member appear
-//!    in the host's `get_members` overlay.
+//!    inbox and resolves to the scope's registered pid -- the scope's own
+//!    resident process, which the host registered the name to -- whose mail the
+//!    scheduler feeds into `PgHost::handle_peer_message`. We observe the remote
+//!    member appear in the host's `get_members` overlay.
 //! 2. **Outbound:** `DreamNode::send_pg_protocol` flushes a REG_SEND to the
 //!    scope name on a peer over the pool's connection -- the leg the host's
 //!    `discover` / `local_data` / `update` ride. (Driven here against a peer
 //!    constructed via a real loopback handshake, mirroring the C3 multi-peer
 //!    harness.)
 //!
-//! No mocking: a real supervised `erly-pg-host-tokio` host runs behind the
+//! No mocking: a real supervised `erly-pg-host-core` registry runs behind the
 //! handle; a real `DistConnection` carries the outbound REG_SEND.
+//!
+//! # Why a pumped scheduler
+//!
+//! Every pg scope is a real process in a real `ProcessTable`: scope creation is
+//! a `SpawnChildRequest` round-trip, and the scope name is bound by a `HostOp`.
+//! Both need something draining them, and the test thread cannot do it while it
+//! is blocking on a host query, so a pump thread owns the scheduler.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_pg::PgHostBifDispatch;
 use dreamvm_distribution::{apply_events_to_table, collect_dist_events};
-use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
+use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
 use dreamvm_node::DreamNode;
-use dreamvm_process::ProcessTable;
 use dreamvm_resources::DistInbox;
-use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, NodeIdentityReservation, ReprView, Term, VmIdentityDomain};
 use erly_erldist_tokio::DistMessage;
 use erly_etf::Term as EtfTerm;
@@ -43,6 +52,88 @@ use dreamvm_test_epmd as common;
 const HOST_NODE: &str = "dream@127.0.0.1";
 const COOKIE: &str = "test_cookie";
 const SCOPE: &str = "pg";
+
+/// A real [`Scheduler`] driven by a background thread for as long as this value
+/// lives, with its process table reachable from the test thread.
+struct PumpedScheduler {
+    scheduler: Arc<Mutex<Scheduler>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PumpedScheduler {
+    fn start() -> Self {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(
+            AtomTable::default(),
+            BifTable::new(),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = Arc::clone(&scheduler);
+        let pump_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("pg-wiring-scheduler-pump".to_owned())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Relaxed) {
+                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
+                    // `Drained` is "nothing runnable right now", not "nothing
+                    // left to do" -- the reply may still be in flight on a
+                    // tokio worker -- so it only stops the spin.
+                    if matches!(result, RunResult::Drained) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+            .expect("pg wiring scheduler pump thread spawns");
+        Self {
+            scheduler,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Scheduler> {
+        self.scheduler.lock().expect("pg test scheduler mutex")
+    }
+
+    fn wiring(&self) -> PgSchedulerWiring {
+        PgSchedulerWiring::from_scheduler(&self.lock())
+    }
+
+    fn identity_domain(&self) -> VmIdentityDomain {
+        self.lock().process_table().identity_domain().clone()
+    }
+
+    fn atom_table(&self) -> Arc<AtomTable> {
+        self.lock().arc_atom_table()
+    }
+
+    /// Block until the pg host has bound `SCOPE` to its scope process, so an
+    /// inbound REG_SEND to that name can resolve. Scope creation is async.
+    fn await_scope_name(&self, atom_table: &AtomTable) {
+        let scope_idx = atom_table.intern(SCOPE).expect("intern scope name");
+        for _ in 0..500 {
+            if self
+                .lock()
+                .process_table()
+                .whereis_name(&scope_idx)
+                .is_some()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the pg host never registered its scope name");
+    }
+}
+
+impl Drop for PumpedScheduler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 fn erl_atom(name: &str) -> ErlAtom {
     ErlAtom::from_utf8(name.as_bytes()).expect("valid atom")
@@ -97,16 +188,18 @@ fn pid_list(term: &Term) -> Vec<ErlPid> {
 #[test]
 fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
     let rt = runtime();
-    let atom_table = Arc::new(AtomTable::new(1024));
-    let mut table = ProcessTable::new(Arc::clone(&atom_table));
-    activate_domain(table.identity_domain(), HOST_NODE, 31);
+    let sched = PumpedScheduler::start();
+    let atom_table = sched.atom_table();
+    let identity_domain = sched.identity_domain();
+    activate_domain(&identity_domain, HOST_NODE, 31);
 
-    // Spawn the supervised pg host and register the scope name -> its pid, so
-    // an inbound REG_SEND to the scope name resolves to it (as the router does).
+    // The host binds the scope name to the scope's own resident process, which
+    // is what an inbound REG_SEND to the scope name resolves to (as the router
+    // does). Nothing is registered here by hand.
     let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
-        table.identity_domain().clone(),
-        COOKIE,
+        identity_domain.clone(),
         erl_atom(SCOPE),
+        sched.wiring(),
         rt.handle().clone(),
     )
     .expect("host task spawns");
@@ -114,20 +207,9 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
         .enable_peer_broadcast()
         .expect("enable_peer_broadcast");
     let bif_handle = handle.clone();
+    sched.await_scope_name(&atom_table);
 
-    let supervised = SupervisedPgHost::new(handle);
-    let (host_pid, mut host) = spawn_rust_process(
-        supervised,
-        dreamvm_process::SpawnOpts::default(),
-        &mut table,
-    )
-    .expect("test process capacity");
-
-    let scope_idx = atom_table.intern(SCOPE).expect("intern scope name");
-    table
-        .register_name(scope_idx, host_pid.clone())
-        .expect("register scope name");
-    let (dist_tx, dist_rx) = DistInbox::new_in_domain(table.identity_domain().clone());
+    let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
 
     // Build the inbound discover + local_data as REG_SEND messages to the scope
     // name -- exactly what a peer `data_publisher` puts on the wire.
@@ -163,11 +245,14 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
             collect_dist_events(&reg_send, &atom_table, &dist_tx, &peer_node).unwrap(),
             "REG_SEND to the scope name must enter the retained inbox"
         );
-        let outcome = apply_events_to_table(dist_rx.drain(), &mut table, &atom_table);
+        let outcome = apply_events_to_table(
+            dist_rx.drain(),
+            sched.lock().process_table_mut(),
+            &atom_table,
+        );
         assert_eq!(outcome.delivered, 1, "scope-name delivery must resolve");
-        // The scheduler drives the host process: drains its mailbox and calls
-        // handle_message, which forwards the term into the host task.
-        host.drive(&mut table);
+        // The pump drives the scope process: it drains its mailbox and forwards
+        // each term into the host task.
     }
 
     // The remote member arrived through the inbound REG_SEND -> handle_message
@@ -204,14 +289,15 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
 #[test]
 fn host_bif_get_members_reads_the_inbound_overlay() {
     let rt = runtime();
-    let atom_table = Arc::new(AtomTable::new(1024));
-    let identity_domain = VmIdentityDomain::new();
+    let sched = PumpedScheduler::start();
+    let atom_table = sched.atom_table();
+    let identity_domain = sched.identity_domain();
     activate_domain(&identity_domain, HOST_NODE, 41);
 
     let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
         identity_domain.clone(),
-        COOKIE,
         erl_atom(SCOPE),
+        sched.wiring(),
         rt.handle().clone(),
     )
     .expect("host task spawns");
@@ -296,26 +382,29 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
-    let atom_table = Arc::new(AtomTable::default());
+    // The scheduler is built first so its process table -- and its identity
+    // domain -- is the node's, which is also what the pg host binds to.
+    let sched = PumpedScheduler::start();
+    let atom_table = sched.atom_table();
+    let identity_domain = sched.identity_domain();
 
     let rt = runtime();
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         erly_symbols::NodeName::parse(HOST_NODE).unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
+        identity_domain.clone(),
     )
     .expect("valid node name")
     .with_visibility(true);
     rt.block_on(node.listen("127.0.0.1:0".parse().unwrap()))
         .expect("activate DREAM distribution before pg host creation");
 
-    // Spawn the host OUTSIDE the runtime: spawn_in_domain runs a setup
-    // block_on internally, which panics if called from within an executor.
     let (handle, _events, outbound) = PgHostHandle::spawn_in_domain(
-        node.identity_domain().clone(),
-        COOKIE,
+        identity_domain,
         erl_atom(SCOPE),
+        sched.wiring(),
         rt.handle().clone(),
     )
     .expect("host spawns");

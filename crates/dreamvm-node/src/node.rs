@@ -4628,7 +4628,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle};
+    use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle, PgSchedulerWiring};
     use dreamvm_process::{
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
@@ -4670,6 +4670,20 @@ mod tests {
         token
     }
 
+    /// Scheduler lanes for a pg host neither test here ever drives a scope
+    /// through: both assert on identity binding, which `PgHostHandle` checks
+    /// before a command can reach the host task. The scheduler is dropped as
+    /// this returns, so a scope creation would fail fast rather than hang --
+    /// which is what makes handing over a throwaway VM's lanes safe here, and
+    /// is not a pattern for a test that actually joins anything.
+    fn pg_test_wiring() -> PgSchedulerWiring {
+        let scheduler = dreamvm_sched::Scheduler::new(
+            AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        PgSchedulerWiring::from_scheduler(&scheduler)
+    }
+
     fn pg_test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4699,8 +4713,8 @@ mod tests {
         let runtime = pg_test_runtime();
         let (host, _events, outbound) = PgHostHandle::spawn_in_domain(
             foreign_domain,
-            "cookie",
             Atom::known("pg"),
+            pg_test_wiring(),
             runtime.handle().clone(),
         )
         .unwrap();
@@ -4733,8 +4747,8 @@ mod tests {
         let runtime = pg_test_runtime();
         let (host, _events, outbound) = PgHostHandle::spawn_in_domain(
             domain.clone(),
-            "cookie",
             Atom::known("pg"),
+            pg_test_wiring(),
             runtime.handle().clone(),
         )
         .unwrap();

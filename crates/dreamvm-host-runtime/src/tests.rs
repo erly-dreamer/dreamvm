@@ -1,8 +1,9 @@
 //! Integration tests for the supervised pg host adapter.
 //!
-//! These drive the *real* host task (a spawned tokio task owning a real
-//! `erly_pg_host_tokio::PgHost` on a real Mode-A erly `Node`) through the
-//! asynchronous [`PgHostHandle`] -- no mocking of the host. They verify:
+//! These drive the *real* host task (a spawned tokio task owning one real
+//! `erly_pg_host_core::PgHost` per scope, each on its own resident DREAM
+//! process and its own `DreamSubstrateTx`) through the asynchronous
+//! [`PgHostHandle`] -- no mocking of the host. They verify:
 //!
 //! - a join via the handle is observable via `get_members` / `get_local_members`
 //!   (the command-in / query bridge round-trips through the task);
@@ -13,13 +14,14 @@
 //! - a non-local pid join surfaces the host error through the bridge;
 //! - the peer connect/disconnect entry points are accepted by the bridge (the
 //!   C3/C4 wiring seam) -- the cross-node remote-view sync semantics themselves
-//!   are pinned by ERLY-1's own oracle in `erly-pg-host-tokio`;
+//!   are pinned by erly's own oracle in `erly-pg-host-core`;
 //! - the supervising `SupervisedPgHost`'s `Drop` shuts the task down, after
 //!   which the handle reports `HostGone`.
 //!
-//! The host's internal erly node is Mode-A (no socket); member/subscriber pids
-//! are fabricated under the host node's name, which is exactly what real DREAM
-//! pids carry (the host node is created under the DREAM node's identity).
+//! Member pids come from [`member_pid`], which spawns a real process in the
+//! shared VM: the host monitors what it is asked to join, so a pid the process
+//! table has never heard of is answered with an immediate `noproc` DOWN and
+//! reaped on the spot.
 
 use std::{
     future::Future,
@@ -43,7 +45,6 @@ use tokio::runtime::Runtime;
 use crate::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle, SupervisedPgHost};
 
 const HOST_NODE: &str = "dream@127.0.0.1";
-const COOKIE: &str = "test_cookie";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -53,9 +54,28 @@ fn group(s: &str) -> EtfTerm {
     EtfTerm::Atom(atom(s))
 }
 
-/// A local member pid: carries the host node's name so `PgHost::ensure_local`
-/// accepts it, exactly as a real DREAM pid on this node would.
-fn local_pid(id: u32) -> DreamPid {
+/// A local member pid backed by a real, resident process in the shared test VM.
+///
+/// Resident rather than merely minted, and that distinction is the whole point
+/// of this harness. Every scope now monitors its members from its own resident
+/// pid, and DREAM answers a monitor on a pid its `ProcessTable` does not know
+/// with an immediate `noproc` DOWN -- so a minted-but-never-spawned member would
+/// be reaped the instant it joined. That is the exact defect the substrate move
+/// fixes; a test must not reintroduce it by handing the host an identity with no
+/// process behind it.
+fn member_pid() -> DreamPid {
+    host_vm()
+        .scheduler
+        .lock()
+        .expect("pg test scheduler mutex")
+        .process_table_mut()
+        .spawn(SpawnOpts::default())
+}
+
+/// A pid minted from the shared domain with no process behind it, for the two
+/// supervision tests that only need a well-formed identity to compare against
+/// (they never put it in front of the process table).
+fn minted_pid(id: u32) -> DreamPid {
     host_domain()
         .mint_pid(id, 0)
         .expect("active test identity mints a local pid")
@@ -73,15 +93,12 @@ fn local_ref(ref_: &erly_symbols::Ref) -> DreamRef {
 ///
 /// # Why a scheduler at all
 ///
-/// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
-/// [`HostOp`]s and a harness without a scheduler is survivable -- there is
-/// nothing to drain. That stops being true with the substrate move
-/// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
-/// each scope gets a real resident pid, which makes scope creation a
-/// `SpawnChildRequest` round-trip. With nothing draining that request these
-/// tests would *hang* on the reply rather than fail, and a hanging preflight is
-/// far worse than a failing one. The pump is what keeps the failure mode
-/// ordinary.
+/// The pg host drives `DreamSubstrateTx`: scope creation is a
+/// `SpawnChildRequest` round-trip, and member monitors, scope-name bindings and
+/// notification deliveries are all [`HostOp`]s. With nothing draining those
+/// these tests would *hang* on a reply rather than fail, and a hanging
+/// preflight is far worse than a failing one. The pump is what keeps the
+/// failure mode ordinary.
 ///
 /// # Why the pump owns the scheduler on its own thread
 ///
@@ -169,10 +186,22 @@ fn runtime() -> Runtime {
 }
 
 fn spawn_host(rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
-    let (handle, events, _outbound) =
-        PgHostHandle::spawn_in_domain(host_domain(), COOKIE, atom("pg"), rt.handle().clone())
-            .expect("host task spawns");
+    let (handle, events, _outbound) = PgHostHandle::spawn_in_domain(
+        host_domain(),
+        atom("pg"),
+        host_wiring(),
+        rt.handle().clone(),
+    )
+    .expect("host task spawns");
     (handle, events)
+}
+
+/// The shared VM's scheduler lanes, which is what gives each scope a resident
+/// process in the same table the members above are spawned into.
+fn host_wiring() -> crate::PgSchedulerWiring {
+    crate::PgSchedulerWiring::from_scheduler(
+        &host_vm().scheduler.lock().expect("pg test scheduler mutex"),
+    )
 }
 
 /// The module's scheduler pump really drains [`HostOp`]s queued from another
@@ -229,7 +258,7 @@ fn host_requires_an_active_identity_incarnation() {
     let rt = runtime();
     let dormant = VmIdentityDomain::new();
     let Err(error) =
-        PgHostHandle::spawn_in_domain(dormant, COOKIE, atom("pg"), rt.handle().clone())
+        PgHostHandle::spawn_in_domain(dormant, atom("pg"), host_wiring(), rt.handle().clone())
     else {
         panic!("a dormant domain cannot own a pg host");
     };
@@ -250,9 +279,12 @@ fn host_requires_an_active_identity_incarnation() {
     zero_creation
         .activate_distribution(&token, &mut reservation)
         .expect("activate the exact zero-creation regression identity");
-    let Err(error) =
-        PgHostHandle::spawn_in_domain(zero_creation, COOKIE, atom("pg"), rt.handle().clone())
-    else {
+    let Err(error) = PgHostHandle::spawn_in_domain(
+        zero_creation,
+        atom("pg"),
+        host_wiring(),
+        rt.handle().clone(),
+    ) else {
         panic!("a zero-creation identity cannot own a pg host");
     };
     assert!(matches!(error, HostRuntimeError::IdentityDormant));
@@ -260,7 +292,7 @@ fn host_requires_an_active_identity_incarnation() {
     let terminal = VmIdentityDomain::new();
     drop(VmIdentityRuntimeOwner::new(terminal.clone()));
     let Err(error) =
-        PgHostHandle::spawn_in_domain(terminal, COOKIE, atom("pg"), rt.handle().clone())
+        PgHostHandle::spawn_in_domain(terminal, atom("pg"), host_wiring(), rt.handle().clone())
     else {
         panic!("a terminal domain cannot own a pg host");
     };
@@ -274,7 +306,7 @@ fn host_uses_the_domain_exact_non_default_creation() {
     let identity = handle.identity_domain().wire_identity();
     assert_ne!(identity.creation(), 1);
 
-    let member = local_pid(912);
+    let member = member_pid();
     rt.block_on(handle.join(group("exact-incarnation"), vec![member.clone()]))
         .expect("the host accepts a member from the exact bound incarnation");
     assert_eq!(
@@ -361,7 +393,7 @@ fn join_is_observable_via_get_members() {
     let rt = runtime();
     let (handle, _events) = spawn_host(&rt);
 
-    let pid = local_pid(1);
+    let pid = member_pid();
     rt.block_on(handle.join(group("workers"), vec![pid.clone()]))
         .expect("join ok");
 
@@ -399,8 +431,8 @@ fn scopes_are_independent_registries() {
     let s1 = atom("s1");
     let s2 = atom("s2");
 
-    let p1 = local_pid(1);
-    let p2 = local_pid(2);
+    let p1 = member_pid();
+    let p2 = member_pid();
 
     // Join the same group key `G` in BOTH scopes, with a different member each.
     rt.block_on(handle.join_in(s1.clone(), group("g"), vec![p1.clone()]))
@@ -468,7 +500,7 @@ fn leave_removes_the_member() {
     let rt = runtime();
     let (handle, _events) = spawn_host(&rt);
 
-    let pid = local_pid(2);
+    let pid = member_pid();
     rt.block_on(handle.join(group("workers"), vec![pid.clone()]))
         .expect("join");
     assert!(
@@ -517,13 +549,13 @@ fn monitor_scope_subscriber_receives_join_notification() {
     let rt = runtime();
     let (handle, events) = spawn_host(&rt);
 
-    let subscriber = local_pid(100);
+    let subscriber = member_pid();
     let (ref_, snapshot) = rt
         .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
     assert!(snapshot.is_empty(), "fresh scope snapshot is empty");
 
-    let member = local_pid(101);
+    let member = member_pid();
     rt.block_on(handle.join(group("workers"), vec![member.clone()]))
         .expect("join");
 
@@ -553,14 +585,14 @@ fn monitor_group_only_sees_its_own_group() {
     let rt = runtime();
     let (handle, events) = spawn_host(&rt);
 
-    let subscriber = local_pid(200);
+    let subscriber = member_pid();
     let (_ref, members) = rt
         .block_on(handle.monitor(group("alpha"), subscriber.to_erly()))
         .expect("monitor");
     assert!(members.is_empty());
 
     // A join on a DIFFERENT group must not notify this group subscriber.
-    rt.block_on(handle.join(group("beta"), vec![local_pid(201)]))
+    rt.block_on(handle.join(group("beta"), vec![member_pid()]))
         .expect("join beta");
     assert!(
         await_events(&events, 5).is_empty(),
@@ -568,7 +600,7 @@ fn monitor_group_only_sees_its_own_group() {
     );
 
     // A join on the watched group DOES notify.
-    let watched = local_pid(202);
+    let watched = member_pid();
     rt.block_on(handle.join(group("alpha"), vec![watched.clone()]))
         .expect("join alpha");
     let drained = await_events(&events, 50);
@@ -586,7 +618,7 @@ fn demonitor_stops_notifications() {
     let rt = runtime();
     let (handle, events) = spawn_host(&rt);
 
-    let subscriber = local_pid(300);
+    let subscriber = member_pid();
     let (ref_, _snap) = rt
         .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
@@ -601,7 +633,7 @@ fn demonitor_stops_notifications() {
         "unknown ref returns false"
     );
 
-    rt.block_on(handle.join(group("workers"), vec![local_pid(301)]))
+    rt.block_on(handle.join(group("workers"), vec![member_pid()]))
         .expect("join");
     assert!(
         await_events(&events, 5).is_empty(),
@@ -619,7 +651,7 @@ fn demonitor_stops_notifications() {
 fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
     let rt = runtime();
     let (handle, events) = spawn_host(&rt);
-    let subscriber = local_pid(350);
+    let subscriber = member_pid();
 
     // Constructing the future admits MonitorScope immediately. Dropping it
     // models a parked BIF completion being abandoned when its owner exits.
@@ -629,12 +661,12 @@ fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
         .subscriber_down(subscriber)
         .expect("subscriber cleanup is admitted after the monitor");
 
-    let member = local_pid(351);
+    let member = member_pid();
     rt.block_on(handle.join(group("workers"), vec![member]))
         .expect("join after cleanup");
     // A following command is a FIFO barrier: by the time it replies, the host
-    // has processed MonitorScope, SubscriberDown, Join, and the join's sink
-    // drain in that order.
+    // has processed MonitorScope, SubscriberDown and Join in that order, so the
+    // subscription was gone before the join could notify it.
     rt.block_on(handle.which_groups())
         .expect("host remains queryable");
 
@@ -661,7 +693,7 @@ fn duplicate_join_is_observed_with_multiplicity() {
     let rt = runtime();
     let (handle, _events) = spawn_host(&rt);
 
-    let pid = local_pid(1);
+    let pid = member_pid();
     rt.block_on(handle.join(group("g"), vec![pid.clone()]))
         .expect("join 1");
     rt.block_on(handle.join(group("g"), vec![pid.clone()]))
@@ -689,22 +721,22 @@ fn duplicate_join_is_observed_with_multiplicity() {
 
 /// When a member process dies, the scope removes it from *every* group it
 /// belonged to -- the auto-removal-on-death the scope's member monitoring
-/// guarantees. On single-node DREAM the host's own erly node never sees the
-/// DREAM process exit, so the scheduler must tell the host the member died via
-/// [`PgHostHandle::member_down`]; the host then drops the pid from all groups
-/// in all scopes, exactly as OTP's scope `gen_server` does on the member's
-/// `{'DOWN', ...}` (`pg.erl::handle_info({'DOWN', ...})`).
+/// guarantees. This drives the explicit [`PgHostHandle::member_down`] entry
+/// point (the member process here is still alive, so no monitor fires): the
+/// host drops the pid from all groups in all scopes, exactly as OTP's scope
+/// `gen_server` does on the member's `{'DOWN', ...}`
+/// (`pg.erl::handle_info({'DOWN', ...})`).
 ///
-/// Without the `member_down` wiring a dead Phoenix.PubSub subscriber lingers in
-/// its groups forever -- broadcasts keep targeting a dead mailbox. This is the
-/// load-bearing single-node membership-liveness invariant.
+/// Without that reaping a dead Phoenix.PubSub subscriber lingers in its groups
+/// forever -- broadcasts keep targeting a dead mailbox. This is the
+/// load-bearing membership-liveness invariant.
 #[test]
 fn dead_member_is_removed_from_all_its_groups() {
     let rt = runtime();
     let (handle, _events) = spawn_host(&rt);
 
-    let member = local_pid(1);
-    let bystander = local_pid(2);
+    let member = member_pid();
+    let bystander = member_pid();
 
     // The member joins three groups (one with multiplicity 2); a bystander
     // shares one group so we can prove only the dead pid is reaped.
@@ -760,12 +792,12 @@ fn dead_member_fires_leave_notifications_to_subscribers() {
     let rt = runtime();
     let (handle, events) = spawn_host(&rt);
 
-    let subscriber = local_pid(100);
+    let subscriber = member_pid();
     let (ref_, _snap) = rt
         .block_on(handle.monitor_scope(subscriber.to_erly()))
         .expect("monitor_scope");
 
-    let member = local_pid(101);
+    let member = member_pid();
     rt.block_on(handle.join(group("g1"), vec![member.clone()]))
         .expect("g1");
     rt.block_on(handle.join(group("g2"), vec![member.clone()]))
@@ -828,7 +860,7 @@ fn dead_member_is_reaped_across_independent_scopes() {
     let s1 = atom("s1");
     let s2 = atom("s2");
 
-    let member = local_pid(1);
+    let member = member_pid();
     rt.block_on(handle.join_in(s1.clone(), group("g"), vec![member.clone()]))
         .expect("join s1");
     rt.block_on(handle.join_in(s2.clone(), group("g"), vec![member.clone()]))
@@ -859,7 +891,7 @@ fn dead_member_is_reaped_across_independent_scopes() {
 /// The peer-event entry points are accepted by the bridge and drive
 /// `PgHost::handle_peer_connected` / `handle_peer_disconnected` without
 /// crashing the task. The cross-node remote-view SYNC semantics themselves are
-/// pinned by ERLY-1's oracle in `erly-pg-host-tokio`; here we verify the C6
+/// pinned by erly's oracle in `erly-pg-host-core`; here we verify the C6
 /// wiring (the command reaches the host and the host stays live afterward).
 #[test]
 fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
@@ -876,12 +908,118 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
     // The host is still alive and serving queries after the peer events: a
     // local join still round-trips. (A disconnect of an unknown peer is a
     // no-op in PgHost, so local membership is unaffected.)
-    let pid = local_pid(400);
+    let pid = member_pid();
     rt.block_on(handle.join(group("g"), vec![pid.clone()]))
         .expect("join after peer events");
     assert_eq!(
         rt.block_on(handle.get_members(group("g"))).unwrap(),
         vec![pid.to_erly()]
+    );
+
+    handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Per-scope identity: one resident process and one substrate per scope
+// ---------------------------------------------------------------------------
+
+/// Poll the shared VM until `name` resolves to a registered pid, and return it.
+fn await_registered_pid(name: &Atom) -> DreamPid {
+    let vm = host_vm();
+    let idx = vm
+        .scheduler
+        .lock()
+        .expect("pg test scheduler mutex")
+        .arc_atom_table()
+        .intern(name.as_str())
+        .expect("intern a scope name");
+    for _ in 0..200 {
+        let found = vm
+            .scheduler
+            .lock()
+            .expect("pg test scheduler mutex")
+            .process_table()
+            .whereis_name(&idx);
+        if let Some(dreamvm_process::RegName::Pid(pid)) = found {
+            return pid;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the scope name {name:?} was never registered");
+}
+
+/// Two scopes are two resident processes and two substrates, and each scope's
+/// cross-node protocol traffic carries its OWN pid as the distribution sender.
+///
+/// This is the multi-scope defect the substrate move exists to remove, and no
+/// single-scope test can see it. `DreamSubstrateTx` records its self-pid
+/// first-wins and stamps it as the `from` of every outbound `HostOp::Send`, so
+/// one substrate shared across scopes would put the *first* scope's pid on the
+/// second scope's `discover`. The peer records that sender as the scope's peer
+/// pid and replies straight to it, collapsing two scopes into one identity on
+/// the far side, with nothing local to notice.
+///
+/// The `discover` a peer's `NodeUp` triggers is the cheapest observable: it is
+/// a remote send, so it lands in `ProcessTable::pending_dist_sends` carrying the
+/// exact `from` the scope's substrate supplied. The default scope never enabled
+/// peer broadcast, so exactly the two scopes below speak.
+#[test]
+fn each_scope_speaks_from_its_own_pid() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+    let s1 = atom("own_substrate_s1");
+    let s2 = atom("own_substrate_s2");
+
+    // Creates both scopes and puts each into peer-broadcast mode. The
+    // which_groups round-trips are FIFO barriers: their replies mean the host
+    // has finished creating and enabling each scope.
+    handle
+        .enable_peer_broadcast_in(s1.clone())
+        .expect("enable s1");
+    handle
+        .enable_peer_broadcast_in(s2.clone())
+        .expect("enable s2");
+    rt.block_on(handle.which_groups_in(s1.clone()))
+        .expect("s1 exists");
+    rt.block_on(handle.which_groups_in(s2.clone()))
+        .expect("s2 exists");
+
+    // Each scope name resolves to its own resident process.
+    let p1 = await_registered_pid(&s1);
+    let p2 = await_registered_pid(&s2);
+    assert_ne!(p1, p2, "two scopes must not share one resident process");
+
+    let peer = NodeName::parse("own_substrate_peer@127.0.0.1").expect("valid peer node");
+    handle.peer_connected(&peer).expect("peer_connected");
+
+    // Accumulate until both scopes have spoken. Entries from other traffic are
+    // kept out by matching on these two pids, so this stays honest if the
+    // module's tests ever share one process.
+    let mut from_s1 = false;
+    let mut from_s2 = false;
+    for _ in 0..200 {
+        for send in host_vm()
+            .scheduler
+            .lock()
+            .expect("pg test scheduler mutex")
+            .process_table_mut()
+            .take_pending_dist_sends()
+        {
+            from_s1 |= send.from == p1;
+            from_s2 |= send.from == p2;
+        }
+        if from_s1 && from_s2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        from_s1,
+        "s1's discover must be sent from s1's own resident pid"
+    );
+    assert!(
+        from_s2,
+        "s2's discover must be sent from s2's own resident pid"
     );
 
     handle.shutdown();
@@ -1075,7 +1213,7 @@ fn supervised_host_lifecycle_owns_the_task() {
     assert!(table.get(&pid).is_some(), "host process is in the table");
 
     // While the process lives, the host serves queries through the BIF handle.
-    let member = local_pid(500);
+    let member = member_pid();
     rt.block_on(bif_handle.join(group("workers"), vec![member.clone()]))
         .expect("join while alive");
     assert_eq!(
@@ -1235,7 +1373,7 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
 
     let runtime = Runtime::new().expect("multi-thread runtime");
     let (host_op_tx, host_op_rx) = std_channel::<HostOp>();
-    let host_pid = local_pid(101);
+    let host_pid = minted_pid(101);
 
     runtime.block_on(async {
         let handle = tokio::runtime::Handle::current();
@@ -1312,7 +1450,7 @@ fn supervised_task_clean_exit_with_route_pushes_nothing() {
 
     let runtime = Runtime::new().expect("multi-thread runtime");
     let (host_op_tx, host_op_rx) = std_channel::<HostOp>();
-    let host_pid = local_pid(102);
+    let host_pid = minted_pid(102);
 
     runtime.block_on(async {
         let handle = tokio::runtime::Handle::current();

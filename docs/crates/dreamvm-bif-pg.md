@@ -120,8 +120,9 @@ DREAM-term-conversion and dispatch wiring covered here.
 
 The v0.4 deferral of the mutating BIFs is **lifted at v0.5**: DREAM now hosts a
 local pg scope process (`dreamvm-host-runtime`'s supervised
-`erly-pg-host-tokio` task), so the local operations OTP's `pg` keeps
-node-local are implementable. The host-side surface lives in
+`erly-pg-host-core` task, one registry per scope on its own resident DREAM
+process), so the local operations OTP's `pg` keeps node-local are
+implementable. The host-side surface lives in
 `host_dispatch::PgHostBifDispatch`, backed by a `PgHostHandle` and the atom
 table (kept separate from the client
 `PgBifDispatch<A>` so the v0.4 client surface stays untouched and no adapter
@@ -164,31 +165,33 @@ state.
 
 ### Cross-node wiring
 
-The pg scope is a registered process; cross-node sync rides over DREAM's
-distribution as a REG_SEND to the scope name on the peer (NOT the host's own
-Mode-A erly node, which has no transport):
+Each pg scope is a real process in the scheduler's `ProcessTable`, and
+cross-node sync rides over DREAM's distribution as a REG_SEND to the scope name
+on the peer:
 
-- **Scope registration + `enable_peer_broadcast`:** at host start, the wiring
-  registers the scope name -> the `SupervisedPgHost` process pid in the
-  `ProcessTable` and calls `PgHostHandle::enable_peer_broadcast`.
+- **Scope registration + `enable_peer_broadcast`:** creating a scope spawns its
+  resident process through the scheduler's child-spawn lane and binds the scope
+  name to that pid; `PgHostHandle::enable_peer_broadcast` then flips the scope
+  into broadcast mode. The registry, its `DreamSubstrateTx`, and its monitors
+  are all built around that one pid, per scope and never shared: the substrate
+  stamps its recorded self-pid on every outbound protocol send, so a shared one
+  would collapse two scopes into one peer identity on the far side.
 - **Inbound:** an inbound REG_SEND to the scope name is resolved by
-  `dreamvm_distribution::router` to the host process and delivered to its
-  mailbox; `SupervisedPgHost::handle_message` converts the DREAM term to ETF
-  and feeds it into `PgHost::handle_peer_message` (the discover / local_data /
+  `dreamvm_distribution::router` to the scope's resident process and delivered
+  to its mailbox; the scheduler drives that process, which forwards the term to
+  the host task for `PgHost::handle_peer_message` (the discover / local_data /
   update state machine). Proven end to end in
   `dreamvm-node/tests/pg_host_wiring.rs`.
 - **Outbound (directed):** `DreamNode::send_pg_protocol` (single-peer) and
   `broadcast` (fan-out) flush a REG_SEND to the scope name on a peer: the leg
   the host's protocol messages ride. The outbound test in `pg_host_wiring.rs`
   proves a REG_SEND to the scope name reaches a real erly peer over the wire.
-- **Outbound (self-initiated), convergence closed (ERLY-4):** the host's own
-  `discover` / `local_data` / `update` sends are produced inside its Mode-A
-  erly node (no peer transport). They are captured via the erly
-  `Node::enable_outbound_capture` seam, surfaced to the coordinator as
-  `PgOutbound`s (`dreamvm-host-runtime`'s `PgOutboundEvents`), and re-emitted by
-  `DreamNode` as REG_SENDs to the scope name on the peer in its drive paths
-  (`connect` / `accept*` / `poll_all`). This is the leg the host surface left
-  dropping silently; it now closes the loop.
+- **Outbound (self-initiated):** the scope's own `discover` / `local_data` /
+  `update` sends are `HostOp::Send` values with a remote `SendDest`, so they
+  enter the same distribution queue a BEAM `!` uses, sent from the scope's
+  resident pid. The earlier capture-and-re-emit leg (`PgOutbound` /
+  `PgOutboundEvents`, filled from the host's Mode-A erly node) is therefore no
+  longer fed; the coordinator's drain remains until its own retirement lands.
 - **Peer lifecycle:** `DreamNode` (L9) owns an optional `PgHostHandle` and
   drives `peer_connected` on dial/accept and `peer_disconnected` on nodedown
   (the nodedown seam), downward L9 -> L8.
@@ -199,7 +202,7 @@ The full cross-node round-trip (a pid joined to a group on node A appears in
 node B's `get_members` over the wire, and vice versa) is proven by the
 load-bearing two-node test `dreamvm-node/tests/pg_cross_node_convergence.rs`
 (real private EPMD, real dist, two real `DreamNode`s each hosting a real
-`erly-pg-host-tokio` `PgHost`, no mocking). It covers both convergence paths:
+`erly-pg-host-core` `PgHost`, no mocking). It covers both convergence paths:
 join-then-connect (the host's `local_data` snapshot reply to a peer's discover)
 and connect-then-join (the incremental `update` delta broadcast). The 3-node
 acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
@@ -277,12 +280,12 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - **Member auto-removal on death (host-runtime mechanism complete; scheduler
   exit-wiring deferred).** OTP's scope `gen_server` monitors every *member*
   pid and removes it from all its groups on the member's `{'DOWN', ...}`
-  (`pg.erl::handle_info({'DOWN', ...})`). On single-node DREAM the host's own
-  erly node never observes a DREAM process exit: a member is a scheduler
-  process, not an erly distribution-node mailbox, so `Node::monitor` on its pid records but
-  never fires (`erly-node-tokio` `core.rs::monitor`, local-pid arm). The
-  mechanism is now in `dreamvm-host-runtime`: `PgHostHandle::member_down(pid)`
-  -> `HostCommand::MemberDown` reaps the pid from every group in every scope
+  (`pg.erl::handle_info({'DOWN', ...})`). Each scope now takes that monitor
+  from its own resident pid through `DreamSubstrateTx`, so the scheduler's
+  `{'DOWN', ...}` is delivered to the scope's mailbox and reaches the registry
+  on its own. `PgHostHandle::member_down(pid)`
+  -> `HostCommand::MemberDown` remains as the explicit entry point for a caller
+  that observed the exit itself; it reaps the pid from every group in every scope
   (one `PgHost::leave` per occurrence, so the per-occurrence `leave`
   notifications and the merged-overlay broadcast match OTP exactly (verified
   against OTP 29.0.1: a pid joined N times fires N `leave` notifications on
