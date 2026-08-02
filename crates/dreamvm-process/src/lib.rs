@@ -98,6 +98,52 @@ pub mod inbox_directory;
 pub mod live_set;
 #[cfg(feature = "test-observability")]
 pub mod message_observation;
+
+/// Record one BEAM selective-receive candidate peek when observation is on.
+///
+/// This hidden macro lets the interpreter share the process crate's feature
+/// decision. Its feature-off expansion is empty, so ordinary builds do not
+/// retain a counter call or evaluate either argument.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! observe_selective_receive_scan {
+    (optional $ctx:expr, $found:expr) => {
+        if let Some(ctx) = $ctx {
+            ctx.table.record_selective_receive_scan($found)
+        }
+    };
+    ($table:expr, $found:expr) => {
+        $table.record_selective_receive_scan($found)
+    };
+}
+
+#[cfg(not(feature = "test-observability"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! observe_selective_receive_scan {
+    (optional $ctx:expr, $found:expr) => {};
+    ($table:expr, $found:expr) => {};
+}
+
+/// Record one successful BEAM selective-receive removal when observation is on.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! observe_selective_receive_removal {
+    ($table:expr, $removed:expr) => {
+        if $removed {
+            $table.record_selective_receive_removal()
+        }
+    };
+}
+
+#[cfg(not(feature = "test-observability"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! observe_selective_receive_removal {
+    ($table:expr, $removed:expr) => {};
+}
 pub mod name_registry;
 mod pending;
 mod pending_work_limits;

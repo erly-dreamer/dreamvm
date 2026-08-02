@@ -27078,56 +27078,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // arrived (OTP reads the unmutated token fields at
             // `msg_instrs.tab:200`). Installation retains that exact snapshot
             // while updating the process-local clock and last-count beneath it.
-            let (arrived_token, armed_timer) = ctx
-                .with_current_process(&caller_erl_pid, |proc| {
-                    // Consume the matched message AND its token in lockstep: a
-                    // selective receive that skips K messages leaves the save
-                    // pointer at K, so the matched message is `mailbox[K]` and
-                    // its token is `mailbox_tokens[K]`.
-                    // `consume_current_msg_token` removes both at the
-                    // save-pointer index; the three-state token then drives
-                    // OTP's `remove_message` branch. Reading the FRONT token
-                    // (the old, buggy `pop_mailbox_token`) would act on message
-                    // 0's token instead of the matched message K's -- a
-                    // seq_trace desync for K >= 1.
-                    //
-                    // OTP `emu/msg_instrs.tab` `remove_message` branches on the
-                    // message's `ERL_MESSAGE_TOKEN` (the message AT THE SAVE
-                    // POINTER, `msgp = erts_msgq_peek_msg(c_p)`,
-                    // `erl_proc_sig_queue.h:2302`):
-                    //   - `NIL`          -> `SEQ_TRACE_TOKEN(c_p) = NIL` (RESET, no event)
-                    //   - `am_undefined` -> (fall through)              (PRESERVE)
-                    //   - tuple          -> `SEQ_TRACE_TOKEN(c_p) = token`
-                    //                       (INSTALL, then the clock/lastcnt
-                    //                       update lines 195-198 and RECEIVE event).
-                    let token = match proc.consume_current_msg_token() {
-                        // `am_undefined`: leave the active token untouched.
-                        dreamvm_process::MsgToken::Undefined => None,
-                        // `NIL`: reset the active token to `[]`. No seq_trace
-                        // RECEIVE event is emitted for a reset.
-                        dreamvm_process::MsgToken::Nil => {
-                            proc.reset_seq_trace_token();
-                            None
-                        }
-                        // A live token tuple: install it (updating the
-                        // process-local clock/last-count) and report it so the
-                        // RECEIVE event below emits with the AS-ARRIVED fields.
-                        dreamvm_process::MsgToken::Token(token) => {
-                            let arrived = (*token).clone();
-                            proc.apply_inbound_seq_trace_token(*token);
-                            Some(arrived)
-                        }
-                    };
-                    // The receive matched a message: disarm any `after`-timer so
-                    // a later sweep does not resume this process a second time.
-                    // Take the wheel ref here (clearing the candidate/fired
-                    // bookkeeping in the same borrow); the wheel entry itself is
-                    // cancelled below. OTP: `erts_cancel_proc_timer` on receive
-                    // completion (`emu/msg_instrs.tab`).
-                    let armed = proc.take_armed_receive_timer();
-                    (token, armed)
-                })
-                .unwrap_or((None, None));
+            let consumed = ctx.with_current_process(&caller_erl_pid, |proc| {
+                // Consume the matched message AND its token in lockstep: a
+                // selective receive that skips K messages leaves the save
+                // pointer at K, so the matched message is `mailbox[K]` and
+                // its token is `mailbox_tokens[K]`.
+                // `consume_current_msg_token` removes both at the
+                // save-pointer index; the three-state token then drives
+                // OTP's `remove_message` branch. Reading the FRONT token
+                // (the old, buggy `pop_mailbox_token`) would act on message
+                // 0's token instead of the matched message K's -- a
+                // seq_trace desync for K >= 1.
+                //
+                // OTP `emu/msg_instrs.tab` `remove_message` branches on the
+                // message's `ERL_MESSAGE_TOKEN` (the message AT THE SAVE
+                // POINTER, `msgp = erts_msgq_peek_msg(c_p)`,
+                // `erl_proc_sig_queue.h:2302`):
+                //   - `NIL`          -> `SEQ_TRACE_TOKEN(c_p) = NIL` (RESET, no event)
+                //   - `am_undefined` -> (fall through)              (PRESERVE)
+                //   - tuple          -> `SEQ_TRACE_TOKEN(c_p) = token`
+                //                       (INSTALL, then the clock/lastcnt
+                //                       update lines 195-198 and RECEIVE event).
+                let token = match proc.consume_current_msg_token() {
+                    // `am_undefined`: leave the active token untouched.
+                    dreamvm_process::MsgToken::Undefined => None,
+                    // `NIL`: reset the active token to `[]`. No seq_trace
+                    // RECEIVE event is emitted for a reset.
+                    dreamvm_process::MsgToken::Nil => {
+                        proc.reset_seq_trace_token();
+                        None
+                    }
+                    // A live token tuple: install it (updating the
+                    // process-local clock/last-count) and report it so the
+                    // RECEIVE event below emits with the AS-ARRIVED fields.
+                    dreamvm_process::MsgToken::Token(token) => {
+                        let arrived = (*token).clone();
+                        proc.apply_inbound_seq_trace_token(*token);
+                        Some(arrived)
+                    }
+                };
+                // The receive matched a message: disarm any `after`-timer so
+                // a later sweep does not resume this process a second time.
+                // Take the wheel ref here (clearing the candidate/fired
+                // bookkeeping in the same borrow); the wheel entry itself is
+                // cancelled below. OTP: `erts_cancel_proc_timer` on receive
+                // completion (`emu/msg_instrs.tab`).
+                let armed = proc.take_armed_receive_timer();
+                (token, armed)
+            });
+            dreamvm_process::observe_selective_receive_removal!(ctx.table, consumed.is_some());
+            let (arrived_token, armed_timer) = consumed.unwrap_or((None, None));
 
             // Seq_trace RECEIVE event: emit using the token AS IT ARRIVED (its
             // unmutated `{Lastcnt, Serial}` and `Sender`), gated on the token's

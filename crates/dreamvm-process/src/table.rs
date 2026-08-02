@@ -55,7 +55,7 @@ use crate::inbox::{NifSendReservation, StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
 use crate::message_observation::{
-    LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
+    AliasStageOutcome, LocalDeliveryOutcome, MailboxTargetState, MessageCounters, MessageSnapshot,
 };
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, NativeSpawner};
@@ -2503,6 +2503,21 @@ impl ProcessTable {
         self.message_observation.take()
     }
 
+    /// Record one interpreter or JIT selective-receive candidate peek.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_selective_receive_scan(&mut self, found: bool) {
+        self.message_observation
+            .record_selective_receive_scan(found);
+    }
+
+    /// Record one message removed by interpreter or JIT selective receive.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_selective_receive_removal(&mut self) {
+        self.message_observation.record_selective_receive_removal();
+    }
+
     /// Notify the installed trace implementation that `msg` became visible in
     /// `target`'s mailbox. Delivery paths that fold signals directly into an
     /// inbox use this after releasing their process borrow.
@@ -4773,7 +4788,12 @@ impl ProcessTable {
             "alias routing requires an owner from this VM identity domain"
         );
         let exact_owner = owner;
-        let owner_key = self.packed_local_pid_key(&exact_owner)?;
+        let Some(owner_key) = self.packed_local_pid_key(&exact_owner) else {
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_alias_stage(AliasStageOutcome::DeadDrop);
+            return None;
+        };
         // Not resident in this table -> the owner is sibling-owned or stolen away.
         // Stage the AliasMsg into its migration-stable producer via the directory
         // (the single visibility point, ordered with the DOWN), then Wake its
@@ -4796,6 +4816,12 @@ impl ProcessTable {
                 let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
                 #[cfg(not(feature = "unsafe-arena"))]
                 let transient = msg.clone();
+                #[cfg(feature = "test-observability")]
+                self.message_observation
+                    .record_alias_stage(AliasStageOutcome::Transfer);
+                #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+                self.message_observation
+                    .record_alias_signal_detach(msg.heap_word_size());
                 if dreamvm_resources::alias_trace::enabled() {
                     dreamvm_resources::alias_trace::record_stage(
                         &alias,
@@ -4824,6 +4850,9 @@ impl ProcessTable {
                 return Some(exact_owner);
             }
             // Absent from this table and the directory: the owner is dead. Drop.
+            #[cfg(feature = "test-observability")]
+            self.message_observation
+                .record_alias_stage(AliasStageOutcome::DeadDrop);
             return None;
         }
         // Resident owner. ADR 0022 point 4 (single visibility point): fold any
@@ -4835,7 +4864,9 @@ impl ProcessTable {
         if self.inbox_directory.is_some() {
             self.ingest(&exact_owner);
         }
-        if let Some(proc) = self.processes.get_mut_by_key(owner_key) {
+        #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+        let msg_words = msg.heap_word_size();
+        let admitted = if let Some(proc) = self.processes.get_mut_by_key(owner_key) {
             if dreamvm_resources::alias_trace::enabled() {
                 let status = match proc.status {
                     ProcessStatus::Waiting => "Waiting",
@@ -4866,7 +4897,21 @@ impl ProcessTable {
             Some(exact_owner)
         } else {
             None
+        };
+        #[cfg(feature = "test-observability")]
+        if admitted.is_some() {
+            self.message_observation
+                .record_alias_stage(AliasStageOutcome::Resident);
+        } else {
+            self.message_observation
+                .record_alias_stage(AliasStageOutcome::DeadDrop);
         }
+        #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
+        if admitted.is_some() {
+            self.message_observation
+                .record_alias_signal_detach(msg_words);
+        }
+        admitted
     }
 
     /// The VM domain's current wire-visible node atom.
@@ -8181,7 +8226,7 @@ impl ProcessTable {
         let observer_key = self.packed_local_pid_key(observer_pid)?;
         let target_key = self.packed_local_pid_key(target_pid)?;
 
-        if observer_key == target_key {
+        let established = if observer_key == target_key {
             let proc = self.processes.get_mut_by_key(observer_key)?;
             let proc_pid = proc.pid.clone();
             let r = proc.rare_mut();
@@ -8190,14 +8235,17 @@ impl ProcessTable {
                 OutgoingMonitorTarget::Pid(proc_pid.clone()),
             );
             r.monitors_in.insert(monitor_ref.clone(), proc_pid);
-            return Some(MonitorRef(monitor_ref));
-        }
-
-        let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
-        let (Some(observer), Some(target)) = (observer, target) else {
-            return None;
+            Some(MonitorRef(monitor_ref))
+        } else {
+            let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
+            let (Some(observer), Some(target)) = (observer, target) else {
+                return None;
+            };
+            Some(SignalDispatch::monitor(observer, target, monitor_ref))
         };
-        Some(SignalDispatch::monitor(observer, target, monitor_ref))
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_monitor_setup();
+        established
     }
 
     /// Cancel a monitor from `observer_pid`.
@@ -8221,57 +8269,64 @@ impl ProcessTable {
         mref: &MonitorRef,
         flush: bool,
     ) -> bool {
-        if mref.0.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        let Some(observer_key) = self.packed_local_pid_key(observer_pid) else {
-            return false;
-        };
-        if flush {
-            self.ingest_staged_for_down_scrub(observer_pid);
-        }
-
-        let Some(target_key) = self.packed_local_pid_key(target_pid) else {
-            let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
+        let accepted = (|| {
+            if mref.0.local_parts(&self.identity_domain).is_none() {
                 return false;
-            };
-            Self::clear_observer_monitor(observer, mref, flush);
-            self.monitor_tags.remove(&mref.0);
-            return true;
-        };
-
-        if observer_key == target_key {
-            let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
-                return false;
-            };
-            if Self::clear_observer_monitor(observer, mref, flush) {
-                observer.rare_mut().monitors_in.remove(&mref.0);
             }
-            self.monitor_tags.remove(&mref.0);
-            return true;
-        }
+            let Some(observer_key) = self.packed_local_pid_key(observer_pid) else {
+                return false;
+            };
+            if flush {
+                self.ingest_staged_for_down_scrub(observer_pid);
+            }
 
-        let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
-        let Some(observer) = observer else {
-            return false;
-        };
-        if let Some(target) = target {
-            // Live-target path: clear both sides + flush.
-            SignalDispatch::demonitor(observer, target, mref, flush);
-        } else {
-            // Dead-target path: observer-side cleanup only. Removes the
-            // stale `monitors_out[ref]` entry and, if `flush = true`,
-            // scrubs any pending DOWN from BOTH the mailbox (a DOWN already
-            // converted to a term by a previous drain) AND the signal queue
-            // (a `Signal::Down` enqueued by `exit_process` but not yet
-            // drained at `LoopRec`). Without scrubbing both, `gen_server:call`'s
-            // post-reply demonitor can leave a stale DOWN that surfaces as an
-            // unexpected message on the observer's next `receive`.
-            Self::clear_observer_monitor(observer, mref, flush);
+            let Some(target_key) = self.packed_local_pid_key(target_pid) else {
+                let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
+                    return false;
+                };
+                Self::clear_observer_monitor(observer, mref, flush);
+                self.monitor_tags.remove(&mref.0);
+                return true;
+            };
+
+            if observer_key == target_key {
+                let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
+                    return false;
+                };
+                if Self::clear_observer_monitor(observer, mref, flush) {
+                    observer.rare_mut().monitors_in.remove(&mref.0);
+                }
+                self.monitor_tags.remove(&mref.0);
+                return true;
+            }
+
+            let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
+            let Some(observer) = observer else {
+                return false;
+            };
+            if let Some(target) = target {
+                // Live-target path: clear both sides + flush.
+                SignalDispatch::demonitor(observer, target, mref, flush);
+            } else {
+                // Dead-target path: observer-side cleanup only. Removes the
+                // stale `monitors_out[ref]` entry and, if `flush = true`,
+                // scrubs any pending DOWN from BOTH the mailbox (a DOWN already
+                // converted to a term by a previous drain) AND the signal queue
+                // (a `Signal::Down` enqueued by `exit_process` but not yet
+                // drained at `LoopRec`). Without scrubbing both, `gen_server:call`'s
+                // post-reply demonitor can leave a stale DOWN that surfaces as an
+                // unexpected message on the observer's next `receive`.
+                Self::clear_observer_monitor(observer, mref, flush);
+            }
+            // Drop any custom DOWN tag for this monitor (it will never fire now).
+            self.monitor_tags.remove(&mref.0);
+            true
+        })();
+        #[cfg(feature = "test-observability")]
+        if accepted {
+            self.message_observation.record_demonitor();
         }
-        // Drop any custom DOWN tag for this monitor (it will never fire now).
-        self.monitor_tags.remove(&mref.0);
-        true
+        accepted
     }
 
     /// Cancel an outgoing monitor that has no process pid on this VM.
@@ -9712,6 +9767,8 @@ impl ProcessTable {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(alias, owner);
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_alias_registration();
         true
     }
 
@@ -9828,6 +9885,8 @@ impl ProcessTable {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert_priority(alias, owner);
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_alias_registration();
         true
     }
 
@@ -9853,6 +9912,29 @@ impl ProcessTable {
             .get(alias)
     }
 
+    /// Revalidate an alias signal at its receiver-owned conversion point.
+    ///
+    /// Sender-side resolution only chooses the owner to route to. This second
+    /// lookup decides whether the arrival-ordered signal converts or drops. An
+    /// active result is immediately followed by one receiver-home payload copy
+    /// and one mailbox admission in the interpreter drain.
+    #[doc(hidden)]
+    pub fn revalidate_alias_message(&mut self, owner: &Pid, alias: &DreamRef, msg: &Term) -> bool {
+        let active = self.resolve_alias(alias).is_some();
+        #[cfg(feature = "test-observability")]
+        {
+            self.message_observation
+                .record_alias_revalidation(active, msg.heap_word_size());
+            if active && let Some(process) = self.get(owner) {
+                let state = MailboxTargetState::from_process(process);
+                self.message_observation.record_mailbox_enqueue(state);
+            }
+        }
+        #[cfg(not(feature = "test-observability"))]
+        let _ = (owner, msg);
+        active
+    }
+
     /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
     /// returning the owner it was bound to.
     pub fn remove_alias(&mut self, alias: &DreamRef) -> Option<Pid> {
@@ -9868,6 +9950,10 @@ impl ProcessTable {
         // remove (already gone).
         if dreamvm_resources::alias_trace::enabled() {
             dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
+        }
+        #[cfg(feature = "test-observability")]
+        if removed.is_some() {
+            self.message_observation.record_alias_removal();
         }
         removed
     }
@@ -10553,6 +10639,8 @@ impl ProcessTable {
             // destination wheel (the wheel entry itself is per-scheduler).
             proc.receive_timeout_deadline = Some(deadline);
         }
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_receive_timer_arm();
     }
 
     /// Arm a native selective-receive (`NativeOutcome::AwaitMailbox`) deadline
@@ -10645,6 +10733,8 @@ impl ProcessTable {
     pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
         // `now` is only used for the discarded remaining-ms return value.
         self.timers.cancel(timer_ref, 0);
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_receive_timer_cancellation();
     }
 
     /// Take the post-receive resume IP recorded when a receive-after timer
@@ -11658,6 +11748,99 @@ mod tests {
         assert_eq!(t.message_observation(), MessageSnapshot::default());
     }
 
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn message_observation_counts_alias_and_call_lifecycle_domains() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let owner = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let alias = t
+            .identity_domain()
+            .mint_ref([700, 0, 0])
+            .expect("valid alias ref");
+        let msg = Term::tuple(vec![Term::from(1_i64), Term::from(2_i64)]);
+        let msg_words = msg.heap_word_size();
+
+        assert!(t.insert_alias(alias.clone(), owner.clone()));
+        assert_eq!(
+            t.deliver_send(&caller, &Term::reference(alias.clone()), &msg, false,)
+                .expect("local alias send"),
+            Some(owner.clone())
+        );
+        assert!(t.revalidate_alias_message(&owner, &alias, &msg));
+        assert_eq!(t.remove_alias(&alias), Some(owner.clone()));
+        assert!(!t.revalidate_alias_message(&owner, &alias, &msg));
+
+        let ghost = t
+            .identity_domain()
+            .mint_pid(9999, 9999)
+            .expect("valid absent owner");
+        let dead_alias = t
+            .identity_domain()
+            .mint_ref([701, 0, 0])
+            .expect("valid dead alias ref");
+        assert!(t.insert_alias(dead_alias.clone(), ghost));
+        assert_eq!(
+            t.deliver_send(
+                &caller,
+                &Term::reference(dead_alias),
+                &Term::from(3_i64),
+                false,
+            )
+            .expect("dead local alias send"),
+            None
+        );
+
+        let monitor_ref = t
+            .identity_domain()
+            .mint_ref([702, 0, 0])
+            .expect("valid monitor ref");
+        let monitor = t
+            .monitor(&caller, &target, monitor_ref)
+            .expect("live monitor setup");
+        assert!(t.demonitor(&caller, &target, &monitor, false));
+
+        t.arm_receive_timer(&caller, 100, 42);
+        t.cancel_receive_timer(&caller);
+        t.record_selective_receive_scan(true);
+        t.record_selective_receive_scan(false);
+        t.record_selective_receive_removal();
+
+        let snapshot = t.message_observation();
+        assert_eq!(snapshot.alias_stage_attempts(), 2);
+        assert_eq!(snapshot.classified_alias_stage_outcomes(), 2);
+        assert_eq!(snapshot.alias_resident_stages(), 1);
+        assert_eq!(snapshot.alias_transfer_stages(), 0);
+        assert_eq!(snapshot.alias_dead_drops(), 1);
+        #[cfg(feature = "unsafe-arena")]
+        {
+            assert_eq!(snapshot.alias_signal_detach_operations(), 1);
+            assert_eq!(snapshot.alias_signal_detach_words(), msg_words);
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            assert_eq!(snapshot.alias_signal_detach_operations(), 0);
+            assert_eq!(snapshot.alias_signal_detach_words(), 0);
+        }
+        assert_eq!(snapshot.alias_receiver_revalidations(), 2);
+        assert_eq!(snapshot.classified_alias_revalidation_outcomes(), 2);
+        assert_eq!(snapshot.alias_conversions(), 1);
+        assert_eq!(snapshot.alias_conversion_drops(), 1);
+        assert_eq!(snapshot.alias_conversion_copy_operations(), 1);
+        assert_eq!(snapshot.alias_conversion_copy_words(), msg_words);
+        assert_eq!(snapshot.alias_registrations(), 2);
+        assert_eq!(snapshot.alias_removals(), 1);
+        assert_eq!(snapshot.monitor_setups(), 1);
+        assert_eq!(snapshot.demonitor_operations(), 1);
+        assert_eq!(snapshot.receive_timer_arms(), 1);
+        assert_eq!(snapshot.receive_timer_cancellations(), 1);
+        assert_eq!(snapshot.selective_receive_scans(), 2);
+        assert_eq!(snapshot.selective_receive_scan_hits(), 1);
+        assert_eq!(snapshot.selective_receive_removals(), 1);
+        assert_eq!(snapshot.mailbox_enqueues(), 1);
+    }
+
     #[test]
     fn nif_send_reports_delivery_and_preserves_sequence_trace_state() {
         let mut t = table();
@@ -12467,6 +12650,19 @@ mod tests {
                 assert_eq!(*msg, Term::from(123i64));
             }
             other => panic!("expected an AliasMsg signal, got {other:?}"),
+        }
+        #[cfg(feature = "test-observability")]
+        {
+            let snapshot = t.message_observation();
+            assert_eq!(snapshot.alias_stage_attempts(), 1);
+            assert_eq!(snapshot.classified_alias_stage_outcomes(), 1);
+            assert_eq!(snapshot.alias_resident_stages(), 0);
+            assert_eq!(snapshot.alias_transfer_stages(), 1);
+            assert_eq!(snapshot.alias_dead_drops(), 0);
+            #[cfg(feature = "unsafe-arena")]
+            assert_eq!(snapshot.alias_signal_detach_operations(), 1);
+            #[cfg(not(feature = "unsafe-arena"))]
+            assert_eq!(snapshot.alias_signal_detach_operations(), 0);
         }
     }
 

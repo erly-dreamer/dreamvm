@@ -561,6 +561,34 @@ trap waits separated. Payload `copy_into`, live sequence-token label
 send-path call sites that actually invoke them. The counters do not inspect
 term contents or infer scheduler placement.
 
+Alias replies have a separate two-stage contract because sender resolution is
+not mailbox admission. After a live alias resolves, the sender classifies one
+staging attempt as resident admission, producer transfer, or dead-owner drop.
+The receiver later revalidates the alias in arrival order and classifies that
+attempt as conversion or inactive-alias drop. These invariants therefore hold
+for every stopped aggregate:
+
+- alias staging attempts equal resident stages plus transfer stages plus
+  dead-owner drops;
+- receiver revalidations equal conversions plus conversion drops; and
+- conversion copies equal conversions because each accepted signal performs
+  one receiver-home payload copy before mailbox admission.
+
+The alias copy counters also record structural heap words. Signal-detach calls
+exist only with `unsafe-arena`, matching the physical detach boundary. Receiver
+conversion always calls `Term::copy_into`; the snapshot collector implements
+that ownership transfer as a clone. Monitor setup and accepted demonitor
+operations, successful alias registration and removal, and receive-after timer
+arm and cancellation counts expose the surrounding `gen:call` lifecycle.
+
+Selective-receive scan, hit, and removal counters cover both typed bytecode and
+process-aware JIT helpers. Hidden macros inherit the process crate's feature
+decision, so an ordinary interpreter build expands those observation points to
+nothing. Together these domains support matched `gen_server` ladders without
+requiring a quiet host: infinite-timeout `call`, alias-based request waiting,
+and finite-timeout call differ by exact monitor, alias, and timer work rather
+than wall-clock inference.
+
 ## Feature flags
 
 - `fault-inject` enables test hooks used to force narrow race windows. It is not

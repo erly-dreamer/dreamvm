@@ -93,6 +93,26 @@ pub struct MessageSnapshot {
     payload_copy_operations: u64,
     token_label_copy_operations: u64,
     off_heap_detach_operations: u64,
+    alias_stage_attempts: u64,
+    alias_resident_stages: u64,
+    alias_transfer_stages: u64,
+    alias_dead_drops: u64,
+    alias_signal_detach_operations: u64,
+    alias_signal_detach_words: u64,
+    alias_receiver_revalidations: u64,
+    alias_conversions: u64,
+    alias_conversion_drops: u64,
+    alias_conversion_copy_operations: u64,
+    alias_conversion_copy_words: u64,
+    monitor_setups: u64,
+    demonitor_operations: u64,
+    alias_registrations: u64,
+    alias_removals: u64,
+    receive_timer_arms: u64,
+    receive_timer_cancellations: u64,
+    selective_receive_scans: u64,
+    selective_receive_scan_hits: u64,
+    selective_receive_removals: u64,
 }
 
 impl MessageSnapshot {
@@ -158,6 +178,119 @@ impl MessageSnapshot {
         self.off_heap_detach_operations
     }
 
+    /// Alias-message staging attempts after sender-side alias resolution.
+    pub const fn alias_stage_attempts(self) -> u64 {
+        self.alias_stage_attempts
+    }
+
+    /// Alias signals admitted directly to a resident owner.
+    pub const fn alias_resident_stages(self) -> u64 {
+        self.alias_resident_stages
+    }
+
+    /// Alias signals admitted to a sibling owner's stable producer.
+    pub const fn alias_transfer_stages(self) -> u64 {
+        self.alias_transfer_stages
+    }
+
+    /// Alias signals dropped because the resolved owner was no longer live.
+    pub const fn alias_dead_drops(self) -> u64 {
+        self.alias_dead_drops
+    }
+
+    /// Alias payload detach calls at resident or cross-scheduler admission.
+    pub const fn alias_signal_detach_operations(self) -> u64 {
+        self.alias_signal_detach_operations
+    }
+
+    /// Structural payload words visited by alias signal detach calls.
+    pub const fn alias_signal_detach_words(self) -> u64 {
+        self.alias_signal_detach_words
+    }
+
+    /// Receiver-side alias activity checks at signal conversion.
+    pub const fn alias_receiver_revalidations(self) -> u64 {
+        self.alias_receiver_revalidations
+    }
+
+    /// Active alias signals converted into mailbox messages.
+    pub const fn alias_conversions(self) -> u64 {
+        self.alias_conversions
+    }
+
+    /// Inactive alias signals discarded at receiver conversion.
+    pub const fn alias_conversion_drops(self) -> u64 {
+        self.alias_conversion_drops
+    }
+
+    /// Receiver-home payload copies performed by alias conversion.
+    pub const fn alias_conversion_copy_operations(self) -> u64 {
+        self.alias_conversion_copy_operations
+    }
+
+    /// Structural payload words visited by alias conversion copies.
+    pub const fn alias_conversion_copy_words(self) -> u64 {
+        self.alias_conversion_copy_words
+    }
+
+    /// Resident-table process-monitor relationships successfully established.
+    pub const fn monitor_setups(self) -> u64 {
+        self.monitor_setups
+    }
+
+    /// Demonitor requests accepted for a live local observer.
+    pub const fn demonitor_operations(self) -> u64 {
+        self.demonitor_operations
+    }
+
+    /// Process aliases successfully registered by this table.
+    pub const fn alias_registrations(self) -> u64 {
+        self.alias_registrations
+    }
+
+    /// Active process aliases successfully removed by this table.
+    pub const fn alias_removals(self) -> u64 {
+        self.alias_removals
+    }
+
+    /// Receive-after timers successfully armed for resident processes.
+    pub const fn receive_timer_arms(self) -> u64 {
+        self.receive_timer_arms
+    }
+
+    /// Armed receive-after timers cancelled through their retained ref.
+    pub const fn receive_timer_cancellations(self) -> u64 {
+        self.receive_timer_cancellations
+    }
+
+    /// BEAM selective-receive candidate peeks.
+    pub const fn selective_receive_scans(self) -> u64 {
+        self.selective_receive_scans
+    }
+
+    /// Selective-receive peeks that found a candidate message.
+    pub const fn selective_receive_scan_hits(self) -> u64 {
+        self.selective_receive_scan_hits
+    }
+
+    /// Messages removed after a successful selective-receive match.
+    pub const fn selective_receive_removals(self) -> u64 {
+        self.selective_receive_removals
+    }
+
+    /// Total classified outcomes for the alias-staging attempt invariant.
+    pub fn classified_alias_stage_outcomes(self) -> u64 {
+        self.alias_resident_stages
+            .saturating_add(self.alias_transfer_stages)
+            .saturating_add(self.alias_dead_drops)
+    }
+
+    /// Total classified outcomes for receiver-side alias revalidation.
+    pub fn classified_alias_revalidation_outcomes(self) -> u64 {
+        self.alias_conversions
+            .saturating_add(self.alias_conversion_drops)
+    }
+
     /// Total classified outcomes for the local-delivery attempt invariant.
     pub fn classified_local_delivery_outcomes(self) -> u64 {
         self.resident_admissions
@@ -197,6 +330,60 @@ impl MessageSnapshot {
         self.off_heap_detach_operations = self
             .off_heap_detach_operations
             .saturating_add(other.off_heap_detach_operations);
+        self.alias_stage_attempts = self
+            .alias_stage_attempts
+            .saturating_add(other.alias_stage_attempts);
+        self.alias_resident_stages = self
+            .alias_resident_stages
+            .saturating_add(other.alias_resident_stages);
+        self.alias_transfer_stages = self
+            .alias_transfer_stages
+            .saturating_add(other.alias_transfer_stages);
+        self.alias_dead_drops = self.alias_dead_drops.saturating_add(other.alias_dead_drops);
+        self.alias_signal_detach_operations = self
+            .alias_signal_detach_operations
+            .saturating_add(other.alias_signal_detach_operations);
+        self.alias_signal_detach_words = self
+            .alias_signal_detach_words
+            .saturating_add(other.alias_signal_detach_words);
+        self.alias_receiver_revalidations = self
+            .alias_receiver_revalidations
+            .saturating_add(other.alias_receiver_revalidations);
+        self.alias_conversions = self
+            .alias_conversions
+            .saturating_add(other.alias_conversions);
+        self.alias_conversion_drops = self
+            .alias_conversion_drops
+            .saturating_add(other.alias_conversion_drops);
+        self.alias_conversion_copy_operations = self
+            .alias_conversion_copy_operations
+            .saturating_add(other.alias_conversion_copy_operations);
+        self.alias_conversion_copy_words = self
+            .alias_conversion_copy_words
+            .saturating_add(other.alias_conversion_copy_words);
+        self.monitor_setups = self.monitor_setups.saturating_add(other.monitor_setups);
+        self.demonitor_operations = self
+            .demonitor_operations
+            .saturating_add(other.demonitor_operations);
+        self.alias_registrations = self
+            .alias_registrations
+            .saturating_add(other.alias_registrations);
+        self.alias_removals = self.alias_removals.saturating_add(other.alias_removals);
+        self.receive_timer_arms = self
+            .receive_timer_arms
+            .saturating_add(other.receive_timer_arms);
+        self.receive_timer_cancellations = self
+            .receive_timer_cancellations
+            .saturating_add(other.receive_timer_cancellations);
+        self.selective_receive_scans = self
+            .selective_receive_scans
+            .saturating_add(other.selective_receive_scans);
+        self.selective_receive_scan_hits = self
+            .selective_receive_scan_hits
+            .saturating_add(other.selective_receive_scan_hits);
+        self.selective_receive_removals = self
+            .selective_receive_removals
+            .saturating_add(other.selective_receive_removals);
     }
 }
 
@@ -205,6 +392,13 @@ pub(crate) enum LocalDeliveryOutcome {
     ResidentAdmission,
     TransferHandoff,
     DeadTargetDrop,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AliasStageOutcome {
+    Resident,
+    Transfer,
+    DeadDrop,
 }
 
 /// Mutable counters owned exclusively by one process table's caller thread.
@@ -262,6 +456,104 @@ impl MessageCounters {
             self.snapshot.off_heap_detach_operations.saturating_add(1);
     }
 
+    #[inline]
+    pub(crate) fn record_alias_stage(&mut self, outcome: AliasStageOutcome) {
+        self.snapshot.alias_stage_attempts = self.snapshot.alias_stage_attempts.saturating_add(1);
+        match outcome {
+            AliasStageOutcome::Resident => {
+                self.snapshot.alias_resident_stages =
+                    self.snapshot.alias_resident_stages.saturating_add(1);
+            }
+            AliasStageOutcome::Transfer => {
+                self.snapshot.alias_transfer_stages =
+                    self.snapshot.alias_transfer_stages.saturating_add(1);
+            }
+            AliasStageOutcome::DeadDrop => {
+                self.snapshot.alias_dead_drops = self.snapshot.alias_dead_drops.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    #[cfg(feature = "unsafe-arena")]
+    pub(crate) fn record_alias_signal_detach(&mut self, words: u64) {
+        self.snapshot.alias_signal_detach_operations = self
+            .snapshot
+            .alias_signal_detach_operations
+            .saturating_add(1);
+        self.snapshot.alias_signal_detach_words = self
+            .snapshot
+            .alias_signal_detach_words
+            .saturating_add(words);
+    }
+
+    #[inline]
+    pub(crate) fn record_alias_revalidation(&mut self, converted: bool, words: u64) {
+        self.snapshot.alias_receiver_revalidations =
+            self.snapshot.alias_receiver_revalidations.saturating_add(1);
+        if converted {
+            self.snapshot.alias_conversions = self.snapshot.alias_conversions.saturating_add(1);
+            self.snapshot.alias_conversion_copy_operations = self
+                .snapshot
+                .alias_conversion_copy_operations
+                .saturating_add(1);
+            self.snapshot.alias_conversion_copy_words = self
+                .snapshot
+                .alias_conversion_copy_words
+                .saturating_add(words);
+        } else {
+            self.snapshot.alias_conversion_drops =
+                self.snapshot.alias_conversion_drops.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_monitor_setup(&mut self) {
+        self.snapshot.monitor_setups = self.snapshot.monitor_setups.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_demonitor(&mut self) {
+        self.snapshot.demonitor_operations = self.snapshot.demonitor_operations.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_alias_registration(&mut self) {
+        self.snapshot.alias_registrations = self.snapshot.alias_registrations.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_alias_removal(&mut self) {
+        self.snapshot.alias_removals = self.snapshot.alias_removals.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_receive_timer_arm(&mut self) {
+        self.snapshot.receive_timer_arms = self.snapshot.receive_timer_arms.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_receive_timer_cancellation(&mut self) {
+        self.snapshot.receive_timer_cancellations =
+            self.snapshot.receive_timer_cancellations.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_selective_receive_scan(&mut self, found: bool) {
+        self.snapshot.selective_receive_scans =
+            self.snapshot.selective_receive_scans.saturating_add(1);
+        if found {
+            self.snapshot.selective_receive_scan_hits =
+                self.snapshot.selective_receive_scan_hits.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_selective_receive_removal(&mut self) {
+        self.snapshot.selective_receive_removals =
+            self.snapshot.selective_receive_removals.saturating_add(1);
+    }
+
     pub(crate) const fn snapshot(&self) -> MessageSnapshot {
         self.snapshot
     }
@@ -284,6 +576,13 @@ mod tests {
         let mut right = MessageCounters::default();
         right.record_local_delivery(LocalDeliveryOutcome::TransferHandoff);
         right.record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
+        right.record_alias_stage(AliasStageOutcome::Transfer);
+        right.record_alias_stage(AliasStageOutcome::DeadDrop);
+        right.record_alias_revalidation(true, 12);
+        right.record_alias_revalidation(false, 0);
+        right.record_selective_receive_scan(true);
+        right.record_selective_receive_scan(false);
+        right.record_selective_receive_removal();
 
         let mut merged = left.snapshot();
         merged.merge_from(right.snapshot());
@@ -296,5 +595,18 @@ mod tests {
         assert_eq!(merged.mailbox_enqueues(), 1);
         assert_eq!(merged.wake_eligible_mailbox_enqueues(), 1);
         assert_eq!(merged.payload_copy_operations(), 1);
+        assert_eq!(merged.alias_stage_attempts(), 2);
+        assert_eq!(merged.classified_alias_stage_outcomes(), 2);
+        assert_eq!(merged.alias_transfer_stages(), 1);
+        assert_eq!(merged.alias_dead_drops(), 1);
+        assert_eq!(merged.alias_receiver_revalidations(), 2);
+        assert_eq!(merged.classified_alias_revalidation_outcomes(), 2);
+        assert_eq!(merged.alias_conversions(), 1);
+        assert_eq!(merged.alias_conversion_drops(), 1);
+        assert_eq!(merged.alias_conversion_copy_operations(), 1);
+        assert_eq!(merged.alias_conversion_copy_words(), 12);
+        assert_eq!(merged.selective_receive_scans(), 2);
+        assert_eq!(merged.selective_receive_scan_hits(), 1);
+        assert_eq!(merged.selective_receive_removals(), 1);
     }
 }
