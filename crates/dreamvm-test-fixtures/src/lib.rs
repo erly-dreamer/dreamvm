@@ -177,6 +177,9 @@ static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 // active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
 // is a constant-addend loop for overflow-deopt testing.
 static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam");
+// Native-boundary attribution fixture. Its add_loop/2 body reaches the static
+// counters:add/3 BIF through CallExt while retaining a local self-tail loop.
+static SUBSYS_COUNTERS_BEAM: &[u8] = include_bytes!("../fixtures/subsys_counters.beam");
 // Allocation-pressure GC trigger: builds a large list in one
 // tail-recursive cons burst and returns {MinGcsBefore, MinGcsAfter, ListLen}
 // so the oracle can assert a GC fired during the build, not only
@@ -1862,6 +1865,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
         "lattice_loop" => LATTICE_LOOP_BEAM,
+        "subsys_counters" => SUBSYS_COUNTERS_BEAM,
         "alloc_pressure_probe" => ALLOC_PRESSURE_PROBE_BEAM,
         "heap_need_probe" => HEAP_NEED_PROBE_BEAM,
         "guards" => GUARDS_BEAM,
@@ -2678,6 +2682,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "statem_state_timeout_postpone",
         "statistics_profile_probe",
         "string_differential",
+        "subsys_counters",
         "sup_infinity_accept_child",
         "sup_infinity_accept_driver",
         "sup_infinity_accept_sup",

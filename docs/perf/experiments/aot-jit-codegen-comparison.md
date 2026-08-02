@@ -66,12 +66,15 @@ The landed seam performs the first paired comparison:
   relocations, and final placement without changing ordinary compilation; and
 - `cargo xtask capture-native-code` strictly loads one raw module, derives a
   current key from a reference runtime identity, compiles one exact Entry
-  definition through static and live producers, verifies the shared evidence,
-  and persists both canonical `.ndg` records. Its matched certificate exposes
-  canonical CLIF, source-table, semantic-decision, and runtime-helper equality
-  as separate dimensions. Helper calls carry stable catalog ordinals and exact
-  source attribution; static, live, and comparison identities must also share
-  the helper ABI fingerprint.
+  through static and live producers, verifies the shared evidence or one exact
+  static-rejection/live-definition route, and persists both canonical `.ndg`
+  records. Its matched-definition certificate exposes canonical CLIF,
+  source-table, semantic-decision, and runtime-helper equality as separate
+  dimensions. Its boundary-route certificate exposes the external call's BEAM
+  offset and MFA, live dispatch-slot lowering, interpreter-trampoline fallback,
+  and static-table BIF dispatch. Helper calls carry stable catalog ordinals and
+  exact source attribution; static, live, and comparison identities must also
+  share the helper ABI fingerprint.
 
 The complete object emitter consumes every current recipe family and retains
 per-definition code sizes, materials, local contexts, and relocations in the
@@ -82,8 +85,9 @@ that runtime manifest. The bounded limitations are:
   reasons;
 - the first orchestration command accepts only the Entry role and does not yet
   construct roots for tail, fused, or wrapper definitions;
-- planner rejection diagnostics remain outside this first successful-definition
-  workflow; and
+- rejection capture currently covers exact Entry-level external-call admission;
+  other planner rejection families remain outside the orchestration command;
+  and
 - the first completed experiment ends at the required negative result, so no
   candidate compiler edit proceeds to an A/B optimization measurement.
 

@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr};
+use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Instruction};
 use dreamvm_jit_cranelift::{
-    JitCompiler, NativeDiagnosticBatch, emit_static_module_artifact_with_diagnostics,
-    static_artifact_key, static_bif_abi_fingerprint,
+    DispatchTable, ExtView, JitCompiler, NativeDiagnosticBatch,
+    emit_static_module_artifact_with_diagnostics, static_artifact_key, static_bif_abi_fingerprint,
 };
 use dreamvm_native_code::{
     ArtifactKeyDigest, ArtifactManifest, ArtifactManifestDecodeLimits, Fingerprint,
-    NativeDiagnosticDirectory, NativeDiagnosticRecord, NativeFunctionIdentity, NativeFunctionRole,
-    NativeHelper, NativeSemanticDecision, NativeSourceId, NativeSourceLocation, RuntimeIdentity,
-    helper_abi_fingerprint,
+    NativeDiagnosticDirectory, NativeDiagnosticProduct, NativeDiagnosticRecord, NativeExitKind,
+    NativeFunctionIdentity, NativeFunctionRole, NativeHelper, NativeRejectionPhase,
+    NativeRejectionReason, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
+    RuntimeIdentity, helper_abi_fingerprint,
 };
 
 pub(crate) fn cmd_capture_native_code(args: &[String]) -> Result<(), String> {
@@ -27,10 +28,18 @@ pub(crate) fn cmd_capture_native_code(args: &[String]) -> Result<(), String> {
         captured.selected.entry_label()
     );
     println!("comparison-digest: {}", captured.comparison);
-    println!(
-        "matched-dimensions: canonical-clif source-table semantic-decisions runtime-helper-identities"
-    );
-    println!("canonical-clif-sha256: {}", captured.proof.canonical_clif);
+    println!("matched-route: {}", captured.proof.route.as_str());
+    if let Some(call) = &captured.proof.external_call {
+        println!(
+            "external-call-site: beam-offset={} target={}:{}/{} lowered=dispatch-slot fallback=interpreter-trampoline bif-dispatch=static-table",
+            call.offset, call.module, call.function, call.arity,
+        );
+    }
+    let clif_label = match captured.proof.route {
+        MatchedDiagnosticRoute::SharedDefinition => "canonical-clif-sha256",
+        MatchedDiagnosticRoute::StaticRejectionLiveDefinition => "live-canonical-clif-sha256",
+    };
+    println!("{clif_label}: {}", captured.proof.canonical_clif);
     println!("source-sites: {}", captured.proof.source_sites);
     println!("semantic-decisions: {}", captured.proof.semantic_decisions);
     println!("runtime-helper-abi: {}", captured.proof.helper_abi);
@@ -194,7 +203,6 @@ enum CaptureNativeCodeError {
     MissingEntry(u32),
     ArtifactKey(String),
     StaticCompile(String),
-    StaticArtifactMissing,
     StaticArtifactInvalid(String),
     LiveCompiler(String),
     LiveCompile(String),
@@ -202,7 +210,7 @@ enum CaptureNativeCodeError {
         producer: &'static str,
         actual: usize,
     },
-    RejectionRecord(&'static str),
+    UnexpectedRecord(&'static str),
     PairMismatch(&'static str),
     Storage(String),
 }
@@ -257,9 +265,6 @@ impl fmt::Display for CaptureNativeCodeError {
             Self::StaticCompile(message) => {
                 write!(formatter, "static diagnostic compilation failed: {message}")
             }
-            Self::StaticArtifactMissing => {
-                formatter.write_str("static diagnostic compilation admitted no native definitions")
-            }
             Self::StaticArtifactInvalid(message) => {
                 write!(
                     formatter,
@@ -277,11 +282,11 @@ impl fmt::Display for CaptureNativeCodeError {
             }
             Self::RecordCount { producer, actual } => write!(
                 formatter,
-                "{producer} diagnostic producer returned {actual} records; expected exactly one definition record"
+                "{producer} diagnostic producer returned {actual} records; expected exactly one record"
             ),
-            Self::RejectionRecord(producer) => write!(
+            Self::UnexpectedRecord(producer) => write!(
                 formatter,
-                "{producer} diagnostic producer returned a rejection; expected one definition record"
+                "{producer} diagnostic producer returned an unexpected record kind"
             ),
             Self::PairMismatch(dimension) => write!(
                 formatter,
@@ -305,11 +310,36 @@ struct CaptureResult {
 }
 
 struct MatchedDiagnosticProof {
+    route: MatchedDiagnosticRoute,
+    external_call: Option<ExternalCallSite>,
     canonical_clif: Fingerprint,
     source_sites: usize,
     semantic_decisions: usize,
     helper_abi: Fingerprint,
     runtime_helpers: Vec<MatchedRuntimeHelper>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchedDiagnosticRoute {
+    SharedDefinition,
+    StaticRejectionLiveDefinition,
+}
+
+impl MatchedDiagnosticRoute {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedDefinition => "shared-definition",
+            Self::StaticRejectionLiveDefinition => "static-rejection-live-definition",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalCallSite {
+    offset: u64,
+    module: String,
+    function: String,
+    arity: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +366,7 @@ fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, Captur
     let function = exact_entry(&module, options.entry_label)?;
     let function_name = function.name.clone();
     let function_arity = function.arity;
+    let external_call = exact_static_bif_callsite(&module, function);
     let selected = NativeFunctionIdentity::new(options.entry_label, options.role);
     let key = static_artifact_key(module.metadata.source_identity, runtime)
         .map_err(|error| CaptureNativeCodeError::ArtifactKey(error.to_string()))?;
@@ -347,23 +378,40 @@ fn capture_native_code(options: &CaptureOptions) -> Result<CaptureResult, Captur
         bif_table.as_ref(),
         &mut static_batch,
     )
-    .map_err(|error| CaptureNativeCodeError::StaticCompile(error.to_string()))?
-    .ok_or(CaptureNativeCodeError::StaticArtifactMissing)?;
-    static_artifact
-        .manifest()
-        .validate_object(static_artifact.object())
-        .map_err(|error| CaptureNativeCodeError::StaticArtifactInvalid(error.to_string()))?;
+    .map_err(|error| CaptureNativeCodeError::StaticCompile(error.to_string()))?;
+    if let Some(static_artifact) = static_artifact {
+        static_artifact
+            .manifest()
+            .validate_object(static_artifact.object())
+            .map_err(|error| CaptureNativeCodeError::StaticArtifactInvalid(error.to_string()))?;
+    }
 
     let mut live_batch = NativeDiagnosticBatch::new(selected, &key);
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table))
         .map_err(|error| CaptureNativeCodeError::LiveCompiler(error.to_string()))?;
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+    let mut dispatch = DispatchTable::default();
     let _compiled = compiler
-        .compile_function_with_diagnostics(&module, function_name, function_arity, &mut live_batch)
+        .compile_function_with_ext_diagnostics(
+            &module,
+            function_name,
+            function_arity,
+            &ExtView::new(),
+            &epoch,
+            &mut dispatch,
+            &mut live_batch,
+        )
         .map_err(|error| CaptureNativeCodeError::LiveCompile(error.to_string()))?;
 
-    let static_record = exactly_one_definition("static", static_batch)?;
-    let live_record = exactly_one_definition("live", live_batch)?;
-    let proof = validate_matched_pair(&static_record, &live_record, selected, key.digest())?;
+    let static_record = exactly_one_record("static", static_batch)?;
+    let live_record = exactly_one_record("live", live_batch)?;
+    let proof = validate_matched_pair(
+        &static_record,
+        &live_record,
+        selected,
+        key.digest(),
+        external_call.clone(),
+    )?;
 
     ensure_output_ready(&options.output)?;
     let directory = NativeDiagnosticDirectory::create(&options.output)
@@ -498,7 +546,7 @@ fn require_runtime_fingerprint(
     }
 }
 
-fn exactly_one_definition(
+fn exactly_one_record(
     producer: &'static str,
     batch: NativeDiagnosticBatch,
 ) -> Result<NativeDiagnosticRecord, CaptureNativeCodeError> {
@@ -510,12 +558,7 @@ fn exactly_one_definition(
         });
     }
     let record = records.pop().expect("one checked record remains");
-    match record {
-        NativeDiagnosticRecord::Definition(_) => Ok(record),
-        NativeDiagnosticRecord::Rejection(_) => {
-            Err(CaptureNativeCodeError::RejectionRecord(producer))
-        }
-    }
+    Ok(record)
 }
 
 fn validate_matched_pair(
@@ -523,14 +566,49 @@ fn validate_matched_pair(
     live_record: &NativeDiagnosticRecord,
     selected: NativeFunctionIdentity,
     comparison: ArtifactKeyDigest,
+    external_call: Option<ExternalCallSite>,
 ) -> Result<MatchedDiagnosticProof, CaptureNativeCodeError> {
-    let NativeDiagnosticRecord::Definition(static_definition) = static_record else {
-        return Err(CaptureNativeCodeError::RejectionRecord("static"));
-    };
     let NativeDiagnosticRecord::Definition(live_definition) = live_record else {
-        return Err(CaptureNativeCodeError::RejectionRecord("live"));
+        return Err(CaptureNativeCodeError::UnexpectedRecord("live"));
     };
 
+    let route = match static_record {
+        NativeDiagnosticRecord::Definition(static_definition) => {
+            validate_shared_definition(static_definition, live_definition, selected, comparison)?;
+            MatchedDiagnosticRoute::SharedDefinition
+        }
+        NativeDiagnosticRecord::Rejection(rejection) => {
+            validate_static_rejection(
+                rejection,
+                live_definition,
+                selected,
+                comparison,
+                external_call
+                    .as_ref()
+                    .ok_or(CaptureNativeCodeError::PairMismatch("external-call-site"))?,
+            )?;
+            MatchedDiagnosticRoute::StaticRejectionLiveDefinition
+        }
+    };
+    let live_helper_abi = live_definition.producer.dimensions().runtime.helper_abi;
+    let live_helpers = runtime_helpers(live_definition)?;
+    Ok(MatchedDiagnosticProof {
+        route,
+        external_call,
+        canonical_clif: live_definition.evidence.canonical_clif.sha256(),
+        source_sites: live_definition.sources.len(),
+        semantic_decisions: live_definition.decisions.len(),
+        helper_abi: live_helper_abi,
+        runtime_helpers: live_helpers,
+    })
+}
+
+fn validate_shared_definition(
+    static_definition: &dreamvm_native_code::NativeDefinitionDiagnostic,
+    live_definition: &dreamvm_native_code::NativeDefinitionDiagnostic,
+    selected: NativeFunctionIdentity,
+    comparison: ArtifactKeyDigest,
+) -> Result<(), CaptureNativeCodeError> {
     require_match(
         static_definition.definition.shared() == live_definition.definition.shared()
             && static_definition.definition.shared().function() == selected,
@@ -587,13 +665,110 @@ fn validate_matched_pair(
             == live_definition.producer.dimensions().compiler.version,
         "cranelift-version",
     )?;
-    Ok(MatchedDiagnosticProof {
-        canonical_clif: static_definition.evidence.canonical_clif.sha256(),
-        source_sites: static_definition.sources.len(),
-        semantic_decisions: static_definition.decisions.len(),
-        helper_abi: static_helper_abi,
-        runtime_helpers: static_helpers,
-    })
+    Ok(())
+}
+
+fn validate_static_rejection(
+    rejection: &dreamvm_native_code::NativeRejectionDiagnostic,
+    live_definition: &dreamvm_native_code::NativeDefinitionDiagnostic,
+    selected: NativeFunctionIdentity,
+    comparison: ArtifactKeyDigest,
+    external_call: &ExternalCallSite,
+) -> Result<(), CaptureNativeCodeError> {
+    require_match(
+        live_definition.definition.shared().function() == selected
+            && live_definition.definition.shared().source()
+                == dreamvm_ir::BeamSourceIdentity::RawBeam(rejection.raw_beam),
+        "source-and-definition",
+    )?;
+    require_match(
+        rejection.entry_label == selected.entry_label()
+            && rejection.navigation == live_definition.definition.navigation(),
+        "MFA-navigation",
+    )?;
+    require_match(
+        rejection.backend == live_definition.backend,
+        "backend-family",
+    )?;
+    require_match(
+        rejection.comparison_artifact == live_definition.comparison_artifact
+            && rejection
+                .comparison_artifact
+                .as_ref()
+                .is_some_and(|key| key.digest() == comparison),
+        "comparison-key",
+    )?;
+    require_match(
+        rejection.product == NativeDiagnosticProduct::StaticArtifact(comparison)
+            && rejection.phase == NativeRejectionPhase::Admission
+            && rejection.reason == NativeRejectionReason::UnsupportedOpcode,
+        "static-rejection",
+    )?;
+    require_match(
+        rejection.source
+            == Some(NativeSourceLocation::BeamInstruction {
+                offset: external_call.offset,
+            }),
+        "external-call-source",
+    )?;
+    require_match(
+        rejection.producer.dimensions().runtime.helper_abi
+            == live_definition.producer.dimensions().runtime.helper_abi,
+        "runtime-helper-abi",
+    )?;
+    require_match(
+        live_definition.decisions.iter().any(|decision| {
+            matches!(
+                decision,
+                NativeSemanticDecision::Exit {
+                    kind: NativeExitKind::Deopt,
+                    ..
+                }
+            )
+        }),
+        "live-deopt-exit",
+    )
+}
+
+fn exact_static_bif_callsite(
+    module: &DreamModule,
+    function: &FunctionIr,
+) -> Option<ExternalCallSite> {
+    let (start, end) = function_instruction_range(module, function);
+    module.instructions[start..end]
+        .iter()
+        .enumerate()
+        .find_map(|(index, instruction)| match instruction {
+            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
+                if dest.bif_ref().is_some() =>
+            {
+                Some(ExternalCallSite {
+                    offset: (start + index) as u64,
+                    module: dest.module.atom().as_str().to_owned(),
+                    function: dest.function.atom().as_str().to_owned(),
+                    arity: dest.arity,
+                })
+            }
+            _ => None,
+        })
+}
+
+fn function_instruction_range(module: &DreamModule, function: &FunctionIr) -> (usize, usize) {
+    let start = *module.label_offsets.get(&function.entry).unwrap_or(&0);
+    let mut end = module.instructions.len();
+    for offset in start..module.instructions.len() {
+        if matches!(module.instructions[offset], Instruction::FuncInfo { .. }) {
+            end = if offset > 0
+                && matches!(module.instructions[offset - 1], Instruction::Label { .. })
+            {
+                offset - 1
+            } else {
+                offset
+            };
+            break;
+        }
+    }
+    (start, end)
 }
 
 fn runtime_helpers(
@@ -815,8 +990,10 @@ mod tests {
             &live_record,
             result.selected,
             result.comparison,
+            result.proof.external_call.clone(),
         )
         .unwrap();
+        assert_eq!(proof.route, MatchedDiagnosticRoute::SharedDefinition);
         assert_eq!(proof.canonical_clif, result.proof.canonical_clif);
         assert_eq!(proof.source_sites, result.proof.source_sites);
         assert_eq!(proof.semantic_decisions, result.proof.semantic_decisions);
@@ -885,6 +1062,7 @@ mod tests {
                 &helper_drift,
                 result.selected,
                 result.comparison,
+                result.proof.external_call.clone(),
             ),
             Err(CaptureNativeCodeError::PairMismatch(
                 "runtime-helper-identities"
@@ -901,5 +1079,93 @@ mod tests {
             assert!(rendered.contains("[semantic-decisions]"));
             assert!(rendered.contains("[canonical-clif]"));
         }
+    }
+
+    #[test]
+    fn counters_callsite_exposes_static_rejection_and_live_trampoline_route() {
+        let root = tempfile::tempdir().unwrap();
+        let beam_path = root.path().join("subsys_counters.beam");
+        fs::write(
+            &beam_path,
+            dreamvm_test_fixtures::fixture_bytes("subsys_counters"),
+        )
+        .unwrap();
+
+        let bif_table = dreamvm::build_bif_table();
+        let reference_repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch"))
+                .unwrap();
+        let reference_module = lower_module(&reference_repr, &bif_table).unwrap();
+        let reference_key = static_artifact_key(
+            reference_module.metadata.source_identity,
+            test_runtime(&bif_table),
+        )
+        .unwrap();
+        let reference = emit_static_module_artifact(&reference_module, &reference_key, &bif_table)
+            .unwrap()
+            .unwrap();
+        let manifest_path = root.path().join("reference.manifest");
+        fs::write(&manifest_path, reference.manifest().canonical_bytes()).unwrap();
+
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
+                .unwrap();
+        let module = lower_module(&repr, &bif_table).unwrap();
+        let add_loop = module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
+            .unwrap();
+        let result = capture_native_code(&CaptureOptions {
+            beam: beam_path,
+            runtime_manifest: manifest_path,
+            entry_label: add_loop.entry.0,
+            role: NativeFunctionRole::Entry,
+            output: root.path().join("diagnostics"),
+        })
+        .unwrap();
+
+        assert_eq!(
+            result.proof.route,
+            MatchedDiagnosticRoute::StaticRejectionLiveDefinition
+        );
+        let call = result.proof.external_call.as_ref().unwrap();
+        assert_eq!(
+            (call.module.as_str(), call.function.as_str(), call.arity),
+            ("counters", "add", 3)
+        );
+        let static_record =
+            NativeDiagnosticRecord::decode(&fs::read(&result.static_path).unwrap()).unwrap();
+        let NativeDiagnosticRecord::Rejection(rejection) = static_record else {
+            panic!("static counters capture must be a rejection");
+        };
+        assert_eq!(rejection.phase, NativeRejectionPhase::Admission);
+        assert_eq!(rejection.reason, NativeRejectionReason::UnsupportedOpcode);
+        assert_eq!(
+            rejection.source,
+            Some(NativeSourceLocation::BeamInstruction {
+                offset: call.offset
+            })
+        );
+        assert!(rejection.detail.contains("counters:add/3"));
+
+        let live_record =
+            NativeDiagnosticRecord::decode(&fs::read(&result.live_path).unwrap()).unwrap();
+        let NativeDiagnosticRecord::Definition(live) = live_record else {
+            panic!("live counters capture must be a definition");
+        };
+        assert!(
+            live.evidence
+                .canonical_clif
+                .value()
+                .contains("call_indirect")
+        );
+        assert!(live.decisions.iter().any(|decision| matches!(
+            decision,
+            NativeSemanticDecision::Exit {
+                kind: NativeExitKind::Deopt,
+                ..
+            }
+        )));
     }
 }

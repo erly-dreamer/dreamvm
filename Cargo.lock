@@ -7192,6 +7192,7 @@ dependencies = [
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
  "dreamvm-bif-ssl",
+ "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-jit-cranelift",
  "dreamvm-loader",

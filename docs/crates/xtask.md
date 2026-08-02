@@ -165,14 +165,21 @@ Reporting + lifecycle:
   `RuntimeIdentity` from a strict reference artifact manifest, and construct a
   fresh static key with the current compiler and target policy. The first
   command accepts only an exact Entry label. It compiles that function through
-  both the static object and finalized live JIT producers, requires their
-  source identity, definition, MFA navigation, backend family, comparison key,
-  recipe, source table, semantic decisions, canonical completed CLIF, and
-  Cranelift version to match. It separately projects helper catalog identities
+  both the static object and finalized live JIT producers. When both tiers
+  admit the definition, it requires their source identity, definition, MFA
+  navigation, backend family, comparison key, recipe, source table, semantic
+  decisions, canonical completed CLIF, and Cranelift version to match. When
+  static admission rejects an external BIF call but live JIT admits its caller,
+  it instead requires one exact static rejection and one live definition for
+  the same raw source, Entry, MFA, backend, comparison key, and helper ABI. The
+  certificate names the external call's BEAM offset and MFA, live dispatch-slot
+  lowering, interpreter trampoline fallback, and static-table BIF dispatch.
+  It separately projects helper catalog identities
   and their source sites, and requires the static, live, and comparison-key
   helper ABI fingerprints to agree. Its stdout certificate reports the shared
-  CLIF hash, source and decision counts, and each helper ordinal with its BEAM
-  or synthetic attribution before persisting both strict records through
+  CLIF hash for matched definitions or the live CLIF hash for a boundary route,
+  source and decision counts, and each helper ordinal with its BEAM or synthetic
+  attribution before persisting both strict records through
   `NativeDiagnosticDirectory`. The reference helper and BIF ABI fingerprints
   must match the inventories linked into xtask before compilation. The output
   path must be absent or empty before compilation. Producer policy, placement,
@@ -272,8 +279,9 @@ Reporting + lifecycle:
   the stronger check.
 - `prune-worktrees` never deletes the worktree it runs from.
 - `capture-native-code` refuses a populated output directory, non-Entry roots,
-  missing or multiply observed definitions, and any mismatch in the shared
-  lowering dimensions before it persists either side of the pair.
+  missing or multiply observed records, and any mismatch in either the shared
+  definition contract or the exact static-rejection/live-definition route
+  before it persists either side of the pair.
 - The load-bearing pure logic (layer-map coverage, upward-violation
   detection, `bif-gap-sweep` caller-union and known-BIF aggregation,
   the wants_process dual-spelling scan, fixture provenance triggers,
@@ -296,6 +304,10 @@ Reporting + lifecycle:
   and passed through the inspector renderer without starting an external
   disassembler. The proof requires one `BsMatch` helper at a real BEAM source
   site and corrupts that helper identity to prove the comparison fails closed.
+  The committed `subsys_counters:add_loop/2` fixture separately proves that its
+  `counters:add/3` CallExt site produces an exact static admission rejection,
+  a finalized live body containing dispatch-slot `call_indirect`, and a typed
+  deopt exit for interpreter-trampoline replay.
 - **No differential oracle for xtask itself.** Per ADR 0008's
   "Optional" category, xtask has no independently-BEAM-observable
   behaviour; the oracle discipline applies to the crates it generates
@@ -322,7 +334,7 @@ never part of any shipped crate's compiled output.
   (`dreamvm-bif-lists`, `-maps`, `-crypto`, `-asn1`, `-inet`, `-ssl`,
   `-file`, `dreamvm-persistent-term`): linked so the registry
   integrity checks and `bif-gap-sweep` walk the real BIF surface.
-- `dreamvm`, `dreamvm-atom-table`, `dreamvm-ir`,
+- `dreamvm`, `dreamvm-atom-table`, `dreamvm-ir`, `dreamvm-interp`,
   `dreamvm-jit-cranelift`, and `dreamvm-native-code`: assemble the complete BIF
   inventory, strictly lower one raw module, invoke the two existing diagnostic
   producers, validate their match contract, and persist their canonical

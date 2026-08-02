@@ -85,11 +85,12 @@ use dreamvm_native_code::{
     HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeCodePlacement, NativeCompilerEvidence,
     NativeDefinitionDiagnostic, NativeDiagnosticArtifactKey, NativeDiagnosticBackend,
     NativeDiagnosticBytes, NativeDiagnosticDefinition, NativeDiagnosticMfa,
-    NativeDiagnosticProducerIdentity, NativeDiagnosticRecord, NativeDiagnosticRelocation,
-    NativeDiagnosticRelocationKind, NativeDiagnosticRelocationTarget, NativeDiagnosticText,
-    NativeDiagnosticValue, NativeEmissionRecipe, NativeExitKind, NativeFunctionIdentity,
-    NativeFunctionRole, NativeGuardDisposition, NativeGuardKind, NativeHelper,
-    NativeMachineSourceRange, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
+    NativeDiagnosticProducerIdentity, NativeDiagnosticProduct, NativeDiagnosticRecord,
+    NativeDiagnosticRelocation, NativeDiagnosticRelocationKind, NativeDiagnosticRelocationTarget,
+    NativeDiagnosticText, NativeDiagnosticValue, NativeEmissionRecipe, NativeExitKind,
+    NativeFunctionIdentity, NativeFunctionRole, NativeGuardDisposition, NativeGuardKind,
+    NativeHelper, NativeMachineSourceRange, NativeRejectionDiagnostic, NativeRejectionPhase,
+    NativeRejectionReason, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
     NativeSourceSite, NativeTypeFact, NativeTypeFactId, ObjectFormat, PersistentArtifactError,
     PersistentArtifactKey, RuntimeHelperBinding, RuntimeIdentity, SyntheticSourceKind, TargetSpec,
     UnsupportedTarget,
@@ -291,6 +292,10 @@ impl NativeDiagnosticBatch {
 
     fn push(&mut self, capture: DiagnosticDefinitionCapture) -> Result<(), JitError> {
         let record = capture.finish()?;
+        self.push_record(record)
+    }
+
+    fn push_record(&mut self, record: NativeDiagnosticRecord) -> Result<(), JitError> {
         // Run the strict standalone validator while the producer still owns
         // every piece of evidence. This catches noncanonical construction at
         // the compiler boundary instead of persisting a record no reader can
@@ -1495,6 +1500,47 @@ impl JitCompiler {
         }
     }
 
+    /// Compile one cross-module caller while collecting an opt-in diagnostic.
+    ///
+    /// This is the observed counterpart of [`Self::compile_function_with_ext`].
+    /// It uses the same epoch-guarded dispatch-slot admission as scheduled live
+    /// JIT compilation, including a trampoline slot for an uncompiled target.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same compilation, finalization, poison, and diagnostic
+    /// capture errors as [`Self::compile_function_with_diagnostics`].
+    pub fn compile_function_with_ext_diagnostics(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+        ext_view: &ExtView,
+        code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
+        dispatch: &mut DispatchTable,
+        diagnostics: &mut NativeDiagnosticBatch,
+    ) -> Result<CompiledFunction, JitError> {
+        if self.poisoned {
+            return Err(JitError::CompilerPoisoned);
+        }
+        match self.compile_function_with_ext_inner(
+            module,
+            name,
+            arity,
+            ext_view,
+            Some(code_load_epoch),
+            dispatch,
+            Some(diagnostics),
+        ) {
+            Ok(compiled) => Ok(compiled),
+            Err(JitError::FinalizePanicked { message }) => {
+                self.poisoned = true;
+                Err(JitError::FinalizePanicked { message })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Compile one function, threading a cross-module `CallExt` target view.
     ///
     /// `ext_view` maps a callee `(module, func, arity)` to its target
@@ -1687,6 +1733,24 @@ impl JitCompiler {
                         Some(code_load_epoch),
                         true,
                     )?;
+                    let function_identity =
+                        NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry);
+                    let diagnostic_request = diagnostics
+                        .take()
+                        .filter(|batch| {
+                            batch.wants(module.metadata.source_identity, function_identity)
+                        })
+                        .map(|batch| LiveDiagnosticRequest {
+                            producer: diagnostic_producer(
+                                &batch.comparison,
+                                self.jit_module.isa(),
+                                CpuProfile::HostDetected {
+                                    detector: "cranelift-native".to_owned(),
+                                },
+                                false,
+                            ),
+                            batch,
+                        });
                     let mut compiled = compile_one_ext(
                         &mut self.jit_module,
                         module,
@@ -1696,7 +1760,7 @@ impl JitCompiler {
                         &ext,
                         true,
                         self.bif_table.as_ref(),
-                        None,
+                        diagnostic_request,
                     )?;
                     compiled._native_callees = owned_callees;
                     // `compile_one_ext` set `has_ext_calls` from the non-empty ext
@@ -4169,6 +4233,8 @@ pub fn emit_static_module_artifact_with_diagnostics(
 ) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
     let graph = ArtifactModulePlan::new(module, key, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)?;
+    record_selected_static_rejection(module, key, &graph, diagnostics)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
     if graph.definitions.is_empty() {
         return Ok(None);
     }
@@ -4184,6 +4250,86 @@ pub fn emit_static_module_artifact_with_diagnostics(
     .map_err(StaticArtifactEmissionErrorInner::from)
     .map_err(StaticArtifactEmissionError::from)
     .map(Some)
+}
+
+fn record_selected_static_rejection(
+    module: &DreamModule,
+    key: &PersistentArtifactKey,
+    graph: &ArtifactModulePlan,
+    diagnostics: &mut NativeDiagnosticBatch,
+) -> Result<(), ArtifactObjectError> {
+    let selected = diagnostics.selected();
+    if selected.role() != NativeFunctionRole::Entry
+        || !graph.rejected_entries.contains(&selected.entry_label())
+        || !diagnostics.wants(module.metadata.source_identity, selected)
+    {
+        return Ok(());
+    }
+    let function = module
+        .functions
+        .iter()
+        .find(|function| function.entry.0 == selected.entry_label())
+        .ok_or(ArtifactObjectError::MissingRecipeEntry {
+            definition: selected,
+            entry_label: selected.entry_label(),
+        })?;
+    let (start, end) = function_instruction_range(module, function);
+    let callsite =
+        module.instructions[start..end]
+            .iter()
+            .enumerate()
+            .find_map(|(index, instruction)| match instruction {
+                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
+                    if !is_static_append_call_ext(instruction)
+                        && !is_never_returning_error_call(instruction) =>
+                {
+                    Some((
+                        start + index,
+                        format!(
+                            "external call to {}:{}/{} is outside static artifact admission",
+                            dest.module.atom().as_str(),
+                            dest.function.atom().as_str(),
+                            dest.arity
+                        ),
+                    ))
+                }
+                _ => None,
+            });
+    let Some((offset, detail)) = callsite else {
+        // The artifact plan intentionally retains only rejected labels. Do not
+        // infer a reason for another rejection family from that lossy set.
+        return Ok(());
+    };
+    let source = Some(NativeSourceLocation::BeamInstruction {
+        offset: offset as u64,
+    });
+    let dreamvm_ir::BeamSourceIdentity::RawBeam(raw_beam) = module.metadata.source_identity else {
+        return Err(ArtifactObjectError::Lowering(JitError::DiagnosticCapture {
+            message: "static rejection diagnostic source is synthetic".to_owned(),
+        }));
+    };
+    let object_module = baseline_object_module(key)?;
+    let record = NativeDiagnosticRecord::Rejection(NativeRejectionDiagnostic {
+        raw_beam,
+        producer: diagnostic_producer(
+            diagnostics.comparison_artifact(),
+            object_module.isa(),
+            CpuProfile::Baseline,
+            true,
+        ),
+        comparison_artifact: Some(diagnostics.comparison.clone()),
+        backend: NativeDiagnosticBackend::Cranelift,
+        product: NativeDiagnosticProduct::StaticArtifact(key.digest()),
+        entry_label: selected.entry_label(),
+        navigation: diagnostic_navigation(module, function),
+        phase: NativeRejectionPhase::Admission,
+        reason: NativeRejectionReason::UnsupportedOpcode,
+        detail,
+        source,
+    });
+    diagnostics
+        .push_record(record)
+        .map_err(ArtifactObjectError::Lowering)
 }
 
 /// Construct the exact persistent key accepted by the static Cranelift

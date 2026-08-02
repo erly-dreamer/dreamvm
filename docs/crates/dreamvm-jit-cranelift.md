@@ -416,6 +416,17 @@ elision, or exit. A bit-syntax material decision uses the retained store's
 actual ordinal. Available type facts are not marked consumed unless the
 existing `IsInteger` fact-elision branch reads them.
 
+The observed live entry point can also use the same `ExtView`, code-load epoch,
+and persistent dispatch table as scheduled cross-module JIT compilation. The
+`subsys_counters:add_loop/2` diagnostic proves the exact boundary case. Static
+artifact planning records an admission rejection at the BEAM offset of
+`counters:add/3`, while live compilation emits the caller's dispatch-slot
+`call_indirect` and its typed deopt exit. An empty external-target view leaves
+the slot on the existing interpreter trampoline. Replay then resolves the
+already-lowered static BIF reference through the interpreter's BIF table. This
+is route evidence only; it does not admit `counters:add/3` into static lowering
+or add a counters-specific telemetry path.
+
 The backend observer runs after `define_function` and before context clear. It
 owns the raw completed CLIF, a comparison CLIF whose definition name and every
 user external-name table entry are structurally rewritten to typed native
