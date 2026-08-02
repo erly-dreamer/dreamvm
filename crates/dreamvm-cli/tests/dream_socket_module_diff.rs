@@ -69,6 +69,264 @@ main(_) ->
     halt(0).
 "#;
 
+/// Modern Unix-domain stream lifecycle, pathname and Linux abstract addresses,
+/// metadata/options, ordinary I/O, and sendfile under forced Unix-socket
+/// backpressure, including continuation, byte integrity, and cancellation.
+/// Fixed names are safe because each VM unlinks the pathname before and after
+/// its sequential run.
+const LOCAL_STREAM_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Path = <<"/tmp/dream-modern-local-stream.sock">>,
+    _ = file:delete(Path),
+    _ = file:delete([945]),
+    Source = <<"/tmp/dream-modern-local-sendfile.dat">>,
+    Payload = <<"modern-local-sendfile">>,
+    ok = file:write_file(Source, Payload),
+
+    BadProtocol = socket:open(local, stream, tcp),
+    BindResult =
+        fun(Addr) ->
+            {ok, S} = socket:open(local, stream, default),
+            Result = try socket:bind(S, Addr)
+                     catch Class:Reason -> {raised, Class, Reason}
+                     end,
+            ok = socket:close(S),
+            Result
+        end,
+    MissingPathMap = #{family => local},
+    ExtraKeyMap = #{family => local, path => <<"unused">>, extra => true},
+    MissingPath =
+        BindResult(MissingPathMap) =:=
+            {error, {invalid, {sockaddr, path, MissingPathMap}}},
+    ExtraKey =
+        BindResult(ExtraKeyMap) =:=
+            {error, {invalid, {sockaddr, {keys, [extra]}, ExtraKeyMap}}},
+    BadPathMap = #{family => local, path => not_a_path},
+    BadPath = BindResult(BadPathMap) =:=
+                  {error, {invalid, {sockaddr, path, BadPathMap}}},
+    TooManyListMap = #{family => local, path => lists:duplicate(256, $a)},
+    TooManyList = BindResult(TooManyListMap) =:=
+                      {error, {invalid, {sockaddr, path, TooManyListMap}}},
+    TooManyBinaryMap =
+        #{family => local, path => binary:copy(<<$a>>, 256)},
+    TooManyBinary = BindResult(TooManyBinaryMap) =:=
+                        {error, {invalid, {sockaddr, path, TooManyBinaryMap}}},
+    ImproperMap = #{family => local, path => [945 | bad_tail]},
+    Improper = BindResult(ImproperMap) =:=
+                   {error, {invalid, {sockaddr, path, ImproperMap}}},
+    BadUnicode = BindResult(#{family => local, path => [16#D800]}),
+    PositiveBig = 1 bsl 100,
+    NegativeBig = -PositiveBig,
+    PositiveBigPath = [PositiveBig],
+    NegativeBigPath = [NegativeBig],
+    PositiveBigUnicode =
+        BindResult(#{family => local, path => PositiveBigPath}) =:=
+            {error, {invalid, {path, PositiveBigPath}}},
+    NegativeBigUnicode =
+        BindResult(#{family => local, path => NegativeBigPath}) =:=
+            {error, {invalid, {path, NegativeBigPath}}},
+    BadElement = BindResult(#{family => local, path => [bad_element]}),
+    UnicodeBind = BindResult(#{family => local, path => [945]}),
+    _ = file:delete([945]),
+    DeepPath = lists:foldl(fun(_, Acc) -> [Acc] end, [945], lists:seq(1, 4096)),
+    DeepBind = BindResult(#{family => local, path => DeepPath}),
+    _ = file:delete([945]),
+    AddressValidation =
+        {MissingPath,
+         ExtraKey,
+         BadPath,
+         TooManyList,
+         TooManyBinary,
+         Improper,
+         case BadUnicode of {error, {invalid, {path, _}}} -> true; _ -> false end,
+         PositiveBigUnicode,
+         NegativeBigUnicode,
+         BadElement,
+         UnicodeBind,
+         DeepBind},
+    {ok, MissingSocket} = socket:open(local, stream, default),
+    Missing = socket:connect(
+                MissingSocket,
+                #{family => local, path => <<"/tmp/dream-local-missing">>}),
+    ok = socket:close(MissingSocket),
+
+    CounterBefore = maps:get(counters, socket:info()),
+    {ok, CounterSocket} = socket:open(local, stream, default),
+    CounterDuring = maps:get(counters, socket:info()),
+    ok = socket:close(CounterSocket),
+    CounterAfter = maps:get(counters, socket:info()),
+    CounterDelta =
+        {{maps:get(num_dlocal, CounterDuring) -
+              maps:get(num_dlocal, CounterBefore),
+          maps:get(num_dinet6, CounterDuring) -
+              maps:get(num_dinet6, CounterBefore)},
+         {maps:get(num_dlocal, CounterAfter) -
+              maps:get(num_dlocal, CounterBefore),
+          maps:get(num_dinet6, CounterAfter) -
+              maps:get(num_dinet6, CounterBefore)}},
+
+    {ok, L} = socket:open(local, stream, default),
+    OpenInfo = socket:info(L),
+    ok = socket:bind(L, #{family => local, path => Path}),
+    {ok, #{family := local, path := Path}} = socket:sockname(L),
+    ok = socket:listen(L),
+    {select, AcceptInfo} = socket:accept(L, nowait),
+    AcceptCancel = socket:cancel(L, AcceptInfo),
+    AcceptMailbox = receive _ -> dirty after 0 -> clean end,
+    {ok, C} = socket:open(local, stream, default),
+    ok = socket:connect(C, #{family => local, path => binary_to_list(Path)}),
+    {ok, A} = socket:accept(L),
+    PathOf = fun({ok, #{family := local, path := P}}) -> P end,
+    Names =
+        {PathOf(socket:sockname(C)), PathOf(socket:peername(C)),
+         PathOf(socket:sockname(A)), PathOf(socket:peername(A))},
+    {select, RecvInfo} = socket:recv(A, 4, [], nowait),
+    RecvCancel = socket:cancel(A, RecvInfo),
+    RecvMailbox = receive _ -> dirty after 0 -> clean end,
+    ok = socket:send(C, <<"ping">>),
+    {ok, <<"ping">>} = socket:recv(A, 4),
+    ok = socket:setopt(C, socket, rcvbuf, 8192),
+    {ok, RcvBuf} = socket:getopt(C, socket, rcvbuf),
+    Meta =
+        {socket:getopt(C, otp, domain),
+         socket:getopt(C, socket, type),
+         socket:getopt(C, socket, protocol),
+         {maps:get(domain, OpenInfo), maps:get(type, OpenInfo),
+          maps:get(protocol, OpenInfo)},
+         is_integer(RcvBuf) andalso RcvBuf >= 8192},
+    {ok, Fd} = file:open(Source, [read, raw, binary]),
+    SendfileNowait = socket:sendfile(C, Fd, 0, 0, nowait),
+    ok = file:close(Fd),
+    {ok, Payload} = socket:recv(A, byte_size(Payload)),
+    {ok, Fd2} = file:open(Source, [read, raw, binary]),
+    SendfileSync = socket:sendfile(C, Fd2, 0, 0, 5000),
+    ok = file:close(Fd2),
+    {ok, Payload} = socket:recv(A, byte_size(Payload)),
+    BackpressureSendfile = sendfile_backpressure_case(),
+    ok = socket:shutdown(C, write),
+    Eof = socket:recv(A, 1),
+    ok = socket:close(A), ok = socket:close(C), ok = socket:close(L),
+
+    Abstract =
+        case os:type() of
+            {unix, linux} -> abstract_case();
+            _ -> unsupported
+        end,
+    io:format("local_stream=~0p~n",
+              [{socket:is_supported(local),
+                {BadProtocol, AddressValidation, Missing},
+                CounterDelta,
+                {AcceptCancel, AcceptMailbox, RecvCancel, RecvMailbox},
+                Names, Meta,
+                {SendfileNowait, SendfileSync, BackpressureSendfile}, Eof,
+                Abstract}]),
+    _ = file:delete(Path), _ = file:delete(Source), _ = file:delete([945]),
+    halt(0).
+
+abstract_case() ->
+    Name = <<0, "dream-modern-local-abstract">>,
+    Addr = #{family => local, path => Name},
+    {ok, L} = socket:open(local, stream, default),
+    ok = socket:bind(L, Addr), ok = socket:listen(L),
+    {ok, C} = socket:open(local, stream, default),
+    ok = socket:connect(C, Addr),
+    {ok, A} = socket:accept(L),
+    ok = socket:send(C, <<"a">>),
+    {ok, <<"a">>} = socket:recv(A, 1),
+    {ok, #{family := local, path := ListenerPath}} = socket:sockname(L),
+    {ok, #{family := local, path := ClientPeerPath}} = socket:peername(C),
+    ok = socket:close(A), ok = socket:close(C), ok = socket:close(L),
+    RawName = <<0, 255>>,
+    {ok, Raw} = socket:open(local, stream, default),
+    ok = socket:bind(Raw, #{family => local, path => RawName}),
+    {ok, #{family := local, path := RawPath}} = socket:sockname(Raw),
+    ok = socket:close(Raw),
+    {ListenerPath, ClientPeerPath, RawPath}.
+
+sendfile_backpressure_case() ->
+    Path = <<"/tmp/dream-modern-local-sendfile-backpressure.sock">>,
+    Source = <<"/tmp/dream-modern-local-sendfile-backpressure.dat">>,
+    _ = file:delete(Path), _ = file:delete(Source),
+    Pattern = list_to_binary(lists:seq(0, 255)),
+    Payload = binary:copy(Pattern, 8192),
+    Size = byte_size(Payload),
+    ok = file:write_file(Source, Payload),
+    {ok, L} = socket:open(local, stream, default),
+    ok = socket:bind(L, #{family => local, path => Path}),
+    ok = socket:listen(L),
+    {ok, C} = socket:open(local, stream, default),
+    ok = socket:setopt(C, socket, sndbuf, 4096),
+    ok = socket:connect(C, #{family => local, path => Path}),
+    {ok, A} = socket:accept(L),
+    ok = socket:setopt(A, socket, rcvbuf, 4096),
+
+    {ok, Fd} = file:open(Source, [read, raw, binary]),
+    First = socket:sendfile(C, Fd, 0, Size, nowait),
+    ok = file:close(Fd),
+    Parent = self(),
+    spawn(fun() -> Parent ! {drained, recv_exact(A, Size, [])} end),
+    {FirstSelected, Total, SelectCount} =
+        continue_sendfile(C, First, 0, Size, 0, 0),
+    Integrity =
+        receive
+            {drained, Received} -> Received =:= Payload
+        after 10000 -> timeout
+        end,
+
+    {ok, CancelFd} = file:open(Source, [read, raw, binary]),
+    CancelStart = socket:sendfile(C, CancelFd, 0, Size, nowait),
+    ok = file:close(CancelFd),
+    {CancelSelected, CancelResult} =
+        case CancelStart of
+            {select, {SelectInfo, _Bytes}} ->
+                {true, socket:cancel(C, SelectInfo)};
+            {select, SelectInfo} ->
+                {true, socket:cancel(C, SelectInfo)};
+            Other ->
+                {false, Other}
+        end,
+    CancelMailbox = receive _ -> dirty after 0 -> clean end,
+    ok = socket:close(A), ok = socket:close(C), ok = socket:close(L),
+    _ = file:delete(Path), _ = file:delete(Source),
+    {FirstSelected, Total =:= Size, SelectCount > 0, Integrity,
+     CancelSelected, CancelResult, CancelMailbox}.
+
+continue_sendfile(_Socket, {ok, Bytes}, _Offset, _Remaining, Total, Selects) ->
+    {Selects > 0, Total + Bytes, Selects};
+continue_sendfile(Socket, {select, {SelectInfo, Bytes}}, Offset, Remaining,
+                  Total, Selects) ->
+    ok = await_sendfile_select(Socket, SelectInfo),
+    NextOffset = Offset + Bytes,
+    NextRemaining = Remaining - Bytes,
+    Next = socket:sendfile(
+             Socket, SelectInfo, NextOffset, NextRemaining, nowait),
+    continue_sendfile(
+      Socket, Next, NextOffset, NextRemaining, Total + Bytes, Selects + 1);
+continue_sendfile(Socket, {select, SelectInfo}, Offset, Remaining,
+                  Total, Selects) ->
+    ok = await_sendfile_select(Socket, SelectInfo),
+    Next = socket:sendfile(Socket, SelectInfo, Offset, Remaining, nowait),
+    continue_sendfile(Socket, Next, Offset, Remaining, Total, Selects + 1).
+
+await_sendfile_select(Socket, {select_info, _Tag, Handle}) ->
+    receive
+        {'$socket', Socket, select, Handle} -> ok
+    after 10000 -> timeout
+    end.
+
+recv_exact(_Socket, 0, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+recv_exact(Socket, Remaining, Acc) ->
+    Length = erlang:min(Remaining, 65536),
+    case socket:recv(Socket, Length, [], 10000) of
+        {ok, Data} ->
+            recv_exact(Socket, Remaining - byte_size(Data), [Data | Acc]);
+        Other ->
+            {recv_error, Other, Remaining}
+    end.
+"#;
+
 /// A loopback `socket:*` UDP round-trip: open/bind two dgram sockets,
 /// `sendto`/`recvfrom` a datagram, verify the payload and that the source
 /// address is reported.
@@ -1715,6 +1973,43 @@ fn dream_socket_module_tcp_roundtrip_matches_otp() {
     );
 }
 
+/// The modern local-domain stream surface must preserve pathname and abstract
+/// addresses, unnamed peer endpoints, metadata, options, I/O, shutdown, and
+/// backpressured sendfile continuation/cancellation behavior from the pinned
+/// OTP host.
+#[test]
+fn dream_socket_local_stream_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-local-stream", LOCAL_STREAM_PROBE);
+    let otp = otp_line(&otp_root, &script, "local_stream=");
+    let dream = dream_line(&script, "local_stream=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print the local stream contract");
+    assert!(
+        otp_line.starts_with("local_stream={true,"),
+        "sanity: pinned OTP no longer advertises local sockets: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{ok,default}") && otp_line.contains("{local,stream,ip}"),
+        "sanity: pinned OTP local protocol metadata changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{{ok,21},{ok,21},")
+            && otp_line.contains("{true,true,true,true,true,ok,clean}"),
+        "sanity: pinned OTP local sendfile/shutdown behavior changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM modern local stream behavior diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// The native `socket:*` UDP round-trip (`sendto`/`recvfrom`) must deliver the
 /// datagram and report the source address identically on DREAM and OTP 29.0.1.
 #[test]
@@ -2485,7 +2780,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         "[{cmsg_cloexec,false},{confirm,false},{ctrunc,false},{dontroute,false},{eor,false},{errqueue,false},{more,false},{nosignal,false},{oob,false},{peek,false},{trunc,false},{notification,false}]"
     };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,true}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},[],[],false,true,{},false}}",
+        "dream_contract={{{{true,true,false,true}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},[],[],false,true,{},false}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(

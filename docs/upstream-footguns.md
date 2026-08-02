@@ -9,6 +9,24 @@ even when upstream behavior is intentional or cannot change yet.
 Keep this list selective. Add behavior that would plausibly mislead another
 implementer, and include the audit question, mechanism, mitigation, and test.
 
+## Modern socket counters
+
+### AF_LOCAL descriptors appear under `num_dinet6` in OTP 29.0.1
+
+- **Audit:** when implementing or interpreting `socket:info()` counters, does
+  AF_LOCAL change `num_dlocal`, or the counter the pinned OTP actually changes?
+- **What bit us:** the obvious implementation increments `num_dlocal`, but
+  OTP 29.0.1's `esock_inc_socket` and `esock_dec_socket` AF_LOCAL branches both
+  target `data.numDomainInet6`. The renderer maps the named fields correctly;
+  the typo is in descriptor lifecycle accounting.
+- **Mitigation:** preserve the pinned `{num_dlocal, num_dinet6}` delta of
+  `{0, 1}` while a local descriptor is live, and `{0, 0}` after close. Keep the
+  behavior linked to the upstream issue register and revisit it only with a
+  deliberate supported-OTP bump or an upstream fix.
+- **Test:** the modern Unix-stream differential measures counter deltas around
+  a single local open/close instead of asserting process-global absolute
+  values.
+
 ## Mutable local identity and ordered collections
 
 ### Starting distribution can invalidate retained pid key order

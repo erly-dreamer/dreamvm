@@ -2,7 +2,8 @@
 //!
 //! OTP's `socket.erl` delegates to `prim_socket.erl` and its `esock` NIF.
 //! DREAM does not implement the C NIF ABI; this module hosts the supported
-//! IPv4 and IPv6 stream and datagram operations directly in Rust.
+//! IPv4 and IPv6 stream/datagram operations and Unix-domain streams directly
+//! in Rust.
 //!
 //! ## Why intercept the `prim_socket` *public* API, not `nif_*`
 //!
@@ -66,7 +67,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use std::os::unix::io::{AsFd, OwnedFd};
+use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
@@ -82,8 +83,9 @@ thread_local! {
     /// the host descriptor allocation boundary.
     static HOST_SOCKET_OPEN_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
+use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::task::AbortHandle;
 
 use crate::trap::trap_io;
@@ -128,6 +130,7 @@ fn io_reason(e: &io::Error) -> &'static str {
         BrokenPipe => "epipe",
         TimedOut => "etimedout",
         PermissionDenied => "eacces",
+        NotFound => "enoent",
         WouldBlock => "eagain",
         UnexpectedEof => "closed",
         _ => match e.raw_os_error() {
@@ -139,6 +142,7 @@ fn io_reason(e: &io::Error) -> &'static str {
             Some(code) if code == libc::ENOPROTOOPT => "enoprotoopt",
             Some(code) if code == libc::EOPNOTSUPP => "enotsup",
             Some(code) if code == libc::EMSGSIZE => "emsgsize",
+            Some(code) if code == libc::ENAMETOOLONG => "enametoolong",
             _ => "einval",
         },
     }
@@ -417,6 +421,7 @@ fn ref_key(t: &Term) -> Option<RefKey> {
 enum SockDomain {
     Inet,
     Inet6,
+    Local,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -425,32 +430,159 @@ enum SockType {
     Dgram,
 }
 
-/// A connected TCP stream, split so a parked `recv` never blocks a concurrent
+/// A connected stream, split so a parked `recv` never blocks a concurrent
 /// `send`. The local/peer addresses are captured at accept/connect time because
 /// the split halves do not expose them.
 struct StreamState {
-    rd: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
+    rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
     /// `Option` lets abortive close consume the write half through
     /// `OwnedWriteHalf::forget`, suppressing Tokio's implicit graceful
     /// `shutdown(SHUT_WR)` so `SO_LINGER {true, 0}` can send an RST.
-    wr: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    wr: Arc<Mutex<Option<ModernWriteHalf>>>,
     /// A duplicated descriptor for synchronous control-plane operations.
     /// Socket options are shared by duplicated descriptors, and keeping this
     /// handle avoids contending with a receive that is awaiting readability.
     control: Option<socket2::Socket>,
-    local: SocketAddr,
-    peer: SocketAddr,
+    local: SocketEndpoint,
+    peer: SocketEndpoint,
+}
+
+enum ModernReadHalf {
+    Tcp(TcpOwnedReadHalf),
+    Unix(UnixOwnedReadHalf),
+}
+
+impl AsFd for ModernReadHalf {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(half) => half.as_ref().as_fd(),
+            Self::Unix(half) => half.as_ref().as_fd(),
+        }
+    }
+}
+
+impl ModernReadHalf {
+    async fn readable(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(half) => half.readable().await,
+            Self::Unix(half) => half.readable().await,
+        }
+    }
+}
+
+enum ModernWriteHalf {
+    Tcp(TcpOwnedWriteHalf),
+    Unix(UnixOwnedWriteHalf),
+}
+
+impl AsFd for ModernWriteHalf {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(half) => half.as_ref().as_fd(),
+            Self::Unix(half) => half.as_ref().as_fd(),
+        }
+    }
+}
+
+impl ModernWriteHalf {
+    fn forget(self) {
+        match self {
+            Self::Tcp(half) => half.forget(),
+            Self::Unix(half) => half.forget(),
+        }
+    }
+}
+
+enum ModernListener {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
+impl AsFd for ModernListener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(listener) => listener.as_fd(),
+            Self::Unix(listener) => listener.as_fd(),
+        }
+    }
+}
+
+impl ModernListener {
+    #[cfg(test)]
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(listener) => listener.local_addr(),
+            Self::Unix(_) => Err(io::ErrorKind::AddrNotAvailable.into()),
+        }
+    }
+
+    fn poll_accept(&self, context: &mut Context<'_>) -> Poll<io::Result<ModernStream>> {
+        match self {
+            Self::Tcp(listener) => match listener.poll_accept(context) {
+                Poll::Ready(Ok((stream, _))) => Poll::Ready(Ok(ModernStream::Tcp(stream))),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Unix(listener) => match listener.poll_accept(context) {
+                Poll::Ready(Ok((stream, _))) => Poll::Ready(Ok(ModernStream::Unix(stream))),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+enum ModernStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl From<TcpStream> for ModernStream {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+impl From<UnixStream> for ModernStream {
+    fn from(stream: UnixStream) -> Self {
+        Self::Unix(stream)
+    }
+}
+
+impl AsFd for ModernStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(stream) => stream.as_fd(),
+            Self::Unix(stream) => stream.as_fd(),
+        }
+    }
+}
+
+impl ModernStream {
+    fn take_error(&self) -> io::Result<Option<io::Error>> {
+        match self {
+            Self::Tcp(stream) => stream.take_error(),
+            Self::Unix(stream) => stream.take_error(),
+        }
+    }
+
+    fn into_socket(self) -> io::Result<socket2::Socket> {
+        match self {
+            Self::Tcp(stream) => stream.into_std().map(Into::into),
+            Self::Unix(stream) => stream.into_std().map(Into::into),
+        }
+    }
 }
 
 enum SockState {
     /// Freshly `open`ed or `bind`ed: still owns the raw `socket2` handle, from
     /// which `listen` builds a `TcpListener` and `connect` builds a `TcpStream`.
     Raw(socket2::Socket),
-    Listener(Arc<TcpListener>),
+    Listener(Arc<ModernListener>),
     Stream(StreamState),
     Udp(Arc<UdpSocket>),
     /// A non-blocking connect awaiting writability and caller-side finalize.
-    Connecting(TcpStream),
+    Connecting(ModernStream),
     Closed,
 }
 
@@ -670,6 +802,7 @@ struct GlobalSocketCounters {
     num_tstreams: u64,
     num_dinet: u64,
     num_dinet6: u64,
+    num_dlocal: u64,
     num_pip: u64,
     num_ptcp: u64,
     num_pudp: u64,
@@ -743,6 +876,11 @@ impl PrimSocketRegistry {
             match slot.domain {
                 SockDomain::Inet => counters.num_dinet += 1,
                 SockDomain::Inet6 => counters.num_dinet6 += 1,
+                // OTP 29.0.1 increments its AF_LOCAL descriptors under the
+                // IPv6 counter and leaves `num_dlocal` at zero. This is an
+                // upstream typo, but these counters are observable and the
+                // pinned behavior is the compatibility contract.
+                SockDomain::Local => counters.num_dinet6 += 1,
             }
             match slot.protocol {
                 libc::IPPROTO_IP => counters.num_pip += 1,
@@ -1258,7 +1396,7 @@ fn arm_queued_accept_ready(
     socket_ref: &Term,
     handle: &Term,
     registration: Arc<SelectRegistration>,
-    listener: Arc<TcpListener>,
+    listener: Arc<ModernListener>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1394,7 +1532,7 @@ fn arm_connect_ready(
 fn arm_queued_recv_ready(
     socket_ref: &Term,
     registration: Arc<SelectRegistration>,
-    rd: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
+    rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1429,17 +1567,14 @@ fn arm_queued_recv_ready(
 fn arm_queued_send_ready(
     socket_ref: &Term,
     registration: Arc<SelectRegistration>,
-    wr: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    wr: Arc<Mutex<Option<ModernWriteHalf>>>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let readiness_socket = {
         let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match write
-            .as_ref()
-            .map(|half| half.as_ref().as_fd().try_clone_to_owned())
-        {
+        match write.as_ref().map(|half| half.as_fd().try_clone_to_owned()) {
             Some(Ok(socket)) => socket,
             Some(Err(error)) => {
                 queue_select_notification(
@@ -1516,7 +1651,7 @@ fn arm_send_ready(
     socket_ref: &Term,
     handle: &Term,
     owner: Pid,
-    wr: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    wr: Arc<Mutex<Option<ModernWriteHalf>>>,
 ) {
     let Some(registration) = insert_select_registration(&slot.pending_send, handle, owner) else {
         return;
@@ -1744,25 +1879,248 @@ fn parse_v6(addr: Option<&Term>) -> Option<Ipv6Addr> {
     }
 }
 
-/// Parse a `socket:sockaddr()` map into a `std::net::SocketAddr`.
-fn parse_sockaddr(m: &Term) -> Option<SocketAddr> {
-    let family = map_get(m, "family");
-    let is_v6 = family.as_ref().and_then(atom_name) == Some("inet6");
-    let port = map_get(m, "port").as_ref().and_then(term_u16).unwrap_or(0);
-    let addr = map_get(m, "addr");
-    if is_v6 {
-        let ip = parse_v6(addr.as_ref())?;
-        Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
-    } else {
-        let ip = parse_v4(addr.as_ref())?;
-        Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+#[derive(Clone, Debug)]
+enum SocketEndpoint {
+    Inet(SocketAddr),
+    /// Public path bytes. A leading NUL is Linux's abstract namespace; an
+    /// empty binary is the unnamed endpoint.
+    Local(Vec<u8>),
+}
+
+enum SockaddrParseError {
+    Return(Term),
+    Raise(Exception),
+}
+
+fn invalid_sockaddr(address: Term) -> Term {
+    err_invalid(Term::tuple(vec![atom("sockaddr"), address]))
+}
+
+fn invalid_local_path(address: Term) -> Term {
+    err_invalid(Term::tuple(vec![atom("sockaddr"), atom("path"), address]))
+}
+
+fn map_pairs(m: &Term) -> Option<Vec<(Term, Term)>> {
+    match m.view() {
+        ReprView::Map(map) => Some(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        ReprView::HamtMap(map) => Some(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
-/// Build a `socket:sockaddr()` map from a `std::net::SocketAddr`.
-fn sockaddr_term(sa: &SocketAddr) -> Term {
-    match sa {
-        SocketAddr::V4(a) => {
+fn map_with_path(m: &Term, path: Vec<u8>) -> Term {
+    let mut pairs = map_pairs(m).expect("sockaddr is a map");
+    let value = Term::binary(path);
+    for (key, current) in &mut pairs {
+        if atom_name(key) == Some("path") {
+            *current = value;
+            return Term::map_from_pairs(pairs);
+        }
+    }
+    unreachable!("local sockaddr path was present")
+}
+
+fn local_extra_keys(m: &Term) -> Vec<Term> {
+    let mut keys: Vec<Term> = map_pairs(m)
+        .expect("sockaddr is a map")
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !matches!(atom_name(key), Some("family" | "path")))
+        .collect();
+    // `merge_sockaddr/2` uses `maps:fold` and prepends rejected keys. Flat-map
+    // iteration is term order, so the visible list is the reverse of it.
+    keys.sort();
+    keys.reverse();
+    keys
+}
+
+fn proper_list_len_at_most(path: &Term, limit: usize) -> bool {
+    let mut length = 0usize;
+    let mut current = path;
+    loop {
+        match current.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(_, tail) if length < limit => {
+                length += 1;
+                current = tail;
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LocalPathEncodingError {
+    Unicode,
+    Badarg,
+}
+
+fn native_name_encoding() -> dreamvm_resources::vm_settings::NativeNameEncoding {
+    use dreamvm_resources::vm_settings::NativeNameEncoding;
+
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.native_name_encoding()
+    })
+    .unwrap_or_else(|| {
+        for variable in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            if let Ok(value) = std::env::var(variable)
+                && !value.is_empty()
+            {
+                return if value.contains("UTF-8") {
+                    NativeNameEncoding::Utf8
+                } else {
+                    NativeNameEncoding::Latin1
+                };
+            }
+        }
+        NativeNameEncoding::Utf8
+    })
+}
+
+/// Iteratively encode Erlang chardata like
+/// `unicode:characters_to_binary(Path, file:native_name_encoding())`.
+///
+/// The explicit stack is intentional: local socket paths can contain deeply
+/// nested character-data lists, and validation must not consume the Rust call
+/// stack even though the public wrapper accepts that shape.
+fn encode_local_list_path(path: &Term) -> Result<Vec<u8>, LocalPathEncodingError> {
+    use dreamvm_resources::vm_settings::NativeNameEncoding;
+
+    let encoding = native_name_encoding();
+    let mut output = Vec::new();
+    let mut stack = vec![path];
+    while let Some(term) = stack.pop() {
+        match term.view() {
+            ReprView::Nil => {}
+            ReprView::Cons(head, tail) => {
+                stack.push(tail);
+                stack.push(head);
+            }
+            ReprView::Binary(bytes) => match encoding {
+                NativeNameEncoding::Utf8 => output.extend_from_slice(bytes),
+                NativeNameEncoding::Latin1 => {
+                    for byte in bytes {
+                        let mut encoded = [0u8; 4];
+                        output.extend_from_slice(
+                            char::from(*byte).encode_utf8(&mut encoded).as_bytes(),
+                        );
+                    }
+                }
+            },
+            ReprView::Int(value) => {
+                let character = match encoding {
+                    NativeNameEncoding::Utf8 => u32::try_from(value).ok().and_then(char::from_u32),
+                    NativeNameEncoding::Latin1 if (0..=255).contains(&value) => {
+                        char::from_u32(value as u32)
+                    }
+                    NativeNameEncoding::Latin1 => None,
+                }
+                .ok_or(LocalPathEncodingError::Unicode)?;
+                let mut encoded = [0u8; 4];
+                output.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+            }
+            // `unicode:characters_to_binary/2` classifies integers outside
+            // the Unicode-codepoint range as conversion errors, including
+            // values represented as BEAM bignums. `enc_path/1` turns that
+            // result into `{invalid,{path,Path}}`, not `badarg`.
+            ReprView::BigInt(_) => return Err(LocalPathEncodingError::Unicode),
+            _ => return Err(LocalPathEncodingError::Badarg),
+        }
+    }
+    if matches!(encoding, NativeNameEncoding::Utf8) && std::str::from_utf8(&output).is_err() {
+        return Err(LocalPathEncodingError::Unicode);
+    }
+    Ok(output)
+}
+
+fn parse_local_endpoint(m: &Term, path: &Term) -> Result<SocketEndpoint, SockaddrParseError> {
+    let (bytes, encoded_map) = match path.view() {
+        ReprView::Binary(bytes) if bytes.len() <= 255 => (bytes.to_vec(), m.clone()),
+        ReprView::Binary(_) => {
+            return Err(SockaddrParseError::Return(invalid_local_path(m.clone())));
+        }
+        ReprView::Nil | ReprView::Cons(_, _) if proper_list_len_at_most(path, 255) => {
+            let bytes = match encode_local_list_path(path) {
+                Ok(bytes) => bytes,
+                Err(LocalPathEncodingError::Unicode) => {
+                    return Err(SockaddrParseError::Return(err_invalid(Term::tuple(vec![
+                        atom("path"),
+                        path.clone(),
+                    ]))));
+                }
+                Err(LocalPathEncodingError::Badarg) => {
+                    return Err(SockaddrParseError::Raise(Exception::badarg_no_interner()));
+                }
+            };
+            let encoded_map = map_with_path(m, bytes.clone());
+            if bytes.len() > 255 {
+                return Err(SockaddrParseError::Return(invalid_local_path(encoded_map)));
+            }
+            (bytes, encoded_map)
+        }
+        _ => return Err(SockaddrParseError::Return(invalid_local_path(m.clone()))),
+    };
+
+    let extra_keys = local_extra_keys(&encoded_map);
+    if !extra_keys.is_empty() {
+        return Err(SockaddrParseError::Return(err_invalid(Term::tuple(vec![
+            atom("sockaddr"),
+            Term::tuple(vec![atom("keys"), term_list(extra_keys)]),
+            encoded_map,
+        ]))));
+    }
+    Ok(SocketEndpoint::Local(bytes))
+}
+
+/// Parse a public `socket:sockaddr()` map without losing Unix path bytes.
+fn parse_socket_endpoint(m: &Term) -> Result<SocketEndpoint, SockaddrParseError> {
+    let family = map_get(m, "family");
+    match family.as_ref().and_then(atom_name) {
+        Some("inet6") => {
+            let port = map_get(m, "port").as_ref().and_then(term_u16).unwrap_or(0);
+            let addr = map_get(m, "addr");
+            let ip = parse_v6(addr.as_ref())
+                .ok_or_else(|| SockaddrParseError::Return(invalid_sockaddr(m.clone())))?;
+            Ok(SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(
+                ip, port, 0, 0,
+            ))))
+        }
+        Some("local") => match map_get(m, "path") {
+            Some(path) => parse_local_endpoint(m, &path),
+            None => Err(SockaddrParseError::Return(invalid_local_path(m.clone()))),
+        },
+        Some("inet") | None => {
+            let port = map_get(m, "port").as_ref().and_then(term_u16).unwrap_or(0);
+            let addr = map_get(m, "addr");
+            let ip = parse_v4(addr.as_ref())
+                .ok_or_else(|| SockaddrParseError::Return(invalid_sockaddr(m.clone())))?;
+            Ok(SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(
+                ip, port,
+            ))))
+        }
+        _ => Err(SockaddrParseError::Return(invalid_sockaddr(m.clone()))),
+    }
+}
+
+fn parse_sockaddr(m: &Term) -> Option<SocketAddr> {
+    match parse_socket_endpoint(m).ok()? {
+        SocketEndpoint::Inet(address) => Some(address),
+        SocketEndpoint::Local(_) => None,
+    }
+}
+
+/// Build a public `socket:sockaddr()` map from a cached host endpoint.
+fn endpoint_term(endpoint: &SocketEndpoint) -> Term {
+    match endpoint {
+        SocketEndpoint::Inet(SocketAddr::V4(a)) => {
             let o = a.ip().octets();
             Term::map_from_pairs(vec![
                 (atom("family"), atom("inet")),
@@ -1773,7 +2131,7 @@ fn sockaddr_term(sa: &SocketAddr) -> Term {
                 ),
             ])
         }
-        SocketAddr::V6(a) => {
+        SocketEndpoint::Inet(SocketAddr::V6(a)) => {
             let s = a.ip().segments();
             Term::map_from_pairs(vec![
                 (atom("family"), atom("inet6")),
@@ -1786,7 +2144,15 @@ fn sockaddr_term(sa: &SocketAddr) -> Term {
                 (atom("scope_id"), Term::from(a.scope_id() as i64)),
             ])
         }
+        SocketEndpoint::Local(path) => Term::map_from_pairs(vec![
+            (atom("family"), atom("local")),
+            (atom("path"), Term::binary(path.clone())),
+        ]),
     }
+}
+
+fn sockaddr_term(address: &SocketAddr) -> Term {
+    endpoint_term(&SocketEndpoint::Inet(*address))
 }
 
 /// Flatten iodata (a binary or an iolist of binaries / byte integers) into a
@@ -1823,7 +2189,66 @@ fn s2_domain(d: SockDomain) -> socket2::Domain {
     match d {
         SockDomain::Inet => socket2::Domain::IPV4,
         SockDomain::Inet6 => socket2::Domain::IPV6,
+        SockDomain::Local => socket2::Domain::UNIX,
     }
+}
+
+fn local_rustix_addr(path: &[u8]) -> io::Result<rustix::net::SocketAddrUnix> {
+    if path.is_empty() {
+        return Ok(rustix::net::SocketAddrUnix::new_unnamed());
+    }
+    if path[0] == 0 {
+        return rustix::net::SocketAddrUnix::new_abstract_name(&path[1..]).map_err(Into::into);
+    }
+    rustix::net::SocketAddrUnix::new(path).map_err(Into::into)
+}
+
+fn bind_endpoint(socket: &socket2::Socket, endpoint: &SocketEndpoint) -> io::Result<()> {
+    match endpoint {
+        SocketEndpoint::Inet(address) => socket.bind(&(*address).into()),
+        SocketEndpoint::Local(path) if path.first() == Some(&0) || path.is_empty() => {
+            let address = local_rustix_addr(path)?;
+            rustix::net::bind(socket, &address).map_err(Into::into)
+        }
+        SocketEndpoint::Local(path) => {
+            use std::os::unix::ffi::OsStrExt;
+            socket.bind(&socket2::SockAddr::unix(std::ffi::OsStr::from_bytes(path))?)
+        }
+    }
+}
+
+fn connect_endpoint(socket: &socket2::Socket, endpoint: &SocketEndpoint) -> io::Result<()> {
+    match endpoint {
+        SocketEndpoint::Inet(address) => socket.connect(&(*address).into()),
+        SocketEndpoint::Local(path) if path.first() == Some(&0) || path.is_empty() => {
+            let address = local_rustix_addr(path)?;
+            rustix::net::connect(socket, &address).map_err(Into::into)
+        }
+        SocketEndpoint::Local(path) => {
+            use std::os::unix::ffi::OsStrExt;
+            socket.connect(&socket2::SockAddr::unix(std::ffi::OsStr::from_bytes(path))?)
+        }
+    }
+}
+
+fn endpoint_from_sockaddr(address: &socket2::SockAddr) -> Option<SocketEndpoint> {
+    if let Some(address) = address.as_socket() {
+        return Some(SocketEndpoint::Inet(address));
+    }
+    if address.family() as i32 != libc::AF_UNIX {
+        return None;
+    }
+    if let Some(name) = address.as_abstract_namespace() {
+        let mut path = Vec::with_capacity(name.len() + 1);
+        path.push(0);
+        path.extend_from_slice(name);
+        return Some(SocketEndpoint::Local(path));
+    }
+    if let Some(path) = address.as_pathname() {
+        use std::os::unix::ffi::OsStrExt;
+        return Some(SocketEndpoint::Local(path.as_os_str().as_bytes().to_vec()));
+    }
+    Some(SocketEndpoint::Local(Vec::new()))
 }
 
 fn connect_in_progress(e: &io::Error) -> bool {
@@ -1834,20 +2259,38 @@ fn connect_in_progress(e: &io::Error) -> bool {
         )
 }
 
-/// Read `local` and `peer` off a freshly-established `TcpStream`, defaulting to
-/// `0.0.0.0:0` if the kernel query fails (never fatal for the handle).
-fn stream_addrs(stream: &TcpStream) -> (SocketAddr, SocketAddr) {
-    let unspec = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-    (
-        stream.local_addr().unwrap_or(unspec),
-        stream.peer_addr().unwrap_or(unspec),
-    )
+fn stream_addrs(stream: &ModernStream) -> (SocketEndpoint, SocketEndpoint) {
+    let unspec = SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+    let socket = socket2::SockRef::from(stream);
+    let local = socket
+        .local_addr()
+        .ok()
+        .as_ref()
+        .and_then(endpoint_from_sockaddr)
+        .unwrap_or_else(|| unspec.clone());
+    let peer = socket
+        .peer_addr()
+        .ok()
+        .as_ref()
+        .and_then(endpoint_from_sockaddr)
+        .unwrap_or(unspec);
+    (local, peer)
 }
 
-fn make_stream_state(stream: TcpStream) -> SockState {
+fn make_stream_state(stream: impl Into<ModernStream>) -> SockState {
+    let stream = stream.into();
     let (local, peer) = stream_addrs(&stream);
     let control = socket2::SockRef::from(&stream).try_clone().ok();
-    let (rd, wr) = stream.into_split();
+    let (rd, wr) = match stream {
+        ModernStream::Tcp(stream) => {
+            let (read, write) = stream.into_split();
+            (ModernReadHalf::Tcp(read), ModernWriteHalf::Tcp(write))
+        }
+        ModernStream::Unix(stream) => {
+            let (read, write) = stream.into_split();
+            (ModernReadHalf::Unix(read), ModernWriteHalf::Unix(write))
+        }
+    };
     SockState::Stream(StreamState {
         rd: Arc::new(tokio::sync::Mutex::new(rd)),
         wr: Arc::new(Mutex::new(Some(wr))),
@@ -1878,7 +2321,7 @@ fn drop_socket_state(state: SockState) {
             .is_some_and(|duration| duration.is_zero())
             || write
                 .as_ref()
-                .and_then(|half| socket2::SockRef::from(half.as_ref()).linger().ok())
+                .and_then(|half| socket2::SockRef::from(half).linger().ok())
                 .flatten()
                 .is_some_and(|duration| duration.is_zero());
         if abortive && let Some(write) = write.take() {
@@ -1904,8 +2347,8 @@ fn close_slot_state(slot: &Slot) {
 fn reset_cancelled_connect(slot: &Slot) {
     let mut state = slot.state.lock().expect("slot");
     match std::mem::replace(&mut *state, SockState::Closed) {
-        SockState::Connecting(stream) => match stream.into_std() {
-            Ok(stream) => *state = SockState::Raw(stream.into()),
+        SockState::Connecting(stream) => match stream.into_socket() {
+            Ok(stream) => *state = SockState::Raw(stream),
             Err(_) => *state = SockState::Closed,
         },
         other => *state = other,
@@ -1933,7 +2376,7 @@ fn with_host_socket<T>(
                 .rd
                 .try_lock()
                 .map_err(|_| io::ErrorKind::WouldBlock)?;
-            operation(&socket2::SockRef::from(read.as_ref()))
+            operation(&socket2::SockRef::from(&*read))
         }
         SockState::Udp(socket) => operation(&socket2::SockRef::from(socket.as_ref())),
         SockState::Connecting(_) => Err(io::ErrorKind::WouldBlock.into()),
@@ -2032,6 +2475,7 @@ fn ps_open_4(
     let domain = match atom_name(&domain) {
         Some("inet") => SockDomain::Inet,
         Some("inet6") => SockDomain::Inet6,
+        Some("local") => SockDomain::Local,
         _ => return returned(err_invalid(Term::tuple(vec![atom("domain"), domain]))),
     };
     let typ = match atom_name(&typ) {
@@ -2039,6 +2483,9 @@ fn ps_open_4(
         Some("dgram") => SockType::Dgram,
         _ => return returned(err_invalid(Term::tuple(vec![atom("type"), typ]))),
     };
+    if domain == SockDomain::Local && typ != SockType::Stream {
+        return returned(err_atom("eafnosupport"));
+    }
     let protocol = match protocol_number(&protocol) {
         Ok(protocol) => protocol,
         Err(error) => return returned(error),
@@ -2061,9 +2508,10 @@ fn ps_open_4(
     let owner = async_bif::owning_pid_attribution()
         .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
     let effective_protocol = if protocol == 0 {
-        match typ {
-            SockType::Stream => libc::IPPROTO_TCP,
-            SockType::Dgram => libc::IPPROTO_UDP,
+        match (domain, typ) {
+            (SockDomain::Local, _) => libc::IPPROTO_IP,
+            (_, SockType::Stream) => libc::IPPROTO_TCP,
+            (_, SockType::Dgram) => libc::IPPROTO_UDP,
         }
     } else {
         protocol
@@ -2126,16 +2574,24 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
         Some(s) => s,
         None => return Ok(err_atom("closed")),
     };
-    let sa = match parse_sockaddr(&addr) {
-        Some(sa) => sa,
-        None => return Ok(err_invalid(Term::tuple(vec![atom("sockaddr"), addr]))),
+    let sa = match parse_socket_endpoint(&addr) {
+        Ok(sa) => sa,
+        Err(SockaddrParseError::Return(error)) => return Ok(error),
+        Err(SockaddrParseError::Raise(exception)) => return Err(exception),
     };
+    if !matches!(
+        (&sa, slot.domain),
+        (SocketEndpoint::Inet(SocketAddr::V4(_)), SockDomain::Inet)
+            | (SocketEndpoint::Inet(SocketAddr::V6(_)), SockDomain::Inet6)
+            | (SocketEndpoint::Local(_), SockDomain::Local)
+    ) {
+        return Ok(err_atom("eafnosupport"));
+    }
 
     let mut st = slot.state.lock().expect("slot lock");
     match &mut *st {
         SockState::Raw(sock) => {
-            let s2addr: socket2::SockAddr = sa.into();
-            if let Err(e) = sock.bind(&s2addr) {
+            if let Err(e) = bind_endpoint(sock, &sa) {
                 return Ok(io_err(&e));
             }
             // A dgram socket is usable immediately after bind; promote it to a
@@ -2163,8 +2619,10 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
             // host decide whether that descriptor is still bindable. After a
             // successful implicit bind, bind(2) returns `EINVAL` as it does for
             // OTP's descriptor.
-            let address: socket2::SockAddr = sa.into();
-            match socket2::SockRef::from(socket.as_ref()).bind(&address) {
+            let SocketEndpoint::Inet(address) = sa else {
+                return Ok(err_atom("eafnosupport"));
+            };
+            match socket2::SockRef::from(socket.as_ref()).bind(&address.into()) {
                 Ok(()) => {
                     slot.bound.store(true, Ordering::Release);
                     Ok(ok())
@@ -2206,11 +2664,19 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
                 *st = SockState::Closed;
                 return Ok(io_err(&e));
             }
-            let std_listener: std::net::TcpListener = sock.into();
             // `from_std` registers with the reactor; we are on the scheduler
-            // thread which already runs inside the daemon's tokio runtime
-            // context (mirrors `gen_tcp:listen`).
-            match TcpListener::from_std(std_listener) {
+            // thread which already runs inside the daemon's tokio runtime.
+            let listener = match slot.domain {
+                SockDomain::Inet | SockDomain::Inet6 => {
+                    let std_listener: std::net::TcpListener = sock.into();
+                    TcpListener::from_std(std_listener).map(ModernListener::Tcp)
+                }
+                SockDomain::Local => {
+                    let std_listener: std::os::unix::net::UnixListener = sock.into();
+                    UnixListener::from_std(std_listener).map(ModernListener::Unix)
+                }
+            };
+            match listener {
                 Ok(l) => {
                     *st = SockState::Listener(Arc::new(l));
                     Ok(ok())
@@ -2334,7 +2800,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
 fn register_accepted(
     registry: &PrimSocketRegistry,
     registry_inbox: &Arc<NativeMessageInbox>,
-    stream: TcpStream,
+    stream: impl Into<ModernStream>,
     domain: SockDomain,
     owner: Option<Pid>,
     use_registry: bool,
@@ -2345,7 +2811,10 @@ fn register_accepted(
         SocketRegistryEntry::new(&ref_term, Arc::clone(registry_inbox), use_registry),
         domain,
         SockType::Stream,
-        libc::IPPROTO_TCP,
+        match domain {
+            SockDomain::Local => libc::IPPROTO_IP,
+            SockDomain::Inet | SockDomain::Inet6 => libc::IPPROTO_TCP,
+        },
         owner,
         make_stream_state(stream),
     ));
@@ -2359,7 +2828,7 @@ fn register_accepted(
 /// Result of a single non-blocking `accept(2)` attempt.
 enum AcceptNow {
     /// A connection was dequeued.
-    Ready(TcpStream),
+    Ready(ModernStream),
     /// The listen socket had no queued connection (would block).
     WouldBlock,
     /// A real accept error.
@@ -2371,10 +2840,10 @@ enum AcceptNow {
 /// A single `poll_accept` with a no-op waker is the non-blocking equivalent of
 /// OTP's `accept(2)` attempt. DREAM arms the actual readiness wait separately,
 /// on a duplicated descriptor, so discarding this waker is safe.
-fn try_accept_now(listener: &TcpListener) -> AcceptNow {
+fn try_accept_now(listener: &ModernListener) -> AcceptNow {
     let mut context = Context::from_waker(Waker::noop());
     match listener.poll_accept(&mut context) {
-        Poll::Ready(Ok((stream, _peer))) => AcceptNow::Ready(stream),
+        Poll::Ready(Ok(stream)) => AcceptNow::Ready(stream),
         Poll::Ready(Err(error)) => AcceptNow::Error(error),
         Poll::Pending => AcceptNow::WouldBlock,
     }
@@ -2405,15 +2874,21 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
     };
-    let sa = match parse_sockaddr(&addr) {
-        Some(sa) => sa,
-        None => {
-            return Ok(NativeOutcome::Return(err_invalid(Term::tuple(vec![
-                atom("sockaddr"),
-                addr,
-            ]))));
+    let sa = match parse_socket_endpoint(&addr) {
+        Ok(sa) => sa,
+        Err(SockaddrParseError::Return(error)) => {
+            return Ok(NativeOutcome::Return(error));
         }
+        Err(SockaddrParseError::Raise(exception)) => return Err(exception),
     };
+    if !matches!(
+        (&sa, slot.domain),
+        (SocketEndpoint::Inet(SocketAddr::V4(_)), SockDomain::Inet)
+            | (SocketEndpoint::Inet(SocketAddr::V6(_)), SockDomain::Inet6)
+            | (SocketEndpoint::Local(_), SockDomain::Local)
+    ) {
+        return Ok(NativeOutcome::Return(err_atom("eafnosupport")));
+    }
     let owner = async_bif::owning_pid_attribution();
     // Take the raw socket out; leave a closed marker until the converted stream
     // is installed so a concurrent operation never observes a missing fd.
@@ -2431,8 +2906,7 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
         *slot.state.lock().expect("slot") = SockState::Closed;
         return Ok(NativeOutcome::Return(io_err(&e)));
     }
-    let s2addr: socket2::SockAddr = sa.into();
-    let in_progress = match raw.connect(&s2addr) {
+    let in_progress = match connect_endpoint(&raw, &sa) {
         Ok(()) => false,
         Err(ref error) if error.raw_os_error() == Some(libc::EISCONN) => false,
         Err(ref e) if connect_in_progress(e) => true,
@@ -2443,8 +2917,17 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
     };
     // `from_std` registers with the reactor; done here on-slot (which runs in
     // the daemon's tokio context) before any move into the readiness task.
-    let std_stream: std::net::TcpStream = raw.into();
-    let stream = match TcpStream::from_std(std_stream) {
+    let stream = match slot.domain {
+        SockDomain::Inet | SockDomain::Inet6 => {
+            let std_stream: std::net::TcpStream = raw.into();
+            TcpStream::from_std(std_stream).map(ModernStream::Tcp)
+        }
+        SockDomain::Local => {
+            let std_stream: std::os::unix::net::UnixStream = raw.into();
+            UnixStream::from_std(std_stream).map(ModernStream::Unix)
+        }
+    };
+    let stream = match stream {
         Ok(s) => s,
         Err(e) => {
             *slot.state.lock().expect("slot") = SockState::Closed;
@@ -2629,7 +3112,7 @@ enum WriteNow {
     Error(io::Error),
 }
 
-fn try_write_now(wr: &Arc<Mutex<Option<OwnedWriteHalf>>>, data: &[u8], flags: i32) -> WriteNow {
+fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i32) -> WriteNow {
     use std::os::fd::AsRawFd;
 
     let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2637,7 +3120,7 @@ fn try_write_now(wr: &Arc<Mutex<Option<OwnedWriteHalf>>>, data: &[u8], flags: i3
         return WriteNow::Error(io::ErrorKind::NotConnected.into());
     };
     match nix::sys::socket::send(
-        write.as_ref().as_raw_fd(),
+        write.as_fd().as_raw_fd(),
         data,
         nix::sys::socket::MsgFlags::from_bits_retain(flags),
     )
@@ -2820,7 +3303,7 @@ fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
 /// `{error,timeout}` where OTP reports `{error,closed}` in the shutdown
 /// differential. The descriptor is non-blocking, so an empty buffer still
 /// returns `WouldBlock` immediately.
-fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize, flags: i32) -> ReadNow {
+fn try_read_now(rd: &Arc<tokio::sync::Mutex<ModernReadHalf>>, want: usize, flags: i32) -> ReadNow {
     use std::os::fd::AsRawFd;
 
     let Ok(g) = rd.try_lock() else {
@@ -2829,7 +3312,7 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize, flags:
     let msg_flags = nix::sys::socket::MsgFlags::from_bits_retain(flags);
     if want == 0 {
         let mut buf = vec![0u8; 65536];
-        return match nix::sys::socket::recv(g.as_ref().as_raw_fd(), &mut buf, msg_flags)
+        return match nix::sys::socket::recv(g.as_fd().as_raw_fd(), &mut buf, msg_flags)
             .map_err(nix_io_error)
         {
             Ok(0) => ReadNow::Eof(Vec::new()),
@@ -2845,7 +3328,7 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize, flags:
     let mut tmp = vec![0u8; want];
     loop {
         let remaining = want - out.len();
-        match nix::sys::socket::recv(g.as_ref().as_raw_fd(), &mut tmp[..remaining], msg_flags)
+        match nix::sys::socket::recv(g.as_fd().as_raw_fd(), &mut tmp[..remaining], msg_flags)
             .map_err(nix_io_error)
         {
             Ok(0) => return ReadNow::Eof(out),
@@ -4069,13 +4552,21 @@ pub fn bif_ps_shutdown_2(sref: Term, how: Term) -> Result<Term, Exception> {
 // prim_socket:sockname/1, peername/1
 // ---------------------------------------------------------------------------
 
-fn local_addr_of(slot: &Slot) -> Option<SocketAddr> {
+fn local_addr_of(slot: &Slot) -> Option<SocketEndpoint> {
     let st = slot.state.lock().expect("slot lock");
     match &*st {
-        SockState::Listener(l) => l.local_addr().ok(),
-        SockState::Stream(s) => Some(s.local),
-        SockState::Udp(u) => u.local_addr().ok(),
-        SockState::Raw(sock) => sock.local_addr().ok().and_then(|a| a.as_socket()),
+        SockState::Listener(listener) => socket2::SockRef::from(listener.as_ref())
+            .local_addr()
+            .ok()
+            .as_ref()
+            .and_then(endpoint_from_sockaddr),
+        SockState::Stream(s) => Some(s.local.clone()),
+        SockState::Udp(u) => u.local_addr().ok().map(SocketEndpoint::Inet),
+        SockState::Raw(sock) => sock
+            .local_addr()
+            .ok()
+            .as_ref()
+            .and_then(endpoint_from_sockaddr),
         _ => None,
     }
 }
@@ -4090,7 +4581,7 @@ pub fn bif_ps_sockname_1(sref: Term) -> Result<Term, Exception> {
         None => return Ok(err_atom("closed")),
     };
     match local_addr_of(&slot) {
-        Some(sa) => Ok(ok_tuple(sockaddr_term(&sa))),
+        Some(sa) => Ok(ok_tuple(endpoint_term(&sa))),
         None => Ok(err_atom("einval")),
     }
 }
@@ -4106,7 +4597,7 @@ pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
     };
     let st = slot.state.lock().expect("slot lock");
     match &*st {
-        SockState::Stream(s) => Ok(ok_tuple(sockaddr_term(&s.peer))),
+        SockState::Stream(s) => Ok(ok_tuple(endpoint_term(&s.peer))),
         SockState::Closed => Ok(err_atom("closed")),
         _ => Ok(err_atom("enotconn")),
     }
@@ -4235,14 +4726,14 @@ fn supported_options() -> Term {
 ///
 /// Report the five platform features named by OTP. These values describe
 /// DREAM's host, not every facility available in the operating system: IPv6
-/// stream/datagram sockets and blocking socket sendfile work, while SCTP,
-/// local sockets, and network namespace opens are not hosted yet.
+/// stream/datagram sockets, local-domain streams, and socket sendfile work,
+/// while SCTP and network namespace opens are not hosted yet.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
 pub fn bif_ps_supports_0() -> Result<Term, Exception> {
     Ok(term_list([
         capability(atom("sctp"), false),
         capability(atom("ipv6"), true),
-        capability(atom("local"), false),
+        capability(atom("local"), true),
         capability(atom("netns"), false),
         capability(atom("sendfile"), true),
     ]))
@@ -4281,8 +4772,8 @@ fn is_supported_feature(name: &str) -> bool {
         // OTP treats these as supported query categories. An empty category
         // list means DREAM currently supports no members of that category.
         "ioctl_requests" | "ioctl_flags" | "options" | "msg_flags" | "protocols" => true,
-        "ipv6" | "sendfile" => true,
-        "sctp" | "local" | "netns" => false,
+        "ipv6" | "local" | "sendfile" => true,
+        "sctp" | "netns" => false,
         _ => false,
     }
 }
@@ -4362,7 +4853,7 @@ fn global_counters_info_term(counters: &GlobalSocketCounters) -> Term {
         (atom("num_tdgrams"), value(counters.num_tdgrams)),
         (atom("num_tstreams"), value(counters.num_tstreams)),
         (atom("num_tseqpkgs"), Term::from(0i64)),
-        (atom("num_dlocal"), Term::from(0i64)),
+        (atom("num_dlocal"), value(counters.num_dlocal)),
         (atom("num_dinet"), value(counters.num_dinet)),
         (atom("num_dinet6"), value(counters.num_dinet6)),
         (atom("num_pip"), value(counters.num_pip)),
@@ -4475,6 +4966,7 @@ fn closed_info_map(info: &ClosedInfo) -> Term {
             atom(match info.domain {
                 SockDomain::Inet => "inet",
                 SockDomain::Inet6 => "inet6",
+                SockDomain::Local => "local",
             }),
         ),
         (
@@ -4586,6 +5078,7 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
             atom(match slot.domain {
                 SockDomain::Inet => "inet",
                 SockDomain::Inet6 => "inet6",
+                SockDomain::Local => "local",
             }),
         ),
         (
@@ -5149,6 +5642,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             let d = match slot.domain {
                 SockDomain::Inet => "inet",
                 SockDomain::Inet6 => "inet6",
+                SockDomain::Local => "local",
             };
             Ok(ok_tuple(atom(d)))
         }
@@ -5167,9 +5661,10 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             Ok(ok_tuple(atom(t)))
         }
         (Some("socket"), Some("protocol")) => {
-            let p = match slot.typ {
-                SockType::Stream => "tcp",
-                SockType::Dgram => "udp",
+            let p = match (slot.domain, slot.typ) {
+                (SockDomain::Local, _) => "default",
+                (_, SockType::Stream) => "tcp",
+                (_, SockType::Dgram) => "udp",
             };
             Ok(ok_tuple(atom(p)))
         }
@@ -6011,6 +6506,78 @@ mod tests {
     }
 
     #[test]
+    fn local_sockaddr_encodes_unicode_chardata_without_recursion() {
+        let mut path = term_list([Term::from(945i64)]);
+        for _ in 0..16_384 {
+            path = term_list([path]);
+        }
+        let address =
+            Term::map_from_pairs(vec![(atom("family"), atom("local")), (atom("path"), path)]);
+        match parse_socket_endpoint(&address) {
+            Ok(SocketEndpoint::Local(bytes)) => assert_eq!(bytes, "α".as_bytes()),
+            _ => panic!("deep local chardata did not encode"),
+        }
+    }
+
+    #[test]
+    fn local_sockaddr_validates_path_before_map_keys_and_host_limits() {
+        let missing = Term::map_from_pairs(vec![(atom("family"), atom("local"))]);
+        match parse_socket_endpoint(&missing) {
+            Err(SockaddrParseError::Return(error)) => {
+                assert_eq!(error, invalid_local_path(missing));
+            }
+            _ => panic!("missing local path did not return the structured error"),
+        }
+
+        let too_many = term_list((0..256).map(|_| Term::from(b'a' as i64)));
+        let oversized = Term::map_from_pairs(vec![
+            (atom("family"), atom("local")),
+            (atom("path"), too_many),
+            (atom("extra"), atom("ignored_until_path_is_valid")),
+        ]);
+        match parse_socket_endpoint(&oversized) {
+            Err(SockaddrParseError::Return(error)) => {
+                assert_eq!(error, invalid_local_path(oversized));
+            }
+            _ => panic!("top-level path cap did not precede key validation"),
+        }
+
+        let extra = Term::map_from_pairs(vec![
+            (atom("family"), atom("local")),
+            (atom("path"), Term::binary(b"ok".to_vec())),
+            (atom("extra"), atom("rejected")),
+        ]);
+        let expected = err_invalid(Term::tuple(vec![
+            atom("sockaddr"),
+            Term::tuple(vec![atom("keys"), term_list([atom("extra")])]),
+            extra.clone(),
+        ]));
+        match parse_socket_endpoint(&extra) {
+            Err(SockaddrParseError::Return(error)) => assert_eq!(error, expected),
+            _ => panic!("extra local sockaddr key was accepted"),
+        }
+    }
+
+    #[test]
+    fn local_sockaddr_bignum_characters_are_structured_unicode_errors() {
+        use num_bigint::BigInt;
+
+        let positive = BigInt::from(1u8) << 100u32;
+        for value in [positive.clone(), -positive] {
+            let path = term_list([Term::bigint(value)]);
+            let address = Term::map_from_pairs(vec![
+                (atom("family"), atom("local")),
+                (atom("path"), path.clone()),
+            ]);
+            let expected = err_invalid(Term::tuple(vec![atom("path"), path]));
+            match parse_socket_endpoint(&address) {
+                Err(SockaddrParseError::Return(error)) => assert_eq!(error, expected),
+                _ => panic!("bignum character did not return the Unicode path error"),
+            }
+        }
+    }
+
+    #[test]
     fn ref_key_roundtrips_through_mint() {
         let registry = PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new());
         let (t, key) = mint_ref_in(&registry);
@@ -6185,7 +6752,7 @@ mod tests {
         accepted.set_nonblocking(true).expect("server nonblocking");
         let server = TcpStream::from_std(accepted).expect("tokio server stream");
         let (rd, _wr) = server.into_split();
-        let rd = Arc::new(tokio::sync::Mutex::new(rd));
+        let rd = Arc::new(tokio::sync::Mutex::new(ModernReadHalf::Tcp(rd)));
 
         // Abortive close: SO_LINGER 0 makes close(2) send RST, not FIN.
         client.set_linger(Some(Duration::ZERO)).expect("linger 0");
@@ -8233,7 +8800,7 @@ mod tests {
             term_list([
                 capability(atom("sctp"), false),
                 capability(atom("ipv6"), true),
-                capability(atom("local"), false),
+                capability(atom("local"), true),
                 capability(atom("netns"), false),
                 capability(atom("sendfile"), true),
             ])

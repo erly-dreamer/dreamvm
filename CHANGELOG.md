@@ -29,6 +29,17 @@ backpressure no longer lets concurrent writes interleave. A real-BEAM
 differential locks the public ordering, cancellation, exit, close, count, and
 no-leak behavior against pinned OTP 29.0.1.
 
+Modern `socket` Unix-domain streams now cover open, pathname and Linux abstract
+bind/connect, listen/accept, endpoint names, live options and metadata,
+send/receive, shutdown, close, and both deadline and `nowait` sendfile calls.
+They use the same bounded FIFO operation queues and tracked cancellation as IP
+streams, report unnamed endpoints as `<<>>`, and advertise the `local`
+capability. Local sockaddr validation matches OTP's strict map-key and
+255-element/byte limits, including native-name encoding of nested Unicode
+lists without recursive Rust parsing. The pinned OTP release's observable
+AF_LOCAL counter placement under `num_dinet6` is retained and documented as an
+upstream issue. Unix-domain datagrams remain unsupported.
+
 Modern stream and datagram operations now encode OTP's named and integer
 message-flag lists into the live host syscall mask. Capability discovery is
 truthful, unknown and malformed flags retain OTP's error split, and `peek` and

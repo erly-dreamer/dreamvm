@@ -23,10 +23,9 @@
 //! continuations, and compares the delivered bytes. Both VMs run on the same
 //! kernel, so their normalized results must be identical.
 //!
-//! (`socket:sendfile` over a *modern* `socket:open(local, stream, ...)`
-//! Unix-domain socket is not covered here: modern-`socket` AF_UNIX support is a
-//! separate unimplemented feature. The classic `gen_tcp` `{local, Path}` path is
-//! covered by `dream_uds_stream_diff`.)
+//! Modern `socket:open(local, stream, ...)` deadline and nowait sendfile calls
+//! are covered by `dream_socket_module_diff`; the classic `gen_tcp`
+//! `{local, Path}` path is covered by `dream_uds_stream_diff`.
 //!
 //! BEAM-compat (ADR 0008): OTP 29.0.1 runs live as the oracle; a byte difference
 //! is a real divergence and a baseline drift fails loudly.

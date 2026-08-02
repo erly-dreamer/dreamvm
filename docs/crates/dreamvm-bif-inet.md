@@ -228,9 +228,16 @@ term.
 ### Modern `socket`
 
 The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
-sockets: open, bind, connect, listen, accept, send, receive, sendto, recvfrom,
-shutdown, close, endpoint queries, live-socket metadata, and common host-backed
-options. `socket:info/0` reports OTP's host-information shape and a consistent
+sockets, plus Unix-domain streams: open, bind, connect, listen, accept, send,
+receive, sendto, recvfrom, shutdown, close, endpoint queries, live-socket
+metadata, and common host-backed options. Unix-domain pathname addresses accept
+raw binary paths or proper chardata lists and endpoint queries return binary
+paths. Lists are capped at 255 top-level elements before native-name encoding,
+encoded iteratively so deep nesting cannot exhaust the Rust stack, and maps
+reject every key except `family` and `path` with OTP's structured error. On Linux,
+an address binary beginning with NUL selects the abstract namespace; an
+unbound endpoint is reported as `<<>>`, matching OTP. `socket:info/0` reports
+OTP's host-information shape and a consistent
 per-VM snapshot of live sockets by domain, type, and protocol. It names Tokio
 as the I/O backend and reports the host's I/O-vector limit; implementation
 toggles for debugging, extended-error payloads, and separate esock I/O workers
@@ -242,7 +249,7 @@ protocol to that VM's real `socket_registry` process, so
 `socket:info/1` reports the socket's identity, owner, lifecycle state, and
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
-actual smaller host surface: IPv6, IP/TCP/UDP, sendfile, socket
+actual smaller host surface: IPv6, Unix-domain streams, IP/TCP/UDP, sendfile, socket
 metadata, the Linux message-flag table, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
@@ -287,7 +294,8 @@ caller retries. Connect readiness leaves result verification to the caller's
 and `recvfrom` registrations can be canceled without leaving a select
 notification for the caller, while closing the socket sends the standard
 `{Handle, closed}` abort. Owner exit retires the same readiness tasks silently.
-Stream readers, stream writers, and listener acceptors use OTP's one-current
+Stream readers, stream writers, and listener acceptors, including Unix-domain
+streams, use OTP's one-current
 plus FIFO-waiters discipline. A queued operation cannot touch the descriptor or
 deliver an already-observed readiness edge until the head completes, cancels,
 or exits; promotion then wakes exactly one successor. Each class is bounded at
@@ -385,6 +393,10 @@ claims that the behavior is permanently out of scope.
 
 - `socket:info/0` has OTP's map and counter shapes, the host I/O-vector limit,
   and exact per-VM counts for DREAM's supported domains, types, and protocols.
+  Pinned OTP 29.0.1 mistakenly accounts AF_LOCAL descriptors under
+  `num_dinet6` while leaving `num_dlocal` unchanged; DREAM preserves that
+  observable placement and records the upstream issue rather than silently
+  correcting it.
   The `debug`, `socket_debug`, `eei`, and `iow` fields remain false; their
   corresponding esock controls are not hosted. `use_registry` reports the
   per-VM default changed by `socket:use_registry/1`. The public
@@ -466,13 +478,14 @@ claims that the behavior is permanently out of scope.
   class, hop limit, packet info); IP-level send ancillary is a separate lane, so
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
   error rather than reaching the wire. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
-  `sendv`, ioctl, SCTP peeloff, local-domain sockets, raw and seqpacket sockets,
-  and opening an existing host descriptor are not implemented.
+  `sendv`, ioctl, SCTP peeloff, Unix-domain datagram sockets, raw and seqpacket
+  sockets, and opening an existing host descriptor are not implemented.
   `socket:sendfile/5` is implemented and advertised for both deadline and
   `nowait` callers. Backpressure returns OTP's `{select, BytesSent}` result,
   retains the duplicated input descriptor for `prim_socket:sendfile/4`, and
   uses the shared write-readiness registry for continuation, cancellation,
-  close, and owner-exit cleanup. These operations succeed in applicable
+  close, and owner-exit cleanup. The same descriptor path supports connected
+  IP and Unix-domain streams. These operations succeed in applicable
   configurations of standard OTP.
 
 ## Unsafe code
@@ -543,7 +556,8 @@ Behavior that must match OTP needs a real differential through the CLI test
 suite. Current coverage includes address parsing, DNS codecs and resolver
 configuration, hostname lookup, socket options and statistics, packet framing,
 HTTP active mode, controlling-process mailbox transfer, modern `socket`
-operations and live metadata, modern select/nowait behavior, and `net`
+operations and live metadata, pathname and Linux abstract Unix-domain streams,
+modern select/nowait behavior, and `net`
 operations. Relevant test files live under `crates/dreamvm-cli/tests/` with
 `dream_inet_*`,
 `dream_socket_*`, and `dream_net_*` names.

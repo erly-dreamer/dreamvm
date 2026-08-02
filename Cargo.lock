@@ -1426,6 +1426,7 @@ dependencies = [
  "inventory",
  "libc",
  "nix",
+ "num-bigint",
  "num-traits",
  "rustix",
  "socket2 0.5.10",

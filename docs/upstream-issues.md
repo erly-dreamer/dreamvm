@@ -41,6 +41,29 @@ upstream with the reduced compile example and proposed higher-ranked signature.
 
 ## Erlang/OTP
 
+<a id="otp-prim-socket-local-domain-counter"></a>
+
+### `prim_socket` counts AF_LOCAL descriptors as IPv6 instead of local
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** implementing modern Unix-domain stream parity.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`esock_inc_socket` and `esock_dec_socket` both select
+`data.numDomainInet6` in their `domain == AF_LOCAL` branch. Consequently,
+opening one `socket:open(local, stream, default)` descriptor increases
+`socket:info()`'s `num_dinet6` by one while `num_dlocal` remains unchanged;
+closing it reverses the IPv6 delta. The global-info renderer itself maps the
+two fields correctly, and `data.numDomainLocal` is initialized, so the local
+counter is never reached by this lifecycle path.
+
+The two AF_LOCAL branches should increment and decrement
+`data.numDomainLocal`. DREAM deliberately reproduces the pinned observable
+counter placement until the supported OTP release carries an upstream fix;
+the differential pins both the open and close deltas.
+
 <a id="otp-internal-identity-ordered-collections"></a>
 
 ### Distribution start can leave pid-keyed flat maps and `ordered_set` tables inconsistent with current term order

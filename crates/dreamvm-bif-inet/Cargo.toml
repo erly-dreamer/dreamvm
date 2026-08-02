@@ -21,9 +21,9 @@ inventory = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 socket2 = { workspace = true }
-# rustix: safe `sendfile(2)` wrapper for `prim_socket:sendfile` (the modern
-# socket:sendfile path). No unsafe; mirrors the classic `prim_file:sendfile/8`
-# transfer in dreamvm-bif-file.
+# rustix: safe `sendfile(2)` plus Unix-domain abstract-address bind/connect
+# wrappers for the modern socket host. No unsafe; the transfer mirrors the
+# classic `prim_file:sendfile/8` path in dreamvm-bif-file.
 rustix = { workspace = true }
 num-traits = { workspace = true }
 # libc: for the `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt path.
@@ -36,6 +36,7 @@ nix = { version = "0.31", features = ["feature", "net", "uio"] }
 
 [dev-dependencies]
 tokio = { workspace = true }
+num-bigint = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs a small
 # unsafe in `raw_sockopt.rs`, `getifaddrs.rs`, and `net_nif.rs` for raw socket
