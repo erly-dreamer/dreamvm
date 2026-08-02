@@ -56,6 +56,12 @@ native code.
   synced and atomically hard-linked under its final create-new name. Identical
   retries are idempotent, while a different payload or non-file at the same
   exact identity fails closed without replacing it.
+- A nondefault `test-observability` exact-site runtime observer for focused
+  maintainer probes. Its ephemeral selector reuses the diagnostic definition
+  and source-location identities, admits one process-wide RAII owner, and
+  aggregates route and phase events across scheduler threads. It changes no
+  persisted diagnostic encoding, runtime ABI, dispatch decision, or default
+  build path.
 - Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
@@ -159,6 +165,11 @@ native code.
   canonical manifest and linked material slices; validation rejects malformed,
   stale, incomplete, or reordered entry and material inventories. This crate
   contains no global registry, generation publisher, or execution path.
+- The feature-gated runtime observer admits at most one exact selector and
+  masks mismatched nested scopes before restoring their parent. Dropping its
+  RAII owner disables outstanding scopes and releases the slot. Feature-off
+  recording and scope hooks are no-ops, while installation fails loud instead
+  of silently claiming evidence.
 - Diagnostic identities join matched raw-BEAM definitions across AOT and JIT
   by exact source, entry label, and role while retaining MFA only for human
   navigation. Synthetic live-JIT definitions remain explicitly non-durable.
@@ -215,7 +226,9 @@ native code.
   boundaries. Opt-in diagnostic persistence additionally encodes and syncs one
   bounded record outside scheduler dispatch.
 - Budget: linear in the bounded strings, flags, features, and capabilities in
-  the key; no code from this crate runs in the scheduler dispatch loop.
+  the key. Default builds inline runtime observation hooks to no-ops. Focused
+  `test-observability` builds may perform relaxed atomic recording in scheduler
+  dispatch and are route evidence, not performance measurement subjects.
 - Benchmarks: no benchmark is required before the first cache/build consumer.
   That consumer must measure lookup overhead if it moves key construction onto
   a runtime path.
@@ -249,6 +262,10 @@ native code.
   full live and static definition records plus rejection records, then damage
   every header, ordering, bound, attribution, and content-address axis that the
   strict decoder protects.
+- Runtime-observer tests: prove exact definition and call-site matching,
+  mismatched nested-scope masking and restoration, single-owner busy behavior,
+  cross-thread relaxed aggregation, complete reset, and disabled outstanding
+  scopes after RAII teardown.
 - Diagnostic storage tests: pin deterministic filesystem-safe names, keep
   definition and rejection namespaces distinct, require explicit directory
   creation, accept identical retries, reject conflicting identity payloads,

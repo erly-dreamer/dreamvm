@@ -65,6 +65,9 @@
 //!   runtime manifest or native ABI.
 //! - [`NativeDiagnosticDirectory`] explicitly opens or creates one opt-in
 //!   sidecar directory and atomically persists canonical diagnostic records.
+//! - [`NativeBoundaryProbe`] joins one exact diagnostic definition and BEAM
+//!   call site to ephemeral runtime route and phase counts when the nondefault
+//!   `test-observability` feature is enabled.
 //! - [`TargetSpec::support`] classifies a target against the initial contract.
 //! - [`StaticArtifactRegistration`] is an inert description of statically linked
 //!   text; it installs no registry and calls no entry.
@@ -82,9 +85,11 @@
 //! ## Runtime stance
 //!
 //! Synchronous, with filesystem I/O confined to the explicitly constructed
-//! [`NativeDiagnosticDirectory`]. The crate performs no async work, global
+//! [`NativeDiagnosticDirectory`]. Normal builds perform no async work, global
 //! registration, native invocation, object loading, or executable-memory
-//! management. It contains no `unsafe` block:
+//! management. The nondefault `test-observability` feature permits one
+//! process-wide, RAII-scoped exact-site probe; it publishes no runtime entry
+//! and changes no native ABI. The crate contains no `unsafe` block:
 //! the unsafe [`NativeEntry`] type records the caller's obligation, but this
 //! crate never invokes it. Only the deterministic baseline x86_64 Linux ELF
 //! target is initially supported.
@@ -98,6 +103,7 @@ mod diagnostics;
 mod helper;
 mod manifest;
 mod registration;
+mod runtime_observability;
 mod symbol;
 mod target;
 
@@ -147,6 +153,11 @@ pub use registration::{
     STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION, StaticArtifactRegistration,
     StaticArtifactRegistrationPlan, StaticArtifactValidationError, StaticEntryDescriptor,
     StaticMaterialDescriptor, ValidatedStaticArtifactRegistration,
+};
+pub use runtime_observability::{
+    NativeBoundaryEvent, NativeBoundaryProbe, NativeBoundaryProbeError, NativeBoundaryScope,
+    NativeBoundarySelector, NativeBoundarySnapshot, enter_native_boundary_callsite,
+    enter_native_boundary_definition, record_native_boundary_event,
 };
 pub use symbol::{
     ARTIFACT_SYMBOL_ENCODING_VERSION, ArtifactFunctionSymbol, NativeFunctionIdentity,

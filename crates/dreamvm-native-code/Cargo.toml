@@ -6,6 +6,12 @@ publish.workspace = true
 license.workspace = true
 description = "Backend-neutral native-code ABI and artifact identities for DREAM"
 
+[features]
+# Compile the exact-site runtime observer used by focused maintainer probes.
+# Production builds retain callable scope and recording hooks, but installation
+# fails loud and those hooks inline to no-ops.
+test-observability = []
+
 [dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }
 sha2 = { workspace = true }
