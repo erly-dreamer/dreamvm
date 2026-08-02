@@ -65,6 +65,12 @@ harness = false
 name = "binary_bitfield"
 harness = false
 
+# Full 1 MiB 32-bit binary walk through a boxed match context. Compares the
+# checked unique projection with the former generic copy-on-write projection.
+[[bench]]
+name = "match_context_projection"
+harness = false
+
 # Meter for the FunClosure construction-vs-share trade.
 [[bench]]
 name = "fun_closure"
