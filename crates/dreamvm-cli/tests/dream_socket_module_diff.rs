@@ -2479,8 +2479,14 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
     };
     let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
+    let msg_flags = if cfg!(target_os = "linux") {
+        "[{cmsg_cloexec,true},{confirm,true},{ctrunc,true},{dontroute,true},{eor,true},{errqueue,true},{more,true},{nosignal,true},{oob,true},{peek,true},{trunc,true},{notification,false}]"
+    } else {
+        "[{cmsg_cloexec,false},{confirm,false},{ctrunc,false},{dontroute,false},{eor,false},{errqueue,false},{more,false},{nosignal,false},{oob,false},{peek,false},{trunc,false},{notification,false}]"
+    };
     let expected_contract = format!(
-        "dream_contract={{{{true,false,false,true}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],[],[],[],false,true,false,false}}"
+        "dream_contract={{{{true,false,false,true}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},[],[],false,true,{},false}}",
+        cfg!(target_os = "linux")
     );
     assert_eq!(
         dream_contract.as_deref(),

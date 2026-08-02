@@ -148,6 +148,145 @@ fn io_err(e: &io::Error) -> Term {
     err_atom(io_reason(e))
 }
 
+#[cfg(target_os = "linux")]
+const MSG_FLAG_TABLE: &[(&str, i32)] = &[
+    ("cmsg_cloexec", libc::MSG_CMSG_CLOEXEC),
+    ("confirm", libc::MSG_CONFIRM),
+    ("ctrunc", libc::MSG_CTRUNC),
+    ("dontroute", libc::MSG_DONTROUTE),
+    ("eor", libc::MSG_EOR),
+    ("errqueue", libc::MSG_ERRQUEUE),
+    ("more", libc::MSG_MORE),
+    ("nosignal", libc::MSG_NOSIGNAL),
+    ("oob", libc::MSG_OOB),
+    ("peek", libc::MSG_PEEK),
+    ("trunc", libc::MSG_TRUNC),
+    // Linux exposes MSG_NOTIFICATION only through the optional SCTP headers.
+    // DREAM does not host SCTP, but OTP's encoder still recognizes the name
+    // with value zero when the build lacks that feature.
+    ("notification", 0),
+];
+
+#[cfg(not(target_os = "linux"))]
+const MSG_FLAG_TABLE: &[(&str, i32)] = &[
+    ("cmsg_cloexec", 0),
+    ("confirm", 0),
+    ("ctrunc", 0),
+    ("dontroute", 0),
+    ("eor", 0),
+    ("errqueue", 0),
+    ("more", 0),
+    ("nosignal", 0),
+    ("oob", 0),
+    ("peek", 0),
+    ("trunc", 0),
+    ("notification", 0),
+];
+
+enum MsgFlagsDecode {
+    Flags(i32),
+    Return(Term),
+    Raise(Exception),
+}
+
+/// Encode the raw public `prim_socket` message-flag list.
+///
+/// DREAM intercepts before `prim_socket.erl::enc_msg_flags/1`, so it must
+/// reproduce that wrapper: known atoms contribute their host mask, unknown
+/// atoms return `{error,{invalid,{msg_flag,Flag}}}`, nonnegative integers are
+/// ORed in, and malformed list tails raise `{invalid,{msg_flags,Tail}}`.
+/// An integer input is an opaque continuation produced by a prior send call.
+fn decode_msg_flags(input: &Term) -> MsgFlagsDecode {
+    use num_traits::ToPrimitive;
+
+    fn checked(value: i64, original: &Term) -> MsgFlagsDecode {
+        match i32::try_from(value) {
+            Ok(value) if value >= 0 => MsgFlagsDecode::Flags(value),
+            _ => MsgFlagsDecode::Raise(Exception::error(Term::tuple(vec![
+                atom("case_clause"),
+                Term::tuple(vec![
+                    atom("invalid"),
+                    Term::tuple(vec![atom("integer_range"), original.clone()]),
+                ]),
+            ]))),
+        }
+    }
+
+    match input.view() {
+        ReprView::Int(value) => return checked(value, input),
+        ReprView::BigInt(value) => {
+            return value
+                .to_i64()
+                .map_or_else(|| checked(i64::MAX, input), |value| checked(value, input));
+        }
+        _ => {}
+    }
+
+    let mut flags = 0i32;
+    let mut current = input.clone();
+    loop {
+        match current.view() {
+            ReprView::Nil => return MsgFlagsDecode::Flags(flags),
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Atom(_) => {
+                        let Some(name) = atom_name(head) else {
+                            unreachable!("atom view has a name")
+                        };
+                        let Some((_, value)) = MSG_FLAG_TABLE
+                            .iter()
+                            .find(|(candidate, _)| *candidate == name)
+                        else {
+                            return MsgFlagsDecode::Return(err_invalid(Term::tuple(vec![
+                                atom("msg_flag"),
+                                head.clone(),
+                            ])));
+                        };
+                        flags |= *value;
+                    }
+                    ReprView::Int(value) if value >= 0 => match i32::try_from(value) {
+                        Ok(value) => flags |= value,
+                        Err(_) => {
+                            return MsgFlagsDecode::Raise(Exception::error(Term::tuple(vec![
+                                atom("case_clause"),
+                                Term::tuple(vec![
+                                    atom("invalid"),
+                                    Term::tuple(vec![atom("integer_range"), head.clone()]),
+                                ]),
+                            ])));
+                        }
+                    },
+                    ReprView::BigInt(value) => match value.to_i32() {
+                        Some(value) if value >= 0 => flags |= value,
+                        _ => {
+                            return MsgFlagsDecode::Raise(Exception::error(Term::tuple(vec![
+                                atom("case_clause"),
+                                Term::tuple(vec![
+                                    atom("invalid"),
+                                    Term::tuple(vec![atom("integer_range"), head.clone()]),
+                                ]),
+                            ])));
+                        }
+                    },
+                    _ => {
+                        return MsgFlagsDecode::Raise(Exception::error(Term::tuple(vec![
+                            atom("invalid"),
+                            Term::tuple(vec![atom("msg_flags"), current]),
+                        ])));
+                    }
+                }
+                current = tail.clone();
+            }
+            _ => {
+                return MsgFlagsDecode::Raise(Exception::error(Term::tuple(vec![
+                    atom("invalid"),
+                    Term::tuple(vec![atom("msg_flags"), current]),
+                ])));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Async select-protocol delivery (nowait / select mode)
 // ---------------------------------------------------------------------------
@@ -291,7 +430,10 @@ enum SockType {
 /// the split halves do not expose them.
 struct StreamState {
     rd: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
-    wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    /// `Option` lets abortive close consume the write half through
+    /// `OwnedWriteHalf::forget`, suppressing Tokio's implicit graceful
+    /// `shutdown(SHUT_WR)` so `SO_LINGER {true, 0}` can send an RST.
+    wr: Arc<Mutex<Option<OwnedWriteHalf>>>,
     /// A duplicated descriptor for synchronous control-plane operations.
     /// Socket options are shared by duplicated descriptors, and keeping this
     /// handle avoids contending with a receive that is awaiting readability.
@@ -684,7 +826,7 @@ impl PrimSocketRegistry {
                     .lock()
                     .expect("active sendfile poisoned")
                     .take();
-                *slot.state.lock().expect("prim_socket slot poisoned") = SockState::Closed;
+                close_slot_state(&slot);
                 if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
                     notify_socket_registry(
                         &slot.registry.registry_inbox,
@@ -1287,20 +1429,67 @@ fn arm_queued_recv_ready(
 fn arm_queued_send_ready(
     socket_ref: &Term,
     registration: Arc<SelectRegistration>,
-    wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    wr: Arc<Mutex<Option<OwnedWriteHalf>>>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let readiness_socket = {
+        let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match write
+            .as_ref()
+            .map(|half| half.as_ref().as_fd().try_clone_to_owned())
+        {
+            Some(Ok(socket)) => socket,
+            Some(Err(error)) => {
+                queue_select_notification(
+                    &registration,
+                    socket_async_msg(
+                        socket_ref,
+                        "abort",
+                        Term::tuple(vec![
+                            registration.handle.as_term().clone(),
+                            atom(io_reason(&error)),
+                        ]),
+                    ),
+                );
+                return;
+            }
+            None => {
+                queue_select_notification(
+                    &registration,
+                    socket_async_msg(
+                        socket_ref,
+                        "abort",
+                        Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
+                    ),
+                );
+                return;
+            }
+        }
+    };
+    let readiness = match tokio::io::unix::AsyncFd::new(readiness_socket) {
+        Ok(readiness) => readiness,
+        Err(error) => {
+            queue_select_notification(
+                &registration,
+                socket_async_msg(
+                    socket_ref,
+                    "abort",
+                    Term::tuple(vec![
+                        registration.handle.as_term().clone(),
+                        atom(io_reason(&error)),
+                    ]),
+                ),
+            );
+            return;
+        }
+    };
     let socket_ref = OffHeapTerm::detach(socket_ref);
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
-        let readiness = {
-            let write = wr.lock().await;
-            write.writable().await
-        };
-        let message = match readiness {
-            Ok(()) => socket_async_msg(
+        let message = match readiness.writable().await {
+            Ok(_guard) => socket_async_msg(
                 socket_ref.as_term(),
                 "select",
                 registration_task.handle.as_term().clone(),
@@ -1327,7 +1516,7 @@ fn arm_send_ready(
     socket_ref: &Term,
     handle: &Term,
     owner: Pid,
-    wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    wr: Arc<Mutex<Option<OwnedWriteHalf>>>,
 ) {
     let Some(registration) = insert_select_registration(&slot.pending_send, handle, owner) else {
         return;
@@ -1661,11 +1850,49 @@ fn make_stream_state(stream: TcpStream) -> SockState {
     let (rd, wr) = stream.into_split();
     SockState::Stream(StreamState {
         rd: Arc::new(tokio::sync::Mutex::new(rd)),
-        wr: Arc::new(tokio::sync::Mutex::new(wr)),
+        wr: Arc::new(Mutex::new(Some(wr))),
         control,
         local,
         peer,
     })
+}
+
+/// Drop a socket state while preserving abortive-linger semantics.
+///
+/// Tokio's owned TCP write half normally calls `shutdown(SHUT_WR)` on drop,
+/// which turns every close into a graceful FIN even when the descriptor has
+/// `SO_LINGER {true, 0}`. `forget` disables only that implicit half-close; the
+/// read half and duplicated control descriptor still close normally, and the
+/// kernel applies the live linger setting when the last descriptor closes.
+fn drop_socket_state(state: SockState) {
+    if let SockState::Stream(stream) = state {
+        let mut write = stream
+            .wr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let abortive = stream
+            .control
+            .as_ref()
+            .and_then(|socket| socket.linger().ok())
+            .flatten()
+            .is_some_and(|duration| duration.is_zero())
+            || write
+                .as_ref()
+                .and_then(|half| socket2::SockRef::from(half.as_ref()).linger().ok())
+                .flatten()
+                .is_some_and(|duration| duration.is_zero());
+        if abortive && let Some(write) = write.take() {
+            write.forget();
+        }
+    }
+}
+
+fn close_slot_state(slot: &Slot) {
+    let state = {
+        let mut state = slot.state.lock().expect("slot");
+        std::mem::replace(&mut *state, SockState::Closed)
+    };
+    drop_socket_state(state);
 }
 
 /// Return a canceled asynchronous connect to an ordinary open descriptor.
@@ -2299,6 +2526,11 @@ pub fn bif_ps_send_4(
     flags_or_cont: Term,
     sendref: Term,
 ) -> Result<NativeOutcome, Exception> {
+    let flags = match decode_msg_flags(&flags_or_cont) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -2324,11 +2556,8 @@ pub fn bif_ps_send_4(
     };
     let owner = async_bif::owning_pid_attribution();
     // `prim_socket.erl` uses the encoded flag integer as opaque continuation
-    // data. Preserve it on retries; the supported empty-flag path encodes to 0.
-    let continuation = match flags_or_cont.view() {
-        ReprView::Int(_) => flags_or_cont,
-        _ => Term::from(0i64),
-    };
+    // data. DREAM hosts that encoder, so preserve the actual syscall mask.
+    let continuation = Term::from(flags as i64);
     let admission = match owner.clone() {
         Some(owner) => match admit_operation(&slot.write_queue, &slot.pending_send, &handle, owner)
         {
@@ -2350,7 +2579,7 @@ pub fn bif_ps_send_4(
         .lock()
         .expect("socket counters poisoned")
         .write_tries += 1;
-    match try_write_now(&wr, &data) {
+    match try_write_now(&wr, &data, flags) {
         WriteNow::Complete(written) => {
             complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
             slot.counters
@@ -2400,11 +2629,20 @@ enum WriteNow {
     Error(io::Error),
 }
 
-fn try_write_now(wr: &Arc<tokio::sync::Mutex<OwnedWriteHalf>>, data: &[u8]) -> WriteNow {
-    let Ok(write) = wr.try_lock() else {
-        return WriteNow::WouldBlock;
+fn try_write_now(wr: &Arc<Mutex<Option<OwnedWriteHalf>>>, data: &[u8], flags: i32) -> WriteNow {
+    use std::os::fd::AsRawFd;
+
+    let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(write) = write.as_ref() else {
+        return WriteNow::Error(io::ErrorKind::NotConnected.into());
     };
-    match write.try_write(data) {
+    match nix::sys::socket::send(
+        write.as_ref().as_raw_fd(),
+        data,
+        nix::sys::socket::MsgFlags::from_bits_retain(flags),
+    )
+    .map_err(nix_io_error)
+    {
         Ok(written) if written == data.len() => WriteNow::Complete(written),
         Ok(written) => WriteNow::Partial(written),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => WriteNow::WouldBlock,
@@ -2435,9 +2673,14 @@ fn try_write_now(wr: &Arc<tokio::sync::Mutex<OwnedWriteHalf>>, data: &[u8]) -> W
 pub fn bif_ps_recv_4(
     sref: Term,
     length: Term,
-    _flags: Term,
+    flags: Term,
     recvref: Term,
 ) -> Result<NativeOutcome, Exception> {
+    let flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -2474,7 +2717,7 @@ pub fn bif_ps_recv_4(
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    match try_read_now(&rd, want) {
+    match try_read_now(&rd, want, flags) {
         ReadNow::Data(bytes) => {
             complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             slot.counters
@@ -2570,31 +2813,25 @@ fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
 /// socket would block. A failed `try_lock` (a concurrent reader, e.g. an
 /// in-flight readiness wait) is treated as would-block.
 ///
-/// Reads issue a raw recv(2) on a dup of the stream's fd instead of tokio's
+/// Reads issue a raw recv(2) on the stream's fd instead of tokio's
 /// `try_read`: `try_read` consults tokio's cached readiness and can report
 /// `WouldBlock` without issuing the syscall while data (or the EOF from a
 /// peer `shutdown`) is already queued in the kernel — observed as a spurious
 /// `{error,timeout}` where OTP reports `{error,closed}` in the shutdown
-/// differential. The dup'd fd shares the O_NONBLOCK status flag, so an empty
-/// buffer still returns `WouldBlock` immediately.
-fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> ReadNow {
-    use std::io::Read;
-    use std::os::fd::AsFd;
+/// differential. The descriptor is non-blocking, so an empty buffer still
+/// returns `WouldBlock` immediately.
+fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize, flags: i32) -> ReadNow {
+    use std::os::fd::AsRawFd;
+
     let Ok(g) = rd.try_lock() else {
         return ReadNow::WouldBlock(Vec::new());
     };
-    let mut direct = match g
-        .as_ref()
-        .as_fd()
-        .try_clone_to_owned()
-        .map(std::net::TcpStream::from)
-    {
-        Ok(stream) => stream,
-        Err(ref e) => return ReadNow::Error(io_reason(e), Vec::new()),
-    };
+    let msg_flags = nix::sys::socket::MsgFlags::from_bits_retain(flags);
     if want == 0 {
         let mut buf = vec![0u8; 65536];
-        return match direct.read(&mut buf) {
+        return match nix::sys::socket::recv(g.as_ref().as_raw_fd(), &mut buf, msg_flags)
+            .map_err(nix_io_error)
+        {
             Ok(0) => ReadNow::Eof(Vec::new()),
             Ok(n) => {
                 buf.truncate(n);
@@ -2608,7 +2845,9 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> Rea
     let mut tmp = vec![0u8; want];
     loop {
         let remaining = want - out.len();
-        match direct.read(&mut tmp[..remaining]) {
+        match nix::sys::socket::recv(g.as_ref().as_raw_fd(), &mut tmp[..remaining], msg_flags)
+            .map_err(nix_io_error)
+        {
             Ok(0) => return ReadNow::Eof(out),
             Ok(n) => {
                 out.extend_from_slice(&tmp[..n]);
@@ -2649,12 +2888,10 @@ pub fn bif_ps_sendto_5(
     if !matches!(flags.view(), ReprView::Nil | ReprView::Cons(_, _)) {
         return Err(Exception::function_clause_no_interner());
     }
-    let encoded_flags = if matches!(flags.view(), ReprView::Nil) {
-        Term::from(0i64)
-    } else {
-        // DREAM advertises no message flags yet. Retain a non-empty raw list in
-        // the opaque continuation instead of inventing a host encoding.
-        flags
+    let encoded_flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => Term::from(flags as i64),
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
     };
     let continuation = Term::tuple(vec![to.clone(), to.clone(), encoded_flags]);
     ps_sendto(&sref, &bin, &to, &sendref, continuation)
@@ -2705,6 +2942,15 @@ fn ps_sendto(
             )]))));
         }
     };
+    let flags_term = match continuation.view() {
+        ReprView::Tuple(parts) if parts.len() == 3 => &parts[2],
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    let flags = match decode_msg_flags(flags_term) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     let Some(handle) = select_handle(sendref) else {
         return Err(Exception::badarg());
     };
@@ -2742,8 +2988,16 @@ fn ps_sendto(
         .lock()
         .expect("socket counters poisoned")
         .write_tries += 1;
-    let destination: socket2::SockAddr = dest.into();
-    match socket2::SockRef::from(udp.as_ref()).send_to(&data, &destination) {
+    use std::os::fd::{AsFd, AsRawFd};
+    let destination = nix::sys::socket::SockaddrStorage::from(dest);
+    match nix::sys::socket::sendto(
+        udp.as_fd().as_raw_fd(),
+        &data,
+        &destination,
+        nix::sys::socket::MsgFlags::from_bits_retain(flags),
+    )
+    .map_err(nix_io_error)
+    {
         Ok(written) if written == data.len() => {
             slot.counters
                 .lock()
@@ -2939,6 +3193,7 @@ fn sendmsg_field_invalid(cause: &str, value: Term) -> Term {
 fn ps_sendmsg(
     sref: &Term,
     msg: &Term,
+    flags: &Term,
     data: Vec<u8>,
     sendref: &Term,
     continuation: Term,
@@ -2947,6 +3202,11 @@ fn ps_sendmsg(
     let slot = match get_slot(sref) {
         Some(s) => s,
         None => return returned(err_atom("closed")),
+    };
+    let flags = match decode_msg_flags(flags) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return returned(error),
+        MsgFlagsDecode::Raise(error) => return Err(error),
     };
     if !matches!(msg.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return returned(err_invalid(Term::tuple(vec![atom("msg"), msg.clone()])));
@@ -3025,7 +3285,7 @@ fn ps_sendmsg(
             udp.as_fd().as_raw_fd(),
             &iov,
             &cmsgs,
-            nix::sys::socket::MsgFlags::empty(),
+            nix::sys::socket::MsgFlags::from_bits_retain(flags),
             dest_storage.as_ref(),
         )
         .map_err(nix_io_error)
@@ -3095,10 +3355,15 @@ pub fn bif_ps_sendmsg_5(
     let Some(data) = iodata_bytes(&iov) else {
         return Ok(NativeOutcome::Return(sendmsg_field_invalid("iov", iov)));
     };
+    let encoded_flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => Term::from(flags as i64),
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     // DREAM hosts the encoder, so it retains the original `Msg` (to re-parse
-    // addr/ctrl) and flags in the opaque continuation consumed by `sendmsg/4`.
-    let continuation = Term::tuple(vec![msg.clone(), msg.clone(), flags]);
-    ps_sendmsg(&sref, &msg, data, &sendref, continuation)
+    // addr/ctrl) and encoded flags in the continuation consumed by `/4`.
+    let continuation = Term::tuple(vec![msg.clone(), msg.clone(), encoded_flags.clone()]);
+    ps_sendmsg(&sref, &msg, &encoded_flags, data, &sendref, continuation)
 }
 
 /// Continue a `sendmsg` after its writability select message. The three-element
@@ -3113,8 +3378,8 @@ pub fn bif_ps_sendmsg_4(
     continuation: Term,
     sendref: Term,
 ) -> Result<NativeOutcome, Exception> {
-    let msg = match continuation.view() {
-        ReprView::Tuple(parts) if parts.len() == 3 => parts[0].clone(),
+    let (msg, flags) = match continuation.view() {
+        ReprView::Tuple(parts) if parts.len() == 3 => (parts[0].clone(), parts[2].clone()),
         _ => return Err(Exception::function_clause_no_interner()),
     };
     let Some(data) = iodata_bytes(&rest_data) else {
@@ -3122,7 +3387,7 @@ pub fn bif_ps_sendmsg_4(
             "iov", rest_data,
         )));
     };
-    ps_sendmsg(&sref, &msg, data, &sendref, continuation)
+    ps_sendmsg(&sref, &msg, &flags, data, &sendref, continuation)
 }
 
 // ---------------------------------------------------------------------------
@@ -3143,9 +3408,14 @@ pub fn bif_ps_sendmsg_4(
 pub fn bif_ps_recvfrom_4(
     sref: Term,
     length: Term,
-    _flags: Term,
+    flags: Term,
     recvref: Term,
 ) -> Result<NativeOutcome, Exception> {
+    let flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -3168,35 +3438,37 @@ pub fn bif_ps_recvfrom_4(
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    let mut buf = vec![0u8; want.max(1)];
-    // The first attempt is a raw recvfrom(2), like OTP's: tokio's
+    // The first attempt is a raw recvmsg(2), like OTP's direct syscall path:
+    // tokio's
     // `try_recv_from` consults its cached readiness and can report
     // `WouldBlock` without issuing the syscall while the datagram already
     // sits in the kernel buffer (the readiness edge races the reactor;
     // observed as a spurious {error,timeout} in the zero-deadline
-    // differential, with strace showing no recvfrom(2) issued at all). The
+    // differential, with strace showing no receive syscall issued at all). The
     // send side already makes its first attempt a direct syscall for the
-    // same reason. The dup'd fd shares the O_NONBLOCK status flag, so an
-    // empty buffer still returns `WouldBlock` immediately; the dup also
-    // keeps this path in safe Rust, unlike socket2's uninitialized-buffer
-    // receive API.
+    // same reason. The descriptor is non-blocking, so an empty buffer still
+    // returns `WouldBlock` immediately; nix's receive API also keeps this path
+    // in safe Rust, unlike socket2's uninitialized-buffer receive API.
     let direct = {
         use std::os::fd::AsFd;
-        udp.as_fd()
-            .try_clone_to_owned()
-            .map(std::net::UdpSocket::from)
-            .and_then(|s| s.recv_from(&mut buf))
+        udp_recvmsg_once(udp.as_fd(), want.max(1), 1, flags).and_then(
+            |(source, _ctrl, data, _returned_flags)| {
+                source
+                    .map(|source| (data, source))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+            },
+        )
     };
     match direct {
-        Ok((n, src)) => {
+        Ok((data, src)) => {
+            let n = data.len();
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
                 .read_success(n);
-            buf.truncate(n);
             Ok(NativeOutcome::Return(ok_tuple(Term::tuple(vec![
                 sockaddr_term(&src),
-                Term::binary(buf),
+                Term::binary(data),
             ]))))
         }
         Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -3387,6 +3659,7 @@ fn udp_recvmsg_once(
     fd: std::os::fd::BorrowedFd<'_>,
     bufsz: usize,
     ctrlsz: usize,
+    flags: i32,
 ) -> io::Result<RecvMsgParts> {
     use nix::sys::socket::{MsgFlags, SockaddrStorage, recvmsg};
     use std::io::IoSliceMut;
@@ -3402,7 +3675,7 @@ fn udp_recvmsg_once(
             fd.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
-            MsgFlags::empty(),
+            MsgFlags::from_bits_retain(flags),
         )
         .map_err(nix_io_error)?;
 
@@ -3473,9 +3746,14 @@ pub fn bif_ps_recvmsg_5(
     sref: Term,
     bufsz: Term,
     ctrlsz: Term,
-    _flags: Term,
+    flags: Term,
     recvref: Term,
 ) -> Result<NativeOutcome, Exception> {
+    let flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -3509,7 +3787,7 @@ pub fn bif_ps_recvmsg_5(
     // borrows the fd for the call; it never closes it.
     let direct = {
         use std::os::fd::AsFd;
-        udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1))
+        udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
     };
     match direct {
         Ok(parts) => {
@@ -3579,9 +3857,14 @@ pub fn bif_ps_recvmmsg_6(
     vlen: Term,
     bufsz: Term,
     ctrlsz: Term,
-    _flags: Term,
+    flags: Term,
     recvref: Term,
 ) -> Result<NativeOutcome, Exception> {
+    let flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return Ok(NativeOutcome::Return(error)),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -3621,7 +3904,7 @@ pub fn bif_ps_recvmmsg_6(
     while messages.len() < vlen {
         let direct = {
             use std::os::fd::AsFd;
-            udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1))
+            udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
         };
         match direct {
             Ok(parts) => {
@@ -3722,7 +4005,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
                 },
             );
         }
-        *slot.state.lock().expect("slot") = SockState::Closed;
+        close_slot_state(&slot);
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
             notify_socket_registry(&slot.registry.registry_inbox, "del", &sref);
             notified = true;
@@ -3849,6 +4132,14 @@ fn named_capabilities(names: &[&str]) -> Term {
     term_list(names.iter().map(|name| capability(atom(name), true)))
 }
 
+fn msg_flag_capabilities() -> Term {
+    term_list(
+        MSG_FLAG_TABLE
+            .iter()
+            .map(|(name, value)| capability(atom(name), *value != 0)),
+    )
+}
+
 fn socket_option(level: &str, name: &str) -> Term {
     Term::tuple2(atom(level), atom(name))
 }
@@ -3960,14 +4251,14 @@ pub fn bif_ps_supports_0() -> Result<Term, Exception> {
 /// `prim_socket:supports(Key) -> [{Capability, boolean()}]`
 ///
 /// Preserve OTP's list-of-pairs shape while listing only operations the native
-/// host actually implements. In particular, ignored message flags and lenient
-/// socket-option parsing do not become capability claims.
+/// host actually implements.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
 pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
     Ok(match atom_name(&key) {
         Some("protocols") => named_capabilities(SUPPORTED_PROTOCOLS),
         Some("options") => supported_options(),
-        Some("msg_flags" | "ioctl_requests" | "ioctl_flags") | None => Term::nil(),
+        Some("msg_flags") => msg_flag_capabilities(),
+        Some("ioctl_requests" | "ioctl_flags") | None => Term::nil(),
         Some(_) => Term::nil(),
     })
 }
@@ -4031,6 +4322,11 @@ pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, E
             atom_name(&capability_term).is_some_and(|name| SUPPORTED_PROTOCOLS.contains(&name))
         }
         Some("options") => is_supported_option(&capability_term),
+        Some("msg_flags") => atom_name(&capability_term).is_some_and(|name| {
+            MSG_FLAG_TABLE
+                .iter()
+                .any(|(candidate, value)| *candidate == name && *value != 0)
+        }),
         _ => false,
     };
     Ok(atom(if supported { "true" } else { "false" }))
@@ -5569,7 +5865,7 @@ mod tests {
         let chunk = [0x5au8; 64 * 1024];
         let mut written = 0;
         for _ in 0..512 {
-            match try_write_now(&wr, &chunk) {
+            match try_write_now(&wr, &chunk, 0) {
                 WriteNow::Complete(count) | WriteNow::Partial(count) => {
                     assert!(count > 0, "host reported a zero-byte stream write");
                     written += count;
@@ -5900,7 +6196,7 @@ mod tests {
         // WouldBlock window.
         let mut last = None;
         for _ in 0..100 {
-            match try_read_now(&rd, 0) {
+            match try_read_now(&rd, 0, 0) {
                 ReadNow::WouldBlock(_) => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;

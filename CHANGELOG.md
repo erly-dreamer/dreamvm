@@ -19,6 +19,14 @@ backpressure no longer lets concurrent writes interleave. A real-BEAM
 differential locks the public ordering, cancellation, exit, close, count, and
 no-leak behavior against pinned OTP 29.0.1.
 
+Modern stream and datagram operations now encode OTP's named and integer
+message-flag lists into the live host syscall mask. Capability discovery is
+truthful, unknown and malformed flags retain OTP's error split, and `peek` and
+out-of-band behavior are differential-locked across the ordinary, address, and
+message APIs. Closing a connected stream with `{socket, linger}` set to `abort`
+now suppresses Tokio's implicit graceful write shutdown, so the peer observes
+the same reset as OTP.
+
 Named embedded nodes now support multiple scheduler workers. Distribution keeps
 peer ownership on one coordinator while routing worker operations, lifecycle
 events, and migration-aware completions across the scheduler set.

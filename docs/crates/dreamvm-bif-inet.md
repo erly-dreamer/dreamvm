@@ -243,7 +243,7 @@ protocol to that VM's real `socket_registry` process, so
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
 actual smaller host surface: IPv6, IP/TCP/UDP, sendfile, socket
-metadata, boolean options
+metadata, the Linux message-flag table, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
 IPv4 packet lifetime and type of service, the IPv6 unicast hop limit, the IPv6
@@ -256,7 +256,9 @@ host normalization, `reuseport` and `v6only` change real bind behavior, and
 accepted sockets inherit their listener's host options. Unsupported or
 read-only setters return OTP's structured `invalid` error instead of reporting
 a no-effect success. `shutdown` applies `read`, `write`, and `read_write`
-half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
+half-closes synchronously to the live descriptor. Abortive
+`{socket, linger}` closes suppress the split write half's implicit graceful
+shutdown, so `{true, 0}` resets a connected peer. `accept`, `connect`, `send`,
 `sendto`, `recv`, `recvfrom`, and datagram `recvmsg` / `recvmmsg` / `sendmsg`
 implement the select-handle protocol needed by blocking, deadline, and `nowait`
 calls in `socket.erl`. `recvmsg` returns OTP's `#{iov, ctrl, addr, flags}`
@@ -294,6 +296,13 @@ counts the current operation plus its waiters, and close aborts every retained
 handle without leaking registrations.
 DREAM's Unix host produces select notifications; completion notifications are
 the Windows IOCP contract and are not produced.
+
+On Linux, the public message-flag list is encoded before every hosted stream
+and datagram send or receive syscall. Named flags follow the live host mask,
+nonnegative integer masks use OTP's escape hatch, unknown names return the
+structured `invalid` result, and malformed lists raise the wrapper error. The
+capability queries advertise those applied masks and report the SCTP-only
+`notification` flag false while SCTP remains unsupported.
 
 ## Compatibility gaps
 
@@ -434,8 +443,6 @@ claims that the behavior is permanently out of scope.
   IPv4 receive-ancillary controls on the modern host, timeouts, and the
   remaining IPv6 protocol-level toggles (`addrform`, `mtu_discover`,
   `router_alert`, and the extension-header options).
-- Message flags are not yet advertised, and non-empty flag lists are not
-  guaranteed to affect the host send.
 - Stream receive failures now report OTP's specific reason: an orderly peer
   shutdown is `{error, closed}`, while a read error carries the mapped errno
   (`econnreset`, `etimedout`, ...), and a `Length > 0` receive that got some
@@ -446,12 +453,7 @@ claims that the behavior is permanently out of scope.
   would-blocks, then reads more bytes and hits an errno in a *single*
   subsequent NIF call can report the errno for that call's own bytes but wrap
   the earlier would-block chunk one level deeper than OTP: a bounded edge of
-  an already-pathological interleaving. And a peer that is itself a DREAM
-  process can only drive a graceful FIN (`{error, closed}`) on `close`, never a
-  RST: tokio's split write half sends `shutdown(SHUT_WR)` on drop, so DREAM's
-  `close` ignores `SO_LINGER {true, 0}` (should send RST). Fixing the latter
-  needs the split write half to skip its FIN-on-drop under an abortive close:
-  a separate `close` follow-on, tracked in the parity register.
+  an already-pathological interleaving.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
   ctrl, addr, flags}` message map, and the same select-handle protocol as
