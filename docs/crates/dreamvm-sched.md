@@ -742,11 +742,15 @@ same-process or switch-to-receiver gate, followed by one acceptance or its exact
 first decline reason. Reasons distinguish an idle registered socket from
 native-message, port-message, and other I/O work.
 
-Running-process GC-root counters classify the exact mutable slots assembled by
-the ordinary slot-boundary collection path. They accumulate X-register slots,
-Y-stack slots, and every other root slot, plus collection count and the maximum
-X and Y extent presented by one collection. `running_process_root_slots` is
-derived from those mutually exclusive categories, so it always reconciles as
+Running-process GC-root counters classify the exact mutable heap-bearing slots
+assembled by the ordinary slot-boundary collection path. They accumulate
+X-register slots, Y-stack slots, and every other root slot, plus collection
+count and the maximum X and Y storage extent examined by one collection.
+Immediate X and Y words do not enter the collector root vector, but their
+storage remains part of the conservative examined extent. Other roots retain
+their existing conservative slot accounting. `running_process_root_slots` is
+derived from the mutually exclusive presented categories, so it always
+reconciles as
 `x_register_root_slots + y_stack_root_slots + other_root_slots`, including
 after stopped-scheduler merges. The `other` category includes the process
 dictionary, caught stacktrace, mailbox, exception and continuation state,

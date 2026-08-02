@@ -71,6 +71,27 @@ impl<'a> Rootset<'a> {
         self.slots.extend(slots);
     }
 
+    /// Append every heap-bearing slot from an examined iterator.
+    ///
+    /// Small integers, atoms, nil, and the internal non-value sentinel are
+    /// immediate words. A moving collection cannot trace or rewrite them, so
+    /// an owner that has already examined its complete storage may omit those
+    /// slots without weakening root completeness. Boxed terms remain roots
+    /// because their stable outer allocation can contain process-heap terms.
+    /// Returns the number of slots appended.
+    pub fn extend_heap_bearing<I>(&mut self, slots: I) -> usize
+    where
+        I: IntoIterator<Item = &'a mut Term>,
+    {
+        slots
+            .into_iter()
+            .filter(|slot| !slot.is_immediate())
+            .map(|slot| {
+                self.slots.push(slot);
+            })
+            .count()
+    }
+
     /// Number of root slots.
     pub fn len(&self) -> usize {
         self.slots.len()
@@ -99,5 +120,42 @@ impl<'a> Rootset<'a> {
     /// collector only reads roots through [`iter`](Self::iter).
     pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut &'a mut Term> {
         self.slots.iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::ReprView;
+
+    #[test]
+    fn heap_bearing_extension_omits_only_immediate_words() {
+        let mut small = Term::int(42);
+        let mut atom = Term::atom("ok".parse().expect("valid atom"));
+        let mut nil = Term::nil();
+        let mut non_value = Term::NON_VALUE;
+        let mut float = Term::float(1.5);
+        let mut list = Term::cons(Term::int(1), Term::nil());
+
+        let mut roots = Rootset::with_capacity(2);
+        let appended = roots.extend_heap_bearing([
+            &mut small,
+            &mut atom,
+            &mut nil,
+            &mut non_value,
+            &mut float,
+            &mut list,
+        ]);
+
+        assert_eq!(appended, 2);
+        assert_eq!(roots.len(), 2);
+        assert!(matches!(
+            roots.iter().next().map(Term::view),
+            Some(ReprView::Float(1.5))
+        ));
+        assert!(matches!(
+            roots.iter().nth(1).map(Term::view),
+            Some(ReprView::Cons(_, _))
+        ));
     }
 }

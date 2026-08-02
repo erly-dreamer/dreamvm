@@ -17,8 +17,9 @@ the VM atom table, and process or scheduler ownership belongs to higher layers.
 
 The main public types are:
 
-- `Term`, the tagged BEAM value, with constructors, type predicates,
-  projections, comparison, hashing, formatting, and destination-aware copying;
+- `Term`, the tagged BEAM value, with constructors, type and immediate-storage
+  predicates, projections, comparison, hashing, formatting, and
+  destination-aware copying;
 - `ReprView`, `ReprViewMut`, and `ReprOwned`, the supported ways to inspect or
   consume a term without exposing its tagged storage;
 - `SortedMap`, `FunClosure`, `FunKind`, and `NativeRecord`, the structured
@@ -94,6 +95,9 @@ are immediate words. Integers outside the immediate range become bignums.
 Atoms carry an index into the process-wide immutable atom registry; their
 canonical names are recovered when a projection needs an `AtomIndex`.
 Cons cells and the remaining values use tagged pointers.
+`Term::is_immediate` classifies that outer storage from the primary tag without
+dereferencing a pointer or resolving an atom index. Collectors and copy
+boundaries may use it to avoid work that cannot reach a heap payload.
 
 The atom registry hashes name lookups across cache-line-separated shards.
 Distinct names can be interned concurrently while an atomic cursor preserves

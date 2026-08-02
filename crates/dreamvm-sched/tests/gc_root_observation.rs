@@ -11,9 +11,10 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::Term;
 
-/// Build a process with a one-slot X live hint and two live Y slots at an
-/// explicit ordinary slot-boundary collection. The arena collector presents
-/// the whole allocated X bank, while the snapshot collector uses the hint. The
+/// Build a process with a one-slot X live hint, one heap-bearing value beyond
+/// that hint, and two heap-bearing Y slots at an explicit ordinary
+/// slot-boundary collection. The arena collector examines the whole allocated
+/// X bank and must retain X1, while the snapshot collector uses the hint. The
 /// only other root is the always-present caught-stacktrace slot.
 fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
     let mod_name = atom_table.intern("observed_gc").expect("intern module");
@@ -22,8 +23,6 @@ fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::Ato
     let garbage_collect = atom_table
         .intern("garbage_collect")
         .expect("intern garbage_collect");
-    let ok = atom_table.intern("ok").expect("intern ok");
-
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
@@ -38,6 +37,10 @@ fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::Ato
             src: Operand::Register(Register::X(0)),
             dst: Register::Y(1),
         },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(1),
+        },
         Instruction::CallExt {
             arity: 0,
             dest: ExtFunc {
@@ -48,7 +51,7 @@ fn observed_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::Ato
             },
         },
         Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(ok))),
+            src: Operand::Register(Register::X(1)),
             dst: Register::X(0),
         },
         Instruction::Deallocate { n: 2 },
@@ -80,13 +83,16 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
         module,
         EntryPoint {
             function,
-            args: vec![Term::int(42)],
+            args: vec![Term::cons(Term::int(42), Term::nil())],
         },
         SpawnOpts::default(),
     );
 
     for _ in 0..20 {
-        if matches!(scheduler.run_one(), RunResult::Exited(exited, _, _) if exited == pid) {
+        if let RunResult::Exited(exited, _, value) = scheduler.run_one()
+            && exited == pid
+        {
+            assert!(matches!(value.view(), dreamvm_term::ReprView::Cons(_, _)));
             break;
         }
     }
@@ -97,15 +103,16 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
 
     let roots = scheduler.take_running_process_gc_root_observation();
     assert_eq!(roots.running_process_collections(), 1);
-    #[cfg(feature = "unsafe-arena")]
-    let expected_x_slots = 16;
-    #[cfg(not(feature = "unsafe-arena"))]
     let expected_x_slots = 1;
     assert_eq!(roots.x_register_root_slots(), expected_x_slots);
     assert_eq!(roots.y_stack_root_slots(), 2);
     assert_eq!(roots.other_root_slots(), 1);
     assert_eq!(roots.running_process_root_slots(), expected_x_slots + 2 + 1);
-    assert_eq!(roots.max_x_register_extent(), expected_x_slots);
+    #[cfg(feature = "unsafe-arena")]
+    let expected_x_extent = 16;
+    #[cfg(not(feature = "unsafe-arena"))]
+    let expected_x_extent = 1;
+    assert_eq!(roots.max_x_register_extent(), expected_x_extent);
     assert_eq!(roots.max_y_stack_extent(), 2);
     assert_eq!(
         scheduler.running_process_gc_root_observation(),

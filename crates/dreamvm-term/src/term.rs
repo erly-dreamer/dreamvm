@@ -901,6 +901,18 @@ impl Term {
         self.0 == other.0
     }
 
+    /// Returns `true` when this term is encoded entirely in its tagged word.
+    ///
+    /// Small integers, atoms, nil, and the internal non-value sentinel are
+    /// immediate. Cons cells and boxed values are not. This predicate inspects
+    /// only the primary tag: it does not dereference a pointer, resolve an atom
+    /// index, or inspect a boxed payload.
+    #[must_use]
+    #[inline]
+    pub fn is_immediate(&self) -> bool {
+        !tagged::is_heap_word(self.0)
+    }
+
     /// Take the raw word and forget `self`, so its `Drop` does not free the
     /// payload. The caller becomes responsible for the word's heap payload.
     #[inline]
@@ -8350,6 +8362,18 @@ mod tests {
             "badarg",
             "the registry index round-trips to the name"
         );
+    }
+
+    #[test]
+    fn immediate_predicate_classifies_primary_storage_without_projection() {
+        assert!(Term::int(42).is_immediate());
+        assert!(Term::atom("ok".parse().expect("valid atom")).is_immediate());
+        assert!(Term::nil().is_immediate());
+        assert!(Term::NON_VALUE.is_immediate());
+
+        assert!(!Term::float(1.5).is_immediate());
+        assert!(!Term::cons(Term::int(1), Term::nil()).is_immediate());
+        assert!(!Term::bigint(num_bigint::BigInt::from(1_u64 << 61)).is_immediate());
     }
 
     /// Two `Term::atom()` calls on the same atom are equal AND encode to the

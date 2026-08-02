@@ -3122,9 +3122,41 @@ impl Scheduler {
                         let reservation_on_empty_heap = heap_capacity_request.is_some()
                             && proc_heap.young_len() == 0
                             && proc_heap.old_len() == 0;
-                        let mut roots = dreamvm_gc::Rootset::with_capacity(roots_len);
-                        roots.extend(task.interp.x_regs[..x_root_extent].iter_mut());
-                        roots.extend(task.interp.y_stack[..y_gc_extent].iter_mut());
+                        // The arena path scans all conservative X/Y storage but
+                        // appends only heap-bearing slots. Reserve the exact
+                        // non-register inventory plus bounded headroom for the
+                        // interpreter's common small register working set. A
+                        // genuinely heap-dense bank grows the vector normally.
+                        #[cfg(feature = "unsafe-arena")]
+                        let root_capacity = roots_len
+                            .saturating_sub(x_root_extent.saturating_add(y_gc_extent))
+                            .saturating_add(x_root_extent.min(16))
+                            .saturating_add(y_gc_extent.min(16));
+                        #[cfg(not(feature = "unsafe-arena"))]
+                        let root_capacity = roots_len;
+                        let mut roots = dreamvm_gc::Rootset::with_capacity(root_capacity);
+                        #[cfg(feature = "unsafe-arena")]
+                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
+                        let x_presented_roots = roots.extend_heap_bearing(
+                            task.interp.x_regs[..x_root_extent].iter_mut(),
+                        );
+                        #[cfg(not(feature = "unsafe-arena"))]
+                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
+                        let x_presented_roots = {
+                            roots.extend(task.interp.x_regs[..x_root_extent].iter_mut());
+                            x_root_extent
+                        };
+                        #[cfg(feature = "unsafe-arena")]
+                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
+                        let y_presented_roots = roots.extend_heap_bearing(
+                            task.interp.y_stack[..y_gc_extent].iter_mut(),
+                        );
+                        #[cfg(not(feature = "unsafe-arena"))]
+                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
+                        let y_presented_roots = {
+                            roots.extend(task.interp.y_stack[..y_gc_extent].iter_mut());
+                            y_gc_extent
+                        };
                         for (k, v) in task.interp.pdict.iter_mut() {
                             roots.push(k);
                             roots.push(v);
@@ -3211,16 +3243,18 @@ impl Scheduler {
                         if should_gc {
                             #[cfg(feature = "test-observability")]
                             {
-                                let classified_roots = x_root_extent
-                                    .checked_add(y_gc_extent)
+                                let classified_roots = x_presented_roots
+                                    .checked_add(y_presented_roots)
                                     .expect("running-process X and Y root count overflow");
                                 let other_roots = roots.len().checked_sub(classified_roots).expect(
                                     "running-process rootset must contain its X and Y extents",
                                 );
                                 self.gc_root_observation.record_collection(
+                                    x_presented_roots,
+                                    y_presented_roots,
+                                    other_roots,
                                     x_root_extent,
                                     y_gc_extent,
-                                    other_roots,
                                 );
                             }
                             // Capture the pre-collection high-water occupancy for the

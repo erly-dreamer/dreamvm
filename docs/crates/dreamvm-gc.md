@@ -29,9 +29,12 @@ heap-bearing process state, including:
 - distribution terms retained across a slot boundary.
 
 Identity-only fields such as parent pid and group leader contain no process-heap
-pointers. The scheduler currently roots the full allocated X and Y storage.
-Reducing that set requires an exact liveness source; guessing from a resume
-instruction has caused omitted roots and use-after-free.
+pointers. The scheduler examines the full allocated X and Y storage. It omits
+immediate words from the mutable `Rootset` because integers, atoms, nil, and the
+internal non-value sentinel cannot contain process-heap pointers or require
+rewriting. Every cons and boxed slot remains rooted. Reducing the examined
+storage requires an exact liveness source; guessing from a resume instruction
+has caused omitted roots and use-after-free.
 
 Root completeness and exclusive process access are safety invariants, not a
 sandbox. DREAM trusts validated bytecode and complete runtime bookkeeping.
@@ -202,11 +205,12 @@ take operations for exact collection counters. Request counts are recorded at
 the public minor, major, and hibernate entries. Pass counts are recorded only
 by the collector cores, after policy has selected the pass, so a minor request
 that escalates reports one minor request, one escalation, and one major/full
-sweep pass without double-counting wrapper calls. Root slots are the mutable
-slots in a runtime `Rootset`, or the value occurrences in a snapshot entry's
-root slice. They are counted once at the request boundary, including when a
-minor request escalates, and are not the terms reached recursively from those
-slots.
+sweep pass without double-counting wrapper calls. Root slots are the
+heap-bearing mutable slots in a runtime `Rootset`, or the value occurrences in
+a snapshot entry's root slice. Immediate slots examined and rejected by the
+scheduler never enter the runtime `Rootset`. Slots are counted once at the
+request boundary, including when a minor request escalates, and are not the
+terms reached recursively from those slots.
 
 Young and old kept and dropped words have exactly the source-generation and
 shallow BEAM-word meaning of `GcStats`. Minor promoted words are the surviving
