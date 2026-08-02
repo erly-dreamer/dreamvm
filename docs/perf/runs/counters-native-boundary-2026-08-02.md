@@ -1,16 +1,17 @@
 # Counters native boundary and OTP Ready attribution: 2026-08-02
 
-This run attributes the maintained `counters:add/3` gap to DREAM's current
-interpreter dispatch and term boundary. It opens Gate C-1 for one direct native
-lowering candidate only. The companion OTP Ready campaign separates artifact
-emission and admission from runtime binding. It closes Gate 2 for a
-loader-integrated OTP AOT experiment on current evidence: the only selected
-binder-supported role accounts for 1.10% of observed dynamic native
-completions, and no OTP artifact is linked.
+This run attributes the maintained `counters:add/3` gap to DREAM's interpreter
+dispatch and term boundary, selects one exact direct lowering, and retains it
+for both live JIT and linked AOT. The lowering removes 78.9% to 79.4% of full
+row instructions and 71.4% to 76.2% of cycles at the median. Every paired
+round clears the retain gates, including the four-scheduler control.
 
-Neither result is an implementation retain decision. The counter profiles use
-a feature-off binary, the Ready reports are activation evidence rather than
-timing evidence, and artifact admission is not runtime binding.
+The companion OTP Ready campaign separates artifact emission and admission
+from runtime binding. It closes Gate 2 for a loader-integrated OTP AOT
+experiment on current evidence: the only selected binder-supported role
+accounts for 1.10% of observed dynamic native completions, and no OTP artifact
+is linked. The retained counters result does not reopen that unrelated loader
+gate.
 
 ## Provenance
 
@@ -32,11 +33,24 @@ timing evidence, and artifact admission is not runtime binding.
   `39b9e12bf71fcec25548f33be829f21b562691c366b46ae11e99239a6bb7650a`.
 - Fixture BEAM SHA-256:
   `251062d71752b6c7f7de0954b8e017d4cd988ec88e34810f5b6774bcbbd4f7a1`.
+- Pre-candidate JIT executable SHA-256:
+  `0b03a7b8d76c2e92221d5a3145be1a0267fec2d2c90079b0f1db110e3868473d`.
+- Post-candidate JIT executable SHA-256:
+  `ce24d96f30f9eddf4aae731086389ca80c8dd57eb548378ea3a593b5f144fd1b`.
+- Pre-candidate AOT executable SHA-256:
+  `028583935a595a27c5aa7360bd634ce25b7ad20f521653fb728e9347dfb3cddd`.
+- Post-candidate AOT executable SHA-256:
+  `54019cbd4eab08ff017cae6c34a723041aeb9dfd005a1c9b587d53b5a3a1db84`.
+- Generated build lock SHA-256:
+  `abb7369dca5ad38e64585f0cd4b84b09add5992ae726441c64db4c5da7fb0682`.
+- Candidate raw CSV set SHA-256:
+  `84c597a554fc1a5c5630aed4de6d62a12f7eb518c5a914d31aaaa7747ed3aaff`.
 
-The ordinary counter binary and the debug profile binary are distinct on
-purpose. The former owns the maintained process-counter result. The latter
-adds symbols and frame information for attribution without making its
-absolute counts a replacement baseline.
+The initial ordinary counter binary and debug profile binary are distinct on
+purpose. The former owns the pre-candidate process-counter result. The latter
+adds symbols and frame information for initial attribution without making its
+absolute counts a replacement baseline. The matched candidate verdict uses
+the separately pinned JIT and AOT executable pairs above.
 
 ## Commands and boundaries
 
@@ -189,9 +203,99 @@ This evidence does not open the other owners:
 - atomic or scheduler policy cannot own the scheduler-invariant instruction
   gap, while the four-scheduler cycles remain a control for contention.
 
-The candidate still needs the arc's full-row retain gates. This record does
-not authorize exposing the private counter tuple, resource, or `Arc` layout to
-generated code.
+This selection does not authorize exposing the private counter tuple,
+resource, or `Arc` layout to generated code.
+
+## Retained direct lowering
+
+The candidate recognizes only the compiler-produced
+`subsys_counters:add_loop/2` self-tail window around the literal
+`counters:add(Ref, 1, 1)` call. It calls one shared checked borrowed-term
+operation, preserves the opaque resource representation, charges the existing
+BIF and call reductions, and deoptimizes before any effect when validation
+fails. JIT and AOT use the same lowering and native helper ordinal.
+
+The direct execution proof keeps fallback disabled. It covers normal
+completion, exact bytecode reduction parity, low-budget yield and resume, and
+failure before update or reduction charge. The exact-site runtime observer
+records eight interpreter warmup calls followed by one dynamic Entry attempt
+and one native completion. It records no native deoptimization, resume, or
+interpreter-trampoline call-site hit. The single native completion executes
+the remaining loop iterations internally and returns the exact final result.
+
+The generated AOT package contains one static Entry for source label 4 and
+links symbol
+`dream_aot_f01_aaecb71f12857fb6c23e16f72b8b3dfc9e75c8cd9615e6b0e7b99cc649d7b9b41_e00000004_r00`.
+Its object is 2,368 bytes with SHA-256
+`6a669eecfd1f451a465fe042acc0f4381f50676fd9e11f5d82cd78d4581441b9`.
+The static-install proof executes that retained Entry with fallback disabled.
+Both candidate executables also return `{4,1000,4000}` in a direct smoke run.
+
+### Interleaved full-row verdict
+
+The quiet campaign runs seven rounds for each tier and scheduler count. Odd
+rounds run before then after; even rounds reverse the order. Every workload has
+its own same-binary boot sample. Reported values are medians of the seven
+boot-subtracted pairs. Each of the 56 workload processes returns
+`{4,3000000,12000000}`.
+
+| Tier | Schedulers | Before instructions | After instructions | Reduction | Before cycles | After cycles | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| JIT | 1 | 60.982 B | 12.574 B | 79.38% | 13.725 B | 3.271 B | 76.17% |
+| JIT | 4 | 60.978 B | 12.572 B | 79.38% | 14.177 B | 4.057 B | 71.38% |
+| AOT | 1 | 60.643 B | 12.775 B | 78.93% | 13.746 B | 3.324 B | 75.82% |
+| AOT | 4 | 60.639 B | 12.769 B | 78.94% | 14.509 B | 3.966 B | 72.66% |
+
+The weakest individual paired round improves instructions by 78.93% and
+cycles by 70.79%. The result is therefore not carried by a median outlier.
+Boot-subtracted task clock improves by 71.14% to 76.13% across the same four
+rows.
+
+The pinned OTP control uses the same seven-round, same-CPU method with
+`+sbwt none`. The retained current baseline is:
+
+| Tier | Schedulers | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| JIT | 1 | 12.574 B | 2.958 B | 4.25 | 3.271 B | 0.934 B | 3.50 |
+| JIT | 4 | 12.572 B | 2.960 B | 4.25 | 4.057 B | 0.828 B | 4.90 |
+| AOT | 1 | 12.775 B | 2.958 B | 4.32 | 3.324 B | 0.934 B | 3.56 |
+| AOT | 4 | 12.769 B | 2.960 B | 4.31 | 3.966 B | 0.828 B | 4.79 |
+
+The candidate clears the 10% instruction and 5% cycle gates in both tiers,
+improves the one-scheduler row, and does not regress the four-scheduler
+control. It is retained.
+
+### Post-candidate attribution
+
+Three independent JIT profiles of each event lose zero samples. The profile
+process includes boot, which explains why its approximately 13.66 billion
+instructions exceed the boot-subtracted counter row.
+
+| Event | Run 1 SHA-256 | Run 2 SHA-256 | Run 3 SHA-256 |
+| --- | --- | --- | --- |
+| Instructions | `caa3aa63ac8fc8fb18a056ba93d98dd34d4d88366cc3d6a94e529db61cb2b14c` | `f5ee21fdbb047cabf6f1396cc01442b04ebeef36af641442f0efd3779e4dc9fb` | `9905156aa971341f521267a99dd67b009d5e63496a136e11ec22c4d564e32468` |
+| Cycles | `8dce35ab6c30f411a7209f876b02b39611b36e5e0d82014ebf477a60b0537fa7` | `7b90f3119028ed59c04c37e5463b2acd047dd079ab96016eb5943cda321610d0` | `3095775742543b476210ee487fb767f6997117bdfbdb34bd9b9d6c021a44046f` |
+
+| Symbol | Instructions | Cycles |
+| --- | ---: | ---: |
+| `counters_add_checked` closure | 39.87% to 40.43% | 27.51% to 28.68% |
+| `Term::clone` | 29.19% to 29.38% | 26.90% to 28.06% |
+| `drop_word` | 16.64% to 16.69% | 21.79% to 23.36% |
+| `dispatch_resolved_mfa` | 0.03% to 0.04% | 0.06% to 0.09% |
+
+The three new leading rows account for 85.70% to 86.50% of instruction self
+and 77.65% to 78.41% of cycle self. The old resolved-MFA owner falls from
+roughly 12% to below 0.1%. Samples attributed to the small generated loop body
+are also below 0.1% because the retained body now spends almost all of its time
+inside the shared checked helper and term ownership operations. Native
+activation is established by exact observer and fallback-disabled execution,
+not inferred from that flat self percentage.
+
+Further counters work must begin from this new boundary. A future candidate
+needs to distinguish checked-helper validation and atomic work from term clone
+and drop costs without weakening opaque-resource validation. The original
+dispatch optimization is complete; the remaining 4.25x to 4.32x instruction
+gap does not authorize unchecked resource access or scheduler-policy changes.
 
 ## Exact OTP Ready definition campaign
 

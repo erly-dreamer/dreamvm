@@ -20,6 +20,9 @@ The bounded native-cost observation is in
 [native-cost-encode-hex-2026-08-02.md](runs/native-cost-encode-hex-2026-08-02.md).
 The second bounded observation is in
 [native-cost-term-to-binary-2026-08-02.md](runs/native-cost-term-to-binary-2026-08-02.md).
+The retained shared AOT/JIT counter lowering and refreshed counter baseline are
+in
+[counters-native-boundary-2026-08-02.md](runs/counters-native-boundary-2026-08-02.md).
 
 ## CPU instruction baseline
 
@@ -56,7 +59,8 @@ fewer cycles.
 ## Subsystem instruction baseline
 
 These quiet-host rows come from `scripts/perf-subsystems.sh` with seven
-repetitions.
+repetitions. The counter rows use the later seven-round interleaved candidate
+campaign, with a same-binary boot sample for every workload process.
 
 | Workload | DREAM instructions | OTP instructions | Instruction ratio | Cycle ratio | Note |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -67,8 +71,8 @@ repetitions.
 | timer churn | 4.518 B | 1.376 B | 3.28 | 2.66 | Boot-sensitive, fix retained |
 | socket receive, list | 362.702 B | 7.520 B | 48.23 | 31.67 | List construction and GC |
 | binary parse | 47.185 B | 2.740 B | 17.22 | 19.05 | Shared bit-match command engine |
-| counters add, +S1 | 60.647 B | 2.960 B | 20.49 | 14.22 | Term representation and updates |
-| counters add, +S4 | 60.646 B | 2.960 B | 20.49 | 16.66 | No instruction scaling change |
+| counters add, +S1 | 12.574 B | 2.958 B | 4.25 | 3.50 | Retained direct checked lowering |
+| counters add, +S4 | 12.572 B | 2.960 B | 4.25 | 4.90 | Helper and term residual |
 
 The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
@@ -122,6 +126,22 @@ Exactly 636 dynamic native completions and 9 cache insertions recur per VM
 before OTP ready, which opens diagnostic boot-closure coverage and
 publication-contract research. Loader-integrated runtime AOT remains gated on
 that inventory.
+
+The exact counter follow-up is the first large positive shared-code-generation
+result from this cycle. One compiler-produced `counters:add(Ref, 1, 1)`
+self-tail window now calls the shared checked semantic seam directly. Relative
+to matched pre-candidate binaries, it removes 79.38% of JIT instructions and
+78.93% to 78.94% of AOT instructions. Median cycles improve by 71.38% to
+76.17%. The exact observer records one completing native Entry after eight
+interpreter warmup calls, with no deoptimization or interpreter trampoline.
+The linked AOT executable retains and executes the same Entry shape.
+
+The improvement moves the remaining owner. Post-candidate JIT profiles put the
+checked helper closure, `Term::clone`, and `drop_word` at 85.70% to 86.50% of
+instruction self. `dispatch_resolved_mfa` falls from roughly 12% to below
+0.1%. Further counter work belongs at checked-helper validation, atomic work,
+and term ownership, not the resolved-MFA transition that this candidate
+removes.
 
 ## Wall-clock microbenchmarks
 
@@ -255,7 +275,8 @@ release concern rather than a performance claim.
 The current measured gaps are:
 
 - process and message machinery in ring and gen-server workloads;
-- term construction and copying in ETF, list socket delivery, and counters;
+- term construction and copying in ETF, list socket delivery, and the retained
+  counters helper boundary;
 - Jiffy decode term construction, result ownership, and GC live-box tracking;
 - binary parsing remains above OTP, but the tested shared-command
   specialization does not clear its instruction gate;
