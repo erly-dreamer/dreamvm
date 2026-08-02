@@ -38,7 +38,7 @@ The full v0.8 baseline currently places these rows in the 10x class:
 
 | Priority | Workload | Current signal | First attribution question |
 | ---: | --- | --- | --- |
-| 1 | Phoenix saturation | OTP/DREAM throughput is 20.40x at +S1 and 2,064x to 5,966x at +S4 through +S16 | Does registered socket state, pending work, queue residence, migration, wake, or lock contention cause the scaling collapse? |
+| 1 | Phoenix saturation | OTP/DREAM throughput is 20.40x at +S1 and 2,064x to 5,966x at +S4 through +S16 | Which serving-time steal or migration step causes the scaling reversal, and which normal-slot process or message work owns the remaining single-level gap? |
 | 2 | Socket receive in list mode | 48.25x instructions and 31.16x cycles | How much work belongs to byte-list construction, collection, evacuation, and promotion? |
 | 3 | Process and message protocols | Gen-server, daemon ping-pong, and daemon mixed retain roughly 10x to 16x counter gaps | Which dispatch, mailbox, ownership, continuation, timer, lookup, or cross-home step first introduces the cost? |
 | 4 | Application compilation | 18.90x application-only wall time | How much belongs to interpreter/native coverage, terms and maps, roots and GC, code loading, and code-server coordination? |
@@ -50,6 +50,23 @@ ordinary scheduler improvements. Socket-list and process/message attribution
 can proceed independently. Binary parsing remains an emergency acceptance and
 negative-control row, but its previous local code-generation specialization is
 closed until a new generated-body profile supplies a material ceiling.
+
+The first fixed-work observer has identified the current scaling owner.
+Fast-resume attempts, accepts, and declines are exactly zero at +S1, +S2, and
++S4, which rejects registered-socket quietness as an owner for this path.
+Disabling serving-time stealing improves DREAM 3.80x at +S2 and 16.30x at +S4,
+restoring +S1-level throughput. Serving-time steal and migration policy
+therefore owns essentially the full current scaling reversal. A separate 6.5x
+to 7.2x fixed-work gap remains after stealing is disabled and routes to the
+normal-slot process and message ladder. A repeated +S2 fixed-work row logs
+1,492 migrations, approximately 0.466 per request, while a matched one-request
+control logs zero. This supports request-path migration churn without yet
+identifying its lifecycle step. July's healthy +S4 gate logged roughly 15,000 to
+17,000 migrations, so raw volume is not causal by itself. The observer
+throughput is diagnostic, not a replacement for the headline baseline. July
+evidence showed steal-on scale-out, so this is a regression or owner shift to
+attribute, not evidence that stealing is inherently wrong. See the
+[fixed-work scheduler observer](../perf/runs/phoenix-fixed-work-scheduler-observer-2026-08-02.md).
 
 The Red watchlist currently includes ring, ETF round trip, counters after the
 retained native lowering, and Jiffy decode. These rows are validation consumers
@@ -132,17 +149,24 @@ AOT startup work.
 
 ### Scheduler and process attribution
 
-- [ ] Add feature-gated scheduler-local fast-resume attempt, success, and exact
+- [x] Add feature-gated scheduler-local fast-resume attempt, success, and exact
   first-decline counters.
 - [ ] Distinguish idle socket registration from pending socket delivery, port
   work, runnable siblings, cross-scheduler inboxes, timers, migration, and
-  observability gates.
+  observability gates when a measured fast-resume workload requires the
+  distinction. The Phoenix path records zero attempts and does not authorize a
+  quietness-policy change.
 - [ ] Add fixed-work queue residence, wake, park, steal, migration, local send,
   sibling send, continuation, and switch counters one domain at a time.
 - [ ] Build the raw send/receive through ring, gen-server, daemon, and Phoenix
   semantic ladder.
-- [ ] Run the same assembled Phoenix host with no registered socket, one idle
-  registration, and pending delivery before changing scheduler policy.
+- [x] Run the fixed-work assembled Phoenix observer before changing scheduler
+  policy. Exact zero fast-resume attempts reject the registered-socket veto;
+  the steal-off A/B identifies serving-time steal and migration as the current
+  scaling owner.
+- [ ] Split idle pull from push rebalancing and count each steal request,
+  candidate, grant, decline, handoff, requeue, and queue-residence interval on
+  the fixed-work +S2 and +S4 rows.
 
 ### Term and GC attribution
 
@@ -253,4 +277,3 @@ or the decision depends on a noise-sensitive signal.
 - [ ] The final meaningful batch has a quiet-host baseline recorded in
   `docs/perf/runs/` and reflected in `docs/perf/status.md`.
 - [ ] DREAM and erly gates pass at the final integration checkpoint.
-
