@@ -484,6 +484,23 @@ these audited seams and follow ADR 0021's necessary-FFI rules.
 No foundation crate depends on this crate. Scheduler and interpreter code may
 consume its registries, delivery predicates, and trap helpers at higher layers.
 
+## Focused list-construction observation
+
+The non-default `test-observability` feature exposes caller-thread counters for
+socket payload list construction. The counters report `bytes_to_charlist`
+invocations and input bytes, total list cells requested by the observed
+builders, and the list-prefix and proper-list branches of
+`binary_payload_with_header`. Use the explicit reset and take operations around
+a focused run; taking the counts also clears them so consecutive runs do not
+inherit earlier work.
+
+This observation measures requested construction only. It does not report
+whether cells survive or move during garbage collection, does not establish
+which terms remain reachable, and does not retain term contents. The counters
+are local to the calling thread. Builds without `test-observability` contain
+neither their storage nor recording calls: the hot builders use separate,
+uninstrumented function bodies.
+
 ## Verification
 
 Run the crate tests and repository gate for every change:

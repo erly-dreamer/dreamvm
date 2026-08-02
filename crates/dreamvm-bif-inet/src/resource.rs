@@ -1681,7 +1681,19 @@ fn drain_active_frames(
 /// the payload shape a passive `recv` returns under `{mode, list}`. Used by the
 /// active-mode reader and the passive `recv` path to honour `{mode, list}` for
 /// raw and length/line framings.
+#[cfg(not(feature = "test-observability"))]
 pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
+    let mut list = Term::nil();
+    for &b in bytes.iter().rev() {
+        list = Term::cons(Term::int(b as i64), list);
+    }
+    list
+}
+
+/// Instrumented copy of [`bytes_to_charlist`] for focused measurements.
+#[cfg(feature = "test-observability")]
+pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
+    crate::list_observability::record_bytes_to_charlist(bytes.len());
     let mut list = Term::nil();
     for &b in bytes.iter().rev() {
         list = Term::cons(Term::int(b as i64), list);
@@ -1704,6 +1716,7 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
 /// Only called on the binary-mode path; in list mode the whole payload is
 /// already a charlist (`bytes_to_charlist`) and `header` is a no-op, matching
 /// OTP's `mode == LIST` short-circuit.
+#[cfg(not(feature = "test-observability"))]
 pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
     let hsz = header as usize;
     // hsz == 0: plain binary (the common case -- no leading list prefix).
@@ -1716,6 +1729,30 @@ pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
     }
     // hsz <= len: first hsz bytes as a list prefix, the rest as a binary tail
     // (improper list, possibly with an empty `<<>>` tail when hsz == len).
+    let mut term = Term::binary(bytes[hsz..].to_vec());
+    for &b in bytes[..hsz].iter().rev() {
+        term = Term::cons(Term::int(b as i64), term);
+    }
+    term
+}
+
+/// Instrumented copy of [`binary_payload_with_header`] for focused
+/// measurements.
+#[cfg(feature = "test-observability")]
+pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
+    let hsz = header as usize;
+    // hsz == 0: plain binary (the common case -- no leading list prefix).
+    if hsz == 0 {
+        return Term::binary(bytes.to_vec());
+    }
+    // hsz > len: whole payload as a proper list (OTP `hsz > len` short-circuit).
+    if hsz > bytes.len() {
+        crate::list_observability::record_binary_payload_proper_list();
+        return bytes_to_charlist(bytes);
+    }
+    // hsz <= len: first hsz bytes as a list prefix, the rest as a binary tail
+    // (improper list, possibly with an empty `<<>>` tail when hsz == len).
+    crate::list_observability::record_binary_payload_list_prefix(hsz);
     let mut term = Term::binary(bytes[hsz..].to_vec());
     for &b in bytes[..hsz].iter().rev() {
         term = Term::cons(Term::int(b as i64), term);
@@ -3123,6 +3160,44 @@ mod tests {
         let (p, tail) = parts(&binary_payload_with_header(b"abc", 10));
         assert_eq!(p, b"abc");
         assert_eq!(tail, None);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn socket_list_construction_counts_are_exact_and_do_not_leak() {
+        use crate::{
+            SocketListConstructionCounts, reset_socket_list_construction_counts,
+            take_socket_list_construction_counts,
+        };
+
+        reset_socket_list_construction_counts();
+        let _ = bytes_to_charlist(b"abcd");
+        let _ = binary_payload_with_header(b"abcdef", 2);
+        let _ = binary_payload_with_header(b"xyz", 3);
+        let _ = binary_payload_with_header(b"uvw", 9);
+        let _ = binary_payload_with_header(b"plain", 0);
+
+        assert_eq!(
+            take_socket_list_construction_counts(),
+            SocketListConstructionCounts {
+                bytes_to_charlist_invocations: 2,
+                bytes_to_charlist_input_bytes: 7,
+                list_cells_constructed: 12,
+                binary_payload_list_prefix_branches: 2,
+                binary_payload_proper_list_branches: 1,
+            }
+        );
+        assert_eq!(
+            take_socket_list_construction_counts(),
+            SocketListConstructionCounts::default()
+        );
+
+        let _ = bytes_to_charlist(b"q");
+        reset_socket_list_construction_counts();
+        assert_eq!(
+            take_socket_list_construction_counts(),
+            SocketListConstructionCounts::default()
+        );
     }
 
     /// End-to-end active-mode delivery wakeup seam: a real loopback `{active,

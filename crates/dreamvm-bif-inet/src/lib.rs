@@ -89,6 +89,8 @@ mod dispatch;
 // `function_clause`s -- this shadows the Erlang path.
 mod getifaddrs;
 mod http_parser;
+#[cfg(feature = "test-observability")]
+mod list_observability;
 mod monitor;
 // Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
 // the `prim_net` public API (called cross-module from `net.erl`) so
@@ -111,6 +113,11 @@ mod trap;
 pub(crate) mod udp;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+#[cfg(feature = "test-observability")]
+pub use list_observability::{
+    SocketListConstructionCounts, reset_socket_list_construction_counts,
+    take_socket_list_construction_counts,
+};
 pub use monitor::{
     InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
 };

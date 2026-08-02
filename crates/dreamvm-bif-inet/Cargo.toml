@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Native Erlang TCP, inet, and socket operations for DREAM"
 
+[features]
+default = []
+test-observability = []
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
