@@ -29,6 +29,14 @@ oracle are now exact-pinned to 0.37.4; safe default/NIF-version/serde feature
 spellings unify through the upstream chain, `BigInt` is gated exactly by
 `big_integer`, and the raw-ERTS `allocator` feature remains a loud permanent
 boundary.
+Rustler resource magic references now have one joined stock/shim certification
+path for exact equality, hashing and map keys across clones, ordinary ETF,
+`LOCAL_EXT`, and textual references. The same unchanged NIF source also checks
+safe/trusted live recovery, registered-name lookup plus `Env::send`, and old
+encoding rejection after delete, purge, and reload; focused DREAM tests retain
+the foreign, expired, stale-incarnation, terminal-VM, distribution-return,
+callback, and scheduler ownership cases that stock ERTS cannot expose under one
+NIF's authority.
 Rustler's `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and `NifException`
 derives now keep their upstream product shapes, directional selection, generic
 and borrowed bounds, field errors, and exception-marker asymmetry. Invalid

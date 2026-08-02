@@ -528,6 +528,23 @@ are investigation tools, not behavior switches.
 
 ## Verification
 
+Rustler magic-resource certification is split according to which runtime can
+provide the authority under test:
+
+| Contract | Stock/shim same-source evidence | DREAM-focused evidence |
+| --- | --- | --- |
+| Reference identity | One unchanged ported NIF checks clone, ordinary ETF, `LOCAL_EXT`, and textual views for exact equality, `phash2`, and map-key lookup | Term and shim tests pin ordinary/magic equality, ordering, hashing, stable allocation identity, and reference classification |
+| Recovery and lifetime | Safe and trusted `Env::binary_to_term`, `erlang:binary_to_term`, and `list_to_ref` recover one live allocation; old encodings are rejected by a replacement generation | Direct ETF and generic-distribution tests cover live, expired, foreign, context-free, stale-incarnation, terminal-VM, and returned-reference cases without making bytes, text, or generic terms owners |
+| Call and message boundaries | The unchanged NIF returns and accepts resources in normal and dirty calls, then resolves a registered recipient with `Env::whereis_pid` and sends the resource with `Env::send` | BIF argument/return classification, detached local delivery, process-arena transfer, and exact generation/VM capability tests—including equal reference coordinates in two VMs—cover the internal boundaries |
+| Callback and code lifecycle | The unchanged source recovers resources in normal, dirty CPU/I/O, destructor, and `down` environments and compares delete/purge/reload behavior | Finalizer, monitor, exit/final-release race, purge, shutdown, and retained-generation tests cover terminal paths that cannot be orchestrated equivalently in stock ERTS |
+
+Remote distribution intentionally has no resource payload representation: the
+remote VM receives an ordinary reference, and only the originating live VM can
+recover a returned identity. Process migration likewise does not serialize a
+resource; it moves the process arena and its erased `Arc` owner together. The
+matrix therefore certifies those paths at their actual ownership boundaries
+instead of inventing portable resource bytes or a hostile-tenant sandbox.
+
 Ordinary tests cover resource close/drop/downcast/poison behavior, per-VM state
 isolation, host-process-wide resource counts, queue routing, active socket modes,
 owner-down hooks, metrics, and environment handling. Each module with a shared

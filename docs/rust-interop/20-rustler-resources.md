@@ -454,6 +454,15 @@ keeps it alive. Expired allocations and references returned after a node
 incarnation changes remain ordinary references. Do not use serialized
 identities as a resource owner.
 
+The checked ported-NIF source certifies the user-visible intersections against
+stock Rustler: resource clones, ordinary ETF, `LOCAL_EXT`, and textual
+references compare and hash as the same reference and remain interchangeable
+as map keys; safe and trusted decoding recover the live allocation; and a
+normal NIF can resolve a registered recipient and send that resource through
+`Env`. DREAM-only focused tests cover foreign, expired, stale-incarnation, and
+terminal-VM fallbacks plus returned distribution identities. Those cases need
+explicit VM ownership control that the unchanged stock NIF cannot construct.
+
 During graceful shutdown, DREAM cancels active resource monitors that have not
 yet been claimed by target exit and drains already-queued callbacks and
 finalizers before it reports the VM idle. If abnormal teardown leaves no

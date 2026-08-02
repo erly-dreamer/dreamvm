@@ -67,6 +67,7 @@ defmodule PortedNif.Native do
   def dirty_cpu_resource_etf_read(_external), do: :erlang.nif_error(:nif_not_loaded)
   def dirty_io_resource_etf_read(_external), do: :erlang.nif_error(:nif_not_loaded)
   def resource_etf_round_trip(_resource), do: :erlang.nif_error(:nif_not_loaded)
+  def resource_send_named(_name, _resource), do: :erlang.nif_error(:nif_not_loaded)
   def destructor_resource_etf_shape(_external), do: :erlang.nif_error(:nif_not_loaded)
   def resource_read_owned(_resource), do: :erlang.nif_error(:nif_not_loaded)
   def resource_read_borrowed(_resource), do: :erlang.nif_error(:nif_not_loaded)

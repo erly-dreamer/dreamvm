@@ -679,13 +679,12 @@ defmodule PortedNif do
   def rustler_resource_generation_probe do
     retained = Native.resource_new(41)
     retained_external = :erlang.term_to_binary(retained)
+    retained_local_external = :erlang.term_to_binary(retained, [:local])
+    retained_text = :erlang.ref_to_list(retained)
     retained_binary = Native.resource_binary(retained)
 
-    live_etf = {
-      Native.resource_etf_read(retained_external),
-      Native.resource_etf_read_trusted(retained_external),
-      Native.resource_etf_round_trip(retained)
-    }
+    live_identity =
+      resource_magic_identity_report(retained, retained_external, retained_local_external)
 
     true = :code.delete(Native)
     # `code:purge/1` reports whether it killed a lingering process. There is no
@@ -697,7 +696,7 @@ defmodule PortedNif do
 
     report =
       {
-        live_etf,
+        live_identity,
         Native.resource_shape(retained),
         Native.resource_shape(retained_binary),
         capture_error(fn -> Native.resource_read_owned(retained) end),
@@ -705,7 +704,9 @@ defmodule PortedNif do
         capture_error(fn -> Native.dirty_resource_read_owned(retained) end),
         {
           capture_error(fn -> Native.resource_etf_read(retained_external) end),
-          capture_error(fn -> Native.resource_etf_read_trusted(retained_external) end)
+          capture_error(fn -> Native.resource_etf_read_trusted(retained_external) end),
+          capture_error(fn -> Native.resource_etf_read(retained_local_external) end),
+          capture_error(fn -> Native.resource_read_owned(:erlang.list_to_ref(retained_text)) end)
         },
         Native.resource_read_owned(fresh),
         Native.dirty_resource_read_borrowed(fresh),
@@ -720,13 +721,18 @@ defmodule PortedNif do
       }
 
     {
-      {41, 41, 41},
+      {
+        {true, true, true, true, true},
+        {41, 41, 41, 41, 41},
+        {true, true, true},
+        {true, 41}
+      },
       {true, true, false},
       {false, false, false},
       {:error, :badarg},
       {:error, :badarg},
       {:error, :badarg},
-      {{:error, :badarg}, {:error, :badarg}},
+      {{:error, :badarg}, {:error, :badarg}, {:error, :badarg}, {:error, :badarg}},
       42,
       42,
       true,
@@ -735,6 +741,65 @@ defmodule PortedNif do
       report
 
     report
+  end
+
+  defp resource_magic_identity_report(resource, external, local_external) do
+    clone = Native.resource_echo(resource)
+    ordinary = :erlang.binary_to_term(external)
+    local = :erlang.binary_to_term(local_external)
+    textual = resource |> :erlang.ref_to_list() |> :erlang.list_to_ref()
+    keyed = %{resource => 41}
+
+    identity =
+      {is_reference(resource), clone === resource, ordinary === resource, local === resource,
+       textual === resource}
+
+    recovery =
+      {
+        Native.resource_etf_read(external),
+        Native.resource_etf_read_trusted(external),
+        Native.resource_etf_read(local_external),
+        Native.resource_etf_read_trusted(local_external),
+        Native.resource_read_owned(textual)
+      }
+
+    hashing =
+      {
+        :erlang.phash2(clone) == :erlang.phash2(resource),
+        :erlang.phash2(ordinary) == :erlang.phash2(resource),
+        Map.fetch!(keyed, textual) == 41
+      }
+
+    {identity, recovery, hashing, resource_magic_env_send_report(resource)}
+  end
+
+  defp resource_magic_env_send_report(resource) do
+    parent = self()
+
+    receiver =
+      spawn(fn ->
+        receive do
+          received ->
+            send(parent, {:resource_magic_received, self(), Native.resource_read_owned(received)})
+        end
+      end)
+
+    try do
+      true = Process.register(receiver, :ported_nif_resource_magic_receiver)
+      sent = Native.resource_send_named(:ported_nif_resource_magic_receiver, resource)
+
+      received =
+        receive do
+          {:resource_magic_received, ^receiver, value} -> value
+        after
+          1_000 -> :timeout
+        end
+
+      {sent, received}
+    after
+      unregister_if_owned(:ported_nif_resource_magic_receiver, receiver)
+      if Process.alive?(receiver), do: Process.exit(receiver, :kill)
+    end
   end
 
   @doc false

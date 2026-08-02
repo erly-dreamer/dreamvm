@@ -508,6 +508,16 @@ fn resource_etf_round_trip(
 }
 
 #[rustler::nif]
+fn resource_send_named(
+    env: rustler::Env<'_>,
+    name: rustler::Term<'_>,
+    resource: rustler::ResourceArc<CounterResource>,
+) -> bool {
+    env.whereis_pid(name)
+        .is_some_and(|pid| env.send(&pid, resource).is_ok())
+}
+
+#[rustler::nif]
 fn destructor_resource_etf_shape(
     env: rustler::Env<'_>,
     external: Binary<'_>,

@@ -123,8 +123,11 @@ runtimes. The lifecycle comparison also retains a resource term across module
 deletion, purge, and a fresh load: the term remains an opaque reference, the
 new exact resource type rejects it with `badarg`, and a newly allocated
 resource works. Before that transition, ordinary safe and trusted ETF
-decoding recover the live exact allocation. After replacement, the new
-generation rejects the old encoding with `badarg`; a fresh encoding recovers
+decoding, `LOCAL_EXT`, and a textual reference recover the live exact
+allocation. Those views compare and hash as the same reference, remain
+interchangeable as map keys, and pass through high-level registered-name
+lookup plus `Env::send`. After replacement, the new generation rejects the old
+ordinary, local, and textual encodings with `badarg`; a fresh encoding recovers
 through ordinary safe and trusted decoding, both dirty scheduler classes, and
 an encode/decode round trip. This proves that weak reference recovery does not
 bypass the exact resource-type generation lease. Its

@@ -713,7 +713,15 @@ mod tests {
         module: &'static str,
         resources: Arc<NativeResourceSet>,
     ) -> LoadedResourceCallCapability {
-        LoadedResourceCallCapability::new(module, resources, dreamvm_term::VmIdentityDomain::new())
+        capability_in_identity(module, resources, dreamvm_term::VmIdentityDomain::new())
+    }
+
+    fn capability_in_identity(
+        module: &'static str,
+        resources: Arc<NativeResourceSet>,
+        identity_domain: dreamvm_term::VmIdentityDomain,
+    ) -> LoadedResourceCallCapability {
+        LoadedResourceCallCapability::new(module, resources, identity_domain)
     }
 
     fn encode<T: Resource>(
@@ -1066,6 +1074,73 @@ mod tests {
         let foreign_encode =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(&foreign, &resource)));
         assert!(foreign_encode.is_err());
+    }
+
+    #[test]
+    fn colliding_reference_coordinates_do_not_cross_vm_resource_authority() {
+        let first_native_domain = Arc::new(NativeResourceDomain::new());
+        let second_native_domain = Arc::new(NativeResourceDomain::new());
+        let first_identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let second_identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let first = capability_in_identity(
+            "resource_collision_mod",
+            bound_set::<Counter>(&first_native_domain, "resource_collision_mod", "counter"),
+            first_identity_domain,
+        );
+        let second = capability_in_identity(
+            "resource_collision_mod",
+            bound_set::<Counter>(&second_native_domain, "resource_collision_mod", "counter"),
+            second_identity_domain,
+        );
+        let words = dreamvm_term::magic_ref_counter_words(17);
+        let first_resource = ResourceArc {
+            allocation: NativeResourceArc::new(
+                Counter {
+                    value: AtomicUsize::new(1),
+                },
+                first.resources().lease_for::<Counter>().unwrap(),
+                first.mint_magic_ref(words).unwrap(),
+            )
+            .unwrap(),
+        };
+        let second_resource = ResourceArc {
+            allocation: NativeResourceArc::new(
+                Counter {
+                    value: AtomicUsize::new(2),
+                },
+                second.resources().lease_for::<Counter>().unwrap(),
+                second.mint_magic_ref(words).unwrap(),
+            )
+            .unwrap(),
+        };
+        let first_raw = encode(&first, &first_resource);
+        let second_raw = encode(&second, &second_resource);
+
+        assert_eq!(first_raw, second_raw);
+        inspect(&first, first_raw.clone(), |term| {
+            assert_eq!(
+                ResourceArc::<Counter>::decode(term)
+                    .unwrap()
+                    .value
+                    .load(Ordering::SeqCst),
+                1
+            );
+        });
+        inspect(&second, second_raw, |term| {
+            assert_eq!(
+                ResourceArc::<Counter>::decode(term)
+                    .unwrap()
+                    .value
+                    .load(Ordering::SeqCst),
+                2
+            );
+        });
+        inspect(&second, first_raw, |term| {
+            assert!(matches!(
+                ResourceArc::<Counter>::decode(term),
+                Err(Error::BadArg)
+            ));
+        });
     }
 
     #[test]

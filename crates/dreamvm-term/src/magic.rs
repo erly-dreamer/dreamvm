@@ -13,18 +13,19 @@
 //! payload also carries an `Arc<dyn Any + Send + Sync>` -- the compiled program.
 //! The ref's `erly_symbols::Ref` identity drives every observable (is_reference,
 //! ordering, hashing, printing, ETF encode); the program rides along, opaque,
-//! and is dropped with the term (lifetime tied to the term, no leak, no global
-//! side table). The consumer BIF downcasts the payload back to its concrete
-//! program type.
+//! and is dropped with the term unless that payload explicitly publishes a
+//! weak same-VM recovery association. The consumer BIF downcasts the payload
+//! back to its concrete program type.
 //!
 //! Per ADR 0013 section 3 (magic refs folded into the narrow-`Term` redesign).
 //! The in-term payload slot is chosen over the ADR's alternative `Ref ->
 //! program` side table because it is leak-free (the program frees with the last
 //! magic ref that carries it) and needs no foundation-tier global mutable state.
-//! The one observable the side table would buy -- a compiled program surviving a
-//! `term_to_binary`/`binary_to_term` round-trip on the same node -- requires
-//! custom ETF encoding regardless and is a deep edge case; a round-tripped magic
-//! ref decodes to an ordinary (program-less) ref here.
+//! Most compiled-program payloads therefore become ordinary, payloadless
+//! references after an ETF or textual round trip. Rustler resource payloads are
+//! the deliberate exception: their owning VM supplies a weak recovery service,
+//! so a live same-VM allocation may be recovered without serialized bytes or
+//! text becoming an owner.
 
 use std::any::Any;
 use std::fmt;

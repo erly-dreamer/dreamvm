@@ -130,8 +130,8 @@ doesn't need to reach into `dreamvm-interp`.
 turning scheduler identity into global mutable runtime state. The Rustler
 macro enters it for an attributed normal NIF and inside each dirty worker; the
 shim enters it around the optional load callback and each scheduler-owned
-resource destructor. Direct/off-slot calls remain false. Resource `down`
-callbacks are not executable yet.
+resource destructor or resource-`down` callback. Direct/off-slot calls remain
+false.
 
 The hidden `LocalPidDomain` used by Rustler compatibility traits is an opaque
 membership proof narrowed from `dreamvm_term::VmIdentityDomain`. It preserves
