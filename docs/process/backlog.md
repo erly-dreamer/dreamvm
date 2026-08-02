@@ -1192,6 +1192,34 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   couples the public API to `smallvec`'s semver. Worth its own decision
   with a profile behind it.
 
+- **A wall-clock ceiling whose typical cost sits above half of it is
+  already broken.** Four fixed in one day -- the identity-provenance
+  probe (21-32s against 25s), the otp_zoo `mix test` leg (77-92s against
+  120s), the sensitive-flag tracer collection (a flat 50ms sleep), and
+  the Elixir metaprogramming leg (68-96s against 120s). Each was a
+  constant picked once against one machine's timing that the workload
+  then grew into, and each failed as a *product* failure -- "probe timed
+  out", "dreamvm elixir timed out", `trace_tags=[]` -- rather than as
+  load. The debugging cost is the tell: two of them cost an hour-long
+  preflight each before anyone looked at the ratio.
+
+  The ratio is mechanically checkable and nothing checks it. nextest
+  already prints per-test durations and already flags `SLOW`; the
+  ceilings are `Duration::from_secs(N)` literals in the test sources.
+  A check that parses the two and fails when observed typical cost
+  exceeds some fraction of its ceiling -- half is the obvious first
+  guess -- would have caught all four before they were unlucky, and
+  would catch the fifth. Worth pairing with a convention that a ceiling
+  lives in a named constant carrying its measurement, which is what all
+  four now do, since a bare literal at a call site has nowhere to record
+  why it is that number.
+
+  Note the distinction that makes the fix cheap: these ceilings exist to
+  fail a *hung* process, not to police how fast the host is. Sizing them
+  at several times typical cost loses nothing -- a genuine hang still
+  fails, just later -- while sizing them near typical cost converts every
+  busy afternoon into a red preflight.
+
 ### Distribution seq-trace and spawn parity (from the audrey pass)
 
 Items left open by the cross-crate distribution chunk, each with an
