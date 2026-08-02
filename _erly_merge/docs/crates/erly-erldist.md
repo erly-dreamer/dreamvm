@@ -579,7 +579,7 @@ v0.1 supports the following control-message variants
   negotiated; bit 32 per `dist.h:64`): `SpawnRequest {
   request_id: Reference, from: Pid, group_leader: Pid,
   module: Atom, function: Atom, arity: u32, arg_list: Term,
-  options: Vec<SpawnOption>, trace_token: Option<Term> }`
+  options: SpawnOptList, trace_token: Option<Term> }`
   (op 29 `DOP_SPAWN_REQUEST`; the `_TT` form op 30
   `DOP_SPAWN_REQUEST_TT` decodes to the same variant with
   `trace_token: Some(_)` populated and encodes as the
@@ -597,23 +597,39 @@ v0.1 supports the following control-message variants
   `Spawned(Pid)` for success or `Error(Atom)` for a typed
   failure (`'badarg'`, `'noproc'`, `'system_limit'`, etc.
   per the receiving-node validation paths). `SpawnOption`
-  is the closed enumeration of options the requester
-  passes:
+  is the enumeration of option *elements* the requester
+  passes, and `SpawnOptList` is the `Opts` field as a whole:
 
   ```text
   pub enum SpawnOption {
       Link,
       Monitor,
       Priority(Atom),                              // 'low' | 'normal' | 'high' | 'max'
-      GroupLeader(Pid),
-      MaxHeapSize(u64),
-      Other(Term),                                 // unknown opt; pass-through for forward-compat
+      MaxHeapSize(u64),                            // integer form only; map form -> Other
+      Other(Term),                                 // unmodelled shape; verbatim pass-through
   }
+
+  pub struct SpawnOptList {                        // private fields
+      // options:       Vec<SpawnOption>
+      // improper_tail: Option<Term>
+  }
+
+  impl SpawnOptList {
+      pub fn proper(options: Vec<SpawnOption>) -> Self;
+      pub fn improper(options: Vec<SpawnOption>, tail: Term) -> Self;
+      pub fn options(&self) -> Result<&[SpawnOption], &Term>;
+      pub fn into_options(self) -> Result<Vec<SpawnOption>, Term>;
+      pub fn improper_tail(&self) -> Option<&Term>;
+      pub fn is_proper(&self) -> bool;
+  }
+
+  impl From<Vec<SpawnOption>> for SpawnOptList;    // == SpawnOptList::proper
   ```
 
-  `SpawnOption::Other` carries the raw `Term` for unrecognised
-  options so the encoder can round-trip what the decoder saw,
-  preserving forward-compat with options OTP adds. The encoder
+  `SpawnOption::Other` carries the raw `Term` for shapes this
+  crate does not model so the encoder can round-trip what the
+  decoder saw, preserving forward-compat with options OTP adds.
+  The encoder
   only emits these variants when `DFLAG_SPAWN` is negotiated;
   if a caller attempts `Connection::send(SpawnRequest { .. })`
   on a connection where the flag was not agreed, the call
@@ -621,19 +637,53 @@ v0.1 supports the following control-message variants
 
   OTP recognises the following spawn options per
   `erts_parse_spawn_opts` at
-  `~/github/erlang/otp/erts/emulator/beam/erl_process.c:12222-12420`:
+  `~/github/erlang/otp/erts/emulator/beam/erl_process.c:12222-12433`:
   `link`, `monitor`, `{priority, low|normal|high|max}`,
   `{async_dist, true|false}`, `{message_queue_data,
   on_heap|off_heap}`, `{min_heap_size, _}`, `{max_heap_size, _}`,
-  `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`, and
-  `{scheduler, _}`. v0.1 surfaces the four most commonly used
-  shapes (`Link`, `Monitor`, `Priority(_)`, `GroupLeader(_)`,
-  `MaxHeapSize(_)`) as named variants and routes everything
-  else through `Other(Term)` for forward-compat. Tool builders
-  needing a specific option (e.g. `async_dist` for fire-and-
-  forget cluster control) construct `Other(...)` with the
-  literal term; a future release adds named variants when a
+  `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`,
+  `{scheduler, _}`, `{reply, _}`, `{reply_tag, _}`, and the
+  tuple forms of `{link, _}` / `{monitor, _}`. Note what is
+  *not* there: `{group_leader, _}` is not a spawn option at all
+  -- the group leader travels in the dedicated control-tuple
+  field -- so a peer sending one gets `badopt` back. v0.1
+  surfaces the commonly used shapes (`Link`, `Monitor`,
+  `Priority(_)`, `MaxHeapSize(_)`) as named variants and routes
+  everything else through `Other(Term)` for forward-compat. Tool
+  builders needing a specific option (e.g. `async_dist` for
+  fire-and-forget cluster control) construct `Other(...)` with
+  the literal term; a future release adds named variants when a
   caller surfaces.
+
+  **Decoding the `Opts` field never fails.** An option element
+  this crate does not model -- an unknown key, a `{priority, V}`
+  whose `V` is not an atom, the map form of `{max_heap_size, _}`
+  that `erts_max_heap_size` accepts (`erl_gc.c:3794`) -- is a
+  well-formed term carrying a shape we do not type, not bytes we
+  cannot parse, so it becomes `Other(Term)` verbatim. Likewise
+  an improper `Opts` list, or an `Opts` field that is not a list
+  at all, is carried on `SpawnOptList` rather than failing the
+  control-message decode. This mirrors where OTP draws the line:
+  `erts_parse_spawn_opts` returns `-1` for an option it does not
+  accept and `1` for a non-`nil` tail
+  (`erl_process.c:12425-12427`, the only positive value it can
+  return), and `dist.c:2931-2935` folds *every* non-zero return
+  into a `spawn_reply` carrying `badopt` while keeping the
+  connection -- making its `if (opts_error > 1) goto
+  invalid_message` guard unreachable. `invalid_message`, which
+  does drop the connection, is reserved for structural faults:
+  wrong control-tuple arity, a non-external ref or pid, a
+  malformed MFA. Those still surface as
+  `DistError::BadFraming`.
+
+  `SpawnOptList`'s fields are private and `options()` returns
+  `Result<&[SpawnOption], &Term>` so that reaching the option
+  sequence forces a caller past the improper case rather than
+  letting it slip by unread; the elements decoded before an
+  improper tail are deliberately unreachable, matching OTP,
+  which discards its parse on hitting one. The `From<Vec<
+  SpawnOption>>` impl is the sender-side construction path,
+  where a proper list is the only correct choice.
 
   **`_TT` trace-token wire shape** (verified at
   `dist.c:1873-1879` for the emit side and `dist.c:2884-2890`
@@ -1295,8 +1345,8 @@ crate does.
   `HandshakeEvent` / `DistMessage` / `DistEvent` /
   `DistError` enums implemented per the surface above,
   including the `AtomCacheStats` / `AtomCacheError` types
-  and the `SpawnOption` / `SpawnReplyFlags` / `SpawnResult`
-  types. No `panic!` on user input; no `unwrap` outside
+  and the `SpawnOption` / `SpawnOptList` / `SpawnReplyFlags` /
+  `SpawnResult` types. No `panic!` on user input; no `unwrap` outside
   tests.
 - Wire-format parity with OTP for every byte in scope:
   the `'N'` send-name shape, the `'s'`-status shape, the
@@ -1321,7 +1371,9 @@ crate does.
 - SPAWN family: encoder + decoder for ops 29-32
   (`SPAWN_REQUEST` / `SPAWN_REQUEST_TT` / `SPAWN_REPLY` /
   `SPAWN_REPLY_TT`). Round-trip for every `SpawnOption`
-  variant including `Other(Term)` pass-through.
+  variant including `Other(Term)` pass-through, and for an
+  improper `Opts` list (elements plus tail, and the bare-tail
+  form a zero-element improper list encodes to).
   Differential against an OTP node speaking `erpc:call`
   (oracle scenarios `spawn_request_basic`,
   `spawn_request_with_options`, `spawn_reply_success`,
@@ -1529,8 +1581,8 @@ crate does.
     `SpawnResult::Spawned(_)` (`spawn_request_basic`,
     `spawn_reply_success`).
   - `SpawnRequest` carrying `SpawnOption::Link`,
-    `SpawnOption::Monitor`, `SpawnOption::Priority(_)`, and
-    `SpawnOption::GroupLeader(_)` -> `SpawnReply` with
+    `SpawnOption::Monitor`, and `SpawnOption::Priority(_)`
+    -> `SpawnReply` with
     `flags.link_setup` and `flags.monitor_setup` set
     (`spawn_request_with_options`).
   - `SpawnRequest` for a module that does not exist ->

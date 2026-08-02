@@ -2838,7 +2838,7 @@ fn atom_cache_error_truncated() {
 // SPAWN family (OTP 23, ops 29-32)
 // ---------------------------------------------------------------------------
 
-use erly_erldist::{DistError, SpawnOption, SpawnReplyFlags, SpawnResult};
+use erly_erldist::{DistError, SpawnOptList, SpawnOption, SpawnReplyFlags, SpawnResult};
 
 /// Build a Connection that has DFlag::Spawn in its negotiated flags.
 ///
@@ -2965,6 +2965,7 @@ fn spawn_request_decode_op29() {
             assert_eq!(m, &module);
             assert_eq!(f, &function);
             assert_eq!(*a, arity);
+            let options = options.options().expect("proper opts list");
             assert_eq!(options.len(), 1);
             assert!(matches!(options[0], SpawnOption::Link));
             assert!(trace_token.is_none());
@@ -3127,7 +3128,7 @@ fn spawn_request_round_trip() {
         function: function.clone(),
         arity,
         arg_list: arg_list.clone(),
-        options: vec![SpawnOption::Link, SpawnOption::Monitor],
+        options: vec![SpawnOption::Link, SpawnOption::Monitor].into(),
         trace_token: None,
     };
     let mut encoder = make_spawn_connection();
@@ -3155,6 +3156,7 @@ fn spawn_request_round_trip() {
             assert_eq!(m, &module);
             assert_eq!(f, &function);
             assert_eq!(*a, arity);
+            let options = options.options().expect("proper opts list");
             assert_eq!(options.len(), 2);
             assert!(matches!(options[0], SpawnOption::Link));
             assert!(matches!(options[1], SpawnOption::Monitor));
@@ -3280,7 +3282,7 @@ fn spawn_request_encode_rejected_without_dflag_spawn() {
         function: Atom::known("f"),
         arity: 0,
         arg_list: Term::Nil,
-        options: vec![],
+        options: vec![].into(),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -3626,7 +3628,11 @@ fn payload_monitor_p_exit_encode_rejected_without_dflag_exit_payload() {
     }
 }
 
-/// SpawnOption decoding: all named variants and Other pass-through.
+/// SpawnOption decoding: every named variant plus Other pass-through,
+/// including `{group_leader, Pid}` -- which OTP has no spawn option for
+/// (`erts_parse_spawn_opts` falls it through to `result = -1`,
+/// `erts/emulator/beam/erl_process.c:12418-12420`), so it decodes to
+/// `Other` rather than a typed variant.
 #[test]
 fn spawn_opts_decode_all_variants() {
     let pid_from = make_pid("a@localhost", 1, 0, 1);
@@ -3674,16 +3680,252 @@ fn spawn_opts_decode_all_variants() {
     assert_eq!(events.len(), 1);
     match msg_of(&events[0]) {
         DistMessage::SpawnRequest { options, .. } => {
+            let options = options.options().expect("proper opts list");
             assert_eq!(options.len(), 6);
             assert!(matches!(options[0], SpawnOption::Link));
             assert!(matches!(options[1], SpawnOption::Monitor));
             assert!(matches!(&options[2], SpawnOption::Priority(a) if a.as_bytes() == b"high"));
-            assert!(matches!(&options[3], SpawnOption::GroupLeader(p) if p == &pid_leader));
+            assert!(matches!(&options[3], SpawnOption::Other(Term::Tuple(elems))
+                    if elems.len() == 2
+                        && matches!(&elems[0], Term::Atom(a) if a.as_bytes() == b"group_leader")
+                        && matches!(&elems[1], Term::Pid(p) if p == &pid_leader)));
             assert!(matches!(options[4], SpawnOption::MaxHeapSize(100)));
             assert!(matches!(options[5], SpawnOption::Other(_)));
         }
         other => panic!("expected SpawnRequest; got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Spawn Opts: shapes a real OTP peer can send that must not kill the
+// connection.
+//
+// OTP's receiver treats an unaccepted option and an improper opts list
+// alike: `erts_parse_spawn_opts`
+// (`erts/emulator/beam/erl_process.c:12222`) returns `-1` for the former
+// and `1` for the latter (`erl_process.c:12425-12427`), and `1` is the only
+// positive value it can produce. `dist.c:2931-2935` folds every non-zero
+// return into a `spawn_reply` carrying `badopt` and *keeps* the connection;
+// `invalid_message` -- which does drop it -- is reached only for structural
+// faults (control-tuple arity, non-external ref/pid, malformed MFA).
+// ---------------------------------------------------------------------------
+
+/// Build a SPAWN_REQUEST frame whose Opts field is the given term.
+fn spawn_request_frame_with_opts(opts: Term) -> Vec<u8> {
+    let mfa = Term::Tuple(vec![
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
+        Term::SmallInteger(0),
+    ]);
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(29),
+        Term::Reference(make_ref("a@localhost", 1, 91)),
+        Term::Pid(make_pid("a@localhost", 1, 0, 1)),
+        Term::Pid(make_pid("a@localhost", 2, 0, 1)),
+        mfa,
+        opts,
+    ]);
+    make_frame(&ctrl, Some(&Term::Nil))
+}
+
+/// Decode a SPAWN_REQUEST with the given Opts term, returning the decoded
+/// option list. Asserts the frame produced exactly one message event --
+/// i.e. that the connection survived.
+fn decode_spawn_opts_field(opts: Term) -> SpawnOptList {
+    let frame = spawn_request_frame_with_opts(opts);
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly one event (connection must survive); got {events:?}"
+    );
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest { options, .. } => options.clone(),
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// An improper Opts list decodes; the tail is carried, not dropped, and the
+/// control message does not fail to decode.
+#[test]
+fn spawn_opts_improper_tail_is_carried_not_rejected() {
+    let opts = Term::List {
+        elements: vec![Term::Atom(Atom::known("link"))],
+        tail: Box::new(Term::SmallInteger(42)),
+    };
+    let decoded = decode_spawn_opts_field(opts);
+
+    assert!(!decoded.is_proper());
+    assert_eq!(decoded.improper_tail(), Some(&Term::SmallInteger(42)));
+    assert_eq!(
+        decoded.options(),
+        Err(&Term::SmallInteger(42)),
+        "reaching the options must surface the improper tail, not the elements"
+    );
+}
+
+/// An Opts field that is not a list at all lands in the same place: OTP's
+/// `while (is_list(ap))` walk never starts and its `is_not_nil(ap)` check
+/// returns 1, i.e. badopt rather than a structural fault.
+#[test]
+fn spawn_opts_non_list_field_is_carried_not_rejected() {
+    let decoded = decode_spawn_opts_field(Term::Atom(Atom::known("not_a_list")));
+
+    assert!(!decoded.is_proper());
+    assert_eq!(
+        decoded.improper_tail(),
+        Some(&Term::Atom(Atom::known("not_a_list")))
+    );
+}
+
+/// `{max_heap_size, #{size => N}}` is a valid OTP option (`erts_max_heap_size`,
+/// `erts/emulator/beam/erl_gc.c:3794`, accepts a map). This crate does not
+/// model the map form, so it must survive as `Other` -- not fail the decode.
+#[test]
+fn spawn_opts_max_heap_size_map_form_decodes_to_other() {
+    let map_value = Term::Map(vec![
+        (Term::Atom(Atom::known("size")), Term::SmallInteger(233)),
+        (
+            Term::Atom(Atom::known("kill")),
+            Term::Atom(Atom::known("true")),
+        ),
+    ]);
+    let opt = Term::Tuple(vec![
+        Term::Atom(Atom::known("max_heap_size")),
+        map_value.clone(),
+    ]);
+    let decoded = decode_spawn_opts_field(Term::List {
+        elements: vec![opt.clone()],
+        tail: Box::new(Term::Nil),
+    });
+    let options = decoded.options().expect("proper opts list");
+
+    assert_eq!(options.len(), 1);
+    assert_eq!(
+        options[0],
+        SpawnOption::Other(opt),
+        "the map form must be preserved verbatim, not summarised or coerced"
+    );
+}
+
+/// A `{priority, V}` whose `V` is not an atom is a modelled key with an
+/// unmodelled value shape: `Other`, carrying the whole tuple.
+#[test]
+fn spawn_opts_non_atom_priority_decodes_to_other() {
+    let opt = Term::Tuple(vec![
+        Term::Atom(Atom::known("priority")),
+        Term::SmallInteger(7),
+    ]);
+    let decoded = decode_spawn_opts_field(Term::List {
+        elements: vec![opt.clone()],
+        tail: Box::new(Term::Nil),
+    });
+    let options = decoded.options().expect("proper opts list");
+
+    assert_eq!(options, &[SpawnOption::Other(opt)]);
+}
+
+/// A truncated / structurally malformed control message still fails loud.
+/// The Opts relaxation above is about well-formed terms carrying options we
+/// do not model; it must not soften genuine framing faults.
+#[test]
+fn spawn_request_malformed_mfa_still_bad_frame() {
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(29),
+        Term::Reference(make_ref("a@localhost", 1, 92)),
+        Term::Pid(make_pid("a@localhost", 1, 0, 1)),
+        Term::Pid(make_pid("a@localhost", 2, 0, 1)),
+        Term::Atom(Atom::known("not_an_mfa_tuple")),
+        Term::Nil,
+    ]);
+    let frame = make_frame(&ctrl, Some(&Term::Nil));
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(
+            &events[0],
+            DistEvent::BadFrame {
+                source: DistError::BadFraming { .. },
+                ..
+            }
+        ),
+        "a malformed MFA is a structural fault and must still fail loud; got {:?}",
+        events[0]
+    );
+}
+
+/// An improper Opts list round-trips: encode reproduces the tail the
+/// decoder saw.
+#[test]
+fn spawn_opts_improper_tail_round_trips() {
+    let opts = SpawnOptList::improper(
+        vec![SpawnOption::Link, SpawnOption::Monitor],
+        Term::Atom(Atom::known("garbage_tail")),
+    );
+    let msg = DistMessage::SpawnRequest {
+        request_id: make_ref("a@localhost", 1, 93),
+        from: make_pid("a@localhost", 1, 0, 1),
+        group_leader: make_pid("a@localhost", 2, 0, 1),
+        module: Atom::known("m"),
+        function: Atom::known("f"),
+        arity: 0,
+        arg_list: Term::Nil,
+        options: opts.clone(),
+        trace_token: None,
+    };
+
+    let mut encoder = make_spawn_connection();
+    let frame = encoder.send(msg).expect("encode");
+    let mut decoder = make_spawn_connection();
+    let events = decoder.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1, "got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest { options, .. } => assert_eq!(options, &opts),
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// A zero-element improper list *is* its tail -- ETF has no zero-element
+/// `LIST_EXT` shape to hold one -- so the encoder emits the bare term and
+/// the decoder recovers the same value.
+#[test]
+fn spawn_opts_bare_improper_tail_round_trips() {
+    let opts = SpawnOptList::improper(Vec::new(), Term::SmallInteger(9));
+    let msg = DistMessage::SpawnRequest {
+        request_id: make_ref("a@localhost", 1, 94),
+        from: make_pid("a@localhost", 1, 0, 1),
+        group_leader: make_pid("a@localhost", 2, 0, 1),
+        module: Atom::known("m"),
+        function: Atom::known("f"),
+        arity: 0,
+        arg_list: Term::Nil,
+        options: opts.clone(),
+        trace_token: None,
+    };
+
+    let mut encoder = make_spawn_connection();
+    let frame = encoder.send(msg).expect("encode");
+    let mut decoder = make_spawn_connection();
+    let events = decoder.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1, "got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest { options, .. } => assert_eq!(options, &opts),
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// `SpawnOptList::improper` with a `Nil` tail is a proper list: `[X | []]`
+/// is `[X]`, and a caller cannot manufacture a phantom badopt from one.
+#[test]
+fn spawn_opts_nil_tail_normalises_to_proper() {
+    let opts = SpawnOptList::improper(vec![SpawnOption::Link], Term::Nil);
+    assert!(opts.is_proper());
+    assert_eq!(opts.options(), Ok(&[SpawnOption::Link][..]));
 }
 
 /// SpawnReply with malformed Result (neither Pid nor Atom) -> BadFrame.
@@ -3742,7 +3984,7 @@ fn spawn_request_mfa_bigint_arity_round_trips() {
         function: function.clone(),
         arity,
         arg_list,
-        options: vec![],
+        options: vec![].into(),
         trace_token: None,
     };
     let mut encoder = make_spawn_connection();

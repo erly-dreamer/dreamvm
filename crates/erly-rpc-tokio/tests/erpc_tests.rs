@@ -186,6 +186,8 @@ async fn erpc_call_with_options_passes_options_through() {
         panic!("expected SpawnRequest, got {:?}", sent_msgs[0]);
     };
 
+    let wire_opts = wire_opts.options().expect("erpc emits a proper opts list");
+
     assert!(
         wire_opts.iter().any(|o| matches!(o, SpawnOption::Link)),
         "Link option missing: {wire_opts:?}"

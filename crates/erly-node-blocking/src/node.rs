@@ -3035,7 +3035,7 @@ impl NodeCore {
         function: Atom,
         arity: u32,
         arg_list: Term,
-        options: Vec<erly_erldist::SpawnOption>,
+        options: erly_erldist::SpawnOptList,
         trace_token: Option<Term>,
     ) {
         let opts = SpawnOpts::from_erldist_options(options);

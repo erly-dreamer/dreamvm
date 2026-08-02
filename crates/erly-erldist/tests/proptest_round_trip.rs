@@ -44,8 +44,8 @@
 // value types (Pid, Ref, Atom) for identity fields.
 
 use erly_erldist::{
-    AltactTarget, Connection, DFlag, DFlags, DistEvent, DistMessage, MonitorTarget, SpawnOption,
-    SpawnReplyFlags, SpawnResult,
+    AltactTarget, Connection, DFlag, DFlags, DistEvent, DistMessage, MonitorTarget, SpawnOptList,
+    SpawnOption, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
@@ -161,10 +161,67 @@ fn arb_spawn_option() -> impl Strategy<Value = SpawnOption> {
         Just(SpawnOption::Link),
         Just(SpawnOption::Monitor),
         arb_atom_name().prop_map(SpawnOption::Priority),
-        arb_pid().prop_map(SpawnOption::GroupLeader),
         any::<u64>().prop_map(SpawnOption::MaxHeapSize),
-        // SpawnOption::Other: a bare atom (round-trips cleanly as an unknown option)
-        arb_atom_name().prop_map(|a| SpawnOption::Other(Term::Atom(a))),
+        // SpawnOption::Other: a bare atom. `link` / `monitor` are excluded
+        // because those decode to their named variants, not to `Other`.
+        arb_atom_name()
+            .prop_filter("link / monitor decode to named variants", |a| {
+                a.as_str() != "link" && a.as_str() != "monitor"
+            })
+            .prop_map(|a| SpawnOption::Other(Term::Atom(a))),
+        // `{max_heap_size, #{size => N, ...}}` -- a real OTP option whose map
+        // value form this crate does not model (`erts_max_heap_size`,
+        // `erts/emulator/beam/erl_gc.c:3794`). It must survive as `Other`
+        // rather than failing the decode.
+        (any::<u8>(), any::<bool>()).prop_map(|(size, kill)| {
+            SpawnOption::Other(Term::Tuple(vec![
+                Term::Atom(Atom::known("max_heap_size")),
+                Term::Map(vec![
+                    (Term::Atom(Atom::known("size")), Term::SmallInteger(size)),
+                    (
+                        Term::Atom(Atom::known("kill")),
+                        Term::Atom(Atom::known(if kill { "true" } else { "false" })),
+                    ),
+                ]),
+            ]))
+        }),
+        // `{priority, V}` with a non-atom `V`: a modelled key with an
+        // unmodelled value shape. Also `Other`, not an error.
+        any::<u8>().prop_map(|n| {
+            SpawnOption::Other(Term::Tuple(vec![
+                Term::Atom(Atom::known("priority")),
+                Term::SmallInteger(n),
+            ]))
+        }),
+    ]
+}
+
+/// A tail term for an improper `Opts` list.
+///
+/// Non-list and non-nil by construction: a `Nil` tail is a proper list, and
+/// a list tail is not what an improper list has. Both would be a generator
+/// bug rather than a shape any peer can send.
+fn arb_improper_tail() -> impl Strategy<Value = Term> {
+    prop_oneof![
+        any::<u8>().prop_map(Term::SmallInteger),
+        any::<i32>().prop_map(Term::Integer),
+        arb_atom_name().prop_map(Term::Atom),
+        prop::collection::vec(any::<u8>(), 0..=8).prop_map(Term::Binary),
+        arb_pid().prop_map(Term::Pid),
+    ]
+}
+
+/// The `Opts` field: usually a proper list, sometimes the improper form a
+/// real peer can legitimately send and OTP answers `badopt` to.
+fn arb_spawn_opt_list() -> impl Strategy<Value = SpawnOptList> {
+    prop_oneof![
+        4 => prop::collection::vec(arb_spawn_option(), 0..=3usize)
+            .prop_map(SpawnOptList::proper),
+        1 => (
+            prop::collection::vec(arb_spawn_option(), 0..=3usize),
+            arb_improper_tail(),
+        )
+            .prop_map(|(opts, tail)| SpawnOptList::improper(opts, tail)),
     ]
 }
 
@@ -447,7 +504,7 @@ fn arb_spawn_request() -> impl Strategy<Value = DistMessage> {
                 }
             }
         }),
-        prop::collection::vec(arb_spawn_option(), 0..=3usize),
+        arb_spawn_opt_list(),
         proptest::option::of(arb_term(1)),
     )
         .prop_map(
@@ -812,7 +869,7 @@ fn atom_cache_spawn_request_intra_batch_collision_roundtrip() {
         function,
         arity: 0,
         arg_list: Term::Nil,
-        options: vec![SpawnOption::Priority(node_underscore)],
+        options: vec![SpawnOption::Priority(node_underscore)].into(),
         trace_token: Some(Term::SmallInteger(48)),
     };
 

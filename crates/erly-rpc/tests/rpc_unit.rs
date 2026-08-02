@@ -1541,6 +1541,7 @@ fn erpc_call_options_include_only_monitor_on_the_wire() {
     };
 
     use erly_erldist::SpawnOption;
+    let options = options.options().expect("erpc emits a proper opts list");
     let has_monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
     assert!(has_monitor, "options must include Monitor");
 
@@ -1602,12 +1603,13 @@ fn erpc_call_with_group_leader_does_not_add_opts_tuple() {
         "SpawnRequest.group_leader (control-tuple field) must carry the override"
     );
 
-    // Opts list must NOT contain a `{group_leader, _}` 2-tuple in any
-    // representation -- neither the typed `SpawnOption::GroupLeader`
-    // variant nor a raw `SpawnOption::Other(Term::Tuple([atom, pid]))`.
+    // Opts list must NOT contain a `{group_leader, _}` 2-tuple. There is
+    // deliberately no typed variant for one -- OTP has no such spawn
+    // option -- so the only representation to rule out is a raw
+    // `SpawnOption::Other(Term::Tuple([atom, pid]))`.
     use erly_erldist::SpawnOption;
+    let spawn_opts = spawn_opts.options().expect("erpc emits a proper opts list");
     let has_gl_opt = spawn_opts.iter().any(|o| match o {
-        SpawnOption::GroupLeader(_) => true,
         SpawnOption::Other(Term::Tuple(elems)) => {
             elems.len() == 2 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "group_leader")
         }
@@ -1642,6 +1644,7 @@ fn erpc_call_with_link_adds_link_option() {
     };
 
     use erly_erldist::SpawnOption;
+    let spawn_opts = spawn_opts.options().expect("erpc emits a proper opts list");
     let has_link = spawn_opts.iter().any(|o| matches!(o, SpawnOption::Link));
     assert!(
         has_link,
@@ -1672,6 +1675,7 @@ fn erpc_call_with_priority_adds_priority_option() {
     };
 
     use erly_erldist::SpawnOption;
+    let spawn_opts = spawn_opts.options().expect("erpc emits a proper opts list");
     let has_priority = spawn_opts
         .iter()
         .any(|o| matches!(o, SpawnOption::Priority(_)));
@@ -1704,6 +1708,7 @@ fn erpc_call_with_max_heap_size_adds_max_heap_size_option() {
     };
 
     use erly_erldist::SpawnOption;
+    let spawn_opts = spawn_opts.options().expect("erpc emits a proper opts list");
     let has_mhs = spawn_opts
         .iter()
         .any(|o| matches!(o, SpawnOption::MaxHeapSize(1024)));
@@ -1996,7 +2001,10 @@ fn erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire() {
     assert_eq!(function.as_str(), "execute_cast");
     assert_eq!(*arity, 3u32);
     assert!(
-        options.is_empty(),
+        options
+            .options()
+            .expect("erpc emits a proper opts list")
+            .is_empty(),
         "erpc_cast wire options must be empty (OTP BIF strips {{reply, no}}); got: {options:?}"
     );
 }

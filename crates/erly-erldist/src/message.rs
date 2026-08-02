@@ -12,9 +12,20 @@ use crate::DFlag;
 
 /// An option element in a `SPAWN_REQUEST` Opts list.
 ///
-/// OTP encodes spawn options as a proper list; each element is either a
-/// bare atom (`link`, `monitor`) or a two-tuple `{Key, Value}`.  Unknown
-/// options are preserved as raw `Term`s for round-trip fidelity.
+/// OTP encodes spawn options as a list; each element it accepts is either
+/// a bare atom (`link`, `monitor`) or a two-tuple `{Key, Value}`.  Every
+/// element shape this enum does not model -- including a modelled key
+/// carrying a value shape it does not model, such as the map form of
+/// `{max_heap_size, _}` -- is preserved verbatim as [`SpawnOption::Other`].
+///
+/// Decoding an element never fails. An element is a well-formed term
+/// either way; whether it is an option the receiver *accepts* is a
+/// protocol-level question owned by the layer that acts on the spawn
+/// request, not a framing question owned by the decoder. OTP draws the
+/// same line: `erts_parse_spawn_opts`
+/// (`erts/emulator/beam/erl_process.c:12222`) returns `-1` for an element
+/// it does not accept, and `dist.c:2931-2935` turns that into a
+/// `spawn_reply` carrying `badopt` while keeping the connection.
 ///
 /// Reference: `erts/emulator/beam/dist.c` spawn-request encoding and
 /// `spawn_opt/4` option descriptions.
@@ -26,14 +37,116 @@ pub enum SpawnOption {
     /// Spawn with a monitor established.
     Monitor,
     /// Spawn with a specific scheduling priority.  Valid atoms per OTP:
-    /// `low`, `normal`, `high`, `max`.
+    /// `low`, `normal`, `high`, `max`. A `{priority, V}` whose `V` is not
+    /// an atom decodes to [`SpawnOption::Other`].
     Priority(Atom),
-    /// Spawn with a specific group-leader pid.
-    GroupLeader(Pid),
-    /// Spawn with a max-heap-size ceiling.
+    /// Spawn with a max-heap-size ceiling, in the plain-integer form.
+    ///
+    /// OTP also accepts a map form (`{max_heap_size, #{size => N, kill =>
+    /// Bool, ...}}`, per `erts_max_heap_size` at
+    /// `erts/emulator/beam/erl_gc.c:3794`). That form is not modelled here
+    /// and decodes to [`SpawnOption::Other`] carrying the whole tuple.
     MaxHeapSize(u64),
-    /// An option we do not recognise; preserved as-is for round-trip.
+    /// An option shape we do not model; preserved as-is for round-trip.
     Other(Term),
+}
+
+/// The `Opts` field of a `SPAWN_REQUEST`, exactly as it arrived.
+///
+/// OTP's senders always emit a proper list, but the receiver tolerates an
+/// improper one: `erts_parse_spawn_opts`
+/// (`erts/emulator/beam/erl_process.c:12222`) walks the list and returns
+/// `1` when the tail is not `nil`
+/// (`erl_process.c:12425-12427`) -- and `1` is the *only* positive value
+/// it can return, every other rejection path setting `result = -1`. The
+/// receiver in `dist.c:2931-2935` folds every non-zero return into a
+/// `spawn_reply` carrying `badopt` and keeps the connection; its
+/// `if (opts_error > 1) goto invalid_message` guard is unreachable, and
+/// `invalid_message` (which *does* take the connection down) is reserved
+/// for structural faults -- wrong control-tuple arity, a non-external
+/// ref or pid, a malformed MFA.
+///
+/// A non-list `Opts` lands in the same place: the `while (is_list(ap))`
+/// loop simply does not run and the `is_not_nil(ap)` check returns `1`.
+/// So this type represents that case too, as an empty option sequence
+/// with the whole term as the tail.
+///
+/// The tail is therefore carried, not dropped and not normalised away:
+/// dropping it would hide a protocol error the peer must be told about,
+/// and failing the decode would kill a connection OTP keeps. The fields
+/// are private and [`options`](SpawnOptList::options) hands back a
+/// `Result` so that reaching the option sequence forces the caller past
+/// the improper case rather than letting it slip by unread.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SpawnOptList {
+    options: Vec<SpawnOption>,
+    improper_tail: Option<Term>,
+}
+
+impl SpawnOptList {
+    /// A well-formed (proper-list) option sequence.
+    pub fn proper(options: Vec<SpawnOption>) -> Self {
+        SpawnOptList {
+            options,
+            improper_tail: None,
+        }
+    }
+
+    /// An option sequence whose list had a non-`nil` tail.
+    ///
+    /// A `Term::Nil` tail is not improper; passing one yields the same
+    /// value as [`SpawnOptList::proper`].
+    pub fn improper(options: Vec<SpawnOption>, tail: Term) -> Self {
+        if matches!(tail, Term::Nil) {
+            return SpawnOptList::proper(options);
+        }
+        SpawnOptList {
+            options,
+            improper_tail: Some(tail),
+        }
+    }
+
+    /// Borrow the decoded options, or the tail that makes the list improper.
+    ///
+    /// `Err` means the peer sent something OTP would answer `badopt` to;
+    /// the elements decoded before the tail are deliberately not reachable
+    /// through this method, matching OTP, which discards its parse when it
+    /// hits a non-`nil` tail.
+    pub fn options(&self) -> Result<&[SpawnOption], &Term> {
+        match &self.improper_tail {
+            None => Ok(&self.options),
+            Some(tail) => Err(tail),
+        }
+    }
+
+    /// The non-`nil` list tail, if the peer sent an improper list.
+    pub fn improper_tail(&self) -> Option<&Term> {
+        self.improper_tail.as_ref()
+    }
+
+    /// Whether the peer sent a proper list.
+    pub fn is_proper(&self) -> bool {
+        self.improper_tail.is_none()
+    }
+
+    /// Consume into the option sequence, or the improper tail.
+    pub fn into_options(self) -> Result<Vec<SpawnOption>, Term> {
+        match self.improper_tail {
+            None => Ok(self.options),
+            Some(tail) => Err(tail),
+        }
+    }
+
+    /// The elements the encoder must re-emit, improper or not.
+    pub(crate) fn into_parts(self) -> (Vec<SpawnOption>, Option<Term>) {
+        (self.options, self.improper_tail)
+    }
+}
+
+impl From<Vec<SpawnOption>> for SpawnOptList {
+    fn from(options: Vec<SpawnOption>) -> Self {
+        SpawnOptList::proper(options)
+    }
 }
 
 /// Flags carried in a `SPAWN_REPLY` / `SPAWN_REPLY_TT` control tuple.
@@ -434,8 +547,8 @@ pub enum DistMessage {
         arity: u32,
         /// The argument list as an ETF term (a proper list).
         arg_list: Term,
-        /// Spawn options list.
-        options: Vec<SpawnOption>,
+        /// Spawn options list, carrying an improper tail if the peer sent one.
+        options: SpawnOptList,
         /// Trace token, present when op 30 (`_TT`) is in use.
         trace_token: Option<Term>,
     },

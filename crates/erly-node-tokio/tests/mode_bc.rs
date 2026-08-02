@@ -48,7 +48,7 @@ fn spawn_request(from_node: &str, request_id: Ref) -> DistMessage {
         function: atom("execute_call"),
         arity: 4,
         arg_list: erly_etf::Term::Nil,
-        options: vec![SpawnOption::Link, SpawnOption::Monitor],
+        options: vec![SpawnOption::Link, SpawnOption::Monitor].into(),
         trace_token: None,
     }
 }

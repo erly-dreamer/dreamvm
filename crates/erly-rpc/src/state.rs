@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use erly_erldist::{
-    AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnOption, SpawnResult,
+    AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnOptList, SpawnOption,
+    SpawnResult,
 };
 use erly_etf::{Term, into_tuple};
 use erly_symbols::{Atom, Pid, Ref};
@@ -911,7 +912,7 @@ impl Rpc {
         // silently dropped. See `erpc.erl:1247-1248` (source-level options)
         // and the comment in `erpc_call_impl` for the BIF stripping
         // rationale.
-        let options: Vec<SpawnOption> = Vec::new();
+        let options = SpawnOptList::proper(Vec::new());
 
         Ok(DistMessage::SpawnRequest {
             request_id,
@@ -1497,7 +1498,7 @@ impl Rpc {
         // it must never be pushed into the opts list. OTP's
         // `erts_parse_spawn_opts` (erl_process.c:12222-12434) does not
         // recognise `group_leader` as a valid spawn-option key -- the
-        // 2-tuple falls through to `result = -1` (line 12418),
+        // 2-tuple falls through to `result = -1` (line 12419),
         // `dist.c:2931-2935` maps that to `am_badopt`, and the peer
         // responds with `SpawnReply{error, badopt}` so the spawn never
         // runs. OTP itself places the GL only in the dedicated control-
@@ -1522,7 +1523,7 @@ impl Rpc {
             function: self.execute_call_atom.clone(),
             arity: 4,
             arg_list,
-            options: spawn_opts,
+            options: SpawnOptList::proper(spawn_opts),
             trace_token: None,
         };
 

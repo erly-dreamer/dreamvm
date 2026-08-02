@@ -433,7 +433,9 @@ fn check_entry(entry: &Entry) {
 
             // For the with-options variant, pin specific SpawnOption variants.
             if entry.description == "spawn_request_with_options" {
-                let opts = spawn_requests[0];
+                let opts = spawn_requests[0]
+                    .options()
+                    .expect("OTP emits a proper opts list");
                 assert!(
                     opts.iter().any(|o| matches!(o, SpawnOption::Link)),
                     "[spawn_request_with_options] expected SpawnOption::Link; opts: {opts:?}"

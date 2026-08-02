@@ -14,7 +14,9 @@ use crate::atom_cache::{
     AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header_into,
     encode_term_with_refs_into,
 };
-use crate::message::{AltactTarget, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
+use crate::message::{
+    AltactTarget, MonitorTarget, SpawnOptList, SpawnOption, SpawnReplyFlags, SpawnResult,
+};
 use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind, TrafficObserver};
 
 // ETF version magic byte.
@@ -1667,7 +1669,7 @@ fn dispatch_op(
             let group_leader = extract_pid(&elements[3])?;
             // Element 4 is {Mod, Fun, Arity} tuple.
             let (module, function, arity) = extract_mfa(&elements[4])?;
-            let options = decode_spawn_opts(&elements[5])?;
+            let options = decode_spawn_opts(&elements[5]);
             let trace_token = if op == 30 {
                 Some(elements[6].clone())
             } else {
@@ -2429,64 +2431,72 @@ fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
     }
 }
 
-/// Decode a proper list of spawn options.
+/// Decode the `Opts` field of a `SPAWN_REQUEST`.
 ///
-/// Each element is either a bare atom (`link`, `monitor`) or a 2-tuple
-/// `{Key, Value}`. Unknown forms are preserved as `SpawnOption::Other`.
-fn decode_spawn_opts(term: &Term) -> Result<Vec<SpawnOption>, DistError> {
+/// Infallible. Each element is either a bare atom (`link`, `monitor`) or a
+/// 2-tuple `{Key, Value}`; shapes this decoder does not model are preserved
+/// as `SpawnOption::Other`, and a non-`nil` list tail -- or an `Opts` field
+/// that is not a list at all -- is carried on the returned `SpawnOptList`
+/// rather than failing the control-message decode.
+///
+/// This mirrors where OTP draws the line. `erts_parse_spawn_opts`
+/// (`erts/emulator/beam/erl_process.c:12222`) returns `-1` for an option it
+/// does not accept and `1` for a non-`nil` tail
+/// (`erl_process.c:12425-12427`); the `while (is_list(ap))` loop simply does
+/// not run for a non-list `Opts`, so that reaches the same `return 1`.
+/// `dist.c:2931-2935` turns every non-zero return into a `spawn_reply`
+/// carrying `badopt` and keeps the connection -- `1` being the only positive
+/// value the parser can produce, its `if (opts_error > 1) goto
+/// invalid_message` guard is unreachable. Failing the decode here would kill
+/// a connection OTP keeps alive.
+fn decode_spawn_opts(term: &Term) -> SpawnOptList {
     match term {
-        Term::Nil => Ok(Vec::new()),
+        Term::Nil => SpawnOptList::proper(Vec::new()),
         Term::List { elements, tail } => {
-            // Require a proper list (tail == Nil).
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return Err(DistError::BadFraming {
-                    reason: "SpawnRequest Opts must be a proper list (improper tail)",
-                });
-            }
-            let mut opts = Vec::with_capacity(elements.len());
-            for elem in elements {
-                opts.push(decode_one_spawn_opt(elem)?);
-            }
-            Ok(opts)
+            let opts: Vec<SpawnOption> = elements.iter().map(decode_one_spawn_opt).collect();
+            SpawnOptList::improper(opts, tail.as_ref().clone())
         }
-        _ => Err(DistError::BadFraming {
-            reason: "SpawnRequest Opts must be a proper list",
-        }),
+        // Not a list at all: OTP's walk never starts and the whole term is
+        // the improper "tail" its `is_not_nil(ap)` check trips on.
+        other => SpawnOptList::improper(Vec::new(), other.clone()),
     }
 }
 
-fn decode_one_spawn_opt(term: &Term) -> Result<SpawnOption, DistError> {
+fn decode_one_spawn_opt(term: &Term) -> SpawnOption {
     match term {
-        Term::Atom(a) if a.as_bytes() == b"link" => Ok(SpawnOption::Link),
-        Term::Atom(a) if a.as_bytes() == b"monitor" => Ok(SpawnOption::Monitor),
-        Term::Tuple(elems) if elems.len() == 2 => match &elems[0] {
-            Term::Atom(key) if key.as_bytes() == b"priority" => {
-                let p = extract_atom(&elems[1])?;
-                Ok(SpawnOption::Priority(p))
+        Term::Atom(a) if a.as_bytes() == b"link" => SpawnOption::Link,
+        Term::Atom(a) if a.as_bytes() == b"monitor" => SpawnOption::Monitor,
+        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
+            (Term::Atom(key), Term::Atom(p)) if key.as_bytes() == b"priority" => {
+                SpawnOption::Priority(p.clone())
             }
-            Term::Atom(key) if key.as_bytes() == b"group_leader" => {
-                let pid = extract_pid(&elems[1])?;
-                Ok(SpawnOption::GroupLeader(pid))
+            (Term::Atom(key), value) if key.as_bytes() == b"max_heap_size" => {
+                // OTP also accepts the map form here (`erts_max_heap_size`,
+                // `erl_gc.c:3794`), which this variant does not model; that
+                // and any other value shape falls through to `Other`.
+                match extract_u64(value) {
+                    Ok(n) => SpawnOption::MaxHeapSize(n),
+                    Err(_) => SpawnOption::Other(term.clone()),
+                }
             }
-            Term::Atom(key) if key.as_bytes() == b"max_heap_size" => {
-                let n = extract_u64(&elems[1])?;
-                Ok(SpawnOption::MaxHeapSize(n))
-            }
-            _ => Ok(SpawnOption::Other(term.clone())),
+            _ => SpawnOption::Other(term.clone()),
         },
-        _ => Ok(SpawnOption::Other(term.clone())),
+        _ => SpawnOption::Other(term.clone()),
     }
 }
 
-/// Encode a `Vec<SpawnOption>` back into a proper ETF list term.
-fn encode_spawn_opts(opts: Vec<SpawnOption>) -> Term {
-    if opts.is_empty() {
-        return Term::Nil;
+/// Encode a `SpawnOptList` back into the ETF term the decoder saw.
+fn encode_spawn_opts(opts: SpawnOptList) -> Term {
+    let (options, improper_tail) = opts.into_parts();
+    if options.is_empty() {
+        // An improper list with no elements *is* its tail; ETF has no
+        // zero-element `LIST_EXT` shape to put one in.
+        return improper_tail.unwrap_or(Term::Nil);
     }
-    let elements: Vec<Term> = opts.into_iter().map(encode_one_spawn_opt).collect();
+    let elements: Vec<Term> = options.into_iter().map(encode_one_spawn_opt).collect();
     Term::List {
         elements,
-        tail: Box::new(Term::Nil),
+        tail: Box::new(improper_tail.unwrap_or(Term::Nil)),
     }
 }
 
@@ -2497,10 +2507,6 @@ fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
         SpawnOption::Priority(p) => Term::Tuple(vec![
             Term::Atom(Atom::from_utf8(b"priority").expect("static")),
             Term::Atom(p),
-        ]),
-        SpawnOption::GroupLeader(pid) => Term::Tuple(vec![
-            Term::Atom(Atom::from_utf8(b"group_leader").expect("static")),
-            Term::Pid(pid),
         ]),
         SpawnOption::MaxHeapSize(n) => Term::Tuple(vec![
             Term::Atom(Atom::from_utf8(b"max_heap_size").expect("static")),

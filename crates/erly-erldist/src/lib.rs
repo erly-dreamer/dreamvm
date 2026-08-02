@@ -141,6 +141,7 @@ pub use handshake::{
 };
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use message::{
-    AltactTarget, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
+    AltactTarget, DistMessage, MonitorTarget, SpawnOptList, SpawnOption, SpawnReplyFlags,
+    SpawnResult,
 };
 pub use observer::TrafficObserver;

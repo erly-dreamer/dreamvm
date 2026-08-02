@@ -64,13 +64,14 @@ caller gets for free" at the codec tier).
 ### Re-exports
 
 ```text
-pub use erly_erldist::SpawnOption;
+pub use erly_erldist::{SpawnOptList, SpawnOption};
 pub use erly_etf::Term;
 pub use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 ```
 
 The trait and its value types hand all of these back:
-`SpawnOpts::from_erldist_options` takes `SpawnOption`s,
+`SpawnOpts::from_erldist_options` takes a `SpawnOptList` of
+`SpawnOption`s,
 `SubstrateEvent::to_term` a `Term`, `monitor` a `MonitorTarget`,
 `reply_spawn_request` a `Ref`, and the events name peers and processes
 by `NodeName` / `Pid` / `Atom`. An implementor or a host driving the
@@ -357,7 +358,15 @@ API in `docs/crates/erly-node-blocking.md`):
   flags (`link`, `monitor`) plus structured OTP-known option keys
   (`priority`, `async_dist`, `message_queue_data`, heap and scheduler
   knobs, `reply`, `reply_tag`, and tuple-form link / monitor options),
-  with unrecognized or malformed option terms preserved in `other`. The
+  with unrecognized or malformed option terms preserved in `other`.
+  `SpawnOpts::improper_tail` carries the non-`nil` tail when the peer
+  sent an improper opts list (or an `Opts` field that was not a list);
+  every other field is then empty, matching OTP, which discards its
+  parse at the tail and answers `badopt`
+  (`erts_parse_spawn_opts` returns `1`,
+  `erts/emulator/beam/erl_process.c:12425-12427`; `dist.c:2931-2935`
+  folds that into the reply). A host wanting that parity replies
+  `SpawnResponse::refused` with `badopt` when it is `Some`. The
   sys-message helpers:
   - `SystemMessageEnvelope` -- the decoded envelope returned by
     `try_decode_system_message`; carries the from-pid, tag, and the

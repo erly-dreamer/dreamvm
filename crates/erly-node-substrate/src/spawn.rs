@@ -55,6 +55,20 @@ pub struct SpawnOpts {
     pub monitor_options: Option<Term>,
     /// Any option terms not recognised by the substrate.
     pub other: Vec<Term>,
+    /// The non-`nil` tail of an improper `Opts` list, when the peer sent
+    /// one (or sent an `Opts` field that was not a list at all).
+    ///
+    /// OTP answers such a request with a `spawn_reply` carrying `badopt`
+    /// and keeps the connection --
+    /// `erts_parse_spawn_opts` returns `1`
+    /// (`erts/emulator/beam/erl_process.c:12425-12427`) and
+    /// `dist.c:2931-2935` folds that into the reply. A host wanting that
+    /// parity replies [`SpawnResponse::refused`] with `badopt` whenever
+    /// this is `Some`.
+    ///
+    /// When this is `Some` no other field here is meaningful: OTP
+    /// discards its own parse on hitting the tail, and so does this one.
+    pub improper_tail: Option<Term>,
 }
 
 impl SpawnOpts {
@@ -64,7 +78,19 @@ impl SpawnOpts {
     /// recognizes OTP's option keys from either the typed erldist variants or
     /// those preserved raw terms, and leaves malformed or unsupported entries
     /// in `other`.
-    pub fn from_erldist_options(options: Vec<erly_erldist::SpawnOption>) -> SpawnOpts {
+    ///
+    /// An improper `Opts` list yields a `SpawnOpts` carrying only
+    /// [`improper_tail`](SpawnOpts::improper_tail); see that field.
+    pub fn from_erldist_options(options: erly_erldist::SpawnOptList) -> SpawnOpts {
+        let options = match options.into_options() {
+            Ok(options) => options,
+            Err(tail) => {
+                return SpawnOpts {
+                    improper_tail: Some(tail),
+                    ..SpawnOpts::default()
+                };
+            }
+        };
         let mut out = SpawnOpts::default();
         for opt in options {
             match opt {
@@ -73,12 +99,6 @@ impl SpawnOpts {
                 erly_erldist::SpawnOption::Priority(priority) => out.priority = Some(priority),
                 erly_erldist::SpawnOption::MaxHeapSize(max) => {
                     out.max_heap_size = Some(u64_to_term(max));
-                }
-                erly_erldist::SpawnOption::GroupLeader(pid) => {
-                    out.other.push(Term::Tuple(vec![
-                        Term::Atom(Atom::known("group_leader")),
-                        Term::Pid(pid),
-                    ]));
                 }
                 erly_erldist::SpawnOption::Other(term) => out.apply_term(term),
                 _ => {}
@@ -151,7 +171,6 @@ impl SpawnOpts {
                 self.monitor = true;
                 self.monitor_options = Some(value);
             }
-            "group_leader" => self.other.push(term),
             _ => self.other.push(term),
         }
     }
@@ -279,23 +298,26 @@ mod tests {
             Term::Atom(atom("true")),
         ]);
 
-        let opts = SpawnOpts::from_erldist_options(vec![
-            SpawnOption::Link,
-            SpawnOption::Monitor,
-            SpawnOption::Priority(atom("high")),
-            SpawnOption::MaxHeapSize(u64::MAX),
-            SpawnOption::Other(tuple("async_dist", Term::Atom(atom("true")))),
-            SpawnOption::Other(tuple("message_queue_data", Term::Atom(atom("off_heap")))),
-            SpawnOption::Other(tuple("min_heap_size", Term::Integer(233))),
-            SpawnOption::Other(tuple("max_heap_size", max_heap.clone())),
-            SpawnOption::Other(tuple("min_bin_vheap_size", Term::Integer(377))),
-            SpawnOption::Other(tuple("fullsweep_after", Term::Integer(13))),
-            SpawnOption::Other(tuple("scheduler", Term::Integer(2))),
-            SpawnOption::Other(tuple("reply", Term::Atom(atom("success_only")))),
-            SpawnOption::Other(tuple("reply_tag", reply_tag.clone())),
-            SpawnOption::Other(tuple("link", Term::Nil)),
-            SpawnOption::Other(tuple("monitor", Term::Nil)),
-        ]);
+        let opts = SpawnOpts::from_erldist_options(
+            vec![
+                SpawnOption::Link,
+                SpawnOption::Monitor,
+                SpawnOption::Priority(atom("high")),
+                SpawnOption::MaxHeapSize(u64::MAX),
+                SpawnOption::Other(tuple("async_dist", Term::Atom(atom("true")))),
+                SpawnOption::Other(tuple("message_queue_data", Term::Atom(atom("off_heap")))),
+                SpawnOption::Other(tuple("min_heap_size", Term::Integer(233))),
+                SpawnOption::Other(tuple("max_heap_size", max_heap.clone())),
+                SpawnOption::Other(tuple("min_bin_vheap_size", Term::Integer(377))),
+                SpawnOption::Other(tuple("fullsweep_after", Term::Integer(13))),
+                SpawnOption::Other(tuple("scheduler", Term::Integer(2))),
+                SpawnOption::Other(tuple("reply", Term::Atom(atom("success_only")))),
+                SpawnOption::Other(tuple("reply_tag", reply_tag.clone())),
+                SpawnOption::Other(tuple("link", Term::Nil)),
+                SpawnOption::Other(tuple("monitor", Term::Nil)),
+            ]
+            .into(),
+        );
 
         assert!(opts.link);
         assert!(opts.monitor);
@@ -317,7 +339,13 @@ mod tests {
     #[test]
     fn spawn_opts_preserves_group_leader_option_as_other() {
         let pid = Pid::new(atom("caller@host"), 1, 0, 1);
-        let opts = SpawnOpts::from_erldist_options(vec![SpawnOption::GroupLeader(pid.clone())]);
+        let opts = SpawnOpts::from_erldist_options(
+            vec![SpawnOption::Other(tuple(
+                "group_leader",
+                Term::Pid(pid.clone()),
+            ))]
+            .into(),
+        );
 
         assert_eq!(
             opts.other,
@@ -327,8 +355,36 @@ mod tests {
     }
 
     #[test]
+    fn spawn_opts_improper_list_surfaces_tail_and_nothing_else() {
+        let opts = SpawnOpts::from_erldist_options(erly_erldist::SpawnOptList::improper(
+            vec![SpawnOption::Link, SpawnOption::Monitor],
+            Term::SmallInteger(7),
+        ));
+
+        assert_eq!(
+            opts.improper_tail,
+            Some(Term::SmallInteger(7)),
+            "the tail must reach the host so it can answer badopt"
+        );
+        // OTP discards its parse on hitting the tail; so do we. A host that
+        // read `link` here would act on options the peer's request never
+        // legitimately carried.
+        assert!(!opts.link);
+        assert!(!opts.monitor);
+        assert!(opts.other.is_empty());
+    }
+
+    #[test]
+    fn spawn_opts_proper_list_has_no_improper_tail() {
+        let opts = SpawnOpts::from_erldist_options(vec![SpawnOption::Link].into());
+
+        assert_eq!(opts.improper_tail, None);
+        assert!(opts.link);
+    }
+
+    #[test]
     fn spawn_opts_max_heap_size_u64_max_does_not_truncate() {
-        let opts = SpawnOpts::from_erldist_options(vec![SpawnOption::MaxHeapSize(u64::MAX)]);
+        let opts = SpawnOpts::from_erldist_options(vec![SpawnOption::MaxHeapSize(u64::MAX)].into());
 
         match opts.max_heap_size.as_ref().expect("max_heap_size present") {
             Term::BigInt(b) => {
@@ -351,11 +407,14 @@ mod tests {
         let bad_async = tuple("async_dist", Term::Atom(atom("maybe")));
         let bad_min_heap = tuple("min_heap_size", Term::Integer(-1));
 
-        let opts = SpawnOpts::from_erldist_options(vec![
-            SpawnOption::Other(bad_priority.clone()),
-            SpawnOption::Other(bad_async.clone()),
-            SpawnOption::Other(bad_min_heap.clone()),
-        ]);
+        let opts = SpawnOpts::from_erldist_options(
+            vec![
+                SpawnOption::Other(bad_priority.clone()),
+                SpawnOption::Other(bad_async.clone()),
+                SpawnOption::Other(bad_min_heap.clone()),
+            ]
+            .into(),
+        );
 
         assert_eq!(opts.other, vec![bad_priority, bad_async, bad_min_heap]);
         assert_eq!(opts.priority, None);

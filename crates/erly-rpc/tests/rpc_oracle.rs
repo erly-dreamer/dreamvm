@@ -727,8 +727,10 @@ fn check_entry(entry: &Entry) {
                 "control-tuple group_leader must differ from caller pid (override took effect)"
             );
             // Negative: opts list must NOT include `{group_leader, _}`.
-            let has_gl_opt = options.iter().any(|o| match o {
-                SpawnOption::GroupLeader(_) => true,
+            // There is no typed variant for one -- OTP has no such spawn
+            // option -- so a raw `Other` tuple is the only shape to rule out.
+            let opts = options.options().expect("OTP emits a proper opts list");
+            let has_gl_opt = opts.iter().any(|o| match o {
                 SpawnOption::Other(Term::Tuple(elems)) => {
                     elems.len() == 2
                         && matches!(&elems[0], Term::Atom(a) if a.as_str() == "group_leader")
@@ -782,7 +784,10 @@ fn check_entry(entry: &Entry) {
             // empty options list. See `docs/upstream-footguns.md` --
             // spawn_request BIF strips local-control options.
             assert!(
-                options.is_empty(),
+                options
+                    .options()
+                    .expect("OTP emits a proper opts list")
+                    .is_empty(),
                 "erpc:cast wire options must be empty (BIF strips locally); got: {options:?}"
             );
         }
@@ -979,15 +984,18 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         );
         // Wire options must be exactly [Monitor].
         // OTP's BIF strips {reply, error_only} locally (dist.c:5959).
+        let opts = options
+            .options()
+            .unwrap_or_else(|tail| panic!("{label}: opts list must be proper; got tail {tail:?}"));
         assert_eq!(
-            options.len(),
+            opts.len(),
             1,
             "{label}: wire options must have exactly one element [Monitor]; got {options:?}"
         );
         assert!(
-            matches!(&options[0], SpawnOption::Monitor),
+            matches!(&opts[0], SpawnOption::Monitor),
             "{label}: wire options[0] must be Monitor; got {:?}",
-            options[0]
+            opts[0]
         );
     }
 
@@ -1031,8 +1039,10 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         let DistMessage::SpawnRequest { options, .. } = msg else {
             panic!("{label}: expected SpawnRequest");
         };
-        let has_gl_opt = options.iter().any(|o| match o {
-            SpawnOption::GroupLeader(_) => true,
+        let opts = options
+            .options()
+            .unwrap_or_else(|tail| panic!("{label}: opts list must be proper; got tail {tail:?}"));
+        let has_gl_opt = opts.iter().any(|o| match o {
             SpawnOption::Other(Term::Tuple(elems)) => {
                 elems.len() == 2
                     && matches!(&elems[0], Term::Atom(a) if a.as_str() == "group_leader")

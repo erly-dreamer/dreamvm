@@ -2269,7 +2269,7 @@ fn unanswered_spawn_request_is_pruned_on_peer_disconnect() {
             module: Atom::known("some_module"),
             function: Atom::known("some_fun"),
             arity: 0,
-            options: vec![SpawnOption::Monitor],
+            options: vec![SpawnOption::Monitor].into(),
             arg_list: Term::Nil,
             trace_token: None,
         })
@@ -2336,7 +2336,7 @@ fn inbound_spawn_request_event_reply_carries_flags() {
             module: Atom::known("some_module"),
             function: Atom::known("some_fun"),
             arity: 0,
-            options: vec![SpawnOption::Link, SpawnOption::Monitor],
+            options: vec![SpawnOption::Link, SpawnOption::Monitor].into(),
             arg_list: Term::Nil,
             trace_token: None,
         })
@@ -2464,7 +2464,7 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
             module: Atom::known("erpc"),
             function: Atom::known("execute_call"),
             arity: 0,
-            options: vec![SpawnOption::Monitor],
+            options: vec![SpawnOption::Monitor].into(),
             arg_list: Term::Nil,
             trace_token: None,
         })
@@ -2621,7 +2621,7 @@ fn spawn_request_args_is_single_term() {
             module: Atom::known("my_mod"),
             function: Atom::known("my_fun"),
             arity: 3,
-            options: vec![SpawnOption::Link],
+            options: vec![SpawnOption::Link].into(),
             arg_list: arg_list.clone(),
             trace_token: None,
         })
@@ -6172,7 +6172,7 @@ fn spawn_defer_timeout_unset_preserves_stash() {
             module: Atom::known("some_module"),
             function: Atom::known("some_fun"),
             arity: 0,
-            options: vec![SpawnOption::Monitor],
+            options: vec![SpawnOption::Monitor].into(),
             arg_list: erly_etf::Term::Nil,
             trace_token: None,
         })
@@ -6252,7 +6252,7 @@ fn spawn_defer_timeout_expires_stale_stash() {
             module: Atom::known("some_module"),
             function: Atom::known("some_fun"),
             arity: 0,
-            options: vec![SpawnOption::Monitor],
+            options: vec![SpawnOption::Monitor].into(),
             arg_list: erly_etf::Term::Nil,
             trace_token: None,
         })
@@ -6355,7 +6355,7 @@ fn spawn_defer_timeout_fresh_stash_not_swept() {
             module: Atom::known("some_module"),
             function: Atom::known("some_fun"),
             arity: 0,
-            options: vec![SpawnOption::Monitor],
+            options: vec![SpawnOption::Monitor].into(),
             arg_list: erly_etf::Term::Nil,
             trace_token: None,
         })
@@ -6456,7 +6456,7 @@ fn link_only_accepted_spawn_is_monitorable_without_a_fabricated_noproc() {
             function: Atom::known("some_fun"),
             arity: 0,
             // Link, deliberately without Monitor: the gap this covers.
-            options: vec![SpawnOption::Link],
+            options: vec![SpawnOption::Link].into(),
             arg_list: erly_etf::Term::Nil,
             trace_token: None,
         })
