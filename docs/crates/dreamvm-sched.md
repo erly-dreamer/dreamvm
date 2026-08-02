@@ -715,6 +715,31 @@ Scheduler events, trace messages, monitor messages, `process_info`,
 shape is visible to BEAM code. Changes require the real-OTP differential
 oracles described by ADR 0016.
 
+The nondefault `dreamvm-sched/test-observability` feature adds scheduler-local
+fast-resume decision counters. Each inline same-process or switch-to-receiver
+gate records one attempt followed by one acceptance or its exact first decline
+reason. Reasons distinguish an idle registered socket from native-message,
+port-message, and other I/O work. A runtime owner stops or joins every scheduler,
+takes each `Scheduler::take_fast_resume_observation` snapshot, and merges them
+with `FastResumeSnapshot::merge_from`. Reading live siblings is intentionally
+unsupported because the counters are plain scheduler-owned integers.
+
+This contract covers the inline same-process and switch-to-receiver gates. It
+does not observe the type-erased `unsafe-jit` in-region probe. That raw-pointer
+reader needs a separate ownership design before it can expose counters without
+adding shared atomic work to the native hot path.
+
+The feature perturbs the observed path with integer increments and finer-grained
+guard branches. Use it to attribute a matched diagnostic run, not in the
+headline throughput leg. Without the feature, the counter field, recording
+statements, and snapshot API are removed by conditional compilation, so the
+production gate performs no observation work. A focused contract check is:
+
+```bash
+cargo test -p dreamvm-sched --features test-observability \
+  idle_registered_socket_has_its_own_first_decline_reason
+```
+
 Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,
 and the unclassified `other` remainder. Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays

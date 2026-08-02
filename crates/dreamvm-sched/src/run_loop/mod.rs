@@ -32,6 +32,8 @@ use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
+#[cfg(feature = "test-observability")]
+use crate::fast_resume_observation::FastResumeDeclineReason;
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
     build_port_monitor_down_msg, check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill,
@@ -650,6 +652,7 @@ impl Scheduler {
     /// The `SAME_PROCESS_CONTINUATION_BURST` cap bounds an uninterrupted run to a
     /// fixed number of continuation slots before a mandatory normal slot, a
     /// backstop even if every quietness check stays satisfied.
+    #[cfg(not(feature = "test-observability"))]
     fn can_fast_resume_inline(&self, continuation_slots: u32) -> bool {
         // `has_runnable` is the only run-queue-dependent guardrail; the rest are
         // in `fast_resume_world_quiet`. The switch-to-receiver decision
@@ -660,12 +663,32 @@ impl Scheduler {
         !self.pool.has_runnable() && self.fast_resume_world_quiet(continuation_slots)
     }
 
+    #[cfg(feature = "test-observability")]
+    fn can_fast_resume_inline(&mut self, continuation_slots: u32) -> bool {
+        // `has_runnable` is the only run-queue-dependent guardrail; the rest are
+        // in `fast_resume_world_quiet`. The switch-to-receiver decision
+        // checks `fast_resume_world_quiet` directly before pulling the receiver
+        // off the queue -- so a slot whose world is not quiet (e.g. a
+        // gen_server:call caller's timeout timer is armed) declines without the
+        // dequeue/reenqueue churn.
+        #[cfg(feature = "test-observability")]
+        self.fast_resume_observation.record_attempt();
+        if self.pool.has_runnable() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::RunnableProcess);
+            return false;
+        }
+        self.fast_resume_world_quiet_after_attempt(continuation_slots)
+    }
+
     /// The run-queue-independent half of [`Self::can_fast_resume_inline`]: every
     /// fast-resume guardrail except this worker's run-queue emptiness (the burst
     /// cap, halt latch, timers/wakeups/traps, port/socket/native-host I/O,
     /// cross-scheduler inboxes, and the observability features). Split out so the
     /// switch-to-receiver path can evaluate the guardrails before it dequeues the
     /// receiver (the receiver being on the queue would make `has_runnable` true).
+    #[cfg(not(feature = "test-observability"))]
     fn fast_resume_world_quiet(&self, continuation_slots: u32) -> bool {
         if continuation_slots >= SAME_PROCESS_CONTINUATION_BURST {
             return false;
@@ -750,6 +773,220 @@ impl Scheduler {
         {
             return false;
         }
+        true
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn fast_resume_world_quiet(&mut self, continuation_slots: u32) -> bool {
+        #[cfg(feature = "test-observability")]
+        self.fast_resume_observation.record_attempt();
+        self.fast_resume_world_quiet_after_attempt(continuation_slots)
+    }
+
+    /// Evaluate the run-queue-independent guardrails after the caller has
+    /// recorded exactly one attempt.
+    #[cfg(feature = "test-observability")]
+    fn fast_resume_world_quiet_after_attempt(&mut self, continuation_slots: u32) -> bool {
+        if continuation_slots >= SAME_PROCESS_CONTINUATION_BURST {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::ContinuationBurstLimit);
+            return false;
+        }
+        if self.io.halt_drain.is_some() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::HaltDrain);
+            return false;
+        }
+        if self.io.pending_halt.is_some() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::PendingHalt);
+            return false;
+        }
+        if self.env.halt_cell.is_pending() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::VmHalt);
+            return false;
+        }
+        if self.native_resource_domain.has_pending_finalizers() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::NativeFinalizer);
+            return false;
+        }
+        // Block fast resume only when a timer is due, not merely armed. A future
+        // timeout -- a `gen_server:call` caller's 5s timeout, a daemon's
+        // net_kernel ticktime -- no longer throttles the hot path; a due timer
+        // still forces a normal slot so `expire_timers` fires it. Because the
+        // gate is re-evaluated every fast-resume slot, a timer that comes due
+        // mid-run is detected within one slot of its deadline and serviced by the
+        // next normal slot -- the same reduction-boundary granularity the strict
+        // "any armed timer" check gave, minus the throttling.
+        //
+        // `now_ms()` (a vDSO monotonic read) is consulted only when this worker
+        // has a timer, so the timer-free hot path (ring,
+        // raw send/receive) pays zero clock cost -- the common no-timer slot short
+        // -circuits at `peek_earliest_deadline() == None`. The wheel is
+        // per-scheduler (`self.kernel.table`), so this reads this worker's own timers,
+        // the same per-worker principle as every other guardrail here (a timer
+        // owned by a process on a sibling scheduler is on the sibling's wheel and
+        // is the sibling's gate's concern; migration re-arms a process's receive
+        // timer on its destination wheel).
+        if self.kernel.table.has_due_timer() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::DueTimer);
+            return false;
+        }
+        if !self.kernel.table.pending_wakeups.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::StagedWakeup);
+            return false;
+        }
+        if self.kernel.table.has_pending_trap_candidates() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::PendingTrap);
+            return false;
+        }
+        // A native `Env::trap_signal` subscription needs its OS watcher armed
+        // by the next normal slot's signal drain; block fast-resume until it is
+        // (the list drains to empty on that slot, so no busy loop).
+        if self.kernel.table.has_pending_signal_arms() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::PendingSignalArm);
+            return false;
+        }
+        if self.env.socket_delivery_registry.has_registrations() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::RegisteredSocket);
+            return false;
+        }
+        if !self.env.native_message_inbox.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::NativeMessageDelivery);
+            return false;
+        }
+        if self.io.port_table.has_pending_messages() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::PendingPortMessage);
+            return false;
+        }
+        if self.io.port_table.has_ip_tracers() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::IpTracer);
+            return false;
+        }
+        if !self.io.port_table.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::OpenPort);
+            return false;
+        }
+        if !self.kernel.rust_hosts_is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::RustHost);
+            return false;
+        }
+        if !self.io.apply_result_routes.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::ApplyResultRoute);
+            return false;
+        }
+        if !self.io.dist_inbox_rx.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::DistributionInbox);
+            return false;
+        }
+        if !self.io.sched_inbox_rx.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::SchedulerInbox);
+            return false;
+        }
+        if !self.io.autoload_rx.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::AutoloadCompletion);
+            return false;
+        }
+        if !self.io.code_operation_rx.is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::CodeOperationInbox);
+            return false;
+        }
+        if self.env.vm_registries.os_signal_inbox.has_pending() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::OsSignal);
+            return false;
+        }
+        if dreamvm_bif_erlang::trace::has_pending_module_traces() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::ModuleTrace);
+            return false;
+        }
+        if self
+            .env
+            .code_operation_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::CodeOperation);
+            return false;
+        }
+        let vm = &self.env.vm_registries;
+        if vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::MicrostateAccounting);
+            return false;
+        }
+        if vm
+            .wall_time_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::SchedulerWallTime);
+            return false;
+        }
+        if vm
+            .system_profile_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::SystemProfile);
+            return false;
+        }
+        if vm
+            .system_monitor_features
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::SystemMonitor);
+            return false;
+        }
+        #[cfg(feature = "test-observability")]
+        self.fast_resume_observation.record_accept();
         true
     }
 
@@ -5131,6 +5368,60 @@ mod same_process_continuation_tests {
             !sched.can_fast_resume_inline(0),
             "anti-starvation: a DUE timer must suppress fast resume"
         );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn idle_registered_socket_has_its_own_first_decline_reason() {
+        use crate::fast_resume_observation::FastResumeDeclineReason;
+        use dreamvm_resources::socket_delivery::SocketKind;
+
+        let mut sched = new_scheduler();
+        let registration = sched
+            .env
+            .socket_delivery_registry
+            .register(
+                sched.runtime_helper_pid.clone(),
+                Term::nil(),
+                SocketKind::Tcp,
+            )
+            .expect("the runtime helper belongs to this VM");
+
+        assert!(
+            !sched.can_fast_resume_inline(0),
+            "an idle passive socket retains the current fast-resume veto"
+        );
+        let observed = sched.fast_resume_observation();
+        assert_eq!(observed.attempts(), 1);
+        assert_eq!(observed.accepts(), 0);
+        assert_eq!(observed.declined(), 1);
+        assert_eq!(
+            observed.declines(FastResumeDeclineReason::RegisteredSocket),
+            1,
+            "registration must not be conflated with pending delivery"
+        );
+        assert_eq!(
+            observed.declines(FastResumeDeclineReason::NativeMessageDelivery),
+            0
+        );
+        assert_eq!(
+            observed.declines(FastResumeDeclineReason::PendingPortMessage),
+            0
+        );
+
+        sched
+            .env
+            .socket_delivery_registry
+            .deregister(registration);
+        assert!(
+            sched.can_fast_resume_inline(0),
+            "the same quiet worker accepts after the idle registration is removed"
+        );
+        let taken = sched.take_fast_resume_observation();
+        assert_eq!(taken.attempts(), 2);
+        assert_eq!(taken.accepts(), 1);
+        assert_eq!(taken.declined(), 1);
+        assert_eq!(sched.fast_resume_observation().attempts(), 0);
     }
 
     /// With a ticker's timer already due, a single drive runs the compute loop

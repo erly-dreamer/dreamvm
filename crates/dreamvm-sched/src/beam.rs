@@ -10,6 +10,8 @@ mod code_service;
 pub mod controllers;
 mod crashdump;
 pub mod drive_ledger;
+#[cfg(feature = "test-observability")]
+pub mod fast_resume_observation;
 mod environment;
 pub mod fiber;
 mod io;
@@ -811,6 +813,14 @@ pub struct Scheduler {
     #[cfg(debug_assertions)]
     wedge_detections: u64,
 
+    /// Scheduler-local fast-resume decision counters.
+    ///
+    /// The field and every recording statement are compile-time absent unless
+    /// the nondefault `test-observability` feature is enabled. A runtime owner
+    /// snapshots or takes the counters only after stopping this scheduler.
+    #[cfg(feature = "test-observability")]
+    fast_resume_observation: crate::fast_resume_observation::FastResumeCounters,
+
     /// Sibling run-queue handles and cursor used by idle stealing.
     ///
     /// `None` when there is no sibling to steal from. [`SchedulerSet`] installs
@@ -1291,6 +1301,9 @@ impl Scheduler {
             sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
+            #[cfg(feature = "test-observability")]
+            fast_resume_observation:
+                crate::fast_resume_observation::FastResumeCounters::default(),
             // No siblings at construction; SchedulerSet installs the steal state
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
@@ -1457,6 +1470,9 @@ impl Scheduler {
             sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
+            #[cfg(feature = "test-observability")]
+            fast_resume_observation:
+                crate::fast_resume_observation::FastResumeCounters::default(),
             // SchedulerSet installs the steal state after building all siblings
             // (it needs every sibling's stealers + notifies first).
             steal: None,
@@ -2395,6 +2411,28 @@ impl Scheduler {
     /// `dreamvm:native_info` projects these measurements to BEAM code.
     pub fn drive_ledger(&self) -> &crate::drive_ledger::DriveLedger {
         &self.drive_ledger
+    }
+
+    /// Snapshot this scheduler's fast-resume decisions after its drive loop has
+    /// stopped.
+    ///
+    /// The counters are scheduler-local plain integers. Runtime owners merge
+    /// sibling snapshots with
+    /// [`FastResumeSnapshot::merge_from`](crate::fast_resume_observation::FastResumeSnapshot::merge_from)
+    /// only after joining or otherwise stopping every scheduler thread.
+    #[cfg(feature = "test-observability")]
+    pub fn fast_resume_observation(
+        &self,
+    ) -> crate::fast_resume_observation::FastResumeSnapshot {
+        self.fast_resume_observation.snapshot()
+    }
+
+    /// Take and reset this stopped scheduler's fast-resume decision counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_fast_resume_observation(
+        &mut self,
+    ) -> crate::fast_resume_observation::FastResumeSnapshot {
+        self.fast_resume_observation.take()
     }
 
     /// Borrow the `ProcessTable`.
