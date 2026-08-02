@@ -63,6 +63,8 @@ PROCESS_TOPOLOGIES = (
     "separate-concurrent",
 )
 PHASES = ("ready", "first-call", "pre-jit", "jit-trigger", "warm-call")
+READY_BOUNDARY_TARGET = "dreamvm_perf_aot_multivm::boundary"
+READY_BOUNDARY_MESSAGE = "AOT multi-VM ready boundary"
 COUNTER_FIELDS = (
     "static_attempts",
     "static_completions",
@@ -277,6 +279,7 @@ dreamvm-interp = { path = ".dreamvm/source/dreamvm/crates/dreamvm-interp", featu
 dreamvm-jit-cranelift = { path = ".dreamvm/source/dreamvm/crates/dreamvm-jit-cranelift", features = ["unsafe-jit", "test-observability"] }
 dreamvm-logging = { path = ".dreamvm/source/dreamvm/crates/dreamvm-logging" }
 serde_json = "1"
+tracing = "0.1"
 
 """
 
@@ -484,6 +487,8 @@ def validate_subject_payload(payload: Any, scenario: Scenario, through: str) -> 
     for field, value in expected.items():
         if payload.get(field) != value:
             raise ValueError(f"subject {field} mismatch: {payload.get(field)!r} != {value!r}")
+    if not isinstance(payload.get("pid"), int) or payload["pid"] <= 0:
+        raise ValueError("subject reported an invalid pid")
     linked = payload.get("artifacts", {}).get("linked_count")
     if scenario.execution == "aot" and (not isinstance(linked, int) or linked <= 0):
         raise ValueError("AOT subject reported an empty linked catalog")
@@ -1201,7 +1206,10 @@ def run_subject(
         log_path.unlink(missing_ok=True)
         subject_env.update(
             {
-                "DREAM_LOG": "dreamvm_code_server::load=trace",
+                "DREAM_LOG": (
+                    "dreamvm_code_server::load=trace,"
+                    f"{READY_BOUNDARY_TARGET}=trace"
+                ),
                 "DREAM_LOG_FORMAT": "json",
                 "DREAM_LOG_FILE": os.fspath(log_path),
             }
@@ -1333,6 +1341,147 @@ def validate_matched_loader_runs(
         "matched_groups": len(grouped),
         "fields": list(LOADER_MATCH_FIELDS),
     }
+
+
+def validate_ready_loader_capture(
+    text: str, scenario: Scenario, subject: Mapping[str, Any]
+) -> dict[str, Any]:
+    if subject.get("through") != "ready":
+        raise ValueError("loader capture subject did not stop at ready")
+    events: list[tuple[int, dict[str, Any]]] = []
+    for line_number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"loader capture line {line_number} is malformed JSON: {error}"
+            ) from error
+        if not isinstance(event, dict):
+            raise ValueError(f"loader capture line {line_number} is not an object")
+        events.append((line_number, event))
+    markers = [
+        (index, line_number, event)
+        for index, (line_number, event) in enumerate(events)
+        if event.get("target") == READY_BOUNDARY_TARGET
+    ]
+    if len(markers) != 1:
+        raise ValueError(
+            f"loader capture has {len(markers)} ready boundary markers, expected one"
+        )
+    marker_index, line_number, marker = markers[0]
+    if marker_index != len(events) - 1:
+        raise ValueError(
+            f"loader capture has records after the ready boundary marker on line {line_number}"
+        )
+    fields = marker.get("fields")
+    if not isinstance(fields, dict):
+        raise ValueError("ready boundary marker has no fields object")
+    expected = {
+        "message": READY_BOUNDARY_MESSAGE,
+        "schema_version": 1,
+        "phase": "ready",
+        "pid": subject.get("pid"),
+        "execution": scenario.execution,
+        "runtime": scenario.runtime,
+        "bundle": scenario.bundle,
+        "vm_count": scenario.vm_count,
+        "elapsed_us": subject.get("timings_us", {})
+        .get("boundaries", {})
+        .get("ready"),
+    }
+    ready_counters = subject.get("counters", {}).get("ready")
+    if not isinstance(ready_counters, dict):
+        raise ValueError("loader capture subject omitted its ready counter snapshot")
+    expected.update(ready_counters)
+    for field, value in expected.items():
+        if fields.get(field) != value:
+            raise ValueError(
+                f"ready boundary marker {field} mismatch: "
+                f"{fields.get(field)!r} != {value!r}"
+            )
+    return {
+        "target": READY_BOUNDARY_TARGET,
+        "message": READY_BOUNDARY_MESSAGE,
+        "line": line_number,
+        "pid": fields["pid"],
+        "elapsed_us": fields["elapsed_us"],
+        "counters": {field: fields[field] for field in COUNTER_FIELDS},
+    }
+
+
+def parse_ready_loader_diagnostics(text: str) -> dict[str, Any]:
+    has_loader_records = any(
+        isinstance(event, dict)
+        and event.get("target") == "dreamvm_code_server::load"
+        for event in (json.loads(line) for line in text.splitlines() if line.strip())
+    )
+    if has_loader_records:
+        return load_cold_start_report_module().parse_boot_diagnostics(text)
+    empty_population = sha256_bytes(b"[]")
+    return {
+        "prepared_modules": 0,
+        "unique_modules": 0,
+        "resolved_modules": 0,
+        "unique_resolved_modules": 0,
+        "published_generations": 0,
+        "unique_published_modules": 0,
+        "module_population_sha256": {
+            "resolved": empty_population,
+            "prepared": empty_population,
+            "published": empty_population,
+        },
+        "record_population_sha256": {
+            "resolved": empty_population,
+            "embedded_reads": empty_population,
+        },
+        "resolved_sources": {},
+        "compression_counts": {},
+        "bytes": {
+            "resolved": 0,
+            "archive_compressed": 0,
+            "archive_uncompressed": 0,
+        },
+        "admission_counts": {
+            "accepted": 0,
+            "raw_fallback": 0,
+            "not_considered": 0,
+        },
+        "fallback_reasons": {},
+        "timings_us": {
+            "resolve": 0.0,
+            "archive_read": 0.0,
+            "parse": 0.0,
+            "lower": 0.0,
+            "prepare": 0.0,
+            "publish": 0.0,
+        },
+        "_module_populations": {"resolved": [], "prepared": [], "published": []},
+        "_record_populations": {"resolved": [], "embedded_reads": []},
+    }
+
+
+def capture_ready_loader_resource(
+    executables: Mapping[str, pathlib.Path],
+    scenario: Scenario,
+    timeout: float,
+    env: Mapping[str, str],
+    log_path: pathlib.Path,
+) -> dict[str, Any]:
+    measured = run_subject(
+        executables,
+        scenario,
+        "ready",
+        timeout,
+        env,
+        hold=True,
+        log_path=log_path,
+    )
+    text = log_path.read_text(encoding="utf-8")
+    boundary = validate_ready_loader_capture(text, scenario, measured["subject"])
+    diagnostics = parse_ready_loader_diagnostics(text)
+    return {**measured, "boundary": boundary, "diagnostics": diagnostics}
 
 
 def parse_perf_stat(path: pathlib.Path) -> dict[str, Any]:
@@ -1718,12 +1867,13 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                             args.timeout,
                             generated_env,
                             hold=True,
-                            log_path=log_path,
                         )
-                        diagnostics = (
-                            load_cold_start_report_module().parse_boot_diagnostics(
-                                log_path.read_text(encoding="utf-8")
-                            )
+                        loader_capture = capture_ready_loader_resource(
+                            executables,
+                            scenario,
+                            args.timeout,
+                            generated_env,
+                            log_path,
                         )
                     else:
                         measured = run_coordinator_subject(
@@ -1734,7 +1884,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                             generated_env,
                             sample_resources=True,
                         )
-                        diagnostics = None
+                        loader_capture = None
                 except (OSError, subprocess.TimeoutExpired, ValueError) as error:
                     fail(f"{scenario.key}: {error}")
                 match_key = (
@@ -1750,7 +1900,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                         "coordinator": measured.get("coordinator"),
                     }
                 )
-                if diagnostics is not None:
+                if loader_capture is not None:
                     loader_runs.append(
                         {
                             "scenario": scenario.key,
@@ -1759,7 +1909,11 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                             "repetition": repetition,
                             "log_path": os.fspath(log_path),
                             "log_sha256": sha256_file(log_path),
-                            "diagnostics": diagnostics,
+                            "wall_ms": loader_capture["wall_ms"],
+                            "resources": loader_capture["resources"],
+                            "subject": loader_capture["subject"],
+                            "boundary": loader_capture["boundary"],
+                            "diagnostics": loader_capture["diagnostics"],
                         }
                     )
         if loader_runs:
@@ -1849,7 +2003,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         }
 
     report = {
-        "schema_version": 2,
+        "schema_version": 3,
         "subject": "generated-aot-multivm-threshold-ladder",
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source": bound_subject_binding["cli_binding"]["source"],
@@ -1876,6 +2030,8 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "perf_repetitions": 0 if args.skip_perf else args.perf_repetitions,
             "perf_phases": [] if args.skip_perf else list(args.perf_phases),
             "terminal_wall_phase": "warm-call",
+            "terminal_resource_phase": "warm-call",
+            "loader_capture_phase": "ready",
             "threshold_argument": 2,
             "threshold_answer": 1,
             "warm_argument": 20,
@@ -1905,6 +2061,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "Wall time requires a quiet host; physical counters require at least 99 percent event runtime.",
             "The first executable lane defaults to an N=1 smoke matrix; pass explicit VM counts and repetitions for retained evidence.",
             "The process exits without VM teardown after each measured terminal boundary.",
+            "Loader diagnostics and their paired subject report stop at the explicit ready boundary; warm-call resource rows are separate executions.",
             "Separate-process rows always construct one factory bundle per process; there is no cross-process clone case.",
             "Summed PSS is the separate-process population memory authority; summed RSS double-counts shared mappings.",
             "Perf launches the coordinator in command mode so counters inherit into every child and scheduler thread; coordinator work remains included and is reported separately for resource rows.",

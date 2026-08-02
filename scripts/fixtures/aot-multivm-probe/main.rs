@@ -291,6 +291,25 @@ fn record_boundary(
     snapshot
 }
 
+fn emit_ready_boundary(args: &Arguments, elapsed_us: u64, counters: Counters) {
+    tracing::trace!(
+        target: "dreamvm_perf_aot_multivm::boundary",
+        schema_version = 1_u64,
+        phase = "ready",
+        pid = u64::from(std::process::id()),
+        execution = args.execution.as_str(),
+        runtime = args.runtime.as_str(),
+        bundle = args.bundle.as_str(),
+        vm_count = args.vm_count as u64,
+        elapsed_us,
+        static_attempts = counters.static_attempts,
+        static_completions = counters.static_completions,
+        dynamic_completions = counters.dynamic_completions,
+        cache_insertions = counters.cache_insertions,
+        "AOT multi-VM ready boundary"
+    );
+}
+
 fn assert_answers(phase: Phase, answers: &[i64], expected: i64, vm_count: usize) {
     assert_eq!(answers.len(), vm_count, "{phase:?} lost a VM answer");
     assert!(
@@ -666,6 +685,7 @@ fn run() -> Result<(), String> {
     let mut counters = BTreeMap::new();
     let mut answers: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let ready = record_boundary(Phase::Ready, started, &mut timings, &mut counters);
+    emit_ready_boundary(&args, timings[Phase::Ready.as_str()], ready);
     if args.coordinated {
         return run_coordinated(&args, &vms[0], linked_count, started, ready);
     }
@@ -725,6 +745,7 @@ fn run() -> Result<(), String> {
     assert_minimal_tiers(&args, ready, first, pre_jit, trigger, warm);
     let payload = json!({
         "schema_version": 1,
+        "pid": std::process::id(),
         "topology": "in-process",
         "execution": args.execution.as_str(),
         "runtime": args.runtime.as_str(),

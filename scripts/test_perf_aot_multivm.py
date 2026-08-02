@@ -37,6 +37,7 @@ def payload(
         linked_count = 1 if scenario.execution == "aot" else 0
     return {
         "schema_version": 1,
+        "pid": 123,
         "topology": "in-process",
         "execution": scenario.execution,
         "runtime": scenario.runtime,
@@ -54,6 +55,36 @@ def payload(
             else "observational; OTP boot and background work may contribute"
         ),
     }
+
+
+def diagnostic_event(message: str, **fields: object) -> str:
+    return json.dumps(
+        {
+            "target": "dreamvm_code_server::load",
+            "fields": {"message": message, **fields},
+        }
+    )
+
+
+def ready_marker(subject: dict[str, object]) -> str:
+    ready_counters = subject["counters"]["ready"]
+    return json.dumps(
+        {
+            "target": HARNESS.READY_BOUNDARY_TARGET,
+            "fields": {
+                "message": HARNESS.READY_BOUNDARY_MESSAGE,
+                "schema_version": 1,
+                "phase": "ready",
+                "pid": subject["pid"],
+                "execution": subject["execution"],
+                "runtime": subject["runtime"],
+                "bundle": subject["bundle"],
+                "vm_count": subject["vm_count"],
+                "elapsed_us": subject["timings_us"]["boundaries"]["ready"],
+                **ready_counters,
+            },
+        }
+    )
 
 
 class PerfAotMultivmTest(unittest.TestCase):
@@ -619,6 +650,111 @@ class PerfAotMultivmTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "population or digest mismatch"):
             HARNESS.validate_matched_loader_runs(rows, HARNESS.EXECUTIONS)
+
+    def test_ready_loader_capture_retains_the_same_subject_snapshot(self) -> None:
+        scenario = HARNESS.Scenario("aot", "otp", "clone", 1)
+        subject = payload(scenario, "ready")
+        subject["counters"]["ready"] = counters(
+            dynamic_completions=636, cache_insertions=9
+        )
+        transcript = "\n".join(
+            [
+                diagnostic_event(
+                    "embedded module read",
+                    module="kernel",
+                    entry="kernel/ebin/kernel.beam",
+                    compression="stored",
+                    compressed_bytes=100,
+                    uncompressed_bytes=100,
+                    entry_read_us=1,
+                ),
+                diagnostic_event(
+                    "module resolved",
+                    module="kernel",
+                    source="embedded_archive",
+                    bytes=100,
+                    resolve_us=2,
+                ),
+                diagnostic_event(
+                    "load", module="kernel", bytes=100, parse_us=3, lower_us=4
+                ),
+                diagnostic_event(
+                    "module prepared",
+                    module="kernel",
+                    bytes=100,
+                    prepare_us=7,
+                    admission="not_considered",
+                ),
+                diagnostic_event(
+                    "module generation published",
+                    module="kernel",
+                    outcome="loaded",
+                    publish_us=1,
+                ),
+                ready_marker(subject),
+            ]
+        ) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = pathlib.Path(directory) / "ready.jsonl"
+
+            def run_subject(*args: object, **kwargs: object) -> dict[str, object]:
+                self.assertEqual(args[2], "ready")
+                self.assertTrue(kwargs["hold"])
+                self.assertEqual(kwargs["log_path"], log_path)
+                log_path.write_text(transcript, encoding="utf-8")
+                return {"wall_ms": 10.0, "subject": subject, "resources": {"rss_kb": 1}}
+
+            with mock.patch.object(HARNESS, "run_subject", side_effect=run_subject):
+                capture = HARNESS.capture_ready_loader_resource(
+                    {mode: pathlib.Path(f"/{mode}") for mode in HARNESS.EXECUTIONS},
+                    scenario,
+                    30.0,
+                    {},
+                    log_path,
+                )
+
+        self.assertIs(capture["subject"], subject)
+        self.assertEqual(capture["boundary"]["pid"], subject["pid"])
+        self.assertEqual(
+            capture["boundary"]["counters"], subject["counters"]["ready"]
+        )
+        self.assertEqual(capture["diagnostics"]["unique_modules"], 1)
+
+    def test_ready_loader_capture_rejects_later_rec_mutual_work(self) -> None:
+        scenario = HARNESS.Scenario("dynamic", "minimal", "clone", 1)
+        subject = payload(scenario, "ready")
+        transcript = "\n".join(
+            [
+                ready_marker(subject),
+                diagnostic_event(
+                    "module resolved",
+                    module="rec_mutual",
+                    source="embedded_archive",
+                    bytes=1952,
+                    resolve_us=1,
+                ),
+            ]
+        )
+
+        with self.assertRaisesRegex(ValueError, "after the ready boundary marker"):
+            HARNESS.validate_ready_loader_capture(transcript, scenario, subject)
+
+    def test_minimal_ready_loader_capture_has_an_empty_population(self) -> None:
+        scenario = HARNESS.Scenario("interpreter", "minimal", "clone", 1)
+        subject = payload(scenario, "ready")
+        transcript = ready_marker(subject) + "\n"
+
+        HARNESS.validate_ready_loader_capture(transcript, scenario, subject)
+        diagnostics = HARNESS.parse_ready_loader_diagnostics(transcript)
+
+        self.assertEqual(diagnostics["resolved_modules"], 0)
+        self.assertEqual(diagnostics["prepared_modules"], 0)
+        self.assertEqual(diagnostics["published_generations"], 0)
+        self.assertEqual(
+            diagnostics["_module_populations"],
+            {"resolved": [], "prepared": [], "published": []},
+        )
 
     def test_decode_rejects_non_json_subject_output(self) -> None:
         scenario = HARNESS.Scenario("interpreter", "otp", "clone", 1)

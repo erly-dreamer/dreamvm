@@ -29,12 +29,15 @@ carried by the canonical reference manifest. Application archive identities
 are recorded independently because they are not a `RuntimeIdentity` field.
 
 The transcript must be JSON-lines tracing from one initial successful DREAM
-load population. Each module appears exactly once at the `module resolved`,
-`module prepared`, and `module generation published` boundaries, all three
-populations match, and publication is `loaded`. The archive entry's size and
-parsed module atom must match that observation. The inventory re-parses and
-lowers those exact bytes with the real linked BIF table and invokes the
-compiler's value-only `project_static_module_aot` seam.
+load population through the explicit `AOT multi-VM ready boundary` marker.
+The harness runs that diagnostic subject only through `ready` and rejects a
+missing, duplicate, mismatched, or non-terminal marker. It therefore cannot
+silently include a later application call. Each module appears exactly once
+at the `module resolved`, `module prepared`, and `module generation published`
+boundaries, all three populations match, and publication is `loaded`. The
+archive entry's size and parsed module atom must match that observation. The
+inventory re-parses and lowers those exact bytes with the real linked BIF
+table and invokes the compiler's value-only `project_static_module_aot` seam.
 
 The resulting schema-v1 packet records:
 
@@ -124,8 +127,9 @@ symlink escapes.
 
 One subject process starts the selected number of VMs sequentially and retains
 all of them until the terminal boundary. Every VM explicitly uses one online
-scheduler and therefore owns a dedicated scheduler OS thread and a distinct
-thread-local JIT hook. Calls visit VMs in round-robin order.
+scheduler. The JIT hook is scheduler-thread local and lazy, but this harness
+does not yet observe hook construction or identity. Calls visit VMs in
+round-robin order.
 Repeated wall and resource samples rotate execution mode, runtime profile,
 bundle strategy, process topology, and VM population order so the interpreter
 and any one population do not permanently occupy the same measurement
@@ -168,9 +172,13 @@ Every run records these cumulative boundaries:
 - `warm_call`: one `mf(20)` call has returned `6765` on every VM.
 
 The subject flushes its JSON record and exits without dropping the VMs. This
-keeps VM teardown out of cumulative phase subtraction. A held diagnostic run
-waits after the final JSON record so the parent can sample Linux procfs, then
-uses the same exit boundary.
+keeps VM teardown out of cumulative phase subtraction. A held run waits after
+the final JSON record so the parent can sample Linux procfs, then uses the same
+exit boundary. Warm-call resource rows retain that existing terminal boundary.
+Loader diagnostics use a separate held `ready` execution. Its report, ready
+counter snapshot, resources, PID, and validated terminal marker stay beside
+the transcript in `loader_runs`, so the loader population and boundary facts
+come from one execution.
 
 ## Counter contract
 
@@ -216,12 +224,15 @@ The JSON report retains:
   shared/private clean and dirty memory at the held warm boundary, with raw
   samples and robust summaries; and
 - aggregated code-loader resolve, archive read, parse, lower, prepare, and
-  publish diagnostics.
+  publish diagnostics through the explicit ready marker, paired with the same
+  execution's subject report, ready counters, and process resources.
 
 Module populations and their digests must match across execution modes for
 every runtime, bundle, and VM-count scenario. This is a hard gate, not an
 observational comparison. OTP JIT counters remain observational and do not
-tier-certify `rec_mutual`.
+tier-certify a particular function. The same-run join does not supply JIT-hook
+identity, per-hook catalog reconciliation, generation binding, dispatch-slot,
+or typed runtime-fallback observations.
 
 The perf parser rejects event runtime below 99 percent. Instruction counts
 remain useful physical-work evidence under light host activity. Wall, cycle,
