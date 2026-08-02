@@ -59,6 +59,13 @@ Rust-to-BEAM evals and typed imports now dispatch registered native BIFs with
 ordinary BEAM precedence. Built-ins can be direct targets even when the loaded
 OTP module contains a `nif_error` stub for the same function.
 
+ETS default-backed counter and element updates now validate and publish in one
+keyed transaction, so a rejected `update_counter/4` or `update_element/4`
+leaves no default row and concurrent first updates cannot overwrite each
+other. `ets:new/2` now requires an atom name for anonymous tables too, and its
+two-element `{heir, Pid}` option matches OTP's silent ownership transfer while
+the explicit three-element form remains message-bearing.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

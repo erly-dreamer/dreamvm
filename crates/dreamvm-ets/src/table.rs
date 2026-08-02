@@ -343,17 +343,18 @@ pub enum HeirConfig {
     None,
     /// A specific process should receive the table on owner exit.
     ///
-    /// OTP: `{heir, Pid, HeirData}`. The heir receives
+    /// OTP: `{heir, Pid}` or `{heir, Pid, HeirData}`. The two-element form
+    /// transfers ownership silently; the three-element form also sends
     /// `{'ETS-TRANSFER', TableId, FromPid, HeirData}`.
     Pid {
         /// The PID of the heir process.
         pid: Pid,
-        /// The data term passed to the heir in the transfer message. A [`Stored`]
-        /// so it is guaranteed off-heap: the heir config is retained in the table
-        /// independent of the setting process's garbage collection and read into the
-        /// `{'ETS-TRANSFER', ...}` message on owner exit. The `Stored` type makes
-        /// the off-heap detach unskippable at compile time.
-        data: Stored,
+        /// The data term passed in the transfer message, or `None` for OTP's
+        /// two-element shorthand (`THE_NON_VALUE` in ERTS), which transfers
+        /// ownership without sending a message. A present value is [`Stored`]
+        /// so the retained heir config is independent of the setting process's
+        /// garbage collection.
+        data: Option<Stored>,
     },
 }
 
@@ -2880,18 +2881,7 @@ impl Table {
         }
         let keypos = self.options.keypos; // 1-based
 
-        // Validate positions before acquiring the write lock: all positions
-        // must be >= 1, != keypos, and within tuple arity.
-        // OTP `do_update_element`: `position == keypos` -> `keypos`,
-        // out-of-range -> `position`.
-        for (pos, _) in updates {
-            if *pos == keypos {
-                return Err(EtsError::KeyPos);
-            }
-            if *pos == 0 {
-                return Err(EtsError::BadPosition);
-            }
-        }
+        validate_update_element_positions(updates, keypos)?;
 
         // Look up the key's entries under the keyed write lock (one shard for
         // ShardedHash), then validate arity and apply. The shared tail lives in
@@ -2903,6 +2893,56 @@ impl Table {
             self.storage
                 .with_keyed_btree_write(key, |map| apply_update_element(map.get_mut(key), updates))
         }
+    }
+
+    /// Apply `ets:update_element/4` under one keyed write lock.
+    ///
+    /// The default is validated and updated before the lock is acquired. If
+    /// the key is still absent under the lock, the already-final object is
+    /// inserted in one step; no observer can see the intermediate default and
+    /// no validation failure can leave it behind. If a concurrent writer won
+    /// the key race, the updates apply to that live row instead.
+    pub(crate) fn update_element_with_default(
+        &self,
+        key: &Term,
+        updates: &[(usize, Term)],
+        default: Term,
+    ) -> Result<bool, EtsError> {
+        if self.options.table_type.is_bag() {
+            return Err(EtsError::BadArg);
+        }
+        let keypos = self.options.keypos;
+        validate_update_element_positions(updates, keypos)?;
+
+        let mut prepared = self.prepare_insert(default)?;
+        let mut default_entries = vec![prepared.stored];
+        let applied = apply_update_element(Some(&mut default_entries), updates)?;
+        debug_assert!(applied, "prepared default must contain one row");
+        prepared.stored = default_entries.pop().expect("prepared default row");
+
+        let route_key = key.clone();
+        let table_type = self.options.table_type;
+        let (added, result) = if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(&route_key, |map| {
+                if hash_has_live_key(map, &route_key) {
+                    (0, apply_update_element(map.get_mut(&route_key), updates))
+                } else {
+                    let added = insert_hash_object(map, table_type, prepared);
+                    (added, Ok(true))
+                }
+            })
+        } else {
+            self.storage.with_keyed_btree_write(&route_key, |map| {
+                if map.contains_key(&route_key) {
+                    (0, apply_update_element(map.get_mut(&route_key), updates))
+                } else {
+                    let added = insert_btree_object(map, prepared);
+                    (added, Ok(true))
+                }
+            })
+        };
+        self.record_inserted(added);
+        result
     }
 
     // -----------------------------------------------------------------------
@@ -2957,6 +2997,57 @@ impl Table {
                 apply_update_counter(map.get_mut(key), ops, keypos)
             })
         }
+    }
+
+    /// Apply `ets:update_counter/4` under one keyed write lock.
+    ///
+    /// The default is fully validated and incremented before insertion. The
+    /// lock then chooses between updating a concurrently-present row and
+    /// inserting the already-final default, preserving OTP's all-or-nothing
+    /// failure and single-operation visibility guarantees.
+    pub(crate) fn update_counter_with_default(
+        &self,
+        key: &Term,
+        ops: &[CounterOp],
+        default: Term,
+    ) -> Result<Vec<Term>, EtsError> {
+        if self.options.table_type.is_bag() {
+            return Err(EtsError::WrongTableType);
+        }
+        let keypos = self.options.keypos;
+        let mut prepared = self.prepare_insert(default)?;
+        let mut default_entries = vec![prepared.stored];
+        let default_results = apply_update_counter(Some(&mut default_entries), ops, keypos)?
+            .expect("prepared default must contain one row");
+        prepared.stored = default_entries.pop().expect("prepared default row");
+
+        let route_key = key.clone();
+        let table_type = self.options.table_type;
+        let (added, result) = if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(&route_key, |map| {
+                if hash_has_live_key(map, &route_key) {
+                    let result = apply_update_counter(map.get_mut(&route_key), ops, keypos)
+                        .map(|values| values.expect("live key must contain one row"));
+                    (0, result)
+                } else {
+                    let added = insert_hash_object(map, table_type, prepared);
+                    (added, Ok(default_results))
+                }
+            })
+        } else {
+            self.storage.with_keyed_btree_write(&route_key, |map| {
+                if map.contains_key(&route_key) {
+                    let result = apply_update_counter(map.get_mut(&route_key), ops, keypos)
+                        .map(|values| values.expect("live key must contain one row"));
+                    (0, result)
+                } else {
+                    let added = insert_btree_object(map, prepared);
+                    (added, Ok(default_results))
+                }
+            })
+        };
+        self.record_inserted(added);
+        result
     }
 
     // -----------------------------------------------------------------------
@@ -3516,6 +3607,21 @@ fn replace_entries(
 
 /// `update_element` shared tail: arity-check every position then apply in
 /// place. `obj` is the single set/ordered_set object for the key.
+fn validate_update_element_positions(
+    updates: &[(usize, Term)],
+    keypos: usize,
+) -> Result<(), EtsError> {
+    for (pos, _) in updates {
+        if *pos == keypos {
+            return Err(EtsError::KeyPos);
+        }
+        if *pos == 0 {
+            return Err(EtsError::BadPosition);
+        }
+    }
+    Ok(())
+}
+
 fn apply_update_element(
     entries: Option<&mut Vec<Stored>>,
     updates: &[(usize, Term)],

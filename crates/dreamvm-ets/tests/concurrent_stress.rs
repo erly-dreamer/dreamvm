@@ -452,6 +452,126 @@ fn stress_update_counter_atomic() {
     );
 }
 
+#[test]
+fn concurrent_update_counter_defaults_create_one_row_without_lost_updates() {
+    const WRITERS: u32 = 24;
+
+    for table_type in [TableType::Set, TableType::OrderedSet] {
+        for read_concurrency in [false, true] {
+            let owner = make_pid(0);
+            let mut registry = new_registry();
+            let id = registry
+                .new_table(
+                    atom_term("default_counter_race"),
+                    TableOptions {
+                        table_type,
+                        access: dreamvm_ets::AccessMode::Public,
+                        read_concurrency,
+                        ..TableOptions::default()
+                    },
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let registry = Arc::new(registry);
+            let start = Arc::new(Barrier::new(WRITERS as usize));
+
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let registry = Arc::clone(&registry);
+                    let start = Arc::clone(&start);
+                    let tid = OffHeapTerm::detach(&tid);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        registry
+                            .update_counter(
+                                &tid,
+                                &make_pid(writer + 1),
+                                int(1),
+                                &tuple2(int(2), int(1)),
+                                Some(tuple2(int(1), int(0))),
+                            )
+                            .expect("default counter update");
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().expect("default counter writer panicked");
+            }
+
+            assert_eq!(
+                registry
+                    .lookup_element(&tid, &owner, int(1), 2)
+                    .expect("one shared counter row"),
+                int(WRITERS as i64),
+                "{table_type:?}, read_concurrency={read_concurrency}: every default-backed update must land"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_update_element_defaults_merge_on_one_row() {
+    for table_type in [TableType::Set, TableType::OrderedSet] {
+        for read_concurrency in [false, true] {
+            let owner = make_pid(0);
+            let mut registry = new_registry();
+            let id = registry
+                .new_table(
+                    atom_term("default_element_race"),
+                    TableOptions {
+                        table_type,
+                        access: dreamvm_ets::AccessMode::Public,
+                        read_concurrency,
+                        ..TableOptions::default()
+                    },
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let registry = Arc::new(registry);
+            let start = Arc::new(Barrier::new(2));
+
+            let handles: Vec<_> = [(2, 10), (3, 20)]
+                .into_iter()
+                .enumerate()
+                .map(|(writer, (position, value))| {
+                    let registry = Arc::clone(&registry);
+                    let start = Arc::clone(&start);
+                    let tid = OffHeapTerm::detach(&tid);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        registry
+                            .update_element_default(
+                                &tid,
+                                &make_pid(writer as u32 + 1),
+                                int(1),
+                                &tuple2(int(position), int(value)),
+                                Term::tuple(vec![int(1), int(0), int(0)]),
+                            )
+                            .expect("default element update");
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().expect("default element writer panicked");
+            }
+
+            let rows = dreamvm_ets::term_to_list(
+                &registry.lookup(&tid, &owner, int(1)).expect("shared row"),
+            )
+            .expect("lookup list");
+            assert_eq!(
+                rows,
+                vec![Term::tuple(vec![int(1), int(10), int(20)])],
+                "{table_type:?}, read_concurrency={read_concurrency}: both first updates must land"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // C.5 stress test 4: concurrent writers on `ordered_set`
 //

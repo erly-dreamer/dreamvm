@@ -200,6 +200,13 @@ under the same locks before writing. A sharded table acquires every shard
 touched by the batch in index order; ordinary keyed operations still touch
 only their routed shard.
 
+The default-object forms `update_counter/4` and `update_element/4` validate the
+complete operation against the keyed default before changing storage. An
+invalid operation therefore leaves no row behind. A successful missing-key
+update prepares the final row first and publishes it under the same keyed write
+lock that checks for a concurrently-created row, so callers never observe the
+unmodified default and concurrent updates do not overwrite one another.
+
 `ets:take/2` removes and returns every object for a key as one atomic table
 operation. Two processes that concurrently take the same key cannot both
 receive its objects: one receives the complete stored row and the other
@@ -248,7 +255,9 @@ Every table has one owner. When the owner exits, the scheduler calls
 `EtsOwnerExitHook`:
 
 - a table with a live configured heir transfers to the heir and emits the
-  `ETS-TRANSFER` message; or
+  `ETS-TRANSFER` message when configured with `{heir, Pid, Data}`;
+- the `{heir, Pid}` shorthand transfers ownership silently, matching OTP's
+  internal no-value sentinel rather than inventing default transfer data; or
 - the table is removed.
 
 `give_away` performs the same ownership transfer explicitly. Access checks use

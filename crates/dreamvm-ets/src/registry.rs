@@ -308,6 +308,12 @@ impl EtsRegistry {
         opts: TableOptions,
         owner: DreamPid,
     ) -> Result<TableId, EtsError> {
+        // OTP requires an atom creation name even for anonymous tables. The
+        // value remains metadata when `named_table` is absent, but its type is
+        // validated unconditionally by `ets_new_2` before table allocation.
+        if atom_name_str(&name).is_none() {
+            return Err(EtsError::BadArg);
+        }
         if owner.local_parts(&self.identity_domain).is_none()
             || matches!(
                 &opts.heir,
@@ -645,12 +651,14 @@ impl EtsRegistry {
                         let arc = self.tables.get(&id).unwrap();
                         *arc.owner.write().unwrap() = heir_pid.clone();
                     }
-                    // Build the ETS-TRANSFER message:
-                    // {'ETS-TRANSFER', Tid, FromPid, HeirData}. The tid is the
-                    // reference form (N5) the table was minted with.
-                    let tid_term = self.tid_term_for(id).unwrap_or_else(|| id.to_term());
-                    let msg = ets_transfer_msg(tid_term, owner.clone(), data.as_term().clone());
-                    transfers.push((heir_pid, msg));
+                    // OTP's `{heir,Pid}` shorthand stores THE_NON_VALUE and
+                    // transfers ownership silently. Only the explicit
+                    // `{heir,Pid,Data}` form sends `ETS-TRANSFER`.
+                    if let Some(data) = data {
+                        let tid_term = self.tid_term_for(id).unwrap_or_else(|| id.to_term());
+                        let msg = ets_transfer_msg(tid_term, owner.clone(), data.as_term().clone());
+                        transfers.push((heir_pid, msg));
+                    }
                 }
             }
         }
@@ -1913,9 +1921,9 @@ impl EtsRegistry {
     }
 
     /// `ets:update_element/4` -- like `/3`, but when the key is absent the
-    /// `default` tuple is inserted first (its key-element overridden by the
-    /// lookup `key`, exactly as `update_counter/4` does) and the update then
-    /// applies to it, always returning atom `true`.
+    /// `default` tuple is validated and updated with its key element overridden
+    /// by the lookup `key`, then the final row is inserted atomically, always
+    /// returning atom `true`.
     ///
     /// Raises `error:badarg` if the table is a `bag`/`duplicate_bag`, any
     /// position is out of range or equals the key position, the default is not
@@ -1948,13 +1956,9 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
-        if !t.member(&key) {
-            let keyed_default = default_with_key(&default, key.clone(), t.options.keypos)?;
-            t.insert_one(keyed_default)?;
-        }
-        // The key now exists, so update_element returns `true` (or raises a
-        // position badarg, matching OTP's validation against the inserted row).
-        match t.update_element(&key, &updates)? {
+        // OTP validates the default tuple even when the key is already present.
+        let keyed_default = default_with_key(&default, key.clone(), t.options.keypos)?;
+        match t.update_element_with_default(&key, &updates, keyed_default)? {
             true => Ok(atom_term("true")),
             false => Ok(atom_term("false")),
         }
@@ -2015,8 +2019,8 @@ impl EtsRegistry {
         t.check_write(caller)?;
         let keypos = t.options.keypos;
 
-        // If a default is supplied and the key is missing, insert the default
-        // before attempting the update.  OTP does this for the /4 form.
+        // OTP validates a supplied default before entering the update path,
+        // even when the key is already present.
         // Source: ets_update_counter_4 -> do_update_counter ->
         // db_lookup_dbterm_hash (erl_db_hash.c): when the key is absent the
         // default object is inserted with `htop[keypos] = key`, i.e. OTP
@@ -2025,15 +2029,15 @@ impl EtsRegistry {
         // tuple is shorter than keypos (cannot hold the key) it is badarg.
         // Verified against OTP 29.0.1:
         //   ets:update_counter(T, k, {2,1}, {other,0}) -> 1, tab=[{k,1}]
-        if let Some(default) = &default_obj
-            && !t.member(&key)
-        {
-            let keyed_default = default_with_key(default, key.clone(), t.options.keypos)?;
-            t.insert_one(keyed_default)?;
-        }
-
+        let keyed_default = default_obj
+            .as_ref()
+            .map(|default| default_with_key(default, key.clone(), t.options.keypos))
+            .transpose()?;
         let (ops, returns_list) = parse_counter_ops(upop, keypos)?;
-        let result = t.update_counter(&key, &ops)?;
+        let result = match keyed_default {
+            Some(default) => Some(t.update_counter_with_default(&key, &ops, default)?),
+            None => t.update_counter(&key, &ops)?,
+        };
 
         match result {
             // OTP: key not found -> badarg with cause `badkey`
@@ -2503,7 +2507,7 @@ impl EtsRegistry {
     ///
     /// Supported options:
     /// - `{heir, none}` -- clear the heir.
-    /// - `{heir, Pid}` -- set heir (OTP 2-tuple form; `heir_data = undefined`).
+    /// - `{heir, Pid}` -- set an heir that receives ownership silently.
     /// - `{heir, Pid, HeirData}` -- set heir with data.
     /// - `{protection, public | protected | private}` -- change access mode.
     ///
@@ -2567,7 +2571,7 @@ impl EtsRegistry {
         #[derive(Clone)]
         enum SetOpt {
             HeirNone,
-            HeirPid { pid: DreamPid, data: Stored },
+            HeirPid { pid: DreamPid, data: Option<Stored> },
             Protection(AccessMode),
         }
 
@@ -2584,17 +2588,15 @@ impl EtsRegistry {
                                     changes.push(SetOpt::HeirNone);
                                 }
                                 ReprView::Pid(_) => {
-                                    // {heir, Pid} form: heir_data defaults to
-                                    // `undefined` per OTP (erl_db.c line 3178:
-                                    // `heir_data = THE_NON_VALUE` => set_heir uses
-                                    // undefined when heir_data is THE_NON_VALUE).
+                                    // {heir, Pid}: ERTS stores THE_NON_VALUE,
+                                    // transferring ownership silently on exit.
                                     if let ReprView::Pid(p) = elems[1].view() {
                                         if p.local_parts(&self.identity_domain).is_none() {
                                             return Err(EtsError::BadArg);
                                         }
                                         changes.push(SetOpt::HeirPid {
                                             pid: p.clone(),
-                                            data: Stored::detach(&atom_term("undefined")),
+                                            data: None,
                                         });
                                     }
                                 }
@@ -2630,7 +2632,7 @@ impl EtsRegistry {
                             let data = Stored::detach(&elems[2]);
                             changes.push(SetOpt::HeirPid {
                                 pid: p.clone(),
-                                data,
+                                data: Some(data),
                             });
                         } else {
                             return Err(EtsError::BadArg);
@@ -3656,16 +3658,20 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         opts.decentralized_counters = parse_bool_opt(&elems[1])?;
                     }
                     "heir" => {
-                        // {heir, none} handled when elems.len() == 2.
-                        // {heir, Pid, Data} is len==3 tuple, handled below.
-                        if let ReprView::Atom(a) = elems[1].view() {
-                            if a.atom().as_str() == "none" {
+                        match elems[1].view() {
+                            ReprView::Atom(a) if a.atom().as_str() == "none" => {
                                 opts.heir = HeirConfig::None;
-                            } else {
-                                return Err(EtsError::BadArg);
                             }
-                        } else {
-                            return Err(EtsError::BadArg);
+                            ReprView::Pid(p) => {
+                                // OTP's two-element shorthand stores
+                                // THE_NON_VALUE: ownership transfers to the
+                                // heir, but no ETS-TRANSFER message is sent.
+                                opts.heir = HeirConfig::Pid {
+                                    pid: p.clone(),
+                                    data: None,
+                                };
+                            }
+                            _ => return Err(EtsError::BadArg),
                         }
                     }
                     _ => return Err(EtsError::BadArg),
@@ -3686,7 +3692,7 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         let data = Stored::detach(&elems[2]);
                         opts.heir = HeirConfig::Pid {
                             pid: p.clone(),
-                            data,
+                            data: Some(data),
                         };
                     } else {
                         return Err(EtsError::BadArg);
@@ -3907,6 +3913,25 @@ mod tests {
     }
 
     #[test]
+    fn new_table_rejects_non_atom_name_even_when_unnamed() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        assert_eq!(
+            reg.new_table(
+                tuple(vec![atom("not"), atom("an_atom")]),
+                default_opts(),
+                owner
+            ),
+            Err(EtsError::BadArg)
+        );
+        assert_eq!(
+            reg.table_count(),
+            0,
+            "failed creation must allocate no table"
+        );
+    }
+
+    #[test]
     fn equal_looking_external_tid_cannot_resolve_local_table() {
         let (mut reg, owner) = authority_registry(1);
         let id = reg.new_table(atom("t"), default_opts(), owner).unwrap();
@@ -3947,7 +3972,7 @@ mod tests {
         let mut opts = default_opts();
         opts.heir = HeirConfig::Pid {
             pid: DreamPid::external(local_heir.to_erly()),
-            data: Stored::detach(&atom("gift")),
+            data: Some(Stored::detach(&atom("gift"))),
         };
 
         assert_eq!(reg.new_table(atom("t"), opts, owner), Err(EtsError::BadArg));
@@ -5294,7 +5319,7 @@ mod tests {
         let mut opts = default_opts();
         opts.heir = HeirConfig::Pid {
             pid: reg.local_pid(&heir_pid).unwrap(),
-            data: Stored::detach(&atom("my_data")),
+            data: Some(Stored::detach(&atom("my_data"))),
         };
         let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
         reg.safe_fixtable(&id.to_term(), &owner, &atom("true"))
@@ -5324,6 +5349,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn handle_owner_exit_two_element_heir_transfers_silently() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let heir_pid = make_pid(2);
+        let mut opts = default_opts();
+        opts.heir = HeirConfig::Pid {
+            pid: reg.local_pid(&heir_pid).unwrap(),
+            data: None,
+        };
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+
+        assert!(
+            reg.handle_owner_exit(&owner).is_empty(),
+            "OTP's two-element heir form sends no ETS-TRANSFER message"
+        );
+        assert_eq!(
+            *reg.get_by_id(id).unwrap().owner.read().unwrap(),
+            heir_pid,
+            "the table still transfers to the configured heir"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // option parsing
     // -----------------------------------------------------------------------
@@ -5342,6 +5390,17 @@ mod tests {
         let opts_term = list_term(vec![kp]);
         let opts = parse_table_options(&opts_term).unwrap();
         assert_eq!(opts.keypos, 2);
+    }
+
+    #[test]
+    fn parse_table_options_two_element_heir_has_no_transfer_data() {
+        let heir = make_pid(2);
+        let opt = tuple(vec![atom("heir"), Term::pid(heir.clone())]);
+        let opts = parse_table_options(&list_term(vec![opt])).unwrap();
+        assert!(matches!(
+            opts.heir,
+            HeirConfig::Pid { pid, data: None } if pid == heir
+        ));
     }
 
     #[test]
@@ -5514,6 +5573,36 @@ mod tests {
         let pv = tuple(vec![int(2), int(99)]);
         let result = reg.update_element(&tid, &owner, int(1), &pv);
         assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    #[test]
+    fn update_element_default_validation_failure_inserts_nothing() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let updates = list_term(vec![
+            tuple(vec![int(2), atom("valid")]),
+            tuple(vec![int(4), atom("out_of_range")]),
+        ]);
+
+        assert_eq!(
+            reg.update_element_default(
+                &tid,
+                &owner,
+                atom("k"),
+                &updates,
+                tuple(vec![atom("k"), int(0), int(0)]),
+            ),
+            Err(EtsError::BadPosition)
+        );
+        assert!(
+            term_to_list(&reg.tab2list(&tid, &owner).unwrap())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -5742,6 +5831,36 @@ mod tests {
         assert_eq!(
             term_to_list(&stored).unwrap(),
             vec![tuple(vec![atom("k"), int(10)])]
+        );
+    }
+
+    #[test]
+    fn update_counter_default_validation_failure_inserts_nothing() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let ops = list_term(vec![
+            tuple(vec![int(2), int(1)]),
+            tuple(vec![int(3), int(1)]),
+        ]);
+
+        assert_eq!(
+            reg.update_counter(
+                &tid,
+                &owner,
+                atom("k"),
+                &ops,
+                Some(tuple(vec![atom("k"), int(0)])),
+            ),
+            Err(EtsError::BadPosition)
+        );
+        assert!(
+            term_to_list(&reg.tab2list(&tid, &owner).unwrap())
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -7082,6 +7201,21 @@ mod tests {
             matches!(info.view(), ReprView::Atom(a) if a.atom().as_str() == "private"),
             "protection must be private after setopts, got {info:?}"
         );
+    }
+
+    #[test]
+    fn setopts_two_element_heir_transfers_silently() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let heir = make_pid(2);
+        let id = reg
+            .new_table(atom("so_heir"), default_opts(), owner.clone())
+            .unwrap();
+        let opt = tuple(vec![atom("heir"), Term::pid(heir.clone())]);
+        reg.setopts(&id.to_term(), &owner, &opt).unwrap();
+
+        assert!(reg.handle_owner_exit(&owner).is_empty());
+        assert_eq!(*reg.get_by_id(id).unwrap().owner.read().unwrap(), heir);
     }
 
     /// `setopts/2` by a non-owner returns `AccessDenied`.

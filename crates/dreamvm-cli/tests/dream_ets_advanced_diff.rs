@@ -16,10 +16,14 @@
 //!
 //! - `update_counter/3,4`: threshold/`SetValue` wrap+clamp (positive and
 //!   negative increment), the `/4` default-object form (key absent -> insert
-//!   default with key overridden, then update), list-of-ops, and badarg shapes.
+//!   default with key overridden, then update), failure atomicity, list-of-ops,
+//!   and badarg shapes.
 //!   The `/4` default form is the regression lock for the missing-NIF gap.
 //! - `update_element/3,4`: single + list updates, the `/4` default-object form
-//!   (regression lock for the missing-NIF gap), keypos/out-of-range badarg.
+//!   (regression lock for the missing-NIF gap), failure atomicity, and
+//!   keypos/out-of-range badarg.
+//! - `new/2`: atom-only names and the `{heir, Pid}` shorthand's silent
+//!   ownership transfer.
 //! - `select_replace/2`: atomic CAS via match-spec, key-change badarg,
 //!   `ordered_set` + `bag` behaviour.
 //! - `select/3` + `match/3` + `match_object/3` continuation drain (paged to
@@ -78,6 +82,7 @@ const DRIVER: &str = r#"#!/usr/bin/env escript
 -include_lib("stdlib/include/ms_transform.hrl").
 
 main(_) ->
+    table_creation(),
     update_counter(),
     update_element(),
     select_replace(),
@@ -96,6 +101,42 @@ main(_) ->
 p(Tag, F) ->
     R = try F() catch _:E -> {error, E} end,
     io:format("~s|~0p~n", [Tag, R]).
+
+failure_and_contents(F, T) ->
+    R = try F() catch error:badarg -> badarg end,
+    {R, ets:tab2list(T)}.
+
+%% ---- new/2 validation + heir shorthand ----
+table_creation() ->
+    p("new_non_atom_name_badarg", fun() ->
+        ets:new({not_an_atom, value}, [])
+    end),
+    p("new_heir2_default_data", fun() ->
+        Parent = self(),
+        Owner = spawn(fun() ->
+            T = ets:new(t, [public, {heir, Parent}]),
+            Parent ! {table_ready, T},
+            receive stop -> ok end
+        end),
+        receive
+            {table_ready, T} ->
+                Monitor = monitor(process, Owner),
+                Owner ! stop,
+                receive
+                    {'DOWN', Monitor, process, Owner, normal} -> ok
+                after 3000 -> owner_exit_timeout
+                end,
+                receive
+                    {'ETS-TRANSFER', T, Owner, Data} -> {unexpected_message, Data}
+                after 0 ->
+                    {silent_transfer,
+                     ets:info(T, owner) =:= Parent,
+                     ets:info(T, heir) =:= Parent}
+                end
+        after 3000 ->
+            create_timeout
+        end
+    end).
 
 %% ---- update_counter/3,4 ----
 update_counter() ->
@@ -122,6 +163,28 @@ update_counter() ->
     p("uc_default_present", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {k, 7}),
         ets:update_counter(T, k, {2, 1}, {k, 0})        %% present -> default ignored
+    end),
+    p("uc_default_invalid_shape_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(fun() -> ets:update_counter(T, k, bad, {k, 0}) end, T)
+    end),
+    p("uc_default_invalid_position_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(fun() -> ets:update_counter(T, k, {3, 1}, {k, 0}) end, T)
+    end),
+    p("uc_default_invalid_field_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(fun() -> ets:update_counter(T, k, {2, 1}, {k, not_integer}) end, T)
+    end),
+    p("uc_default_invalid_list_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(
+            fun() -> ets:update_counter(T, k, [{2, 1}, {3, 1}], {k, 0}) end,
+            T)
+    end),
+    p("uc_present_invalid_default_atomic", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 7}),
+        failure_and_contents(fun() -> ets:update_counter(T, k, {2, 1}, bad) end, T)
     end),
     p("uc_list_ops", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {k, 1, 2, 3}),
@@ -160,6 +223,24 @@ update_element() ->
         T = ets:new(t, [set]), ets:insert(T, {p, 1, 2, 3}),
         R = ets:update_element(T, p, {2, 9}, {p, 0, 0, 0}),
         {R, ets:lookup(T, p)}
+    end),
+    p("ue_default4_invalid_position_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(fun() -> ets:update_element(T, q, {3, a}, {q, 1}) end, T)
+    end),
+    p("ue_default4_keypos_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(fun() -> ets:update_element(T, q, {1, a}, {q, 1}) end, T)
+    end),
+    p("ue_default4_invalid_list_atomic", fun() ->
+        T = ets:new(t, [set]),
+        failure_and_contents(
+            fun() -> ets:update_element(T, q, [{2, a}, {4, b}], {q, 1, 2}) end,
+            T)
+    end),
+    p("ue_present_invalid_default_atomic", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {q, 7}),
+        failure_and_contents(fun() -> ets:update_element(T, q, {2, a}, bad) end, T)
     end),
     p("ue_default4_posrange_badarg", fun() ->
         T = ets:new(t, [set]),
@@ -460,10 +541,11 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// rather than silently re-pinning.
 ///
 /// This is the regression lock for the `update_counter/4` and `update_element/4`
-/// default-object NIF forms (previously `{error,undef}` -- absent from the BIF
-/// table), and for the match-spec body validation fix (a non-list body such as
-/// `not_a_list` / `5` must raise `badarg`, not silently succeed as a bare
-/// expression). It also pins `select_replace/2` atomicity, `update_counter`
+/// default-object NIF forms, including the rule that validation failure leaves
+/// no default row behind. It also pins `ets:new/2`'s atom-only name and
+/// two-element heir option, and the match-spec body validation fix (a non-list
+/// body such as `not_a_list` / `5` must raise `badarg`, not silently succeed as
+/// a bare expression). It also pins `select_replace/2` atomicity, `update_counter`
 /// threshold wrap/clamp, `ordered_set` mixed-type iteration order, the chunked
 /// `select/3` + `match/3` + `match_object/3` continuation drain, `fun2ms`
 /// match-spec compilation through `select/2`, `ets:info/2` bad-key badarg
