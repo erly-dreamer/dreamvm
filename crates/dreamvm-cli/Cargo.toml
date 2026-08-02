@@ -61,11 +61,6 @@ dreamvm-term = { path = "../dreamvm-term" }
 # transitively via sched; the CLI never names them directly.)
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-process = { path = "../dreamvm-process" }
-# The stopped runtime packet takes caller-thread GC and socket-construction
-# snapshots. These direct edges exist only when the maintainer observer is on;
-# ordinary CLI builds continue to reach both domains transitively.
-dreamvm-gc = { path = "../dreamvm-gc", optional = true }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 # Chain A: the native `file_server_2` host (ADR 0015 C3). The daemon installs a
@@ -197,10 +192,6 @@ unsafe-jit = [
 # matched performance runs.
 # The output path is intentionally limited to the non-distributed daemon.
 test-observability = [
-    "dep:dreamvm-bif-inet",
-    "dep:dreamvm-gc",
-    "dreamvm-bif-inet/test-observability",
-    "dreamvm-gc/test-observability",
     "dreamvm-sched/test-observability",
 ]
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app

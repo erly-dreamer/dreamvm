@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use dreamvm_bif_inet::{SocketListConstructionCounts, take_socket_list_construction_counts};
-use dreamvm_gc::{GcObservationSnapshot, take_gc_observation};
 use dreamvm_process::message_observation::{MailboxTargetState, MessageSnapshot};
 use dreamvm_sched::Scheduler;
 use dreamvm_sched::fast_resume_observation::{FastResumeDeclineReason, FastResumeSnapshot};
+use dreamvm_sched::runtime_observation::{
+    GcObservationSnapshot, SocketListConstructionCounts, take_gc_observation,
+    take_socket_list_construction_counts,
+};
 use dreamvm_sched::work_observation::SchedulerWorkSnapshot;
 use serde::Serialize;
 

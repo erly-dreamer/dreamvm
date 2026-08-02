@@ -124,6 +124,19 @@ pub use spawn_child::{
     SpawnChildResult,
 };
 
+/// Scheduler-thread observer types used by the stopped runtime packet.
+///
+/// The scheduler already owns both dependency edges. Re-exporting this narrow
+/// feature-gated surface keeps assembled hosts from changing the CLI package's
+/// locked dependency graph merely to read thread-local counters at shutdown.
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+pub mod runtime_observation {
+    pub use dreamvm_bif_inet::{
+        SocketListConstructionCounts, take_socket_list_construction_counts,
+    };
+    pub use dreamvm_gc::{GcObservationSnapshot, take_gc_observation};
+}
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

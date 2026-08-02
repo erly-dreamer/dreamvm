@@ -441,6 +441,8 @@ payload = json.loads(path.read_text(encoding="utf-8"))
 fast_resume = payload.get("fast_resume")
 scheduler_work = payload.get("scheduler_work")
 message_path = payload.get("message_path")
+garbage_collection = payload.get("garbage_collection")
+socket_list_construction = payload.get("socket_list_construction")
 schedulers = payload.get("schedulers")
 reasons = fast_resume.get("decline_reasons") if isinstance(fast_resume, dict) else None
 expected_reasons = {
@@ -520,6 +522,28 @@ expected_states = {
     "exiting",
     "exited",
 }
+expected_gc = {
+    "minor_requests",
+    "major_requests",
+    "hibernate_requests",
+    "minor_escalations",
+    "minor_passes",
+    "major_full_sweep_passes",
+    "root_slots_presented",
+    "young_kept_words",
+    "young_dropped_words",
+    "old_kept_words",
+    "old_dropped_words",
+    "minor_promoted_words",
+    "major_evacuated_words",
+}
+expected_socket = {
+    "bytes_to_charlist_invocations",
+    "bytes_to_charlist_input_bytes",
+    "list_cells_constructed",
+    "binary_payload_list_prefix_branches",
+    "binary_payload_proper_list_branches",
+}
 states = (
     message_path.get("mailbox_target_states")
     if isinstance(message_path, dict)
@@ -533,7 +557,7 @@ fast_totals = (
 def nonnegative_ints(values):
     return all(type(value) is int and value >= 0 for value in values)
 
-def valid_observation(fast, work, message):
+def valid_observation(fast, work, message, gc, socket):
     local_reasons = fast.get("decline_reasons") if isinstance(fast, dict) else None
     local_states = (
         message.get("mailbox_target_states")
@@ -549,6 +573,10 @@ def valid_observation(fast, work, message):
         and set(message) == expected_message
         and isinstance(local_states, dict)
         and set(local_states) == expected_states
+        and isinstance(gc, dict)
+        and set(gc) == expected_gc
+        and isinstance(socket, dict)
+        and set(socket) == expected_socket
         and nonnegative_ints(
             fast.get(name) for name in ("attempts", "accepts", "declines")
         )
@@ -559,6 +587,8 @@ def valid_observation(fast, work, message):
             if name != "mailbox_target_states"
         )
         and nonnegative_ints(local_states.values())
+        and nonnegative_ints(gc.values())
+        and nonnegative_ints(socket.values())
         and fast.get("declines") == sum(local_reasons.values())
         and fast.get("attempts")
         == fast.get("accepts", -1) + fast.get("declines", -1)
@@ -572,24 +602,50 @@ def valid_observation(fast, work, message):
            + message.get("transfer_handoffs", -1)
            + message.get("dead_target_drops", -1)
         and message.get("mailbox_enqueues") == sum(local_states.values())
+        and gc.get("minor_requests")
+        == gc.get("minor_passes", -1) + gc.get("minor_escalations", -1)
+        and gc.get("major_full_sweep_passes")
+        == gc.get("major_requests", -1)
+           + gc.get("hibernate_requests", -1)
+           + gc.get("minor_escalations", -1)
+        and gc.get("young_kept_words", -1) + gc.get("old_kept_words", -1)
+        == gc.get("minor_promoted_words", -1)
+           + gc.get("major_evacuated_words", -1)
+        and socket.get("list_cells_constructed", -1)
+        >= socket.get("bytes_to_charlist_input_bytes", 0)
+        and socket.get("binary_payload_proper_list_branches", -1)
+        <= socket.get("bytes_to_charlist_invocations", -1)
     )
 
 if (
     payload.get("schema") != "dreamvm-runtime-observation-v1"
     or payload.get("scheduler_count") != expected_schedulers
-    or not valid_observation(fast_resume, scheduler_work, message_path)
+    or not valid_observation(
+        fast_resume,
+        scheduler_work,
+        message_path,
+        garbage_collection,
+        socket_list_construction,
+    )
     or not isinstance(schedulers, list)
     or len(schedulers) != expected_schedulers
     or any(
         not isinstance(item, dict)
         or set(item) != {
-            "scheduler_index", "fast_resume", "scheduler_work", "message_path"
+            "scheduler_index",
+            "fast_resume",
+            "scheduler_work",
+            "message_path",
+            "garbage_collection",
+            "socket_list_construction",
         }
         or item.get("scheduler_index") != index
         or not valid_observation(
             item.get("fast_resume"),
             item.get("scheduler_work"),
             item.get("message_path"),
+            item.get("garbage_collection"),
+            item.get("socket_list_construction"),
         )
         for index, item in enumerate(schedulers)
     )
@@ -602,6 +658,9 @@ print(
     f"transfers={message_path['transfer_handoffs']} "
     f"copies={message_path['payload_copy_operations']} "
     f"detaches={message_path['off_heap_detach_operations']} "
+    f"gc_moved_words="
+    f"{garbage_collection['minor_promoted_words'] + garbage_collection['major_evacuated_words']} "
+    f"socket_list_cells={socket_list_construction['list_cells_constructed']} "
     f"fast_resume_attempts={fast_resume['attempts']} "
     f"registered_socket={reasons.get('registered_socket', 0)}",
     file=sys.stderr,
