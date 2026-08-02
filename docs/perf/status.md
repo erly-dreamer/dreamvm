@@ -12,6 +12,8 @@ hot-BIF baseline is
 It does not refresh application, scaling, memory, or cold-start measurements.
 The binary-match ownership follow-up and refreshed subsystem rows are in
 [bitmatch-ownership-repair-2026-08-02.md](runs/bitmatch-ownership-repair-2026-08-02.md).
+The rejected shared-command follow-up is in
+[bitmatch-shared-command-rejection-2026-08-02.md](runs/bitmatch-shared-command-rejection-2026-08-02.md).
 
 ## CPU instruction baseline
 
@@ -96,7 +98,11 @@ for binary parsing. Its startup-to-ready median was 43.960 ms versus 41.585 ms
 for fallback, so AOT does not improve that startup boundary. Post-repair
 profiles remove `copy_into` and `clone_leaf` from the reported hot set and put
 the shared command engine at 57.58% of AOT and 45.62% of JIT samples. The next
-experiment belongs in shared Rust, not backend-specific lowering.
+exact shared-Rust specialization saved only 0.05% of interpreter instructions
+and 0.15% of JIT instructions, so it is rejected. Its 12.79% JIT cycle
+improvement does not satisfy the retain rule's independent instruction gate.
+Backend-specific fixed-field lowering and an SSA cursor remain closed for this
+subject.
 
 ## Wall-clock microbenchmarks
 
@@ -219,7 +225,8 @@ The current measured gaps are:
 - process and message machinery in ring and gen-server workloads;
 - term construction and copying in ETF, list socket delivery, and counters;
 - Jiffy decode term construction, result ownership, and GC live-box tracking;
-- bit-match context and term ownership in binary parsing;
+- binary parsing remains above OTP, but the tested shared-command
+  specialization does not clear its instruction gate;
 - a fresh mixed-application latency run on the v0.8 codebase; and
 - a full release basket covering application, scaling, memory, and startup.
 
