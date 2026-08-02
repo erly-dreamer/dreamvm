@@ -757,6 +757,26 @@ non-default `test-observability` feature used by focused generated probes.
 Default and ordinary `unsafe-jit` builds compile out both that atomic and its
 dynamic hot-path increment.
 
+That feature also joins runtime entry, completion, deoptimization, and resume
+events to the shared native definition identity used by AOT and JIT
+diagnostics. Compile-owned metadata retains the exact generated role rather
+than reconstructing `Entry` from an MFA. Shared fused continuations therefore
+attribute resume to their private `FusedBody`, while retained wrappers keep the
+identity supplied by their artifact descriptor.
+
+External-site attribution follows the admitted `ExtCallCtx` lowering. It
+accepts one exact dispatch-slot `CallExt` or `CallExtOnly` source location and
+rejects zero or multiple sites, static helpers, error-only deopt arms, and raw
+fixnum lowerings. A scheduler-thread-local trampoline generation proves that
+the direct native invocation reached that site without using the process-wide
+diagnostic counter. Native-to-native slot calls remain unattributed because
+they provide no equally exact runtime hit signal. The real
+`subsys_counters:add_loop/2` probe proves cold interpreter execution, dynamic
+native entry, trampoline deoptimization, and complete interpreter replay at
+its sole `counters:add/3` site. A target mismatch retains definition-level
+route events but masks callsite and body phases; a definition mismatch records
+nothing.
+
 ## Current boundaries
 
 Fallback is expected rather than exceptional. Important limits include:

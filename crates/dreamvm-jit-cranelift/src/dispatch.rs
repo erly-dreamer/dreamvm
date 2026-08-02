@@ -59,6 +59,8 @@
 // Weak cycle tests, not permission for concurrent Rust access.
 #![allow(clippy::arc_with_non_send_sync)]
 
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -84,10 +86,28 @@ type DispatchEntryFn = unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) ->
 /// `Relaxed`.
 static TRAMPOLINE_HITS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+thread_local! {
+    /// Scheduler-thread-local proof that generated code entered a dispatch
+    /// trampoline. Unlike `TRAMPOLINE_HITS`, this generation cannot be
+    /// contaminated by native calls running on another scheduler thread.
+    static TRAMPOLINE_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
 /// Return how many dispatch-slot calls entered the interpreter trampoline in
 /// this process.
 pub fn dispatch_trampoline_hits() -> u64 {
     TRAMPOLINE_HITS.load(Ordering::Relaxed)
+}
+
+/// Return this scheduler thread's dispatch-trampoline generation.
+///
+/// The focused native-boundary observer snapshots this immediately around one
+/// native entry. It is deliberately unavailable in normal builds so the
+/// production dispatch path retains no thread-local work.
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+pub(crate) fn dispatch_trampoline_generation() -> u64 {
+    TRAMPOLINE_GENERATION.get()
 }
 
 /// The interpreter trampoline: the entry a slot holds while its MFA has no
@@ -105,6 +125,8 @@ pub fn dispatch_trampoline_hits() -> u64 {
 /// traffic, no cleanup obligations.
 extern "C" fn dispatch_trampoline(_frame: *mut NativeFrame, _ctx: *const CodeCtx) -> u64 {
     TRAMPOLINE_HITS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    TRAMPOLINE_GENERATION.set(TRAMPOLINE_GENERATION.get().wrapping_add(1));
     u64::from(JITFRAME_DEOPT)
 }
 

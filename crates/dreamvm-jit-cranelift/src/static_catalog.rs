@@ -447,6 +447,12 @@ impl StaticArtifactCatalog {
                 native_recursion_sites: native_recursion_sites.clone(),
                 ext_callable: !recursive
                     && crate::compiler::static_entry_ext_callable(module, function_ir),
+                #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+                boundary_metadata: crate::compiler::NativeBoundaryMetadata::new(
+                    module,
+                    identity,
+                    native_recursion_sites.is_some().then_some(identity),
+                ),
             });
         }
         StaticEntryAdmission::Bound(StaticBoundGraph { entries })
@@ -635,6 +641,8 @@ pub(crate) struct StaticBoundEntry {
     scc_group: Vec<(AtomIndex, u32)>,
     native_recursion_sites: Option<Arc<[dreamvm_interp::NativeRecursionSite]>>,
     ext_callable: bool,
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    boundary_metadata: crate::compiler::NativeBoundaryMetadata,
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -679,6 +687,11 @@ impl StaticBoundEntry {
 
     pub(crate) fn target(&self) -> Arc<PublishedNativeTarget> {
         Arc::clone(&self.target)
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    pub(crate) fn boundary_metadata(&self) -> &crate::compiler::NativeBoundaryMetadata {
+        &self.boundary_metadata
     }
 
     #[cfg(test)]

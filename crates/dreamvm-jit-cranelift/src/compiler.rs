@@ -97,6 +97,11 @@ use dreamvm_native_code::{
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+use dreamvm_native_code::{
+    NativeBoundaryEvent, NativeBoundaryScope, SharedNativeDefinitionIdentity,
+    enter_native_boundary_callsite, enter_native_boundary_definition, record_native_boundary_event,
+};
 #[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
 
@@ -126,6 +131,8 @@ use crate::context::{
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::context::{JitCodeCtx, registered_code_ctx};
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+use crate::dispatch::dispatch_trampoline_generation;
 use crate::dispatch::{
     DISPATCH_SLOT_TARGET_OFFSET, DispatchSlot, DispatchTable, NATIVE_TARGET_CODE_CTX_OFFSET,
     NATIVE_TARGET_ENTRY_OFFSET,
@@ -716,6 +723,58 @@ fn diagnostic_operand_value(
 // CompiledFunction
 // ---------------------------------------------------------------------------
 
+/// Exact compile-owned runtime attribution carried only by focused probes.
+///
+/// The generated definition role cannot be reconstructed from an MFA at the
+/// execution seam: tail and fused wrappers deliberately use roles other than
+/// `Entry`, and a shared fused resume runs a private `FusedBody` definition.
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+#[derive(Clone)]
+pub(crate) struct NativeBoundaryMetadata {
+    entry_definition: SharedNativeDefinitionIdentity,
+    resume_definition: Option<SharedNativeDefinitionIdentity>,
+    unique_external_site: Option<NativeBoundaryExternalSite>,
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+#[derive(Clone)]
+struct NativeBoundaryExternalSite {
+    source: NativeSourceLocation,
+    target_module: String,
+    target_function: String,
+    target_arity: u32,
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+impl NativeBoundaryMetadata {
+    pub(crate) fn new(
+        module: &DreamModule,
+        entry: NativeFunctionIdentity,
+        resume: Option<NativeFunctionIdentity>,
+    ) -> Self {
+        let source = module.metadata.source_identity;
+        Self {
+            entry_definition: SharedNativeDefinitionIdentity::new(source, entry),
+            resume_definition: resume
+                .map(|identity| SharedNativeDefinitionIdentity::new(source, identity)),
+            unique_external_site: None,
+        }
+    }
+
+    fn with_unique_external_site(mut self, site: Option<NativeBoundaryExternalSite>) -> Self {
+        self.unique_external_site = site;
+        self
+    }
+
+    fn entry_definition(&self) -> SharedNativeDefinitionIdentity {
+        self.entry_definition
+    }
+
+    fn resume_definition(&self) -> Option<SharedNativeDefinitionIdentity> {
+        self.resume_definition
+    }
+}
+
 /// A JIT-compiled BEAM function.
 pub struct CompiledFunction {
     /// The native code entry point.
@@ -793,6 +852,9 @@ pub struct CompiledFunction {
     /// Stable immutable publication descriptor for this entry and its exact
     /// code binding. Present whenever native execution is enabled.
     native_target: Option<Arc<PublishedNativeTarget>>,
+    /// Exact definition and source-site identities for focused runtime probes.
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    boundary_metadata: NativeBoundaryMetadata,
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -5741,6 +5803,55 @@ impl ExtCallCtx {
     }
 }
 
+/// Return one exact dispatch-slot source site or fail closed.
+///
+/// This follows the same admission choices as the emitter. A generic CallExt
+/// scan would falsely include static helpers, never-returning deopt arms, and
+/// raw-fixnum lowerings that never enter a dispatch slot. More than one real
+/// slot site is intentionally unobservable without generated-code
+/// instrumentation because a post-run trampoline signal cannot identify which
+/// source instruction ran.
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+fn unique_native_boundary_external_site(
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    ext: &ExtCallCtx,
+) -> Option<NativeBoundaryExternalSite> {
+    let (start_ip, _) = function_instruction_range(module, func_ir);
+    let mut unique = None;
+    for (index, instruction) in instrs.iter().enumerate() {
+        if is_static_append_call_ext(instruction) || is_never_returning_error_call(instruction) {
+            continue;
+        }
+        let (dest, raw_fixnum) = match instruction {
+            Instruction::CallExt { dest, .. } => {
+                let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+                (dest, ext.raw_fixnum.contains_key(&key))
+            }
+            Instruction::CallExtOnly { dest, .. } => (dest, false),
+            _ => continue,
+        };
+        let key = dispatch_key(&dest.module, &dest.function, dest.arity);
+        if raw_fixnum || ext.slot_ordinal(&key).is_none() {
+            continue;
+        }
+        if unique.is_some() {
+            return None;
+        }
+        unique = Some(NativeBoundaryExternalSite {
+            source: NativeSourceLocation::BeamInstruction {
+                offset: u64::try_from(start_ip + index)
+                    .expect("BEAM instruction offset must fit u64"),
+            },
+            target_module: dest.module.atom().as_str().to_owned(),
+            target_function: dest.function.atom().as_str().to_owned(),
+            target_arity: dest.arity,
+        });
+    }
+    unique
+}
+
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
 /// load/store it directly from generated code (no per-iteration shim call).
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
@@ -7956,6 +8067,12 @@ fn compile_list_filter_rem_ne_zero(
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding: Arc::new(CodeBinding::inert()),
         native_target: None,
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        boundary_metadata: NativeBoundaryMetadata::new(
+            module,
+            NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry),
+            None,
+        ),
     }))
 }
 
@@ -8118,6 +8235,12 @@ fn compile_process_one(
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding,
         native_target: None,
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        boundary_metadata: NativeBoundaryMetadata::new(
+            module,
+            NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry),
+            None,
+        ),
     }))
 }
 
@@ -8258,6 +8381,15 @@ fn compile_one_ext(
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         code_binding,
         native_target: None,
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        boundary_metadata: NativeBoundaryMetadata::new(
+            module,
+            NativeFunctionIdentity::new(func_ir.entry.0, NativeFunctionRole::Entry),
+            None,
+        )
+        .with_unique_external_site(unique_native_boundary_external_site(
+            module, func_ir, instrs, ext,
+        )),
     }))
 }
 
@@ -8438,6 +8570,19 @@ fn compile_scc(
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
             code_binding: Arc::clone(&bindings[binding_index]),
             native_target: None,
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            boundary_metadata: NativeBoundaryMetadata::new(
+                module,
+                NativeFunctionIdentity::new(
+                    m.func_ir.entry.0,
+                    if tail_return_calls {
+                        NativeFunctionRole::TailEntry
+                    } else {
+                        NativeFunctionRole::Entry
+                    },
+                ),
+                None,
+            ),
         }));
     }
     Ok(compiled)
@@ -8747,6 +8892,15 @@ fn compile_fused_non_tail_direct_scc(
             native_recursion_sites: Arc::clone(&native_sites[index]),
             code_binding: Arc::clone(&bindings[index]),
             native_target: None,
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            boundary_metadata: NativeBoundaryMetadata::new(
+                module,
+                NativeFunctionIdentity::new(m.func_ir.entry.0, NativeFunctionRole::FusedCall),
+                typed_hot_state.then_some(NativeFunctionIdentity::new(
+                    m.func_ir.entry.0,
+                    NativeFunctionRole::FusedCall,
+                )),
+            ),
         }));
     }
     Ok(compiled)
@@ -8864,6 +9018,12 @@ fn compile_fused_non_tail_shared_scc(
             },
             code_binding: Arc::clone(&bindings[idx + 1]),
             native_target: None,
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            boundary_metadata: NativeBoundaryMetadata::new(
+                module,
+                NativeFunctionIdentity::new(m.func_ir.entry.0, NativeFunctionRole::FusedEntry),
+                typed_hot_state.then(|| canonical_fused_body_identity(members)),
+            ),
         }));
     }
     Ok(compiled)
@@ -9105,6 +9265,12 @@ fn compile_fused_tail_scc(
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
             code_binding: Arc::clone(&bindings[index]),
             native_target: None,
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            boundary_metadata: NativeBoundaryMetadata::new(
+                module,
+                NativeFunctionIdentity::new(m.func_ir.entry.0, NativeFunctionRole::FusedTail),
+                None,
+            ),
         }));
     }
     Ok(compiled)
@@ -17627,6 +17793,63 @@ thread_local! {
     /// back into the JIT) and then re-runs from the saved args in the
     /// interpreter. Only meaningful immediately after an `execute_jit` call.
     static LAST_RUN_BAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Number of dispatch-trampoline entries made by the direct native call.
+    /// `execute_jit_in_epoch` snapshots the scheduler-thread-local generation
+    /// immediately around the raw entry, before interpreter fallback can nest.
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    static LAST_RUN_TRAMPOLINE_DELTA: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+fn enter_observed_native_definition(metadata: &NativeBoundaryMetadata) -> NativeBoundaryScope {
+    enter_native_boundary_definition(metadata.entry_definition())
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+fn record_native_entry_attempt(runs_static_code: bool) {
+    record_native_boundary_event(if runs_static_code {
+        NativeBoundaryEvent::StaticEntryAttempt
+    } else {
+        NativeBoundaryEvent::DynamicEntryAttempt
+    });
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+fn record_native_callsite_hit(
+    metadata: &NativeBoundaryMetadata,
+    deoptimized: bool,
+    returned_deopt_to_caller: bool,
+) {
+    if !deoptimized || !returned_deopt_to_caller || LAST_RUN_TRAMPOLINE_DELTA.get() != 1 {
+        return;
+    }
+    let Some(site) = metadata.unique_external_site.as_ref() else {
+        return;
+    };
+    let _callsite = enter_native_boundary_callsite(
+        metadata.entry_definition(),
+        site.source,
+        &site.target_module,
+        &site.target_function,
+        site.target_arity,
+    );
+    record_native_boundary_event(NativeBoundaryEvent::NativeCallsiteHit);
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+fn record_native_outcome(
+    metadata: &NativeBoundaryMetadata,
+    outcome: &LeafJitOutcome,
+    deoptimized: bool,
+    returned_deopt_to_caller: bool,
+) {
+    record_native_callsite_hit(metadata, deoptimized, returned_deopt_to_caller);
+    if deoptimized {
+        record_native_boundary_event(NativeBoundaryEvent::NativeDeoptimization);
+    } else if matches!(outcome, LeafJitOutcome::Ran(Ok(_))) {
+        record_native_boundary_event(NativeBoundaryEvent::NativeCompletion);
+    }
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -18134,6 +18357,26 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             }
         };
 
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        let boundary_metadata = if runs_static_code {
+            self.static_entries
+                .borrow()
+                .get(&key)
+                .expect("resolved static code retains its boundary metadata")
+                .boundary_metadata()
+                .clone()
+        } else {
+            self.cache
+                .borrow()
+                .compiled
+                .get(&key)
+                .expect("resolved dynamic code retains its boundary metadata")
+                .boundary_metadata
+                .clone()
+        };
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        let _boundary_scope = enter_observed_native_definition(&boundary_metadata);
+
         // Native code WILL run (a code_ptr resolved): NOW grow the bank to the
         // full JIT width the codegen's fixed X offsets require -- this covers
         // BOTH the recursion-burst and leaf branches below. Lazy on purpose:
@@ -18154,6 +18397,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         if runs_static_code {
             STATIC_ENTRY_NATIVE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        record_native_entry_attempt(runs_static_code);
 
         // RECURSION MODE (Shape-1): run the native recursion on a bounded
         // reduction BURST so the machine-stack depth stays bounded (each self-call
@@ -18259,6 +18504,14 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     self.demote_entry_set(module, func, arity, &scc_group);
                 }
             }
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            record_native_outcome(
+                &boundary_metadata,
+                &outcome,
+                LAST_RUN_DEOPTED.with(|deoptimized| deoptimized.get())
+                    || (matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0),
+                false,
+            );
             if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
                 STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -18335,6 +18588,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 )
             {
                 continuation_slots += 1;
+                #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+                record_native_boundary_event(NativeBoundaryEvent::NativeResume);
                 *fcalls = jit_recursion_burst();
                 continue;
             }
@@ -18363,6 +18618,13 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 self.demote_entry_set(module, func, arity, &[]);
             }
         }
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        record_native_outcome(
+            &boundary_metadata,
+            &outcome,
+            deopted,
+            has_ext_calls || owned_module.is_some(),
+        );
         if runs_static_code && !deopted && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
             STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -18511,6 +18773,18 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             ProcessCallPlan::Finish(outcome) => return outcome,
         };
 
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        let boundary_metadata = self
+            .cache
+            .borrow()
+            .compiled
+            .get(&key)
+            .expect("resolved process code retains its boundary metadata")
+            .boundary_metadata
+            .clone();
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        let _boundary_scope = enter_observed_native_definition(&boundary_metadata);
+
         if x_regs.len() < X_REG_COUNT {
             x_regs.resize(X_REG_COUNT, Term::nil());
         }
@@ -18518,6 +18792,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // Bounce-depth bracket (mirrors `try_call`): a process-aware native region
         // that calls out and re-enters deeper than the cap defers to the interpreter.
         let _bounce = NativeBounceGuard::enter();
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        record_native_entry_attempt(false);
 
         let outcome = execute_jit_in_epoch(
             code,
@@ -18536,11 +18812,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             Some(&code_load_epoch),
         );
 
-        if LAST_RUN_DEOPTED.with(|d| d.get()) {
+        let deoptimized = LAST_RUN_DEOPTED.with(|d| d.get());
+        if deoptimized {
             let mut cache = self.cache.borrow_mut();
             cache.retire_key(&key);
             cache.mark_interpreter_only(module, func, arity);
         }
+
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        record_native_outcome(&boundary_metadata, &outcome, deoptimized, true);
 
         outcome
     }
@@ -18584,6 +18864,30 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             (code, c.scc_group.clone())
         };
 
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        let boundary_metadata = if runs_static_code {
+            self.static_entries
+                .borrow()
+                .get(&key)
+                .expect("resolved static resume retains its boundary metadata")
+                .boundary_metadata()
+                .clone()
+        } else {
+            self.cache
+                .borrow()
+                .compiled
+                .get(&key)
+                .expect("resolved dynamic resume retains its boundary metadata")
+                .boundary_metadata
+                .clone()
+        };
+        #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+        let _boundary_scope = enter_native_boundary_definition(
+            boundary_metadata
+                .resume_definition()
+                .expect("resolved native resume has an exact definition identity"),
+        );
+
         if x_regs.len() < X_REG_COUNT {
             x_regs.resize(X_REG_COUNT, Term::nil());
         }
@@ -18618,6 +18922,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             if runs_static_code {
                 STATIC_ENTRY_NATIVE_RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            record_native_boundary_event(NativeBoundaryEvent::NativeResume);
             let outcome = execute_jit_in_epoch(
                 code,
                 resume_ref.function.clone(),
@@ -18697,6 +19003,14 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 
             // Non-yield outcome (OK, DEOPT, UNWOUND, etc.): report consumption.
             *fcalls = initial_fcalls.saturating_sub(total_consumed);
+            #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+            record_native_outcome(
+                &boundary_metadata,
+                &outcome,
+                LAST_RUN_DEOPTED.with(|deoptimized| deoptimized.get())
+                    || (matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0),
+                false,
+            );
             if runs_static_code && matches!(&outcome, LeafJitOutcome::Ran(Ok(_))) {
                 STATIC_ENTRY_NATIVE_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -18869,6 +19183,8 @@ fn execute_jit_in_epoch(
     LAST_RUN_DEOPTED.with(|d| d.set(false));
     // Recursion BAIL signal: cleared here, set only by the defensive BAIL arm.
     LAST_RUN_BAILED.with(|b| b.set(false));
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    LAST_RUN_TRAMPOLINE_DELTA.set(0);
 
     // Per-entry scratch REUSE (perf probe, behaviour-identical): the region-local
     // Y-stack and the reserved call-stack are drawn from a per-thread free-list
@@ -18946,6 +19262,8 @@ fn execute_jit_in_epoch(
     // constructed; this seam constructed the ABI-headed JitFrame. Both remain
     // live for the duration of the call.
     // This block requires the `unsafe-jit` feature gate (ADR 0009).
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    let trampoline_generation = dispatch_trampoline_generation();
     let status: u64 = unsafe {
         let fn_ptr: NativeEntry = std::mem::transmute(code.code_ptr);
         fn_ptr(
@@ -18953,6 +19271,9 @@ fn execute_jit_in_epoch(
             code.code_ctx.cast::<CodeCtx>(),
         )
     };
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    LAST_RUN_TRAMPOLINE_DELTA
+        .set(dispatch_trampoline_generation().wrapping_sub(trampoline_generation));
 
     // Reclaim the exception (if any) before the buffer is cleaned/recycled; it
     // lives outside the scratch buffer (a heap `Box` pointed at by the frame).
