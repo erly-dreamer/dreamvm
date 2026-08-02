@@ -77,6 +77,11 @@ retaining `'$end_of_table'` for a present terminal anchor, and malformed
 The `stats` info item now exposes an OTP-shaped tuple backed by DREAM's actual
 hash geometry, and `binary` reports the shared roots retained by large stored
 binaries and sub-binaries while omitting copied small values.
+The exported ETS internal request/delete BIFs now preserve their stdlib
+protocol: `internal_request_all/0` returns a live request ref with one reply per
+scheduler, and the two internal deletion paths return exact counts while
+retaining access checks, continuation-holder behavior, scan accounting, and
+atomic all-shard mutation.
 
 Process edge behavior now matches OTP when monitor tags, exit cleanup, and
 timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor

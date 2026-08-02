@@ -23,6 +23,7 @@ use dreamvm_term::{
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, EtsFoldKind, NativeOutcome};
+use num_bigint::BigInt as NumBigInt;
 
 use crate::error::EtsError;
 use crate::match_spec::{
@@ -1226,8 +1227,42 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = &*arc;
         t.check_write(caller)?;
-        t.clear();
+        let _ = t.clear();
         Ok(atom_term("true"))
+    }
+
+    /// Execute the exported `ets:internal_delete_all/2` protocol.
+    ///
+    /// An `undefined` holder starts the atomic deletion and returns the exact
+    /// number of objects removed. Any other holder is the continuation return
+    /// path: OTP has already completed the cooperative deletion before the
+    /// trapped BIF is re-entered, so it returns that holder unchanged without
+    /// touching storage. DREAM completes the bounded local deletion in one
+    /// call, but preserves this directly observable continuation contract.
+    ///
+    /// OTP source: `erl_db.c::ets_internal_delete_all_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or
+    /// [`EtsError::AccessDenied`] if `caller` lacks write access. The
+    /// continuation holder itself is deliberately not validated, matching
+    /// OTP's exported internal return path.
+    pub fn internal_delete_all(
+        &self,
+        tid: &Term,
+        caller: &DreamPid,
+        holder: &Term,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let table = &*arc;
+        table.check_write(caller)?;
+        if matches!(holder.view(), ReprView::Atom(atom) if atom.atom().as_str() == "undefined") {
+            let removed = table.clear();
+            Ok(Term::bigint_or_int(NumBigInt::from(removed)))
+        } else {
+            Ok(holder.clone())
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4631,6 +4666,38 @@ mod tests {
         let owner = make_pid(1);
         let bogus = TableId(999).to_term();
         assert!(reg.delete_all_objects(&bogus, &owner).is_err());
+    }
+
+    #[test]
+    fn internal_delete_all_counts_objects_and_preserves_continuation_holder() {
+        let mut reg = new_registry();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = TableType::DuplicateBag;
+        opts.read_concurrency = true;
+        let id = reg.new_table(atom("d"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        for object in [
+            tuple(vec![atom("a"), int(1)]),
+            tuple(vec![atom("a"), int(1)]),
+            tuple(vec![atom("b"), int(2)]),
+        ] {
+            reg.insert(&tid, &owner, object).unwrap();
+        }
+
+        let holder = atom("continuation_holder");
+        assert_eq!(
+            reg.internal_delete_all(&tid, &owner, &holder).unwrap(),
+            holder
+        );
+        assert_eq!(reg.item_count_of(&tid), Some(3));
+
+        assert_eq!(
+            reg.internal_delete_all(&tid, &owner, &atom("undefined"))
+                .unwrap(),
+            int(3)
+        );
+        assert_eq!(reg.item_count_of(&tid), Some(0));
     }
 
     // -----------------------------------------------------------------------

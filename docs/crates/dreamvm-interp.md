@@ -36,6 +36,12 @@ dispatcher, and handles its terminal outcome:
 This split is load-bearing. An opcode handler must never block a scheduler
 thread while waiting for I/O, another process, or module loading.
 
+The process boundary also completes `ets:internal_request_all/0`: ETS supplies
+the node-local directory snapshot, while the interpreter uses the live process
+table to mint the request reference and enqueue the exact scheduler-count
+reply messages before returning it. Keeping that step here avoids giving the
+storage crate process-mailbox authority.
+
 ## Process state
 
 `ProcessImpl<P>` contains the execution state that belongs to one BEAM process:

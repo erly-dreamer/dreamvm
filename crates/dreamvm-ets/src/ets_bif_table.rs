@@ -192,6 +192,19 @@ fn shim_all_0(
     Ok(acc)
 }
 
+/// Snapshot the node-local table directory for the process-aware
+/// `internal_request_all/0` completion in the interpreter. The ordinary ETS
+/// dispatch seam has no process mailbox or reference authority, so this shim
+/// returns the payload; the interpreter mints the request ref and installs the
+/// scheduler-count replies before exposing that ref to BEAM code.
+fn shim_internal_request_all_0(
+    caller: &DreamPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    shim_all_0(caller, args, ets)
+}
+
 fn shim_lookup_2(
     caller: &DreamPid,
     args: &[Term],
@@ -423,6 +436,18 @@ fn shim_delete_all_objects_1(
         .map_err(|e| e.into_exception())
 }
 
+fn shim_internal_delete_all_2(
+    caller: &DreamPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .internal_delete_all(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
 fn shim_info_1(
     caller: &DreamPid,
     args: &[Term],
@@ -571,6 +596,14 @@ fn shim_select_delete_2(
         .expect("ets registry lock poisoned")
         .select_delete(&args[0], caller, &args[1])
         .map_err(|e| e.into_exception())
+}
+
+fn shim_internal_select_delete_2(
+    caller: &DreamPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    shim_select_delete_2(caller, args, ets)
 }
 
 fn shim_match_delete_2(
@@ -1574,7 +1607,7 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 57 regular `ets:*/N` BIFs covering the OTP `ets:*`
+/// Static ETS BIF registry: 60 regular `ets:*/N` BIFs covering the OTP `ets:*`
 /// surface needed for OTP-behaviour and Phoenix acceptance (the 2 higher-order
 /// BIFs `foldl/3` / `foldr/3` live in `ETS_HO_BIF_REGISTRY`). Includes the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
@@ -1586,7 +1619,9 @@ fn list_from_vec(items: Vec<Term>) -> Term {
 /// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`,
 /// and the OTP-25 combined iterate+lookup family `first_lookup/1`,
 /// `last_lookup/1`, `next_lookup/2`, `prev_lookup/2` plus
-/// `delete_all_objects/1`).
+/// `delete_all_objects/1`) and the exported internal request/delete protocol
+/// (`internal_request_all/0`, `internal_delete_all/2`, and
+/// `internal_select_delete/2`).
 ///
 /// Reduction costs:
 /// - Table-structural ops (new/delete-table): 10.
@@ -1623,6 +1658,13 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 0,
         cost: 5,
         func: shim_all_0,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "internal_request_all",
+        arity: 0,
+        cost: 5,
+        func: shim_internal_request_all_0,
     },
     EtsBifEntry {
         module: "ets",
@@ -1738,6 +1780,13 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
     },
     EtsBifEntry {
         module: "ets",
+        function: "internal_delete_all",
+        arity: 2,
+        cost: 20,
+        func: shim_internal_delete_all_2,
+    },
+    EtsBifEntry {
+        module: "ets",
         function: "info",
         arity: 1,
         cost: 5,
@@ -1811,6 +1860,13 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 2,
         cost: 20,
         func: shim_select_delete_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "internal_select_delete",
+        arity: 2,
+        cost: 20,
+        func: shim_internal_select_delete_2,
     },
     EtsBifEntry {
         module: "ets",
@@ -2330,13 +2386,16 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_57_entries() {
-        // 57 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_60_entries() {
+        // 60 BIFs: new/2, insert/2, insert_new/2, all/0,
+        // internal_request_all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, first_lookup/1, last_lookup/1,
-        // next_lookup/2, prev_lookup/2, delete_all_objects/1, info/1,
+        // next_lookup/2, prev_lookup/2, delete_all_objects/1,
+        // internal_delete_all/2, info/1,
         // info/2, select/2, select/3, select/1, select_reverse/2,
         // select_reverse/3, select_reverse/1, slot/2, select_delete/2,
+        // internal_select_delete/2,
         // match_delete/2, match_object/2, match_object/3, match_object/1,
         // match/2, match/3, match/1, select_replace/2, lookup_element/3,
         // lookup_element/4, give_away/3, update_element/3, update_element/4,
@@ -2346,8 +2405,8 @@ mod tests {
         // tab2file/2, tab2file/3, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            57,
-            "ETS_BIF_REGISTRY must contain exactly 57 entries"
+            60,
+            "ETS_BIF_REGISTRY must contain exactly 60 entries"
         );
     }
 

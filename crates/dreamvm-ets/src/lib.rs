@@ -98,6 +98,11 @@
 //! DREAM's open-addressed backend geometry, while ordered tables return
 //! `false`. `ets:info(T, binary)` walks table-owned terms and describes every
 //! retained large binary root, including shared sub-binary allocations.
+//! The exported internal protocol used by stdlib is native too:
+//! `internal_request_all/0` returns a fresh ref and queues the scheduler-count
+//! `{Ref, Tables}` replies, while `internal_delete_all/2` and
+//! `internal_select_delete/2` preserve exact counts, write access, and atomic
+//! full-table mutation.
 //!
 //! # Runtime stance and limitations
 //!

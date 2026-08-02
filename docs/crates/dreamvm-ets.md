@@ -211,6 +211,25 @@ on-heap threshold do not appear. The opaque identity is process-local and the
 reference count describes DREAM's strong root owners, just as the OTP item is
 implementation-specific and may change without notice.
 
+The three exported internal BIFs used by `ets.erl` retain their protocol rather
+than acting as aliases. `internal_request_all/0` returns a fresh reference and
+queues exactly one `{Ref, Tables}` reply for every scheduler reported by
+`system_info(schedulers)`; concatenating the replies yields the same node-local
+directory snapshot as `ets:all/0`. DREAM's directory is VM-central, not split
+by table-creation scheduler, so the genuine snapshot is carried in one reply
+and the remaining scheduler replies are empty. This preserves the documented
+cardinality and union without fabricating scheduler ownership for tables.
+
+`internal_delete_all(Table, undefined)` takes every storage-shard write lock
+before mutation, removes the complete table atomically, and returns the exact
+object count, including duplicate instances. A non-`undefined` second argument
+is OTP's trapped continuation-return path: after access and table validation it
+is returned unchanged and storage is untouched. `internal_select_delete/2` is
+the generic match-spec deletion path used by the public wrapper except for its
+delete-all specialization; full scans likewise hold every shard write lock
+before mutation. Both internal deletion BIFs charge scan reductions from the
+pre-mutation object count.
+
 `ets:info(T, write_concurrency)` reproduces OTP's status-flag derived value
 rather than echoing the stored option: it is a pure function of the table's
 type, access mode, and requested form. A `private` table always reports

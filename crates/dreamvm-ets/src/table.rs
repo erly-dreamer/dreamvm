@@ -602,10 +602,11 @@ pub(crate) enum TableBackend {
     /// readers do not block each other; DREAM achieves the same effect with a
     /// fixed-K hash shard. A keyed op hashes the key to one shard and locks
     /// ONLY that shard; concurrent keyed ops on different keys (different
-    /// shards) proceed in parallel. Full-table ops walk every shard, taking
-    /// each shard's lock in turn. Storage MUST be sharded (not just the lock)
-    /// because a map rehash under a concurrent reader of a different key would
-    /// be a data race, so each shard owns an independent `IndexMap` whose
+    /// shards) proceed in parallel. Read-only scans may walk shards in turn;
+    /// atomic full-table mutations acquire every shard's write lock in fixed
+    /// order before changing any of them. Storage MUST be sharded (not just the
+    /// lock) because a map rehash under a concurrent reader of a different key
+    /// would be a data race, so each shard owns an independent `IndexMap` whose
     /// rehash affects only that shard.
     ///
     /// The shard count is fixed at [`Shards::COUNT`]. Shard selection uses the
@@ -1039,14 +1040,20 @@ impl TableBackend {
         }
     }
 
-    /// Walk every hash map under a WRITE lock each, applying `f`. Used by
-    /// full-table mutations (clear, select-delete scan, select-replace scan).
+    /// Lock every hash map for writing, then apply `f` to each while retaining
+    /// all guards. Used by full-table mutations whose public ETS operation is
+    /// atomic across a read-concurrent sharded backend.
     fn for_each_hash_write(&self, mut f: impl FnMut(&mut ShardMap)) {
         match self {
             TableBackend::Hash(l) => f(&mut l.write().unwrap()),
             TableBackend::ShardedHash(s) => {
-                for shard in s.shards.iter() {
-                    f(&mut shard.write().unwrap());
+                let mut guards: Vec<std::sync::RwLockWriteGuard<'_, ShardMap>> = s
+                    .shards
+                    .iter()
+                    .map(|shard| shard.write().unwrap())
+                    .collect();
+                for guard in &mut guards {
+                    f(&mut *guard);
                 }
             }
             TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => {
@@ -1130,17 +1137,22 @@ impl TableBackend {
         }
     }
 
-    /// Walk every ordered tree under a WRITE lock each, applying `f`. Used by
-    /// full-table ordered mutations (clear, full-scan select-delete /
-    /// select-replace). No ordering guarantee across the maps (these ops return
-    /// a count or mutate in place, never an ordered result). Unreachable for
-    /// hash backends.
+    /// Lock every ordered tree for writing, then apply `f` to each while
+    /// retaining all guards. Full-table deletion/replacement is thereby atomic
+    /// across a read-concurrent sharded backend. No ordering guarantee across
+    /// the maps is needed because these operations return a count or mutate in
+    /// place, never an ordered result. Unreachable for hash backends.
     fn for_each_btree_write(&self, mut f: impl FnMut(&mut OrderedTree)) {
         match self {
             TableBackend::BTree(l) => f(&mut l.write().unwrap()),
             TableBackend::ShardedBTree(s) => {
-                for shard in s.shards.iter() {
-                    f(&mut shard.write().unwrap());
+                let mut guards: Vec<std::sync::RwLockWriteGuard<'_, BTreeShardMap>> = s
+                    .shards
+                    .iter()
+                    .map(|shard| shard.write().unwrap())
+                    .collect();
+                for guard in &mut guards {
+                    f(&mut *guard);
                 }
             }
             _ => unreachable!("for_each_btree_write on a hash backend"),
@@ -2557,7 +2569,8 @@ impl Table {
     // clear (delete_all_objects)
     // -----------------------------------------------------------------------
 
-    /// Remove every object from the table while keeping the table itself.
+    /// Remove every object from the table while keeping the table itself,
+    /// returning the exact number of objects removed.
     ///
     /// Backs `ets:delete_all_objects/1` (OTP routes the public BIF through
     /// `ets:internal_delete_all/2`). The table identity, options, ownership,
@@ -2566,45 +2579,24 @@ impl Table {
     ///
     /// OTP source: `erl_db.c::ets_internal_delete_all_2` -> per-backend
     /// `db_delete_all_objects` (`erl_db_hash.c` / `erl_db_tree.c`).
-    pub(crate) fn clear(&self) {
+    pub(crate) fn clear(&self) -> u64 {
         // Fixed: empty every object vector but keep the slots, so a concurrent
         // walk still steps through the same key sequence and terminates.
         // OTP: `db_delete_all_objects_hash` pseudo-deletes rather than frees
         // while `IS_FIXED(tb)`, recording an `all` fixdel for the last unfix.
         let tombstone = self.hash_tombstones_deletes();
-        let removed = match &self.storage {
-            TableBackend::Hash(l) => {
-                let mut map = l.write().unwrap();
-                hash_clear(&mut map, tombstone)
-            }
-            TableBackend::ShardedHash(s) => {
-                let mut removed = 0;
-                for shard in s.shards.iter() {
-                    let mut map = shard.write().unwrap();
-                    removed += hash_clear(&mut map, tombstone);
-                }
-                removed
-            }
-            // ordered_set (BTree + ShardedBTree): clear every map under its own
-            // write lock. No ordering need (the whole table empties atomically
-            // w.r.t. each shard's lock).
-            TableBackend::BTree(l) => {
-                let mut map = l.write().unwrap();
-                let removed = map.len() as u64;
+        let mut removed = 0;
+        if self.storage.is_hash() {
+            self.storage
+                .for_each_hash_write(|map| removed += hash_clear(map, tombstone));
+        } else {
+            self.storage.for_each_btree_write(|map| {
+                removed += map.len() as u64;
                 map.clear();
-                removed
-            }
-            TableBackend::ShardedBTree(s) => {
-                let mut removed = 0;
-                for shard in s.shards.iter() {
-                    let mut map = shard.write().unwrap();
-                    removed += map.len() as u64;
-                    map.clear();
-                }
-                removed
-            }
-        };
+            });
+        }
         self.record_deleted(removed);
+        removed
     }
 
     // -----------------------------------------------------------------------
@@ -2779,9 +2771,9 @@ impl Table {
             self.record_deleted(deleted as u64);
             return deleted;
         }
-        // Full scan. For ShardedHash / ShardedBTree this walks every shard under
-        // its own write lock; a concurrent reader of an unvisited shard is
-        // excluded once its shard's lock is taken.
+        // Full scan. For ShardedHash / ShardedBTree every shard write lock is
+        // acquired before mutation starts, preserving the public operation's
+        // atomic and isolated contract.
         if self.storage.is_hash() {
             // Fixed: run the spec over every entry but leave the emptied slots
             // in place, so a concurrent walk's cursor keeps its meaning.

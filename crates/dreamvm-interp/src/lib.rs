@@ -48,6 +48,9 @@
 //!   a [`DispatchStep`] outcome each time the process leaves the loop.
 //! - [`ProcessBifCtx`]: the scheduler-owned VM services (process table, code
 //!   server, ETS, ports, timers, tracing) lent to the slot for one drive.
+//!   This boundary also completes `ets:internal_request_all/0`: ETS supplies
+//!   the directory snapshot, then the interpreter mints its request ref and
+//!   queues the scheduler-count replies into the caller's mailbox.
 //! - [`call_function`] and [`run`]: standalone entries that run one function
 //!   without installing a scheduler.
 //! - [`InterpError`]: the typed error at the public boundary.
@@ -19497,6 +19500,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true atom"))
     }
 
+    /// Complete `ets:internal_request_all/0` against the running process.
+    ///
+    /// OTP returns a fresh request reference and asynchronously queues one
+    /// `{Ref, Tables}` system message per normal scheduler. DREAM's ETS
+    /// directory is VM-central rather than scheduler-owned, so its one genuine
+    /// local snapshot is carried by the first reply and the remaining replies
+    /// are empty. The reply cardinality still equals
+    /// `system_info(schedulers)`, and the union is exactly `ets:all/0`; no table
+    /// is duplicated or assigned a fabricated scheduler owner.
+    fn complete_ets_request_all(&mut self, table_list: Term) -> Term {
+        let caller = self.process.pid.clone();
+        let ctx = self
+            .proc_ctx
+            .as_deref_mut()
+            .expect("a dispatched ETS BIF has a process context");
+        let request_ref = Term::reference(ctx.table.mint_ref());
+        let scheduler_count = ctx
+            .scheduler_info
+            .map(|info| info.scheduler_count)
+            .unwrap_or(1)
+            .max(1);
+
+        for scheduler in 0..scheduler_count {
+            let tables = if scheduler == 0 {
+                table_list.clone()
+            } else {
+                Term::nil()
+            };
+            let message = Term::tuple(vec![request_ref.clone(), tables]);
+            ctx.with_current_process(&caller, |process| {
+                process.push_with_token(message, None);
+            })
+            .expect("the running ETS BIF caller must remain resident");
+        }
+
+        request_ref
+    }
+
     /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
     /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
     /// `erts_internal:*` forms that back them.
@@ -23276,6 +23317,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Ok(result) => {
                                     let result = if func_name == "give_away" {
                                         self.deliver_ets_give_away_transfer(&args, result)
+                                    } else if func_name == "internal_request_all" {
+                                        self.complete_ets_request_all(result)
                                     } else {
                                         result
                                     };
@@ -30945,10 +30988,13 @@ fn is_ets_scan_family(func_name: &str) -> bool {
         "select"
             | "select_count"
             | "select_delete"
+            | "internal_select_delete"
             | "select_replace"
             | "match"
             | "match_object"
             | "match_delete"
+            | "delete_all_objects"
+            | "internal_delete_all"
     )
 }
 
