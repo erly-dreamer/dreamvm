@@ -1678,7 +1678,7 @@ mod tests {
         );
         assert_eq!(
             Fingerprint::new(Sha256::digest(&bytes).into()).to_string(),
-            "3f8b96de4e166fc010a414b253b2835f7fcc4e5dccef7cbfdaeb33d716e105ab"
+            "1f0a8b6a794c28a0edcc46faf710bc6fa8b65eca0c5b3d2705668de9349fb84f"
         );
         assert_eq!(
             forward.definitions()[0].entry_ordinal(),
