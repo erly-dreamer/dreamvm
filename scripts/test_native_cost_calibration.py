@@ -38,8 +38,11 @@ def census() -> dict:
                 "pole": "stateless",
                 "authoring_surface": "dream-bif",
                 "cost_origin": "default",
+                "evaluated_shape": "constant",
+                "evaluated_constant": 1,
                 "schedule": "normal",
                 "charge_owner": "descriptor",
+                "capability": None,
                 "disposition": "eligible-default-advisory",
                 "arity": 1,
             }
@@ -49,13 +52,14 @@ def census() -> dict:
 
 def sidecar() -> dict:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "semantic_inventory_sha256": INVENTORY,
         "cases": [
             {
                 "id": f"case-{work_units}",
                 "identity": IDENTITY,
                 "fingerprint_sha256": FINGERPRINT,
+                "execution_contract": "repeatable-side-effect-free",
                 "axis": {"name": "items", "unit": "element"},
                 "work_units": work_units,
                 # ETF external term format: a proper one-element list containing nil.
@@ -75,6 +79,14 @@ def fit(instructions: float) -> dict:
         "relative_spread_by_iterations": {"1000": 0.0},
         "relative_slope_spread": 0.0,
     }
+
+
+def explicit_census() -> dict:
+    result = census()
+    entry = result["entries"][0]
+    entry["cost_origin"] = "explicit"
+    entry["disposition"] = "source-explicit-authoritative"
+    return result
 
 
 def measured(work_units: int) -> dict:
@@ -200,8 +212,11 @@ class EvidenceTests(unittest.TestCase):
             "indeterminate",
         )
 
-    def test_sidecar_binding_and_eligibility_are_fail_closed(self) -> None:
+    def test_sidecar_binding_and_observation_are_fail_closed(self) -> None:
         checked = calibration.validate_census_and_sidecar(census(), sidecar())
+        self.assertEqual(len(checked), 3)
+
+        checked = calibration.validate_census_and_sidecar(explicit_census(), sidecar())
         self.assertEqual(len(checked), 3)
 
         stale = sidecar()
@@ -209,10 +224,33 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(calibration.CalibrationError, "stale"):
             calibration.validate_census_and_sidecar(census(), stale)
 
-        ineligible = census()
-        ineligible["entries"][0]["cost_origin"] = "explicit"
-        with self.assertRaisesRegex(calibration.CalibrationError, "not measurement-eligible"):
+        missing_contract = sidecar()
+        del missing_contract["cases"][0]["execution_contract"]
+        with self.assertRaisesRegex(calibration.CalibrationError, "execution_contract"):
+            calibration.validate_census_and_sidecar(explicit_census(), missing_contract)
+
+        ineligible = explicit_census()
+        ineligible["entries"][0]["evaluated_shape"] = "dynamic-callback"
+        ineligible["entries"][0]["evaluated_constant"] = None
+        with self.assertRaisesRegex(calibration.CalibrationError, "not observable"):
             calibration.validate_census_and_sidecar(ineligible, sidecar())
+
+        mismatched_policy = explicit_census()
+        mismatched_policy["entries"][0]["disposition"] = "eligible-default-advisory"
+        with self.assertRaisesRegex(calibration.CalibrationError, "not observable"):
+            calibration.validate_census_and_sidecar(mismatched_policy, sidecar())
+
+        for field, value in (
+            ("pole", "process"),
+            ("authoring_surface", "rustler"),
+            ("schedule", "dirty-cpu"),
+            ("charge_owner", "descriptor-and-continuation"),
+            ("capability", "network"),
+        ):
+            ineligible = explicit_census()
+            ineligible["entries"][0][field] = value
+            with self.assertRaisesRegex(calibration.CalibrationError, "not observable"):
+                calibration.validate_census_and_sidecar(ineligible, sidecar())
 
     def test_evidence_is_canonical_and_never_recommends_a_cost(self) -> None:
         packet = calibration.build_evidence(
@@ -225,10 +263,45 @@ class EvidenceTests(unittest.TestCase):
             rounds=3,
             noise_threshold=0.02,
         )
+        self.assertEqual(packet["schema_version"], 2)
+        self.assertEqual(
+            packet["evidence_basis"],
+            "dreamvm.native-costs.advisory-work-evidence.v2",
+        )
         self.assertEqual(packet["entries"][0]["classification"], "growing")
+        self.assertEqual(
+            packet["entries"][0]["policy_disposition"],
+            "eligible-default-advisory",
+        )
+        self.assertEqual(
+            packet["entries"][0]["observation_disposition"],
+            "advisory-physical-work-only",
+        )
         self.assertIsNone(packet["entries"][0]["recommended_descriptor_cost"])
+        self.assertEqual(
+            packet["entries"][0]["recommendation_status"],
+            "no-policy-recommendation",
+        )
         digest = packet.pop("evidence_sha256")
         self.assertEqual(digest, calibration.sha256_json(packet))
+
+        explicit_packet = calibration.build_evidence(
+            explicit_census(),
+            sidecar(),
+            [measured(work_units) for work_units in (1, 10, 100)],
+            verified_executable_sha256="c" * 64,
+            host_provenance=host_provenance(),
+            base_iterations=1000,
+            rounds=3,
+            noise_threshold=0.02,
+        )
+        self.assertEqual(
+            explicit_packet["entries"][0]["policy_disposition"],
+            "source-explicit-authoritative",
+        )
+        self.assertIsNone(
+            explicit_packet["entries"][0]["recommended_descriptor_cost"]
+        )
 
         changed = [measured(work_units) for work_units in (1, 10, 100)]
         changed[0]["work_units"] = 2

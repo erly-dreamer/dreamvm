@@ -260,15 +260,15 @@ pub(crate) fn run_subject(
     };
 
     // A previous in-process command cannot leave body-owned accounting in this
-    // measurement. Eligible entries are descriptor-only, so any new value is a
-    // declaration bug and is rejected below rather than timed as target work.
+    // observation. Observable entries are descriptor-only, so any new value is
+    // a declaration bug and is rejected below rather than timed as target work.
     let _ = dreamvm_error::extra_reductions::take_extra_reductions();
     invoke_subject(func, &args, SUBJECT_WARMUP_ITERATIONS, "warmup")?;
     let outcome = invoke_subject(func, &args, iterations, "measurement")?;
     let extra = dreamvm_error::extra_reductions::take_extra_reductions();
     if extra != 0 {
         return Err(format!(
-            "eligible descriptor-owned native-cost subject reported {extra} body reductions"
+            "observable descriptor-owned native-cost subject reported {extra} body reductions"
         ));
     }
     let outcome_bytes = dreamvm_etf::term_to_binary(&outcome)
@@ -303,14 +303,20 @@ fn validate_subject_entry(item: &InventoryEntry) -> Result<(), String> {
             entry.pole
         ));
     }
-    if item.source.metadata.authoring_surface != NativeAuthoringSurface::DreamBif
-        || item.source.metadata.declared_provenance != DeclaredBifCostProvenance::Default
-        || item.source.metadata.schedule != BifSchedule::Normal
-        || item.source.metadata.charge_owner != ReductionChargeOwner::DispatchDescriptor
-        || entry.disposition != "eligible-default-advisory"
+    let metadata = item.source.metadata;
+    let expected_disposition = match metadata.declared_provenance {
+        DeclaredBifCostProvenance::Explicit => "source-explicit-authoritative",
+        DeclaredBifCostProvenance::Default => "eligible-default-advisory",
+    };
+    if metadata.authoring_surface != NativeAuthoringSurface::DreamBif
+        || metadata.schedule != BifSchedule::Normal
+        || metadata.charge_owner != ReductionChargeOwner::DispatchDescriptor
+        || item.source.cost_model.constant().is_none()
+        || item.source.capability.is_some()
+        || entry.disposition != expected_disposition
     {
         return Err(format!(
-            "native-cost subject refuses disposition `{}`; only normal stateless DREAM defaults with descriptor-owned charging are eligible",
+            "native-cost subject refuses disposition `{}`; only capability-free normal stateless DREAM constants with descriptor-owned charging are observable",
             entry.disposition
         ));
     }
@@ -814,6 +820,13 @@ mod tests {
         }
     }
 
+    fn inventory_entry(source: RegistrationSource) -> InventoryEntry {
+        InventoryEntry {
+            report: entry(source),
+            source,
+        }
+    }
+
     #[test]
     fn canonical_order_and_hash_ignore_input_and_function_pointer_order() {
         let first = canonical_entries(vec![source("z", "b"), source("a", "a")]).unwrap();
@@ -861,6 +874,43 @@ mod tests {
             sha256_json(&entry.canonical_semantics().unwrap()).unwrap(),
             "the emitted fingerprint is recomputable by omitting the two fingerprint fields"
         );
+    }
+
+    #[test]
+    fn offline_observation_preserves_policy_and_rejects_unsafe_shapes() {
+        let default = source("a", "default");
+        validate_subject_entry(&inventory_entry(default)).unwrap();
+
+        let mut explicit = source("a", "explicit");
+        explicit.metadata.declared_provenance = DeclaredBifCostProvenance::Explicit;
+        explicit.metadata.declared_cost_kind = DeclaredBifCostKind::Literal;
+        explicit.metadata.declared_cost = Some("1");
+        let explicit = inventory_entry(explicit);
+        assert_eq!(explicit.report.disposition, "source-explicit-authoritative");
+        validate_subject_entry(&explicit).unwrap();
+
+        let mut dynamic = source("a", "dynamic");
+        dynamic.cost_model = BifCostModel::NativeCallback {
+            callback: dynamic_test_cost,
+            expression: "len(arg1)",
+        };
+        assert!(validate_subject_entry(&inventory_entry(dynamic)).is_err());
+
+        let mut capable = source("a", "capable");
+        capable.capability = Some("network");
+        assert!(validate_subject_entry(&inventory_entry(capable)).is_err());
+
+        let mut process = source("a", "process");
+        process.pole = Pole::Process;
+        assert!(validate_subject_entry(&inventory_entry(process)).is_err());
+
+        let mut dirty = source("a", "dirty");
+        dirty.metadata.schedule = BifSchedule::DirtyCpu;
+        assert!(validate_subject_entry(&inventory_entry(dirty)).is_err());
+
+        let mut split = source("a", "split");
+        split.metadata.charge_owner = ReductionChargeOwner::DispatchDescriptorAndContinuation;
+        assert!(validate_subject_entry(&inventory_entry(split)).is_err());
     }
 
     #[test]

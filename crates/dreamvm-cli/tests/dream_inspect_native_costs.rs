@@ -77,8 +77,61 @@ fn plain_cli_emits_the_versioned_live_inventory() {
 }
 
 #[test]
-fn hidden_subject_runs_only_an_exact_eligible_stateless_entry() {
+fn hidden_subject_observes_exact_stateless_constants_without_changing_policy() {
     let report = census();
+    let encode_hex = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["module"] == "binary"
+                && entry["function"] == "encode_hex"
+                && entry["arity"] == 1
+                && entry["pole"] == "stateless"
+        })
+        .expect("the stock executable carries binary:encode_hex/1");
+    assert_eq!(
+        encode_hex["disposition"], "source-explicit-authoritative",
+        "offline observation must not weaken the source policy"
+    );
+    assert_eq!(encode_hex["evaluated_shape"], "constant");
+    assert!(encode_hex["capability"].is_null());
+
+    let args = dreamvm_term::Term::cons(
+        dreamvm_term::Term::binary(vec![0xab, 0xcd]),
+        dreamvm_term::Term::nil(),
+    );
+    let args_hex = hex(&dreamvm_etf::term_to_binary(&args).unwrap());
+    let target = Command::cargo_bin("dreamvm")
+        .unwrap()
+        .args([
+            "__native-cost-subject",
+            "--identity",
+            encode_hex["identity"].as_str().unwrap(),
+            "--fingerprint",
+            encode_hex["fingerprint_sha256"].as_str().unwrap(),
+            "--args-etf-hex",
+            &args_hex,
+            "--iterations",
+            "2",
+            "--mode",
+            "target",
+        ])
+        .output()
+        .expect("source-explicit constant subject runs");
+    assert!(
+        target.status.success(),
+        "{}",
+        String::from_utf8_lossy(&target.stderr)
+    );
+    let target: serde_json::Value = serde_json::from_slice(&target.stdout).unwrap();
+    let expected = dreamvm_etf::term_to_binary(&dreamvm_term::Term::binary(b"ABCD".to_vec()))
+        .expect("expected result encodes");
+    assert_eq!(
+        target["outcome_etf_sha256"],
+        format!("{:x}", Sha256::digest(expected))
+    );
+
     let mc_iterator = report["entries"]
         .as_array()
         .unwrap()
@@ -129,7 +182,7 @@ fn hidden_subject_runs_only_an_exact_eligible_stateless_entry() {
         .expect("continuation-owned subject is rejected");
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains(
-        "only normal stateless DREAM defaults with descriptor-owned charging are eligible"
+        "only capability-free normal stateless DREAM constants with descriptor-owned charging are observable"
     ));
 
     let mut stale = fingerprint.to_owned();
@@ -154,33 +207,32 @@ fn hidden_subject_runs_only_an_exact_eligible_stateless_entry() {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("fingerprint is stale"));
 
-    let explicit = report["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| {
-            entry["pole"] == "stateless" && entry["disposition"] == "source-explicit-authoritative"
-        })
-        .unwrap();
-    let rejected = Command::cargo_bin("dreamvm")
+    let control = Command::cargo_bin("dreamvm")
         .unwrap()
         .args([
             "__native-cost-subject",
             "--identity",
-            explicit["identity"].as_str().unwrap(),
+            encode_hex["identity"].as_str().unwrap(),
             "--fingerprint",
-            explicit["fingerprint_sha256"].as_str().unwrap(),
+            encode_hex["fingerprint_sha256"].as_str().unwrap(),
             "--args-etf-hex",
             &args_hex,
             "--iterations",
-            "1",
+            "2",
             "--mode",
-            "target",
+            "control",
         ])
         .output()
-        .expect("explicit entry is rejected");
-    assert!(!rejected.status.success());
+        .expect("equal-arity control runs");
     assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("only normal stateless DREAM defaults")
+        control.status.success(),
+        "{}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let control: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
+    let expected = dreamvm_etf::term_to_binary(&dreamvm_term::Term::nil()).unwrap();
+    assert_eq!(
+        control["outcome_etf_sha256"],
+        format!("{:x}", Sha256::digest(expected))
     );
 }

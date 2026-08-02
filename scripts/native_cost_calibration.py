@@ -21,10 +21,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 1
-SIDECAR_SCHEMA_VERSION = 1
-EVIDENCE_BASIS = "dreamvm.native-costs.advisory-work-evidence.v1"
+SCHEMA_VERSION = 2
+SIDECAR_SCHEMA_VERSION = 2
+EVIDENCE_BASIS = "dreamvm.native-costs.advisory-work-evidence.v2"
 SUBJECT_BASIS = "dreamvm.native-costs.measurement-subject.v1"
+EXECUTION_CONTRACT = "repeatable-side-effect-free"
+OBSERVATION_DISPOSITION = "advisory-physical-work-only"
 EVENTS = ("instructions", "cycles", "task-clock")
 PERF_EVENTS = "instructions:u,cycles:u,task-clock:u"
 MIN_RUNNING_PERCENT = 99.0
@@ -385,6 +387,27 @@ def classify_work(points: list[tuple[int, float]]) -> dict[str, Any]:
     }
 
 
+def is_observable_entry(entry: dict[str, Any]) -> bool:
+    """Return whether the offline subject may observe this exact entry."""
+
+    policy = (entry.get("cost_origin"), entry.get("disposition"))
+    return (
+        entry.get("pole") == "stateless"
+        and entry.get("authoring_surface") == "dream-bif"
+        and entry.get("evaluated_shape") == "constant"
+        and isinstance(entry.get("evaluated_constant"), int)
+        and not isinstance(entry.get("evaluated_constant"), bool)
+        and entry.get("schedule") == "normal"
+        and entry.get("charge_owner") == "descriptor"
+        and entry.get("capability") is None
+        and policy
+        in {
+            ("default", "eligible-default-advisory"),
+            ("explicit", "source-explicit-authoritative"),
+        }
+    )
+
+
 def validate_census_and_sidecar(
     census: dict[str, Any], sidecar: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -417,15 +440,13 @@ def validate_census_and_sidecar(
             raise CalibrationError(f"sidecar case {case_id!r} names an absent identity")
         if case.get("fingerprint_sha256") != entry.get("fingerprint_sha256"):
             raise CalibrationError(f"sidecar case {case_id!r} has a stale entry fingerprint")
-        if not (
-            entry.get("pole") == "stateless"
-            and entry.get("authoring_surface") == "dream-bif"
-            and entry.get("cost_origin") == "default"
-            and entry.get("schedule") == "normal"
-            and entry.get("charge_owner") == "descriptor"
-            and entry.get("disposition") == "eligible-default-advisory"
-        ):
-            raise CalibrationError(f"sidecar case {case_id!r} is not measurement-eligible")
+        if not is_observable_entry(entry):
+            raise CalibrationError(f"sidecar case {case_id!r} is not observable")
+        if case.get("execution_contract") != EXECUTION_CONTRACT:
+            raise CalibrationError(
+                f"sidecar case {case_id!r} must declare execution_contract "
+                f"{EXECUTION_CONTRACT!r}"
+            )
         axis = case.get("axis")
         if not isinstance(axis, dict) or not all(
             isinstance(axis.get(field), str) and axis[field] for field in ("name", "unit")
@@ -611,6 +632,8 @@ def build_evidence(
 
     entries = []
     for (identity, fingerprint, axis_name, axis_unit), values in sorted(groups.items()):
+        source = by_id[values[0]["id"]]
+        policy_disposition = source["entry"]["disposition"]
         classification = classify_work(
             [(value["work_units"], value["body_instructions_per_call"]) for value in values]
         )
@@ -618,12 +641,14 @@ def build_evidence(
             {
                 "identity": identity,
                 "fingerprint_sha256": fingerprint,
-                "disposition": "eligible-default-advisory",
+                "policy_disposition": policy_disposition,
+                "observation_disposition": OBSERVATION_DISPOSITION,
+                "execution_contract": EXECUTION_CONTRACT,
                 "axis": {"name": axis_name, "unit": axis_unit},
                 "cases": sorted(values, key=lambda value: (value["work_units"], value["id"])),
                 **classification,
                 "recommended_descriptor_cost": None,
-                "recommendation_status": "advisory-work-evidence-only",
+                "recommendation_status": "no-policy-recommendation",
             }
         )
 

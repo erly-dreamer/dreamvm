@@ -1,6 +1,6 @@
 # Advisory native-cost measurement
 
-`scripts/native_cost_calibration.py` measures whether one eligible native
+`scripts/native_cost_calibration.py` measures whether one observable native
 function's work is flat or grows over a maintainer-chosen input axis. It emits
 reproducible evidence. It does not derive BEAM reductions, recommend a
 descriptor cost, write a cost table, or change runtime accounting.
@@ -17,20 +17,26 @@ census and fails closed unless every checked case binds all of these facts:
 - the census semantic-inventory hash;
 - the row's exact identity and semantic fingerprint;
 - a stateless function authored with DREAM's `#[bif]` surface;
-- default cost origin, normal scheduling, and descriptor-owned charging; and
-- the `eligible-default-advisory` disposition.
+- a constant model, normal scheduling, descriptor-owned charging, and no
+  capability; and
+- either a source default or a source-explicit policy disposition.
 
-Explicit costs, Rustler compatibility registrations, dirty functions,
-split-owner or legacy registrations, process-aware functions, environment-
-aware functions, and stale census rows are not measurement subjects. This
-boundary prevents a physical-work observation from silently overriding an OTP
-compatibility contract or timing a function without its required context.
+Source-explicit policy stays authoritative even when its physical work is
+observed. Rustler compatibility registrations, dirty functions, dynamic cost
+callbacks, split-owner or legacy registrations, process-aware functions,
+environment-aware functions, capability-bearing entries, and stale census rows
+are not measurement subjects. This boundary prevents an observation from
+timing a function without its required context. The evidence format separately
+records policy and observation dispositions, so measurement cannot look like
+permission to replace a source declaration.
 
 Each case supplies one canonical ETF value containing the function's proper
-argument list. The subject rejects the case if the ETF is non-canonical, has
-the wrong arity, or if the function panics, raises, traps, yields, parks,
-requests a callback, or reports body-owned reductions. Resources and invented
-process or environment contexts are intentionally unsupported.
+argument list and declares `repeatable-side-effect-free`. This is a reviewed
+maintainer contract: the subject will invoke the same entry and arguments many
+times without setup or teardown. The subject rejects the case if the ETF is
+non-canonical, has the wrong arity, or if the function panics, raises, traps,
+yields, parks, requests a callback, or reports body-owned reductions. Resources
+and invented process or environment contexts are intentionally unsupported.
 
 ## Prepare checked cases
 
@@ -39,7 +45,12 @@ Build the executable to be measured and save its census:
 ```console
 cargo build --release -p dreamvm-cli
 target/release/dreamvm inspect native-costs --json > /tmp/native-cost-census.json
-jq '.entries[] | select(.disposition == "eligible-default-advisory")' \
+jq '.entries[] | select(.pole == "stateless") \
+  | select(.evaluated_shape == "constant") \
+  | select(.schedule == "normal" and .charge_owner == "descriptor") \
+  | select(.capability == null) \
+  | select(.disposition == "eligible-default-advisory" \
+        or .disposition == "source-explicit-authoritative")' \
   /tmp/native-cost-census.json
 ```
 
@@ -51,13 +62,14 @@ one-argument list containing an empty map.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "semantic_inventory_sha256": "<copy from the census>",
   "cases": [
     {
       "id": "empty-map",
       "identity": "<copy the complete census identity>",
       "fingerprint_sha256": "<copy the row fingerprint>",
+      "execution_contract": "repeatable-side-effect-free",
       "axis": { "name": "map entries", "unit": "entry" },
       "work_units": 0,
       "args_etf_hex": "836c0000000174000000006a"
@@ -66,9 +78,10 @@ one-argument list containing an empty map.
 }
 ```
 
-The sidecar is deliberately hand-checked. Automatic sample synthesis would
-need to understand semantic preconditions, resources, and worst-case paths;
-this first slice does not pretend that Rust types supply those answers.
+The sidecar is deliberately hand-checked. The execution contract is a review
+assertion rather than inferred purity. Automatic sample synthesis would need
+to understand semantic preconditions, resources, side effects, and worst-case
+paths; this slice does not pretend that Rust types supply those answers.
 
 ## Collect evidence
 
@@ -120,7 +133,10 @@ Grouped cases receive one of three advisory classifications:
   work axis; or
 - `indeterminate`: the checked cases establish neither conclusion.
 
-`recommended_descriptor_cost` is always `null`. Instructions are a useful
+Each evidence row copies the census's `policy_disposition` and separately
+records `observation_disposition` as `advisory-physical-work-only`.
+`recommended_descriptor_cost` is always `null`, and `recommendation_status` is
+`no-policy-recommendation`. Instructions are a useful
 physical-work signal, but OTP reductions are a scheduler-semantic budget with
 baseline calls, explicit consumption, continuation, and trap behavior. There
 is no universal conversion from one to the other. A future cost policy must be

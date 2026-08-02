@@ -66,6 +66,13 @@ The dispositions are deliberately conservative:
   descriptor; and
 - `legacy-incomplete`: a manual row lacks complete source metadata.
 
+These are scheduler-policy dispositions, not measurement permissions. The
+offline advisory harness may observe a reviewed, capability-free, normal
+stateless constant whose descriptor owns charging, including a
+`source-explicit-authoritative` row. Its evidence preserves that policy
+disposition separately from the advisory observation disposition and never
+recommends or installs a replacement cost.
+
 `coverage_gaps` names cost-owning mechanisms outside the three inventories.
 The actual handlers and live charges in the ordered interpreter
 runtime-intercept chain are outside this report, even when a fallback or shadow
@@ -111,4 +118,5 @@ The census preserves declaration evidence; it does not establish whether a
 cost is accurate. Measurement, calibration methodology, review policy, and any
 future opt-in overlay are separate work. An overlay must consume a reviewed
 semantic inventory rather than keying behavior to an executable hash, and must
-not silently override authoritative or report-only rows.
+not silently override authoritative or report-only rows. Observing an explicit
+row does not make it eligible for an overlay.

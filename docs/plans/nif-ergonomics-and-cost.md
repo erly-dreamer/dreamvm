@@ -82,6 +82,11 @@ commitments nor completed work.
   growing, or indeterminate.
 - [x] Keep the calibrator advisory: it does not translate instructions into
   reductions, recommend a policy value, or install an overlay.
+- [x] Separate observation from overlay eligibility. Reviewed,
+  repeatable-side-effect-free cases may measure capability-free normal
+  stateless constants with descriptor-owned charging, including
+  source-explicit rows, while evidence preserves the authoritative policy
+  disposition and emits no policy recommendation.
 - [x] Publish the reproducible maintainer runbook and preserve measurement
   evidence separately from scheduler policy.
 
