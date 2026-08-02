@@ -117,6 +117,13 @@ impl TlsDistConnection {
     /// `erly-erldist-blocking`.
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn pending_write_bytes(&self) -> usize;
+    /// Current dead-peer timeout and derived keepalive cadence.
+    pub fn net_ticktime(&self) -> Duration;
+    pub fn tick_interval(&self) -> Duration;
+    /// Per-connection primitive beneath OTP's fleet-level ticktime
+    /// transition; preserves intensity and rescales the live deadline.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration)
+        -> Result<(), TlsDistBlockingError>;
     /// Same probe as the plaintext sibling: RegSend to rex with
     /// `erlang:node/0`, round-trip timed.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError>;
@@ -863,7 +870,8 @@ deferred for concrete engineering reasons.
   `TlsDistConnection` (with `send`, `send_blocking`, `poll`, `peer`,
   `negotiated_flags`, `negotiated_tls_version`,
   `negotiated_cipher_suite`, `lifecycle_events`,
-  `pending_write_bytes`, `health_check`, `stats`, `close`,
+  `pending_write_bytes`, `net_ticktime`, `tick_interval`,
+  `set_net_ticktime`, `health_check`, `stats`, `close`,
   `Drop`), `TlsDistConnectionStats`, `TlsConnectOptions`,
   `TlsAcceptOptions`, `TlsConfig`, `TlsServerConfig`,
   `TlsClientMode`, `TlsServerMode`, the `ServerCertVerifier`

@@ -289,15 +289,30 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 async fn connect_and_accept(
     client_tls: TlsConfig,
+    build_server_tls: impl FnMut() -> TlsServerConfig,
+) -> (
+    erly_erldist_tls_tokio::TlsDistConnection,
+    erly_erldist_tls_tokio::TlsDistConnection,
+) {
+    connect_and_accept_with_tick_intensity(client_tls, build_server_tls, 4).await
+}
+
+async fn connect_and_accept_with_tick_intensity(
+    client_tls: TlsConfig,
     mut build_server_tls: impl FnMut() -> TlsServerConfig,
+    tick_intensity: u32,
 ) -> (
     erly_erldist_tls_tokio::TlsDistConnection,
     erly_erldist_tls_tokio::TlsDistConnection,
 ) {
     let acceptor_id = acceptor_identity("server@127.0.0.1");
 
-    let (addr, mut listener) =
-        bind_test_listener_retry(&acceptor_id, |_addr| accept_opts(build_server_tls())).await;
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        let mut options = accept_opts(build_server_tls());
+        options.tick_intensity = tick_intensity;
+        options
+    })
+    .await;
 
     // Accept in a background task.
     let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
@@ -311,7 +326,7 @@ async fn connect_and_accept(
         connect_timeout: Duration::from_secs(10),
         handshake_timeout: Duration::from_secs(10),
         net_ticktime: Duration::from_secs(60),
-        tick_intensity: 4,
+        tick_intensity,
         max_pending_writes_bytes: 16 * 1024 * 1024,
         backpressure_warn_pct: 50,
         backpressure_recover_pct: 25,
@@ -601,6 +616,85 @@ async fn health_check_idle_connection_succeeds() {
         events.is_empty(),
         "tick-only health check must not surface application events: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn live_ticktime_setter_updates_tls_connection_cadence() {
+    let certs = generate_test_certs();
+    let (mut client_conn, mut server_conn) = connect_and_accept_with_tick_intensity(
+        insecure_tls_config(),
+        || insecure_server_config(&certs),
+        8,
+    )
+    .await;
+
+    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(60));
+    assert_eq!(client_conn.tick_interval(), Duration::from_millis(7_500));
+    assert_eq!(server_conn.net_ticktime(), Duration::from_secs(60));
+    assert_eq!(server_conn.tick_interval(), Duration::from_millis(7_500));
+
+    client_conn
+        .set_net_ticktime(Duration::from_secs(20))
+        .expect("20 seconds over intensity 8 is valid");
+    server_conn
+        .set_net_ticktime(Duration::from_secs(20))
+        .expect("20 seconds over intensity 8 is valid");
+    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(20));
+    assert_eq!(client_conn.tick_interval(), Duration::from_millis(2_500));
+    assert_eq!(server_conn.net_ticktime(), Duration::from_secs(20));
+    assert_eq!(server_conn.tick_interval(), Duration::from_millis(2_500));
+
+    let error = client_conn
+        .set_net_ticktime(Duration::from_millis(3))
+        .expect_err("a sub-millisecond interval must be rejected");
+    assert!(matches!(error, TlsDistTokioError::InvalidConfig { .. }));
+    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(20));
+    assert_eq!(client_conn.tick_interval(), Duration::from_millis(2_500));
+}
+
+#[tokio::test]
+async fn connect_rejects_sub_millisecond_initial_tick_interval() {
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let options = erly_erldist_tls_tokio::TlsConnectOptions {
+        net_ticktime: Duration::from_millis(3),
+        tick_intensity: 4,
+        tls: insecure_tls_config(),
+        ..Default::default()
+    };
+
+    let error = connect_at(
+        SocketAddr::from(([127, 0, 0, 1], 1)),
+        &local_id,
+        &peer,
+        COOKIE,
+        &options,
+    )
+    .await
+    .expect_err("invalid cadence must fail before connecting");
+    assert!(matches!(error, TlsDistTokioError::InvalidConfig { .. }));
+}
+
+#[tokio::test]
+async fn bind_rejects_sub_millisecond_initial_tick_interval() {
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut options = accept_opts(insecure_server_config(&certs));
+    options.net_ticktime = Duration::from_millis(3);
+    options.tick_intensity = 4;
+
+    let result = bind_without_epmd(
+        &acceptor_id,
+        COOKIE,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        options,
+    )
+    .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("invalid cadence must fail before binding"),
+    };
+    assert!(matches!(error, TlsDistTokioError::InvalidConfig { .. }));
 }
 
 #[tokio::test]

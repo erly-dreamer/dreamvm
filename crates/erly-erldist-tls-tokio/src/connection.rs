@@ -52,12 +52,19 @@ pub(crate) struct TlsDistState {
     pub(crate) peer_info: PeerInfo,
     pub(crate) negotiated_flags: DFlags,
     pub(crate) net_ticktime: Duration,
+    /// Divisor retained across live ticktime changes.
+    pub(crate) tick_intensity: u32,
     pub(crate) tick_interval: Duration,
     max_pending_writes_bytes: usize,
     backpressure_warn_pct: u8,
     backpressure_recover_pct: u8,
     pub(crate) last_write_at: Instant,
     pub(crate) last_read_at: Instant,
+    /// Deadline at which a silent peer becomes not responding.
+    ///
+    /// Kept separately from `last_read_at` so a live ticktime change can
+    /// preserve the fraction of the existing deadline already consumed.
+    pub(crate) not_responding_at: Instant,
     pub(crate) event_queue: VecDeque<DistEvent>,
     lifecycle_queue: VecDeque<DistConnectionEvent>,
     pub(crate) closed_signaled: bool,
@@ -93,6 +100,7 @@ impl TlsDistState {
         peer_info: PeerInfo,
         negotiated_flags: DFlags,
         net_ticktime: Duration,
+        tick_intensity: u32,
         tick_interval: Duration,
         max_pending_writes_bytes: usize,
         backpressure_warn_pct: u8,
@@ -113,12 +121,14 @@ impl TlsDistState {
             peer_info,
             negotiated_flags,
             net_ticktime,
+            tick_intensity,
             tick_interval,
             max_pending_writes_bytes,
             backpressure_warn_pct,
             backpressure_recover_pct,
             last_write_at: now,
             last_read_at: now,
+            not_responding_at: now + net_ticktime,
             event_queue: VecDeque::new(),
             lifecycle_queue,
             closed_signaled: false,
@@ -253,6 +263,7 @@ impl TlsDistState {
         };
         self.bytes_received += data.len() as u64;
         self.last_read_at = Instant::now();
+        self.not_responding_at = self.last_read_at + self.net_ticktime;
         self.last_event_at = Some(self.last_read_at);
         conn.feed_bytes(data)
     }
@@ -309,7 +320,33 @@ impl TlsDistState {
     }
 
     pub(crate) fn is_peer_not_responding(&self) -> bool {
-        self.last_read_at.elapsed() > self.net_ticktime
+        Instant::now() > self.not_responding_at
+    }
+
+    /// Change the net tick time on a live TLS connection.
+    ///
+    /// Preserves `tick_intensity`, recomputes the periodic cadence, and
+    /// rescales the outstanding dead-peer deadline so shortening cannot
+    /// declare a quiet connection dead immediately. The caller owns OTP's
+    /// fleet-level transition protocol and rounding.
+    pub(crate) fn set_net_ticktime(
+        &mut self,
+        net_ticktime: Duration,
+    ) -> Result<(), TlsDistTokioError> {
+        let tick_interval = net_ticktime / self.tick_intensity;
+        if tick_interval < Duration::from_millis(1) {
+            return Err(TlsDistTokioError::InvalidConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                         increase net_ticktime or decrease tick_intensity",
+            });
+        }
+
+        let now = Instant::now();
+        let remaining = self.not_responding_at.saturating_duration_since(now);
+        self.not_responding_at = now + rescale(remaining, self.net_ticktime, net_ticktime);
+        self.net_ticktime = net_ticktime;
+        self.tick_interval = tick_interval;
+        Ok(())
     }
 
     /// Whether the peer is hidden, i.e. `publish_type = hidden`.
@@ -391,6 +428,19 @@ impl TlsDistState {
         self.push_lifecycle(DistConnectionEvent::TickSent);
         Ok(())
     }
+}
+
+/// Rescale an outstanding deadline from `old` ticktime to `new`, preserving
+/// the fraction not yet consumed.
+fn rescale(remaining: Duration, old: Duration, new: Duration) -> Duration {
+    debug_assert!(!old.is_zero(), "net_ticktime is validated non-zero");
+    let scaled = remaining
+        .as_nanos()
+        .checked_mul(new.as_nanos())
+        .map(|product| product / old.as_nanos())
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .map_or(new, Duration::from_nanos);
+    scaled.min(new)
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +604,32 @@ where
     /// vanishing into rustls.
     pub fn pending_write_bytes(&self) -> usize {
         self.state.write_buf_len()
+    }
+
+    /// The net tick time currently in force for this connection.
+    pub fn net_ticktime(&self) -> Duration {
+        self.state.net_ticktime
+    }
+
+    /// The keepalive cadence, `net_ticktime / tick_intensity`.
+    pub fn tick_interval(&self) -> Duration {
+        self.state.tick_interval
+    }
+
+    /// Change the net tick time on this live TLS connection.
+    ///
+    /// The tick intensity is preserved and the new cadence takes effect on the
+    /// next poll. The outstanding dead-peer deadline is rescaled rather than
+    /// reset, matching the plaintext adapter. This is the per-connection
+    /// primitive beneath OTP's fleet-level `set_net_ticktime/2` transition;
+    /// callers still own rounding, auxiliary ticks, and deferred shortening.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsDistTokioError::InvalidConfig`] when the derived interval
+    /// would be under one millisecond. The connection is unchanged on error.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), TlsDistTokioError> {
+        self.state.set_net_ticktime(net_ticktime)
     }
 
     /// Encode and QUEUE a message for transmission WITHOUT flushing to the socket
@@ -1182,6 +1258,7 @@ mod tests {
             peer_info,
             negotiated_flags,
             Duration::from_secs(60),
+            4,
             Duration::from_secs(15),
             16 * 1024 * 1024,
             50,
@@ -1315,6 +1392,57 @@ mod tests {
         assert!(
             state.should_send_tick(),
             "the read baseline must advance with each tick"
+        );
+    }
+
+    #[test]
+    fn live_ticktime_change_updates_cadence_and_preserves_deadline_fraction() {
+        let (conn, _) = make_connection_pair();
+        let mut state =
+            make_state_with_flags(conn, DFlags::default().set(erly_erldist::DFlag::Published));
+
+        state.last_write_at = Instant::now() - Duration::from_secs(6);
+        state.not_responding_at = Instant::now() + Duration::from_secs(30);
+        assert!(!state.should_send_tick(), "6 seconds is inside 15 seconds");
+
+        state
+            .set_net_ticktime(Duration::from_secs(20))
+            .expect("20 seconds over intensity 4 is valid");
+        assert_eq!(state.tick_interval, Duration::from_secs(5));
+        assert!(state.should_send_tick(), "6 seconds is past 5 seconds");
+        let left = state
+            .not_responding_at
+            .saturating_duration_since(Instant::now());
+        assert!(
+            left > Duration::from_secs(9) && left <= Duration::from_secs(10),
+            "half of the new deadline must remain, got {left:?}"
+        );
+    }
+
+    #[test]
+    fn refused_ticktime_change_leaves_tls_state_untouched() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+        let before = (
+            state.net_ticktime,
+            state.tick_interval,
+            state.not_responding_at,
+        );
+
+        let error = state
+            .set_net_ticktime(Duration::from_millis(3))
+            .expect_err("3 ms over intensity 4 is below the one-millisecond floor");
+        assert!(matches!(
+            error,
+            crate::TlsDistTokioError::InvalidConfig { .. }
+        ));
+        assert_eq!(
+            (
+                state.net_ticktime,
+                state.tick_interval,
+                state.not_responding_at
+            ),
+            before
         );
     }
 

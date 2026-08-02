@@ -667,6 +667,7 @@ where
         peer_info,
         negotiated_flags,
         options.net_ticktime,
+        options.tick_intensity,
         options.tick_interval(),
         options.max_pending_writes_bytes,
         options.backpressure_warn_pct,

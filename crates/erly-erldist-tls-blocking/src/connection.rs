@@ -384,6 +384,35 @@ impl TlsDistConnection {
         self.state.write_buf_len()
     }
 
+    /// The current dead-peer timeout for this live TLS connection.
+    pub fn net_ticktime(&self) -> Duration {
+        self.state.net_ticktime()
+    }
+
+    /// The current keepalive cadence, `net_ticktime / tick_intensity`.
+    pub fn tick_interval(&self) -> Duration {
+        self.state.tick_interval()
+    }
+
+    /// Change the dead-peer timeout and periodic tick cadence in place.
+    ///
+    /// This is the per-connection primitive beneath OTP's fleet-level
+    /// `net_kernel:set_net_ticktime/2` transition protocol. It preserves the
+    /// configured tick intensity and rescales the outstanding dead-peer
+    /// deadline just like the plaintext blocking adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TlsDistBlockingError::InvalidTickConfig`] without changing
+    /// the connection when the new cadence would be under one millisecond.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), TlsDistBlockingError> {
+        self.state
+            .set_net_ticktime(net_ticktime)
+            .map_err(|_| TlsDistBlockingError::InvalidTickConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; increase net_ticktime or decrease tick_intensity",
+            })
+    }
+
     /// Drain and return all queued lifecycle events.
     ///
     /// The internal queue is bounded at 4096 entries; the oldest entry is

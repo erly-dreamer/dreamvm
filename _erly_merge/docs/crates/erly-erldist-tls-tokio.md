@@ -152,6 +152,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsDistConnection<S> {
     pub fn peer_certificate(&self)
         -> Option<&rustls::pki_types::CertificateDer<'static>>;
     pub fn pending_write_bytes(&self) -> usize;
+    pub fn net_ticktime(&self) -> Duration;
+    pub fn tick_interval(&self) -> Duration;
+
+    /// Change the ticktime on this live TLS connection while preserving the
+    /// configured intensity and the consumed fraction of its liveness deadline.
+    /// The caller owns OTP's fleet-level transition protocol.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration)
+        -> Result<(), TlsDistTokioError>;
 
     /// Encode and queue a message without flushing (accumulating producer
     /// seam; mirrors the plaintext `erly_erldist_tokio::DistConnection::enqueue`).
@@ -443,6 +451,13 @@ from a dedicated task.
 
 ## Tick policy
 
+The live connection exposes the same `net_ticktime`, `tick_interval`, and
+`set_net_ticktime` primitives as the plaintext tokio adapter. A successful
+change preserves the connection's tick intensity, applies the new cadence to
+the next poll, and rescales the outstanding not-responding deadline. It does
+not implement `net_kernel`'s fleet-level transition: rounding, auxiliary ticks,
+deferred shortening, and `{ongoing_change_to, T}` remain the caller's job.
+
 `should_send_tick` implements all three of OTP's `need_to_tick/4`
 clauses (`dist_util.erl:1231-1238`):
 
@@ -516,6 +531,8 @@ policy. Decode errors surface typed; format boundary errors do not panic.
 - mTLS configuration plus CA-valid/wrong-node rejection and verifier-panic
   containment tests.
 - health_check non-consuming liveness test.
+- live net-ticktime mutation tests: cadence update, deadline rescaling, and
+  rejection-without-mutation below the one-millisecond interval floor.
 
 ## Performance budget
 
