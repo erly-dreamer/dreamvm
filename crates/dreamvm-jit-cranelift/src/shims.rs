@@ -3435,8 +3435,8 @@ mod tests {
     #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
     use super::shim_bs_match;
     use super::{
-        runtime_helper_bindings, shim_bif1, shim_bs_get_binary2, shim_filter_rem_ne_zero,
-        shim_process_exit_wait_timeout, shim_store_bool, shim_store_int,
+        runtime_helper_bindings, shim_bif1, shim_bs_get_binary2, shim_counters_add_call_ext,
+        shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_bool, shim_store_int,
     };
 
     #[test]
@@ -3444,6 +3444,21 @@ mod tests {
         assert!(runtime_helper_bindings().iter().all(|binding| {
             binding.address() != shim_process_exit_wait_timeout as *const () as usize
         }));
+    }
+
+    fn dispatch_test_bif(
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        module: &str,
+        function: &str,
+        args: &[Term],
+    ) -> Term {
+        let bif = bif_table
+            .lookup(module, function, args.len() as u32)
+            .unwrap_or_else(|| panic!("missing {module}:{function}/{}", args.len()));
+        match bif_table.dispatch(bif, args) {
+            dreamvm_error::NativeOutcome::Return(result) => result,
+            other => panic!("{module}:{function}/{} returned {other:?}", args.len()),
+        }
     }
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
@@ -3482,6 +3497,63 @@ mod tests {
             fcalls: 4000,
             status: JITFRAME_OK,
             exception_ptr: ptr::null_mut(),
+        }
+    }
+
+    #[test]
+    fn counters_add_helper_commits_only_after_all_checks() {
+        let bif_table = dreamvm_bif_erlang::BifTable::new();
+        let counter =
+            dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
+        let total = |counter: &Term| {
+            dispatch_test_bif(
+                &bif_table,
+                "counters",
+                "get",
+                &[counter.clone(), Term::int(1)],
+            )
+            .as_int()
+            .expect("counter total remains a fixnum")
+        };
+
+        let mut success_x = vec![Term::nil(); X_REG_COUNT];
+        success_x[0] = counter.clone();
+        success_x[1] = Term::int(1);
+        success_x[2] = Term::int(7);
+        let mut success_frame = frame_for(&mut success_x);
+        let success_budget = success_frame.fcalls;
+        assert_eq!(
+            shim_counters_add_call_ext(&mut success_frame, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(success_frame.status, JITFRAME_OK);
+        assert_eq!(success_frame.fcalls, success_budget - 1);
+        assert!(matches!(
+            success_x[0].view(),
+            dreamvm_term::ReprView::Atom(atom) if atom.atom().as_str() == "ok"
+        ));
+        assert_eq!(total(&counter), 7);
+
+        let invalid = vec![
+            vec![Term::int(0), Term::int(1), Term::int(1)],
+            vec![counter.clone(), Term::int(0), Term::int(1)],
+            vec![
+                counter.clone(),
+                Term::int(1),
+                Term::atom("not_an_increment".parse().expect("test atom")),
+            ],
+        ];
+        for mut x_regs in invalid {
+            x_regs.resize(X_REG_COUNT, Term::nil());
+            let mut frame = frame_for(&mut x_regs);
+            let budget = frame.fcalls;
+            assert_eq!(shim_counters_add_call_ext(&mut frame, 0, 0, 0, 0), 1);
+            assert_eq!(frame.status, JITFRAME_DEOPT);
+            assert_eq!(
+                frame.fcalls, budget,
+                "failed validation must not charge the BIF body"
+            );
+            assert_eq!(total(&counter), 7, "failed validation cannot update");
         }
     }
 

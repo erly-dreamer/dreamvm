@@ -20023,6 +20023,22 @@ mod tests {
             .unwrap_or_else(|| panic!("erlang:{name}/2 must be registered"))
     }
 
+    #[cfg(feature = "unsafe-jit")]
+    fn dispatch_test_bif(
+        bif_table: &BifTable,
+        module: &str,
+        function: &str,
+        args: &[Term],
+    ) -> Term {
+        let bif = bif_table
+            .lookup(module, function, args.len() as u32)
+            .unwrap_or_else(|| panic!("missing {module}:{function}/{}", args.len()));
+        match bif_table.dispatch(bif, args) {
+            dreamvm_error::NativeOutcome::Return(result) => result,
+            other => panic!("{module}:{function}/{} returned {other:?}", args.len()),
+        }
+    }
+
     fn lit(term: Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
     }
@@ -21648,6 +21664,71 @@ mod tests {
         assert!(artifact.manifest().definitions().iter().any(|definition| {
             definition.identity() == *identity && definition.entry_ordinal().is_some()
         }));
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn dynamic_counters_add_tail_window_completes_without_deopt_replay() {
+        const ITERATIONS: i64 = 64;
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let module = lowered_fixture_module("subsys_counters", &bif_table);
+        let function = module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "add_loop" && function.arity == 2)
+            .expect("subsys_counters contains add_loop/2");
+        let before = static_bif_callext_lowerings();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("test JIT compiler");
+        let compiled = compiler
+            .compile_function(&module, function.name.clone(), function.arity)
+            .expect("exact counters tail window compiles");
+        assert!(
+            !compiled.recursive,
+            "ordinary self-tail lowering owns this loop"
+        );
+        assert!(
+            !compiled.has_ext_calls,
+            "the checked window must not use the replaying external-call route"
+        );
+        assert!(
+            static_bif_callext_lowerings() > before,
+            "compilation must select the exact checked lowering"
+        );
+
+        let counter =
+            dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
+        let mut x_regs = vec![Term::nil(); X_REG_COUNT];
+        x_regs[0] = counter.clone();
+        x_regs[1] = Term::int(ITERATIONS);
+        let mut fcalls = BUDGET;
+        let outcome = execute_jit(
+            compiled.code_ptr,
+            function.name.clone(),
+            function.arity,
+            &module,
+            None,
+            &mut x_regs,
+            &bif_table,
+            &mut fcalls,
+            true,
+            true,
+            None,
+            None,
+        );
+        match outcome {
+            LeafJitOutcome::Ran(Ok(result)) => {
+                assert!(matches!(
+                    result.view(),
+                    dreamvm_term::ReprView::Atom(atom) if atom.atom().as_str() == "ok"
+                ));
+            }
+            _ => panic!("exact counters window must complete natively"),
+        }
+        assert!(fcalls < BUDGET, "native loop must charge reductions");
+        let total = dispatch_test_bif(&bif_table, "counters", "get", &[counter, Term::int(1)]);
+        assert_eq!(total.as_int(), Some(ITERATIONS));
     }
 
     #[test]
@@ -23880,6 +23961,162 @@ mod tests {
             "retained native completion and typed bytecode fallback must charge \
              the same executed path"
         );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_counters_add_entry_runs_and_matches_bytecode_reductions() {
+        const ITERATIONS: i64 = 64;
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_execution_fixture(&bif_table, "subsys_counters", "add_loop", 2);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+        assert!(
+            hook.cache.borrow().compiled.is_empty(),
+            "retained counters execution must not populate the dynamic cache"
+        );
+
+        let retained_counter =
+            dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
+        let mut retained_regs = vec![retained_counter.clone(), Term::int(ITERATIONS)];
+        let mut retained_fcalls = BUDGET;
+        let retained_result = match dreamvm_interp::LeafJitHook::try_call(
+            &hook,
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &mut retained_regs,
+            &bif_table,
+            &mut retained_fcalls,
+            false,
+            Some(&fixture.module),
+            &epoch,
+            None,
+        ) {
+            LeafJitOutcome::Ran(Ok(result)) => result,
+            _ => panic!("retained counters entry must complete natively"),
+        };
+        let retained_reductions = BUDGET - retained_fcalls;
+
+        let bytecode_counter =
+            dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
+        let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
+            fixture.module.as_ref(),
+            &fixture.function,
+            fixture.arity,
+            &[bytecode_counter.clone(), Term::int(ITERATIONS)],
+            &bif_table,
+            BUDGET,
+        );
+        let retained_total = dispatch_test_bif(
+            &bif_table,
+            "counters",
+            "get",
+            &[retained_counter, Term::int(1)],
+        );
+        let bytecode_total = dispatch_test_bif(
+            &bif_table,
+            "counters",
+            "get",
+            &[bytecode_counter, Term::int(1)],
+        );
+
+        assert_eq!(retained_result, bytecode_result);
+        assert_eq!(retained_total.as_int(), Some(ITERATIONS));
+        assert_eq!(bytecode_total.as_int(), Some(ITERATIONS));
+        assert_eq!(
+            retained_reductions, bytecode_reductions,
+            "retained checked lowering and bytecode must charge the same path"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn retained_counters_add_yield_resume_never_replays_an_update() {
+        const ITERATIONS: i64 = 64;
+        const SLOT_BUDGET: i32 = 12;
+
+        let bif_table = Arc::new(BifTable::new());
+        let fixture = retained_execution_fixture(&bif_table, "subsys_counters", "add_loop", 2);
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let hook = retained_test_hook(&bif_table, fixture.registration);
+        hook.sync_epoch(&epoch);
+        assert_eq!(
+            hook.install_static_entry(
+                fixture.module.as_ref(),
+                Some(fixture.module.as_ref()),
+                &fixture.function,
+                fixture.arity,
+                &bif_table,
+                &epoch,
+            ),
+            StaticEntryInstall::Installed,
+        );
+
+        let counter =
+            dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
+        let mut x_regs = vec![counter.clone(), Term::int(ITERATIONS)];
+        let mut previous_total = 0;
+        let mut yields = 0;
+        loop {
+            let mut fcalls = SLOT_BUDGET;
+            match dreamvm_interp::LeafJitHook::try_call(
+                &hook,
+                fixture.module.as_ref(),
+                &fixture.function,
+                fixture.arity,
+                &mut x_regs,
+                &bif_table,
+                &mut fcalls,
+                true,
+                Some(&fixture.module),
+                &epoch,
+                None,
+            ) {
+                LeafJitOutcome::Yielded => {
+                    yields += 1;
+                    let total = dispatch_test_bif(
+                        &bif_table,
+                        "counters",
+                        "get",
+                        &[counter.clone(), Term::int(1)],
+                    )
+                    .as_int()
+                    .expect("counter total remains a fixnum");
+                    assert!(
+                        total > previous_total && total <= ITERATIONS,
+                        "every yielded native burst must commit new progress exactly once"
+                    );
+                    previous_total = total;
+                }
+                LeafJitOutcome::Ran(Ok(result)) => {
+                    assert!(matches!(
+                        result.view(),
+                        dreamvm_term::ReprView::Atom(atom) if atom.atom().as_str() == "ok"
+                    ));
+                    break;
+                }
+                _ => panic!("retained counters resume must stay native"),
+            }
+        }
+
+        assert!(yields > 0, "small slots must exercise native yield/resume");
+        let total = dispatch_test_bif(&bif_table, "counters", "get", &[counter, Term::int(1)]);
+        assert_eq!(total.as_int(), Some(ITERATIONS));
     }
 
     #[cfg(feature = "unsafe-jit")]
