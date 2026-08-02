@@ -419,10 +419,13 @@ command line, `ERL_FLAGS`, then `ERL_ZFLAGS`. Source separators keep a trailing
 flag from borrowing a value from the next source. `-args_file` works in any
 source, including nested files. Relative include names use the launcher process
 working directory, including when they appear in a nested file. Every source's
-`-extra` tail joins the final plain-argument list in encounter order. Only an
-explicit command-line `-S` is terminal; the same token in an environment source
-or args file remains an init flag because erlexec places a separator after it.
-Known unsupported options in an environment source go through the same loud
+`-extra` tail joins the final plain-argument list in encounter order. When both
+`-sname` and `-name` are present, `-sname` selects both the node value and
+short-hostname qualification regardless of source order, matching OTP;
+repeated flags of the selected form use their first value. Only an explicit
+command-line `-S` is terminal; the same token in an environment source or args
+file remains an init flag because erlexec places a separator after it. Known
+unsupported options in an environment source go through the same loud
 compatibility check as command-line options.
 `-connect_all false` remains an init argument. OTP's `global:init/1` consumes
 that argument, writes `kernel.connect_all = false`, and disables its automatic

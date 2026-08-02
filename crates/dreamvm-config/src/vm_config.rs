@@ -222,6 +222,28 @@ fn subst_opt(s: Option<String>) -> Option<String> {
     s.map(|v| substitute_env_vars(&v))
 }
 
+/// Hostname qualification mode selected for a distributed node name.
+///
+/// OTP's `-sname` uses the local short hostname, while `-name` uses the full
+/// hostname. When both flags are present, OTP selects `-sname` regardless of
+/// source order. Configuration sources that name a node without selecting an
+/// OTP flag form use [`NodeNameMode::Short`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeNameMode {
+    /// Qualify a bare node name with the local short hostname.
+    #[default]
+    Short,
+    /// Qualify a bare node name with the local full hostname.
+    Long,
+}
+
+impl NodeNameMode {
+    /// Whether this mode uses the local full hostname.
+    pub const fn is_long(self) -> bool {
+        matches!(self, Self::Long)
+    }
+}
+
 /// The fully-resolved VM configuration: every field concrete, defaults filled.
 ///
 /// This is the post-precedence view the rest of the VM consumes. Use
@@ -233,6 +255,9 @@ pub struct VmConfig {
     /// The Erlang node name (`-name` / `-sname` in `vm.args`; `node` in
     /// `dream.toml`). `None` means a non-distributed node (`nonode@nohost`).
     pub node: Option<String>,
+    /// Whether a bare [`Self::node`] uses OTP's short-name or long-name host
+    /// qualification.
+    pub node_name_mode: NodeNameMode,
     /// The distribution cookie (`-setcookie`; `cookie` in `dream.toml`).
     /// `None` means use the `~/.erlang.cookie` default at dist start.
     pub cookie: Option<String>,
@@ -1782,8 +1807,9 @@ pub struct EnvOverrides {
     /// `"none"` (no distribution). Mix/Elixir release boot scripts export
     /// this so the node runner knows whether to start as distributed. When
     /// set to `"none"`, it disables a node name from the environment or file
-    /// rung. An explicit CLI node remains higher precedence. DREAM currently
-    /// does not distinguish `name` from `sname` internally.
+    /// rung. An explicit CLI node remains higher precedence. `"name"` and
+    /// `"sname"` select the corresponding [`NodeNameMode`] when that release
+    /// node wins.
     pub release_distribution: Option<String>,
     /// `HEART_COMMAND`, the command used by an eventual heart watchdog.
     pub heart_command: Option<String>,
@@ -2040,6 +2066,11 @@ fn bad_env(variable: &'static str, value: &str, expected: &'static str) -> Confi
 pub struct CliOverrides {
     /// `--name` / `--sname` -> node name.
     pub node: Option<String>,
+    /// The hostname qualification mode paired with [`Self::node`].
+    ///
+    /// `None` means the node source did not distinguish `-name` from `-sname`;
+    /// resolution then uses [`NodeNameMode::Short`].
+    pub node_name_mode: Option<NodeNameMode>,
     /// `--cookie` -> cookie.
     pub cookie: Option<String>,
     /// `--log-level` -> primary log level.
@@ -2126,14 +2157,24 @@ pub fn resolve(
     //
     // RELEASE_DISTRIBUTION=none disables distribution at the environment rung:
     // it beats DREAM_NODE and dream.toml, but an explicit CLI node still wins.
-    // The "name" and "sname" values preserve the resolved name as-is (DREAM
-    // does not yet distinguish name vs sname internally).
+    // The "name" and "sname" release values also select the hostname
+    // qualification applied when the resolved node name is bare.
     let cli_node = subst_opt(cli.node.clone());
     let file_node = subst_opt(file.node.clone());
-    let node = match (&cli_node, env.release_distribution.as_deref()) {
-        (Some(node), _) => Some(node.clone()),
-        (None, Some("none")) => None,
-        (None, _) => env.node.clone().or(file_node).or(defaults.node),
+    let (node, node_name_mode) = match (&cli_node, env.release_distribution.as_deref()) {
+        (Some(node), _) => (
+            Some(node.clone()),
+            cli.node_name_mode.unwrap_or(defaults.node_name_mode),
+        ),
+        (None, Some("none")) => (None, defaults.node_name_mode),
+        (None, release_distribution) => (
+            env.node.clone().or(file_node).or(defaults.node),
+            match release_distribution {
+                Some("name") => NodeNameMode::Long,
+                Some("sname") | None => NodeNameMode::Short,
+                Some(_) => defaults.node_name_mode,
+            },
+        ),
     };
     let cookie = first_some([&cli.cookie, &env.cookie, &file.cookie]).or(defaults.cookie);
 
@@ -2402,6 +2443,7 @@ pub fn resolve(
 
     VmConfig {
         node,
+        node_name_mode,
         cookie,
         code_paths,
         logging: LoggingConfig {
@@ -2878,6 +2920,7 @@ mod tests {
     fn cli_overrides_env_and_file() {
         let cli = CliOverrides {
             node: Some("cli@host".into()),
+            node_name_mode: Some(NodeNameMode::Long),
             ..CliOverrides::default()
         };
         let env = EnvOverrides {
@@ -2893,8 +2936,30 @@ mod tests {
         );
         // node: CLI wins over env and file.
         assert_eq!(cfg.node.as_deref(), Some("cli@host"));
+        assert_eq!(cfg.node_name_mode, NodeNameMode::Long);
         // cookie: no CLI -> env wins over file.
         assert_eq!(cfg.cookie.as_deref(), Some("env_cookie"));
+    }
+
+    #[test]
+    fn release_distribution_selects_the_node_name_mode() {
+        for (distribution, expected) in
+            [("sname", NodeNameMode::Short), ("name", NodeNameMode::Long)]
+        {
+            let env = EnvOverrides {
+                node: Some("release_node".into()),
+                release_distribution: Some(distribution.into()),
+                ..EnvOverrides::default()
+            };
+            let cfg = resolve(
+                &CliOverrides::default(),
+                &env,
+                &DreamToml::default(),
+                &VmFlags::default(),
+            );
+            assert_eq!(cfg.node.as_deref(), Some("release_node"));
+            assert_eq!(cfg.node_name_mode, expected);
+        }
     }
 
     #[test]

@@ -191,6 +191,8 @@ before any entry reaches the loader. `which`, `resolve_module`,
 and `where_is_file` use the same precedence, and all three fall back to the
 primary archive's root once the code-path entries are exhausted, because
 `escript:create/2` writes a flat archive with no `<app>/ebin` layer to prefix.
+For an ordinary filesystem entry, `where_is_file` accepts any target whose
+metadata can be read, including a directory, as OTP's primitive loader does.
 
 A `.ez` container is read and parsed once per on-disk revision and held open
 for later lookups, shared by clones of the code path. A ZIP's central directory

@@ -71,6 +71,11 @@ timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor
 messages, registration rejects observably dead targets before publishing a
 name, and `read_timer/2` rejects the cancel-only `{info, Bool}` option.
 
+OTP launcher and code-path edge semantics now match the pinned runtime when
+both `-sname` and `-name` occur, including the selected hostname qualification;
+when `code:where_is_file/2` names a directory; and when code-path
+application-name matching classifies a bare `ebin` entry.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

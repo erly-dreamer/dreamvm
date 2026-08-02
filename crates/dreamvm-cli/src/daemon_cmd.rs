@@ -57,7 +57,7 @@ use dreamvm_atom_table::{AtomLimit, AtomTable};
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
-    EpmdMode, SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
+    EpmdMode, NodeNameMode, SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
     collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, resolve, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
@@ -2685,7 +2685,10 @@ fn apply_resolved_release_environment(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| {
             if config.node.is_some() {
-                "sname".to_owned()
+                match config.node_name_mode {
+                    NodeNameMode::Short => "sname".to_owned(),
+                    NodeNameMode::Long => "name".to_owned(),
+                }
             } else {
                 "none".to_owned()
             }
@@ -2802,6 +2805,7 @@ fn resolve_config(
     });
     let explicit = CliOverrides {
         node: args.name.clone(),
+        node_name_mode: args.name.as_ref().map(|_| NodeNameMode::Long),
         cookie: args.cookie.clone(),
         log_level: args.log_level.clone(),
         epmd_address: args.epmd_address.clone(),
@@ -3802,8 +3806,7 @@ async fn start_static_configured_distribution(
         node = node.with_tls(build_tls_config(tls_params));
     }
 
-    let longnames = args.erl_flags.iter().any(|flag| flag == "-name");
-    install_native_net_kernel_host(scheduler, node_name, longnames);
+    install_native_net_kernel_host(scheduler, node_name, config.node_name_mode.is_long());
 
     let port = config
         .dist
@@ -3887,7 +3890,7 @@ async fn run_node(
     let config = if let Some(ref name) = config.node
         && !name.contains('@')
     {
-        let host = local_hostname_for_node(&args.erl_flags);
+        let host = local_hostname_for_node(config.node_name_mode);
         let qualified = format!("{name}@{host}");
         daemon_note!("dreamvm daemon: qualified node name {name} -> {qualified}");
         VmConfig {
@@ -4027,7 +4030,10 @@ async fn run_node(
         && let Some(DeferredRemoteShell::Erlang(target)) = deferred_remsh.as_mut()
         && !target.contains('@')
     {
-        *target = format!("{target}@{}", local_hostname_for_node(&args.erl_flags));
+        *target = format!(
+            "{target}@{}",
+            local_hostname_for_node(config.node_name_mode)
+        );
     }
     let native_dist_owns = config.node.is_some() || dynamic_remsh;
 
@@ -4598,7 +4604,7 @@ async fn run_node(
         Some(DeferredRemoteShell::Erlang(target)) if dynamic_remsh => Some(target.clone()),
         _ => None,
     };
-    let dynamic_host = dynamic_remsh.then(|| local_hostname_for_node(&args.erl_flags));
+    let dynamic_host = dynamic_remsh.then(|| local_hostname_for_node(config.node_name_mode));
     let Some(node_name) = config.node.clone().or_else(|| {
         dynamic_host
             .as_ref()
@@ -4666,7 +4672,7 @@ async fn run_node(
     let mut node_name = if node_name.contains('@') {
         node_name
     } else {
-        let host = local_hostname_for_node(&args.erl_flags);
+        let host = local_hostname_for_node(config.node_name_mode);
         let qualified = format!("{node_name}@{host}");
         daemon_note!("dreamvm daemon: qualified node name {node_name} -> {qualified}");
         qualified
@@ -6305,9 +6311,7 @@ fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
 ///    `name@host` rather than failing to start.
 ///
 /// The leading whitespace/newline `/proc` appends is trimmed.
-fn local_hostname_for_node(erl_flags: &[String]) -> String {
-    let long_names = erl_flags.iter().any(|f| f == "-name");
-
+fn local_hostname_for_node(mode: NodeNameMode) -> String {
     let from_proc = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .map(|s| s.trim().to_string())
@@ -6319,7 +6323,7 @@ fn local_hostname_for_node(erl_flags: &[String]) -> String {
                 .filter(|hostname| !hostname.is_empty())
         })
         .unwrap_or_else(|| "localhost".to_owned());
-    hostname_for_name_mode(hostname, long_names)
+    hostname_for_name_mode(hostname, mode.is_long())
 }
 
 fn hostname_for_name_mode(hostname: String, long_names: bool) -> String {
@@ -11659,7 +11663,11 @@ async fn bring_up_on_demand_dist(
     let node_name = if req.name.contains('@') {
         req.name.clone()
     } else {
-        format!("{}@{}", req.name, local_hostname_for_node(&[]))
+        format!(
+            "{}@{}",
+            req.name,
+            local_hostname_for_node(NodeNameMode::Short)
+        )
     };
 
     // Prefer a cookie already seeded into this scheduler's store -- the
@@ -15489,6 +15497,39 @@ mod tests {
             hostname_for_name_mode("host.example.test".to_owned(), true),
             "host.example.test"
         );
+    }
+
+    #[test]
+    fn resolve_config_selects_sname_for_mixed_inline_node_flags_in_either_order() {
+        for tokens in [
+            &["-name", "long@host", "-sname", "short"][..],
+            &["-sname", "short", "-name", "long@host"][..],
+        ] {
+            let mut args = bare_daemon_args();
+            args.erl_flags = flags(tokens);
+
+            let config = resolve_config(&args, None).expect("inline flags resolve");
+            assert_eq!(config.node.as_deref(), Some("short"));
+            assert_eq!(config.node_name_mode, NodeNameMode::Short);
+        }
+    }
+
+    #[test]
+    fn resolve_config_preserves_name_mode_from_vm_args_only() {
+        for (line, expected_node, expected_mode) in [
+            ("-name long\n", "long", NodeNameMode::Long),
+            ("-sname short\n", "short", NodeNameMode::Short),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let vm_args = tmp.path().join("vm.args");
+            std::fs::write(&vm_args, line).unwrap();
+            let mut args = bare_daemon_args();
+            args.vm_args = Some(vm_args);
+
+            let config = resolve_config(&args, None).expect("vm.args resolves");
+            assert_eq!(config.node.as_deref(), Some(expected_node));
+            assert_eq!(config.node_name_mode, expected_mode);
+        }
     }
 
     // -- configure_init_args: B-DIST dist-flag withholding --------------------

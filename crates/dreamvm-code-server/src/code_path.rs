@@ -1201,8 +1201,10 @@ impl CodePath {
             if self.embedded_read_file(&candidate).is_some() {
                 return Some(candidate);
             }
-            // Case 1: regular directory.
-            if candidate.is_file() {
+            // Case 1: regular filesystem entry. OTP accepts any target whose
+            // `erl_prim_loader:read_file_info/1` succeeds, including a
+            // directory, rather than requiring a regular file.
+            if candidate.exists() {
                 return Some(candidate);
             }
             // Case 2: `.ez` archive entry (direct archive file or virtual path
@@ -1275,9 +1277,10 @@ impl CodePath {
 /// Extract an application name from a code-path entry, matching OTP's
 /// `code_server:get_name/1`.
 ///
-/// The heuristic: if the basename is `ebin`, take the parent's basename;
-/// otherwise take the entry's own basename. Then discard everything from
-/// the first hyphen onward (so `kernel-9.2` becomes `kernel`).
+/// The heuristic: if the basename is `ebin` and the parent has a basename,
+/// take the parent's basename; otherwise take the entry's own basename. Then
+/// discard everything from the first hyphen onward (so `kernel-9.2` becomes
+/// `kernel`).
 ///
 /// Returns an empty string if the entry has no recognisable name component.
 fn entry_app_name(entry: &Path) -> std::borrow::Cow<'_, str> {
@@ -1287,7 +1290,7 @@ fn entry_app_name(entry: &Path) -> std::borrow::Cow<'_, str> {
             .parent()
             .and_then(Path::file_name)
             .map(OsStr::to_string_lossy)
-            .unwrap_or(std::borrow::Cow::Borrowed("")),
+            .unwrap_or(name),
         Some(name) => name,
         None => std::borrow::Cow::Borrowed(""),
     };
@@ -1750,6 +1753,7 @@ mod tests {
         assert_eq!(entry_app_name(Path::new("/lib/kernel-9.2")), "kernel");
         assert_eq!(entry_app_name(Path::new("/lib/kernel")), "kernel");
         assert_eq!(entry_app_name(Path::new("/lib/stdlib-6.2/ebin")), "stdlib");
+        assert_eq!(entry_app_name(Path::new("ebin")), "ebin");
         assert_eq!(entry_app_name(Path::new("")), "");
     }
 
@@ -1889,6 +1893,17 @@ mod tests {
         // The filename is taken verbatim -- no .beam extension is appended.
         assert_eq!(path.where_is_file("foo"), None);
         assert_eq!(path.where_is_file("ghost.app"), None);
+    }
+
+    #[test]
+    fn where_is_file_resolves_an_existing_directory_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let search_dir = tmp.path().join("search");
+        let target_dir = search_dir.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let path = CodePath::from_dirs([search_dir]);
+        assert_eq!(path.where_is_file("target"), Some(target_dir));
     }
 
     #[test]

@@ -85,8 +85,12 @@ advisories.
 
 `load_vm_args` expands nested `-args_file` entries with cycle and depth checks.
 `CliOverrides::from_vm_args` projects node name, cookie, and boot mode onto the
-CLI precedence rung. An explicit CLI option can be layered over that result
-with `CliOverrides::merge_over`.
+CLI precedence rung. When a file contains both `-sname` and `-name`, the first
+`-sname` value wins regardless of source order, matching OTP's distribution
+mode selection. The selected `NodeNameMode` stays paired with the node through
+configuration resolution so the launcher qualifies a bare short name with the
+short hostname and a bare long name with the full hostname. An explicit CLI
+option can be layered over that result with `CliOverrides::merge_over`.
 
 `parse_vm_flags` recognizes DREAM's supported `+` flags, including split and
 glued numeric forms. It retains signed `+S` values so the daemon can resolve

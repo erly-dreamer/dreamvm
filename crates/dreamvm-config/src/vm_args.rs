@@ -20,7 +20,7 @@
 use erly_config::VmArgs;
 
 use crate::{
-    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, PrintableRange,
+    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode, PrintableRange,
     SchedulerBindType, TimeWarpMode, VmFlags, WarningMap, substitute_env_vars,
 };
 
@@ -73,11 +73,12 @@ impl CliOverrides {
     /// Project a parsed `vm.args` into CLI-rung overrides.
     ///
     /// Recognised flags:
-    /// - `-name` / `-sname` -> [`CliOverrides::node`] (first occurrence wins,
-    ///   matching `erl`, which takes the first `-name`/`-sname` and ignores
-    ///   later ones). `${VAR}` references in the value are substituted against
-    ///   the process environment (k8s downward-API pattern; unknown vars are
-    ///   left as the literal `${VAR}`).
+    /// - `-name` / `-sname` -> [`CliOverrides::node`]. When both forms are
+    ///   present, `-sname` wins regardless of source order, matching OTP's
+    ///   `inet_config:erl_dist_mode/0`; the first value of that form wins.
+    ///   `${VAR}` references in the value are substituted against the process
+    ///   environment (k8s downward-API pattern; unknown vars are left as the
+    ///   literal `${VAR}`).
     /// - `-setcookie` -> [`CliOverrides::cookie`].
     /// - `-mode interactive | embedded` -> [`CliOverrides::boot_mode`]. Unknown
     ///   values are stored as `None` (the resolver will use the default); the
@@ -97,7 +98,13 @@ impl CliOverrides {
         };
         // Apply ${VAR} substitution to the node name so vm.args entries like
         // `-name myapp-${POD_IP}@cluster.local` work with the k8s downward API.
-        let node_raw = first_value("-name").or_else(|| first_value("-sname"));
+        let (node_raw, node_name_mode) = if let Some(node) = first_value("-sname") {
+            (Some(node), Some(NodeNameMode::Short))
+        } else if let Some(node) = first_value("-name") {
+            (Some(node), Some(NodeNameMode::Long))
+        } else {
+            (None, None)
+        };
         // `-mode interactive | embedded` -- first occurrence wins (OTP takes the
         // first `-mode` flag, `erl` does not stack them).
         let boot_mode = first_value("-mode").and_then(|v| BootMode::parse(&v));
@@ -105,6 +112,7 @@ impl CliOverrides {
             node: node_raw
                 .map(|v| substitute_env_vars(&v))
                 .filter(|v| !v.is_empty()),
+            node_name_mode,
             cookie: first_value("-setcookie"),
             log_level: None,
             // No `vm.args` flag projects to the EPMD address (OTP carries it as
@@ -131,8 +139,14 @@ impl CliOverrides {
     /// over a `vm.args` projection (`lower`) at the same precedence rung,
     /// with the explicit flag taking priority.
     pub fn merge_over(self, lower: CliOverrides) -> CliOverrides {
+        let (node, node_name_mode) = if self.node.is_some() {
+            (self.node, self.node_name_mode)
+        } else {
+            (lower.node, lower.node_name_mode)
+        };
         CliOverrides {
-            node: self.node.or(lower.node),
+            node,
+            node_name_mode,
             cookie: self.cookie.or(lower.cookie),
             log_level: self.log_level.or(lower.log_level),
             epmd_address: self.epmd_address.or(lower.epmd_address),
@@ -763,6 +777,7 @@ mod tests {
         let args = parse("-name dream@host\n-setcookie s3cret\n");
         let cli = CliOverrides::from_vm_args(&args);
         assert_eq!(cli.node.as_deref(), Some("dream@host"));
+        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Long));
         assert_eq!(cli.cookie.as_deref(), Some("s3cret"));
     }
 
@@ -771,14 +786,34 @@ mod tests {
         let args = parse("-sname dream\n");
         let cli = CliOverrides::from_vm_args(&args);
         assert_eq!(cli.node.as_deref(), Some("dream"));
+        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Short));
     }
 
     #[test]
-    fn name_takes_precedence_over_sname_when_both_present() {
-        // erl uses the first node-name flag; -name listed first wins here.
+    fn sname_takes_precedence_over_name_when_name_appears_first() {
         let args = parse("-name long@host\n-sname short\n");
         let cli = CliOverrides::from_vm_args(&args);
-        assert_eq!(cli.node.as_deref(), Some("long@host"));
+        assert_eq!(cli.node.as_deref(), Some("short"));
+        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Short));
+    }
+
+    #[test]
+    fn sname_takes_precedence_over_name_when_sname_appears_first() {
+        let args = parse("-sname short\n-name long@host\n");
+        let cli = CliOverrides::from_vm_args(&args);
+        assert_eq!(cli.node.as_deref(), Some("short"));
+        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Short));
+    }
+
+    #[test]
+    fn first_value_of_the_selected_node_name_form_wins() {
+        let sname = CliOverrides::from_vm_args(&parse("-sname first\n-sname second\n"));
+        assert_eq!(sname.node.as_deref(), Some("first"));
+        assert_eq!(sname.node_name_mode, Some(NodeNameMode::Short));
+
+        let name = CliOverrides::from_vm_args(&parse("-name first@host\n-name second@host\n"));
+        assert_eq!(name.node.as_deref(), Some("first@host"));
+        assert_eq!(name.node_name_mode, Some(NodeNameMode::Long));
     }
 
     #[test]
@@ -786,6 +821,7 @@ mod tests {
         let args = parse("-noshell\n+P 1048576\n");
         let cli = CliOverrides::from_vm_args(&args);
         assert_eq!(cli.node, None);
+        assert_eq!(cli.node_name_mode, None);
         assert_eq!(cli.cookie, None);
     }
 

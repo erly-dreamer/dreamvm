@@ -14,6 +14,8 @@
 //!   2. `dreamvm escript <script>` where the script has a `%%! -sname mynode` header
 //!   3. `-sname mynode@explicithost` must pass the explicit host through unchanged
 //!   4. no name flag -> `nonode@nohost` (control, must remain unchanged)
+//!   5. mixed `-name`/`-sname` flags select the first `-sname` in either order
+//!   6. `-args_file` preserves the selected short-name or long-name value
 //!
 //! Each case is compared structurally against OTP's output:
 //!   - the `name@` prefix matches (same node-name part)
@@ -241,4 +243,94 @@ fn no_name_flag_stays_nonode_nohost() {
         dream_out, "nonode@nohost",
         "no -sname/-name: node() must be nonode@nohost; got {dream_out:?}"
     );
+}
+
+#[test]
+fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    for flags in [
+        [
+            "-name",
+            "dreammixedlong@127.0.0.1",
+            "-sname",
+            "dreammixedshort",
+        ],
+        [
+            "-sname",
+            "dreammixedshort",
+            "-name",
+            "dreammixedlong@127.0.0.1",
+        ],
+    ] {
+        let otp_out = stdout_of(
+            Command::new(otp_bin(&otp_root, "erl"))
+                .args(flags)
+                .args(["-noshell", "-eval", NODE_EVAL])
+                .stderr(Stdio::null()),
+        );
+        let dream_out = stdout_of(
+            Command::new(dream_bin())
+                .arg("erl")
+                .args(flags)
+                .args(["-noshell", "-eval", NODE_EVAL])
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .stderr(Stdio::null()),
+        );
+
+        assert!(otp_out.starts_with("dreammixedshort@"));
+        assert_eq!(
+            dream_out, otp_out,
+            "mixed node flags diverged for {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn args_file_preserves_name_and_sname_values_matching_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let tmp = tempfile::TempDir::new().expect("create tempdir");
+
+    for (filename, contents) in [
+        ("long.args", "-name dreamargslong@127.0.0.1\n"),
+        ("short.args", "-sname dreamargsshort\n"),
+    ] {
+        let args_file = tmp.path().join(filename);
+        std::fs::write(&args_file, contents).expect("write args file");
+        let args_file = args_file.to_string_lossy().into_owned();
+
+        let otp_out = stdout_of(
+            Command::new(otp_bin(&otp_root, "erl"))
+                .args(["-args_file", &args_file, "-noshell", "-eval", NODE_EVAL])
+                .stderr(Stdio::null()),
+        );
+        let dream_out = stdout_of(
+            Command::new(dream_bin())
+                .args([
+                    "erl",
+                    "-args_file",
+                    &args_file,
+                    "-noshell",
+                    "-eval",
+                    NODE_EVAL,
+                ])
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .stderr(Stdio::null()),
+        );
+
+        assert!(
+            !otp_out.is_empty(),
+            "OTP args-file reference produced no node"
+        );
+        assert_eq!(
+            dream_out, otp_out,
+            "args-file node mode diverged for {filename}"
+        );
+    }
 }
