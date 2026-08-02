@@ -27076,8 +27076,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Pop the arrived token BEFORE installing it: the seq_trace RECEIVE
             // event reports the token's `{Lastcnt, Serial}` exactly as it
             // arrived (OTP reads the unmutated token fields at
-            // `msg_instrs.tab:200`), whereas `apply_inbound_seq_trace_token`
-            // rewrites `serial_prev` for the NEXT send. Capture-then-install.
+            // `msg_instrs.tab:200`). Installation retains that exact snapshot
+            // while updating the process-local clock and last-count beneath it.
             let (arrived_token, armed_timer) = ctx
                 .with_current_process(&caller_erl_pid, |proc| {
                     // Consume the matched message AND its token in lockstep: a
@@ -27109,10 +27109,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             proc.reset_seq_trace_token();
                             None
                         }
-                        // A live token tuple: install it (advancing
-                        // serial/lastcnt via `apply_inbound_seq_trace_token`)
-                        // and report it so the RECEIVE event below emits with
-                        // the AS-ARRIVED fields.
+                        // A live token tuple: install it (updating the
+                        // process-local clock/last-count) and report it so the
+                        // RECEIVE event below emits with the AS-ARRIVED fields.
                         dreamvm_process::MsgToken::Token(token) => {
                             let arrived = (*token).clone();
                             proc.apply_inbound_seq_trace_token(*token);

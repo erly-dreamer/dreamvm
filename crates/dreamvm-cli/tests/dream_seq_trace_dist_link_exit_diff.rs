@@ -40,16 +40,12 @@
 //! this test is about the emitter. Without the token the label reads `none`;
 //! without the bump the comparison reads `false`.
 //!
-//! One thing this test does NOT compare is the token's `LastCnt` field, and
-//! that omission is deliberate rather than convenient. OTP's
-//! `seq_trace_update_serial` (`erl_trace.c:920`) takes both the new serial and
-//! the lastcnt from PROCESS counters -- `++p->seq_trace_clock` and
-//! `p->seq_trace_lastcnt` -- so a send leaves lastcnt where the last *receive*
-//! put it, whereas DREAM's `SeqTraceToken::update_serial_for_send` moves it to
-//! the pre-bump serial. The two agree whenever a send follows a receive and
-//! diverge on consecutive sends. That is a send-side model difference on every
-//! send path, not something this item introduced or could fix here; it is
-//! recorded in `docs/process/backlog.md`.
+//! This topology still does not compare `LastCnt`: observer scheduling makes
+//! absolute pairs implementation-sensitive, while this test targets exit-token
+//! transport. The committed `seq_trace_serial_state` oracle separately pins
+//! OTP's process-local clock/LastCnt rules across consecutive sends, receive,
+//! token inheritance, explicit serial updates, token clearing, and global
+//! reset.
 //!
 //! Skips (never fails the gate) when the pinned OTP is absent or the private
 //! epmd / peer cannot start.

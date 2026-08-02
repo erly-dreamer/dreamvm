@@ -225,6 +225,26 @@ events = [
 ]
 
 # ---------------------------------------------------------------------------
+# seq_trace_serial_state -- process-local clock/LastCnt semantics beneath the
+# token snapshot. Three consecutive sends retain LastCnt=0; a receive moves it
+# before the next send; an explicit serial setter updates both counters; whole
+# token clear preserves them; global reset zeros them and scrubs queued tokens.
+# The inherited-token projection records only stable relationships because
+# OTP's private spawn protocol performs additional serial increments.
+#
+# Fixture: seq_trace_events.beam (run_serial_state/0).
+# OTP source: erl_process.h (seq_trace_clock / seq_trace_lastcnt),
+# erl_trace.c::seq_trace_update_serial, emu/msg_instrs.tab::remove_message,
+# erl_bif_trace.c::erts_seq_trace, bif.c::system_flag_2 reset_seq_trace arm.
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "seq_trace_serial_state"
+fixture = "seq_trace_events"
+events = [
+    "{{0,3},{1,4},{1,4},{1,inherited_label,true,true,true,true,true},{7,0},[],{0,0}}",
+]
+
+# ---------------------------------------------------------------------------
 # seq_trace_term_label -- the same single-process send/receive/print sequence,
 # but with a NON-INTEGER seq_trace label (the tuple {tag,7}). OTP 21+ stores
 # the label verbatim (erts_seq_trace: SEQ_TRACE_TOKEN_LABEL(p) = arg2), so the

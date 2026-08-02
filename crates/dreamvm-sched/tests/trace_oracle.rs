@@ -463,6 +463,42 @@ fn run_seq_trace(entry_fn: &str) -> Vec<String> {
     events
 }
 
+/// Replay the seq-trace process-counter scenario and render its returned state.
+/// The fixture itself performs the sends, receives, inheritance, explicit
+/// serial update, and global reset against real bytecode.
+fn run_seq_trace_serial_state() -> Vec<String> {
+    let (mut sched, module) = build_sched("seq_trace_events");
+    let run_fn = sched
+        .atom_table()
+        .intern("run_serial_state")
+        .expect("intern run_serial_state");
+    let tracee = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    for _ in 0..1_000_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, ExitReason::Normal, value) if pid == tracee => {
+                return vec![render(&value)];
+            }
+            RunResult::Exited(pid, reason, _) if pid == tracee => {
+                panic!("seq-trace state fixture exited: {reason:?}");
+            }
+            RunResult::Exception(pid, err) if pid == tracee => {
+                panic!("seq-trace state fixture raised: {err:?}");
+            }
+            RunResult::Drained => panic!("seq-trace state fixture drained before exit"),
+            _ => {}
+        }
+    }
+    panic!("seq-trace state fixture did not exit within the slot budget")
+}
+
 // ---------------------------------------------------------------------------
 // Match-spec term builders (mirror the xtask escript's `scenarios/0`)
 // ---------------------------------------------------------------------------
@@ -524,6 +560,7 @@ fn replay(name: &str) -> Vec<String> {
         "dbg_smoke" => run_dbg_smoke(),
         "seq_trace_send_recv" => run_seq_trace("run"),
         "seq_trace_term_label" => run_seq_trace("run_term_label"),
+        "seq_trace_serial_state" => run_seq_trace_serial_state(),
         other => panic!(
             "trace_oracle.toml has scenario `{other}` with no DREAM replay; \
              add a `replay` arm (and an xtask escript clause) for it"

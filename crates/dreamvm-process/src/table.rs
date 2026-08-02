@@ -692,8 +692,8 @@ fn trace_send(caller: &Pid, to: &Term, local_node: &erly_symbols::Atom) {
 /// `process_info(_, registered_name)` and trace shapes report the correct
 /// sender. `msg` is the term to deliver.
 ///
-/// `trace_token` carries the sender's active `seq_trace` token (post
-/// `update_serial_for_send`). When `Some`, the daemon's drain helper
+/// `trace_token` carries the sender's active `seq_trace` event/wire snapshot
+/// after its process-local clock update. When `Some`, the daemon's drain helper
 /// encodes it into the `DOP_SEND_SENDER_TT` / `DOP_SEND_TT` control
 /// tuple. `None` uses the non-TT variant -- the current behaviour when
 /// the sender has no active token.
@@ -712,8 +712,8 @@ pub struct PendingDistSend {
     pub msg: dreamvm_term::OffHeapTerm,
     /// Active seq_trace token of the sender at send time, if any.
     ///
-    /// Already updated via `SeqTraceToken::update_serial_for_send` before
-    /// being stored here (the same update applied to local sends).
+    /// Already stamped via [`Process::advance_seq_trace_for_send`] before being
+    /// stored here (the same update applied to local sends).
     pub trace_token: Option<SeqTraceToken>,
 }
 
@@ -4286,11 +4286,7 @@ impl ProcessTable {
             .expect("the executing sender must be resident in this process table");
         let sender_token: Option<SeqTraceToken> = self
             .get_mut(caller)
-            .and_then(|p| p.flags.seq_trace_token.as_mut())
-            .map(|t| {
-                t.update_serial_for_send(&sender_dream_pid);
-                t.clone()
-            });
+            .and_then(Process::advance_seq_trace_for_send);
 
         match to.view() {
             ReprView::Pid(p) => {
@@ -6504,19 +6500,16 @@ impl ProcessTable {
         // PARENT's arena, so a bare clone would dangle once the parent GCs (the
         // same C4 escape a sent token's label takes in `copy_message_home`).
         if let Some(ref p_pid) = parent {
-            let inherited_token: Option<SeqTraceToken> = self
-                .get_mut(p_pid)
-                .and_then(|p| p.flags.seq_trace_token.as_mut())
-                .map(|tok| {
-                    tok.update_serial_for_send(p_pid);
-                    let mut child_tok = tok.clone();
-                    child_tok.detach_label_off_heap();
-                    child_tok
-                });
+            let inherited_token: Option<SeqTraceToken> = self.get_mut(p_pid).and_then(|process| {
+                process.advance_seq_trace_for_send().map(|mut token| {
+                    token.detach_label_off_heap();
+                    token
+                })
+            });
             if let Some(tok) = inherited_token
                 && let Some(child_proc) = self.processes.get_mut_by_key(local_key)
             {
-                child_proc.flags.seq_trace_token = Some(tok);
+                child_proc.inherit_seq_trace_token(tok);
             }
         }
 
@@ -7119,7 +7112,7 @@ impl ProcessTable {
     /// queued on in-flight messages.
     pub fn clear_all_seq_trace_tokens(&mut self) {
         for proc in self.processes.values_mut() {
-            proc.flags.seq_trace_token = None;
+            proc.reset_seq_trace_state();
             proc.inbox.clear_message_tokens();
         }
     }
@@ -7274,10 +7267,9 @@ impl ProcessTable {
     /// provided seq_trace token to the message envelope.
     ///
     /// `token` should be `Some` only for local sends from a process with an
-    /// active `seq_trace_token`; it should already have had
-    /// `SeqTraceToken::update_serial_for_send` applied to it by the caller
-    /// (i.e. the sender's serial is incremented first, then the post-increment
-    /// snapshot is passed here).
+    /// active `seq_trace_token`; the caller should already have advanced the
+    /// sender's process-local clock and passed the resulting event/wire
+    /// snapshot here.
     ///
     /// Returns `false` if the target PID is unknown (dead/already exited).
     ///
@@ -8428,11 +8420,9 @@ impl ProcessTable {
             // The label is detached off-heap: the dying process's arena is freed
             // before a linked receiver drains the queued signal, so a bare clone
             // would dangle.
-            let dying_dream_pid = proc.pid.clone();
             let exit_seq_token: Option<SeqTraceToken> =
-                proc.flags.seq_trace_token.as_mut().map(|t| {
-                    t.update_serial_for_send(&dying_dream_pid);
-                    let mut captured = t.clone();
+                proc.advance_seq_trace_for_send().map(|token| {
+                    let mut captured = token;
                     captured.detach_label_off_heap();
                     captured
                 });
@@ -11136,13 +11126,15 @@ mod tests {
         let mut t = table();
         let parent = t.spawn(SpawnOpts::default());
         // Give the parent an active token with a distinctive label + serial.
-        t.get_mut(&parent).unwrap().flags.seq_trace_token = Some(SeqTraceToken {
-            label: Term::int(42),
-            serial_curr: 5,
-            serial_prev: 5,
-            send: true,
-            ..SeqTraceToken::default()
-        });
+        {
+            let process = t.get_mut(&parent).unwrap();
+            process.flags.seq_trace_token = Some(SeqTraceToken {
+                label: Term::int(42),
+                send: true,
+                ..SeqTraceToken::default()
+            });
+            process.set_seq_trace_serial(5, 5);
+        }
 
         let child = t.spawn_link(&parent, SpawnOpts::default()).unwrap();
 
@@ -11197,13 +11189,15 @@ mod tests {
         let parent = t.spawn(SpawnOpts::default());
         let child = t.spawn_link(&parent, SpawnOpts::default()).unwrap();
         // Arm the child with an active token.
-        t.get_mut(&child).unwrap().flags.seq_trace_token = Some(SeqTraceToken {
-            label: Term::int(77),
-            serial_curr: 9,
-            serial_prev: 9,
-            send: true,
-            ..SeqTraceToken::default()
-        });
+        {
+            let process = t.get_mut(&child).unwrap();
+            process.flags.seq_trace_token = Some(SeqTraceToken {
+                label: Term::int(77),
+                send: true,
+                ..SeqTraceToken::default()
+            });
+            process.set_seq_trace_serial(9, 9);
+        }
 
         t.exit_process(
             &child,
@@ -11699,15 +11693,15 @@ mod tests {
     fn deliver_send_remote_alias_ref_carries_the_sender_seq_trace_token() {
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
-        t.get_mut(&caller)
-            .expect("caller resident")
-            .flags
-            .seq_trace_token = Some(SeqTraceToken {
-            label: Term::int(77),
-            serial_curr: 4,
-            send: true,
-            ..Default::default()
-        });
+        {
+            let process = t.get_mut(&caller).expect("caller resident");
+            process.flags.seq_trace_token = Some(SeqTraceToken {
+                label: Term::int(77),
+                send: true,
+                ..Default::default()
+            });
+            process.set_seq_trace_serial(0, 4);
+        }
 
         let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
         let remote_ref = ErlRef::new(remote_node, 1, &[42, 0, 0]).expect("valid remote ref");
@@ -16799,6 +16793,11 @@ mod tests {
         let p = victim.spawn(SpawnOpts::default());
         // Give the process some observable lifecycle state before the move.
         victim.send(&p, Term::from(99i64));
+        {
+            let process = victim.get_mut(&p).expect("P on victim");
+            process.flags.seq_trace_token = Some(SeqTraceToken::default());
+            process.set_seq_trace_serial(7, 11);
+        }
         assert!(victim.owns(&p));
 
         let packed = victim
@@ -16814,6 +16813,12 @@ mod tests {
             vec![Term::from(99i64)],
             "the mailbox moves with the record verbatim"
         );
+        let next = thief
+            .get_mut(&p)
+            .expect("P remains installed")
+            .advance_seq_trace_for_send()
+            .expect("seq-trace state migrated");
+        assert_eq!((next.serial_prev, next.serial_curr), (7, 12));
     }
 
     /// M1 + A4: a `receive ... after T` timer must migrate WITH the process. Its

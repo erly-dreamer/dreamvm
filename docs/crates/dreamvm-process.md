@@ -428,6 +428,16 @@ it on the reverse link-death frames; nothing else on the exit path carries it.
 Both the reason and the token are detached off-heap, because the driver encodes
 them after the dying process's arena is gone.
 
+Sequential-trace serial state follows OTP's split representation. The
+process-local clock and last-count live in the lazy cold-state cluster and move
+with the process during scheduler migration; `SeqTraceToken` carries only the
+latest event/wire snapshot. A send increments the clock without moving the
+last-count, a receive installs the arriving snapshot unchanged while updating
+the counters beneath it, and spawn inheritance seeds both child counters from
+the inherited Serial. Clearing one process's token preserves its counters;
+VM-wide reset clears the counters and queued message tokens as a single table
+operation.
+
 Inbound distribution links and monitors remain queued signals until the local
 target handles them. If target exit wins first, the table emits an exact
 pending `noproc` outcome for that pair or reference. The node driver retires

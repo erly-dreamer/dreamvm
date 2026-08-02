@@ -153,6 +153,10 @@ OTP's file layout exactly:
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.
+  Sequential-trace serial setters update the token snapshot and the owning
+  process's clock/last-count together. Component setters materialize a token
+  without resetting those counters, while VM-wide reset clears counters and
+  tokens already queued on messages.
   `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
   body, because in OTP the first two funnel through the third. Its two clearing
   paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty

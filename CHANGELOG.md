@@ -76,6 +76,11 @@ form retains OTP's `badarg`. Push-only Rust substrate monitors use the same
 terminal message; acknowledged process-home monitors retain their typed
 `RemoteUnsupported` result.
 
+Sequential tracing now keeps OTP's process-local clock and LastCnt separately
+from the event/wire token snapshot. Consecutive sends preserve LastCnt;
+receive, spawn inheritance, explicit serial updates, token clearing, global
+reset, distribution, exits, and scheduler migration now share that model.
+
 OTP launcher and code-path edge semantics now match the pinned runtime when
 both `-sname` and `-name` occur, including the selected hostname qualification;
 when `code:where_is_file/2` names a directory; and when code-path

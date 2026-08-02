@@ -7,7 +7,7 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-02T17:44:43Z"
+generated_at     = "2026-08-02T18:00:16Z"
 git_commit       = "bb32204e907cca3376e34d877731c08e1708b5f6"
 
 [sources]
@@ -289,7 +289,7 @@ ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 run_queue_probe = "e800b659f198eb317370768f2cbfe5e5ba7b218efa648f49ea4c921c58d97e38"
 sb_bridge_cb = "7fbe6be14dc351384aee5733df2447a84082a832c04f9b23fe5b97712bfd06a5"
 select_arity_test = "1371237069ede47193586363787e23fa190fffaa8fe6035146b2e16e664dabcd"
-seq_trace_events = "17f7e445e02037f1f045b70dde6786ec3f3038b0b46c153abf399868a86d40c7"
+seq_trace_events = "8a9617ca08c1604465df1f29b076953532bf6334eb079ec05d786ef916ab9df3"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 skip_split_SUITE = "88375ffb2bec99b2978c3a8185ca5329f327214239441cbfe60c3da1d67a4fec"
 soak_closure_churn = "4af66cf3d1dddb91fee39b4a413fb732ac4a08a43283048f9633f4a4643158ff"

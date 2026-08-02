@@ -527,7 +527,10 @@ fn native_receive_installs_and_resets_seq_trace_token() {
         .as_ref()
         .expect("receive installs token");
     assert_eq!(installed.label, Term::int(77));
-    assert_eq!(installed.serial_prev, 5, "receive advances lastcnt");
+    assert_eq!(
+        installed.serial_prev, 4,
+        "receive retains the arrived LastCnt snapshot"
+    );
 
     let events = sched
         .process_table()
@@ -557,7 +560,7 @@ fn native_receive_installs_and_resets_seq_trace_token() {
     assert!(
         matches!(serial[0].view(), ReprView::Int(4))
             && matches!(serial[1].view(), ReprView::Int(5)),
-        "event must use the token as arrived, before install rewrites lastcnt: {event:?}"
+        "event and installed token must use the exact arrived snapshot: {event:?}"
     );
 
     assert!(sched.process_table_mut().send_msg_token_prio(
@@ -576,7 +579,7 @@ fn native_receive_installs_and_resets_seq_trace_token() {
         .as_ref()
         .expect("undefined token preserves receiver state");
     assert_eq!(preserved.label, Term::int(77));
-    assert_eq!(preserved.serial_prev, 5);
+    assert_eq!(preserved.serial_prev, 4);
 
     assert!(sched.process_table_mut().send_msg_token_prio(
         &native_pid,

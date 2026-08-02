@@ -884,13 +884,12 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
         1,
     ));
 
-    // Build the sender's live token and advance the serial exactly as the
-    // `deliver_send` path does before a remote send (OTP `seq_trace_update_serial`).
-    // Start at serial_curr = 4; after `update_serial_for_send` the wire token
-    // carries serial_curr = 5 (current) and serial_prev = 4 (lastcnt).
+    // Build the post-send event/wire snapshot produced from process-local
+    // clock=4 and LastCnt=4. OTP `seq_trace_update_serial` increments only the
+    // clock, so the snapshot carries Serial=5 and LastCnt=4.
     let mut token = SeqTraceToken {
         label: dreamvm_term::Term::int(77),
-        serial_prev: 0,
+        serial_prev: 4,
         serial_curr: 4,
         send: true,
         recv: false,
@@ -900,7 +899,8 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
         strict_monotonic_timestamp: false,
         sender: None,
     };
-    token.update_serial_for_send(&from);
+    token.serial_curr += 1;
+    token.sender = Some(from.clone());
     let token = dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from));
     let message = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1234));
 
@@ -965,7 +965,7 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
     assert_eq!(
         as_int(&fields[2]),
         5,
-        "Serial field carries serial_curr (post update_serial_for_send)"
+        "Serial field carries the post-send process clock"
     );
     // fields[3] is the Sender pid: it must be DREAM's `from` process.
     match &fields[4] {
@@ -1061,7 +1061,7 @@ async fn dream_emits_seq_trace_token_on_remote_alias_send() {
 
     let mut token = SeqTraceToken {
         label: dreamvm_term::Term::int(77),
-        serial_prev: 0,
+        serial_prev: 4,
         serial_curr: 4,
         send: true,
         recv: false,
@@ -1071,7 +1071,8 @@ async fn dream_emits_seq_trace_token_on_remote_alias_send() {
         strict_monotonic_timestamp: false,
         sender: None,
     };
-    token.update_serial_for_send(&from);
+    token.serial_curr += 1;
+    token.sender = Some(from.clone());
     let token = dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from));
     let message = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1234));
 
@@ -1136,7 +1137,7 @@ async fn dream_emits_seq_trace_token_on_remote_alias_send() {
     assert_eq!(
         as_int(&fields[2]),
         5,
-        "Serial field carries serial_curr (post update_serial_for_send)"
+        "Serial field carries the post-send process clock"
     );
     assert_eq!(as_int(&fields[4]), 4, "LastCnt field carries serial_prev");
     assert!(

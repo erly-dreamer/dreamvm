@@ -1217,13 +1217,16 @@ pub struct ProcessFlags {
     /// OTP: `ERTS_STC_FLG_SYSTEM_PROC` and `erts_internal_is_system_process_1`.
     pub system_process: bool,
 
-    /// Per-process seq_trace token.
+    /// Per-process seq_trace token snapshot.
     ///
     /// `None` means no token is set; `seq_trace_info/1` returns `[]` for the
     /// queried component in that state. `Some(token)` carries the live token
     /// state set via `seq_trace/2`. The token is propagated through local-node
     /// send/receive automatically (see `ProcessTable::deliver_send` and
-    /// `Process::apply_inbound_seq_trace_token`).
+    /// `Process::apply_inbound_seq_trace_token`). The serial pair is the most
+    /// recent event/wire snapshot; the counters that produce the next snapshot
+    /// live separately in the process-owned cold state, matching OTP's process
+    /// record.
     ///
     /// OTP: `SEQ_TRACE_TOKEN(c_p)` and `seq_trace_2`.
     pub seq_trace_token: Option<SeqTraceToken>,
@@ -1281,11 +1284,12 @@ pub struct ProcessFlags {
     pub is_fiber: bool,
 }
 
-/// Per-process seq_trace token state.
+/// Sequential-trace event/wire token snapshot.
 ///
-/// OTP stores six component flags + a label + a serial pair. We track them
-/// directly here; consumers go through `seq_trace/2`/`seq_trace_info/1` BIFs
-/// rather than touching the struct.
+/// OTP's 5-tuple carries six component flags, a label, a serial pair, and a
+/// sender. The pair is a snapshot copied into trace events and distribution
+/// messages; it is not the process's clock state. DREAM keeps the producing
+/// counters on [`Process`] and retains this shape for event/wire propagation.
 ///
 /// OTP: the `SEQ_TRACE_TOKEN_*` macros, `seq_trace_2`, and `seq_trace_info_1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1302,16 +1306,15 @@ pub struct SeqTraceToken {
     /// heap-resident label never dangles after the sender GCs.
     pub label: Term,
 
-    /// Previous serial value in the `{Previous, Current}` pair.
+    /// `LastCnt` value in the `{LastCnt, Serial}` pair.
     ///
-    /// OTP field: `SEQ_TRACE_TOKEN_LASTCNT`. Updated at send time to the
-    /// pre-increment value of `serial_curr` (`seq_trace_update_serial` sets
-    /// `lastcnt = seq_trace_lastcnt` before incrementing the clock).
+    /// OTP field: `SEQ_TRACE_TOKEN_LASTCNT`. A send stamps the sending
+    /// process's unchanged `seq_trace_lastcnt` into this snapshot.
     pub serial_prev: i64,
-    /// Current serial value in the `{Previous, Current}` pair.
+    /// `Serial` value in the `{LastCnt, Serial}` pair.
     ///
-    /// OTP field: `SEQ_TRACE_TOKEN_SERIAL`. Incremented at send time by
-    /// `seq_trace_update_serial` (`++seq_trace_clock`).
+    /// OTP field: `SEQ_TRACE_TOKEN_SERIAL`. A send increments the process's
+    /// `seq_trace_clock` and stamps the result into this snapshot.
     pub serial_curr: i64,
 
     /// `send` flag: when set, send operations emit a seq_trace SEND event.
@@ -1358,33 +1361,6 @@ impl Default for SeqTraceToken {
 }
 
 impl SeqTraceToken {
-    /// Advance the serial as required by OTP's `seq_trace_update_serial`.
-    ///
-    /// On each send, OTP does:
-    /// ```c
-    /// SEQ_TRACE_TOKEN_SENDER(p) = p->common.id;
-    /// SEQ_TRACE_TOKEN_SERIAL(p) = make_small(++(p->seq_trace_clock));
-    /// SEQ_TRACE_TOKEN_LASTCNT(p) = make_small(p->seq_trace_lastcnt);
-    /// ```
-    /// where `seq_trace_lastcnt` is the value of `seq_trace_clock` *before*
-    /// the increment. In DREAM terms: `serial_prev = serial_curr` (capture the
-    /// old value as lastcnt), then `serial_curr += 1`.
-    ///
-    /// The updated token is then cloned into the message; the sender retains
-    /// the updated state so subsequent sends from the same process continue
-    /// incrementing from the same clock.
-    ///
-    /// `sender` is the sending process's pid; OTP stamps it into the token's
-    /// `SEQ_TRACE_TOKEN_SENDER` field on every send so the seq_trace SEND /
-    /// RECEIVE events (and the dist-wire `Sender` slot) report the originator.
-    ///
-    /// OTP: `seq_trace_update_serial`.
-    pub fn update_serial_for_send(&mut self, sender: &Pid) {
-        self.serial_prev = self.serial_curr;
-        self.serial_curr = self.serial_curr.saturating_add(1);
-        self.sender = Some(sender.clone());
-    }
-
     /// Detach this token's `label` term off-heap so the token survives
     /// independently of the process arena it was captured from.
     ///
@@ -1446,10 +1422,10 @@ impl SeqTraceToken {
             | (if self.recv { 0x02 } else { 0 })
             | (if self.print { 0x04 } else { 0 })
             | ts_bits;
-        // Prefer the token's own sender field (stamped at send time by
-        // `update_serial_for_send`); fall back to the owning process's pid for
-        // a token that has not yet recorded a sender (OTP's `new_seq_trace_token`
-        // initial `From = p->common.id`).
+        // Prefer the token's own sender field (stamped when the owning process
+        // advances its seq-trace clock); fall back to the owner's pid for a
+        // token that has not yet recorded a sender (OTP's
+        // `new_seq_trace_token` initial `From = p->common.id`).
         let sender = self.sender.clone().unwrap_or_else(|| owner_pid.clone());
         dreamvm_term::Term::tuple(vec![
             dreamvm_term::Term::int(flags),
@@ -1467,9 +1443,9 @@ impl SeqTraceToken {
     /// in the message's `ERL_MESSAGE_TOKEN` slot. The receiver installs it on
     /// `remove_message` (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
     ///
-    /// We decode the numeric fields; the `Sender` pid at index 4 is ignored
-    /// (DREAM does not store the per-token sender pid; the receiver becomes
-    /// the new sender for subsequent sends when it calls `update_serial_for_send`).
+    /// We decode the numeric fields and retain the `Sender` pid at index 4.
+    /// The receiver stamps itself as the sender when its process-local clock
+    /// next advances.
     ///
     /// Returns `None` if the term is not a well-formed 5-tuple with integer
     /// fields at positions 1-3 and 5 (malformed tokens are silently dropped
@@ -2981,6 +2957,13 @@ impl PortRegistrySet {
 /// `monitors_out`. Whatever removes the relationship removes its priority mark
 /// in the same step.
 pub struct ProcessRareState {
+    /// Process-local sequential-trace Lamport clock.
+    ///
+    /// Materialized with the first token because tokenless processes never
+    /// consult or advance it. Migration carries this cold state with its owner.
+    pub(crate) seq_trace_clock: i64,
+    /// Serial observed at the most recent token-carrying receive.
+    pub(crate) seq_trace_lastcnt: i64,
     /// The process's explicit pending-work constraints.
     ///
     /// VM defaults stay in the shared table store. Keeping only an actual
@@ -3163,6 +3146,8 @@ pub struct ProcessRareState {
 impl ProcessRareState {
     fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
+            seq_trace_clock: 0,
+            seq_trace_lastcnt: 0,
             pending_work_limits: None,
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
@@ -3505,6 +3490,81 @@ pub struct CodePin {
 }
 
 impl Process {
+    /// Materialize the default sequential-trace token without changing the
+    /// process counters.
+    ///
+    /// OTP seeds a new token with `Serial = 0` and `LastCnt` copied from the
+    /// process-local `seq_trace_lastcnt`; clearing only the token therefore
+    /// differs from the global `reset_seq_trace` operation.
+    pub fn ensure_seq_trace_token(&mut self) -> &mut SeqTraceToken {
+        let lastcnt = self.rare_opt().map_or(0, |rare| rare.seq_trace_lastcnt);
+        // A process that starts using seq_trace owns its counters from this
+        // point onward, even before the first send.
+        let _ = self.rare_mut();
+        self.flags
+            .seq_trace_token
+            .get_or_insert_with(|| SeqTraceToken {
+                serial_prev: lastcnt,
+                ..SeqTraceToken::default()
+            })
+    }
+
+    /// Advance this process's seq-trace clock and return the resulting token
+    /// snapshot for an event, mailbox entry, or distribution frame.
+    pub fn advance_seq_trace_for_send(&mut self) -> Option<SeqTraceToken> {
+        self.flags.seq_trace_token.as_ref()?;
+        let sender = self.pid.clone();
+        let (clock, lastcnt) = {
+            let rare = self.rare_mut();
+            rare.seq_trace_clock = rare.seq_trace_clock.saturating_add(1);
+            (rare.seq_trace_clock, rare.seq_trace_lastcnt)
+        };
+        let token = self.flags.seq_trace_token.as_mut()?;
+        token.serial_curr = clock;
+        token.serial_prev = lastcnt;
+        token.sender = Some(sender);
+        Some(token.clone())
+    }
+
+    /// Set the token snapshot and its two process-local counters as one
+    /// `seq_trace:set_token(serial, ...)` operation, returning the old snapshot.
+    pub fn set_seq_trace_serial(&mut self, lastcnt: i64, clock: i64) -> (i64, i64) {
+        let prior = {
+            let token = self.ensure_seq_trace_token();
+            let prior = (token.serial_prev, token.serial_curr);
+            token.serial_prev = lastcnt;
+            token.serial_curr = clock;
+            prior
+        };
+        let rare = self.rare_mut();
+        rare.seq_trace_lastcnt = lastcnt;
+        rare.seq_trace_clock = clock;
+        prior
+    }
+
+    /// Install an inherited token and initialize the child's counters as OTP's
+    /// process-spawn receive does: both begin at the inherited `Serial`, while
+    /// the copied token retains its parent's `LastCnt` snapshot.
+    pub fn inherit_seq_trace_token(&mut self, token: SeqTraceToken) {
+        let serial = token.serial_curr;
+        let rare = self.rare_mut();
+        rare.seq_trace_clock = serial;
+        rare.seq_trace_lastcnt = serial;
+        self.flags.seq_trace_token = Some(token);
+    }
+
+    /// Clear the active token and both process counters.
+    ///
+    /// This is the process-local part of VM-wide reset; the table owner
+    /// separately scrubs tokens already queued on mailbox entries.
+    pub fn reset_seq_trace_state(&mut self) {
+        self.flags.seq_trace_token = None;
+        if let Some(rare) = self.rare.as_deref_mut() {
+            rare.seq_trace_clock = 0;
+            rare.seq_trace_lastcnt = 0;
+        }
+    }
+
     /// Begin process exit and close cross-scheduler admission first.
     ///
     /// Every lifecycle path must use this transition rather than assigning the
@@ -4565,30 +4625,29 @@ impl Process {
     /// mirrors OTP's `remove_message` token-install logic:
     ///
     /// 1. The receiver's seq_trace token is replaced by the inbound token.
-    /// 2. `serial_prev` is set to the token's `serial_curr` (OTP:
-    ///    `c_p->seq_trace_lastcnt = unsigned_val(SEQ_TRACE_TOKEN_SERIAL(c_p))`).
-    /// 3. If the token's `serial_curr` > receiver's current `serial_curr`,
-    ///    the receiver's `serial_curr` is advanced (OTP:
+    /// 2. The process-local last-count is set to the token's `serial_curr`
+    ///    (OTP: `c_p->seq_trace_lastcnt =
+    ///    unsigned_val(SEQ_TRACE_TOKEN_SERIAL(c_p))`). The token snapshot is
+    ///    not rewritten.
+    /// 3. If the token's `serial_curr` exceeds the receiver's process-local
+    ///    clock, that clock is advanced (OTP:
     ///    `if (c_p->seq_trace_clock < ...) c_p->seq_trace_clock = ...`).
     ///
     /// OTP: the `remove_message` instruction's token-install logic.
-    pub fn apply_inbound_seq_trace_token(&mut self, mut token: SeqTraceToken) {
-        // OTP `msg_instrs.tab:195`: lastcnt <- serial of the arriving token.
-        // In DREAM terms: serial_prev <- token.serial_curr (the sender's final
-        // serial at the time it sent this message).
+    pub fn apply_inbound_seq_trace_token(&mut self, token: SeqTraceToken) {
+        // OTP `msg_instrs.tab:195`: the process counter, not the token's
+        // LastCnt snapshot, becomes the arriving Serial.
         let arriving_serial = token.serial_curr;
-        token.serial_prev = arriving_serial;
-
-        // OTP `msg_instrs.tab:196-198`: advance clock if the arriving serial
-        // exceeds our current clock (serial_curr in DREAM terms).
-        if arriving_serial
-            > self
-                .flags
-                .seq_trace_token
-                .as_ref()
-                .map_or(0, |t| t.serial_curr)
         {
-            token.serial_curr = arriving_serial;
+            let rare = self.rare_mut();
+            rare.seq_trace_lastcnt = arriving_serial;
+
+            // OTP `msg_instrs.tab:196-198`: advance the process clock only when
+            // the arriving serial is newer. Keep the token itself byte-for-byte
+            // as the receive event/wire snapshot.
+            if arriving_serial > rare.seq_trace_clock {
+                rare.seq_trace_clock = arriving_serial;
+            }
         }
 
         self.flags.seq_trace_token = Some(token);
@@ -4665,6 +4724,62 @@ mod tests {
 
     fn make_process_with_defaults(opts: SpawnOpts, defaults: &SpawnDefaults) -> Process {
         Process::new_with_defaults(test_identity_domain().clone(), make_pid(), opts, defaults)
+    }
+
+    #[test]
+    fn seq_trace_sends_advance_clock_without_moving_lastcnt() {
+        let mut process = make_process(SpawnOpts::default());
+        process.flags.seq_trace_token = Some(SeqTraceToken::default());
+        assert_eq!(process.set_seq_trace_serial(7, 11), (0, 0));
+
+        for expected_serial in 12..=14 {
+            let snapshot = process
+                .advance_seq_trace_for_send()
+                .expect("active token produces a snapshot");
+            assert_eq!(snapshot.serial_prev, 7, "send preserves LastCnt");
+            assert_eq!(snapshot.serial_curr, expected_serial);
+            assert_eq!(snapshot.sender.as_ref(), Some(&process.pid));
+        }
+    }
+
+    #[test]
+    fn seq_trace_receive_installs_exact_snapshot_and_updates_counters() {
+        let mut process = make_process(SpawnOpts::default());
+        process.flags.seq_trace_token = Some(SeqTraceToken::default());
+        process.set_seq_trace_serial(3, 20);
+        let arrived = SeqTraceToken {
+            label: Term::int(9),
+            serial_prev: 4,
+            serial_curr: 8,
+            ..SeqTraceToken::default()
+        };
+
+        process.apply_inbound_seq_trace_token(arrived.clone());
+        assert_eq!(process.flags.seq_trace_token.as_ref(), Some(&arrived));
+
+        let next = process
+            .advance_seq_trace_for_send()
+            .expect("installed token remains active");
+        assert_eq!(next.serial_prev, 8, "receive moves process LastCnt");
+        assert_eq!(
+            next.serial_curr, 21,
+            "an older arrival does not lower clock"
+        );
+    }
+
+    #[test]
+    fn token_clear_preserves_counters_but_global_reset_zeroes_them() {
+        let mut process = make_process(SpawnOpts::default());
+        process.flags.seq_trace_token = Some(SeqTraceToken::default());
+        process.set_seq_trace_serial(7, 11);
+
+        process.reset_seq_trace_token();
+        assert_eq!(process.ensure_seq_trace_token().serial_prev, 7);
+        assert_eq!(process.ensure_seq_trace_token().serial_curr, 0);
+
+        process.reset_seq_trace_state();
+        assert_eq!(process.ensure_seq_trace_token().serial_prev, 0);
+        assert_eq!(process.ensure_seq_trace_token().serial_curr, 0);
     }
 
     #[test]

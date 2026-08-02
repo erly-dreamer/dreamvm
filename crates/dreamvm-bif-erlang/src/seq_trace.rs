@@ -199,26 +199,21 @@ fn bif_seq_trace_2(
     let Some(proc) = table.get_mut(&pid) else {
         return Err(Exception::badarg_no_interner());
     };
-    let token = proc
-        .flags
-        .seq_trace_token
-        .get_or_insert_with(SeqTraceToken::default);
-
     // Read the PRIOR value (from the now-materialized token -- default when it
     // was just created) then apply the new value.
     let prior: Term = match validated {
         Set::Label(v) => {
+            let token = proc.ensure_seq_trace_token();
             let prev = token.label.clone();
             token.label = v;
             prev
         }
         Set::Serial(p, c) => {
-            let prev = serial_tuple(token.serial_prev, token.serial_curr);
-            token.serial_prev = p;
-            token.serial_curr = c;
-            prev
+            let (prev_lastcnt, prev_clock) = proc.set_seq_trace_serial(p, c);
+            serial_tuple(prev_lastcnt, prev_clock)
         }
         Set::Flag(flag, v) => {
+            let token = proc.ensure_seq_trace_token();
             let slot = match flag {
                 SeqFlag::Send => &mut token.send,
                 SeqFlag::Recv => &mut token.recv,
@@ -381,7 +376,7 @@ fn do_seq_trace_print(
         let Some(proc) = table.get_mut(&pid_key) else {
             return false;
         };
-        let Some(token) = proc.flags.seq_trace_token.as_mut() else {
+        let Some(token) = proc.flags.seq_trace_token.as_ref() else {
             // No token -> have_no_seqtrace -> false (OTP).
             return false;
         };
@@ -397,8 +392,8 @@ fn do_seq_trace_print(
         }
         // OTP: `seq_trace_update_serial(p)` runs before `seq_trace_output`.
         // It also stamps the caller as the token's sender.
-        token.update_serial_for_send(pid);
-        token.clone()
+        proc.advance_seq_trace_for_send()
+            .expect("the checked seq-trace token remains installed")
     };
     // OTP passes NIL as the receiver for a PRINT event.
     emit_seq_trace_event(
@@ -1048,10 +1043,10 @@ mod tests {
             Term::int(42),
             "embedded token must carry sender's label"
         );
-        // OTP: serial_prev = old serial_curr (0), serial_curr = 1 (incremented).
+        // OTP: LastCnt remains the process's initial 0; Serial increments to 1.
         assert_eq!(
             token.serial_prev, 0,
-            "serial_prev must be 0 (pre-send value)"
+            "serial_prev must carry process LastCnt=0"
         );
         assert_eq!(
             token.serial_curr, 1,
@@ -1102,7 +1097,7 @@ mod tests {
         assert_eq!(tok1.serial_curr, 1, "first msg serial_curr=1");
         assert_eq!(tok1.serial_prev, 0, "first msg serial_prev=0");
         assert_eq!(tok2.serial_curr, 2, "second msg serial_curr=2");
-        assert_eq!(tok2.serial_prev, 1, "second msg serial_prev=1");
+        assert_eq!(tok2.serial_prev, 0, "second send preserves LastCnt=0");
     }
 
     #[test]
@@ -1147,11 +1142,10 @@ mod tests {
             Term::int(55),
             "receiver token carries sender label"
         );
-        // OTP msg_instrs.tab:195: lastcnt <- serial_curr of the arriving token
-        // (which was 1 after the sender's first send).
-        // In DREAM: serial_prev = arriving_serial (1), serial_curr stays >= 1.
-        assert_eq!(tok.serial_prev, 1, "serial_prev set to arriving serial");
-        assert!(tok.serial_curr >= 1, "serial_curr at least 1");
+        // The installed token remains the exact arrived event snapshot. OTP
+        // moves the receiver's process-local LastCnt/clock beneath it.
+        assert_eq!(tok.serial_prev, 0, "arrived LastCnt snapshot is retained");
+        assert_eq!(tok.serial_curr, 1, "arrived Serial snapshot is retained");
     }
 
     #[test]
@@ -1183,9 +1177,11 @@ mod tests {
             let b_proc = table.get_mut(&b_pid).expect("B exists");
             let tok = b_proc.consume_current_message_token().expect("B has token");
             b_proc.apply_inbound_seq_trace_token(tok);
-            // B now has serial_curr=1, serial_prev=1.
+            // B keeps the arrived `{LastCnt, Serial}` snapshot `{0, 1}` while
+            // its process-local LastCnt and clock both become 1.
             let b_tok = b_proc.flags.seq_trace_token.as_ref().unwrap();
             assert_eq!(b_tok.serial_curr, 1, "B's serial_curr after receive");
+            assert_eq!(b_tok.serial_prev, 0, "B retains the arrived LastCnt");
         }
 
         // B sends to C (B's send: serial 1->2).
@@ -1209,7 +1205,7 @@ mod tests {
         assert_eq!(c_tok.serial_curr, 2, "C's message has serial=2");
         assert_eq!(
             c_tok.serial_prev, 1,
-            "C's message serial_prev=1 (B's pre-send)"
+            "C's message LastCnt=1 (B's most recent receive)"
         );
     }
 

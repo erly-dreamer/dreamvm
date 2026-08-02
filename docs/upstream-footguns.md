@@ -467,15 +467,15 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `seq_trace:set_token(serial, {Prev, Curr})` writes the two process fields
   too, and `seq_trace:reset_trace/0` zeroes them for every process on the
   node, which is also not obvious from a per-process-looking API.
-- **DREAM behavior:** the receive side already follows the emulator
-  (`Process::apply_inbound_seq_trace_token`). The send side still keeps both
-  counters on `SeqTraceToken` and moves lastcnt on every send, which is
-  correct only when a send follows a receive; the fix and its evidence are in
-  `docs/process/backlog.md`.
-- **Mitigation and proof:** the reverse-link-exit differential
-  (`dream_seq_trace_dist_link_exit_diff.rs`) asserts on the serial advancing
-  rather than on absolute values, and records in its header why lastcnt is out
-  of its scope, so the gap cannot be mistaken for coverage.
+- **DREAM behavior:** `ProcessRareState` owns the process-local clock and
+  last-count; `SeqTraceToken` is only the event/wire snapshot. Send, receive,
+  spawn inheritance, explicit serial updates, token clearing, VM-wide reset,
+  and process migration preserve that split.
+- **Mitigation and proof:** the committed real-BEAM
+  `seq_trace_serial_state` differential covers consecutive sends,
+  receive-then-send, token inheritance, explicit serial updates, token-only
+  clearing, and VM-wide reset. Focused process tests additionally pin an older
+  arrival not lowering the clock and migration retaining both counters.
 - **Real upstream bug?** No. Keeping the counters on the process is what makes
   a fan-out render as a fan-out; the tuple is a wire snapshot, not the state.
 

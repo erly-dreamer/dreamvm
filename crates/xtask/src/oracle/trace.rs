@@ -398,7 +398,9 @@ fn trace_fixture_for(name: &str) -> &str {
         n if n.starts_with("call_") => "trace_matchspec",
         n if n.starts_with("procs") => "trace_o2_events",
         "dbg_smoke" => "dbg_trace_smoke",
-        "seq_trace_send_recv" | "seq_trace_term_label" => "seq_trace_events",
+        "seq_trace_send_recv" | "seq_trace_term_label" | "seq_trace_serial_state" => {
+            "seq_trace_events"
+        }
         _ => "unknown",
     }
 }
@@ -433,8 +435,14 @@ scenarios() ->
      {{"procs_strict_monotonic_ts", fun() -> procs_scenario([strict_monotonic_timestamp]) end}},
      {{"dbg_smoke", fun() -> dbg_scenario() end}},
      {{"seq_trace_send_recv", fun() -> seq_trace_scenario(run) end}},
-     {{"seq_trace_term_label", fun() -> seq_trace_scenario(run_term_label) end}}
+     {{"seq_trace_term_label", fun() -> seq_trace_scenario(run_term_label) end}},
+     {{"seq_trace_serial_state", fun() -> seq_trace_serial_state_scenario() end}}
     ].
+
+seq_trace_serial_state_scenario() ->
+    code:ensure_loaded(seq_trace_events),
+    seq_trace:reset_trace(),
+    [seq_trace_events:run_serial_state()].
 
 seq_trace_scenario(Fun) ->
     code:ensure_loaded(seq_trace_events),
@@ -524,6 +532,10 @@ mod tests {
         assert_eq!(trace_fixture_for("seq_trace_send_recv"), "seq_trace_events");
         assert_eq!(
             trace_fixture_for("seq_trace_term_label"),
+            "seq_trace_events"
+        );
+        assert_eq!(
+            trace_fixture_for("seq_trace_serial_state"),
             "seq_trace_events"
         );
     }
