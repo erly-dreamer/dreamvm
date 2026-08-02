@@ -365,6 +365,38 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
         "at least as many migrations as processes that ended up off scheduler 0 \
          ({moved_off_zero}) must have occurred; got {migrations}"
     );
+
+    #[cfg(feature = "test-observability")]
+    {
+        let mut observed = dreamvm_sched::work_observation::SchedulerWorkSnapshot::default();
+        for scheduler in &final_scheds {
+            observed.merge_from(scheduler.scheduler_work_observation());
+        }
+        let routes = observed
+            .pull_migrations_routed()
+            .saturating_add(observed.push_migrations_routed())
+            .saturating_add(observed.offline_migrations_routed())
+            .saturating_add(observed.spawn_placement_migrations_routed());
+
+        assert_eq!(observed.migrations_installed(), migrations);
+        assert_eq!(routes, migrations, "settled source routes match installs");
+        assert_eq!(
+            observed.pull_migrations_routed(),
+            observed.migration_grants()
+        );
+        assert_eq!(
+            observed.migration_requests(),
+            observed
+                .migration_grants()
+                .saturating_add(observed.migration_declines())
+        );
+        assert_eq!(
+            observed.idle_steal_candidates(),
+            observed.migration_requests(),
+            "every raw-popped idle candidate becomes one request"
+        );
+        assert!(observed.useful_process_slots() > 0);
+    }
 }
 
 /// N=1 byte-identical guard: with a single scheduler there is no sibling to steal

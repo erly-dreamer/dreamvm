@@ -1415,7 +1415,14 @@ impl Scheduler {
                 (pid, task)
             } else {
                 loop {
-                    let candidate = match self.pool.dequeue().filter(|_| !dispatch_halted) {
+                    let dequeued = self.pool.dequeue();
+                    #[cfg(feature = "test-observability")]
+                    if dequeued.is_some() {
+                        self.work_observation.record_run_queue_dequeue();
+                    } else {
+                        self.work_observation.record_empty_run_queue_poll();
+                    }
+                    let candidate = match dequeued.filter(|_| !dispatch_halted) {
                         Some(pid) => pid,
                         None => {
                             // No runnable processes. Check for spawn intents from
@@ -1797,6 +1804,12 @@ impl Scheduler {
             let slot_timing_on = msacc_on || sched_wall_time_on || long_schedule_timing_on;
 
             // Drive the process for one slot via the dispatcher.
+            #[cfg(feature = "test-observability")]
+            if continuation_slot {
+                self.work_observation.record_inline_process_slot();
+            } else {
+                self.work_observation.record_normal_process_slot();
+            }
             // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
             // process table. The block scope ensures `proc_ctx` (and thus the
             // mutable borrow of `self.kernel.table`) is dropped before the subsequent
@@ -4353,6 +4366,8 @@ impl Scheduler {
                 && self.fast_resume_world_quiet(continuation_slots)
                 && let Some(receiver) = self.pool.dequeue()
             {
+                #[cfg(feature = "test-observability")]
+                self.work_observation.record_run_queue_dequeue();
                 // `runnable_count() == 1` with exactly one message-wake this slot
                 // means the sole runnable process IS the freshly-woken receiver
                 // (a residual or spawned child would push the count past 1), so
@@ -4426,6 +4441,8 @@ impl Scheduler {
         let Some(deadline) = self.kernel.table.next_timer_deadline() else {
             return false;
         };
+        #[cfg(feature = "test-observability")]
+        self.work_observation.record_park_attempt();
         // msacc: time the park as `sleep` (the scheduler idle, waiting for the
         // next timer). The actual sleep happens in `do_park_until_next_timer`;
         // its elapsed span is recorded into the open cycle's accumulator, which
@@ -4734,6 +4751,8 @@ impl Scheduler {
     /// `max_wait_ms` bounds the sleep so a scheduler that has no ports (and thus
     /// no notify) still exits the park and re-checks the pool for liveness.
     pub(crate) fn park_for_io(&mut self, max_wait_ms: u64) {
+        #[cfg(feature = "test-observability")]
+        self.work_observation.record_park_attempt();
         // msacc: time this park as `sleep` (the scheduler idle, blocked on port
         // data / a cross-scheduler poke). The span is recorded into the open
         // cycle's accumulator; the next run_one flush attributes it. Off when
@@ -5307,6 +5326,114 @@ mod same_process_continuation_tests {
             "R2a: at N>1 a quiet compute process must continue in-place across \
              many slots per drive; only ~{slots} slot(s) ({reds} reductions) ran"
         );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn work_observation_separates_normal_and_inline_process_slots() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        spawn_spinner(&mut sched, "observed_spinner");
+
+        assert!(matches!(
+            sched.run_one_with_same_process_continuation(true),
+            RunResult::Yielded(_)
+        ));
+
+        let observed = sched.take_scheduler_work_observation();
+        assert_eq!(observed.normal_process_slots(), 1);
+        assert!(observed.inline_process_slots() > 1);
+        assert_eq!(
+            observed.useful_process_slots(),
+            observed
+                .normal_process_slots()
+                .saturating_add(observed.inline_process_slots())
+        );
+        assert_eq!(observed.run_queue_dequeues(), 1);
+        assert_eq!(observed.empty_run_queue_polls(), 0);
+        assert_eq!(
+            sched.scheduler_work_observation(),
+            crate::work_observation::SchedulerWorkSnapshot::default()
+        );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn work_observation_counts_empty_polls_and_park_entries() {
+        let mut sched = new_scheduler();
+
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        sched.park_for_io(0);
+
+        let observed = sched.scheduler_work_observation();
+        assert_eq!(observed.useful_process_slots(), 0);
+        assert_eq!(observed.run_queue_dequeues(), 0);
+        assert_eq!(observed.empty_run_queue_polls(), 1);
+        assert_eq!(observed.park_attempts(), 1);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn cross_home_process_signal_classification_excludes_control_traffic() {
+        #[derive(Clone, Debug)]
+        struct ProbeMigration {
+            pid: DreamPid,
+        }
+
+        impl dreamvm_resources::cross_sched::MigrationPayload for ProbeMigration {
+            fn target_pid(&self) -> &DreamPid {
+                &self.pid
+            }
+
+            fn as_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+                self
+            }
+
+            fn clone_box(
+                &self,
+            ) -> Box<dyn dreamvm_resources::cross_sched::MigrationPayload + Send> {
+                Box::new(self.clone())
+            }
+        }
+
+        let sched = new_scheduler();
+        let domain = sched.vm_identity_domain();
+        let pid = domain.mint_pid(50, 0).expect("test pid must fit");
+        let timer_ref = domain.mint_ref([51, 0, 0]).expect("test ref must fit");
+        let req_ref = domain.mint_ref([52, 0, 0]).expect("test ref must fit");
+
+        assert!(Scheduler::is_forwardable_cross_sched(
+            &crate::CrossSchedSignal::Send {
+                target: pid.clone(),
+                msg: dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+                token: crate::StagedToken::Preserve,
+                priority: false,
+            }
+        ));
+        assert!(!Scheduler::is_forwardable_cross_sched(
+            &crate::CrossSchedSignal::MigrateRequest {
+                pid: pid.clone(),
+                requester_home: 1,
+            }
+        ));
+        assert!(!Scheduler::is_forwardable_cross_sched(
+            &crate::CrossSchedSignal::Migrate(
+                dreamvm_resources::cross_sched::MigratePayload::new(Box::new(
+                    ProbeMigration { pid: pid.clone() },
+                )),
+            )
+        ));
+        assert!(!Scheduler::is_forwardable_cross_sched(
+            &crate::CrossSchedSignal::AccessTimer {
+                arming_home: 1,
+                timer_ref,
+                requester: pid,
+                req_ref,
+                cancel: false,
+                async_mode: false,
+                info: true,
+            }
+        ));
     }
 
     /// The gate predicate at N>1: permitted under quiescence, and each fairness

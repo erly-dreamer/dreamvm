@@ -715,14 +715,43 @@ Scheduler events, trace messages, monitor messages, `process_info`,
 shape is visible to BEAM code. Changes require the real-OTP differential
 oracles described by ADR 0016.
 
-The nondefault `dreamvm-sched/test-observability` feature adds scheduler-local
-fast-resume decision counters. Each inline same-process or switch-to-receiver
-gate records one attempt followed by one acceptance or its exact first decline
-reason. Reasons distinguish an idle registered socket from native-message,
-port-message, and other I/O work. A runtime owner stops or joins every scheduler,
-takes each `Scheduler::take_fast_resume_observation` snapshot, and merges them
-with `FastResumeSnapshot::merge_from`. Reading live siblings is intentionally
-unsupported because the counters are plain scheduler-owned integers.
+The nondefault `dreamvm-sched/test-observability` feature adds two
+scheduler-local counter sets. Fast-resume counters record each inline
+same-process or switch-to-receiver gate, followed by one acceptance or its exact
+first decline reason. Reasons distinguish an idle registered socket from
+native-message, port-message, and other I/O work.
+
+Scheduler-work counters give a productive-slot denominator for queue and
+migration diagnostics:
+
+- Normal and inline process slots count only work that reaches the dispatcher.
+- Successful run-queue dequeues and empty polls expose nonproductive queue
+  traffic relative to those useful slots. Park attempts count entry to either
+  idle wait, not which notification or timeout ended the wait.
+- Cross-home process signals count process-targeted envelopes drained by their
+  scheduler owner. Migration controls and timer-access controls stay separate.
+- Idle-pull and push probes count candidate tokens raw-popped from a run queue.
+  Received pull requests then split into grants and declines. Forced run-queue
+  token restores expose decline-driven queue repair across migration origins.
+- Successful source routes are bucketed by pull grant, push rebalance, offline
+  evacuation, and fresh-child placement. Migration installs are counted on the
+  destination scheduler.
+
+The existing VM-global `Scheduler::migration_count` increments beside a
+successful destination install. Across a fully settled, whole-lifetime
+observation, the aggregate `migrations_installed` and source route buckets
+therefore reconcile with that count. A partial interval can contain handoffs in
+flight, so source and destination totals need not yet match. Migration volume
+alone is not a diagnosis: candidate declines and token restoration, process
+residency effects, and pull versus push timing remain distinct explanations
+even when a run reports many successful migrations.
+
+A runtime owner stops or joins every scheduler, takes each
+`Scheduler::take_fast_resume_observation` and
+`Scheduler::take_scheduler_work_observation` snapshot, and merges sibling
+snapshots with the corresponding `merge_from` method. Reading live siblings is
+intentionally unsupported because the counters are plain scheduler-owned
+integers.
 
 This contract covers the inline same-process and switch-to-receiver gates. It
 does not observe the type-erased `unsafe-jit` in-region probe. That raw-pointer
@@ -731,13 +760,18 @@ adding shared atomic work to the native hot path.
 
 The feature perturbs the observed path with integer increments and finer-grained
 guard branches. Use it to attribute a matched diagnostic run, not in the
-headline throughput leg. Without the feature, the counter field, recording
-statements, and snapshot API are removed by conditional compilation, so the
-production gate performs no observation work. A focused contract check is:
+headline throughput leg. Without the feature, both counter fields, all recording
+statements, and both snapshot APIs are removed by conditional compilation. No
+no-op recorder, atomic operation, or observation branch remains in an ordinary
+build. Focused contract checks are:
 
 ```bash
 cargo test -p dreamvm-sched --features test-observability \
   idle_registered_socket_has_its_own_first_decline_reason
+cargo test -p dreamvm-sched --features test-observability \
+  work_observation_
+cargo test -p dreamvm-sched --features test-observability \
+  --test steal_on_idle imbalanced_workload_redistributes_across_idle_siblings
 ```
 
 Per-scheduler microstate accounting records `aux`, `emulator`, `gc`, `sleep`,

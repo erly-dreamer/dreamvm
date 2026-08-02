@@ -547,6 +547,10 @@ impl Scheduler {
     pub(super) fn drain_scheduler_inbox(&mut self) {
         let signals = self.io.sched_inbox_rx.drain();
         for signal in signals {
+            #[cfg(feature = "test-observability")]
+            if Self::is_forwardable_cross_sched(&signal) {
+                self.work_observation.record_cross_home_process_signal();
+            }
             self.apply_cross_sched_signal(signal);
         }
     }
@@ -1160,7 +1164,7 @@ impl Scheduler {
     /// (`Migrate` / `MigrateRequest`) and `AccessTimer` (routed by the arming
     /// scheduler's home to consult its wheel, so its `requester` pid must not be
     /// forwarded), which are never forwarded.
-    fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
+    pub(super) fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
         !matches!(
             signal,
             CrossSchedSignal::Migrate(_)
@@ -1924,6 +1928,18 @@ impl Scheduler {
                 pid,
                 requester_home,
             } => {
+                #[cfg(feature = "test-observability")]
+                self.work_observation.record_migration_request();
+                #[cfg(feature = "test-observability")]
+                let granted = self.grant_migration(pid, requester_home);
+                #[cfg(feature = "test-observability")]
+                if granted {
+                    self.work_observation.record_migration_grant();
+                    self.work_observation.record_pull_migration_routed();
+                } else {
+                    self.work_observation.record_migration_decline();
+                }
+                #[cfg(not(feature = "test-observability"))]
                 self.grant_migration(pid, requester_home);
             }
 
@@ -1973,6 +1989,8 @@ impl Scheduler {
         let Some(steal) = self.steal.as_mut() else {
             return;
         };
+        #[cfg(feature = "test-observability")]
+        self.work_observation.record_idle_steal_probe();
         // This scheduler's own home (for the requester_home on each request).
         let Some(my_home) = self.kernel.table.cross_sched_home() else {
             return;
@@ -1980,6 +1998,9 @@ impl Scheduler {
         let Some((victim_home, candidates)) = steal.probe_for_victim() else {
             return; // no sibling has stealable backlog -- park.
         };
+        #[cfg(feature = "test-observability")]
+        self.work_observation
+            .record_idle_steal_candidates(candidates.len());
         // Issue one MigrateRequest per candidate onto the victim's inbox. The
         // victim grants the eligible ones next slot (each under its &mut) and
         // routes the Migrate handoff back to us. `route_migration_to` addresses the
@@ -2042,6 +2063,8 @@ impl Scheduler {
         let Some(_my_home) = self.kernel.table.cross_sched_home() else {
             return;
         };
+        #[cfg(feature = "test-observability")]
+        self.work_observation.record_push_rebalance_probe();
         let push = self
             .steal
             .as_mut()
@@ -2049,6 +2072,9 @@ impl Scheduler {
         let Some((target_home, candidates)) = push else {
             return; // not over-full, or no shorter sibling -- nothing to push.
         };
+        #[cfg(feature = "test-observability")]
+        self.work_observation
+            .record_push_rebalance_candidates(candidates.len());
         for pid in candidates {
             // Scheduler-local ownership pin: the pull/grant path enforces the
             // same predicate, but push packs directly and must check it here.
@@ -2073,6 +2099,11 @@ impl Scheduler {
             }
             // Pack and route the handoff to the target sibling. Publishing the
             // override makes subsequent sends resolve the new owner.
+            #[cfg(feature = "test-observability")]
+            if self.pack_and_route_migration(pid, target_home) {
+                self.work_observation.record_push_migration_routed();
+            }
+            #[cfg(not(feature = "test-observability"))]
             self.pack_and_route_migration(pid, target_home);
         }
         // Poke the target so a parked sibling wakes and drains the handoffs within
@@ -2154,6 +2185,11 @@ impl Scheduler {
             // `dest_home`. Pinned or ineligible
             // processes are re-enqueued locally by this call (declined), so they
             // remain runnable here for the caller to service.
+            #[cfg(feature = "test-observability")]
+            if self.pack_and_route_migration(pid, dest_home) {
+                self.work_observation.record_offline_migration_routed();
+            }
+            #[cfg(not(feature = "test-observability"))]
             self.pack_and_route_migration(pid, dest_home);
         }
     }
@@ -2249,9 +2285,9 @@ impl Scheduler {
     /// scheduler-bound, inside the migration cooldown, or has no executable task.
     /// Publishing the override in the same mutable window as record removal lets
     /// racing sends resolve either the old owner with forwarding or the new owner.
-    fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
+    fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) -> bool {
         if self.local_pid_key(&pid).is_none() {
-            return;
+            return false;
         }
         // A declined request must not strand the process. The thief's steal
         // probe used `Stealer::steal()` to select this candidate, which pops the
@@ -2269,7 +2305,7 @@ impl Scheduler {
         // already rejected by `Process::is_migratable`.
         if self.holds_scheduler_local_state(&pid) {
             self.requeue_declined_steal(&pid);
-            return;
+            return false;
         }
         // A task that
         // migrated here within STEAL_COOLDOWN_SLOTS is pinned-by-recency -- refuse
@@ -2281,11 +2317,11 @@ impl Scheduler {
             && self.slot_clock.saturating_sub(migrated_at) < crate::migration::STEAL_COOLDOWN_SLOTS
         {
             self.requeue_declined_steal(&pid);
-            return;
+            return false;
         }
         // Pack and route the handoff to the thief. The override directory is
         // published before the handoff so sends can find the new owner.
-        self.pack_and_route_migration(pid, requester_home);
+        self.pack_and_route_migration(pid, requester_home)
     }
 
     /// Pack a process's two records and route the migration handoff to
@@ -2300,9 +2336,9 @@ impl Scheduler {
     ///
     /// The override is published before routing, so a concurrent send observes
     /// either the old home and forwards on miss or the new home directly.
-    fn pack_and_route_migration(&mut self, pid: DreamPid, dest_home: usize) {
+    fn pack_and_route_migration(&mut self, pid: DreamPid, dest_home: usize) -> bool {
         let Some(key) = self.local_pid_key(&pid) else {
-            return;
+            return false;
         };
         // CPU continuations may retain process-arena terms through the internal
         // non-Send continuation trait. Keep that task on its current scheduler
@@ -2315,7 +2351,7 @@ impl Scheduler {
             .is_some_and(|task| task.interp.yielding_bif.is_some())
         {
             self.requeue_declined_steal(&pid);
-            return;
+            return false;
         }
         // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
         // None here means the pid is absent (already gone -- nothing to restore) or
@@ -2324,14 +2360,14 @@ impl Scheduler {
         // pid is a no-op (reenqueue checks the task exists).
         let Some(process) = self.kernel.table.pack_for_migration(&key) else {
             self.requeue_declined_steal(&pid);
-            return;
+            return false;
         };
         // Pack the execution record. If there is no task (a task-less Rust-side
         // process), re-install the process and decline -- a process with no BEAM
         // task cannot be meaningfully migrated to run BEAM code on the thief.
         let Some(task) = self.pool.pack_task(&pid) else {
             self.kernel.table.install_migrated(process);
-            return;
+            return false;
         };
         // The process was on our run queue iff pack_task scrubbed it from there;
         // a migrated process from the run queue is runnable. We resolve runnable
@@ -2359,6 +2395,7 @@ impl Scheduler {
         if let Some(steal) = &self.steal {
             steal.notify_home(dest_home);
         }
+        true
     }
 
     /// Restore the run-queue token removed while selecting a migration candidate.
@@ -2391,6 +2428,8 @@ impl Scheduler {
             // no-op and the process would stay stranded. `reenqueue_stolen` clears
             // the stale claim and forces the token back onto the deque.
             self.pool.reenqueue_stolen(pid);
+            #[cfg(feature = "test-observability")]
+            self.work_observation.record_migration_token_restore();
         }
     }
 
@@ -2489,6 +2528,8 @@ impl Scheduler {
             self.kernel.table.pending_wakeups.push(pid);
         }
         // Count migrations so fairness checks can detect a livelocking policy.
+        #[cfg(feature = "test-observability")]
+        self.work_observation.record_migration_installed();
         self.env
             .migration_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8581,6 +8622,12 @@ impl Scheduler {
                     // override FIRST so a decline leaves coherent routing; the
                     // successful handoff path overwrites it with the sibling home.
                     self.env.migration_override.set(child_pid.clone(), my_home);
+                    #[cfg(feature = "test-observability")]
+                    if self.pack_and_route_migration(child_pid, target) {
+                        self.work_observation
+                            .record_spawn_placement_migration_routed();
+                    }
+                    #[cfg(not(feature = "test-observability"))]
                     self.pack_and_route_migration(child_pid, target);
                 }
             }

@@ -12,6 +12,8 @@ mod crashdump;
 pub mod drive_ledger;
 #[cfg(feature = "test-observability")]
 pub mod fast_resume_observation;
+#[cfg(feature = "test-observability")]
+pub mod work_observation;
 mod environment;
 pub mod fiber;
 mod io;
@@ -821,6 +823,13 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     fast_resume_observation: crate::fast_resume_observation::FastResumeCounters,
 
+    /// Scheduler-local work, queue, and migration counters.
+    ///
+    /// The field and every recording statement are compile-time absent unless
+    /// the nondefault `test-observability` feature is enabled.
+    #[cfg(feature = "test-observability")]
+    work_observation: crate::work_observation::SchedulerWorkCounters,
+
     /// Sibling run-queue handles and cursor used by idle stealing.
     ///
     /// `None` when there is no sibling to steal from. [`SchedulerSet`] installs
@@ -1304,6 +1313,8 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             fast_resume_observation:
                 crate::fast_resume_observation::FastResumeCounters::default(),
+            #[cfg(feature = "test-observability")]
+            work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             // No siblings at construction; SchedulerSet installs the steal state
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
@@ -1473,6 +1484,8 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             fast_resume_observation:
                 crate::fast_resume_observation::FastResumeCounters::default(),
+            #[cfg(feature = "test-observability")]
+            work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             // SchedulerSet installs the steal state after building all siblings
             // (it needs every sibling's stealers + notifies first).
             steal: None,
@@ -2433,6 +2446,25 @@ impl Scheduler {
         &mut self,
     ) -> crate::fast_resume_observation::FastResumeSnapshot {
         self.fast_resume_observation.take()
+    }
+
+    /// Snapshot this stopped scheduler's work and migration counters.
+    ///
+    /// Counters are scheduler-local plain integers. Runtime owners merge
+    /// sibling snapshots only after joining or otherwise stopping every worker.
+    #[cfg(feature = "test-observability")]
+    pub fn scheduler_work_observation(
+        &self,
+    ) -> crate::work_observation::SchedulerWorkSnapshot {
+        self.work_observation.snapshot()
+    }
+
+    /// Take and reset this stopped scheduler's work and migration counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_scheduler_work_observation(
+        &mut self,
+    ) -> crate::work_observation::SchedulerWorkSnapshot {
+        self.work_observation.take()
     }
 
     /// Borrow the `ProcessTable`.
