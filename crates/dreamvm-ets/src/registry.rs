@@ -1335,6 +1335,11 @@ impl EtsRegistry {
     /// Verified on OTP 29.0.1:
     ///   T = ets:new(t,[]), catch ets:info(T, no_such_key) -> {'EXIT',{badarg,...}}
     ///
+    /// The `stats` and `binary` items are intentionally absent from
+    /// [`Self::info_all`], matching OTP's `info/1` proplist. `stats` exposes
+    /// backend geometry in OTP's internal tuple shape; `binary` describes the
+    /// refcounted roots structurally retained by the table's objects.
+    ///
     /// # Errors
     ///
     /// Returns [`EtsError::NoSuchTable`] if `tid` does not resolve, or

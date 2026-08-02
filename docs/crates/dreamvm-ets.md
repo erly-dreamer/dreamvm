@@ -194,6 +194,23 @@ from snapshots, and reported by `ets:info`, but they do not currently select a
 different storage or counter implementation. The durable backlog records the
 benchmark trigger for adding those implementations.
 
+The `stats` info item retains OTP's internal eight-field hash tuple and `false`
+for ordered tables. Its integer/float positions and growth/deletion invariants
+match the pinned runtime. Exact numeric chain statistics are necessarily
+backend-specific: OTP measures chained linear-hash buckets, while DREAM reports
+its actual `IndexMap` capacity, object occupancy and deviation, fixation
+tombstones, and storage-lock count. This is a deliberate, documented residual
+for an item OTP itself labels internal and test-suite-only; DREAM does not
+fabricate C-BEAM counters for structures it does not own.
+
+The `binary` item walks table-owned stored terms rather than copied lookup
+results. It returns one `{BinaryId, BinarySize, BinaryRefcCount}` descriptor per
+large refcounted binary occurrence. Large sub-binaries retain and report their
+shared root identity and allocation size; values copied through OTP's 64-byte
+on-heap threshold do not appear. The opaque identity is process-local and the
+reference count describes DREAM's strong root owners, just as the OTP item is
+implementation-specific and may change without notice.
+
 `ets:info(T, write_concurrency)` reproduces OTP's status-flag derived value
 rather than echoing the stored option: it is a pure function of the table's
 type, access mode, and requested form. A `private` table always reports

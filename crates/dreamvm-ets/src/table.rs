@@ -51,7 +51,7 @@ use rustc_hash::FxHasher;
 use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
 
-use dreamvm_term::{Arena, OffHeapTerm, Pid, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::{Arena, BinaryRefcInfo, OffHeapTerm, Pid, ReprView, Term, VmIdentityDomain};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 
@@ -3485,6 +3485,8 @@ impl Table {
     ///   fixed, else `false` (OTP `am_safe_fixed_monotonic_time`).
     pub(crate) fn info_item(&self, key: &str) -> Option<Term> {
         match key {
+            "stats" => Some(self.stats_info()),
+            "binary" => Some(self.binary_info()),
             "fixed" => {
                 let fixed = self.fixation.lock().unwrap().is_fixed();
                 Some(atom_term(if fixed { "true" } else { "false" }))
@@ -3516,6 +3518,134 @@ impl Table {
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| v),
         }
+    }
+
+    /// Backend-derived value for OTP's internal `ets:info(T, stats)` item.
+    ///
+    /// OTP exposes an eight-field hash-chain tuple. DREAM's hash backend uses
+    /// `IndexMap` open addressing, so it has no honest C-BEAM chain counters.
+    /// The same tuple positions report the corresponding live DREAM geometry:
+    /// allocated entry capacity, mean objects per slot, real and expected
+    /// deviation, minimum/maximum objects at a slot, retained tombstones, and
+    /// storage-lock count. Ordered tables have no hash geometry and return
+    /// `false`, as OTP's ordinary tree backend does.
+    fn stats_info(&self) -> Term {
+        let mut stats = HashStats::default();
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let map = lock.read().unwrap();
+                stats.observe_map(&map);
+                stats.finish(1)
+            }
+            TableBackend::ShardedHash(shards) => {
+                for shard in shards.shards.iter() {
+                    let map = shard.read().unwrap();
+                    stats.observe_map(&map);
+                }
+                stats.finish(Shards::COUNT)
+            }
+            TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => atom_term("false"),
+        }
+    }
+
+    /// Describe the refcounted binary roots retained by stored objects.
+    ///
+    /// OTP walks each table object's off-heap headers and emits one descriptor
+    /// per binary occurrence. DREAM mirrors that structural walk over its
+    /// table-owned terms. Small on-heap-modelled binaries are omitted; large
+    /// binaries and large sub-binaries expose their shared allocation identity,
+    /// retained byte size, and current strong-owner count.
+    fn binary_info(&self) -> Term {
+        let mut descriptors = Vec::<BinaryRefcInfo>::new();
+        self.for_each_stored(|object| {
+            object.for_each_refc_binary(|info| descriptors.push(info));
+        });
+
+        descriptors
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, info| {
+                let id = Term::bigint_or_int(NumBigInt::from(info.id));
+                let tuple = Term::tuple(vec![
+                    id,
+                    Term::bigint_or_int(NumBigInt::from(info.size)),
+                    Term::bigint_or_int(NumBigInt::from(info.refcount)),
+                ]);
+                Term::cons(tuple, tail)
+            })
+    }
+}
+
+/// Accumulator for the hash-backend geometry exposed through the OTP-shaped
+/// internal `stats` tuple.
+#[derive(Default)]
+struct HashStats {
+    active_slots: usize,
+    entry_slots: usize,
+    object_sum: u128,
+    object_square_sum: u128,
+    min_objects: Option<usize>,
+    max_objects: usize,
+    kept_items: usize,
+}
+
+impl HashStats {
+    fn observe_map(&mut self, map: &ShardMap) {
+        let capacity = map.capacity();
+        self.active_slots = self.active_slots.saturating_add(capacity);
+        self.entry_slots = self.entry_slots.saturating_add(map.len());
+
+        for objects in map.values() {
+            // A fixation tombstone remains one physical entry, just as OTP's
+            // pseudo-deleted hash node remains in its bucket chain.
+            let count = objects.len().max(1);
+            if objects.is_empty() {
+                self.kept_items = self.kept_items.saturating_add(1);
+            }
+            self.object_sum = self.object_sum.saturating_add(count as u128);
+            self.object_square_sum = self
+                .object_square_sum
+                .saturating_add((count as u128).saturating_mul(count as u128));
+            self.min_objects = Some(self.min_objects.map_or(count, |old| old.min(count)));
+            self.max_objects = self.max_objects.max(count);
+        }
+    }
+
+    fn finish(self, locks: usize) -> Term {
+        let (average, real_deviation, expected_deviation, minimum, maximum) = if self.active_slots
+            == 0
+        {
+            (0.0, 0.0, 0.0, 0, 0)
+        } else {
+            let active = self.active_slots as f64;
+            let average = self.object_sum as f64 / active;
+            let variance = (self.object_square_sum as f64 / active - average * average).max(0.0);
+            let real_deviation = variance.sqrt();
+            let expected_deviation = (average * (1.0 - 1.0 / active)).max(0.0).sqrt();
+            let minimum = if self.entry_slots < self.active_slots {
+                0
+            } else {
+                self.min_objects.unwrap_or(0)
+            };
+            (
+                average,
+                real_deviation,
+                expected_deviation,
+                minimum,
+                self.max_objects,
+            )
+        };
+
+        Term::tuple(vec![
+            Term::bigint_or_int(NumBigInt::from(self.active_slots)),
+            Term::float(average),
+            Term::float(real_deviation),
+            Term::float(expected_deviation),
+            Term::bigint_or_int(NumBigInt::from(minimum)),
+            Term::bigint_or_int(NumBigInt::from(maximum)),
+            Term::bigint_or_int(NumBigInt::from(self.kept_items)),
+            Term::bigint_or_int(NumBigInt::from(locks)),
+        ])
     }
 }
 
@@ -4900,6 +5030,117 @@ mod tests {
     fn info_item_unknown_returns_none() {
         let t = make_table(TableType::Set);
         assert!(t.info_item("nonexistent_key").is_none());
+    }
+
+    #[test]
+    fn info_stats_reports_hash_geometry_and_ordered_false() {
+        for table_type in [TableType::Set, TableType::Bag, TableType::DuplicateBag] {
+            for table in [make_table(table_type), make_table_rwc(table_type)] {
+                let empty = table.info_item("stats").expect("stats item");
+                let ReprView::Tuple(empty_fields) = empty.view() else {
+                    panic!("hash stats must be a tuple")
+                };
+                assert_eq!(empty_fields.len(), 8);
+                assert!(matches!(empty_fields[0].view(), ReprView::Int(0)));
+                assert!(matches!(empty_fields[1].view(), ReprView::Float(0.0)));
+
+                for key_value in 1..=600 {
+                    table
+                        .insert_one(tuple_obj(key_value, key_value))
+                        .expect("grow hash table");
+                }
+                let grown = table.info_item("stats").expect("grown stats");
+                let ReprView::Tuple(grown_fields) = grown.view() else {
+                    panic!("hash stats must stay a tuple")
+                };
+                let grown_active = grown_fields[0].as_int().expect("active slots integer");
+                let ReprView::Float(grown_average) = grown_fields[1].view() else {
+                    panic!("average must be a float")
+                };
+                assert!(grown_active > 0);
+                assert!(grown_average > 0.0);
+
+                for key_value in 1..=300 {
+                    table.delete_key(&key(key_value));
+                }
+                let deleted = table.info_item("stats").expect("deleted stats");
+                let ReprView::Tuple(deleted_fields) = deleted.view() else {
+                    panic!("hash stats must stay a tuple")
+                };
+                assert_eq!(deleted_fields[0].as_int(), Some(grown_active));
+                let ReprView::Float(deleted_average) = deleted_fields[1].view() else {
+                    panic!("average must be a float")
+                };
+                assert!(deleted_average < grown_average);
+            }
+        }
+
+        for table in [
+            make_table(TableType::OrderedSet),
+            make_table_rwc(TableType::OrderedSet),
+        ] {
+            assert!(matches!(table.info_item("stats").unwrap().view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "false"));
+        }
+    }
+
+    #[test]
+    fn info_binary_reports_large_shared_roots_and_omits_small_copies() {
+        for table_type in [
+            TableType::Set,
+            TableType::Bag,
+            TableType::DuplicateBag,
+            TableType::OrderedSet,
+        ] {
+            let table = make_table(table_type);
+            let small = Term::binary(vec![1, 2, 3]);
+            let large = Term::binary(vec![7; 1_000]);
+            let small_sub = large.binary_subrange(100, 60).expect("small subrange");
+            let large_sub = large.binary_subrange(100, 100).expect("large subrange");
+            table
+                .insert_one(Term::tuple(vec![
+                    atom("mixed"),
+                    small,
+                    large,
+                    small_sub,
+                    large_sub,
+                ]))
+                .expect("insert binary-bearing object");
+
+            let info = table.info_item("binary").expect("binary item");
+            let mut descriptors = Vec::new();
+            let mut cursor = &info;
+            loop {
+                match cursor.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(head, tail) => {
+                        let ReprView::Tuple(fields) = head.view() else {
+                            panic!("binary descriptor must be a tuple")
+                        };
+                        assert_eq!(fields.len(), 3);
+                        descriptors.push((
+                            fields[0].as_int().expect("id integer"),
+                            fields[1].as_int().expect("size integer"),
+                            fields[2].as_int().expect("refcount integer"),
+                        ));
+                        cursor = tail;
+                    }
+                    other => panic!("binary info must be a proper list, got {other:?}"),
+                }
+            }
+            assert_eq!(descriptors.len(), 2);
+            assert_eq!(descriptors[0].0, descriptors[1].0);
+            assert_eq!(descriptors[0].1, 1_000);
+            assert_eq!(descriptors[1].1, 1_000);
+            assert_eq!(descriptors[0].2, descriptors[1].2);
+            assert!(descriptors[0].2 > 0);
+
+            table.delete_key(&atom("mixed"));
+            assert!(matches!(
+                table.info_item("binary").unwrap().view(),
+                ReprView::Nil
+            ));
+        }
     }
 
     // -----------------------------------------------------------------------

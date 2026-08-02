@@ -35,6 +35,9 @@
 //!   local runtime authority requires validation against an explicitly held
 //!   [`VmIdentityDomain`].
 //! - [`BinaryBuilder`] and [`BinaryMatchContext`] implement BEAM bit syntax.
+//!   The doc-hidden [`BinaryRefcInfo`] and [`Term::for_each_refc_binary`] seam
+//!   lets VM diagnostics inspect retained binary roots without exposing their
+//!   identity through ordinary value operations.
 //! - [`ResourceRef`] is the type-erased resource handle stored in a term.
 //! - [`portable_hash`] adapts this representation to OTP's `phash2` and
 //!   legacy `phash` algorithms without cloning the term graph.
@@ -142,6 +145,8 @@ pub use atom_index::AtomIndex;
 pub use atom_registry::{AtomEntry, AtomRegistry};
 pub use bif_ref::{BifRef, BifResolver, BifSymbolizer};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
+#[doc(hidden)]
+pub use binary_storage::BinaryRefcInfo;
 pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

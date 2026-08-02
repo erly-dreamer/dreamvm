@@ -10,6 +10,24 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+/// Opaque ownership data for one refcounted binary root.
+///
+/// This is a VM-internal diagnostic seam for surfaces such as
+/// `ets:info(Table, binary)`. `id` identifies the retained allocation for the
+/// lifetime of that allocation, `size` is its retained byte size, and
+/// `refcount` is DREAM's current strong-owner count. None of these fields are
+/// part of binary value equality, ordering, hashing, or encoding.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryRefcInfo {
+    /// Opaque process-local identity of the retained allocation.
+    pub id: usize,
+    /// Bytes retained by the allocation, including bytes outside a subrange.
+    pub size: usize,
+    /// Current strong-owner count for the retained allocation.
+    pub refcount: usize,
+}
+
 trait ErasedExternalBinaryOwner: Any + Send + Sync {
     fn as_bytes(&self) -> &[u8];
     fn as_any(&self) -> &dyn Any;
@@ -64,6 +82,30 @@ impl RetainedBinaryRoot {
             Self::External {
                 retained_byte_size, ..
             } => *retained_byte_size,
+        }
+    }
+
+    #[inline]
+    fn refc_info(&self, storage_refcount: usize) -> BinaryRefcInfo {
+        match self {
+            Self::Ordinary(root) => BinaryRefcInfo {
+                id: root.as_ptr() as usize,
+                size: root.len(),
+                // `root` owns one count on behalf of the retained storage.
+                // Add the storage's term owners, then subtract that already
+                // represented root owner.
+                refcount: Arc::strong_count(root)
+                    .saturating_add(storage_refcount)
+                    .saturating_sub(1),
+            },
+            Self::External {
+                owner,
+                retained_byte_size,
+            } => BinaryRefcInfo {
+                id: Arc::as_ptr(owner) as *const () as usize,
+                size: *retained_byte_size,
+                refcount: Arc::strong_count(owner),
+            },
         }
     }
 }
@@ -145,6 +187,26 @@ impl BinaryStorage {
         match self {
             Self::Ordinary(bytes) => bytes.len(),
             Self::Retained(storage) => storage.root.retained_byte_size(),
+        }
+    }
+
+    /// Whether this value uses the cold retained-root representation even if
+    /// its visible window is small.
+    #[inline]
+    pub(crate) fn is_retained(&self) -> bool {
+        matches!(self, Self::Retained(_))
+    }
+
+    /// Ownership descriptor for this storage's retained allocation.
+    #[inline]
+    pub(crate) fn refc_info(&self) -> BinaryRefcInfo {
+        match self {
+            Self::Ordinary(root) => BinaryRefcInfo {
+                id: root.as_ptr() as usize,
+                size: root.len(),
+                refcount: Arc::strong_count(root),
+            },
+            Self::Retained(storage) => storage.root.refc_info(Arc::strong_count(storage)),
         }
     }
 

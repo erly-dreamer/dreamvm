@@ -74,6 +74,9 @@ names and stale tids return `badtab`, invalid identifiers still raise
 as missing, hash-backed navigation raises `badarg` for an absent anchor while
 retaining `'$end_of_table'` for a present terminal anchor, and malformed
 `repair_continuation/2` calls report OTP's wrapper `function_clause` frame.
+The `stats` info item now exposes an OTP-shaped tuple backed by DREAM's actual
+hash geometry, and `binary` reports the shared roots retained by large stored
+binaries and sub-binaries while omitting copied small values.
 
 Process edge behavior now matches OTP when monitor tags, exit cleanup, and
 timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor

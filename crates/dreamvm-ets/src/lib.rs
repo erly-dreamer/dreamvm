@@ -94,6 +94,10 @@
 //! stale ETS tid but raises `badarg` for ordinary references and other term
 //! shapes. Hash-backed `next`/`prev` navigation also requires its anchor to be
 //! present; ordered tables accept a missing anchor and search by term order.
+//! `ets:info(T, stats)` returns the OTP eight-field hash-statistics shape using
+//! DREAM's open-addressed backend geometry, while ordered tables return
+//! `false`. `ets:info(T, binary)` walks table-owned terms and describes every
+//! retained large binary root, including shared sub-binary allocations.
 //!
 //! # Runtime stance and limitations
 //!

@@ -9,7 +9,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::binary_storage::BinaryStorage;
+use crate::binary_storage::{BinaryRefcInfo, BinaryStorage};
 
 /// OTP's largest on-heap binary, in bytes (`ERL_ONHEAP_BINARY_LIMIT`).
 pub(crate) const ON_HEAP_BINARY_LIMIT: usize = 64;
@@ -145,6 +145,16 @@ impl BinaryData {
     #[inline]
     pub(crate) fn referenced_byte_size(&self) -> usize {
         self.backing.retained_byte_size()
+    }
+
+    /// Descriptor when this value retains a refcounted root rather than being
+    /// modelled as an OTP on-heap binary.
+    #[inline]
+    pub(crate) fn refc_info(&self) -> Option<BinaryRefcInfo> {
+        if self.byte_len <= ON_HEAP_BINARY_LIMIT && !self.backing.is_retained() {
+            return None;
+        }
+        Some(self.backing.refc_info())
     }
 
     #[inline]

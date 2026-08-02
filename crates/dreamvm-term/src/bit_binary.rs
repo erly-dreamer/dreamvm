@@ -16,7 +16,7 @@
 use std::any::Any;
 
 use crate::binary_data::ON_HEAP_BINARY_LIMIT;
-use crate::binary_storage::BinaryStorage;
+use crate::binary_storage::{BinaryRefcInfo, BinaryStorage};
 
 /// OTP's largest on-heap bitstring (`ERL_ONHEAP_BITS_LIMIT`), in bits.
 pub(crate) const ON_HEAP_BITS_LIMIT: u64 = (ON_HEAP_BINARY_LIMIT as u64) * 8;
@@ -154,6 +154,16 @@ impl BitBinary {
         } else {
             self.data.retained_byte_size()
         }
+    }
+
+    /// Descriptor when this value retains a refcounted root rather than being
+    /// modelled as OTP's small on-heap bitstring.
+    #[inline]
+    pub(crate) fn refc_info(&self) -> Option<BinaryRefcInfo> {
+        if self.bit_len <= ON_HEAP_BITS_LIMIT && !self.data.is_retained() {
+            return None;
+        }
+        Some(self.data.refc_info())
     }
 
     /// Read one bit at significant-bit index `idx` (0-based from the start of

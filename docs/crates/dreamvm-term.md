@@ -81,6 +81,14 @@ crates whose immutable allocation is not an `Arc<[u8]>`. They are not a second
 DREAM-native binary authoring API. Their caller supplies retained-size
 accounting; this crate only preserves it with the root.
 
+The equally narrow `BinaryRefcInfo` and `Term::for_each_refc_binary` diagnostic
+seam reports each structurally reachable retained root occurrence. It omits
+ordinary values at or below OTP's 64-byte on-heap threshold, preserves shared
+root identity for large sub-binaries, and reports the current DREAM strong-owner
+count. ETS uses this for `ets:info(Table, binary)`; binary equality, ordering,
+hashing, encoding, and ordinary byte projections never consult allocation
+identity.
+
 Small integers in `[-2^60, 2^60 - 1]`, atoms, nil, and the non-value sentinel
 are immediate words. Integers outside the immediate range become bignums.
 Atoms carry an index into the process-wide immutable atom registry; their

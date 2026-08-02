@@ -19,7 +19,7 @@ use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
 use crate::tagged::{self, Boxed};
 use crate::term::{FunClosure, SortedMap, Term};
-use crate::{AtomIndex, Pid, Port, Ref};
+use crate::{AtomIndex, BinaryRefcInfo, Pid, Port, Ref};
 
 /// A borrowed projection of a [`Term`]'s representation.
 ///
@@ -359,6 +359,33 @@ impl Term {
 
         total
     }
+
+    /// Visit every refcounted binary root structurally reachable from this
+    /// term.
+    ///
+    /// Repeated occurrences are reported repeatedly, matching BEAM's off-heap
+    /// header walk: two sub-binaries retaining the same allocation produce two
+    /// descriptors with the same opaque `id`. Small binaries modelled through
+    /// OTP's on-heap threshold are omitted. This doc-hidden method is a narrow
+    /// VM diagnostic seam; callers must not use allocation identity as binary
+    /// value identity.
+    #[doc(hidden)]
+    pub fn for_each_refc_binary(&self, mut visit: impl FnMut(BinaryRefcInfo)) {
+        let mut pending = SmallVec::<[&Term; 8]>::new();
+        pending.push(self);
+
+        while let Some(term) = pending.pop() {
+            let info = match term.view() {
+                ReprView::Binary(_) => tagged::binary_data(term).and_then(|data| data.refc_info()),
+                ReprView::BitBinary(bitstring) => bitstring.refc_info(),
+                _ => None,
+            };
+            if let Some(info) = info {
+                visit(info);
+            }
+            push_heap_word_children(term, &mut pending);
+        }
+    }
 }
 
 /// Add every structural child of `term` to the flat-size worklist.
@@ -415,6 +442,25 @@ mod tests {
 
     fn atom(s: &str) -> Term {
         Term::from(AtomIndex::pack(s.parse().expect("valid atom"), 0, 0))
+    }
+
+    #[test]
+    fn refc_binary_walk_omits_small_values_and_preserves_large_root_aliases() {
+        let small = Term::binary(vec![1, 2, 3]);
+        let large = Term::binary(vec![7; 1_000]);
+        let sub = large
+            .binary_subrange(100, 100)
+            .expect("large subrange retains its root");
+        let nested = Term::tuple(vec![small, large, sub]);
+
+        let mut infos = Vec::new();
+        nested.for_each_refc_binary(|info| infos.push(info));
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].id, infos[1].id);
+        assert_eq!(infos[0].size, 1_000);
+        assert_eq!(infos[1].size, 1_000);
+        assert_eq!(infos[0].refcount, infos[1].refcount);
+        assert!(infos[0].refcount > 0);
     }
 
     #[test]
