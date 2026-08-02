@@ -52,6 +52,20 @@ separate from scheduler policy: a source-explicit constant may be observed
 without becoming eligible for an overlay. The boundary is described in the
 [native-cost measurement runbook](../perf/native-cost-calibration.md).
 
+The `erl` compatibility path preserves the group-leader device's formatter
+failure boundary. Unicode `~tc` accepts raw integer chardata inside `io_lib`,
+but a negative integer, surrogate, or value above U+10FFFF fails the device
+conversion with `{error, format}`, which `io:format/2` exposes as `badarg`; the
+rejected request emits no partial stdout. The native request trap preserves the
+public `io` frame, original arguments, and EEP-54 device cause across resume.
+An unhandled `-eval` exception is evaluated through the boot driver's direct
+scan/parse/eval helper and exits 1 rather than being converted to a successful
+`{error, String}` return followed by the no-shell serve loop. Distributed
+launches keep that boot-driver process tracked while the serve loop services
+node work, so the same failure terminates a named node instead of disappearing
+as an unobserved worker exit. Failure diagnostics preserve the original
+expression bytes.
+
 | Command | Responsibility |
 | --- | --- |
 | `run` | Load a `.beam` file or resolve a module on the code path, call one export, and print the returned Erlang term. |

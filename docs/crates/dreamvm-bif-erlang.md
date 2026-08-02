@@ -175,8 +175,13 @@ OTP's file layout exactly:
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before
-  rendering. DREAM-only resource leaves become display-only synthetic ports
-  without discarding their containing structure.
+  rendering. Its string boundary rejects raw formatter output containing a
+  negative integer, surrogate, or value above U+10FFFF rather than silently
+  narrowing it. When a device error resumes a trapped output request, the
+  exception retains the public `io` function, exact original arguments, and
+  EEP-54 `#{cause => {device, Reason}, module => erl_stdlib_errors}` metadata.
+  DREAM-only resource leaves become display-only synthetic ports without
+  discarding their containing structure.
 - `prepared_code` and `export_registry` hold the typed seams used by code
   loading and native import validation.
 

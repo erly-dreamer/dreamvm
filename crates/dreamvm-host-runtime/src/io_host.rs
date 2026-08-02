@@ -4,6 +4,10 @@
 //! pid. The host decodes each request, passes it to an [`IoSink`], and sends the
 //! corresponding `{io_reply, ReplyAs, Reply}` to the caller. The sink runs on
 //! the host's Tokio task and should not block.
+//! Formatter output crosses the same unicode chardata validation seam as
+//! OTP's group leader: `io_lib` can preserve a non-scalar integer from `~tc`,
+//! but the device rejects it with `{error, format}` before the sink observes
+//! any part of the request.
 //!
 //! [`SupervisedIoHost::new`] creates the mailbox bridge before a pid is known.
 //! After the process is inserted into the scheduler,

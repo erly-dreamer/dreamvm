@@ -338,6 +338,31 @@ impl<'a> BootExecutor<'a> {
         self
     }
 
+    /// Start `script` on a tracked boot-driver process without driving it.
+    ///
+    /// This is the concurrent counterpart to [`Self::run`]. The caller must
+    /// keep driving the scheduler and observe the returned pid's terminal
+    /// [`RunResult`]; an uncaught boot apply is fatal to that tracked runner.
+    /// It is intended for startup MFAs that may park on work serviced by the
+    /// caller's outer event loop, such as distribution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootExecError`] when the script cannot be converted or the
+    /// embedded boot driver is unavailable. Runtime apply failures surface
+    /// later through the returned pid's terminal [`RunResult`].
+    pub fn start_concurrent(
+        scheduler: &mut Scheduler,
+        script: &BootScript,
+    ) -> Result<dreamvm_term::Pid, BootExecError> {
+        start_boot_driver(
+            scheduler,
+            script,
+            None,
+            &std::collections::HashMap::new(),
+        )
+    }
+
     /// Run `script` on the embedded `dreamvm_boot_driver` BEAM process.
     ///
     /// Each `primLoad`, `kernelProcess`, and `apply` directive executes inline
@@ -368,153 +393,8 @@ impl<'a> BootExecutor<'a> {
             progress_hook,
         } = self;
 
-        // OTP starts `erl_prim_loader` before `init` walks the boot script, and
-        // `start_efile/1` stores `{efile, undefined}` in `persistent_term`.
-        // DREAM does not run that server, so seed the value before
-        // `code_server:init/3` can call `erl_prim_loader:get_cwd/0`. Repeating
-        // the put is harmless for callers that seeded it while assembling the
-        // code path.
-        //
-        // OTP reference: `erts/preloaded/src/erl_prim_loader.erl`
-        // (`start_efile/1` -> `set_loader_config({efile, undefined})`;
-        // `get_loader_config/0` = `persistent_term:get(?MODULE)`).
-        seed_prim_loader_config(scheduler);
-
-        // Apply `{path, [Dir]}` directives to the scheduler's code path
-        // before the script runs.
-        //
-        // OTP's `init.erl::eval_script` handles `{path, Path}` (when
-        // `Es#es.path =:= false`, meaning no `-path` override was supplied)
-        // by calling `erl_prim_loader:set_path(make_path(Pa, Pz, Path, Vars))`
-        // -- `make_path/4` = `Pa ++ fix_path(Path, Vars) ++ Pz`. DREAM does
-        // not run `erl_prim_loader`, so the equivalent is to add the
-        // (variable-expanded) dirs to the scheduler's `CodePath` directly.
-        //
-        // Release boot scripts place their path directives before the loads
-        // that use them, so one ordered pass produces the same path visible to
-        // the driver.
-        //
-        // OTP source: `init.erl:1323-1332` (`eval_script` `{path,...}` arm),
-        // `init.erl:1417-1418` (`make_path/4`), `init.erl:1420-1444`
-        // (`fix_path/2` / `add_var/2`).
-        apply_path_directives(scheduler, script, root_dir.as_deref(), &boot_vars);
-
-        let starts_application_controller = script.instructions.iter().any(|instruction| {
-            matches!(
-                instruction,
-                BootInstruction::KernelProcess(entry)
-                    if entry.name.as_str() == "application_controller"
-            )
-        });
-        let script_term =
-            build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
-
-        // `Scheduler::new` registers the embedded driver. Keep a missing module
-        // as a typed wiring failure so embedders can report the boot stage.
-        let driver_module = {
-            let driver_idx = scheduler
-                .atom_table()
-                .intern(BOOT_DRIVER_MODULE)
-                .expect("atom table cap exceeded interning boot driver name");
-            match scheduler.module_table().get(&driver_idx) {
-                Some(m) => Arc::clone(m),
-                None => {
-                    return Err(BootExecError::DriverUnavailable {
-                        module: BOOT_DRIVER_MODULE.to_string(),
-                        reason: "embedded boot driver not registered (Scheduler::new wiring bug)"
-                            .to_string(),
-                    });
-                }
-            }
-        };
-
-        let run_atom = Atom::from_utf8(BOOT_DRIVER_FUNCTION.as_bytes())
-            .expect("dreamvm_boot_driver function is ascii");
-        let function_idx = scheduler
-            .atom_table()
-            .intern(run_atom.as_str())
-            .expect("atom table cap exceeded interning boot driver function");
-        let driver_pid = scheduler.spawn(
-            (*driver_module).clone(),
-            EntryPoint {
-                function: function_idx,
-                args: vec![script_term],
-            },
-            SpawnOpts::default(),
-        );
-        driver_pid
-            .local_parts(scheduler.process_table().identity_domain())
-            .expect("boot driver must belong to this VM");
-        if starts_application_controller {
-            // Kernel processes started inline by the driver retain this pid as
-            // their OTP parent identity even after the driver exits. Graceful
-            // shutdown later sends application_controller the matching special
-            // `{'EXIT', Parent, shutdown}` message so its real terminate callback
-            // can stop applications sequentially. Eval and escript boot drivers
-            // must not replace that identity.
-            scheduler.record_boot_parent(driver_pid.clone());
-        }
-
-        // Seed the boot/root process's `initial_call` to `{erlang, apply, 2}`.
-        //
-        // OTP starts the `-run`/`-s` boot-MFA and the escript `main/1` entry
-        // through `erlang:apply/2` (init runs the boot entries via `apply`, and
-        // escript's runtime invokes `main/1` via apply), so the root process
-        // reports `process_info(self(), initial_call) = {erlang, apply, 2}` --
-        // observed by recon / observer_cli / the shell's `i()`. DREAM dispatches
-        // the boot driver directly via `Scheduler::spawn` (an MFA entry into
-        // `dreamvm_boot_driver`), which leaves `initial_call` unset -> reported
-        // as `undefined`, diverging from OTP. Pre-seed the OTP value here so the
-        // root process matches. (The fun-spawn BIFs do the equivalent via
-        // `seed_fun_initial_call`; this is the separate root-creation path.)
-        //
-        // OTP source: `erts/preloaded/src/init.erl` (boot entries run via
-        // `apply`) + `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL`.
-        if let (Ok(erlang_idx), Ok(apply_idx)) = (
-            scheduler.atom_table().intern("erlang"),
-            scheduler.atom_table().intern("apply"),
-        ) && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
-        {
-            driver_proc.initial_call = Some((erlang_idx, apply_idx, 2));
-        }
-
-        // Keep the boot driver on the scheduler whose drive loop observes its
-        // terminal state. Spawned compute children may still migrate to sibling
-        // schedulers.
-        // `migration_pinned` carries the pin without the `is_system_process/1`
-        // observability so the driver stays a plain process to BEAM code. Inert at
-        // N=1 (no migration path).
-        if let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid) {
-            driver_proc.flags.migration_pinned = true;
-        }
-
-        // Boot-process group leader == `user`.
-        //
-        // `Scheduler::spawn` is parentless, so the boot driver lands with no
-        // group leader and `group_leader/0` self-falls-back to the driver's
-        // own pid (`ProcessTable::spawn_impl` GL-inheritance comment). That is
-        // wrong for the OTP `-run` / `-s` boot-MFA process: under C BEAM its
-        // `group_leader()` is `whereis(user)` (the `user`/`user_drv` io server),
-        // inherited from `init`, which OTP starts AFTER the kernel io tree is up
-        // (`erts/preloaded/src/init.erl::do_boot/3` runs the `-run`/`-s` entries
-        // last; `user`/`user_drv` is a kernel-supervised child started earlier).
-        //
-        // The driver runs every `apply` inline. A child spawned by an apply
-        // inherits the driver's group leader, so leaving it self-led would send
-        // child I/O requests to a process that is not an I/O server.
-        //
-        // When `user` already exists, use it as the boot driver's group leader.
-        // The kernel-I/O bring-up script itself runs before `user` exists, so
-        // that path keeps the normal self fallback.
-        //
-        // OTP source: `erts/emulator/beam/bif.c::group_leader_0` reads
-        // `BIF_P->group_leader`; `erts/preloaded/src/init.erl` (boot order:
-        // io server before `-run`/`-s`).
-        if let Some(user_pid) = resolve_user_io_server(scheduler)
-            && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
-        {
-            driver_proc.group_leader = Some(user_pid);
-        }
+        let driver_pid =
+            start_boot_driver(scheduler, script, root_dir.as_deref(), &boot_vars)?;
 
         match drive_until_exit(
             scheduler,
@@ -546,6 +426,90 @@ impl<'a> BootExecutor<'a> {
             }
         }
     }
+}
+
+/// Prepare and spawn the embedded boot driver without deciding how it is
+/// driven. Both the synchronous executor and the CLI's tracked distributed
+/// startup runner use this exact setup so process identity, group leader, and
+/// boot-script path semantics cannot drift between them.
+fn start_boot_driver(
+    scheduler: &mut Scheduler,
+    script: &BootScript,
+    root_dir: Option<&std::path::Path>,
+    boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
+) -> Result<dreamvm_term::Pid, BootExecError> {
+    // OTP starts erl_prim_loader before init walks the boot script. DREAM does
+    // not run that server, so seed its persistent config before any script can
+    // reach code_server:init/3. Repeating this is harmless.
+    seed_prim_loader_config(scheduler);
+    apply_path_directives(scheduler, script, root_dir, boot_vars);
+
+    let starts_application_controller = script.instructions.iter().any(|instruction| {
+        matches!(
+            instruction,
+            BootInstruction::KernelProcess(entry)
+                if entry.name.as_str() == "application_controller"
+        )
+    });
+    let script_term =
+        build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
+
+    let driver_idx = scheduler
+        .atom_table()
+        .intern(BOOT_DRIVER_MODULE)
+        .expect("atom table cap exceeded interning boot driver name");
+    let driver_module = scheduler
+        .module_table()
+        .get(&driver_idx)
+        .map(Arc::clone)
+        .ok_or_else(|| BootExecError::DriverUnavailable {
+            module: BOOT_DRIVER_MODULE.to_string(),
+            reason: "embedded boot driver not registered (Scheduler::new wiring bug)".to_string(),
+        })?;
+    let function_idx = scheduler
+        .atom_table()
+        .intern(BOOT_DRIVER_FUNCTION)
+        .expect("atom table cap exceeded interning boot driver function");
+    let driver_pid = scheduler.spawn(
+        (*driver_module).clone(),
+        EntryPoint {
+            function: function_idx,
+            args: vec![script_term],
+        },
+        SpawnOpts::default(),
+    );
+    driver_pid
+        .local_parts(scheduler.process_table().identity_domain())
+        .expect("boot driver must belong to this VM");
+
+    if starts_application_controller {
+        // Kernel children retain this parent identity after the driver exits;
+        // graceful shutdown uses it for the matching EXIT signal.
+        scheduler.record_boot_parent(driver_pid.clone());
+    }
+
+    // OTP boot MFAs are entered through erlang:apply/2.
+    if let (Ok(erlang_idx), Ok(apply_idx)) = (
+        scheduler.atom_table().intern("erlang"),
+        scheduler.atom_table().intern("apply"),
+    ) && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
+    {
+        driver_proc.initial_call = Some((erlang_idx, apply_idx, 2));
+    }
+
+    // The driving loop must observe this exact process's terminal RunResult.
+    if let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid) {
+        driver_proc.flags.migration_pinned = true;
+    }
+
+    // Once kernel I/O exists, boot MFAs inherit the user server as group leader.
+    if let Some(user_pid) = resolve_user_io_server(scheduler)
+        && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
+    {
+        driver_proc.group_leader = Some(user_pid);
+    }
+
+    Ok(driver_pid)
 }
 
 /// Resolve `whereis(user)` to a local pid, if a `user` io server is registered.

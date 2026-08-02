@@ -55,12 +55,37 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1]).
+-export([run/1, eval/1]).
 
 run(Script) ->
     process_flag(trap_exit, true),
     init_static_nifs(),
     eval_script(Script).
+
+%% Evaluate one `erl -eval` expression with OTP init's exception semantics.
+%% `erl_eval:eval_str/1` catches evaluation failures and returns `{error,
+%% String}`; a boot-script apply deliberately discards ordinary return values,
+%% so using it here turned every unhandled `-eval` exception into a successful
+%% boot followed by an infinite no-shell serve loop. OTP's `init:start_it/1`
+%% scans/parses/evaluates directly and re-raises, causing the node to exit 1.
+eval(Bin) when is_binary(Bin) ->
+    try
+        {ok, Tokens, _} = erl_scan:string(binary_to_list(Bin)),
+        Tokens1 = case lists:reverse(Tokens) of
+            [{dot, _} | _] -> Tokens;
+            Reversed -> lists:reverse([{dot, erl_anno:new(1)} | Reversed])
+        end,
+        {ok, Expressions} = erl_parse:parse_exprs(Tokens1),
+        {value, _Value, _Bindings} =
+            erl_eval:exprs(Expressions, erl_eval:new_bindings()),
+        ok
+    catch
+        Class:Reason:Stack ->
+            Message = [<<"Error! Failed to eval: ">>, Bin, <<"\r\n\r\n">>],
+            erlang:display_string(stderr,
+                                  binary_to_list(iolist_to_binary(Message))),
+            erlang:raise(Class, Reason, Stack)
+    end.
 
 %% Mirror `erl_init:start/2`'s static-NIF on_load block, which runs the
 %% `prim_socket`/`prim_net` `on_load/0` initialisers *before* the boot

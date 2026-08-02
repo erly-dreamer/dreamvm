@@ -32066,11 +32066,12 @@ fn build_stacktrace_term(
 /// `{init,do_boot,3,[]}` -- all with an empty `Loc`, matching OTP (the
 /// preloaded `init` frames carry no `{file, line}`).
 ///
-/// The `-eval` path additionally routes through `erl_eval:do_eval_str/1` (the
-/// driver evaluates the expression string via that helper) where OTP's
-/// `init:start_it({eval,Bin})` calls `erl_eval:exprs/6` directly. We drop the
-/// `do_eval_str` frame so the eval trace bottoms out exactly as OTP's does
-/// (`erl_eval:exprs/6` directly above the `init` tail).
+/// The `-eval` path additionally routes through
+/// `dreamvm_boot_driver:eval/1` (and older fixtures used
+/// `erl_eval:do_eval_str/1`) where OTP's `init:start_it({eval,Bin})` calls
+/// `erl_eval:exprs/6` directly. We drop either DREAM-only helper frame so the
+/// eval trace bottoms out exactly as OTP's does (`erl_eval:exprs/6` directly
+/// above the `init` tail).
 ///
 /// Only fires when the driver tail is actually present at the bottom of
 /// `frames`. A non-boot process (any spawned process) bottoms out at its spawn
@@ -32083,6 +32084,7 @@ fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
     let boot_driver = erly_symbols::Atom::from_utf8(b"dreamvm_boot_driver").expect("ascii atom");
     let eval_script = erly_symbols::Atom::from_utf8(b"eval_script").expect("ascii atom");
     let handle_apply = erly_symbols::Atom::from_utf8(b"handle_apply").expect("ascii atom");
+    let eval = erly_symbols::Atom::from_utf8(b"eval").expect("ascii atom");
     let erl_eval = erly_symbols::Atom::from_utf8(b"erl_eval").expect("ascii atom");
     let do_eval_str = erly_symbols::Atom::from_utf8(b"do_eval_str").expect("ascii atom");
 
@@ -32105,6 +32107,12 @@ fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
         return;
     }
     frames.truncate(n - 2);
+    if frames
+        .last()
+        .is_some_and(|f| frame_is(f, &boot_driver, &eval, 1))
+    {
+        frames.pop();
+    }
     if frames
         .last()
         .is_some_and(|f| frame_is(f, &erl_eval, &do_eval_str, 1))

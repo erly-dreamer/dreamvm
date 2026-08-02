@@ -4881,7 +4881,7 @@ async fn run_node(
     // `init:stop` in an MFA surfaces as the serve loop's HaltRequested branch and
     // exits the process with that code (the byte-identical synchronous-shim halt
     // path on the non-distributed branch handles its own exit above).
-    spawn_erl_shim_flags_concurrent(&mut scheduler, &args, effective_vm_args)?;
+    let shim_runner = spawn_erl_shim_flags_concurrent(&mut scheduler, &args, effective_vm_args)?;
 
     // Distribution is bound, the sync_nodes barrier has completed, and every
     // deferred application/startup process is installed. Only now is the node
@@ -4903,6 +4903,7 @@ async fn run_node(
         &seeds,
         args.shutdown_time,
         shutdown_signals,
+        shim_runner,
     )
     .await;
 
@@ -6703,15 +6704,15 @@ fn seed_init_script_name(
 /// | `-run M F A1 A2 ...`   | `Apply(M, F, [A1, A2, ...])` (args as strings)    |
 /// | `-noshell`             | No-op here (already in InitArgs; daemon has no    |
 /// |                        | interactive shell to suppress).                    |
-/// | `-eval Expr`           | `Apply(erl_eval, eval_str, [ExprBinary])`         |
+/// | `-eval Expr`           | `Apply(dreamvm_boot_driver, eval, [ExprBinary])`  |
 ///
 /// ## `-eval`
 ///
-/// `-eval Expr` is dispatched as `Apply(erl_eval, eval_str, [ExprBinary])`.
-/// `erl_eval:eval_str/1` is the OTP stdlib function that runs the full
-/// scan+parse+eval pipeline (`erl_scan:string/1`, `erl_parse:parse_exprs/1`,
-/// `erl_eval:exprs/2`), so DREAM does not reimplement the evaluator: it
-/// requires `erl_eval.beam` (stdlib) on the auto-load path, the same as OTP.
+/// `-eval Expr` is dispatched as
+/// `Apply(dreamvm_boot_driver, eval, [ExprBinary])`. The helper runs the OTP
+/// scan+parse+eval pipeline and re-raises failures like `init:start_it/1`;
+/// `erl_eval:eval_str/1` cannot be used because it converts failures to an
+/// ordinary `{error, String}` return that boot-script apply semantics discard.
 /// `-eval` is also recorded in `init_args` so `init:get_argument(eval)`
 /// answers correctly. See `run_erl_shim_inner` for the dispatch.
 ///
@@ -7281,11 +7282,11 @@ fn collect_shim_entries(
 ///
 /// ## `-eval` implementation
 ///
-/// `-eval Expr` is dispatched as `Apply(erl_eval, eval_str, [ExprBinary])`.
-/// `erl_eval:eval_str/1` is an exported function in OTP's stdlib that does the
-/// full scan+parse+eval pipeline. It requires `erl_eval.beam` (stdlib) to be
-/// on the auto-load path. If `erl_eval` cannot be loaded, the apply fails with
-/// a `{boot_failed, {apply, erl_eval, eval_str, 1, ...}}` error.
+/// `-eval Expr` is dispatched as
+/// `Apply(dreamvm_boot_driver, eval, [ExprBinary])`. The embedded helper mirrors
+/// OTP `init:start_it/1`: it scans, parses, and evaluates directly so an
+/// exception propagates out of the boot apply instead of being converted to
+/// the successful `{error, String}` return of `erl_eval:eval_str/1`.
 ///
 /// ## Halt propagation
 ///
@@ -7399,6 +7400,22 @@ fn run_erl_shim_inner(
             eprintln!("{e}");
             Ok(Some(1))
         }
+        Err(
+            ref e @ BootExecError::ApplyFailed {
+                ref module,
+                ref function,
+                arity,
+                ..
+            },
+        ) if module == "dreamvm_boot_driver" && function == "eval" && arity == 1 => {
+            // OTP's init process re-raises an unhandled `-eval` exception and
+            // terminates the emulator with status 1. The BEAM helper has
+            // already printed the `Error! Failed to eval` diagnostic; keep the
+            // launcher from wrapping this node-level failure as a usage/load
+            // error with its generic exit status.
+            daemon_enote!("dreamvm daemon: {e}");
+            Ok(Some(1))
+        }
         Err(e) => Err(DaemonError::load(format!("erl shim flag: {e}"))),
     }
 }
@@ -7408,7 +7425,7 @@ fn run_erl_shim_inner(
 /// (it is a flag, not an MFA). Shared by the synchronous shim
 /// ([`run_erl_shim_inner`], which wraps each in `Apply(M, F, Args)`) and the
 /// deferred distributed runner ([`spawn_erl_shim_flags_concurrent`], which
-/// gives the ordered applies to one spawned boot driver), so the `-eval`
+/// gives the ordered applies to one tracked boot driver), so the `-eval`
 /// dot-terminator handling and the `-s`/`-run` argument shaping live in one
 /// place.
 fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa>, DaemonError> {
@@ -7423,19 +7440,16 @@ fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa
                 // pass already stored.
             }
             "-eval" => {
-                // Dispatch as `erl_eval:eval_str(ExprBinary)`.
+                // Dispatch through the embedded boot driver's direct evaluator.
                 //
                 // OTP reference: init.erl::start_it({eval, Bin}) calls
                 //   erl_scan:string(Str) + erl_parse:parse_exprs(Tokens)
                 //   -> erl_eval:exprs(Expr, erl_eval:new_bindings()).
                 //
-                // `erl_eval:eval_str/1` (stdlib, exported) does exactly this
-                // pipeline and is simpler to call than the three-step
-                // scan+parse+eval sequence init.erl uses internally (which would
-                // require building the AST in Rust).
-                //
-                // Requires `erl_eval.beam` (stdlib) on the auto-load code path.
-                // If stdlib is absent, the apply fails loudly via boot_failed.
+                // Unlike `erl_eval:eval_str/1`, which catches evaluation
+                // exceptions and returns `{error, String}`, the helper follows
+                // init and re-raises. That distinction is what makes an
+                // unhandled `-eval` terminate the node with status 1.
                 //
                 // The expression string is joined from the raw_args tokens
                 // (OTP's fold_eval_args accumulates multiple -eval tokens into
@@ -7443,39 +7457,17 @@ fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa
                 // the vm_args/erl_flags parse, so each entry here carries the
                 // full expression for one -eval flag).
                 //
-                // The trailing terminator is OPTIONAL in OTP: a period-less
-                // `-eval 'io:format("ok~n"), halt(0)'` runs and exits 0.
-                // `init.erl::start_it({eval, Bin})` scans the expression and,
-                // when the token stream does not already end in a `dot` token,
-                // appends one (`[{dot,_}|_] -> Ts; TsR -> reverse([{dot,..}|TsR])`)
-                // before `erl_parse:parse_exprs`. `erl_eval:eval_str/1` does NOT
-                // do this -- it requires the form to already terminate in a dot
-                // and otherwise raises `*** Incomplete form (missing .<cr>?)`.
-                // Bridge the gap exactly the way OTP does: append a `.`
-                // terminator when the expression does not already end in one.
-                // Trim trailing whitespace first so an already-terminated
-                // `expr. ` is not turned into `expr. .` (two dot tokens, which
-                // `parse_exprs` rejects); for a real expression a trimmed string
-                // ending in `.` is always the end-of-form dot token.
-                //
-                // The dot must be followed by whitespace (or EOF) for the
-                // scanner to close the form, so a trailing newline is appended
-                // after it -- harmless when the expression already ended in
-                // `. ` / `.\n`.
-                let mut expr = raw_args.join(" ");
-                if !expr.trim_end().ends_with('.') {
-                    expr.push('.');
-                }
-                if !expr.ends_with('\n') {
-                    expr.push('\n');
-                }
-                let expr_atom =
-                    erly_symbols::Atom::from_utf8(b"erl_eval").expect("erl_eval atom is ascii");
-                let eval_str_atom =
-                    erly_symbols::Atom::from_utf8(b"eval_str").expect("eval_str atom is ascii");
+                // Preserve the original expression bytes. The BEAM helper
+                // performs OTP's token-level optional-dot insertion after
+                // scanning; changing the binary here would also change the
+                // exact `Error! Failed to eval:` diagnostic on failure.
+                let expr = raw_args.join(" ");
+                let expr_atom = erly_symbols::Atom::from_utf8(b"dreamvm_boot_driver")
+                    .expect("dreamvm_boot_driver atom is ascii");
+                let eval_atom = erly_symbols::Atom::from_utf8(b"eval").expect("eval atom is ascii");
                 mfas.push((
                     expr_atom,
-                    eval_str_atom,
+                    eval_atom,
                     vec![erly_etf::Term::Binary(expr.into_bytes())],
                 ));
             }
@@ -7537,20 +7529,19 @@ fn spawn_erl_shim_flags_concurrent(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
-) -> Result<(), DaemonError> {
+) -> Result<Option<dreamvm_term::Pid>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::BootExecutor;
-    use erly_symbols::Atom;
 
     let entries = collect_shim_entries(args, effective_vm_args)?;
     let mfas = shim_entries_to_mfas(&entries)?;
     if mfas.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
-    // Build the inner script consumed by `dreamvm_boot_driver:run/1`, then
-    // spawn that one ordered runner. The outer boot driver returns immediately;
-    // the inner runner is driven by the serve loop.
+    // Start one ordered boot-driver runner without pumping it. The serve loop
+    // drives it alongside distribution and tracks its exact pid, so a fatal
+    // apply cannot disappear as an unobserved worker exception.
     //
     // Running the entries through `dreamvm_boot_driver` is load-bearing: its
     // `handle_apply` calls `apply(M, F, Args)`, exactly like the synchronous
@@ -7561,45 +7552,16 @@ fn spawn_erl_shim_flags_concurrent(
     // The single runner also preserves OTP's strict inter-entry ordering; in
     // particular ct_run's trailing `-s erlang halt` cannot overtake
     // `ct_run:script_start/0` and discard its help output.
-    let spawn_atom = Atom::from_utf8(b"spawn").expect("spawn atom is ascii");
-    let erlang_atom = Atom::from_utf8(b"erlang").expect("erlang atom is ascii");
-    let boot_driver_atom =
-        Atom::from_utf8(b"dreamvm_boot_driver").expect("boot driver atom is ascii");
-    let run_atom = Atom::from_utf8(b"run").expect("run atom is ascii");
-    let apply_atom = Atom::from_utf8(b"apply").expect("apply atom is ascii");
-    let apply_script = erly_etf::Term::List {
-        elements: mfas
-            .into_iter()
-            .map(|(module, function, args_term)| {
-                let arg_list = erly_etf::Term::List {
-                    elements: args_term,
-                    tail: Box::new(erly_etf::Term::Nil),
-                };
-                erly_etf::Term::Tuple(vec![
-                    erly_etf::Term::Atom(apply_atom.clone()),
-                    erly_etf::Term::Tuple(vec![
-                        erly_etf::Term::Atom(module),
-                        erly_etf::Term::Atom(function),
-                        arg_list,
-                    ]),
-                ])
+    let instructions = mfas
+        .into_iter()
+        .map(|(module, function, args)| {
+            BootInstruction::Apply(ApplyEntry {
+                module,
+                function,
+                args,
             })
-            .collect(),
-        tail: Box::new(erly_etf::Term::Nil),
-    };
-    let runner_args = erly_etf::Term::List {
-        elements: vec![apply_script],
-        tail: Box::new(erly_etf::Term::Nil),
-    };
-    let instructions = vec![BootInstruction::Apply(ApplyEntry {
-        module: erlang_atom,
-        function: spawn_atom,
-        args: vec![
-            erly_etf::Term::Atom(boot_driver_atom),
-            erly_etf::Term::Atom(run_atom),
-            runner_args,
-        ],
-    })];
+        })
+        .collect();
 
     let script = BootScript {
         name: "erl_shim_flags_spawn".into(),
@@ -7607,14 +7569,13 @@ fn spawn_erl_shim_flags_concurrent(
         instructions,
     };
 
-    BootExecutor::new(scheduler)
-        .run(&script)
+    let runner = BootExecutor::start_concurrent(scheduler, &script)
         .map_err(|e| DaemonError::load(format!("erl shim flag spawn: {e}")))?;
 
     daemon_note!(
-        "dreamvm daemon: ordered erl-shim flags (-eval/-s/-run) spawned with dist serve loop"
+        "dreamvm daemon: ordered erl-shim flags (-eval/-s/-run) started with dist serve loop"
     );
-    Ok(())
+    Ok(Some(runner))
 }
 
 /// Build the MFA OTP builds for a `-s M [F [A1 A2...]]` entry.
@@ -10087,6 +10048,82 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeRunObservation {
+    Drained,
+    Continue,
+    Stop(u8),
+}
+
+/// Apply the serve loop's terminal-result policy to every scheduler drive
+/// point, including custom-EPMD callback pumps.
+fn observe_serve_run_result(
+    result: dreamvm_sched::RunResult,
+    shim_runner: &mut Option<dreamvm_term::Pid>,
+) -> ServeRunObservation {
+    use dreamvm_sched::RunResult;
+
+    match result {
+        RunResult::Drained => ServeRunObservation::Drained,
+        RunResult::NodeTerminated(reason) => {
+            daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
+            ServeRunObservation::Stop(1)
+        }
+        RunResult::HaltRequested(code) => {
+            let os_code = halt_code_for_exit(code);
+            daemon_enote!("dreamvm daemon: halt requested (init exit code={code}, os={os_code})");
+            ServeRunObservation::Stop(os_code)
+        }
+        RunResult::Exited(pid, dreamvm_process::ExitReason::Normal, _)
+            if shim_runner.as_ref() == Some(&pid) =>
+        {
+            *shim_runner = None;
+            ServeRunObservation::Continue
+        }
+        RunResult::Exited(pid, reason, _) if shim_runner.as_ref() == Some(&pid) => {
+            daemon_enote!("dreamvm daemon: distributed erl-shim runner exited: {reason:?}");
+            ServeRunObservation::Stop(1)
+        }
+        RunResult::Exception(pid, error) if shim_runner.as_ref() == Some(&pid) => {
+            daemon_enote!("dreamvm daemon: distributed erl-shim runner failed: {error:?}");
+            ServeRunObservation::Stop(1)
+        }
+        _ => ServeRunObservation::Continue,
+    }
+}
+
+/// Custom-EPMD scheduler pump that forwards every terminal serve-loop result.
+async fn pump_scheduler_until_tracked<F>(
+    scheduler: &mut Scheduler,
+    shim_runner: &mut Option<dreamvm_term::Pid>,
+    fut: F,
+) -> Result<F::Output, u8>
+where
+    F: std::future::Future,
+{
+    tokio::pin!(fut);
+    loop {
+        let stop_code = tokio::task::block_in_place(|| {
+            for _ in 0..256 {
+                match observe_serve_run_result(scheduler.run_one(), shim_runner) {
+                    ServeRunObservation::Drained => break,
+                    ServeRunObservation::Continue => {}
+                    ServeRunObservation::Stop(code) => return Some(code),
+                }
+            }
+            None
+        });
+        if let Some(code) = stop_code {
+            return Err(code);
+        }
+        tokio::select! {
+            biased;
+            out = &mut fut => return Ok(out),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+        }
+    }
+}
+
 /// Wrap an outbound-dial future in [`pump_scheduler_until`] WHEN the node
 /// resolves peers through a custom `epmd_module`'s BEAM callbacks
 /// ([`DreamNode::dials_via_epmd_module`]); otherwise await it directly.
@@ -10112,6 +10149,21 @@ async fn maybe_pump_dial<F: std::future::Future>(
         pump_scheduler_until(scheduler, fut).await
     } else {
         fut.await
+    }
+}
+
+/// Serve-loop variant of [`maybe_pump_dial`] that cannot swallow a tracked
+/// startup runner's exit or a VM-wide halt while executing BEAM EPMD callbacks.
+async fn maybe_pump_dial_tracked<F: std::future::Future>(
+    pump: bool,
+    scheduler: &mut Scheduler,
+    shim_runner: &mut Option<dreamvm_term::Pid>,
+    fut: F,
+) -> Result<F::Output, u8> {
+    if pump {
+        pump_scheduler_until_tracked(scheduler, shim_runner, fut).await
+    } else {
+        Ok(fut.await)
     }
 }
 
@@ -11030,8 +11082,8 @@ async fn run_until_signal(
     seeds: &[NodeName],
     shutdown_time_ms: Option<u64>,
     mut shutdown_signals: ShutdownSignals,
+    mut shim_runner: Option<dreamvm_term::Pid>,
 ) -> u8 {
-    use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
 
     // Bound the number of reduction slots driven per loop iteration so the dist
@@ -11094,6 +11146,10 @@ async fn run_until_signal(
     // distinct error.
     let mut last_dist_warning: Option<String> = None;
 
+    // Exit code to propagate when the loop exits for a reason other than
+    // clean SIGTERM/SIGINT. `None` = clean signal (exit 0).
+    let mut forced_exit_code: Option<u8> = None;
+
     // Dial configured seeds once on boot, announcing both the seeds reached and
     // those still unavailable. The periodic sweep retries them quietly.
     if !seeds.is_empty() {
@@ -11101,22 +11157,30 @@ async fn run_until_signal(
         // scheduler around the dial (see `maybe_pump_dial`). Default dials await
         // directly, unchanged.
         let pump = distribution.node().dials_via_epmd_module();
-        let outcome =
-            maybe_pump_dial(pump, scheduler, distribution.node_mut().dial_seeds(seeds)).await;
-        for name in &outcome.connected {
-            daemon_note!("dreamvm daemon: connected to seed {name}");
-        }
-        for (name, err) in &outcome.failed {
-            daemon_note!("dreamvm daemon: seed {name} not yet reachable (will retry): {err}");
+        match maybe_pump_dial_tracked(
+            pump,
+            scheduler,
+            &mut shim_runner,
+            distribution.node_mut().dial_seeds(seeds),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                for name in &outcome.connected {
+                    daemon_note!("dreamvm daemon: connected to seed {name}");
+                }
+                for (name, err) in &outcome.failed {
+                    daemon_note!(
+                        "dreamvm daemon: seed {name} not yet reachable (will retry): {err}"
+                    );
+                }
+            }
+            Err(code) => forced_exit_code = Some(code),
         }
     }
     let mut next_reconnect = Instant::now() + reconnect_interval;
 
-    // Exit code to propagate when the loop exits for a reason other than
-    // clean SIGTERM/SIGINT. `None` = clean signal (exit 0).
-    let mut forced_exit_code: Option<u8> = None;
-
-    loop {
+    while forced_exit_code.is_none() {
         // 1. Drive a bounded batch of BEAM reductions. Stop early on Drained
         //    (nothing runnable), NodeTerminated (a permanent/transient app's
         //    master died -> the start-type policy takes the node down), or
@@ -11133,32 +11197,16 @@ async fn run_until_signal(
             let mut drained = false;
             let mut stop_code: Option<u8> = None;
             for _ in 0..SLOT_BATCH {
-                match scheduler.run_one() {
-                    RunResult::Drained => {
+                match observe_serve_run_result(scheduler.run_one(), &mut shim_runner) {
+                    ServeRunObservation::Drained => {
                         drained = true;
                         break;
                     }
-                    RunResult::NodeTerminated(reason) => {
-                        // Same routing as the drive_scheduler_until_signal
-                        // site above: operational notice, not a usage error,
-                        // so daemon_enote! (suppressed on the interactive tty
-                        // in shell mode, recoverable via DREAM_LOG=info).
-                        daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
-                        stop_code = Some(1); // application crash -> exit 1
+                    ServeRunObservation::Stop(code) => {
+                        stop_code = Some(code);
                         break;
                     }
-                    RunResult::HaltRequested(code) => {
-                        let os_code = halt_code_for_exit(code);
-                        // Shell mode: `q().` halts on every clean exit;
-                        // OTP's erl prints nothing here.
-                        daemon_enote!(
-                            "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
-                        );
-                        stop_code = Some(os_code);
-                        break;
-                    }
-                    // Exited / Exception / Yielded / Waiting: keep driving the batch.
-                    _ => {}
+                    ServeRunObservation::Continue => {}
                 }
                 // Eager dist-link/unlink flush. A link/unlink BIF can only park
                 // a `PendingDistLink` / `PendingDistUnlink` (the BIF layer is 6,
@@ -11236,26 +11284,42 @@ async fn run_until_signal(
                 .cloned()
                 .collect();
             if !eligible_seeds.is_empty() {
-                let outcome = maybe_pump_dial(
+                let outcome = match maybe_pump_dial_tracked(
                     pump,
                     scheduler,
+                    &mut shim_runner,
                     distribution.node_mut().dial_seeds(&eligible_seeds),
                 )
-                .await;
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(code) => {
+                        forced_exit_code = Some(code);
+                        break;
+                    }
+                };
                 for name in &outcome.connected {
                     daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
             }
             // Reconnect previously-connected non-seed peers (growing backoff
             // per peer, so a permanently-dead one is not re-dialed every sweep).
-            let dropped = maybe_pump_dial(
+            let dropped = match maybe_pump_dial_tracked(
                 pump,
                 scheduler,
+                &mut shim_runner,
                 distribution
                     .node_mut()
                     .reconnect_dropped_excluding(Instant::now(), &quarantined),
             )
-            .await;
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(code) => {
+                    forced_exit_code = Some(code);
+                    break;
+                }
+            };
             for name in &dropped.connected {
                 daemon_note!("dreamvm daemon: reconnected to {name}");
             }
@@ -14053,6 +14117,64 @@ mod tests {
 
         assert_eq!(parsed.flags[0].name, "-eval");
         assert_eq!(parsed.flags[0].args, vec![expr]);
+    }
+
+    #[test]
+    fn eval_shim_uses_exception_propagating_boot_driver_helper() {
+        let mfas =
+            shim_entries_to_mfas(&[("-eval".to_string(), vec!["erlang:error(oops)".to_string()])])
+                .expect("eval shim builds");
+        assert_eq!(mfas.len(), 1);
+        let (module, function, args) = &mfas[0];
+        assert_eq!(module.as_str(), "dreamvm_boot_driver");
+        assert_eq!(function.as_str(), "eval");
+        assert_eq!(
+            args,
+            &[erly_etf::Term::Binary(b"erlang:error(oops)".to_vec())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracked_epmd_pump_forwards_shim_error_and_halt() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+        use dreamvm_sched::{BootExecutor, Scheduler};
+        use erly_symbols::Atom;
+
+        let atom = |name: &'static [u8]| Atom::from_utf8(name).expect("static atom");
+        let cases = [
+            (atom(b"error"), vec![erly_etf::Term::Atom(atom(b"oops"))], 1),
+            (atom(b"halt"), Vec::new(), 0),
+        ];
+
+        for (function, args, expected_code) in cases {
+            let mut scheduler = Scheduler::new(AtomTable::default(), crate::build_bif_table());
+            let script = BootScript {
+                name: "tracked_epmd_pump".into(),
+                version: "1.0".into(),
+                instructions: vec![BootInstruction::Apply(ApplyEntry {
+                    module: atom(b"erlang"),
+                    function,
+                    args,
+                })],
+            };
+            let mut runner = Some(
+                BootExecutor::start_concurrent(&mut scheduler, &script)
+                    .expect("tracked boot driver starts"),
+            );
+            let observed = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                pump_scheduler_until_tracked(
+                    &mut scheduler,
+                    &mut runner,
+                    std::future::pending::<()>(),
+                ),
+            )
+            .await
+            .expect("tracked terminal result must beat pending EPMD future")
+            .expect_err("terminal result must stop the EPMD pump");
+            assert_eq!(observed, expected_code);
+        }
     }
 
     #[test]

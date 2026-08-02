@@ -570,6 +570,7 @@ fn format_and_write(
     func: &str,
     format: &Term,
     args: &Term,
+    original_args: &[&Term],
     enc: OutputEncoding,
     caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
 ) -> Result<NativeOutcome, Exception> {
@@ -585,7 +586,7 @@ fn format_and_write(
             return Ok(NativeOutcome::Return(atom_ok()));
         };
         let gl_term = Term::pid(gl_pid);
-        return format_to_io_pid(caller, &gl_term, func, format, args, table);
+        return format_to_io_pid(caller, &gl_term, func, format, args, original_args, table);
     }
 
     // Non-io_server devices: DREAM short-circuits the protocol and renders
@@ -666,16 +667,22 @@ impl std::future::Future for IoReplyPassthrough {
 /// - `Passthrough` (`io:getopts`): the reply body is returned verbatim.
 /// - `Geometry` (`io:rows` / `io:columns`): a positive integer becomes
 ///   `{ok, N}` and any other reply becomes `{error, enotsup}`.
-#[derive(Clone, Copy)]
+struct ORequestContext {
+    function: String,
+    original_args: dreamvm_term::OffHeapTerm,
+}
+
 enum IoReplyMode {
-    ORequest,
+    ORequest(ORequestContext),
     Passthrough,
     Geometry,
 }
 
 fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception> {
     match mode {
-        IoReplyMode::ORequest => Err(Exception::error(term_atom("terminated"))),
+        IoReplyMode::ORequest(context) => {
+            Err(o_request_exception(&context, &term_atom("terminated")))
+        }
         IoReplyMode::Passthrough => Ok(NativeOutcome::Return(Term::tuple(vec![
             term_atom("error"),
             term_atom("terminated"),
@@ -721,6 +728,7 @@ impl std::future::Future for IoReplyGeometry {
 ///
 struct IoReplyORequest {
     slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+    context: ORequestContext,
 }
 
 impl std::future::Future for IoReplyORequest {
@@ -730,7 +738,8 @@ impl std::future::Future for IoReplyORequest {
         self: Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut guard = match self.slot.lock() {
+        let this = self.get_mut();
+        let mut guard = match this.slot.lock() {
             Ok(g) => g,
             Err(_) => return std::task::Poll::Pending,
         };
@@ -745,7 +754,7 @@ impl std::future::Future for IoReplyORequest {
                     && elems.len() == 2
                     && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
                 {
-                    std::task::Poll::Ready(Err(conv_reason_exception(&elems[1])))
+                    std::task::Poll::Ready(Err(o_request_exception(&this.context, &elems[1])))
                 } else {
                     std::task::Poll::Ready(Ok(atom_ok()))
                 }
@@ -789,6 +798,26 @@ fn conv_reason_exception(reason: &Term) -> Exception {
         }
         _ => Exception::badarg_no_interner(),
     }
+}
+
+/// Rebuild the public `io` call frame OTP's inlined `o_request/2` retains when
+/// a device reply resumes this native trap. The io_server's raw reason remains
+/// in EEP-54 `cause`; only the raised reason passes through `conv_reason/1`.
+fn o_request_exception(context: &ORequestContext, device_reason: &Term) -> Exception {
+    let error_info = Term::map_from_pairs(vec![
+        (
+            term_atom("cause"),
+            Term::tuple(vec![term_atom("device"), device_reason.clone()]),
+        ),
+        (term_atom("module"), term_atom("erl_stdlib_errors")),
+    ]);
+    conv_reason_exception(device_reason)
+        .with_synthetic_top_frame(
+            term_atom("io"),
+            term_atom(&context.function),
+            context.original_args.as_term().clone(),
+        )
+        .with_top_frame_error_info(error_info)
 }
 
 // ---------------------------------------------------------------------------
@@ -976,7 +1005,7 @@ fn send_io_request_to_pid(
             Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
         > = match mode {
             IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
-            IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
+            IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
             IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
         };
         return Ok(NativeOutcome::Trap(fut));
@@ -1007,7 +1036,7 @@ fn send_io_request_to_pid(
             IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
             // io:format / io:fwrite: `ok` on success, else raise
             // error:conv_reason(Reason) on an `{error, Reason}` device reply.
-            IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
+            IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
             // io:rows / io:columns: wrap a positive integer, map anything else
             // to {error, enotsup}.
             IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
@@ -1063,6 +1092,7 @@ fn format_to_io_pid(
     func: &str,
     format: &Term,
     args: &Term,
+    original_args: &[&Term],
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
     // Function-form io_request: {put_chars, unicode, io_lib, Func, [Format, Args]}.
@@ -1080,7 +1110,16 @@ fn format_to_io_pid(
     // (e.g. a `~s` argument with a codepoint > 255 -- the io_server's
     // `io_lib:format/2` apply raises and it replies `{error, request}`). Use
     // the `o_request` future so that surfaces as a raise, not a silent `ok`.
-    send_io_request_to_pid(caller, io_pid_term, request, IoReplyMode::ORequest, table)
+    send_io_request_to_pid(
+        caller,
+        io_pid_term,
+        request,
+        IoReplyMode::ORequest(ORequestContext {
+            function: func.to_owned(),
+            original_args: dreamvm_term::OffHeapTerm::detach(&argument_list(original_args)),
+        }),
+        table,
+    )
 }
 
 /// Build the third element of a `{put_chars, unicode, _}` io_request from the
@@ -1116,6 +1155,7 @@ fn put_chars_to_io_pid(
     caller: &Pid,
     io_pid_term: &Term,
     chars: &Term,
+    original_args: &[&Term],
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
     let request = Term::tuple(vec![
@@ -1123,13 +1163,28 @@ fn put_chars_to_io_pid(
         term_atom("unicode"),
         put_chars_payload(chars),
     ]);
-    send_io_request_to_pid(caller, io_pid_term, request, IoReplyMode::ORequest, table)
+    send_io_request_to_pid(
+        caller,
+        io_pid_term,
+        request,
+        IoReplyMode::ORequest(ORequestContext {
+            function: "put_chars".to_owned(),
+            original_args: dreamvm_term::OffHeapTerm::detach(&argument_list(original_args)),
+        }),
+        table,
+    )
 }
 
 /// The empty argument list, used by the arity-1 forms.
 #[inline]
 fn nil() -> Term {
     Term::nil()
+}
+
+fn argument_list(args: &[&Term]) -> Term {
+    args.iter()
+        .rev()
+        .fold(Term::nil(), |tail, arg| Term::cons((*arg).clone(), tail))
 }
 
 /// `io:format/1` -- write Format with no arguments to the calling process's
@@ -1158,7 +1213,15 @@ pub fn bif_io_format_1(
     } else {
         None
     };
-    format_and_write(device, "format", &format, &empty, enc, caller_ctx)
+    format_and_write(
+        device,
+        "format",
+        &format,
+        &empty,
+        &[&format],
+        enc,
+        caller_ctx,
+    )
 }
 
 /// `io:format/2` -- write Format with Args to the calling process's group
@@ -1187,7 +1250,15 @@ pub fn bif_io_format_2(
     } else {
         None
     };
-    format_and_write(device, "format", &format, &args, enc, caller_ctx)
+    format_and_write(
+        device,
+        "format",
+        &format,
+        &args,
+        &[&format, &args],
+        enc,
+        caller_ctx,
+    )
 }
 
 /// `io:format/3` -- write Format with Args to Device.
@@ -1219,7 +1290,15 @@ pub fn bif_io_format_3(
     // test_server_gl) can pattern-match the unevaluated Format, and a
     // deep-iolist Format never badargs BIF-side.
     if matches!(device.view(), ReprView::Pid(_)) {
-        return format_to_io_pid(caller, &device, "format", &format, &args, table);
+        return format_to_io_pid(
+            caller,
+            &device,
+            "format",
+            &format,
+            &args,
+            &[&device, &format, &args],
+            table,
+        );
     }
     // A REGISTERED io_server name (other than the standard_io/standard_error/host
     // fast-path atoms) resolves via whereis and takes the same function-form
@@ -1229,7 +1308,15 @@ pub fn bif_io_format_3(
     // `ct_error_notify` separator block reaches `ct.latest.log`, not stdout (#175a).
     if let Some(server) = registered_format_io_server(&device, caller, table) {
         let server_term = Term::pid(server);
-        return format_to_io_pid(caller, &server_term, "format", &format, &args, table);
+        return format_to_io_pid(
+            caller,
+            &server_term,
+            "format",
+            &format,
+            &args,
+            &[&device, &format, &args],
+            table,
+        );
     }
     let dev = classify_device_3(&device, caller, table);
     let enc = caller_output_encoding(caller, table);
@@ -1239,7 +1326,15 @@ pub fn bif_io_format_3(
     } else {
         None
     };
-    format_and_write(dev, "format", &format, &args, enc, caller_ctx)
+    format_and_write(
+        dev,
+        "format",
+        &format,
+        &args,
+        &[&device, &format, &args],
+        enc,
+        caller_ctx,
+    )
 }
 
 /// `io:fwrite/1` -- alias for `io:format/1`.
@@ -1266,7 +1361,15 @@ pub fn bif_io_fwrite_1(
     } else {
         None
     };
-    format_and_write(device, "fwrite", &format, &empty, enc, caller_ctx)
+    format_and_write(
+        device,
+        "fwrite",
+        &format,
+        &empty,
+        &[&format],
+        enc,
+        caller_ctx,
+    )
 }
 
 /// `io:fwrite/2` -- alias for `io:format/2`.
@@ -1291,7 +1394,15 @@ pub fn bif_io_fwrite_2(
     } else {
         None
     };
-    format_and_write(device, "fwrite", &format, &args, enc, caller_ctx)
+    format_and_write(
+        device,
+        "fwrite",
+        &format,
+        &args,
+        &[&format, &args],
+        enc,
+        caller_ctx,
+    )
 }
 
 /// `io:fwrite/3` -- alias for `io:format/3`.
@@ -1312,12 +1423,28 @@ pub fn bif_io_fwrite_3(
     // Pid device -> function-form io_protocol round-trip (see bif_io_format_3).
     // fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
     if matches!(device.view(), ReprView::Pid(_)) {
-        return format_to_io_pid(caller, &device, "fwrite", &format, &args, table);
+        return format_to_io_pid(
+            caller,
+            &device,
+            "fwrite",
+            &format,
+            &args,
+            &[&device, &format, &args],
+            table,
+        );
     }
     // Registered io_server name -> whereis -> pid path (see bif_io_format_3).
     if let Some(server) = registered_format_io_server(&device, caller, table) {
         let server_term = Term::pid(server);
-        return format_to_io_pid(caller, &server_term, "fwrite", &format, &args, table);
+        return format_to_io_pid(
+            caller,
+            &server_term,
+            "fwrite",
+            &format,
+            &args,
+            &[&device, &format, &args],
+            table,
+        );
     }
     let dev = classify_device_3(&device, caller, table);
     let enc = caller_output_encoding(caller, table);
@@ -1327,7 +1454,15 @@ pub fn bif_io_fwrite_3(
     } else {
         None
     };
-    format_and_write(dev, "fwrite", &format, &args, enc, caller_ctx)
+    format_and_write(
+        dev,
+        "fwrite",
+        &format,
+        &args,
+        &[&device, &format, &args],
+        enc,
+        caller_ctx,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,7 +1561,7 @@ pub fn bif_io_put_chars_1(
     match resolve_gl_device(caller, table) {
         Device::IoServer(gl_pid) => {
             let gl_term = Term::pid(gl_pid);
-            put_chars_to_io_pid(caller, &gl_term, &chars, table)
+            put_chars_to_io_pid(caller, &gl_term, &chars, &[&chars], table)
         }
         device => put_chars_to(device, &chars).map(NativeOutcome::Return),
     }
@@ -1480,7 +1615,7 @@ pub fn bif_io_put_chars_2(
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
     if matches!(device.view(), ReprView::Pid(_)) {
-        return put_chars_to_io_pid(caller, &device, &chars, table);
+        return put_chars_to_io_pid(caller, &device, &chars, &[&device, &chars], table);
     }
     match resolve_put_chars_device(&device, caller, table) {
         // A standard / registered device that resolves to a live io_server:
@@ -1488,7 +1623,7 @@ pub fn bif_io_put_chars_2(
         // encoding (the latin1 down-coding the raw fast path skips).
         Device::IoServer(server_pid) => {
             let server_term = Term::pid(server_pid);
-            put_chars_to_io_pid(caller, &server_term, &chars, table)
+            put_chars_to_io_pid(caller, &server_term, &chars, &[&device, &chars], table)
         }
         device => put_chars_to(device, &chars).map(NativeOutcome::Return),
     }
@@ -2524,6 +2659,33 @@ mod tests {
         acc
     }
 
+    #[test]
+    fn o_request_device_error_preserves_public_frame_args_and_eep54_cause() {
+        let original_args = elist(vec![estr("~tc"), elist(vec![Term::from(-1_i64)])]);
+        let context = ORequestContext {
+            function: "format".to_owned(),
+            original_args: dreamvm_term::OffHeapTerm::detach(&original_args),
+        };
+        let exception = o_request_exception(&context, &atom("format"));
+
+        assert_eq!(exception.value, atom("badarg"));
+        assert_eq!(
+            exception.synthetic_top_frame.as_deref(),
+            Some(&(atom("io"), atom("format"), original_args))
+        );
+        let expected_info = Term::map_from_pairs(vec![
+            (
+                atom("cause"),
+                Term::tuple(vec![atom("device"), atom("format")]),
+            ),
+            (atom("module"), atom("erl_stdlib_errors")),
+        ]);
+        assert_eq!(
+            exception.top_frame_error_info.as_deref(),
+            Some(&expected_info)
+        );
+    }
+
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
     }
@@ -2703,6 +2865,16 @@ mod tests {
             fmt("~3tc", vec![Term::from(955i64)]).unwrap(),
             "\u{3bb}\u{3bb}\u{3bb}"
         );
+    }
+
+    #[test]
+    fn tilde_tc_rejects_non_scalar_output_at_the_string_boundary() {
+        for invalid in [-1_i64, 0xD800, 0x110000] {
+            assert!(
+                fmt("~tc", vec![Term::from(invalid)]).is_err(),
+                "invalid unicode scalar {invalid} must be badarg"
+            );
+        }
     }
 
     #[test]

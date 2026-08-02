@@ -637,6 +637,23 @@ registries route delivery by actual residency, while a process with an
 in-flight trap is pinned by its `TrapWaiting` state. Process exit closes owned
 ports and sockets, releases native resources, and removes owned ETS tables.
 
+The embedded noninteractive `user_io` server preserves OTP's formatter/device
+boundary for function-form `put_chars` requests. It applies `io_lib`, validates
+the complete returned Unicode chardata, and only then writes to the host sink;
+invalid scalar values reply with `{error, format}` or `{error, fwrite}` without
+emitting a valid prefix. Valid output is subsequently encoded using the
+device's configured unicode or latin1 behavior.
+
+The same embedded boot driver owns `erl -eval` execution. Its exported helper
+uses OTP's direct scan, optional dot insertion, parse, and `erl_eval:exprs`
+pipeline, reports failures, and re-raises them into the boot executor. This is
+deliberately distinct from `erl_eval:eval_str/1`, whose `{error, String}` return
+would otherwise be discarded as an ordinary successful boot-script apply and
+leave a failed no-shell command serving forever.
+`BootExecutor::start_concurrent` exposes the same prepared driver as a tracked
+pid for outer loops that must service distribution while the script runs; the
+caller remains responsible for observing its terminal `RunResult`.
+
 ## Distribution and host effects
 
 Distribution adapters and Rust hosts are producers; the scheduler remains the

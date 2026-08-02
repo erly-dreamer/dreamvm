@@ -717,6 +717,12 @@ runtime-owned OTP services:
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
+The I/O host keeps OTP's formatter/device separation. In particular,
+`io_lib` may return a raw integer from unicode `~tc`; the group-leader device
+validates the resulting chardata before dispatching it to the sink. A negative
+integer, surrogate, or value above U+10FFFF produces `{error, format}` without
+partial sink output, which `io:format/2` exposes as a device-cause `badarg`.
+
 `PgHostHandle` query methods synchronously admit commands to the host's ordered
 lane and return futures for their replies. The BIF adapter converts those
 futures to native traps, parking only the calling process. Dropping a reply

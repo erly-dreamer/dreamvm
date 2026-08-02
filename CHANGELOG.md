@@ -232,6 +232,15 @@ and 16-bit truncation; and resolver `EAI_ADDRFAMILY` remains distinct from
 `EAI_FAMILY`. A committed real-BEAM differential pins the exact results,
 exception classes, and top MFAs against OTP 29.0.1.
 
+Unicode `~tc` now preserves `io_lib`'s raw integer chardata until the group-
+leader device boundary. Negative integers, surrogates, and values above
+U+10FFFF fail there with OTP's `{error, format}` device reply and `badarg`
+surface, including the public `io:format` frame, original arguments, and
+EEP-54 device cause. Rejected writes emit no partial output, unhandled `-eval`
+failures terminate with status 1 instead of entering the no-shell serve loop,
+including on named/distributed nodes, and diagnostics retain the exact input
+expression bytes. Valid scalar boundaries continue to render byte-identically.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

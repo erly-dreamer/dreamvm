@@ -487,6 +487,9 @@ combined heap/stack capacity without coupling their Rust storage.
 Location data comes from the loaded module's line table. Re-raise operations
 preserve the supplied trace where OTP does. BIF failures must attach the
 observable MFA frame for the call site rather than exposing an internal helper.
+Boot-rooted traces replace DREAM's boot-driver tail with OTP's `init` chain;
+the internal `dreamvm_boot_driver:eval/1` helper is likewise omitted so a
+caught `-eval` stack runs directly from `erl_eval:exprs` into `init:start_it`.
 
 Panics from supported native boundaries are caught before they can unwind
 through the scheduler. Interpreter invariant failures are still bugs and should

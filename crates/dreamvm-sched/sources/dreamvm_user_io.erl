@@ -444,13 +444,15 @@ loop(Opts, Device, Input, Buffer, Eof, Pending) ->
         {io_request, From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
             try apply(Mod, Fun, Args) of
                 Chars when is_list(Chars); is_binary(Chars) ->
-                    write_chars(Device, Chars, effective_encoding(Opts)),
-                    reply(From, ReplyAs, ok);
+                    case write_formatted_chars(Device, Chars, effective_encoding(Opts)) of
+                        ok -> reply(From, ReplyAs, ok);
+                        error -> reply(From, ReplyAs, {error, Fun})
+                    end;
                 _ ->
-                    reply(From, ReplyAs, {error, request})
+                    reply(From, ReplyAs, {error, Fun})
             catch
                 _:_ ->
-                    reply(From, ReplyAs, {error, request})
+                    reply(From, ReplyAs, {error, Fun})
             end,
             loop(Opts, Device, Input, Buffer, Eof, Pending);
 
@@ -698,6 +700,27 @@ write_chars(Device, Chars, Encoding) ->
     Bytes = encode_for_device(Chars, Encoding),
     try io:put_chars(Device, Bytes) catch _:_ -> ok end,
     ok.
+
+%% Function-form put_chars requests carry the raw result of `io_lib:format/2`.
+%% That formatter can return a deep list containing an invalid Unicode scalar;
+%% an io_server must reject such a result as `{error, format}` / `{error,
+%% fwrite}`. Validate the complete result before writing so a valid prefix is
+%% never emitted before a later invalid codepoint is discovered.
+write_formatted_chars(Device, Chars, Encoding) ->
+    case unicode:characters_to_binary(Chars, unicode, utf8) of
+        Utf8 when is_binary(Utf8) ->
+            Bytes = case Encoding of
+                latin1 -> downcode_latin1(Chars, <<>>);
+                _ -> Utf8
+            end,
+            try io:put_chars(Device, Bytes) of
+                _ -> ok
+            catch
+                _:_ -> error
+            end;
+        _ ->
+            error
+    end.
 
 %% The effective output encoding of this server, read from its stored opts.
 %% Defaults to `latin1` (the OTP `-noshell` standard_io default) when no
