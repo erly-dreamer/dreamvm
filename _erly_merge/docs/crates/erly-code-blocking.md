@@ -81,7 +81,7 @@ test strategy).
 
 One struct (`CodeClient<A: Adapter>`), three entry-point constructors,
 forty-five BIF-wrapper methods, one error type (`CodeClientError`), and
-re-exports of the codec's public surface.
+re-exports of the codec's typed shapes.
 
 ### Entry points
 

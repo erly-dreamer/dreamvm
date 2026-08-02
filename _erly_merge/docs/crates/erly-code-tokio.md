@@ -82,7 +82,7 @@ test strategy).
 One struct (`CodeTokioClient<A: AsyncAdapter + Send + 'static>`), two
 entry-point constructors, forty-five async BIF-wrapper methods, two timeout
 accessors, one peer accessor, one graceful shutdown method, one error type
-(`CodeTokioClientError`), and re-exports of the codec's public surface.
+(`CodeTokioClientError`), and re-exports of the codec's typed shapes.
 
 ### Entry points
 

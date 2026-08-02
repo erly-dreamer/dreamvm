@@ -67,7 +67,7 @@ test strategy).
 One struct (`SupervisorClient<A: AsyncAdapter + Send + 'static>`), two
 entry-point constructors, nine async client methods over eight BIFs, two
 timeout accessors, one peer accessor, one graceful shutdown method, one error type
-(`SupervisorClientError`), and re-exports of the codec's public surface.
+(`SupervisorClientError`), and re-exports of the codec's typed shapes.
 
 ### Entry points
 

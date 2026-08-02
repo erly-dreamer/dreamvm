@@ -96,9 +96,10 @@ What this crate adds on top of the codec:
   RPC state machine).
 - `From<DriveError<A::Error>>` required by `AsyncClient`.
 - `From<PersistentTermError>` so codec errors flatten naturally via `?`.
-- Re-exports of the codec's public surface so tokio-client callers do not
+- Re-exports of the codec's typed shapes so tokio-client callers do not
   need a second dep to name codec types (per ADR 0017's API-stability
-  commitment).
+  commitment). The codec's `encode_*` / `parse_*` functions are not
+  re-exported.
 
 ### Re-exports
 

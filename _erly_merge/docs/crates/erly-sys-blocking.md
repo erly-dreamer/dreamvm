@@ -120,11 +120,12 @@ What this crate adds on top of the codec:
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<SysError>` so codec errors flatten naturally into the
   blocking error during `?` propagation.
-- A re-export of the codec's public surface (`LogFlag`,
-  `StatisticsFlag`, `TermDescription`, the parse / encode
-  functions, etc.) so callers compose against this crate alone
-  without pulling `erly-sys` as a second dep (the ADR 0017
-  API-stability commitment).
+- A re-export of the codec's typed shapes (`LogFlag`,
+  `StatisticsFlag`, `TermDescription`, etc.) so callers compose
+  against this crate alone without pulling `erly-sys` as a second
+  dep (the ADR 0017 API-stability commitment). The codec's
+  `encode_*` / `parse_*` functions and its `name_local` /
+  `name_pid` term builders are not re-exported.
 
 The blocking methods take their `name`, `flag`, etc. arguments
 through the codec's wire shape: `name` is arbitrary `Term` per
