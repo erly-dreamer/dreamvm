@@ -1221,6 +1221,7 @@ dependencies = [
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-rust-process",
+ "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-epmd",
  "dreamvm-test-fixtures",
@@ -1550,10 +1551,12 @@ name = "dreamvm-bif-pg"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-resources",
+ "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-erldist",

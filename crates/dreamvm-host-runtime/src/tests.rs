@@ -23,12 +23,15 @@
 
 use std::{
     future::Future,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_node_substrate::{HostOp, HostOpSender};
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{
     NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain,
     VmIdentityRuntimeOwner,
@@ -64,28 +67,95 @@ fn local_ref(ref_: &erly_symbols::Ref) -> DreamRef {
         .expect("the pg host returned a ref in the exact test identity")
 }
 
-/// One active identity shared by this test module's independently-spawned host
-/// tasks. Sharing the authority avoids claiming the same external
-/// node/creation pair once per parallel test while still exercising a real,
-/// non-default creation.
+/// The VM this test module's host tasks live in: a real [`Scheduler`] owning a
+/// real `ProcessTable`, driven by a background pump thread, plus the one active
+/// identity every host task here binds to.
+///
+/// # Why a scheduler at all
+///
+/// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
+/// [`HostOp`]s and a harness without a scheduler is survivable -- there is
+/// nothing to drain. That stops being true with the substrate move
+/// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
+/// each scope gets a real resident pid, which makes scope creation a
+/// `SpawnChildRequest` round-trip. With nothing draining that request these
+/// tests would *hang* on the reply rather than fail, and a hanging preflight is
+/// far worse than a failing one. The pump is what keeps the failure mode
+/// ordinary.
+///
+/// # Why the pump owns the scheduler on its own thread
+///
+/// These tests wait by blocking the *test* thread
+/// (`rt.block_on(handle.join(..))`), so the test thread cannot also be the
+/// thing calling `run_one`. That is the mirror image of
+/// `tests/global_name_server_roundtrip.rs`, where the async side blocks and the
+/// test thread pumps; the two-thread topology is the same, only the roles are
+/// swapped.
+///
+/// One VM is shared by every test in the module because one *identity* already
+/// was: a `ProcessTable` mints pids from its domain, so a second scheduler on
+/// the same domain would mint colliding pids. Sharing the authority also avoids
+/// claiming the same external node/creation pair once per parallel test while
+/// still exercising a real, non-default creation.
+struct PgTestVm {
+    /// The pumped scheduler. Locked by the pump between `run_one` calls, and by
+    /// a test that needs the authoritative `ProcessTable`.
+    scheduler: Arc<Mutex<Scheduler>>,
+    /// The identity authority the scheduler's process table mints from, and the
+    /// domain every `spawn_in_domain` in this module is handed.
+    identity_domain: VmIdentityDomain,
+    /// The trusted host-effect lane into the pumped scheduler. This is what
+    /// `DreamSubstrateTx` will be built over once the pg host moves onto it.
+    host_op_tx: HostOpSender,
+}
+
+fn host_vm() -> &'static PgTestVm {
+    static VM: OnceLock<PgTestVm> = OnceLock::new();
+    VM.get_or_init(|| {
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let identity_domain = scheduler.process_table().identity_domain().clone();
+        let token = identity_domain
+            .begin_distribution_incarnation()
+            .expect("reserve test identity incarnation");
+        let mut identity = NodeIdentityReservation::select(
+            NodeName::parse(HOST_NODE).expect("valid test node"),
+            37,
+        );
+        identity_domain
+            .activate_distribution(&token, &mut identity)
+            .expect("activate test identity");
+        let host_op_tx = scheduler.host_op_sender();
+
+        let scheduler = Arc::new(Mutex::new(scheduler));
+        let pump = Arc::clone(&scheduler);
+        std::thread::Builder::new()
+            .name("pg-test-scheduler-pump".to_owned())
+            .spawn(move || {
+                loop {
+                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
+                    // `Drained` is not "nothing left to do" (see `RunResult`),
+                    // it is "nothing runnable right now" -- the host op we are
+                    // waiting for may still be in flight on a tokio worker. So
+                    // the pump never exits; it just stops spinning the lock.
+                    if matches!(result, RunResult::Drained) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            })
+            .expect("pg test scheduler pump thread spawns");
+
+        PgTestVm {
+            scheduler,
+            identity_domain,
+            host_op_tx,
+        }
+    })
+}
+
+/// The one active identity shared by this test module's independently-spawned
+/// host tasks. See [`PgTestVm`].
 fn host_domain() -> VmIdentityDomain {
-    static DOMAIN: OnceLock<VmIdentityDomain> = OnceLock::new();
-    DOMAIN
-        .get_or_init(|| {
-            let domain = VmIdentityDomain::new();
-            let token = domain
-                .begin_distribution_incarnation()
-                .expect("reserve test identity incarnation");
-            let mut identity = NodeIdentityReservation::select(
-                NodeName::parse(HOST_NODE).expect("valid test node"),
-                37,
-            );
-            domain
-                .activate_distribution(&token, &mut identity)
-                .expect("activate test identity");
-            domain
-        })
-        .clone()
+    host_vm().identity_domain.clone()
 }
 
 /// A multi-thread runtime for the real async host task and the test's explicit
@@ -103,6 +173,55 @@ fn spawn_host(rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
         PgHostHandle::spawn_in_domain(host_domain(), COOKIE, atom("pg"), rt.handle().clone())
             .expect("host task spawns");
     (handle, events)
+}
+
+/// The module's scheduler pump really drains [`HostOp`]s queued from another
+/// thread.
+///
+/// This is the one property the rest of the module depends on without
+/// asserting, and the reason [`PgTestVm`] exists at all: `HostOpSender::send`
+/// only *queues*, so before this harness had a scheduler a queued op sat unread
+/// forever and the tests passed anyway. Once scope creation is a real
+/// `SpawnChildRequest` round-trip that silence becomes a hang, so the drain is
+/// worth pinning directly rather than inferring from a pg test that happens to
+/// pass. `Register` is the cheapest op with an authoritative, observable effect
+/// (`ProcessTable::register_name`).
+#[test]
+fn the_scheduler_pump_drains_queued_host_ops() {
+    const PROBE: &str = "pg_test_pump_probe";
+
+    let vm = host_vm();
+    let (pid, name) = {
+        let mut sched = vm.scheduler.lock().expect("pg test scheduler mutex");
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let name = sched
+            .arc_atom_table()
+            .intern(PROBE)
+            .expect("intern the probe name");
+        (pid, name)
+    };
+
+    vm.host_op_tx
+        .send(HostOp::Register {
+            name: atom(PROBE),
+            pid: pid.clone(),
+        })
+        .expect("the pumped scheduler still owns its host-op receiver");
+
+    for _ in 0..200 {
+        let registered = vm
+            .scheduler
+            .lock()
+            .expect("pg test scheduler mutex")
+            .process_table()
+            .whereis_name(&name);
+        if let Some(dreamvm_process::RegName::Pid(found)) = registered {
+            assert_eq!(found, pid, "the name resolves to the pid the op named");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the pump never drained the queued HostOp::Register");
 }
 
 #[test]

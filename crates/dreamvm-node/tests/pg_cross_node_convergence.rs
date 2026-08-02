@@ -39,16 +39,19 @@
 //! the merged local + remote overlay (`pg.erl::get_members/2` lines 357-375).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::apply_events_to_table;
 use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
 use dreamvm_node::DreamNode;
-use dreamvm_process::ProcessTable;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
@@ -72,13 +75,85 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime builds")
 }
 
+/// A real [`Scheduler`] -- and so the node's authoritative `ProcessTable` --
+/// driven by a background thread for as long as this value lives.
+///
+/// # Why the node needs one
+///
+/// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
+/// host ops and a bare `ProcessTable` with nothing draining it is survivable.
+/// That stops being true with the substrate move
+/// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
+/// each scope gets a real resident pid, which makes scope creation a
+/// `SpawnChildRequest` round-trip. With nothing draining that request this test
+/// would *hang* on the reply rather than fail, and a hanging preflight is far
+/// worse than a failing one.
+///
+/// # Why the pump gets its own thread
+///
+/// The test waits on the host by blocking the test thread
+/// (`runtime.block_on(handle.get_members(..))`), so the test thread cannot also
+/// be the thing calling `run_one`. The table stays reachable from the test
+/// thread through [`Self::lock`], which is what the coordinator's own service
+/// cycle uses.
+struct PumpedScheduler {
+    scheduler: Arc<Mutex<Scheduler>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PumpedScheduler {
+    fn start() -> Self {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(
+            AtomTable::default(),
+            BifTable::new(),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = Arc::clone(&scheduler);
+        let pump_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("pg-converge-scheduler-pump".to_owned())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Relaxed) {
+                    let result = pump.lock().expect("pg test scheduler mutex").run_one();
+                    // `Drained` is not "nothing left to do" (see `RunResult`),
+                    // it is "nothing runnable right now" -- the reply we are
+                    // waiting for may still be in flight on a tokio worker. So
+                    // a drain only stops the spin, it never ends the pump.
+                    if matches!(result, RunResult::Drained) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+            .expect("pg test scheduler pump thread spawns");
+        Self {
+            scheduler,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Scheduler> {
+        self.scheduler.lock().expect("pg test scheduler mutex")
+    }
+}
+
+impl Drop for PumpedScheduler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Everything a DREAM node needs to participate in the pg overlay: the
-/// coordinator, its shared process table, the supervising host process (driven
-/// each cycle so inbound REG_SENDs are fed into the host), and the host handle
-/// (for `join` / `get_members`).
+/// coordinator, its pumped scheduler (which owns the shared process table), the
+/// supervising host process (driven each cycle so inbound REG_SENDs are fed
+/// into the host), and the host handle (for `join` / `get_members`).
 struct PgNode {
     node: DreamNode,
-    table: ProcessTable,
+    sched: PumpedScheduler,
     atom_table: Arc<AtomTable>,
     host_drive: RustProcessHost<SupervisedPgHost>,
     handle: PgHostHandle,
@@ -98,8 +173,13 @@ impl PgNode {
             .poll_all(&self.dist_tx)
             .await
             .expect("poll_all drives every peer");
-        apply_events_to_table(self.dist_rx.drain(), &mut self.table, &self.atom_table);
-        self.host_drive.drive(&mut self.table);
+        let mut sched = self.sched.lock();
+        apply_events_to_table(
+            self.dist_rx.drain(),
+            sched.process_table_mut(),
+            &self.atom_table,
+        );
+        self.host_drive.drive(sched.process_table_mut());
     }
 
     fn members(&self) -> Vec<ErlPid> {
@@ -122,9 +202,17 @@ impl PgNode {
 /// broadcast. `runtime` is the tokio runtime the host task runs on; this is
 /// called from the sync test body (`spawn_in_domain` block_ons internally).
 fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Handle) -> PgNode {
-    let atom_table = Arc::new(AtomTable::new(1024));
-    let identity_domain = VmIdentityDomain::new();
-    let mut table = ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
+    // The scheduler is built first so its own process table is the node's:
+    // its identity domain is the authority the coordinator, the pg host, and
+    // every pid in this test share.
+    let sched = PumpedScheduler::start();
+    let (atom_table, identity_domain): (Arc<AtomTable>, VmIdentityDomain) = {
+        let guard = sched.lock();
+        (
+            guard.arc_atom_table(),
+            guard.process_table().identity_domain().clone(),
+        )
+    };
 
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
@@ -149,16 +237,21 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     // REG_SENDs to the scope resolve to it, and driven each cycle to feed terms
     // into the host. Its drive handle is held by the PgNode.
     let supervised = SupervisedPgHost::new(handle.clone());
-    let (host_pid, host_drive) = spawn_rust_process(
-        supervised,
-        dreamvm_process::SpawnOpts::default(),
-        &mut table,
-    )
-    .expect("test process capacity");
-    let scope_idx = atom_table.intern(SCOPE).expect("intern scope");
-    table
-        .register_name(scope_idx, host_pid)
-        .expect("register scope name");
+    let host_drive = {
+        let mut guard = sched.lock();
+        let (host_pid, host_drive) = spawn_rust_process(
+            supervised,
+            dreamvm_process::SpawnOpts::default(),
+            guard.process_table_mut(),
+        )
+        .expect("test process capacity");
+        let scope_idx = atom_table.intern(SCOPE).expect("intern scope");
+        guard
+            .process_table_mut()
+            .register_name(scope_idx, host_pid)
+            .expect("register scope name");
+        host_drive
+    };
 
     node.attach_pg_host(handle.clone(), outbound)
         .expect("pg host shares the node's exact identity");
@@ -166,7 +259,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
     PgNode {
         node,
-        table,
+        sched,
         atom_table,
         host_drive,
         handle,

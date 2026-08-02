@@ -12,6 +12,8 @@
 //! `erly-pg-host-tokio` and by `dreamvm-host-runtime`'s own inbound tests; the
 //! full two-live-node wire is G1.
 
+mod common;
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -19,11 +21,11 @@ use dreamvm_bif_pg::PgHostBifDispatch;
 use dreamvm_error::NativeOutcome;
 use dreamvm_host_runtime::PgHostHandle;
 use dreamvm_resources::async_bif;
-use dreamvm_term::{
-    AtomIndex, NodeIdentityReservation, Pid as DreamPid, ReprView, Term, VmIdentityDomain,
-};
-use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 use tokio::runtime::Runtime;
+
+use common::SchedulerPump;
 
 const HOST_NODE: &str = "dream@127.0.0.1";
 const COOKIE: &str = "test_cookie";
@@ -50,13 +52,16 @@ fn runtime() -> Runtime {
 
 struct TestDispatch {
     dispatch: PgHostBifDispatch,
-    identity_domain: VmIdentityDomain,
+    /// The pumped VM the host is bound to. Held for its `Drop`: the pump thread
+    /// stops with the dispatch it was started for.
+    vm: SchedulerPump,
     runtime: tokio::runtime::Handle,
 }
 
 impl TestDispatch {
     fn local_pid(&self, id: u32) -> DreamPid {
-        self.identity_domain
+        self.vm
+            .identity_domain()
             .mint_pid(id, 0)
             .expect("active pg test identity domain")
     }
@@ -107,19 +112,17 @@ impl std::ops::DerefMut for TestDispatch {
     }
 }
 
+/// Build a dispatch over a real host task bound to a real, pumped VM.
+///
+/// The identity domain comes from the scheduler's own process table rather than
+/// a free-standing `VmIdentityDomain`, so the pg host and the thing that drains
+/// its host ops share one authority. See `common::SchedulerPump` for why the
+/// pump exists and why it runs on its own thread.
 fn mk_dispatch(rt: &Runtime) -> (TestDispatch, PgHostHandle, Arc<AtomTable>) {
     let atom_table = Arc::new(AtomTable::new(256));
-    let identity_domain = VmIdentityDomain::new();
-    let incarnation = identity_domain
-        .begin_distribution_incarnation()
-        .expect("reserve pg test incarnation");
-    let mut reservation =
-        NodeIdentityReservation::select(NodeName::parse(HOST_NODE).expect("valid pg host node"), 4);
-    identity_domain
-        .activate_distribution(&incarnation, &mut reservation)
-        .expect("activate pg test identity");
+    let vm = SchedulerPump::start(HOST_NODE);
     let (handle, _events, _outbound) = PgHostHandle::spawn_in_domain(
-        identity_domain.clone(),
+        vm.identity_domain().clone(),
         COOKIE,
         erl_atom("pg"),
         rt.handle().clone(),
@@ -129,7 +132,7 @@ fn mk_dispatch(rt: &Runtime) -> (TestDispatch, PgHostHandle, Arc<AtomTable>) {
     (
         TestDispatch {
             dispatch,
-            identity_domain,
+            vm,
             runtime: rt.handle().clone(),
         },
         handle,

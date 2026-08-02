@@ -50,17 +50,21 @@ mod harness;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
 use dreamvm_node::DreamNode;
-use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_process::SpawnOpts;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, ReprView};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
@@ -90,14 +94,86 @@ fn erl_atom(name: &str) -> ErlAtom {
 // MeshPgNode -- TLS DreamNode + pg scope
 // ---------------------------------------------------------------------------
 
+/// A real [`Scheduler`] -- and so the node's authoritative `ProcessTable` --
+/// driven by a background thread for as long as this value lives.
+///
+/// # Why the node needs one
+///
+/// Today's pg host talks only to its own Mode-A erly `Node`, so it emits no
+/// host ops and a bare `ProcessTable` with nothing draining it is survivable.
+/// That stops being true with the substrate move
+/// (`docs/process/backlog.md`, "Move the pg host onto `DreamSubstrateTx`"):
+/// each scope gets a real resident pid, which makes scope creation a
+/// `SpawnChildRequest` round-trip. With nothing draining that request this test
+/// would *hang* on the reply rather than fail, and a hanging preflight is far
+/// worse than a failing one.
+///
+/// # Why the pump gets its own thread
+///
+/// The test waits on the host by blocking the test thread
+/// (`runtime.block_on(pg.get_members(..))`), so the test thread cannot also be
+/// the thing calling `run_one`. The table stays reachable from the test thread
+/// through [`Self::lock`], which is what every mesh service cycle uses.
+struct PumpedScheduler {
+    scheduler: Arc<Mutex<Scheduler>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PumpedScheduler {
+    fn start() -> Self {
+        let scheduler = Arc::new(Mutex::new(Scheduler::new(
+            AtomTable::default(),
+            BifTable::new(),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = Arc::clone(&scheduler);
+        let pump_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("dynamic-member-scheduler-pump".to_owned())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Relaxed) {
+                    let result = pump.lock().expect("mesh scheduler mutex").run_one();
+                    // `Drained` is not "nothing left to do" (see `RunResult`),
+                    // it is "nothing runnable right now" -- the reply we are
+                    // waiting for may still be in flight on a tokio worker. So
+                    // a drain only stops the spin, it never ends the pump.
+                    if matches!(result, RunResult::Drained) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+            .expect("mesh scheduler pump thread spawns");
+        Self {
+            scheduler,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Scheduler> {
+        self.scheduler.lock().expect("mesh scheduler mutex")
+    }
+}
+
+impl Drop for PumpedScheduler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// One TLS-dist mesh node with a pg scope attached.
 ///
-/// Mirrors `partition_heal.rs`'s `MeshNode` shape, extended with a pg host.
-/// The host is driven by `host_drive.drive(&mut proc_table)` each pump cycle
-/// (the same `RustProcessHost` drive the pg_cross_node_convergence test uses).
+/// Mirrors `partition_heal.rs`'s `MeshNode` shape, extended with a pg host and
+/// a pumped scheduler that owns the node's process table. The host is driven by
+/// `host_drive.drive(sched.lock().process_table_mut())` each pump cycle (the
+/// same `RustProcessHost` drive the pg_cross_node_convergence test uses).
 struct MeshPgNode {
     node: DreamNode,
-    proc_table: ProcessTable,
+    sched: PumpedScheduler,
     atoms: Arc<AtomTable>,
     name: NodeName,
     dist_tx: DistInboxSender,
@@ -120,10 +196,17 @@ impl MeshPgNode {
         ca: &Path,
         runtime: &tokio::runtime::Handle,
     ) -> Self {
-        let atoms = Arc::new(AtomTable::default());
-        let identity_domain = dreamvm_term::VmIdentityDomain::new();
-        let mut proc_table =
-            ProcessTable::new_in_domain(Arc::clone(&atoms), identity_domain.clone());
+        // The scheduler is built first so its own process table is the node's:
+        // its identity domain is the authority the coordinator, the pg host,
+        // and every pid in this test share.
+        let sched = PumpedScheduler::start();
+        let (atoms, identity_domain) = {
+            let guard = sched.lock();
+            (
+                guard.arc_atom_table(),
+                guard.process_table().identity_domain().clone(),
+            )
+        };
 
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(node_name).expect("valid node name");
@@ -155,13 +238,18 @@ impl MeshPgNode {
         // Supervised host process: registered under the scope name so inbound
         // REG_SENDs from peers route to it via `apply_events_to_table`.
         let supervised = SupervisedPgHost::new(pg.clone());
-        let (host_pid, host_drive) =
-            spawn_rust_process(supervised, SpawnOpts::default(), &mut proc_table)
-                .expect("test process capacity");
-        let scope_idx = atoms.intern(SCOPE).expect("intern scope name");
-        proc_table
-            .register_name(scope_idx, host_pid)
-            .expect("register scope name");
+        let host_drive = {
+            let mut guard = sched.lock();
+            let (host_pid, host_drive) =
+                spawn_rust_process(supervised, SpawnOpts::default(), guard.process_table_mut())
+                    .expect("test process capacity");
+            let scope_idx = atoms.intern(SCOPE).expect("intern scope name");
+            guard
+                .process_table_mut()
+                .register_name(scope_idx, host_pid)
+                .expect("register scope name");
+            host_drive
+        };
 
         node.attach_pg_host(pg.clone(), outbound)
             .expect("pg host shares the node's exact identity");
@@ -170,7 +258,7 @@ impl MeshPgNode {
 
         Self {
             node,
-            proc_table,
+            sched,
             atoms,
             name,
             dist_tx,
@@ -190,12 +278,17 @@ impl MeshPgNode {
 
     /// Spawn a bare process (for monitor_nodes subscriber).
     fn spawn(&mut self) -> DreamPid {
-        self.proc_table.spawn(SpawnOpts::default())
+        self.sched
+            .lock()
+            .process_table_mut()
+            .spawn(SpawnOpts::default())
     }
 
     /// Peek at the mailbox of a pid.
     fn mailbox_of(&self, pid: &DreamPid) -> Vec<dreamvm_term::Term> {
-        self.proc_table
+        self.sched
+            .lock()
+            .process_table()
             .get(pid)
             .map(|p| p.inbox.peek_all())
             .unwrap_or_default()
@@ -204,8 +297,9 @@ impl MeshPgNode {
     /// One drive cycle: poll wire + route events + drive the pg host process.
     async fn pump(&mut self) {
         let _ = self.node.poll_all(&self.dist_tx).await;
-        apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
-        self.host_drive.drive(&mut self.proc_table);
+        let mut sched = self.sched.lock();
+        apply_events_to_table(self.dist_rx.drain(), sched.process_table_mut(), &self.atoms);
+        self.host_drive.drive(sched.process_table_mut());
     }
 
     /// Accept one inbound peer via the C8 off-tick path (same as partition_heal.rs).
@@ -393,13 +487,17 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
 
     // --- Step 2: Subscribe n1 to monitor_nodes(true). ---
     let subscriber = n1.spawn();
-    n1.node
-        .monitor_nodes(&subscriber, false, false, &mut n1.proc_table);
-    assert_eq!(
-        n1.node.count_monitor_nodes_subscribers(&n1.proc_table),
-        1,
-        "n1 must have exactly one monitor_nodes subscriber"
-    );
+    {
+        let mut sched = n1.sched.lock();
+        n1.node
+            .monitor_nodes(&subscriber, false, false, sched.process_table_mut());
+        assert_eq!(
+            n1.node
+                .count_monitor_nodes_subscribers(sched.process_table()),
+            1,
+            "n1 must have exactly one monitor_nodes subscriber"
+        );
+    }
 
     // --- Step 3: n1 joins a pg member BEFORE n4 connects. ---
     // This exercises the sync-on-connect (local_data reply to n4's discover):
