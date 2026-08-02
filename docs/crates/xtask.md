@@ -161,6 +161,25 @@ Fixture management:
 
 Reporting + lifecycle:
 
+- `boot-aot-inventory`: consume one exact JSON-lines code-loader transcript,
+  one canonical reference artifact manifest, and repeated ordered runtime and
+  application ZIP inputs. Runtime archive labels and SHA-256 identities must
+  exactly match the `RuntimeIdentity` in the reference manifest. The command
+  requires one initial `resolved` / `prepared` / `published` event per module
+  and identical populations at all three boundaries. It then resolves each
+  published name to exactly one `<app>/ebin/<module>.beam` entry across all
+  supplied archives. Missing, duplicate, byte-size-drifted, or differently
+  named BEAM inputs fail closed. The exact bytes are parsed and lowered with
+  the linked complete BIF table, then passed to
+  `project_static_module_aot`. The canonical JSON packet retains transcript,
+  reference-manifest, ordered archive, and runtime provenance; complete
+  `LoadedModuleInfo` including `on_load`; raw BEAM identity; every admitted or
+  typed-rejected source entry; generated roles, final sizes, materials,
+  contexts, and relocations; canonical IR external-call sites; and per-module
+  and total coverage and fallback ceilings. `content_sha256` hashes the compact
+  canonical packet with that field set to JSON `null`. This is an offline
+  maintainer diagnostic. It does not load, register, or publish native code,
+  and it states that runtime hook, catalog, and dispatch attribution is absent.
 - `capture-native-code`: load one exact raw `.beam`, take only the
   `RuntimeIdentity` from a strict reference artifact manifest, and construct a
   fresh static key with the current compiler and target policy. The first
@@ -282,6 +301,10 @@ Reporting + lifecycle:
   missing or multiply observed records, and any mismatch in either the shared
   definition contract or the exact static-rejection/live-definition route
   before it persists either side of the pair.
+- `boot-aot-inventory` refuses a transcript whose successful load boundaries
+  differ or repeat, runtime archives that drift from the reference identity,
+  and every missing, ambiguous, or name-drifted published BEAM entry. Its
+  compact JSON is deterministic and self-hashed.
 - The load-bearing pure logic (layer-map coverage, upward-violation
   detection, `bif-gap-sweep` caller-union and known-BIF aggregation,
   the wants_process dual-spelling scan, fixture provenance triggers,
@@ -308,6 +331,14 @@ Reporting + lifecycle:
   `counters:add/3` CallExt site produces an exact static admission rejection,
   a finalized live body containing dispatch-slot `call_indirect`, and a typed
   deopt exit for interpreter-trampoline replay.
+- **Real offline boot closure.** Temporary runtime and application ZIPs carry
+  committed `rec_mutual.beam` and `on_load_ok.beam` fixtures. A synthetic
+  transcript uses the real code-loader JSON event shapes, and a real emitted
+  manifest supplies the runtime identity. Tests require repeated packet
+  equality, verify the self-hash, retain the `on_load` callback and external
+  IR edges, and fail closed for duplicate publication, a missing module,
+  ambiguous archive entries, runtime archive drift, and BEAM module-name
+  drift.
 - **No differential oracle for xtask itself.** Per ADR 0008's
   "Optional" category, xtask has no independently-BEAM-observable
   behaviour; the oracle discipline applies to the crates it generates
@@ -342,6 +373,8 @@ never part of any shipped crate's compiled output.
 - `erly-beam-format`: parse OTP `.beam` ImpT/ExpT chunks in
   `bif-gap-sweep`.
 - `sha2` / `digest`: source-file hashing for fixture provenance.
+- `zip`: inspect ordered runtime and application archives for exact published
+  BEAM entries in the offline boot AOT inventory.
 - `toml`: read/write `.provenance.toml`.
 - `tempfile`: scratch dirs for the mismatched-module compile path
   and provenance tests.

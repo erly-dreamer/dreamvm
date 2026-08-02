@@ -4,6 +4,61 @@ This runbook measures which startup, loading, and compilation costs repeat
 when several DREAM VMs live in one process. It covers an internal generated
 AOT boundary. It does not make AOT a supported user workflow.
 
+## Offline boot-closure inventory
+
+Before extending the live measurement to a full boot closure, the maintainer
+inventory command can project exactly what the current static compiler admits
+from one observed successful boot population:
+
+```console
+cargo xtask boot-aot-inventory \
+  --transcript <dream-json-load-transcript> \
+  --runtime-manifest <reference-artifact.manifest> \
+  --runtime-archive otp=<runtime.zip> \
+  --application-archive app=<application.zip> \
+  --output <on-disk-path>/boot-aot-inventory.json
+```
+
+Repeat `--runtime-archive NAME=PATH` and
+`--application-archive NAME=PATH` in loader order. That order is retained as
+provenance, but does not silently choose an overlay winner. Each published
+module must occur in exactly one supplied `<app>/ebin/<module>.beam` archive
+entry. A missing entry or duplicate across any archive is an error. The
+runtime archive name-to-digest map must exactly equal the `RuntimeIdentity`
+carried by the canonical reference manifest. Application archive identities
+are recorded independently because they are not a `RuntimeIdentity` field.
+
+The transcript must be JSON-lines tracing from one initial successful DREAM
+load population. Each module appears exactly once at the `module resolved`,
+`module prepared`, and `module generation published` boundaries, all three
+populations match, and publication is `loaded`. The archive entry's size and
+parsed module atom must match that observation. The inventory re-parses and
+lowers those exact bytes with the real linked BIF table and invokes the
+compiler's value-only `project_static_module_aot` seam.
+
+The resulting schema-v1 packet records:
+
+- transcript, reference-manifest, ordered archive, and runtime identities;
+- `LoadedModuleInfo`, including the exact MD5 and optional `on_load` MFA;
+- raw BEAM SHA-256 and every source function's admitted identity or typed
+  rejection phase, reason, detail, source, and local dependency label;
+- every generated definition's role, final object code size, material count,
+  material byte size and identity, local contexts, and relocations;
+- canonical external-call edges and exact instruction offsets from lowered IR;
+  and
+- per-module and population coverage ceilings, bytecode-fallback ceilings,
+  generated code bytes, material bytes, and relocation counts.
+
+`content_sha256` is the SHA-256 of compact canonical JSON with that field set
+to JSON `null`. Repeating the command over identical inputs must reproduce the
+same packet and hash.
+
+This packet is deliberately offline. It neither loads nor publishes an AOT
+artifact, and it supplies no runtime hook, catalog, or dispatch attribution.
+Those observations require a later live measurement joined by exact module
+and artifact identities. Do not infer that an admitted definition ran merely
+because it appears in this inventory.
+
 The harness assembles a production ejected project containing the committed
 `rec_mutual.beam`, then replaces only the ejected main with a measurement
 subject. It builds that subject twice:

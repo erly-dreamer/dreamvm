@@ -12,6 +12,9 @@
 //!   native SDK lints).
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
+//! - `boot-aot-inventory` -- turn one exact successful JSON load transcript,
+//!   one reference runtime manifest, and ordered runtime/application archives
+//!   into a deterministic self-hashed offline AOT coverage packet.
 //! - `capture-native-code` -- compile one exact raw-BEAM entry through matched
 //!   static and live Cranelift producers and persist their strict diagnostics.
 //! - `inspect-native-code` -- render one exact native diagnostic definition
@@ -219,6 +222,7 @@ use std::time::Instant;
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
 mod bif_gap_sweep;
+mod boot_aot_inventory;
 mod capture_native_code;
 mod check_bif_duplicates;
 mod check_compat_matrix;
@@ -242,6 +246,10 @@ fn main() {
             exit_on_err(preflight::check_release_prerequisites())
         }
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
+        Some("boot-aot-inventory") => {
+            let remaining = args.collect::<Vec<_>>();
+            exit_on_err(boot_aot_inventory::cmd_boot_aot_inventory(&remaining))
+        }
         Some("capture-native-code") => {
             let remaining = args.collect::<Vec<_>>();
             exit_on_err(capture_native_code::cmd_capture_native_code(&remaining))
@@ -355,6 +363,7 @@ fn usage() {
         "  check-preflight-prerequisites verify pinned tools, offline Hex fixtures, nextest, and PTY support"
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
+    eprintln!("  boot-aot-inventory project one exact boot module population offline");
     eprintln!("  capture-native-code capture matched static and live native diagnostics");
     eprintln!("  inspect-native-code inspect one exact native diagnostic definition");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
