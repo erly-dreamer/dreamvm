@@ -114,6 +114,68 @@ impl DistConnection {
         self.state.write_buf_len()
     }
 
+    /// The net tick time currently in force for this connection.
+    ///
+    /// Starts at `ConnectOptions::tick.net_ticktime` and tracks every accepted
+    /// [`Self::set_net_ticktime`] call. This is the value OTP's
+    /// `net_kernel:get_net_ticktime/0` reports (in seconds).
+    pub fn net_ticktime(&self) -> Duration {
+        self.state.net_ticktime()
+    }
+
+    /// The interval at which keepalive ticks are sent:
+    /// `net_ticktime / tick_intensity`.
+    pub fn tick_interval(&self) -> Duration {
+        self.state.tick_interval()
+    }
+
+    /// Change the net tick time on this live connection.
+    ///
+    /// `tick_intensity` is preserved and the tick interval is re-derived from
+    /// it, exactly as OTP's `net_kernel:set_net_ticktime/2` does. The change
+    /// takes effect on the next [`DistConnection::poll`] iteration: the tick
+    /// decision, the `select(2)` slice, and the dead-peer deadline all read
+    /// the new value. Because the method takes `&mut self` it can only be
+    /// called between polls, so no poll in flight can observe a half-applied
+    /// change; a poll already parked in `select(2)` does not return early, so
+    /// the new cadence begins from the next call. A caller that needs a
+    /// shortened cadence to take hold sooner than the current poll timeout can
+    /// interrupt the parked poll through the adapter's `waker()`.
+    ///
+    /// The outstanding not-responding deadline is *rescaled*, not recomputed:
+    /// the fraction already consumed carries across the change, so shortening
+    /// the ticktime on a connection that has been quiet for a while can never
+    /// declare it dead on the spot. That mirrors OTP, whose dead-peer
+    /// detection counts consecutive missed ticks in the connection process and
+    /// never resets that count on a ticktime change. See
+    /// [`BlockingDistState::set_net_ticktime`] for the full derivation.
+    ///
+    /// This is the primitive OTP's `set_net_ticktime/2` transition protocol is
+    /// built on, not the protocol itself: rounding the requested ticktime up
+    /// to a multiple of the intensity, running an aux ticker at the faster of
+    /// the two intervals for the transition period, deferring a *shortening*
+    /// to the end of that period, and reporting `{ongoing_change_to, T}`
+    /// meanwhile all belong to the caller driving a fleet of connections.
+    /// [`DistConnection::health_check`] is the aux-tick primitive for that
+    /// caller: it puts a probe on the wire on demand.
+    ///
+    /// [`BlockingDistState::set_net_ticktime`]: crate::BlockingDistState::set_net_ticktime
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistBlockingError::InvalidTickConfig`] when
+    /// `net_ticktime / tick_intensity` would be under 1 ms, which would make
+    /// every poll iteration tick; this mirrors OTP's own floor
+    /// (`net_kernel.erl` clamps a requested ticktime below the intensity to
+    /// `{I, 1}`: "Max 1 tick per millisecond implies that minimum net tick
+    /// time equals intensity"). The connection is left unchanged in that case.
+    /// A closed connection is *not* an error: the setter touches no transport,
+    /// and the stored value is read only by paths that already return
+    /// `Err(Closed)`.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), DistBlockingError> {
+        self.state.set_net_ticktime(net_ticktime)
+    }
+
     /// Drain and return all queued lifecycle events.
     ///
     /// The internal queue is bounded at 4096 entries; the oldest entry is
@@ -200,7 +262,8 @@ impl DistConnection {
     ///
     /// In one call:
     /// 1. Returns any buffered events immediately.
-    /// 2. Checks the dead-peer deadline (`now - last_read_at > net_ticktime`).
+    /// 2. Checks the dead-peer deadline (`net_ticktime` after the last inbound
+    ///    read, rescaled by any live `set_net_ticktime` change).
     /// 3. Flushes the write buffer opportunistically.
     /// 4. Sends a tick frame if the tick interval has elapsed.
     /// 5. Reads available bytes from the socket.

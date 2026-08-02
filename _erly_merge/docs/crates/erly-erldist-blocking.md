@@ -101,6 +101,16 @@ impl DistConnection {
     /// Current pending-write buffer occupancy. Pairs with the
     /// backpressure lifecycle events for proactive flow control.
     pub fn pending_write_bytes(&self) -> usize;
+    /// The net tick time / tick interval currently in force. The
+    /// getters track live changes; `net_ticktime` is what OTP's
+    /// `net_kernel:get_net_ticktime/0` reports (in seconds).
+    pub fn net_ticktime(&self) -> Duration;
+    pub fn tick_interval(&self) -> Duration;
+    /// Change the net tick time on a live connection, preserving
+    /// `tick_intensity`. Err(InvalidTickConfig) when the derived
+    /// interval would fall under 1 ms. See *Live net-ticktime
+    /// changes* below.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), DistBlockingError>;
     /// Round-trip probe. Encodes an `erlang:node()` RPC via the
     /// canonical rex path and waits for the reply. Returns the
     /// observed RTT on success.
@@ -163,8 +173,12 @@ into a transport-agnostic driver that both this crate and
   `send` / `poll` / `health_check` / `send_blocking` / `close`
   call into the driver functions. Field access is gated behind
   `pub fn` accessors (`peer_info`, `negotiated_flags`,
-  `write_buf_len`, `drain_lifecycle_events`, `stats`); cross-
-  crate field reads are not permitted.
+  `write_buf_len`, `drain_lifecycle_events`, `stats`,
+  `net_ticktime`, `tick_interval`, `set_net_ticktime`); cross-
+  crate field reads are not permitted. `set_net_ticktime` lives
+  here rather than only on `DistConnection` so the TLS sibling
+  gets the same live-ticktime primitive without duplicating the
+  deadline arithmetic.
 - `pub enum DriverError` -- the error type the driver functions
   return. Implements `Display` + `std::error::Error`. Per-
   adapter error types (`DistBlockingError`,
@@ -713,6 +727,59 @@ deterministically testable without sleeping on real wall-clock
 time. The adapter does not retain any wall-clock dependency in
 its hot path beyond `clock_source.as_ref().map(|c|
 c.now()).unwrap_or_else(Instant::now)`.
+
+### Live net-ticktime changes
+
+`TickConfig::net_ticktime` is the *initial* value, not a frozen
+one. `DistConnection::set_net_ticktime` (and
+`BlockingDistState::set_net_ticktime` underneath it) changes it on
+an established connection; the next `poll` iteration reads the new
+value for its tick decision, its `select(2)` slice, and its
+dead-peer deadline. `tick_intensity` is preserved, exactly as
+OTP's `net_kernel:set_net_ticktime/2` does ("We need to preserve
+tick intensity and net tick time needs to be a multiple of tick
+intensity...").
+
+The change is refused with `InvalidTickConfig` when the derived
+interval would fall under 1 ms. That is OTP's own floor seen from
+the other side: `net_kernel` clamps a requested ticktime below the
+intensity to `{I, 1}` -- "Max 1 tick per millisecond implies that
+minimum net tick time equals intensity". Erly refuses instead of
+clamping so a caller implementing `set_net_ticktime/2` learns its
+request was not honoured.
+
+**The not-responding deadline is rescaled, not recomputed.** OTP's
+dead-peer detection is count-based: `dist_util:send_tick/2` keeps a
+`#tick{tick, ticked}` pair and returns `{error, not_responding}`
+only after `tick_intensity` consecutive tick events with no advance
+in the OS-level read counter. A ticktime change never touches that
+count -- `net_kernel` messages only the *ticker* process and never
+notifies the connection owner -- so a peer that has missed `k` of
+`intensity` ticks still gets `intensity - k` more tick periods, at
+the new period, before it dies. This crate's deadline is the
+continuous analogue of that count, so the faithful translation of
+"the count survives the change" is "the fraction of the deadline
+already consumed survives the change": the remaining time scales by
+`new / old`. Recomputing the deadline as `last_read_at +
+net_ticktime` would declare a healthy connection dead the instant a
+caller shortened the ticktime past its current silence -- something
+OTP cannot do.
+
+That is why `BlockingDistState` carries `not_responding_at`
+alongside `last_read_at`. The latter is an observation (when bytes
+last arrived); the former is the decision deadline, a function of
+both that observation and the ticktime history. They coincide
+except after a live ticktime change.
+
+What is *not* here is OTP's transition protocol. Rounding the
+requested ticktime up to a multiple of the intensity, running an
+aux ticker at the faster of the two intervals for the transition
+period so the peer never sees a gap longer than the old one,
+deferring a *shortening* to the end of that period, and answering
+`{ongoing_change_to, T}` meanwhile are all fleet-level concerns and
+belong to the caller driving many connections. This crate supplies
+the two primitives that protocol needs: the setter, and
+`health_check` as the on-demand tick.
 
 ### Lifecycle event stream
 
@@ -1301,6 +1368,13 @@ deferred for concrete engineering reasons.
   cross-adapter test (this scope doc declares the
   per-crate test; the cross-adapter integration is its
   own deliverable).
+- **Deterministic tick timing via the injected
+  `ClockSource`.** Every tick-cadence and dead-peer assertion
+  drives a `FakeClock` rather than sleeping, so the live
+  net-ticktime tests (`set_net_ticktime_moves_the_poll_loop_onto_
+  the_new_cadence`, `shortening_the_ticktime_rescales_the_
+  deadline_instead_of_killing_the_peer`) assert exact deadline
+  instants and exact tick counts with no wall-clock race.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out), adapters do not commit oracle TOMLs -- the
   wire-format oracle lives in `erly-erldist`. The

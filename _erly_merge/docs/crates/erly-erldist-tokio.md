@@ -164,6 +164,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DistConnection<S> {
     // `erly_erldist::EnqueueError::BufferFull` (which hands the message
     // back) and every other error to `EnqueueError::Fatal`.
 
+    /// The net tick time / tick interval currently in force. The getters
+    /// track live changes; `net_ticktime` is what OTP's
+    /// `net_kernel:get_net_ticktime/0` reports (in seconds).
+    pub fn net_ticktime(&self) -> Duration;
+    pub fn tick_interval(&self) -> Duration;
+    /// Change the net tick time on a live connection, preserving
+    /// `tick_intensity`. Err(InvalidConfig) when the derived interval would
+    /// fall under 1 ms. See *Live net-ticktime changes* below.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), DistTokioError>;
+
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> DistConnectionStats;
     // Err(WriteBufferFull) when queued >= max_pending_writes_bytes.
@@ -367,6 +377,68 @@ so the type is defined locally rather than re-exported.
   into a poll error that discards inbound events.
 - `stats` for per-connection counters (bytes in/out, ticks,
   rpcs, backpressure waterline).
+- `set_net_ticktime` for changing the keepalive cadence on a live
+  connection, with `net_ticktime` / `tick_interval` getters. See
+  *Live net-ticktime changes* below.
+
+### Live net-ticktime changes
+
+`ConnectOptions::net_ticktime` / `AcceptOptions::net_ticktime` are
+the *initial* value, not a frozen one.
+`DistConnection::set_net_ticktime` changes it on an established
+connection; the next `poll` / `poll_with_timeout` reads the new
+value for its tick decision and its read window.
+`tick_intensity` is preserved, exactly as OTP's
+`net_kernel:set_net_ticktime/2` does ("We need to preserve tick
+intensity and net tick time needs to be a multiple of tick
+intensity...").
+
+The change is refused with `InvalidConfig` when the derived
+interval would fall under 1 ms -- the same predicate
+`ConnectOptions` validation applies at connect time, and OTP's own
+floor seen from the other side (`net_kernel` clamps a requested
+ticktime below the intensity to `{I, 1}`: "Max 1 tick per
+millisecond implies that minimum net tick time equals intensity").
+Erly refuses instead of clamping so a caller implementing
+`set_net_ticktime/2` learns its request was not honoured.
+
+**The not-responding deadline is rescaled, not recomputed.** OTP's
+dead-peer detection is count-based: `dist_util:send_tick/2` keeps a
+`#tick{tick, ticked}` pair and returns `{error, not_responding}`
+only after `tick_intensity` consecutive tick events with no advance
+in the OS-level read counter. A ticktime change never touches that
+count -- `net_kernel` messages only the *ticker* process and never
+notifies the connection owner -- so a peer that has missed `k` of
+`intensity` ticks still gets `intensity - k` more tick periods, at
+the new period, before it dies. `AsyncDistState`'s deadline is the
+continuous analogue of that count, so the faithful translation of
+"the count survives the change" is "the fraction of the deadline
+already consumed survives the change": the remaining time scales by
+`new / old`. Recomputing the deadline as `last_read_at +
+net_ticktime` would declare a healthy connection dead the instant a
+caller shortened the ticktime past its current silence -- something
+OTP cannot do.
+
+That is why `AsyncDistState` carries `not_responding_at` alongside
+`last_read_at`. The latter is an observation (when bytes last
+arrived); the former is the decision deadline, a function of both
+that observation and the ticktime history. They coincide except
+after a live ticktime change.
+
+What is *not* here is OTP's transition protocol. Rounding the
+requested ticktime up to a multiple of the intensity, running an
+aux ticker at the faster of the two intervals for the transition
+period so the peer never sees a gap longer than the old one,
+deferring a *shortening* to the end of that period, and answering
+`{ongoing_change_to, T}` meanwhile are all fleet-level concerns and
+belong to the caller driving many connections. This crate supplies
+the two primitives that protocol needs: the setter, and
+`health_check` as the on-demand tick.
+
+Because the setter takes `&mut self` it can only run between
+polls, so no poll in flight observes a half-applied change; a poll
+already parked in its read window does not return early, so a
+shortened cadence begins from the next call.
 
 ### What's in v0.1 (additions, unreleased): pluggable transport (dreamvm ADR 0035)
 
@@ -548,6 +620,12 @@ the dist handshake provides.
 - OtpFixture integration tests with the `mise.toml`-pinned
   toolchain.
 - Cancellation-safety tests at each `.await` point.
+- Tick-cadence and dead-peer-deadline behaviour is asserted
+  against the decision functions (`should_send_tick`,
+  `is_peer_not_responding`) rather than observed timing, so the
+  live net-ticktime tests carry no wall-clock race. The blocking
+  sibling asserts the same behaviour end-to-end through its poll
+  loop with an injected clock.
 
 Note: framing round-trip property tests live at the `erly-erldist`
 sans-io layer (which already carries them). This crate wraps the

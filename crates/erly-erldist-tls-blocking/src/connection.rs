@@ -472,7 +472,8 @@ impl TlsDistConnection {
     ///
     /// In one call:
     /// 1. Returns any buffered events immediately.
-    /// 2. Checks the dead-peer deadline (`now - last_read_at > net_ticktime`).
+    /// 2. Checks the dead-peer deadline (`net_ticktime` after the last inbound
+    ///    read, rescaled by any live `set_net_ticktime` change).
     /// 3. Flushes the write buffer opportunistically.
     /// 4. Sends a tick frame if the tick interval has elapsed.
     /// 5. Reads available bytes from the TLS stream.

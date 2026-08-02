@@ -153,6 +153,33 @@ impl From<DriverError> for DistBlockingError {
     }
 }
 
+/// Scale `remaining` from an `old` net tick time onto a `new` one, preserving
+/// the fraction of the deadline already consumed.
+///
+/// The continuous analogue of OTP carrying its `#tick{}` missed-tick count
+/// across a ticktime change; see [`BlockingDistState::set_net_ticktime`] for
+/// the derivation. The tokio sibling carries the same six lines in
+/// `erly_erldist_tokio::transport`; they are peers, neither depends on the
+/// other, and neither crate's public surface is the right home for tick
+/// arithmetic the TLS adapters will eventually want too.
+///
+/// `old` is never zero: `TickConfig::default` is 60 s and every accepted
+/// change keeps `net_ticktime / tick_intensity >= 1ms` with
+/// `tick_intensity >= 4`. `remaining <= old` by construction (the deadline is
+/// only ever set to `now + net_ticktime` and then counts down), so the result
+/// never exceeds `new` -- which the `min` both enforces and, on the u128
+/// overflow arm, saturates to.
+fn rescale(remaining: Duration, old: Duration, new: Duration) -> Duration {
+    debug_assert!(!old.is_zero(), "net_ticktime is validated non-zero");
+    let scaled = remaining
+        .as_nanos()
+        .checked_mul(new.as_nanos())
+        .map(|product| product / old.as_nanos())
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .map_or(new, Duration::from_nanos);
+    scaled.min(new)
+}
+
 // ---------------------------------------------------------------------------
 // BlockingDistState
 // ---------------------------------------------------------------------------
@@ -184,6 +211,16 @@ pub struct BlockingDistState {
     pub(crate) last_write_at: Instant,
     /// Bumped after any successful inbound read (any non-zero bytes received).
     pub(crate) last_read_at: Instant,
+    /// Instant at which a silent peer is declared not responding.
+    ///
+    /// Distinct from [`Self::last_read_at`], which is an *observation* (when
+    /// bytes last arrived). This is the *decision deadline*, a function of
+    /// both that observation and the ticktime history: an inbound read re-arms
+    /// it to `now + net_ticktime`, and [`Self::set_net_ticktime`] rescales
+    /// whatever is left of it rather than recomputing it from `last_read_at`.
+    /// The two coincide except after a live ticktime change; see
+    /// `set_net_ticktime` for why they must.
+    pub(crate) not_responding_at: Instant,
     /// `bytes_received` snapshot taken when the most recent tick was sent.
     ///
     /// Used to detect "nothing read since last tick" for hidden-peer tick
@@ -247,6 +284,7 @@ impl BlockingDistState {
             negotiated_flags,
             read_buf: vec![0u8; 4096],
             write_buf: BytesMut::new(),
+            not_responding_at: now + tick.net_ticktime,
             tick,
             last_write_at: now,
             last_read_at: now,
@@ -287,6 +325,87 @@ impl BlockingDistState {
             .min(tick_interval)
             .min(until_tick)
             .max(std::time::Duration::from_millis(1))
+    }
+
+    /// The net tick time currently in force for this connection.
+    ///
+    /// Starts at the `TickConfig::net_ticktime` the connection was built with
+    /// and tracks every accepted [`Self::set_net_ticktime`] call. This is the
+    /// value OTP's `net_kernel:get_net_ticktime/0` reports (in seconds).
+    pub fn net_ticktime(&self) -> Duration {
+        self.tick.net_ticktime
+    }
+
+    /// The interval at which keepalive ticks are sent:
+    /// `net_ticktime / tick_intensity`.
+    pub fn tick_interval(&self) -> Duration {
+        self.tick.tick_interval()
+    }
+
+    /// Change the net tick time on a live connection.
+    ///
+    /// Sets `net_ticktime`, re-derives the tick interval from the unchanged
+    /// `tick_intensity`, and rescales the outstanding not-responding deadline.
+    /// The next [`poll`] iteration reads the new interval for its tick
+    /// decision, its `select(2)` slice, and its dead-peer deadline.
+    ///
+    /// `tick_intensity` is preserved, exactly as OTP's
+    /// `net_kernel:set_net_ticktime/2` does ("We need to preserve tick
+    /// intensity and net tick time needs to be a multiple of tick
+    /// intensity...", `net_kernel.erl` `handle_call({new_ticktime,T,TP},
+    /// ...)`).
+    ///
+    /// ## Why the deadline is rescaled rather than recomputed
+    ///
+    /// OTP's dead-peer detection is *count*-based, not wall-clock based.
+    /// `dist_util:send_tick/2` keeps a `#tick{tick, ticked}` pair and returns
+    /// `{error, not_responding}` only when `tick_intensity` consecutive tick
+    /// events have fired with no advance in the OS-level read counter. A
+    /// ticktime change never touches that count: `net_kernel` messages the
+    /// *ticker* process with a new interval and never notifies the connection
+    /// owner at all. A peer that has missed `k` of `intensity` ticks therefore
+    /// still gets `intensity - k` more tick periods -- at the new, possibly
+    /// much shorter, period -- before it dies.
+    ///
+    /// This deadline is the continuous analogue of that count, so the faithful
+    /// translation of "the count survives the change" is "the *fraction* of
+    /// the deadline already consumed survives the change": the remaining time
+    /// scales by `new / old`. Recomputing it as `last_read_at + net_ticktime`
+    /// would declare a healthy connection dead the instant a caller shortened
+    /// the ticktime past its current silence, which OTP cannot do.
+    ///
+    /// OTP's round-up of the requested ticktime to a multiple of the intensity
+    /// is deliberately not applied here: OTP needs it because `NT div I` must
+    /// be exact in integer milliseconds and its deadline is `I` ticks of `NT
+    /// div I`, whereas this driver stores the requested `net_ticktime` and
+    /// compares against it directly. A caller implementing OTP's
+    /// `set_net_ticktime/2` transition protocol (the `#tick_change{}` state
+    /// machine, the aux ticker, `{ongoing_change_to, T}`) rounds before
+    /// calling here, and drives aux ticks with [`health_check`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistBlockingError::InvalidTickConfig`] when
+    /// `net_ticktime / tick_intensity` would be under 1 ms, which would make
+    /// every poll iteration tick. It mirrors OTP's own floor (`net_kernel.erl`
+    /// clamps a requested ticktime below the intensity to `{I, 1}`: "Max 1
+    /// tick per millisecond implies that minimum net tick time equals
+    /// intensity"). Erly refuses rather than clamps so the caller learns its
+    /// request was not honoured. State is left completely unchanged when this
+    /// fires.
+    pub fn set_net_ticktime(&mut self, net_ticktime: Duration) -> Result<(), DistBlockingError> {
+        if net_ticktime / self.tick.tick_intensity < Duration::from_millis(1) {
+            return Err(DistBlockingError::InvalidTickConfig {
+                reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                         increase net_ticktime or decrease tick_intensity",
+            });
+        }
+
+        let now = self.tick.clock_now();
+        let remaining = self.not_responding_at.saturating_duration_since(now);
+        self.not_responding_at = now + rescale(remaining, self.tick.net_ticktime, net_ticktime);
+        self.tick.net_ticktime = net_ticktime;
+        Ok(())
     }
 
     /// The validated identity of the remote peer.
@@ -549,7 +668,8 @@ fn try_flush_write_buf<T: BlockingTransport>(
 ///
 /// In one call:
 /// 1. Returns any buffered events immediately.
-/// 2. Checks the dead-peer deadline (`now - last_read_at > net_ticktime`).
+/// 2. Checks the dead-peer deadline (`net_ticktime` after the last inbound
+///    read, rescaled by any live `set_net_ticktime` change).
 /// 3. Flushes the write buffer opportunistically.
 /// 4. Sends a tick frame if the tick interval has elapsed.
 /// 5. Waits for the socket or the wakeup pipe via `select(2)`.
@@ -583,7 +703,7 @@ pub fn poll<T: BlockingTransport>(
 
         // Step 2: dead-peer detection.
         let now = state.tick.clock_now();
-        if now > state.last_read_at + state.tick.net_ticktime {
+        if now > state.not_responding_at {
             // Emit PeerNotResponding BEFORE Closed so the lifecycle stream
             // distinguishes "peer went silent" from a clean TCP close.
             // The scope doc states "PeerNotResponding fires alongside the error";
@@ -717,8 +837,7 @@ pub fn poll<T: BlockingTransport>(
             return Ok(Vec::new());
         }
 
-        let dead_deadline = state.last_read_at + state.tick.net_ticktime;
-        let until_dead = dead_deadline.saturating_duration_since(now3);
+        let until_dead = state.not_responding_at.saturating_duration_since(now3);
 
         // select slice: cap at next meaningful deadline (tick / dead-peer /
         // outer caller timeout / poll_interval). `poll_select_slice` handles
@@ -840,6 +959,7 @@ pub fn poll<T: BlockingTransport>(
         let clock_now = state.tick.clock_now();
         state.bytes_received += n as u64;
         state.last_read_at = clock_now;
+        state.not_responding_at = clock_now + state.tick.net_ticktime;
 
         let events = state
             .connection
@@ -2646,6 +2766,189 @@ mod tests {
              PeerNotResponding at {}, Closed at {}",
             peer_not_responding_pos.unwrap(),
             closed_pos.unwrap()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Live net-ticktime changes (`BlockingDistState::set_net_ticktime`)
+    // -----------------------------------------------------------------------
+
+    /// A ticktime change is honoured by the very next poll iteration: a gap
+    /// that was inside the old tick interval produces a tick once the interval
+    /// shortens.
+    ///
+    /// The interval used to be stamped at connect time and immutable for the
+    /// life of the connection, so OTP's `net_kernel:set_net_ticktime/2` could
+    /// not be implemented on top of it at all. The injected [`FakeClock`]
+    /// carries all the timing, so nothing here races a wall clock: the same
+    /// 20 ms of (fake) silence is asserted twice, once per interval.
+    ///
+    /// Fail-when-reverted: leave `TickConfig::net_ticktime` untouched in
+    /// `set_net_ticktime` and the second poll sends no tick.
+    #[test]
+    fn set_net_ticktime_moves_the_poll_loop_onto_the_new_cadence() {
+        use std::os::unix::io::AsFd;
+
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default().set(DFlag::Published);
+        let mut state = make_state(flags, clock, t0);
+        assert_eq!(
+            state.tick_interval(),
+            Duration::from_millis(50),
+            "precondition: 200 ms / intensity 4"
+        );
+
+        // 20 ms of silence: inside the 50 ms interval, past a 15 ms one.
+        FakeClock::advance(&shared, Duration::from_millis(20));
+
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("a quiet peer inside its deadline is not an error");
+        assert_eq!(
+            state.ticks_sent, 0,
+            "20 ms is not yet a tick at the 50 ms interval"
+        );
+
+        state
+            .set_net_ticktime(Duration::from_millis(60))
+            .expect("60 ms / 4 = a 15 ms interval, over the 1 ms floor");
+        assert_eq!(state.tick_interval(), Duration::from_millis(15));
+        assert_eq!(state.net_ticktime(), Duration::from_millis(60));
+
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("still inside the rescaled deadline");
+        assert_eq!(
+            state.ticks_sent, 1,
+            "the same 20 ms gap must be an overdue tick once the interval is 15 ms: the poll \
+             loop's tick decision has to read the NEW cadence, not the one stamped at connect"
+        );
+        assert_eq!(
+            &*transport.written.borrow(),
+            &[0u8, 0, 0, 0],
+            "the tick that reached the wire must be the 4-zero-byte tick frame"
+        );
+    }
+
+    /// Shortening the ticktime rescales the outstanding not-responding
+    /// deadline instead of recomputing it, so a healthy-but-quiet connection
+    /// is never declared dead on the spot.
+    ///
+    /// OTP counts consecutive missed ticks in the connection process
+    /// (`dist_util:send_tick/2`'s `#tick{tick, ticked}`) and a ticktime change
+    /// never touches that count -- `net_kernel` messages only the ticker
+    /// process. A peer that has missed half its ticks still gets the other
+    /// half, at the new period. Preserving the consumed *fraction* is the
+    /// continuous analogue of that.
+    ///
+    /// Fail-when-reverted: recompute the deadline as
+    /// `last_read_at + net_ticktime` and the first poll returns a
+    /// `NetTickTimeout` close instead of nothing -- at the fake clock's 100 ms
+    /// mark, `last_read_at + 80 ms` is already 20 ms in the past.
+    #[test]
+    fn shortening_the_ticktime_rescales_the_deadline_instead_of_killing_the_peer() {
+        use std::os::unix::io::AsFd;
+
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default().set(DFlag::Published);
+        let mut state = make_state(flags, clock, t0);
+
+        // Half of the 200 ms deadline consumed.
+        FakeClock::advance(&shared, Duration::from_millis(100));
+
+        state
+            .set_net_ticktime(Duration::from_millis(80))
+            .expect("80 ms / 4 = a 20 ms interval");
+        assert_eq!(
+            state.not_responding_at,
+            t0 + Duration::from_millis(140),
+            "half the 200 ms deadline was consumed, so half of the new 80 ms ticktime -- \
+             40 ms -- must remain from the clock's 100 ms mark"
+        );
+
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("a live connection must not error");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, erly_erldist::DistEvent::Closed { .. })),
+            "the rescaled deadline has 40 ms left; shortening the ticktime must not declare a \
+             healthy connection dead, which OTP's tick counter cannot do either; got {events:?}"
+        );
+
+        // Past the rescaled deadline it does fire, on the new schedule.
+        FakeClock::advance(&shared, Duration::from_millis(41));
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("first fire returns Ok with a Closed event");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                erly_erldist::DistEvent::Closed {
+                    reason: erly_erldist::NodeDownReason::NetTickTimeout
+                }
+            )),
+            "past the rescaled deadline the peer must be declared not responding; got {events:?}"
+        );
+    }
+
+    /// A ticktime that would drive the interval under 1 ms is refused and
+    /// leaves every field untouched.
+    ///
+    /// OTP applies the same floor from the other direction: a requested
+    /// ticktime below the intensity is clamped to `{I, 1}` -- "Max 1 tick per
+    /// millisecond implies that minimum net tick time equals intensity"
+    /// (`net_kernel.erl`, `handle_call({new_ticktime,T,TP}, ...)`). Erly
+    /// refuses rather than clamps so the caller implementing
+    /// `set_net_ticktime/2` learns its request was not honoured.
+    #[test]
+    fn set_net_ticktime_rejects_a_sub_millisecond_interval_and_changes_nothing() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let mut state = make_state(DFlags::default().set(DFlag::Published), clock, t0);
+        let ticktime = state.net_ticktime();
+        let interval = state.tick_interval();
+        let deadline = state.not_responding_at;
+
+        let err = state
+            .set_net_ticktime(Duration::from_millis(3))
+            .expect_err("3 ms over intensity 4 is 750 us per tick");
+        assert!(
+            matches!(err, crate::DistBlockingError::InvalidTickConfig { .. }),
+            "expected InvalidTickConfig, got {err:?}"
+        );
+        assert_eq!(state.net_ticktime(), ticktime, "ticktime must be untouched");
+        assert_eq!(
+            state.tick_interval(),
+            interval,
+            "interval must be untouched"
+        );
+        assert_eq!(
+            state.not_responding_at, deadline,
+            "the deadline must not be rescaled by a refused change"
         );
     }
 

@@ -125,6 +125,75 @@ where
         self.state.write_buf_len()
     }
 
+    /// The net tick time currently in force for this connection.
+    ///
+    /// Starts at `ConnectOptions::net_ticktime` / `AcceptOptions::net_ticktime`
+    /// and tracks every accepted [`Self::set_net_ticktime`] call. This is the
+    /// value OTP's `net_kernel:get_net_ticktime/0` reports (in seconds).
+    pub fn net_ticktime(&self) -> std::time::Duration {
+        self.state.net_ticktime
+    }
+
+    /// The interval at which keepalive ticks are sent:
+    /// `net_ticktime / tick_intensity`.
+    ///
+    /// Also the read window [`AsyncAdapter::poll`] uses and the ceiling
+    /// [`Self::poll_with_timeout`] clamps its argument to.
+    pub fn tick_interval(&self) -> std::time::Duration {
+        self.state.tick_interval
+    }
+
+    /// Change the net tick time on this live connection.
+    ///
+    /// `tick_intensity` is preserved and the tick interval is re-derived from
+    /// it, exactly as OTP's `net_kernel:set_net_ticktime/2` does ("We need to
+    /// preserve tick intensity", `net_kernel.erl`
+    /// `handle_call({new_ticktime,T,TP}, ...)`). The change takes effect on
+    /// the next tick decision: the next [`AsyncAdapter::poll`] /
+    /// [`Self::poll_with_timeout`] call sends a tick if the *new* interval has
+    /// elapsed since the last write, and sizes its read window from the new
+    /// interval. Because the method takes `&mut self` it can only be called
+    /// between polls, so there is no window in which a poll already in flight
+    /// observes a half-applied change; a poll parked in its read window when
+    /// the interval shortens does not return early, so the shortened cadence
+    /// begins from the next call.
+    ///
+    /// The outstanding not-responding deadline is *rescaled*, not recomputed:
+    /// the fraction of it already consumed carries across the change, so
+    /// shortening the ticktime on a connection that has been quiet for a
+    /// while can never declare it dead on the spot. That mirrors OTP, whose
+    /// dead-peer detection counts consecutive missed ticks in the connection
+    /// process and never resets that count on a ticktime change. See
+    /// `AsyncDistState::set_net_ticktime` for the full derivation.
+    ///
+    /// This is the primitive OTP's `set_net_ticktime/2` transition protocol is
+    /// built on, not the protocol itself: rounding the requested ticktime up
+    /// to a multiple of the intensity, running an aux ticker at the faster of
+    /// the two intervals for the transition period, deferring a *shortening*
+    /// to the end of that period, and reporting `{ongoing_change_to, T}`
+    /// meanwhile all belong to the caller driving a fleet of connections.
+    /// [`Self::health_check`] is the aux-tick primitive for that caller: it
+    /// puts a tick on the wire on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistTokioError::InvalidConfig`] when
+    /// `net_ticktime / tick_intensity` would be under 1 ms, which would make
+    /// every poll iteration tick; this is the predicate `ConnectOptions`
+    /// validation applies at connect time, and mirrors OTP's own floor
+    /// (`net_kernel.erl` clamps a requested ticktime below the intensity to
+    /// `{I, 1}`: "Max 1 tick per millisecond implies that minimum net tick
+    /// time equals intensity"). The connection is left unchanged in that case.
+    /// A closed connection is *not* an error: the setter touches no transport,
+    /// and the stored value is read only by paths that already return
+    /// `Err(Closed)`.
+    pub fn set_net_ticktime(
+        &mut self,
+        net_ticktime: std::time::Duration,
+    ) -> Result<(), DistTokioError> {
+        self.state.set_net_ticktime(net_ticktime)
+    }
+
     /// Encode and QUEUE a message for transmission WITHOUT flushing to the socket
     /// (the accumulating-producer seam).
     ///
