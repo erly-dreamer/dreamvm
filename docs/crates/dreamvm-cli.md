@@ -779,6 +779,12 @@ Tests are grouped by the boundary they protect:
   fallback, and certify representative observability authorities remain typed;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions;
+- the live `eldap` differential drives the real OTP client bytecode through a
+  local bind, multi-response search, and asynchronous close under both pinned
+  OTP and DREAM. Its external timeout retains protocol progress and any boot
+  executor scheduler snapshot emitted on failure; this exact session passes
+  without supporting the former unproven claim that any second synchronous
+  network operation wedges the escript path;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,
   application boot, release layouts, and mixed Rust/BEAM executables; and
 - the supervised-counter, Erlang interop, and Gleam interop examples verify
