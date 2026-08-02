@@ -45,6 +45,7 @@ and repetitions:
 python3 scripts/perf-aot-multivm.py \
   --vm-counts 1,2,8,20 \
   --bundle-strategies clone,factory \
+  --process-topologies in-process,separate-sequential,separate-concurrent \
   --wall-repetitions 10 \
   --resource-repetitions 7 \
   --perf-repetitions 7 \
@@ -71,14 +72,37 @@ all of them until the terminal boundary. Every VM explicitly uses one online
 scheduler and therefore owns a dedicated scheduler OS thread and a distinct
 thread-local JIT hook. Calls visit VMs in round-robin order.
 Repeated wall and resource samples rotate execution mode, runtime profile,
-bundle strategy, and VM population order so the interpreter and any one
-population do not permanently occupy the same measurement position.
+bundle strategy, process topology, and VM population order so the interpreter
+and any one population do not permanently occupy the same measurement
+position.
 
 The bundle strategies have exact meanings:
 
 - `clone` constructs one validated `RuntimeBundle`, then clones it for every
   VM;
 - `factory` constructs a fresh application and runtime bundle for every VM.
+
+The separate-process controls start N child processes with one VM and one
+factory-built bundle in each child. There is no cross-process clone case. OS
+sharing of executable and library pages is measured through proportional set
+size instead. Two coordinator modes answer different questions:
+
+- `separate-sequential` starts one child and waits for its ready boundary
+  before starting the next. It then visits one child at a time for each call
+  round. This is the fairness control for the in-process subject's sequential
+  VM startup and round-robin calls.
+- `separate-concurrent` launches every child before waiting for the ready
+  population and broadcasts each call step before collecting replies. It is
+  the operational simultaneous-start result, not a direct wall-time peer for
+  sequential in-process startup.
+
+The coordinator and every child use a versioned JSON-lines protocol. Children
+cannot advance without the matching command. Calls one through seven preserve
+the exact threshold ladder as distinct steps, so the sequential coordinator
+runs child 0 through child N for each round instead of allowing one child to
+run ahead. The population reaches a boundary only after every child has
+acknowledged it. A malformed response, timeout, early exit, or wrong answer
+terminates and reaps the whole child process group.
 
 Every run records these cumulative boundaries:
 
@@ -106,6 +130,11 @@ It is the exact tier-certification lane. It fails unless:
 - dynamic calls remain interpreted through call seven, then insert native
   entries and complete dynamically on call eight; and
 - every VM returns the expected values through the warm call.
+
+For a separate-process row, the same assertions apply independently to every
+child before counters are aggregated. The report retains each child's delta
+from its own ready snapshot and their population sum. A population total
+cannot hide a child that used the wrong execution tier.
 
 The OTP profile is the realistic startup and loading lane. Its counters are
 observational only. Kernel and stdlib boot work can create the scheduler-local
@@ -143,7 +172,22 @@ The perf parser rejects event runtime below 99 percent. Instruction counts
 remain useful physical-work evidence under light host activity. Wall, cycle,
 and memory conclusions require a quiet host and retained raw samples.
 
-This first lane measures in-process VM populations. A simultaneous
-separate-process control needs coordinator handshakes so all child processes
-remain resident at the same boundary; sequential N=1 processes are not an
-equivalent memory-sharing experiment.
+Separate-process memory is sampled while all children remain resident at the
+terminal barrier. Summed child PSS is the population memory authority because
+it apportions shared pages. Summed RSS and summed shared mappings are retained
+as diagnostics and explicitly double-count shared pages. Private pages and
+minor and major fault events are additive. Coordinator PSS, RSS, CPU time, and
+faults are recorded separately and never added to the DREAM population.
+
+Perf starts the coordinator itself as the measured command before it creates
+children. Linux command-mode inheritance therefore covers the coordinator,
+all child processes, and their scheduler threads. The harness never passes
+`--no-inherit` and does not attach after startup, which would miss early work.
+Coordinator work remains in the raw perf result because process creation and
+protocol handling are part of the observed separate-process topology. The
+separate resource record keeps coordinator evidence distinct so its scale is
+visible without presenting noisy subtraction as an authoritative result.
+
+Loader population matching remains an in-process hard gate. Separate-process
+rows retain exact child counter and answer gates, but do not merge independent
+child log files into a synthetic loader population.

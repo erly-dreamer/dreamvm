@@ -16,7 +16,9 @@ import json
 import os
 import pathlib
 import platform
+import resource
 import select
+import signal
 import shutil
 import statistics
 import subprocess
@@ -27,6 +29,7 @@ from typing import Any, Iterator, Mapping, NamedTuple, NoReturn, Sequence
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
 FIXTURE = ROOT / "crates/dreamvm-test-fixtures/fixtures/rec_mutual.beam"
 SUBJECT_MAIN = ROOT / "scripts/fixtures/aot-multivm-probe/main.rs"
 BASELINE_TARGET = "x86_64-unknown-linux-gnu"
@@ -54,6 +57,11 @@ GENERATED_RUNTIME_ENV_VARS = (
 EXECUTIONS = ("interpreter", "aot", "dynamic")
 RUNTIMES = ("minimal", "otp")
 BUNDLES = ("clone", "factory")
+PROCESS_TOPOLOGIES = (
+    "in-process",
+    "separate-sequential",
+    "separate-concurrent",
+)
 PHASES = ("ready", "first-call", "pre-jit", "jit-trigger", "warm-call")
 COUNTER_FIELDS = (
     "static_attempts",
@@ -61,6 +69,24 @@ COUNTER_FIELDS = (
     "dynamic_completions",
     "cache_insertions",
 )
+PROTOCOL_STEPS = (
+    (1, "first_call", 2, True),
+    (2, "pre_jit", 2, False),
+    (3, "pre_jit", 2, False),
+    (4, "pre_jit", 2, False),
+    (5, "pre_jit", 2, False),
+    (6, "pre_jit", 2, False),
+    (7, "pre_jit", 2, True),
+    (8, "jit_trigger", 2, True),
+    (9, "warm_call", 20, True),
+)
+TERMINAL_SEQUENCE = {
+    "ready": 0,
+    "first-call": 1,
+    "pre-jit": 7,
+    "jit-trigger": 8,
+    "warm-call": 9,
+}
 
 
 class Scenario(NamedTuple):
@@ -68,10 +94,14 @@ class Scenario(NamedTuple):
     runtime: str
     bundle: str
     vm_count: int
+    topology: str = "in-process"
 
     @property
     def key(self) -> str:
-        return f"{self.execution}/{self.runtime}/{self.bundle}/vms-{self.vm_count}"
+        return (
+            f"{self.topology}/{self.execution}/{self.runtime}/"
+            f"{self.bundle}/vms-{self.vm_count}"
+        )
 
 
 def fail(message: str) -> NoReturn:
@@ -360,6 +390,8 @@ def subject_command(
     *,
     hold: bool = False,
 ) -> list[str]:
+    if scenario.topology != "in-process":
+        raise ValueError("subject_command only accepts in-process scenarios")
     command = [
         os.fspath(executables[scenario.execution]),
         "--execution",
@@ -378,10 +410,71 @@ def subject_command(
     return command
 
 
+def coordinated_subject_command(
+    executable: pathlib.Path,
+    scenario: Scenario,
+    through: str,
+    child_index: int,
+) -> list[str]:
+    if scenario.topology not in PROCESS_TOPOLOGIES[1:]:
+        raise ValueError("coordinated children require a separate-process topology")
+    if scenario.bundle != "factory":
+        raise ValueError("separate-process children require factory bundles")
+    return [
+        os.fspath(executable),
+        "--execution",
+        scenario.execution,
+        "--runtime",
+        scenario.runtime,
+        "--bundle",
+        "factory",
+        "--vms",
+        "1",
+        "--through",
+        through,
+        "--coordinated",
+        "--child-index",
+        str(child_index),
+    ]
+
+
+def coordinator_command(
+    executable: pathlib.Path,
+    scenario: Scenario,
+    through: str,
+    timeout: float,
+    *,
+    sample_resources: bool = False,
+) -> list[str]:
+    command = [
+        sys.executable,
+        os.fspath(SCRIPT_PATH),
+        "__coordinate",
+        "--executable",
+        os.fspath(executable),
+        "--execution",
+        scenario.execution,
+        "--runtime",
+        scenario.runtime,
+        "--topology",
+        scenario.topology,
+        "--process-count",
+        str(scenario.vm_count),
+        "--through",
+        through,
+        "--timeout",
+        str(timeout),
+    ]
+    if sample_resources:
+        command.append("--sample-resources")
+    return command
+
+
 def validate_subject_payload(payload: Any, scenario: Scenario, through: str) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise ValueError("subject must emit schema version 1")
     expected = {
+        "topology": "in-process",
         "execution": scenario.execution,
         "runtime": scenario.runtime,
         "bundle": scenario.bundle,
@@ -489,6 +582,587 @@ def proc_resources(pid: int) -> dict[str, int]:
     )
 
 
+class CoordinatedChild(NamedTuple):
+    index: int
+    process: subprocess.Popen[str]
+
+
+def validate_child_message(
+    payload: Any,
+    scenario: Scenario,
+    child_index: int,
+    sequence: int,
+    phase: str,
+    boundary: bool,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        raise ValueError("coordinated child must emit schema version 1")
+    expected = {
+        "kind": "boundary" if boundary else "step",
+        "child_index": child_index,
+        "sequence": sequence,
+        "phase": phase,
+        "execution": scenario.execution,
+        "runtime": scenario.runtime,
+        "bundle": "factory",
+        "vm_count": 1,
+    }
+    for field, value in expected.items():
+        if payload.get(field) != value:
+            raise ValueError(
+                f"child {child_index} {field} mismatch: "
+                f"{payload.get(field)!r} != {value!r}"
+            )
+    if not isinstance(payload.get("pid"), int) or payload["pid"] <= 0:
+        raise ValueError(f"child {child_index} reported an invalid pid")
+    if not isinstance(payload.get("elapsed_us"), int) or payload["elapsed_us"] < 0:
+        raise ValueError(f"child {child_index} reported an invalid elapsed time")
+    linked = payload.get("artifacts", {}).get("linked_count")
+    if scenario.execution == "aot" and (not isinstance(linked, int) or linked <= 0):
+        raise ValueError(f"AOT child {child_index} reported an empty linked catalog")
+    if scenario.execution != "aot" and linked != 0:
+        raise ValueError(f"fallback child {child_index} reported retained artifacts")
+    classification = (
+        "exact isolated tier assertion"
+        if scenario.runtime == "minimal"
+        else "observational; OTP boot and background work may contribute"
+    )
+    if payload.get("counter_classification") != classification:
+        raise ValueError(f"child {child_index} counter classification is not honest")
+    snapshot = payload.get("counters")
+    if not isinstance(snapshot, dict) or set(snapshot) != set(COUNTER_FIELDS):
+        raise ValueError(f"child {child_index} counter snapshot is malformed")
+    if any(not isinstance(value, int) or value < 0 for value in snapshot.values()):
+        raise ValueError(f"child {child_index} counter snapshot is negative")
+    if sequence > 0:
+        expected_answer = 6_765 if sequence == 9 else 1
+        if payload.get("answer") != expected_answer:
+            raise ValueError(
+                f"child {child_index} sequence {sequence} returned the wrong answer"
+            )
+    elif payload.get("answer") is not None:
+        raise ValueError(f"child {child_index} ready message has an answer")
+    return payload
+
+
+def decode_child_line(
+    line: str,
+    scenario: Scenario,
+    child_index: int,
+    sequence: int,
+    phase: str,
+    boundary: bool,
+) -> dict[str, Any]:
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"child {child_index} emitted malformed JSON: {error}"
+        ) from error
+    return validate_child_message(
+        payload, scenario, child_index, sequence, phase, boundary
+    )
+
+
+def child_stderr(child: CoordinatedChild) -> str:
+    stream = child.process.stderr
+    if stream is None:
+        return ""
+    with contextlib.suppress(OSError, ValueError):
+        return stream.read().strip()
+    return ""
+
+
+def read_child_message(
+    child: CoordinatedChild,
+    scenario: Scenario,
+    sequence: int,
+    phase: str,
+    boundary: bool,
+    deadline: float,
+) -> dict[str, Any]:
+    stream = child.process.stdout
+    if stream is None:
+        raise ValueError(f"child {child.index} has no protocol stream")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError(f"child barrier timed out at sequence {sequence}")
+    ready, _, _ = select.select([stream], [], [], remaining)
+    if not ready:
+        raise ValueError(f"child barrier timed out at sequence {sequence}")
+    line = stream.readline()
+    if not line:
+        code = child.process.poll()
+        detail = child_stderr(child) if code is not None else ""
+        raise ValueError(
+            f"child {child.index} closed its protocol stream at sequence "
+            f"{sequence} with status {code}: {detail}"
+        )
+    return decode_child_line(
+        line, scenario, child.index, sequence, phase, boundary
+    )
+
+
+def collect_child_messages(
+    children: Sequence[CoordinatedChild],
+    scenario: Scenario,
+    sequence: int,
+    phase: str,
+    boundary: bool,
+    deadline: float,
+) -> list[dict[str, Any]]:
+    pending = {child.process.stdout: child for child in children}
+    messages = []
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"child barrier timed out at sequence {sequence}")
+        readable, _, _ = select.select(list(pending), [], [], remaining)
+        if not readable:
+            raise ValueError(f"child barrier timed out at sequence {sequence}")
+        for stream in readable:
+            child = pending.pop(stream)
+            line = stream.readline()
+            if not line:
+                code = child.process.poll()
+                detail = child_stderr(child) if code is not None else ""
+                raise ValueError(
+                    f"child {child.index} closed its protocol stream at sequence "
+                    f"{sequence} with status {code}: {detail}"
+                )
+            messages.append(
+                decode_child_line(
+                    line, scenario, child.index, sequence, phase, boundary
+                )
+            )
+    return sorted(messages, key=lambda message: message["child_index"])
+
+
+def send_child_command(child: CoordinatedChild, payload: Mapping[str, Any]) -> None:
+    stream = child.process.stdin
+    if stream is None:
+        raise ValueError(f"child {child.index} has no command stream")
+    stream.write(json.dumps(payload, sort_keys=True) + "\n")
+    stream.flush()
+
+
+def close_child_streams(child: CoordinatedChild) -> None:
+    for stream in (child.process.stdin, child.process.stdout, child.process.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+
+
+def terminate_process_group(
+    children: Sequence[CoordinatedChild], process_group: int | None
+) -> None:
+    alive = [child for child in children if child.process.poll() is None]
+    if alive and process_group is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process_group, signal.SIGTERM)
+    deadline = time.monotonic() + 2.0
+    for child in children:
+        remaining = max(0.0, deadline - time.monotonic())
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.process.wait(timeout=remaining)
+    alive = [child for child in children if child.process.poll() is None]
+    if alive and process_group is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process_group, signal.SIGKILL)
+    for child in children:
+        if child.process.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                child.process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.process.wait(timeout=2.0)
+        close_child_streams(child)
+
+
+def counter_delta(snapshot: Mapping[str, int], ready: Mapping[str, int]) -> dict[str, int]:
+    delta = {field: snapshot[field] - ready[field] for field in COUNTER_FIELDS}
+    if any(value < 0 for value in delta.values()):
+        raise ValueError("child counter decreased after ready")
+    return delta
+
+
+def validate_minimal_child_tiers(
+    scenario: Scenario, boundaries: Mapping[str, Sequence[Mapping[str, Any]]]
+) -> None:
+    if scenario.runtime != "minimal":
+        return
+    by_phase = {
+        phase: {row["child_index"]: row["counters"] for row in rows}
+        for phase, rows in boundaries.items()
+    }
+    for child_index, ready in by_phase["ready"].items():
+        observed = {
+            phase: snapshots[child_index]
+            for phase, snapshots in by_phase.items()
+            if phase != "ready"
+        }
+        if scenario.execution == "interpreter":
+            if any(snapshot != ready for snapshot in observed.values()):
+                raise ValueError(f"interpreter child {child_index} left its tier")
+        elif scenario.execution == "aot":
+            calls = {"first_call": 1, "pre_jit": 7, "jit_trigger": 8, "warm_call": 9}
+            for phase, snapshot in observed.items():
+                if snapshot["static_attempts"] < ready["static_attempts"] + calls[phase]:
+                    raise ValueError(f"AOT child {child_index} missed a retained attempt")
+                if snapshot["static_completions"] < ready["static_completions"] + calls[phase]:
+                    raise ValueError(f"AOT child {child_index} missed a retained completion")
+                if snapshot["cache_insertions"] != ready["cache_insertions"]:
+                    raise ValueError(f"AOT child {child_index} populated the dynamic cache")
+                if snapshot["dynamic_completions"] != ready["dynamic_completions"]:
+                    raise ValueError(f"AOT child {child_index} completed dynamically")
+        else:
+            for phase in ("first_call", "pre_jit"):
+                if phase in observed and observed[phase] != ready:
+                    raise ValueError(
+                        f"dynamic child {child_index} compiled before the eighth call"
+                    )
+            trigger = observed.get("jit_trigger")
+            if trigger is not None:
+                if trigger["static_attempts"] != ready["static_attempts"]:
+                    raise ValueError(f"dynamic child {child_index} attempted retained text")
+                if trigger["static_completions"] != ready["static_completions"]:
+                    raise ValueError(f"dynamic child {child_index} completed retained text")
+                if trigger["cache_insertions"] <= ready["cache_insertions"]:
+                    raise ValueError(f"dynamic child {child_index} missed JIT insertion")
+                if trigger["dynamic_completions"] < ready["dynamic_completions"] + 1:
+                    raise ValueError(f"dynamic child {child_index} missed native completion")
+            warm = observed.get("warm_call")
+            if warm is not None and trigger is not None:
+                if warm["dynamic_completions"] < trigger["dynamic_completions"] + 1:
+                    raise ValueError(f"dynamic child {child_index} missed warm reuse")
+
+
+def aggregate_child_counters(
+    boundaries: Mapping[str, Sequence[Mapping[str, Any]]]
+) -> dict[str, Any]:
+    ready = {
+        row["child_index"]: row["counters"] for row in boundaries["ready"]
+    }
+    phases = {}
+    for phase, rows in boundaries.items():
+        per_child = [
+            {
+                "child_index": row["child_index"],
+                "delta_from_ready": counter_delta(
+                    row["counters"], ready[row["child_index"]]
+                ),
+            }
+            for row in rows
+        ]
+        phases[phase] = {
+            "per_child": per_child,
+            "population_delta_from_ready": {
+                field: sum(row["delta_from_ready"][field] for row in per_child)
+                for field in COUNTER_FIELDS
+            },
+        }
+    return phases
+
+
+def aggregate_population_resources(samples: Sequence[Mapping[str, int]]) -> dict[str, int]:
+    if not samples:
+        raise ValueError("cannot aggregate an empty process population")
+    return {
+        "total_minor_faults": sum(row["minor_faults"] for row in samples),
+        "total_major_faults": sum(row["major_faults"] for row in samples),
+        "summed_vm_rss_kb": sum(row["vm_rss_kb"] for row in samples),
+        "summed_vm_hwm_kb": sum(row["vm_hwm_kb"] for row in samples),
+        "summed_rss_kb": sum(row["rss_kb"] for row in samples),
+        "sum_pss_kb": sum(row["pss_kb"] for row in samples),
+        "summed_shared_clean_kb_diagnostic": sum(
+            row["shared_clean_kb"] for row in samples
+        ),
+        "summed_shared_dirty_kb_diagnostic": sum(
+            row["shared_dirty_kb"] for row in samples
+        ),
+        "summed_private_clean_kb": sum(row["private_clean_kb"] for row in samples),
+        "summed_private_dirty_kb": sum(row["private_dirty_kb"] for row in samples),
+    }
+
+
+def rusage_delta(start: resource.struct_rusage, end: resource.struct_rusage) -> dict[str, Any]:
+    return {
+        "user_cpu_ms": (end.ru_utime - start.ru_utime) * 1_000,
+        "system_cpu_ms": (end.ru_stime - start.ru_stime) * 1_000,
+        "minor_faults": end.ru_minflt - start.ru_minflt,
+        "major_faults": end.ru_majflt - start.ru_majflt,
+    }
+
+
+def run_process_population(
+    executable: pathlib.Path,
+    scenario: Scenario,
+    through: str,
+    timeout: float,
+    env: Mapping[str, str],
+    *,
+    sample_resources: bool = False,
+) -> dict[str, Any]:
+    if scenario.topology not in PROCESS_TOPOLOGIES[1:]:
+        raise ValueError("process coordinator requires a separate-process topology")
+    if scenario.bundle != "factory":
+        raise ValueError("there is no cross-process clone bundle case")
+    terminal_sequence = TERMINAL_SEQUENCE[through]
+    started = time.monotonic_ns()
+    usage_started = resource.getrusage(resource.RUSAGE_SELF)
+    children: list[CoordinatedChild] = []
+    process_group = None
+    boundaries: dict[str, list[dict[str, Any]]] = {}
+    steps: list[dict[str, Any]] = []
+    timings = {}
+    child_resources = []
+    coordinator_resources = None
+    try:
+        ready_deadline = time.monotonic() + timeout
+        for child_index in range(scenario.vm_count):
+            child_env = dict(env)
+            command = coordinated_subject_command(
+                executable, scenario, through, child_index
+            )
+            process = subprocess.Popen(
+                command,
+                cwd=ROOT,
+                env=child_env,
+                text=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                process_group=0 if process_group is None else process_group,
+            )
+            child = CoordinatedChild(child_index, process)
+            children.append(child)
+            if process_group is None:
+                process_group = process.pid
+            if scenario.topology == "separate-sequential":
+                message = read_child_message(
+                    child, scenario, 0, "ready", True, ready_deadline
+                )
+                boundaries.setdefault("ready", []).append(message)
+        if scenario.topology == "separate-concurrent":
+            boundaries["ready"] = collect_child_messages(
+                children, scenario, 0, "ready", True, ready_deadline
+            )
+        else:
+            boundaries["ready"].sort(key=lambda row: row["child_index"])
+        timings["ready"] = (time.monotonic_ns() - started) // 1_000
+
+        for sequence, phase, argument, boundary in PROTOCOL_STEPS:
+            if sequence > terminal_sequence:
+                break
+            command = {
+                "schema_version": 1,
+                "op": "call",
+                "sequence": sequence,
+                "phase": phase,
+                "argument": argument,
+            }
+            deadline = time.monotonic() + timeout
+            if scenario.topology == "separate-sequential":
+                messages = []
+                for child in children:
+                    send_child_command(child, command)
+                    messages.append(
+                        read_child_message(
+                            child, scenario, sequence, phase, boundary, deadline
+                        )
+                    )
+            else:
+                for child in children:
+                    send_child_command(child, command)
+                messages = collect_child_messages(
+                    children, scenario, sequence, phase, boundary, deadline
+                )
+            if boundary:
+                boundaries[phase] = messages
+                timings[phase] = (time.monotonic_ns() - started) // 1_000
+            else:
+                steps.extend(messages)
+
+        validate_minimal_child_tiers(scenario, boundaries)
+        terminal_wall_ms = (time.monotonic_ns() - started) / 1_000_000
+        sampled_started = time.monotonic_ns()
+        if sample_resources:
+            child_resources = [
+                {"child_index": child.index, **proc_resources(child.process.pid)}
+                for child in children
+            ]
+            coordinator_resources = proc_resources(os.getpid())
+        sampled_us = (time.monotonic_ns() - sampled_started) // 1_000
+        usage_terminal = resource.getrusage(resource.RUSAGE_SELF)
+
+        release = {"schema_version": 1, "op": "release", "sequence": 10}
+        for child in children:
+            send_child_command(child, release)
+        exit_deadline = time.monotonic() + timeout
+        for child in children:
+            remaining = max(0.0, exit_deadline - time.monotonic())
+            try:
+                code = child.process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as error:
+                raise ValueError(f"child {child.index} timed out during release") from error
+            if code != 0:
+                raise ValueError(
+                    f"child {child.index} exited {code}: {child_stderr(child)}"
+                )
+            close_child_streams(child)
+
+        population = {
+            "schema_version": 1,
+            "topology": scenario.topology,
+            "execution": scenario.execution,
+            "runtime": scenario.runtime,
+            "bundle": "factory",
+            "bundle_scope": "factory-per-process",
+            "vm_count": scenario.vm_count,
+            "process_count": scenario.vm_count,
+            "through": through.replace("-", "_"),
+            "scheduler": {
+                "per_vm_total": 1,
+                "per_vm_online": 1,
+                "start_order": (
+                    "sequential-ready-barrier"
+                    if scenario.topology == "separate-sequential"
+                    else "concurrent-ready-barrier"
+                ),
+                "call_order": (
+                    "sequential-round-robin"
+                    if scenario.topology == "separate-sequential"
+                    else "concurrent-broadcast"
+                ),
+            },
+            "timings_us": {
+                "boundaries": timings,
+                "per_child_boundaries": {
+                    phase: {
+                        str(row["child_index"]): row["elapsed_us"] for row in rows
+                    }
+                    for phase, rows in boundaries.items()
+                },
+            },
+            "counter_classification": (
+                "exact per-child isolated tier assertion"
+                if scenario.runtime == "minimal"
+                else "observational per child; OTP boot and background work may contribute"
+            ),
+            "counters": aggregate_child_counters(boundaries),
+            "child_boundaries": boundaries,
+            "internal_steps": steps,
+        }
+        measured = {"wall_ms": terminal_wall_ms, "subject": population}
+        if sample_resources:
+            measured["resources"] = aggregate_population_resources(child_resources)
+            measured["child_resources"] = child_resources
+            measured["coordinator"] = {
+                "resources": coordinator_resources,
+                "work": rusage_delta(usage_started, usage_terminal),
+                "resource_sample_span_us": sampled_us,
+                "included_in_population": False,
+            }
+        return measured
+    finally:
+        terminate_process_group(children, process_group)
+
+
+def run_coordinator_subject(
+    executable: pathlib.Path,
+    scenario: Scenario,
+    through: str,
+    timeout: float,
+    env: Mapping[str, str],
+    *,
+    sample_resources: bool = False,
+) -> dict[str, Any]:
+    command = coordinator_command(
+        executable,
+        scenario,
+        through,
+        timeout,
+        sample_resources=sample_resources,
+    )
+    phase_count = TERMINAL_SEQUENCE[through] + 3
+    completed = subprocess.run(
+        command,
+        cwd=ROOT,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout * phase_count,
+    )
+    if completed.returncode != 0:
+        raise ValueError(
+            f"coordinator exited {completed.returncode}: {completed.stderr.strip()}"
+        )
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"coordinator emitted {len(lines)} nonempty stdout lines")
+    try:
+        measured = json.loads(lines[0])
+    except json.JSONDecodeError as error:
+        raise ValueError(f"coordinator emitted malformed JSON: {error}") from error
+    subject = measured.get("subject", {})
+    expected = {
+        "topology": scenario.topology,
+        "execution": scenario.execution,
+        "runtime": scenario.runtime,
+        "bundle": "factory",
+        "vm_count": scenario.vm_count,
+        "through": through.replace("-", "_"),
+    }
+    for field, value in expected.items():
+        if subject.get(field) != value:
+            raise ValueError(f"coordinator subject {field} mismatch")
+    if sample_resources and (
+        "resources" not in measured or "coordinator" not in measured
+    ):
+        raise ValueError("coordinator omitted requested resource evidence")
+    return measured
+
+
+def coordinator_arguments(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="internal multi-process coordinator")
+    parser.add_argument("--executable", required=True, type=pathlib.Path)
+    parser.add_argument("--execution", required=True, choices=EXECUTIONS)
+    parser.add_argument("--runtime", required=True, choices=RUNTIMES)
+    parser.add_argument(
+        "--topology", required=True, choices=PROCESS_TOPOLOGIES[1:]
+    )
+    parser.add_argument("--process-count", required=True, type=positive_integer)
+    parser.add_argument("--through", required=True, choices=PHASES)
+    parser.add_argument("--timeout", required=True, type=float)
+    parser.add_argument("--sample-resources", action="store_true")
+    return parser.parse_args(argv)
+
+
+def coordinator_main(argv: Sequence[str]) -> int:
+    args = coordinator_arguments(argv)
+    scenario = Scenario(
+        args.execution,
+        args.runtime,
+        "factory",
+        args.process_count,
+        args.topology,
+    )
+    try:
+        measured = run_process_population(
+            args.executable,
+            scenario,
+            args.through,
+            args.timeout,
+            detached_runtime_env(),
+            sample_resources=args.sample_resources,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        print(f"perf-aot-multivm coordinator: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(measured, sort_keys=True))
+    return 0
+
+
 def load_cold_start_report_module() -> Any:
     path = ROOT / "scripts/perf_cold_start_report.py"
     spec = importlib.util.spec_from_file_location("perf_cold_start_report", path)
@@ -593,6 +1267,7 @@ def scenario_order(
     bundles: Sequence[str],
     vm_counts: Sequence[int],
     repetition: int,
+    topologies: Sequence[str] = ("in-process",),
 ) -> list[Scenario]:
     def rotated(values: Sequence[Any], offset: int) -> list[Any]:
         ordered_values = list(values)
@@ -604,12 +1279,15 @@ def scenario_order(
     ordered: list[Scenario] = []
     offset = repetition - 1
     for runtime in rotated(runtimes, offset):
-        for bundle in rotated(bundles, offset):
-            for vm_count in rotated(vm_counts, offset):
-                modes = rotated(executions, offset)
-                ordered.extend(
-                    Scenario(mode, runtime, bundle, vm_count) for mode in modes
-                )
+        for topology in rotated(topologies, offset):
+            topology_bundles = bundles if topology == "in-process" else ("factory",)
+            for bundle in rotated(topology_bundles, offset):
+                for vm_count in rotated(vm_counts, offset):
+                    modes = rotated(executions, offset)
+                    ordered.extend(
+                        Scenario(mode, runtime, bundle, vm_count, topology)
+                        for mode in modes
+                    )
     return ordered
 
 
@@ -669,20 +1347,9 @@ def perf_subject(
     output: pathlib.Path,
     env: Mapping[str, str],
 ) -> dict[str, Any]:
+    perf = perf_stat_command(command, repetitions, output)
     completed = subprocess.run(
-        [
-            "perf",
-            "stat",
-            "-x,",
-            "-r",
-            str(repetitions),
-            "-e",
-            "instructions:u,cycles:u,task-clock:u",
-            "-o",
-            os.fspath(output),
-            "--",
-            *command,
-        ],
+        perf,
         cwd=ROOT,
         env=env,
         stdout=subprocess.DEVNULL,
@@ -694,6 +1361,24 @@ def perf_subject(
     parsed["raw_path"] = os.fspath(output)
     parsed["raw_sha256"] = sha256_file(output)
     return parsed
+
+
+def perf_stat_command(
+    command: Sequence[str], repetitions: int, output: pathlib.Path
+) -> list[str]:
+    return [
+        "perf",
+        "stat",
+        "-x,",
+        "-r",
+        str(repetitions),
+        "-e",
+        "instructions:u,cycles:u,task-clock:u",
+        "-o",
+        os.fspath(output),
+        "--",
+        *command,
+    ]
 
 
 def artifact_inventory(path: pathlib.Path) -> dict[str, Any]:
@@ -864,6 +1549,11 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
         default=("clone",),
     )
     parser.add_argument(
+        "--process-topologies",
+        type=lambda value: csv_choices(value, PROCESS_TOPOLOGIES),
+        default=("in-process",),
+    )
+    parser.add_argument(
         "--perf-phases",
         type=lambda value: csv_choices(value, PHASES),
         default=("ready", "jit-trigger", "warm-call"),
@@ -880,6 +1570,8 @@ def arguments(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] = sys.argv[1:]) -> int:
+    if argv and argv[0] == "__coordinate":
+        return coordinator_main(argv[1:])
     args = arguments(argv)
     if sys.platform != "linux":
         fail("the generated multi-VM lane currently requires Linux")
@@ -969,17 +1661,27 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             args.bundle_strategies,
             args.vm_counts,
             repetition,
+            args.process_topologies,
         ):
             sequence += 1
             print(f"perf-aot-multivm: wall {scenario.key}", file=sys.stderr)
             try:
-                measured = run_subject(
-                    executables,
-                    scenario,
-                    "warm-call",
-                    args.timeout,
-                    generated_env,
-                )
+                if scenario.topology == "in-process":
+                    measured = run_subject(
+                        executables,
+                        scenario,
+                        "warm-call",
+                        args.timeout,
+                        generated_env,
+                    )
+                else:
+                    measured = run_coordinator_subject(
+                        executables[scenario.execution],
+                        scenario,
+                        "warm-call",
+                        args.timeout,
+                        generated_env,
+                    )
             except (OSError, subprocess.TimeoutExpired, ValueError) as error:
                 fail(f"{scenario.key}: {error}")
             wall_runs.append(
@@ -999,6 +1701,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                 args.bundle_strategies,
                 args.vm_counts,
                 repetition,
+                args.process_topologies,
             ):
                 slug = scenario.key.replace("/", "-")
                 log_path = diagnostic_root / f"r{repetition}-{slug}.jsonl"
@@ -1007,20 +1710,31 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                     file=sys.stderr,
                 )
                 try:
-                    measured = run_subject(
-                        executables,
-                        scenario,
-                        "warm-call",
-                        args.timeout,
-                        generated_env,
-                        hold=True,
-                        log_path=log_path,
-                    )
-                    diagnostics = (
-                        load_cold_start_report_module().parse_boot_diagnostics(
-                            log_path.read_text(encoding="utf-8")
+                    if scenario.topology == "in-process":
+                        measured = run_subject(
+                            executables,
+                            scenario,
+                            "warm-call",
+                            args.timeout,
+                            generated_env,
+                            hold=True,
+                            log_path=log_path,
                         )
-                    )
+                        diagnostics = (
+                            load_cold_start_report_module().parse_boot_diagnostics(
+                                log_path.read_text(encoding="utf-8")
+                            )
+                        )
+                    else:
+                        measured = run_coordinator_subject(
+                            executables[scenario.execution],
+                            scenario,
+                            "warm-call",
+                            args.timeout,
+                            generated_env,
+                            sample_resources=True,
+                        )
+                        diagnostics = None
                 except (OSError, subprocess.TimeoutExpired, ValueError) as error:
                     fail(f"{scenario.key}: {error}")
                 match_key = (
@@ -1032,25 +1746,29 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
                         "repetition": repetition,
                         "wall_ms": measured["wall_ms"],
                         "resources": measured["resources"],
+                        "child_resources": measured.get("child_resources"),
+                        "coordinator": measured.get("coordinator"),
                     }
                 )
-                loader_runs.append(
-                    {
-                        "scenario": scenario.key,
-                        "match_key": match_key,
-                        "execution": scenario.execution,
-                        "repetition": repetition,
-                        "log_path": os.fspath(log_path),
-                        "log_sha256": sha256_file(log_path),
-                        "diagnostics": diagnostics,
-                    }
+                if diagnostics is not None:
+                    loader_runs.append(
+                        {
+                            "scenario": scenario.key,
+                            "match_key": match_key,
+                            "execution": scenario.execution,
+                            "repetition": repetition,
+                            "log_path": os.fspath(log_path),
+                            "log_sha256": sha256_file(log_path),
+                            "diagnostics": diagnostics,
+                        }
+                    )
+        if loader_runs:
+            try:
+                loader_gate = validate_matched_loader_runs(
+                    loader_runs, args.execution_modes
                 )
-        try:
-            loader_gate = validate_matched_loader_runs(
-                loader_runs, args.execution_modes
-            )
-        except ValueError as error:
-            fail(str(error))
+            except ValueError as error:
+                fail(str(error))
 
     perf_runs = []
     if not args.skip_perf:
@@ -1062,13 +1780,24 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             args.bundle_strategies,
             args.vm_counts,
             1,
+            args.process_topologies,
         ):
             for phase in args.perf_phases:
                 slug = f"{scenario.key.replace('/', '-')}-{phase}.csv"
                 print(f"perf-aot-multivm: perf {scenario.key}/{phase}", file=sys.stderr)
                 try:
+                    measured_command = (
+                        subject_command(executables, scenario, phase)
+                        if scenario.topology == "in-process"
+                        else coordinator_command(
+                            executables[scenario.execution],
+                            scenario,
+                            phase,
+                            args.timeout,
+                        )
+                    )
                     measured = perf_subject(
-                        subject_command(executables, scenario, phase),
+                        measured_command,
                         args.perf_repetitions,
                         perf_root / slug,
                         generated_env,
@@ -1088,6 +1817,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
     for row in wall_runs:
         subject = row["subject"]
         key = (
+            f"{subject.get('topology', 'in-process')}/"
             f"{subject['execution']}/{subject['runtime']}/"
             f"{subject['bundle']}/vms-{subject['vm_count']}"
         )
@@ -1119,7 +1849,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
         }
 
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "subject": "generated-aot-multivm-threshold-ladder",
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source": bound_subject_binding["cli_binding"]["source"],
@@ -1137,6 +1867,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "execution_modes": list(args.execution_modes),
             "runtime_profiles": list(args.runtime_profiles),
             "bundle_strategies": list(args.bundle_strategies),
+            "process_topologies": list(args.process_topologies),
             "vm_counts": list(args.vm_counts),
             "wall_repetitions": args.wall_repetitions,
             "resource_repetitions": (
@@ -1174,6 +1905,9 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> int:
             "Wall time requires a quiet host; physical counters require at least 99 percent event runtime.",
             "The first executable lane defaults to an N=1 smoke matrix; pass explicit VM counts and repetitions for retained evidence.",
             "The process exits without VM teardown after each measured terminal boundary.",
+            "Separate-process rows always construct one factory bundle per process; there is no cross-process clone case.",
+            "Summed PSS is the separate-process population memory authority; summed RSS double-counts shared mappings.",
+            "Perf launches the coordinator in command mode so counters inherit into every child and scheduler thread; coordinator work remains included and is reported separately for resource rows.",
         ],
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)

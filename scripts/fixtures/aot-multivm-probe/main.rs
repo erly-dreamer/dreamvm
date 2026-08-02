@@ -1,7 +1,7 @@
 //! Measurement-only generated executable for the AOT multi-VM ownership lane.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{BufRead, Write as _};
 use std::time::{Duration, Instant};
 
 use dreamvm_native::embed::{SchedulerTopology, Vm, VmConfig};
@@ -125,6 +125,8 @@ struct Arguments {
     vm_count: usize,
     through: Phase,
     hold: bool,
+    coordinated: bool,
+    child_index: Option<usize>,
 }
 
 fn arguments() -> Result<Arguments, String> {
@@ -134,6 +136,8 @@ fn arguments() -> Result<Arguments, String> {
     let mut vm_count = None;
     let mut through = None;
     let mut hold = false;
+    let mut coordinated = false;
+    let mut child_index = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -168,17 +172,45 @@ fn arguments() -> Result<Arguments, String> {
                 )?);
             }
             "--hold" => hold = true,
+            "--coordinated" => coordinated = true,
+            "--child-index" => {
+                let value = args.next().ok_or("--child-index requires a value")?;
+                child_index = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("invalid --child-index value {value:?}: {error}"))?,
+                );
+            }
             _ => return Err(format!("unknown argument {flag:?}")),
         }
     }
-    Ok(Arguments {
+    let parsed = Arguments {
         execution: execution.ok_or("missing --execution")?,
         runtime: runtime.ok_or("missing --runtime")?,
         bundle: bundle.ok_or("missing --bundle")?,
         vm_count: vm_count.ok_or("missing --vms")?,
         through: through.ok_or("missing --through")?,
         hold,
-    })
+        coordinated,
+        child_index,
+    };
+    if parsed.coordinated {
+        if parsed.vm_count != 1 {
+            return Err("coordinated children require exactly one VM".to_owned());
+        }
+        if parsed.bundle != BundleStrategy::Factory {
+            return Err("coordinated children require a factory bundle".to_owned());
+        }
+        if parsed.child_index.is_none() {
+            return Err("coordinated children require --child-index".to_owned());
+        }
+        if parsed.hold {
+            return Err("--coordinated and --hold are mutually exclusive".to_owned());
+        }
+    } else if parsed.child_index.is_some() {
+        return Err("--child-index requires --coordinated".to_owned());
+    }
+    Ok(parsed)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -349,6 +381,230 @@ fn assert_minimal_tiers(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProtocolStep {
+    sequence: u64,
+    phase: Phase,
+    argument: i64,
+    boundary: bool,
+}
+
+const PROTOCOL_STEPS: [ProtocolStep; 9] = [
+    ProtocolStep {
+        sequence: 1,
+        phase: Phase::FirstCall,
+        argument: 2,
+        boundary: true,
+    },
+    ProtocolStep {
+        sequence: 2,
+        phase: Phase::PreJit,
+        argument: 2,
+        boundary: false,
+    },
+    ProtocolStep {
+        sequence: 3,
+        phase: Phase::PreJit,
+        argument: 2,
+        boundary: false,
+    },
+    ProtocolStep {
+        sequence: 4,
+        phase: Phase::PreJit,
+        argument: 2,
+        boundary: false,
+    },
+    ProtocolStep {
+        sequence: 5,
+        phase: Phase::PreJit,
+        argument: 2,
+        boundary: false,
+    },
+    ProtocolStep {
+        sequence: 6,
+        phase: Phase::PreJit,
+        argument: 2,
+        boundary: false,
+    },
+    ProtocolStep {
+        sequence: 7,
+        phase: Phase::PreJit,
+        argument: 2,
+        boundary: true,
+    },
+    ProtocolStep {
+        sequence: 8,
+        phase: Phase::JitTrigger,
+        argument: 2,
+        boundary: true,
+    },
+    ProtocolStep {
+        sequence: 9,
+        phase: Phase::WarmCall,
+        argument: 20,
+        boundary: true,
+    },
+];
+
+fn write_protocol_message(payload: Value) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{payload}").map_err(|error| error.to_string())?;
+    stdout.flush().map_err(|error| error.to_string())
+}
+
+fn read_protocol_command(
+    commands: &mut impl BufRead,
+    expected_op: &str,
+    expected_sequence: u64,
+    expected_phase: Option<Phase>,
+    expected_argument: Option<i64>,
+) -> Result<(), String> {
+    let mut line = String::new();
+    if commands
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?
+        == 0
+    {
+        return Err("coordinator closed the command stream".to_owned());
+    }
+    let payload: Value = serde_json::from_str(&line)
+        .map_err(|error| format!("coordinator command is not JSON: {error}"))?;
+    if payload.get("schema_version").and_then(Value::as_u64) != Some(1)
+        || payload.get("op").and_then(Value::as_str) != Some(expected_op)
+        || payload.get("sequence").and_then(Value::as_u64) != Some(expected_sequence)
+    {
+        return Err(format!(
+            "coordinator command does not match {expected_op} sequence {expected_sequence}"
+        ));
+    }
+    if let Some(phase) = expected_phase
+        && payload.get("phase").and_then(Value::as_str) != Some(phase.as_str())
+    {
+        return Err(format!(
+            "coordinator command sequence {expected_sequence} has the wrong phase"
+        ));
+    }
+    if let Some(argument) = expected_argument
+        && payload.get("argument").and_then(Value::as_i64) != Some(argument)
+    {
+        return Err(format!(
+            "coordinator command sequence {expected_sequence} has the wrong argument"
+        ));
+    }
+    Ok(())
+}
+
+fn protocol_message(
+    args: &Arguments,
+    linked_count: usize,
+    kind: &str,
+    sequence: u64,
+    phase: Phase,
+    answer: Option<i64>,
+    started: Instant,
+    counters: Counters,
+) -> Value {
+    json!({
+        "schema_version": 1,
+        "kind": kind,
+        "child_index": args.child_index.expect("coordinated child has an index"),
+        "pid": std::process::id(),
+        "sequence": sequence,
+        "phase": phase.as_str(),
+        "answer": answer,
+        "elapsed_us": elapsed_us(started),
+        "execution": args.execution.as_str(),
+        "runtime": args.runtime.as_str(),
+        "bundle": args.bundle.as_str(),
+        "vm_count": 1,
+        "artifacts": {"linked_count": linked_count},
+        "counters": counters.json(),
+        "counter_classification": if args.runtime == Runtime::Minimal {
+            "exact isolated tier assertion"
+        } else {
+            "observational; OTP boot and background work may contribute"
+        },
+    })
+}
+
+fn run_coordinated(
+    args: &Arguments,
+    vm: &Vm,
+    linked_count: usize,
+    started: Instant,
+    ready: Counters,
+) -> Result<(), String> {
+    write_protocol_message(protocol_message(
+        args,
+        linked_count,
+        "boundary",
+        0,
+        Phase::Ready,
+        None,
+        started,
+        ready,
+    ))?;
+    let stdin = std::io::stdin();
+    let mut commands = stdin.lock();
+    let mut first = None;
+    let mut pre_jit = None;
+    let mut trigger = None;
+    let mut warm = None;
+    for step in PROTOCOL_STEPS {
+        if step.phase > args.through {
+            break;
+        }
+        read_protocol_command(
+            &mut commands,
+            "call",
+            step.sequence,
+            Some(step.phase),
+            Some(step.argument),
+        )?;
+        let answer = vm
+            .node()
+            .eval_blocking(
+                "rec_mutual",
+                "mf",
+                &[step.argument],
+                Duration::from_secs(30),
+            )
+            .map_err(|error| {
+                format!("rec_mutual:mf({}) failed: {error}", step.argument)
+            })?;
+        let expected = if step.argument == 20 { 6_765 } else { 1 };
+        if answer != expected {
+            return Err(format!(
+                "sequence {} returned {answer}, expected {expected}",
+                step.sequence
+            ));
+        }
+        let snapshot = Counters::read();
+        if step.boundary {
+            match step.phase {
+                Phase::FirstCall => first = Some(snapshot),
+                Phase::PreJit => pre_jit = Some(snapshot),
+                Phase::JitTrigger => trigger = Some(snapshot),
+                Phase::WarmCall => warm = Some(snapshot),
+                Phase::Ready => unreachable!(),
+            }
+            assert_minimal_tiers(args, ready, first, pre_jit, trigger, warm);
+        }
+        write_protocol_message(protocol_message(
+            args,
+            linked_count,
+            if step.boundary { "boundary" } else { "step" },
+            step.sequence,
+            step.phase,
+            Some(answer),
+            started,
+            snapshot,
+        ))?;
+    }
+    read_protocol_command(&mut commands, "release", 10, None, None)?;
+    std::process::exit(0);
+}
+
 fn run() -> Result<(), String> {
     let args = arguments()?;
     let linked_count = aot::linked_artifacts().len();
@@ -410,6 +666,9 @@ fn run() -> Result<(), String> {
     let mut counters = BTreeMap::new();
     let mut answers: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let ready = record_boundary(Phase::Ready, started, &mut timings, &mut counters);
+    if args.coordinated {
+        return run_coordinated(&args, &vms[0], linked_count, started, ready);
+    }
     let mut first = None;
     let mut pre_jit = None;
     let mut trigger = None;
@@ -466,6 +725,7 @@ fn run() -> Result<(), String> {
     assert_minimal_tiers(&args, ready, first, pre_jit, trigger, warm);
     let payload = json!({
         "schema_version": 1,
+        "topology": "in-process",
         "execution": args.execution.as_str(),
         "runtime": args.runtime.as_str(),
         "bundle": args.bundle.as_str(),

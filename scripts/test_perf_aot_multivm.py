@@ -37,6 +37,7 @@ def payload(
         linked_count = 1 if scenario.execution == "aot" else 0
     return {
         "schema_version": 1,
+        "topology": "in-process",
         "execution": scenario.execution,
         "runtime": scenario.runtime,
         "bundle": scenario.bundle,
@@ -132,6 +133,8 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertIn("let mut vms = Vec::with_capacity(args.vm_count);", source)
         self.assertIn("for _ in 0..args.vm_count", source)
         self.assertIn("std::process::exit(0)", source)
+        self.assertIn('"--coordinated"', source)
+        self.assertIn("const PROTOCOL_STEPS", source)
         self.assertNotIn("dreamvm::Vm", source)
 
     def test_subject_template_separates_minimal_and_otp_counter_contracts(self) -> None:
@@ -221,6 +224,20 @@ class PerfAotMultivmTest(unittest.TestCase):
             ("aot", "otp", "factory", 8),
         )
 
+    def test_separate_process_scenarios_have_no_clone_case(self) -> None:
+        ordered = HARNESS.scenario_order(
+            ("interpreter",),
+            ("minimal",),
+            HARNESS.BUNDLES,
+            (1, 2),
+            1,
+            HARNESS.PROCESS_TOPOLOGIES,
+        )
+
+        separate = [row for row in ordered if row.topology != "in-process"]
+        self.assertEqual(len(separate), 4)
+        self.assertTrue(all(row.bundle == "factory" for row in separate))
+
     def test_work_root_requires_owned_target_child(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -283,6 +300,178 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertEqual(parsed["pss_kb"], 100000)
         self.assertEqual(parsed["shared_clean_kb"], 20000)
         self.assertEqual(parsed["private_dirty_kb"], 72000)
+
+    def test_population_resources_sum_pss_faults_and_private_pages(self) -> None:
+        first = {
+            "minor_faults": 10,
+            "major_faults": 1,
+            "vm_rss_kb": 100,
+            "vm_hwm_kb": 120,
+            "rss_kb": 90,
+            "pss_kb": 60,
+            "shared_clean_kb": 30,
+            "shared_dirty_kb": 0,
+            "private_clean_kb": 20,
+            "private_dirty_kb": 40,
+        }
+        second = {field: value * 2 for field, value in first.items()}
+
+        population = HARNESS.aggregate_population_resources([first, second])
+
+        self.assertEqual(population["total_minor_faults"], 30)
+        self.assertEqual(population["total_major_faults"], 3)
+        self.assertEqual(population["sum_pss_kb"], 180)
+        self.assertEqual(population["summed_rss_kb"], 270)
+        self.assertEqual(population["summed_private_dirty_kb"], 120)
+        self.assertIn("diagnostic", " ".join(population))
+
+    def test_minimal_tier_validation_is_per_child(self) -> None:
+        scenario = HARNESS.Scenario(
+            "aot", "minimal", "factory", 2, "separate-sequential"
+        )
+
+        def rows(phase: str, attempts: tuple[int, int]) -> list[dict[str, object]]:
+            return [
+                {
+                    "child_index": child,
+                    "counters": counters(
+                        static_attempts=value, static_completions=value
+                    ),
+                }
+                for child, value in enumerate(attempts)
+            ]
+
+        boundaries = {
+            "ready": rows("ready", (0, 0)),
+            "first_call": rows("first_call", (1, 1)),
+        }
+        HARNESS.validate_minimal_child_tiers(scenario, boundaries)
+        boundaries["first_call"] = rows("first_call", (2, 0))
+        with self.assertRaisesRegex(ValueError, "child 1"):
+            HARNESS.validate_minimal_child_tiers(scenario, boundaries)
+
+    def test_sequential_coordinator_preserves_round_major_call_order(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            events = root / "events"
+            worker = root / "worker"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import argparse,json,os,sys\n"
+                "p=argparse.ArgumentParser()\n"
+                "p.add_argument('--execution');p.add_argument('--runtime')\n"
+                "p.add_argument('--bundle');p.add_argument('--vms')\n"
+                "p.add_argument('--through');p.add_argument('--coordinated',action='store_true')\n"
+                "p.add_argument('--child-index',type=int);a=p.parse_args()\n"
+                "def event(value):\n"
+                " fd=os.open(os.environ['DREAM_TEST_EVENTS'],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\n"
+                " os.write(fd,(value+'\\n').encode());os.close(fd)\n"
+                "def emit(kind,seq,phase,answer):\n"
+                " print(json.dumps({'schema_version':1,'kind':kind,'child_index':a.child_index,"
+                "'pid':os.getpid(),'sequence':seq,'phase':phase,'answer':answer,"
+                "'elapsed_us':seq,'execution':a.execution,'runtime':a.runtime,'bundle':'factory',"
+                "'vm_count':1,'artifacts':{'linked_count':0},'counters':{"
+                "'static_attempts':0,'static_completions':0,'dynamic_completions':0,"
+                "'cache_insertions':0},'counter_classification':'exact isolated tier assertion'}),flush=True)\n"
+                "event(f'ready {a.child_index}');emit('boundary',0,'ready',None)\n"
+                "for line in sys.stdin:\n"
+                " command=json.loads(line);seq=command['sequence']\n"
+                " if command['op']=='release': break\n"
+                " event(f'call {seq} {a.child_index}')\n"
+                " emit('boundary' if seq in (1,7,8,9) else 'step',seq,command['phase'],6765 if seq==9 else 1)\n",
+                encoding="ascii",
+            )
+            worker.chmod(0o755)
+            scenario = HARNESS.Scenario(
+                "interpreter", "minimal", "factory", 2, "separate-sequential"
+            )
+            measured = HARNESS.run_process_population(
+                worker,
+                scenario,
+                "pre-jit",
+                5.0,
+                {**os.environ, "DREAM_TEST_EVENTS": os.fspath(events)},
+            )
+
+            observed = events.read_text(encoding="ascii").splitlines()
+            expected = ["ready 0", "ready 1"]
+            expected.extend(
+                f"call {sequence} {child}"
+                for sequence in range(1, 8)
+                for child in range(2)
+            )
+            self.assertEqual(observed, expected)
+            self.assertEqual(
+                measured["subject"]["timings_us"]["boundaries"].keys(),
+                {"ready": 0, "first_call": 0, "pre_jit": 0}.keys(),
+            )
+
+    def test_malformed_coordinated_child_is_killed_and_reaped(self) -> None:
+        scenario = HARNESS.Scenario(
+            "interpreter", "minimal", "factory", 1, "separate-concurrent"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            pid_path = root / "pid"
+            worker = root / "worker"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os,time\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['DREAM_TEST_PID']).write_text(str(os.getpid()))\n"
+                "print('not json',flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="ascii",
+            )
+            worker.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "malformed JSON"):
+                HARNESS.run_process_population(
+                    worker,
+                    scenario,
+                    "ready",
+                    5.0,
+                    {**os.environ, "DREAM_TEST_PID": os.fspath(pid_path)},
+                )
+            pid = int(pid_path.read_text(encoding="ascii"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_timed_out_coordinated_child_is_killed_and_reaped(self) -> None:
+        scenario = HARNESS.Scenario(
+            "interpreter", "minimal", "factory", 1, "separate-sequential"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            pid_path = root / "pid"
+            worker = root / "worker"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import argparse,json,os,time\n"
+                "from pathlib import Path\n"
+                "p=argparse.ArgumentParser(add_help=False)\n"
+                "p.add_argument('--child-index',type=int);a,_=p.parse_known_args()\n"
+                "Path(os.environ['DREAM_TEST_PID']).write_text(str(os.getpid()))\n"
+                "print(json.dumps({'schema_version':1,'kind':'boundary','child_index':a.child_index,"
+                "'pid':os.getpid(),'sequence':0,'phase':'ready','answer':None,'elapsed_us':0,"
+                "'execution':'interpreter','runtime':'minimal','bundle':'factory','vm_count':1,"
+                "'artifacts':{'linked_count':0},'counters':{'static_attempts':0,"
+                "'static_completions':0,'dynamic_completions':0,'cache_insertions':0},"
+                "'counter_classification':'exact isolated tier assertion'}),flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="ascii",
+            )
+            worker.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                HARNESS.run_process_population(
+                    worker,
+                    scenario,
+                    "first-call",
+                    0.1,
+                    {**os.environ, "DREAM_TEST_PID": os.fspath(pid_path)},
+                )
+            pid = int(pid_path.read_text(encoding="ascii"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
     def test_held_subject_failures_always_kill_and_reap(self) -> None:
         scenario = HARNESS.Scenario("interpreter", "minimal", "clone", 1)
@@ -452,6 +641,21 @@ class PerfAotMultivmTest(unittest.TestCase):
         self.assertEqual(command[-1], "--hold")
         self.assertIn("20", command)
         self.assertIn("jit-trigger", command)
+
+    def test_perf_launches_coordinator_before_it_forks_children(self) -> None:
+        scenario = HARNESS.Scenario(
+            "aot", "minimal", "factory", 8, "separate-concurrent"
+        )
+        coordinator = HARNESS.coordinator_command(
+            pathlib.Path("/aot"), scenario, "jit-trigger", 30.0
+        )
+        perf = HARNESS.perf_stat_command(coordinator, 7, pathlib.Path("/result.csv"))
+
+        separator = perf.index("--")
+        self.assertEqual(perf[separator + 1], HARNESS.sys.executable)
+        self.assertEqual(perf[separator + 3], "__coordinate")
+        self.assertIn("separate-concurrent", perf[separator + 1 :])
+        self.assertNotIn("--no-inherit", perf)
 
 
 if __name__ == "__main__":
