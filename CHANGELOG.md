@@ -55,6 +55,10 @@ socket returned by `ssl:transport_accept/1,2`, and the endpoint and owner surviv
 the staged handshake transition. The inets `httpd` HTTPS differential locks the
 real accept, handoff, inspect, handshake, and request-serving sequence.
 
+Rust-to-BEAM evals and typed imports now dispatch registered native BIFs with
+ordinary BEAM precedence. Built-ins can be direct targets even when the loaded
+OTP module contains a `nif_error` stub for the same function.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

@@ -421,36 +421,6 @@ first, and then rebuild DREAM against the result.
   recipe, stamped against its inputs, or left uncached; separately,
   `add_source_tree` emits no directory-level `rerun-if-changed`, so an erly
   file that is *added* rather than modified does not repack the zip.
-- **Host eval entry ignores native BIF precedence.** `spawn_apply_trampoline`
-  in `dreamvm-sched` resolves `module:function/arity` against the loaded module
-  table only; it never consults `self.env.bifs`. Every route through that
-  trampoline is affected: `Node::eval` and its `_mfa`/`_terms`/`_blocking`
-  variants, `Fiber::eval`, typed `#[import]` wrappers, the KA-3 file device,
-  and native-callback-into-BEAM. Targeting a function DREAM implements as a
-  native BIF therefore raises `undef` with no module loaded, or executes OTP's
-  `erlang:nif_error(undefined)` stub body when `erlang.beam` is on the code
-  path. C BEAM returns the built-in's result for the equivalent `apply/3`
-  (verified against the pinned OTP: `apply(erlang, atom_to_list, [ok])`
-  yields `"ok"`; DREAM raises). This is the BEAM-side precedence invariant
-  `crates/dreamvm-sched/tests/bif_precedence_over_stub.rs` already guards for
-  `CallExt`, `apply`, `apply_last`, `call_fun` external, and the
-  `erlang:apply/3` intercept -- the host entry is the one dispatch site that
-  file does not cover. A likely-cheaper fix than duplicating the precedence
-  check is to have the transient runner enter through the existing
-  apply path rather than jumping straight into module bytecode. Extend the
-  precedence test with the host-eval site as part of the fix (its module doc
-  currently carries an explicit not-covered note pointing here), and drop the
-  limitation note from `docs/known-limitations.md`, the calling-beam example
-  README, and `docs/guides/calling-beam-from-rust.md`.
-  **Severity is probably worse than the observed `undef`, and that is
-  unverified.** The observed symptom is a loud raise because the shadowed
-  `erlang.beam` bodies are `nif_error` stubs. Where DREAM's native BIFs are
-  authoritative for a module whose loaded OTP body is real code rather than a
-  stub -- `gen_tcp` / `inet` are the documented cases -- the same missing check
-  would silently run OTP's bytecode instead of DREAM's implementation, which is
-  a wrong-implementation path rather than a crash. This was reasoned from the
-  dispatch code, not reproduced; establish it empirically before deciding
-  priority.
 - **Two Rust-to-BEAM call-path diagnostics point away from the actual rule.**
   Both surfaced while writing the calling-beam example; both are wrong-signpost
   errors rather than missing features.

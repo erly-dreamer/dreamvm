@@ -50,6 +50,7 @@ fn installed_root(variable: &str, command: &str, arguments: &[&str]) -> PathBuf 
 
 const EXPECTED: &str = "\
 1. call code you did not write
+   erlang:is_atom(native_target) = true
    lists:seq(1, 5) = [1, 2, 3, 4, 5]
    Elixir.String.upcase(\"dream\") = \"DREAM\"
    Elixir.Enum.join([1,2,3], \"-\") = \"1-2-3\"

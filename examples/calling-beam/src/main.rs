@@ -93,11 +93,18 @@ fn vm_config() -> Result<VmConfig, Error> {
 /// lowercase name; Elixir modules carry the `Elixir.` prefix the Elixir
 /// compiler gives them.
 ///
-/// Every target here is implemented in BEAM bytecode. A function implemented
-/// by the VM itself, such as `erlang:atom_to_list/1`, cannot currently be the
-/// direct target of an eval or import; see the README's limitation note.
+/// Targets may be BEAM bytecode or VM-provided built-ins. Both use ordinary
+/// BEAM dispatch precedence.
 fn call_library_functions(node: &Node) -> Result<(), Error> {
     println!("1. call code you did not write");
+
+    let native: bool = node.eval_blocking(
+        "erlang",
+        "is_atom",
+        &[atom("native_target")],
+        CALL_TIMEOUT,
+    )?;
+    println!("   erlang:is_atom(native_target) = {native}");
 
     let range: Vec<i64> = node.eval_blocking("lists", "seq", &[1_i64, 5], CALL_TIMEOUT)?;
     println!("   lists:seq(1, 5) = {range:?}");

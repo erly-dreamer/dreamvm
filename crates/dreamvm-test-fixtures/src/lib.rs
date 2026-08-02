@@ -37,6 +37,10 @@ static COMPILED_MAGIC_REF_TEST_BEAM: &[u8] =
 // the cprof:analyse/1 structure for a deterministic call-count differential
 // against C BEAM. Source: sources/cprof_driver.erl.
 static CPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cprof_driver.beam");
+// Native-BIF precedence regression target. The loaded bytecode body has the
+// same nif_error stub shape as an OTP C-BIF declaration; a registered native
+// implementation of the same MFA must win at every dispatch entry point.
+static D1C_STUB_BEAM: &[u8] = include_bytes!("../fixtures/d1c_stub.beam");
 // eprof differential driver: runs the OTP `eprof` profiler (call_time
 // breakpoints via erlang:trace_pattern(_, true, [call_time]) +
 // erlang:trace_info(_, call_time)) over its own go/1 + helper/1 and returns the
@@ -1829,6 +1833,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "compare" => COMPARE_BEAM,
         "compiled_magic_ref_test" => COMPILED_MAGIC_REF_TEST_BEAM,
         "cprof_driver" => CPROF_DRIVER_BEAM,
+        "d1c_stub" => D1C_STUB_BEAM,
         "eprof_driver" => EPROF_DRIVER_BEAM,
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
@@ -2456,6 +2461,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_caller",
         "ct_hooks_cth",
         "ct_util_probe",
+        "d1c_stub",
         "dbg_tpl_empty_ms",
         "dbg_trace_smoke",
         "debug_line_compiled",

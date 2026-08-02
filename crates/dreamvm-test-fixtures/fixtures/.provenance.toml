@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-02T00:37:53Z"
-git_commit       = "1b8dcd6943ec29c1cca31ce677f764b6118c4e50"
+generated_at     = "2026-08-02T15:44:00Z"
+git_commit       = "d03939fffd0d50b627bfa67fbd098d39ff7e3efe"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -51,6 +51,7 @@ cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83
 cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
 ct_hooks_cth = "1e8a81444df89486116ab1cb894cebcfe95e49b9894f76e0196403a1c6bb8f5e"
 ct_util_probe = "3eff3dab3a47e5651dad31e21e12855b27ac65746e2dcb7e47b1537f16b97032"
+d1c_stub = "c1ae529fe1e9e387a4794a3dcf8175d048b3f8257c6890a69e165d9f30dc7c4b"
 dbg_tpl_empty_ms = "4271b31358d6a912bfee3dc9d20363c1596dbfbb39eb842420fbd0e7dc383428"
 dbg_trace_smoke = "5e884e33ae691de7058e3df5d9a55d2b2877ca9a7c5c53b1cc5576386804431a"
 debug_line_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"

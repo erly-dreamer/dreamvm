@@ -3550,8 +3550,8 @@ impl Scheduler {
     /// caller, then spawns the crash-isolated runner via the shared
     /// [`Self::spawn_apply_trampoline`]. The runner is a REAL transient process:
     /// its exit (any reason) is the monitor -- the scheduler exit arm routes
-    /// `{Ref, Outcome}` through the alias, `Outcome` being the return value or
-    /// `{'EXIT', Reason}` on a raise (OTP `catch`).
+    /// `{Ref, Outcome}` through the alias, preserving either `{return, Value}`
+    /// or `{raise, Class, Reason, Stacktrace}`.
     ///
     /// A `None` from the deposit-pop means the caller cancelled before the drain
     /// saw this op: nothing to register, nothing to spawn.
@@ -3577,10 +3577,10 @@ impl Scheduler {
             .insert_channel_alias(alias.clone(), sender);
 
         // Spawn the runner. On an unresolvable target `spawn_apply_trampoline`
-        // delivers `{'EXIT', undef}` SYNCHRONOUSLY through the just-registered
-        // EvalAlias route (taking the alias), and returns `None` -- so there is no
-        // runner to track. Otherwise record the runner pid so cancellation can
-        // kill it by alias.
+        // delivers `{raise, error, undef, Stacktrace}` synchronously through the
+        // just-registered EvalAlias route (taking the alias), and returns `None`
+        // -- so there is no runner to track. Otherwise record the runner pid so
+        // cancellation can kill it by alias.
         if let Some(runner) = self.spawn_apply_trampoline(
             module,
             function,
@@ -3778,11 +3778,12 @@ impl Scheduler {
     }
 
     /// Shared core of the VM-apply trampoline (KA-3 file device +
-    /// native-callback-into-BEAM): resolve `module:function/arity`, and either
-    /// spawn a transient BEAM process to evaluate `catch module:function(args)`
-    /// (recording `route` so `run_one`'s exit arm delivers the outcome to the
-    /// route's sink) or -- if the target is unresolvable -- deliver `{'EXIT',
-    /// undef}` directly so the caller stops rather than hanging.
+    /// native-callback-into-BEAM): resolve `module:function/arity` with the same
+    /// native-BIF precedence as an ordinary BEAM call, then spawn a transient
+    /// BEAM process to evaluate it (recording `route` so `run_one`'s exit arm
+    /// delivers the outcome to the route's sink). If neither a native target nor
+    /// a loaded export exists, deliver `{'EXIT', undef}` directly so the caller
+    /// stops rather than hanging.
     fn spawn_apply_trampoline(
         &mut self,
         module: erly_symbols::Atom,
@@ -3794,51 +3795,78 @@ impl Scheduler {
         let module_idx = AtomIndex::pack(module, 0, 0);
         let function_idx = AtomIndex::pack(function, 0, 0);
 
+        // Host-originated evaluation is still an Erlang apply. A registered
+        // native BIF therefore wins over a loaded module's `nif_error` stub in
+        // exactly the same way it does at every interpreter call site. The
+        // one-frame trampoline enters the ordinary CallExt dispatcher, keeping
+        // native traps, reductions, and exception routing on the shared path.
+        let native_target = self.env.bifs.is_native_target(
+            module_idx.atom().as_str(),
+            function_idx.atom().as_str(),
+            arity,
+        );
+
         // Autoload the target module if absent (mirrors `drain_spawn_intents`:
         // OTP's spawn path triggers `code:ensure_loaded` for an unloaded target).
         // Embedded mode keeps the no-autoload semantics (caller pre-loads).
-        if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+        if !native_target
+            && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
             && !self.env.modules.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&module_idx)
         {
             let _ = self.ensure_module_loaded(&module_idx);
         }
 
-        // Resolve the module + confirm the function exists. If either is missing
-        // the apply is `undef`: deliver `{'EXIT', undef}` so the caller stops
-        // rather than hanging (see the fn doc).
-        let module_arc = self
-            .env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&module_idx)
-            .map(Arc::clone);
-        let resolvable = module_arc.as_ref().is_some_and(|m| {
-            m.functions
-                .iter()
-                .any(|f| f.name == function_idx && f.arity == arity)
-        });
-        let Some(module_arc) = module_arc.filter(|_| resolvable) else {
-            // OTP's apply of an absent M:F/arity raises `{undef, [{M, F, Args,
-            // []}]}` (the same shape the spawn path builds); `catch` wraps it as
-            // `{'EXIT', Reason}`. The trace names the target so a native caller
-            // can classify a stale target structurally.
-            let (reason, stacktrace) =
-                self.build_undef_exception(&module_idx, &function_idx, &args);
-            match route {
-                crate::io::ApplyResultRoute::EvalAlias { alias } => {
-                    self.deliver_eval_raise(alias, ExceptionClass::Error, reason, stacktrace);
+        let module_arc = if native_target {
+            spawn_target_trampoline(&module_idx, &function_idx, arity)
+        } else {
+            // Resolve the module + confirm the function exists. If either is
+            // missing the apply is `undef`: deliver `{'EXIT', undef}` so the
+            // caller stops rather than hanging (see the fn doc).
+            let module_arc = self
+                .env
+                .modules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&module_idx)
+                .map(Arc::clone);
+            let resolvable = module_arc.as_ref().is_some_and(|m| {
+                m.functions
+                    .iter()
+                    .any(|f| f.name == function_idx && f.arity == arity)
+            });
+            let Some(module_arc) = module_arc.filter(|_| resolvable) else {
+                // OTP's apply of an absent M:F/arity raises `{undef, [{M, F,
+                // Args, []}]}` (the same shape the spawn path builds); `catch`
+                // wraps it as `{'EXIT', Reason}`. The trace names the target so
+                // a native caller can classify a stale target structurally.
+                let (reason, stacktrace) =
+                    self.build_undef_exception(&module_idx, &function_idx, &args);
+                match route {
+                    crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                        self.deliver_eval_raise(
+                            alias,
+                            ExceptionClass::Error,
+                            reason,
+                            stacktrace,
+                        );
+                    }
+                    crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                        self.deliver_fiber_eval_raise(
+                            fiber,
+                            ExceptionClass::Error,
+                            reason,
+                            stacktrace,
+                        );
+                    }
+                    route => {
+                        let reason = Term::tuple(vec![reason, stacktrace]);
+                        let caught = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
+                        self.deliver_apply_outcome(route, caught);
+                    }
                 }
-                crate::io::ApplyResultRoute::FiberEval { fiber } => {
-                    self.deliver_fiber_eval_raise(fiber, ExceptionClass::Error, reason, stacktrace);
-                }
-                route => {
-                    let reason = Term::tuple(vec![reason, stacktrace]);
-                    let caught = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
-                    self.deliver_apply_outcome(route, caught);
-                }
-            }
-            return None;
+                return None;
+            };
+            module_arc
         };
 
         // Spawn the transient applier and register its one-shot result route

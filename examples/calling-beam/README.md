@@ -30,6 +30,7 @@ Expected output:
 
 ```text
 1. call code you did not write
+   erlang:is_atom(native_target) = true
    lists:seq(1, 5) = [1, 2, 3, 4, 5]
    Elixir.String.upcase("dream") = "DREAM"
    Elixir.Enum.join([1,2,3], "-") = "1-2-3"
@@ -83,19 +84,12 @@ Section 2 compiles its Elixir module at runtime with `Code.compile_string/1`
 only so this example stays self-contained. A real application ships
 already-compiled `.beam` files and skips that step.
 
-## Current limitation
+## Built-in targets
 
-A function implemented by the VM itself rather than in BEAM bytecode (most of
-the `erlang` module, such as `erlang:atom_to_list/1`) cannot currently be the
-direct target of `Node::eval`, `Fiber::eval`, or a typed import. The eval entry
-point resolves loaded BEAM modules only and does not consult DREAM's built-in
-function table, so such a target raises `undef` (or runs OTP's `nif_error`
-stub body when `erlang.beam` is on the code path).
-
-Calls to those same functions from *inside* BEAM code work normally, which is
-why the modules this example calls behave exactly as they would on standard
-Erlang/OTP. To reach a built-in from Rust today, call a BEAM function that
-wraps it.
+`Node::eval`, `Fiber::eval`, and typed imports can directly target functions
+implemented by the VM, including most of the `erlang` module. They use the
+same precedence as a call from BEAM code, so a registered native built-in such
+as `erlang:atom_to_list/1` wins over the `nif_error` stub in `erlang.beam`.
 
 ## Next
 

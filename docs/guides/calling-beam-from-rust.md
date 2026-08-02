@@ -110,7 +110,10 @@ can be validated at boot and after a code reload.
 
 Use a declared import when the target and its types are stable. Use
 `Node::eval` when the target is decided at runtime, or when writing a
-declaration would just restate a single call site.
+declaration would just restate a single call site. Both forms use ordinary
+BEAM dispatch semantics: a VM-provided built-in such as
+`erlang:atom_to_list/1` can be the direct target and takes precedence over the
+stub body in `erlang.beam`.
 
 ## Pick the form that matches where your code runs
 
@@ -195,9 +198,7 @@ you can decode a structured error term instead of parsing a message.
 ## Where to go next
 
 - The [calling-beam example](../../examples/calling-beam/) runs everything on
-  this page, including a limitation worth knowing: functions implemented by the
-  VM itself, such as most of the `erlang` module, cannot currently be the
-  direct target of an eval or import.
+  this page in one executable.
 - [Calling BEAM functions from Rust](../rust-interop/06-imports.md) is the
   complete reference: inline imports, every eval variant, and the exact
   cancellation contract for each.
