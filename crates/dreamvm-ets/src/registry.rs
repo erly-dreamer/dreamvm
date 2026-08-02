@@ -1654,10 +1654,11 @@ impl EtsRegistry {
     /// (0-indexed). `slot(T, size(T))` returns `'$end_of_table'`.
     ///
     /// For hash-backed tables (`set`, `bag`, `duplicate_bag`): DREAM models
-    /// one virtual slot per distinct key in arbitrary HashMap iteration order.
-    /// `slot(T, key_count(T))` returns `'$end_of_table'`. Each slot contains
-    /// all objects for that key (one for `set`, potentially many for `bag` and
-    /// `duplicate_bag`).
+    /// one virtual slot per physical key position in backend iteration order.
+    /// Each slot contains all objects for that key (one for `set`, potentially
+    /// many for `bag` and `duplicate_bag`). A pseudo-deleted key retained by
+    /// `safe_fixtable/2` occupies an empty slot until unfix, preserving the
+    /// numeric cursor while the caller deletes during traversal.
     ///
     /// Raises `badarg` for negative I, non-integer I, or I past the sentinel.
     ///

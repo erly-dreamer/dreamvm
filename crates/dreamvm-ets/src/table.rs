@@ -696,16 +696,6 @@ fn hash_key_at(map: &ShardMap, index: usize) -> Term {
     key.as_term().clone()
 }
 
-/// The object vectors of the live (non-tombstone) entries, in backend order.
-fn live_values(map: &ShardMap) -> impl Iterator<Item = &Vec<Stored>> {
-    map.values().filter(|objects| !objects.is_empty())
-}
-
-/// The number of live (non-tombstone) keys.
-fn live_key_count(map: &ShardMap) -> u64 {
-    live_values(map).count() as u64
-}
-
 /// `true` iff `key` names an entry that is present AND live (not a tombstone).
 ///
 /// OTP's `has_live_key` (`erl_db_hash.c`), as distinct from its `has_key`,
@@ -3190,11 +3180,13 @@ impl Table {
     /// - `Err(EtsError::BadArg)` when `slot_idx > slot_count` (OTP: `badarg`).
     ///
     /// For `ordered_set`: slot I is the I-th object in ascending key order.
-    /// For hash-backed tables: slot I is all objects for the I-th distinct LIVE
-    /// key in the backend's iteration order. For `bag`/`duplicate_bag` a slot
-    /// can contain multiple objects (all share the same key). Tombstoned keys
-    /// (erased under `safe_fixtable/2`) are neither counted nor addressable, so
-    /// `slot(T, N)` walks the same keys `first`/`next` would.
+    /// For hash-backed tables: slot I is all objects for the I-th physical key
+    /// position in the backend's iteration order. For `bag`/`duplicate_bag` a
+    /// slot can contain multiple objects (all share the same key). A key erased
+    /// under `safe_fixtable/2` remains an addressable empty slot until the last
+    /// fix is released. Keeping that position is what lets a caller increment
+    /// I while deleting each returned key without shifting an unvisited key
+    /// behind the cursor.
     ///
     /// OTP source:
     /// - Hash: `erl_db_hash.c::db_slot_hash` (lines 1733-1758) -- returns the
@@ -3221,35 +3213,39 @@ impl Table {
         let stored: Option<Vec<Stored>> = match &self.storage {
             TableBackend::Hash(l) => {
                 let map = l.read().unwrap();
-                let key_count = live_key_count(&map);
-                if slot_idx > key_count {
+                let slot_count = map.len() as u64;
+                if slot_idx > slot_count {
                     return Err(crate::error::EtsError::BadArg);
                 }
-                if slot_idx == key_count {
+                if slot_idx == slot_count {
                     return Ok(None); // '$end_of_table'
                 }
-                // Enumerate live keys in backend iteration order and pick the
-                // one at position `slot_idx`. That order is stable within a
-                // single locked snapshot.
-                live_values(&map).nth(slot_idx as usize).cloned()
+                // Include fixation tombstones as empty slots. OTP's hash slot
+                // walk likewise keeps pseudo-deleted bucket entries in place
+                // so deletion cannot shift an unvisited object behind a
+                // monotonically increasing slot cursor.
+                map.get_index(slot_idx as usize)
+                    .map(|(_key, objects)| objects.clone())
             }
             TableBackend::ShardedHash(s) => {
                 let guards: Vec<_> = s.shards.iter().map(|sh| sh.read().unwrap()).collect();
-                let key_count: u64 = guards.iter().map(|g| live_key_count(g)).sum();
-                if slot_idx > key_count {
+                let slot_count: u64 = guards.iter().map(|g| g.len() as u64).sum();
+                if slot_idx > slot_count {
                     return Err(crate::error::EtsError::BadArg);
                 }
-                if slot_idx == key_count {
+                if slot_idx == slot_count {
                     return Ok(None); // '$end_of_table'
                 }
-                // Walk shards in sharded-iteration order to find the
-                // slot_idx-th live key's object list.
+                // Walk shards in sharded-iteration order, retaining empty
+                // fixation slots in the numeric geometry.
                 let mut remaining = slot_idx as usize;
                 let mut found = None;
                 for g in guards.iter() {
-                    let len = live_key_count(g) as usize;
+                    let len = g.len();
                     if remaining < len {
-                        found = live_values(g).nth(remaining).cloned();
+                        found = g
+                            .get_index(remaining)
+                            .map(|(_key, objects)| objects.clone());
                         break;
                     }
                     remaining -= len;
@@ -3462,10 +3458,11 @@ impl Table {
     /// they are resolved here rather than in `info_items()` (which feeds the
     /// `info/1` proplist).
     ///
-    /// DREAM's `safe_fixtable/2` does not change how a traversal runs (the
-    /// snapshot-based `select/3`/`foldl/3` is fixation-free), but the *logical*
-    /// fixation state is still tracked (see [`Fixation`]) so these introspection
-    /// keys match OTP's observable contract -- real code reads `safe_fixed` and
+    /// DREAM's `safe_fixtable/2` does not change how snapshot-based
+    /// `select/3`/`foldl/3` runs, but it does retain hash positions for the
+    /// stepwise `first`/`next` and `slot/2` traversals. The *logical* fixation
+    /// state is also tracked (see [`Fixation`]) so these introspection keys
+    /// match OTP's observable contract -- real code reads `safe_fixed` and
     /// pattern-matches its `{Time, [{Pid,Cnt}]}` tuple, which would crash on a
     /// bare `false` while the table is fixed:
     ///

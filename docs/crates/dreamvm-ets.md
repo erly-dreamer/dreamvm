@@ -279,13 +279,24 @@ While a hash-backed table is fixed, erasing a key empties its object vector but
 leaves its slot in place. No live key changes position, so a concurrent walk
 sees each of them exactly once, and the erased key remains usable as a `next/2`
 anchor, so a loop that deletes the key it is standing on can still ask for that
-key's successor. The retained slot is invisible to every other operation:
-lookup, membership, matching, folds, `slot/2`, and `ets:info(T, size)` all skip
-it. The last fix released drops the retained slots. This is OTP's own
+key's successor. Lookup, membership, matching, folds, and `ets:info(T, size)`
+treat the retained key as absent. `slot/2` exposes its retained position as an
+empty list because the position itself is the traversal cursor; this keeps a
+fixed, monotonically-increasing slot walk complete while it deletes returned
+objects. The last fix released drops the retained slots. This is OTP's own
 mechanism — `erl_db_hash.c` marks an erased term pseudo-deleted and leaves it
 linked in its bucket chain while the table is fixed, matches it from the
-`next/2` anchor search but from no other search, and unlinks it on the last
-unfix.
+`next/2` anchor search but from no other keyed search, and unlinks it on the
+last unfix.
+
+The numeric hash-slot geometry remains backend-specific. OTP exposes the
+current linear-hash bucket range, including empty buckets; DREAM exposes its
+own indexed hash positions, including fixation tombstones. Both satisfy the
+documented debugging traversal: start at zero, advance through every slot,
+stop at `'$end_of_table'`, and use `safe_fixtable/2` when deleting concurrently.
+Portable code cannot assume the same sentinel index or bucket assignment on
+two different ETS backends. `ordered_set` is not backend-arbitrary here:
+`slot/2` returns the exact I-th object in BEAM key order on both runtimes.
 
 `safe_fixtable/2` also tracks the observable logical fixation state, including
 per-process counts and timestamps. A sparse per-process reverse index records

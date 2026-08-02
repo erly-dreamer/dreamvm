@@ -98,6 +98,12 @@ protocol: `internal_request_all/0` returns a live request ref with one reply per
 scheduler, and the two internal deletion paths return exact counts while
 retaining access checks, continuation-holder behavior, scan accounting, and
 atomic all-shard mutation.
+Fixed hash-table `ets:slot/2` walks now retain deleted positions as empty slots
+until the last `safe_fixtable/2` holder releases them. A caller that advances
+the slot number while deleting every returned key therefore visits the complete
+initial table, matching OTP. Serialized `select/3` continuations are also
+differential-locked through `repair_continuation/2`; their opaque tuple layout
+remains native to each VM backend.
 
 Process edge behavior now matches OTP when monitor tags, exit cleanup, and
 timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor
