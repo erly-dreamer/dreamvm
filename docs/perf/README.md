@@ -51,6 +51,10 @@ Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
 subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)
 and [the ideal-code study](ideal/README.md) describe the exact procedure.
+For Phoenix saturation attribution, set `ROUNDTRIPS_PER_CLIENT` on
+`scripts/perf-phoenix-liveview-load.sh`. The harness then requires the same
+positive per-client completion count and zero errors on both VMs instead of
+comparing unequal work from a duration-bounded run.
 The focused bit-match walk uses a same-process-shape zero-work control and
 requires internal evidence that each subject ran in the requested tier. Its
 instruction count is useful preliminary evidence under light concurrency, but

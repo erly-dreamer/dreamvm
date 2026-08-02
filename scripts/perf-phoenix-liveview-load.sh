@@ -74,6 +74,10 @@
 #   CLIENTS      concurrent WS clients / fan-out subscribers (default 16).
 #   DURATION_MS  load duration per VM, ms (default 5000).
 #   PIPELINE     in-flight requests/client for saturation mode (default 8).
+#   ROUNDTRIPS_PER_CLIENT
+#                positive fixed completion count for saturation mode. When set,
+#                both VMs execute identical request work and DURATION_MS does
+#                not stop the saturation leg. Intended for counter attribution.
 #   BUMPS        broadcasts the publisher fires in fanout mode (default 50).
 #   CHURNS       join/leave cycles in presence mode (default 30).
 #   SCHEDULERS   `+S N` for BOTH VMs -- the MATCHED BEAM-scheduler count. Unset
@@ -97,6 +101,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLIENTS="${CLIENTS:-16}"
 DURATION_MS="${DURATION_MS:-5000}"
 PIPELINE="${PIPELINE:-8}"
+ROUNDTRIPS_PER_CLIENT="${ROUNDTRIPS_PER_CLIENT:-}"
 BUMPS="${BUMPS:-50}"
 CHURNS="${CHURNS:-30}"
 # SCHEDULERS -- `+S N` for BOTH VMs, so the comparison is at a MATCHED scheduler
@@ -131,6 +136,15 @@ esac
 
 fail() { echo "perf-liveview-load: $*" >&2; exit 1; }
 note() { echo "perf-liveview-load: $*" >&2; }
+
+if [ -n "$ROUNDTRIPS_PER_CLIENT" ]; then
+  case "$ROUNDTRIPS_PER_CLIENT" in
+    *[!0-9]*|0) fail "ROUNDTRIPS_PER_CLIENT must be a positive integer" ;;
+  esac
+  case "$CLIENTS" in
+    *[!0-9]*|0) fail "CLIENTS must be a positive integer for fixed-work saturation" ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------
 # Tooling preflight.
@@ -281,9 +295,13 @@ sys.exit(0 if s.connect_ex(('127.0.0.1',$port))==0 else 1)" 2>/dev/null; then
 # Per-mode flags layered on the shared connection args.
 run_client_mode() {
   local mode="$1" port="$2"
+  local fixed_args=()
+  if [ "$mode" = saturation ] && [ -n "$ROUNDTRIPS_PER_CLIENT" ]; then
+    fixed_args=(--roundtrips-per-client "$ROUNDTRIPS_PER_CLIENT")
+  fi
   "$LOAD_BIN" --mode "$mode" --port "$port" --ca "$CA" --cert "$CERT" --key "$KEY" \
     --clients "$CLIENTS" --duration-ms "$DURATION_MS" \
-    --pipeline "$PIPELINE" --bumps "$BUMPS" --churns "$CHURNS" \
+    --pipeline "$PIPELINE" "${fixed_args[@]}" --bumps "$BUMPS" --churns "$CHURNS" \
     2> >(sed 's/^/    /' >&2)
 }
 
@@ -296,6 +314,28 @@ run_all_modes() {
     local json
     json="$(run_client_mode "$m" "$port")"
     [ -n "$json" ] || fail "$m: load client produced no JSON on port $port"
+    if [ "$m" = saturation ] && [ -n "$ROUNDTRIPS_PER_CLIENT" ]; then
+      if ! JSON_PAYLOAD="$json" python3 - "$CLIENTS" "$ROUNDTRIPS_PER_CLIENT" <<'PY'
+import json
+import os
+import sys
+
+payload = json.loads(os.environ["JSON_PAYLOAD"])
+clients = int(sys.argv[1])
+per_client = int(sys.argv[2])
+expected = clients * per_client
+if (
+    payload.get("work_limit") != "fixed"
+    or payload.get("roundtrips_per_client") != per_client
+    or payload.get("roundtrips") != expected
+    or payload.get("errors") != 0
+):
+    raise SystemExit(1)
+PY
+      then
+        fail "saturation: fixed-work result was incomplete on port $port"
+      fi
+    fi
     echo "$json" > "$dir/$m.json"
     echo "    $m: $json" >&2
   done
@@ -404,6 +444,8 @@ echo "  C BEAM : mise OTP $OTP_REL (29.0.1 pinned)"
 echo "  host   : $(uname -sm), $(nproc) CPUs"
 echo "  +S     : ${SCHEDULERS:-<each VM default: erl=ncpu, dream daemon=1 -- MISMATCHED>}"
 echo "  load   : $CLIENTS clients/subscribers, ${DURATION_MS}ms; pipeline $PIPELINE, bumps $BUMPS, churns $CHURNS"
+[ -n "$ROUNDTRIPS_PER_CLIENT" ] \
+  && echo "  fixed  : $ROUNDTRIPS_PER_CLIENT saturation roundtrips per client"
 echo "  Convention: rate ratio = C-BEAM/DREAM, latency ratio = DREAM/C-BEAM."
 echo "  Lower is better; <=1.5 PASSES the v0.6 bar; >1.5 means DREAM slower."
 echo

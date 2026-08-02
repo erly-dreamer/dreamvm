@@ -14,7 +14,9 @@
 //!   under N concurrent clients. JSON: `throughput_per_sec`, `p50_us`,
 //!   `p99_us`.
 //! - `saturation`: concurrent-in-flight ping/pong (pipeline depth `--pipeline`
-//!   per client) for the absolute throughput knee. JSON adds `pipeline`.
+//!   per client) for the absolute throughput knee. Pass
+//!   `--roundtrips-per-client` for identical fixed work on two VMs; otherwise
+//!   the run uses `--duration-ms`. JSON names the selected work limit.
 //! - `fanout`: PubSub broadcast fan-out. N subscriber LiveViews on one topic,
 //!   one publisher fires `--bumps` broadcasts, every subscriber re-renders and
 //!   pushes a diff. JSON: `deliveries_per_sec`, `fanout_p50_us`,
@@ -48,7 +50,8 @@
 //!
 //! `--port`, `--ca`, `--cert`, `--key` are required. `--clients` (default 16),
 //! `--duration-ms` (default 5000), `--read-timeout-ms` (default 15000),
-//! `--pipeline` (default 8, saturation/mixed), `--bumps` (default 50,
+//! `--pipeline` (default 8, saturation/mixed), `--roundtrips-per-client`
+//! (optional positive integer, saturation only), `--bumps` (default 50,
 //! fanout/mixed), `--churns` (default 30, presence/mixed), `--work-n`
 //! (default 64, http/mixed), `--work-size` (default 4, http/mixed),
 //! `--mix-weights` (default `40,0,15,10,20`; positional `a,b,c,d,e` or named
@@ -61,7 +64,7 @@ use std::time::Duration;
 
 use dreamvm_acceptance::ws_load::{
     LoadConfig, MixParams, MixWeights, run_fanout, run_http, run_load, run_mixed,
-    run_presence_churn, run_saturation,
+    run_presence_churn, run_saturation, run_saturation_fixed,
 };
 
 fn main() -> ExitCode {
@@ -75,6 +78,7 @@ fn main() -> ExitCode {
     let mut duration_ms: u64 = 5000;
     let mut read_timeout_ms: u64 = 15000;
     let mut pipeline: usize = 8;
+    let mut roundtrips_per_client: Option<u64> = None;
     let mut bumps: u64 = 50;
     let mut churns: u64 = 30;
     let mut work_n: u64 = 64;
@@ -115,6 +119,17 @@ fn main() -> ExitCode {
                 if let Some(v) = val().and_then(|v| v.parse().ok()) {
                     pipeline = v;
                 }
+            }
+            "--roundtrips-per-client" => {
+                roundtrips_per_client = match val().and_then(|v| v.parse().ok()) {
+                    Some(value @ 1..) => Some(value),
+                    _ => {
+                        eprintln!(
+                            "ws-load-client: --roundtrips-per-client must be a positive integer"
+                        );
+                        return ExitCode::from(2);
+                    }
+                };
             }
             "--bumps" => {
                 if let Some(v) = val().and_then(|v| v.parse().ok()) {
@@ -158,12 +173,21 @@ fn main() -> ExitCode {
                  usage: ws-load-client [--mode pingpong|saturation|fanout|presence|http|mixed] \
                  --port P --ca CA --cert C --key K \
                  [--clients N] [--duration-ms MS] [--read-timeout-ms MS] \
-                 [--pipeline D] [--bumps K] [--churns N] [--work-n N] [--work-size K] \
+                 [--pipeline D] [--roundtrips-per-client N] [--bumps K] [--churns N] \
+                 [--work-n N] [--work-size K] \
                  [--mix-weights a,b,c,d,e] [--mix-seed S]"
             );
             return ExitCode::from(2);
         }
     };
+    if roundtrips_per_client.is_some() && mode != "saturation" {
+        eprintln!("ws-load-client: --roundtrips-per-client is only valid with --mode saturation");
+        return ExitCode::from(2);
+    }
+    if roundtrips_per_client.is_some() && clients == 0 {
+        eprintln!("ws-load-client: fixed-work saturation requires at least one client");
+        return ExitCode::from(2);
+    }
 
     // Parse the mix weights up front so a bad spec fails fast (before booting
     // the runtime or touching the network).
@@ -223,7 +247,10 @@ fn main() -> ExitCode {
             println!("{}", r.to_json());
         }
         "saturation" => {
-            let r = rt.block_on(run_saturation(cfg, pipeline));
+            let r = match roundtrips_per_client {
+                Some(roundtrips) => rt.block_on(run_saturation_fixed(cfg, pipeline, roundtrips)),
+                None => rt.block_on(run_saturation(cfg, pipeline)),
+            };
             eprintln!(
                 "ws-load-client[saturation]: {} clients x pipeline {}, {} roundtrips in \
                  {:.1}ms => {:.0} rt/s, p50 {:.0}us p99 {:.0}us, {} errors",

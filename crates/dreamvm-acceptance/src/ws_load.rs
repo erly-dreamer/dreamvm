@@ -282,6 +282,8 @@ pub struct SaturationResult {
     pub clients: usize,
     /// In-flight requests per client (pipeline depth). 1 == synchronous.
     pub pipeline: usize,
+    /// Exact completion target per client, or `None` for a duration-bounded run.
+    pub roundtrips_per_client: Option<u64>,
     /// Total completed ping/pong round-trips across every client.
     pub total_roundtrips: u64,
     /// Wall-clock span of the whole run.
@@ -299,10 +301,17 @@ pub struct SaturationResult {
 impl SaturationResult {
     /// Machine-readable single line the orchestration script greps.
     pub fn to_json(&self) -> String {
+        let work = match self.roundtrips_per_client {
+            Some(roundtrips) => {
+                format!("\"work_limit\":\"fixed\",\"roundtrips_per_client\":{roundtrips}")
+            }
+            None => "\"work_limit\":\"duration\"".to_owned(),
+        };
         format!(
-            "{{\"mode\":\"saturation\",\"clients\":{},\"pipeline\":{},\"roundtrips\":{},\"wall_ms\":{:.1},\"throughput_per_sec\":{:.1},\"p50_us\":{:.1},\"p99_us\":{:.1},\"errors\":{}}}",
+            "{{\"mode\":\"saturation\",\"clients\":{},\"pipeline\":{},{},\"roundtrips\":{},\"wall_ms\":{:.1},\"throughput_per_sec\":{:.1},\"p50_us\":{:.1},\"p99_us\":{:.1},\"errors\":{}}}",
             self.clients,
             self.pipeline,
+            work,
             self.total_roundtrips,
             self.wall.as_secs_f64() * 1000.0,
             self.throughput_per_sec,
@@ -325,13 +334,55 @@ impl SaturationResult {
 /// them. The tasks continue on the runtime until their deadline or read timeout
 /// fires (or the runtime shuts down); no aggregated result is produced.
 pub async fn run_saturation(cfg: LoadConfig, pipeline: usize) -> SaturationResult {
+    run_saturation_inner(cfg, pipeline, None).await
+}
+
+/// Run the saturation path until every successful client completes exactly
+/// `roundtrips_per_client` requests.
+///
+/// This is the counter-attribution counterpart to [`run_saturation`]. Matching
+/// DREAM and OTP legs execute the same application work instead of doing more
+/// work on the faster VM during a fixed wall-clock window. A client that fails
+/// contributes one error and fewer completions, so callers must require zero
+/// errors and the exact aggregate count before accepting a measurement.
+///
+/// A zero target is rejected as one client error per configured client. It is
+/// not a useful performance subject and cannot establish that the application
+/// path was exercised.
+pub async fn run_saturation_fixed(
+    cfg: LoadConfig,
+    pipeline: usize,
+    roundtrips_per_client: u64,
+) -> SaturationResult {
+    run_saturation_inner(cfg, pipeline, Some(roundtrips_per_client)).await
+}
+
+async fn run_saturation_inner(
+    cfg: LoadConfig,
+    pipeline: usize,
+    roundtrips_per_client: Option<u64>,
+) -> SaturationResult {
     let pipeline = pipeline.max(1);
+    if roundtrips_per_client == Some(0) {
+        return SaturationResult {
+            clients: cfg.clients,
+            pipeline,
+            roundtrips_per_client,
+            total_roundtrips: 0,
+            wall: Duration::ZERO,
+            throughput_per_sec: 0.0,
+            p50_us: 0.0,
+            p99_us: 0.0,
+            errors: cfg.clients as u64,
+        };
+    }
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {
         Some(c) => c,
         None => {
             return SaturationResult {
                 clients: cfg.clients,
                 pipeline,
+                roundtrips_per_client,
                 total_roundtrips: 0,
                 wall: Duration::ZERO,
                 throughput_per_sec: 0.0,
@@ -348,7 +399,7 @@ pub async fn run_saturation(cfg: LoadConfig, pipeline: usize) -> SaturationResul
         let cfg = cfg.clone();
         let tls = tls.clone();
         handles.push(tokio::spawn(async move {
-            one_client_pipelined(id, cfg, tls, pipeline).await
+            one_client_pipelined(id, cfg, tls, pipeline, roundtrips_per_client).await
         }));
     }
 
@@ -391,6 +442,7 @@ pub async fn run_saturation(cfg: LoadConfig, pipeline: usize) -> SaturationResul
     SaturationResult {
         clients: cfg.clients,
         pipeline,
+        roundtrips_per_client,
         total_roundtrips: total,
         wall,
         throughput_per_sec: throughput,
@@ -413,6 +465,7 @@ async fn one_client_pipelined(
     cfg: LoadConfig,
     tls: Arc<ClientConfig>,
     pipeline: usize,
+    roundtrips_per_client: Option<u64>,
 ) -> Result<Vec<u64>, String> {
     let mut ws = ws_connect(cfg.port, "/socket/websocket", "vsn=2.0.0", tls)
         .await
@@ -444,12 +497,15 @@ async fn one_client_pipelined(
 
     use std::collections::HashMap;
     let mut samples = Vec::new();
-    let deadline = Instant::now() + cfg.duration;
+    let work_limit = match roundtrips_per_client {
+        Some(completions) => SaturationWorkLimit::Fixed { completions },
+        None => SaturationWorkLimit::Deadline(Instant::now() + cfg.duration),
+    };
     let mut next_ref: u64 = 1;
     let mut inflight: HashMap<u64, Instant> = HashMap::with_capacity(pipeline);
 
     // Prime the pipeline.
-    for _ in 0..pipeline {
+    for _ in 0..work_limit.initial_window(pipeline) {
         let r = next_ref;
         next_ref += 1;
         let msg = format!(r#"["{join_ref}","{r}","{topic}","ping",{{}}]"#);
@@ -473,7 +529,7 @@ async fn one_client_pipelined(
         if let Some(t0) = inflight.remove(&r) {
             samples.push(t0.elapsed().as_micros() as u64);
         }
-        if Instant::now() < deadline {
+        if work_limit.should_refill(next_ref - 1, Instant::now()) {
             let nr = next_ref;
             next_ref += 1;
             let msg = format!(r#"["{join_ref}","{nr}","{topic}","ping",{{}}]"#);
@@ -483,6 +539,30 @@ async fn one_client_pipelined(
     }
     let _ = ws.close().await;
     Ok(samples)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SaturationWorkLimit {
+    Deadline(Instant),
+    Fixed { completions: u64 },
+}
+
+impl SaturationWorkLimit {
+    fn initial_window(self, pipeline: usize) -> usize {
+        match self {
+            Self::Deadline(_) => pipeline,
+            Self::Fixed { completions } => usize::try_from(completions)
+                .unwrap_or(usize::MAX)
+                .min(pipeline),
+        }
+    }
+
+    fn should_refill(self, sent: u64, now: Instant) -> bool {
+        match self {
+            Self::Deadline(deadline) => now < deadline,
+            Self::Fixed { completions } => sent < completions,
+        }
+    }
 }
 
 // ===========================================================================
@@ -2007,6 +2087,40 @@ async fn read_until_double_crlf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_saturation_limit_never_sends_more_than_target() {
+        let limit = SaturationWorkLimit::Fixed { completions: 3 };
+        assert_eq!(limit.initial_window(8), 3);
+        assert!(limit.should_refill(2, Instant::now()));
+        assert!(!limit.should_refill(3, Instant::now()));
+
+        let wider = SaturationWorkLimit::Fixed { completions: 100 };
+        assert_eq!(wider.initial_window(8), 8);
+    }
+
+    #[test]
+    fn saturation_json_identifies_fixed_and_duration_work() {
+        let mut result = SaturationResult {
+            clients: 4,
+            pipeline: 8,
+            roundtrips_per_client: Some(25),
+            total_roundtrips: 100,
+            wall: Duration::from_millis(10),
+            throughput_per_sec: 10_000.0,
+            p50_us: 12.0,
+            p99_us: 20.0,
+            errors: 0,
+        };
+        let fixed = result.to_json();
+        assert!(fixed.contains("\"work_limit\":\"fixed\""));
+        assert!(fixed.contains("\"roundtrips_per_client\":25"));
+
+        result.roundtrips_per_client = None;
+        let duration = result.to_json();
+        assert!(duration.contains("\"work_limit\":\"duration\""));
+        assert!(!duration.contains("roundtrips_per_client"));
+    }
 
     #[test]
     fn phoenix_message_ref_reads_the_wire_reference_field() {

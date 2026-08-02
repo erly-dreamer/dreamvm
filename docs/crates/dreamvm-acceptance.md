@@ -101,5 +101,11 @@ performance harness under `docs/perf/` and `scripts/`. This crate provides the
 clients and smoke-level measurements they need, but it should not turn normal
 acceptance runs into benchmark campaigns.
 
+The `ws-load-client` saturation mode is duration-bounded by default for the
+ordinary throughput curve. Its optional `--roundtrips-per-client` limit runs an
+exact positive completion count on every successful client. Counter campaigns
+use that form so DREAM and OTP execute the same request work, and reject any
+result with a client error or an incomplete aggregate count.
+
 The crate is excluded from `cargo xtask check-layers` because its runtime
 dependencies are test-only. Shipped DREAM artifacts do not link this harness.
