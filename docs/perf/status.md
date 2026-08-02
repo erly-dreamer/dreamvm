@@ -18,6 +18,8 @@ The retained startup and multi-VM AOT matrix is in
 [aot-multivm-startup-2026-08-02.md](runs/aot-multivm-startup-2026-08-02.md).
 The bounded native-cost observation is in
 [native-cost-encode-hex-2026-08-02.md](runs/native-cost-encode-hex-2026-08-02.md).
+The second bounded observation is in
+[native-cost-term-to-binary-2026-08-02.md](runs/native-cost-term-to-binary-2026-08-02.md).
 
 ## CPU instruction baseline
 
@@ -213,6 +215,13 @@ growing physical work: about 648 fixed instructions plus 23.303 instructions
 per input byte over the tested range, with R squared `0.9999998908`. Its
 explicit authoritative reduction policy remains unchanged, and the evidence
 packet emits no policy recommendation.
+
+The second campaign classifies `erlang:term_to_binary/1` as growing over
+proper lists: about 3,360 fixed instructions plus 248.826 instructions per
+list cell over 0 through 4,000 cells, with R squared `0.9999868238`. The 0
+through 1,024-cell sensitivity fit also passes at `0.9998339904`. Its explicit
+authoritative cost of 1 remains unchanged, and the evidence packet emits no
+policy recommendation.
 
 ## Jiffy native path
 

@@ -89,6 +89,10 @@ commitments nor completed work.
   disposition and emits no policy recommendation.
 - [x] Publish the reproducible maintainer runbook and preserve measurement
   evidence separately from scheduler policy.
+- [x] Retain bounded observations for `binary:encode_hex/1` over input bytes
+  and `erlang:term_to_binary/1` over proper-list cells. Both are growing
+  physical-work classifications with exact executable and pinned-OTP evidence;
+  neither changes source policy or recommends a reduction value.
 
 ### N3 — paused sample and row generation
 

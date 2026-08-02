@@ -223,7 +223,12 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
 
 ## `erlang:term_to_binary/1` observational campaign
 
-The next bounded campaign isolates the encode half of the maintained ETF
+The first retained run of this campaign is recorded in
+[native-cost-term-to-binary-2026-08-02.md](runs/native-cost-term-to-binary-2026-08-02.md).
+It is accepted observational evidence and leaves the explicit source cost
+unchanged. The commands below remain the reproduction procedure.
+
+This bounded campaign isolates the encode half of the maintained ETF
 round-trip workload. It observes `erlang:term_to_binary/1` over proper lists;
 it does not attribute the broad row's decode, checksum, Erlang loop, proplist,
 bignum, binary-leaf, or VM-tier work. The source's explicit descriptor cost of
