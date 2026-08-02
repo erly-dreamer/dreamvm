@@ -80,6 +80,8 @@ Both message rigs select one scheduler through their escript emulator
 directive and fail unless `erlang:system_info(schedulers)` confirms that live
 count. Harnesses must reject a sample unless `requested` and `completed` are
 equal; `elapsed_ms` retains the same timed workload boundary across all modes.
+The retained X, Y, and other root attribution is recorded in
+[process GC root composition](runs/process-gc-root-composition-2026-08-02.md).
 For Phoenix saturation attribution, set `ROUNDTRIPS_PER_CLIENT` on
 `scripts/perf-phoenix-liveview-load.sh`. The harness then requires the same
 positive per-client completion count and zero errors on both VMs instead of
@@ -135,6 +137,9 @@ major_evacuated_words) / (2 * list_cells_constructed)`: a byte charlist uses
 two BEAM words per cons cell, so a ratio above one means the spine moved more
 than once on average. Retain the raw request, escalation, pass, root-slot, kept,
 and dropped counters beside that derived diagnostic.
+The provenance-adoption follow-up and remaining 0.58-spine movement are
+recorded in
+[passive socket list trap adoption](runs/socket-list-trap-adoption-2026-08-02.md).
 
 The focused bit-match walk uses a same-process-shape zero-work control and
 requires internal evidence that each subject ran in the requested tier. Its
