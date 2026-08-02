@@ -84,6 +84,11 @@
 //! through the BEAM BIF surface driven by the `dreamvm-interp` interpreter. The
 //! `erly-ets-snapshot` and `erly-disk-log` format crates own the on-disk
 //! representation used by `ets:tab2file` and `ets:file2tab`.
+//! Snapshot restore returns the same public handle shape as `ets:new/2`: the
+//! table-name atom for a named table and an ETS magic-reference tid for an
+//! unnamed table. That returned handle is immediately valid for lookup and
+//! every other ETS operation; the registry's numeric [`TableId`] never crosses
+//! the BEAM boundary.
 //!
 //! # Runtime stance and limitations
 //!

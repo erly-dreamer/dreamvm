@@ -65,6 +65,11 @@ leaves no default row and concurrent first updates cannot overwrite each
 other. `ets:new/2` now requires an atom name for anonymous tables too, and its
 two-element `{heir, Pid}` option matches OTP's silent ownership transfer while
 the explicit three-element form remains message-bearing.
+Snapshot restore now returns and loads through the restored table's public
+handle—its name atom or ETS magic-reference tid—without leaking an internal
+numeric ID. `tab2file/3` option failures are ordinary error tuples, missing
+names and stale tids return `badtab`, invalid identifiers still raise
+`badarg`, and validation failures leave an existing destination untouched.
 
 Process edge behavior now matches OTP when monitor tags, exit cleanup, and
 timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor

@@ -311,6 +311,16 @@ allocate a fresh binding vector for every candidate.
 snapshot header. Format parsing errors remain typed at the boundary and are
 translated to the BEAM result shape by the BIF shim.
 
+`file2tab/1` returns the restored table's public BEAM handle and uses that same
+handle while loading objects: the name atom for a named table, or the ETS
+magic-reference tid for an unnamed table. Internal numeric `TableId` values do
+not escape through snapshot restore. `tab2file/3` validates the table before
+its options or destination, returns `unknown_option` and `malformed_option`
+failures as ordinary `{error, Reason}` values, and leaves the destination
+untouched when validation fails. A missing atom name or stale ETS tid is a
+well-formed table identifier and returns `{error,badtab}`; tuples, integers,
+and ordinary references are invalid identifiers and raise `badarg`.
+
 ## Errors
 
 `EtsError` is the Rust boundary type. BEAM-facing dispatch converts it to the

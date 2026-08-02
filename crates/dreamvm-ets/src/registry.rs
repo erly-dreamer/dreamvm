@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_term::{
     MagicPayload, Pid as DreamPid, Ref as DreamRef, ReprView, Term, VmIdentityDomain,
-    magic_ref_counter_words, next_ref_counter, ref_counter_words,
+    magic_ref_counter_words, next_ref_counter,
 };
 
 use dreamvm_bif_traits::BifProcess;
@@ -131,23 +131,13 @@ impl TableId {
     }
 }
 
-/// Mint a fresh node-local Erlang reference from the VM-wide ref counter.
+/// Opaque payload carried by an ETS table's public magic-reference handle.
 ///
-/// Used for the ETS tid (`ets:new/2`) and the compiled match-spec handle
-/// (`ets:match_spec_compile/1`), both of which OTP represents as references.
-/// The returned wrapper retains `domain` provenance. Its visible node and
-/// creation therefore follow this VM through distribution activation, stop,
-/// and restart exactly like a reference from `make_ref/0`; no fixed
-/// `nonode@nohost` or creation-zero identity is reconstructed here. ETS tids
-/// and compiled match-spec references remain node-local handles and are not
-/// usable when imported from another VM.
-fn mint_local_ref(domain: &VmIdentityDomain) -> DreamRef {
-    let counter = next_ref_counter();
-    let words = ref_counter_words(counter);
-    domain
-        .mint_ref(words)
-        .expect("mint_local_ref: valid ref inputs")
-}
+/// The payload survives table deletion as long as BEAM code retains the tid.
+/// That lets wrapper functions distinguish a stale, structurally valid ETS tid
+/// from an ordinary reference, exactly as OTP's ETS magic binary does.
+#[derive(Debug)]
+struct EtsTid;
 
 type CompiledMatchSpecIndex = Mutex<HashMap<DreamRef, Weak<CompiledMatchSpec>>>;
 
@@ -381,9 +371,15 @@ impl EtsRegistry {
         // (`Arc`) and its complete closure is heap-independent. The detached
         // wrapper is the public boundary for this invariant; a caller cannot
         // merely make an outer box atomic around process-local children.
-        let er = mint_local_ref(&self.identity_domain);
+        let er = self
+            .identity_domain
+            .mint_magic_ref(magic_ref_counter_words(next_ref_counter()))
+            .expect("ETS tid magic-reference inputs are valid");
         self.ref_to_id.insert(er.clone(), id);
-        let tid_term = dreamvm_term::OffHeapTerm::detach(&Term::reference(er));
+        let tid_term = dreamvm_term::OffHeapTerm::detach(&Term::magic_reference(
+            er,
+            MagicPayload::new(Arc::new(EtsTid)),
+        ));
         self.tid_refs.insert(id, tid_term.clone());
 
         // Store the tid reference inside the table so `ets:info(T, id)` can
@@ -403,6 +399,24 @@ impl EtsRegistry {
     /// message report. `None` only for an unknown id.
     pub fn tid_term_for(&self, id: TableId) -> Option<Term> {
         self.tid_refs.get(&id).map(|term| term.as_term().clone())
+    }
+
+    /// Whether `term` is a public ETS tid rather than an ordinary reference.
+    ///
+    /// A live handle can be recognized either by its typed magic payload or by
+    /// the live reverse index (the latter preserves same-VM ETF reattachment).
+    /// A stale handle retains only its payload, which is sufficient for wrapper
+    /// functions such as `ets:tab2file/2,3` to return `{error,badtab}` instead
+    /// of treating it as a structurally invalid reference.
+    pub(crate) fn is_ets_tid(&self, term: &Term) -> bool {
+        if term
+            .magic_payload()
+            .and_then(|payload| payload.downcast_ref::<EtsTid>())
+            .is_some()
+        {
+            return true;
+        }
+        matches!(term.view(), ReprView::Ref(reference) if self.ref_to_id.contains_key(reference))
     }
 
     // -----------------------------------------------------------------------
@@ -760,7 +774,7 @@ impl EtsRegistry {
     // -----------------------------------------------------------------------
 
     /// Return every visible table as a Term. Named tables surface under their
-    /// atom name; anonymous tables under their numeric `TableId`. The
+    /// atom name; anonymous tables under their magic-reference tid. The
     /// ordering is unspecified (OTP itself does not guarantee an order).
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_all_0`.
@@ -774,8 +788,8 @@ impl EtsRegistry {
         for (id, arc) in &self.tables {
             let t: &Table = arc;
             // A named table reports its name atom; an anonymous one reports
-            // its numeric tid (mirrors OTP `ets:all/0` -> table identifier
-            // which is the atom for named tables, the integer otherwise).
+            // its magic-reference tid (mirrors OTP `ets:all/0` -> table identifier,
+            // which is the atom for named tables and the reference otherwise).
             //
             // Gate on `named_table`, NOT on `name.is_some()`: an unnamed table
             // also carries a metadata `name` (its `ets:info(T, name)` value,
@@ -815,7 +829,8 @@ impl EtsRegistry {
         for arc in self.tables.values() {
             let t: &Table = arc;
             // Crashdump display: a named table shows its atom name; an unnamed
-            // table shows its numeric tid. Gate on `named_table`, not on
+            // table shows its internal numeric id in this maintainer-only
+            // snapshot. Gate on `named_table`, not on
             // `name.is_some()` -- every table now carries a creation-name as
             // metadata, but the crashdump identifier for an unnamed table is its
             // tid (mirrors OTP's crashdump `=ets:` slot).
@@ -3957,8 +3972,8 @@ mod tests {
         let words = reference.ids();
         let foreign = Term::reference(
             foreign_domain
-                .mint_ref([words[0], words[1], words[2]])
-                .expect("ordinary ETS reference words"),
+                .mint_magic_ref([words[0], words[1], words[2]])
+                .expect("ETS magic-reference words"),
         );
 
         assert!(matches!(reg.resolve(&foreign), Err(EtsError::NoSuchTable)));

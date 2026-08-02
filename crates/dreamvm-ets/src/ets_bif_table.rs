@@ -1019,15 +1019,16 @@ fn shim_tab2file_2(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    tab2file_write(caller, &args[0], &args[1], &[], ets)
+    tab2file_write(caller, &args[0], &args[1], None, ets)
 }
 
 /// `ets:tab2file/3` -- dump a table to disk, honouring `{extended_info, [...]}`.
 ///
 /// Supported options: `{extended_info, [object_count | md5sum]}` (emits the
-/// `['$end_of_table', [{count,N}] ++ [{md5,Digest}]]` trailer) and `sync`
-/// (no-op: DREAM's whole-file write is already durable). Unknown options raise
-/// `{error, {unknown_option, Opt}}`, matching `ets.erl::parse_ft_info_options`.
+/// `['$end_of_table', [{count,N}] ++ [{md5,Digest}]]` trailer) and
+/// `{sync, boolean()}` (a durability no-op for the whole-file write). Unknown and malformed
+/// option-list entries return ordinary `{error, Reason}` tuples, matching
+/// `ets.erl::parse_ft_options/1`.
 ///
 /// OTP source: `lib/stdlib/src/ets.erl` `tab2file/3` + `parse_ft_options/1`.
 fn shim_tab2file_3(
@@ -1036,8 +1037,7 @@ fn shim_tab2file_3(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
-    let extended = parse_tab2file_options(&args[2])?;
-    tab2file_write(caller, &args[0], &args[1], &extended, ets)
+    tab2file_write(caller, &args[0], &args[1], Some(&args[2]), ets)
 }
 
 /// Shared writer for `tab2file/2,3`: collect the table metadata + objects,
@@ -1047,22 +1047,46 @@ fn tab2file_write(
     caller: &DreamPid,
     tab: &Term,
     file: &Term,
-    extended_info: &[erly_ets_snapshot::EtsExtendedInfo],
+    options: Option<&Term>,
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     use erly_ets_snapshot::{EtsHeader, EtsKind, EtsProtection};
 
+    // Collect metadata + objects under a single read lock (matches OTP taking
+    // ets:info before parsing options or touching the destination file).
+    // At this public wrapper boundary, only an atom or an ETS tid is a valid
+    // table identifier. A missing name or stale ETS tid returns `{error,
+    // badtab}`; structurally invalid terms and ordinary references raise
+    // `badarg`, exactly like OTP's ets.erl wrapper around ets:info/1.
+    let (meta, objects) = {
+        let registry = ets.read().expect("ets registry lock poisoned");
+        let structurally_valid =
+            matches!(tab.view(), ReprView::Atom(_)) || registry.is_ets_tid(tab);
+        if !structurally_valid {
+            return Err(crate::EtsError::BadArg.into_exception());
+        }
+        match registry.tab2file_meta(tab, caller) {
+            Ok(snapshot) => snapshot,
+            Err(crate::EtsError::NoSuchTable | crate::EtsError::AccessDenied) => {
+                return Ok(tab2file_error(atom_term("badtab")));
+            }
+            Err(error) => return Err(error.into_exception()),
+        }
+    };
+
+    let extended_info = match options {
+        None => Vec::new(),
+        Some(options) => match parse_tab2file_options(options) {
+            Ok(extended) => extended,
+            Err(Tab2FileOptionsError::NotList) => {
+                return Err(Exception::function_clause_no_interner());
+            }
+            Err(error) => return Ok(error.into_result()),
+        },
+    };
+
     let filename =
         flatten_charlist_or_binary(file).ok_or_else(|| crate::EtsError::BadArg.into_exception())?;
-
-    // Collect metadata + objects under a single read lock (matches OTP taking
-    // ets:info before the dump). `tab2file_meta` resolves the table id (and
-    // raises badarg via EtsError when the table is gone, as OTP does).
-    let (meta, objects) = ets
-        .read()
-        .expect("ets registry lock poisoned")
-        .tab2file_meta(tab, caller)
-        .map_err(|e| e.into_exception())?;
 
     // Header name: the table's creation-name atom, carried for EVERY table
     // (named or not), matching `ets:info(T, name)` and OTP's tab2file header
@@ -1124,7 +1148,7 @@ fn tab2file_write(
         // ?MINOR_F2T_VERSION). The writer emits these unconditionally.
         major_version: 1,
         minor_version: 0,
-        extended_info: extended_info.to_vec(),
+        extended_info,
         extras,
     };
 
@@ -1148,23 +1172,26 @@ fn tab2file_write(
 
 /// Parse `tab2file/3`'s option list into the requested `extended_info` flags.
 ///
-/// Accepts `{extended_info, [object_count | md5sum]}` and the bare `sync`
-/// option (a durability no-op for whole-file writes). Anything else raises
-/// `{error, {unknown_option, Opt}}` to mirror OTP's `parse_ft_options/1`.
+/// Accepts one `{extended_info, [object_count | md5sum]}` entry plus any number
+/// of `{sync, true | false}` entries. Unknown entries and improper list tails
+/// retain OTP's distinct `unknown_option` / `malformed_option` reasons.
 fn parse_tab2file_options(
     opts: &Term,
-) -> Result<Vec<erly_ets_snapshot::EtsExtendedInfo>, Exception> {
+) -> Result<Vec<erly_ets_snapshot::EtsExtendedInfo>, Tab2FileOptionsError> {
+    if !matches!(opts.view(), ReprView::Nil | ReprView::Cons(_, _)) {
+        return Err(Tab2FileOptionsError::NotList);
+    }
     let mut extended = Vec::new();
     let mut cur = opts.clone();
+    let mut saw_extended_info = false;
     loop {
         match cur.view() {
             ReprView::Nil => break,
             ReprView::Cons(h, t) => {
-                parse_one_tab2file_option(h, &mut extended)?;
+                parse_one_tab2file_option(h, &mut extended, &mut saw_extended_info)?;
                 cur = t.clone();
             }
-            // Improper list / non-list options argument: badarg.
-            _ => return Err(crate::EtsError::BadArg.into_exception()),
+            _ => return Err(Tab2FileOptionsError::Malformed(cur)),
         }
     }
     Ok(extended)
@@ -1174,19 +1201,25 @@ fn parse_tab2file_options(
 fn parse_one_tab2file_option(
     opt: &Term,
     extended: &mut Vec<erly_ets_snapshot::EtsExtendedInfo>,
-) -> Result<(), Exception> {
+    saw_extended_info: &mut bool,
+) -> Result<(), Tab2FileOptionsError> {
     use erly_ets_snapshot::EtsExtendedInfo;
 
     match opt.view() {
-        // `sync` (bare atom): durability no-op for whole-file writes.
-        ReprView::Atom(idx) if idx.atom().as_str() == "sync" => Ok(()),
         ReprView::Tuple(elems) if elems.len() == 2 => {
             let key = match elems[0].view() {
                 ReprView::Atom(idx) => idx.atom().as_str().to_string(),
-                _ => return Err(unknown_option_error(opt)),
+                _ => return Err(Tab2FileOptionsError::Unknown(opt.clone())),
             };
             match key.as_str() {
-                "extended_info" => {
+                "sync"
+                    if matches!(elems[1].view(), ReprView::Atom(a)
+                        if matches!(a.atom().as_str(), "true" | "false")) =>
+                {
+                    Ok(())
+                }
+                "extended_info" if !*saw_extended_info => {
+                    *saw_extended_info = true;
                     let mut list = elems[1].clone();
                     loop {
                         match list.view() {
@@ -1199,30 +1232,51 @@ fn parse_one_tab2file_option(
                                     ReprView::Atom(a) if a.atom().as_str() == "md5sum" => {
                                         extended.push(EtsExtendedInfo::Md5Sum);
                                     }
-                                    _ => return Err(unknown_option_error(opt)),
+                                    _ => {
+                                        return Err(Tab2FileOptionsError::Unknown(list_from_vec(
+                                            vec![Term::tuple(vec![
+                                                atom_term("extended_info"),
+                                                list_from_vec(vec![h.clone()]),
+                                            ])],
+                                        )));
+                                    }
                                 }
                                 list = t.clone();
                             }
-                            _ => return Err(unknown_option_error(opt)),
+                            _ => return Err(Tab2FileOptionsError::Malformed(list)),
                         }
                     }
                 }
-                // `{sync, true|false}` tuple form: durability no-op.
-                "sync" => Ok(()),
-                _ => Err(unknown_option_error(opt)),
+                _ => Err(Tab2FileOptionsError::Unknown(opt.clone())),
             }
         }
-        _ => Err(unknown_option_error(opt)),
+        _ => Err(Tab2FileOptionsError::Unknown(opt.clone())),
     }
 }
 
-/// Build `{error, {unknown_option, Opt}}` for an unrecognised `tab2file/3`
-/// option (mirrors OTP `parse_ft_options/1`'s `throw({unknown_option, Opt})`).
-fn unknown_option_error(opt: &Term) -> Exception {
-    Exception::error(Term::tuple(vec![
-        atom_term("error"),
-        Term::tuple(vec![atom_term("unknown_option"), opt.clone()]),
-    ]))
+#[derive(Debug)]
+enum Tab2FileOptionsError {
+    Unknown(Term),
+    Malformed(Term),
+    NotList,
+}
+
+impl Tab2FileOptionsError {
+    fn into_result(self) -> Term {
+        match self {
+            Self::Unknown(option) => {
+                tab2file_error(Term::tuple(vec![atom_term("unknown_option"), option]))
+            }
+            Self::Malformed(tail) => {
+                tab2file_error(Term::tuple(vec![atom_term("malformed_option"), tail]))
+            }
+            Self::NotList => unreachable!("non-list options raise function_clause"),
+        }
+    }
+}
+
+fn tab2file_error(reason: Term) -> Term {
+    Term::tuple(vec![atom_term("error"), reason])
 }
 
 /// Map an `io::Error` from the file write to OTP's `{error, Reason}` shape.
@@ -1419,12 +1473,19 @@ fn shim_file2tab_1(
     // Create the new table. new_table mutates the directory: write lock.
     use crate::registry::parse_table_options;
     let table_opts = parse_table_options(&opts_term).map_err(|e| e.into_exception())?;
-    let tid = ets
-        .write()
-        .expect("ets registry lock poisoned")
-        .new_table(name_term, table_opts, caller.clone())
-        .map_err(|e| e.into_exception())?;
-    let tid_term = tid.to_term();
+    let table_term = {
+        let mut registry = ets.write().expect("ets registry lock poisoned");
+        let tid = registry
+            .new_table(name_term.clone(), table_opts, caller.clone())
+            .map_err(|e| e.into_exception())?;
+        if header.named_table {
+            name_term
+        } else {
+            registry
+                .tid_term_for(tid)
+                .expect("freshly restored table must carry a public ETS tid")
+        }
+    };
 
     // Convert and insert each object.
     // `erly_etf::Term` -> `dreamvm_term::Term` via etf_to_dream_unindexed (same
@@ -1436,12 +1497,12 @@ fn shim_file2tab_1(
             let err = Term::tuple(vec![atom_term("error"), atom_term("badfile")]);
             Exception::error(err)
         })?;
-        reg.insert(&tid_term, caller, dream_obj)
+        reg.insert(&table_term, caller, dream_obj)
             .map_err(|e| e.into_exception())?;
     }
     drop(reg);
 
-    Ok(Term::tuple(vec![atom_term("ok"), tid_term]))
+    Ok(Term::tuple(vec![atom_term("ok"), table_term]))
 }
 
 /// Build a proper Erlang list term from a `Vec<Term>`.
@@ -2909,6 +2970,10 @@ mod tests {
             }
             other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
         };
+        assert!(
+            matches!(tid.view(), ReprView::Ref(_)) && tid.magic_payload().is_some(),
+            "unnamed restore must return an ETS magic-reference tid, got {tid:?}"
+        );
 
         // The fixture has 3 objects: {a,1,hello}, {b,2,world}, {c,3,<<1,2,3>>}.
         let info_of = |key: &str| -> Term {
@@ -3056,6 +3121,10 @@ mod tests {
             ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
             other => panic!("file2tab must return {{ok, Tid}}, got {other:?}"),
         };
+        assert!(
+            matches!(tid2.view(), ReprView::Ref(_)) && tid2.magic_payload().is_some(),
+            "unnamed round-trip must return an ETS magic-reference tid"
+        );
 
         let info_of = |key: &str| -> Term {
             shim_info_2(&caller_pid(), &[tid2.clone(), atom_arg(key)], &ets2).unwrap()
@@ -3302,24 +3371,20 @@ mod tests {
     #[test]
     fn tab2file_3_unknown_option_errors() {
         let ets = make_ets();
-        let _tid = make_fixture_table(&ets);
+        let tid = make_fixture_table(&ets);
         let bogus = list_arg(vec![Term::tuple(vec![
             atom_arg("not_a_real_option"),
             atom_arg("whatever"),
         ])]);
         let err = shim_tab2file_3(
             &caller_pid(),
-            &[
-                atom_arg("dream_test_table"),
-                filename_arg("/tmp/never.ets"),
-                bogus,
-            ],
+            &[tid, filename_arg("/tmp/never.ets"), bogus],
             &ets,
         )
-        .expect_err("unknown option must error");
+        .expect("unknown option must return an ordinary error tuple");
         assert!(
             format!("{err:?}").contains("unknown_option"),
-            "error must carry unknown_option (got {err:?})"
+            "result must carry unknown_option (got {err:?})"
         );
     }
 
@@ -3360,8 +3425,20 @@ mod tests {
 
         // file2tab restores the named table; whereis finds it by name.
         let ets2 = make_ets();
-        shim_file2tab_1(&caller_pid(), &[filename_arg(&path_str)], &ets2)
+        let restored = shim_file2tab_1(&caller_pid(), &[filename_arg(&path_str)], &ets2)
             .expect("file2tab on named-table dump");
+        let restored_handle = match restored.view() {
+            ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
+            other => panic!("file2tab must return {{ok, Table}}, got {other:?}"),
+        };
+        assert!(
+            matches!(restored_handle.view(), ReprView::Atom(a)
+                if a.atom().as_str() == "cfg_table"),
+            "named restore must return its name atom"
+        );
+        let rows = shim_lookup_2(&caller_pid(), &[restored_handle, atom_arg("k")], &ets2)
+            .expect("returned named handle must address restored contents");
+        assert!(matches!(rows.view(), ReprView::Cons(_, _)));
         let resolved = shim_whereis_1(&caller_pid(), &[atom_arg("cfg_table")], &ets2).unwrap();
         assert!(
             !matches!(resolved.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
