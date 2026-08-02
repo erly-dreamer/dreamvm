@@ -62,16 +62,18 @@ use erly_symbols::Atom;
 /// reference is dropped (OTP: "automatically garbage collected when they are no
 /// longer referenced").
 struct CountersResource {
+    /// Backend selected by `new/2`, retained to reject forged tag swaps.
+    backend: Backend,
     /// One atomic per logical counter. `cells.len()` is the array size.
     cells: Vec<AtomicI64>,
 }
 
 impl CountersResource {
     /// Allocate a zero-initialised counters array of `size` cells.
-    fn new(size: usize) -> Arc<Self> {
+    fn new(size: usize, backend: Backend) -> Arc<Self> {
         let mut cells = Vec::with_capacity(size);
         cells.resize_with(size, || AtomicI64::new(0));
-        Arc::new(Self { cells })
+        Arc::new(Self { backend, cells })
     }
 
     /// Produce a `ResourceRef` from this `Arc<CountersResource>`.
@@ -100,13 +102,21 @@ impl ErasedResource for CountersResource {
 // Argument extraction
 // ---------------------------------------------------------------------------
 
-/// The two OTP counters backends. They share value semantics; the tag only
-/// affects `info/1`'s map shape (atomics exposes `min`/`max`, the
-/// write_concurrency backend does not).
+/// The two OTP counters backends. They share value semantics, but retain
+/// distinct opaque resource identities and `info/1` map shapes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Atomics,
     WriteConcurrency,
+}
+
+impl Backend {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Atomics => "atomics",
+            Self::WriteConcurrency => "write_concurrency",
+        }
+    }
 }
 
 /// Borrow the backing `CountersResource` for a counters-ref term and apply `f`.
@@ -153,6 +163,9 @@ where
         .ok_or_else(Exception::badarg_no_interner)?;
     #[cfg(feature = "test-observability")]
     record_native_boundary_event(NativeBoundaryEvent::ResourceDowncast);
+    if res_ref.backend != backend {
+        return Err(Exception::badarg_no_interner());
+    }
     f(backend, res_ref)
 }
 
@@ -293,8 +306,8 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
     //   [atomics]           -> atomics
     //   [write_concurrency] -> write_concurrency
     // Anything else -> badarg.
-    let tag = match opts.view() {
-        ReprView::Nil => "atomics",
+    let backend = match opts.view() {
+        ReprView::Nil => Backend::Atomics,
         ReprView::Cons(cell_h, cell_t) => {
             let (head, tail) = (cell_h, cell_t);
             // Must be a single-element proper list.
@@ -303,8 +316,8 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
             }
             match head.view() {
                 ReprView::Atom(a) => match a.atom().as_str() {
-                    "atomics" => "atomics",
-                    "write_concurrency" => "write_concurrency",
+                    "atomics" => Backend::Atomics,
+                    "write_concurrency" => Backend::WriteConcurrency,
                     _ => return Err(Exception::badarg_no_interner()),
                 },
                 _ => return Err(Exception::badarg_no_interner()),
@@ -313,8 +326,11 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let resource = CountersResource::new(n).into_resource_ref();
-    Ok(Term::tuple(vec![atom(tag), Term::resource(resource)]))
+    let resource = CountersResource::new(n, backend).into_resource_ref();
+    Ok(Term::tuple(vec![
+        atom(backend.tag()),
+        Term::resource(resource),
+    ]))
 }
 
 // ---------------------------------------------------------------------------

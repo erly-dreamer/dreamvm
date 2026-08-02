@@ -410,11 +410,16 @@ impl ErasedResource for ForeignResource {
 #[test]
 fn checked_add_rejects_every_opaque_ref_validation_boundary() {
     let table = BifTable::new();
-    let counter = new_counter(&table, 1, nil());
-    let ReprView::Tuple(parts) = counter.view() else {
+    let atomics = new_counter(&table, 1, list(vec![atom_term("atomics")]));
+    let write_concurrency = new_counter(&table, 1, list(vec![atom_term("write_concurrency")]));
+    let ReprView::Tuple(atomics_parts) = atomics.view() else {
         panic!("counter ref must be a tuple");
     };
-    let resource = parts[1].clone();
+    let ReprView::Tuple(write_concurrency_parts) = write_concurrency.view() else {
+        panic!("counter ref must be a tuple");
+    };
+    let atomics_resource = atomics_parts[1].clone();
+    let write_concurrency_resource = write_concurrency_parts[1].clone();
     let foreign = Term::resource(ResourceRef::from_erased(
         Arc::new(ForeignResource(AtomicBool::new(false))),
         "tests::ForeignResource",
@@ -423,9 +428,11 @@ fn checked_add_rejects_every_opaque_ref_validation_boundary() {
     let malformed = [
         atom_term("not_a_ref"),
         Term::tuple(vec![atom_term("atomics")]),
-        Term::tuple(vec![atom_term("bogus"), resource.clone()]),
+        Term::tuple(vec![atom_term("bogus"), atomics_resource.clone()]),
         Term::tuple(vec![atom_term("atomics"), atom_term("not_a_resource")]),
         Term::tuple(vec![atom_term("atomics"), foreign]),
+        Term::tuple(vec![atom_term("atomics"), write_concurrency_resource]),
+        Term::tuple(vec![atom_term("write_concurrency"), atomics_resource]),
     ];
     for (case, bad_ref) in malformed.iter().enumerate() {
         assert_badarg(
@@ -434,7 +441,12 @@ fn checked_add_rejects_every_opaque_ref_validation_boundary() {
         );
     }
 
-    assert_eq!(get(&table, &counter, 1), 0, "rejected refs cannot update");
+    assert_eq!(get(&table, &atomics, 1), 0, "rejected refs cannot update");
+    assert_eq!(
+        get(&table, &write_concurrency, 1),
+        0,
+        "rejected refs cannot update"
+    );
 }
 
 #[test]
