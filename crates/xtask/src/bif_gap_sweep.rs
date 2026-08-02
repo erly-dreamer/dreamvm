@@ -430,6 +430,12 @@ fn known_bifs() -> MfaSet {
     for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
         set.insert(e.module, e.function, e.arity);
     }
+    // Env-aware BIFs have their own registry because they need VM-owned
+    // services without the whole process handle. They are just as reachable
+    // from BEAM as the stateless and process-aware registrations above.
+    for e in dreamvm_bif_erlang::ENV_BIF_REGISTRY.iter() {
+        set.insert(e.module, e.function, e.arity);
+    }
     // `erlang:*` MFAs served by interp dispatch / opcodes / erts_internal-backed
     // wrappers rather than a flat BIF registry. See `INTERP_DISPATCH_BIFS`.
     for (m, f, a) in INTERP_DISPATCH_BIFS {
@@ -549,6 +555,12 @@ mod tests {
         assert!(
             known.contains("pg", "get_members", 2),
             "pg:get_members/2 must be known"
+        );
+        // erlang:make_ref/0 is stable ENV_BIF_REGISTRY coverage. Omitting that
+        // inventory made the sweep report implemented env-aware BIFs as gaps.
+        assert!(
+            known.contains("erlang", "make_ref", 0),
+            "erlang:make_ref/0 (ENV_BIF_REGISTRY) must be known"
         );
     }
 
