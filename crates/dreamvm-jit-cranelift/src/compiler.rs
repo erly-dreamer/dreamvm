@@ -9252,7 +9252,7 @@ fn emit_instrs(
     let raw_lattice_labels = if loop_lattice_on || fused_tail_label_arity.is_some() {
         raw_lattice_branch_param_labels(instrs, &state.label_blocks, inst_id)
     } else {
-        HashSet::new()
+        BTreeSet::new()
     };
     let mut typed_label_y_lens: HashMap<u32, usize> = HashMap::new();
     if typed_hot_state {
@@ -9349,10 +9349,17 @@ fn emit_instrs(
     if let Some(rec) = rec.as_ref()
         && !rec.fused_tail_labels.is_empty()
     {
-        for (&label, &(_, arity, _)) in rec.members.iter() {
-            if !rec.fused_tail_labels.contains(&label) {
-                continue;
-            }
+        let mut members: Vec<_> = rec
+            .members
+            .iter()
+            .filter_map(|(&label, &(_, arity, _))| {
+                rec.fused_tail_labels
+                    .contains(&label)
+                    .then_some((label, arity))
+            })
+            .collect();
+        members.sort_unstable_by_key(|(label, _)| *label);
+        for (label, arity) in members {
             let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
                 continue;
             };
@@ -16114,9 +16121,9 @@ fn raw_lattice_branch_param_labels(
     instrs: &[Instruction],
     label_blocks: &HashMap<(u32, u32), Block>,
     inst_id: u32,
-) -> HashSet<u32> {
-    let mut supported = HashSet::new();
-    let mut unsupported = HashSet::new();
+) -> BTreeSet<u32> {
+    let mut supported = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
 
     for instr in instrs {
         let is_supported = raw_lattice_supported_label_branch(instr);
@@ -16135,7 +16142,7 @@ fn raw_lattice_branch_param_labels(
     supported
         .difference(&unsupported)
         .copied()
-        .collect::<HashSet<u32>>()
+        .collect::<BTreeSet<u32>>()
 }
 
 fn raw_lattice_supported_label_branch(instr: &Instruction) -> bool {
@@ -16154,7 +16161,7 @@ fn raw_lattice_label_branch_args(
     frame_ptr: cranelift_codegen::ir::Value,
     deopt_block: Block,
     label: Label,
-    raw_lattice_labels: &HashSet<u32>,
+    raw_lattice_labels: &BTreeSet<u32>,
     arity: usize,
     lattice: &UnboxedLattice,
     raw_tail_budget: Option<&mut HotBudget>,
@@ -19818,6 +19825,35 @@ mod tests {
         lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower")
     }
 
+    fn raw_lattice_labels_for_fixture(instrs: &[Instruction]) -> BTreeSet<u32> {
+        let mut function = Function::new();
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
+        let label_blocks = instrs
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instruction::Label { n } => Some(((0, *n), builder.create_block())),
+                _ => None,
+            })
+            .collect();
+        raw_lattice_branch_param_labels(instrs, &label_blocks, 0)
+    }
+
+    fn assert_repeated_exact_artifact(
+        plan: &ArtifactConsumerPlan,
+        module: &DreamModule,
+        bif_table: &BifTable,
+        shape: &str,
+    ) {
+        let first = emit_artifact_module_product(plan, module, bif_table)
+            .unwrap_or_else(|error| panic!("first {shape} artifact emission: {error}"));
+        for iteration in 0..16 {
+            let repeated = emit_artifact_module_product(plan, module, bif_table)
+                .unwrap_or_else(|error| panic!("repeated {shape} artifact emission: {error}"));
+            assert_eq!(first, repeated, "{shape} emission {iteration}");
+        }
+    }
+
     #[test]
     fn matched_sum32_aot_and_jit_diagnostics_preserve_complete_evidence() {
         let bif_table = BifTable::new();
@@ -20680,6 +20716,105 @@ mod tests {
                 .expect("repeated recursive artifact emission");
             assert_eq!(first, repeated, "recursive emission {iteration}");
         }
+    }
+
+    #[test]
+    fn fused_tail_artifact_raw_lattice_label_order_is_deterministic() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_tailchain", &bif_table);
+        let ping = module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "ping" && function.arity == 2)
+            .expect("jit_tailchain:ping/2 fixture function");
+        let mut members =
+            recursion_scc(&module, ping, &bif_table).expect("tailchain recursion SCC");
+        members.sort_by_key(|member| member.func_ir.entry.0);
+        assert!(fused_tail_cycle_admitted(&module, &members));
+        let selected = members
+            .iter()
+            .position(|member| member.func_ir.entry.0 == ping.entry.0)
+            .expect("ping is a fused-tail member");
+        let (instrs, _, _) = fused_tail_body_inputs(&module, &members, selected);
+        let raw_labels = raw_lattice_labels_for_fixture(&instrs);
+        assert!(
+            raw_labels.len() >= 2,
+            "the real fused-tail fixture must exercise multiple raw lattice labels"
+        );
+
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("fused-tail fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("fused-tail plan must project exactly");
+        let definition = &plan.definitions
+            [&NativeFunctionIdentity::new(ping.entry.0, NativeFunctionRole::FusedTail)];
+        assert!(matches!(
+            definition.recipe,
+            ArtifactEmissionRecipe::FusedTail { .. }
+        ));
+        assert_repeated_exact_artifact(&plan, &module, &bif_table, "raw-lattice-label");
+    }
+
+    #[test]
+    fn fused_tail_artifact_block_param_order_is_deterministic() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_tailchain", &bif_table);
+        let ping = module
+            .functions
+            .iter()
+            .find(|function| function.name.atom().as_str() == "ping" && function.arity == 2)
+            .expect("jit_tailchain:ping/2 fixture function");
+        let mut members =
+            recursion_scc(&module, ping, &bif_table).expect("tailchain recursion SCC");
+        members.sort_by_key(|member| member.func_ir.entry.0);
+        assert!(fused_tail_cycle_admitted(&module, &members));
+        assert_eq!(
+            members.len(),
+            2,
+            "fused-tail member map must have two entries"
+        );
+        let selected = members
+            .iter()
+            .position(|member| member.func_ir.entry.0 == ping.entry.0)
+            .expect("ping is a fused-tail member");
+        let (instrs, _, _) = fused_tail_body_inputs(&module, &members, selected);
+        assert!(
+            raw_lattice_labels_for_fixture(&instrs).len() >= 2,
+            "the real fused-tail body must exercise multiple raw lattice labels"
+        );
+        assert!(
+            members
+                .iter()
+                .all(|member| instrs.iter().any(|instruction| {
+                    matches!(instruction, Instruction::Label { n }
+                if *n == member.func_ir.entry.0)
+                }))
+        );
+
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("fused-tail fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("fused-tail plan must project exactly");
+        let definition = &plan.definitions
+            [&NativeFunctionIdentity::new(ping.entry.0, NativeFunctionRole::FusedTail)];
+        let ArtifactEmissionRecipe::FusedTail {
+            members: planned,
+            selected_entry,
+        } = &definition.recipe
+        else {
+            panic!("jit_tailchain:ping/2 must retain the fused-tail recipe");
+        };
+        assert_eq!(*selected_entry, ping.entry.0);
+        assert_eq!(
+            planned,
+            &members
+                .iter()
+                .map(|member| member.func_ir.entry.0)
+                .collect::<Vec<_>>()
+        );
+        assert_repeated_exact_artifact(&plan, &module, &bif_table, "fused-tail");
     }
 
     #[test]
