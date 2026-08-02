@@ -1401,6 +1401,16 @@ function = "rollback_commands"
 args = ["<<1,2,0>>", "99", "<<1,2,0>>"]
 expected_value = "{failed,99}"
 
+# A bignum accumulator misses the native fixnum specialization after the first
+# field match. The JIT tier test observes that runtime deoptimization directly;
+# this public binary-input row pins the replayed value to C BEAM on OTP 29.0.1.
+[[entries]]
+name = "jit_bitmatch_sum32_bignum_accumulator"
+fixture = "jit_bitmatch"
+function = "sum32"
+args = ["<<0,0,0,5>>", "1152921504606846976"]
+expected_value = "5"
+
 # --- v0.5 Z3: the carried A1 "ws_header" entry + sub-byte/utf8/skip/float gap ---
 #
 # ws_header/1 is the carried A1 entry: a WebSocket frame header's first two
