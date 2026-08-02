@@ -148,8 +148,9 @@ The observable BIF contract is implemented with `dreamvm-bif-erlang` and
 - zero-delay timers become due on the next expiry sweep.
 - `read_timer` is non-destructive and `cancel_timer` removes the timer.
 - an inactive ref produces `false` at the BIF layer.
-- `{async, Bool}` and `{info, Bool}` access options follow OTP's local and
-  cross-scheduler result shapes.
+- `cancel_timer/2` accepts `{async, Bool}` and `{info, Bool}`, while
+  `read_timer/2` accepts only `{async, Bool}`; their local and cross-scheduler
+  result shapes follow OTP.
 - `{abs, true}` uses the same monotonic epoch as `erlang:monotonic_time`.
 - relative and absolute BIF deadlines outside OTP's valid monotonic range are
   rejected before registration.

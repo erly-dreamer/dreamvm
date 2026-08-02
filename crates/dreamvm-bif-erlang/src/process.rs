@@ -4191,9 +4191,9 @@ fn bif_demonitor_1(
 
 /// `erlang:demonitor/2` -- cancel a monitor with options.
 ///
-/// Options: `[flush]` -- removes any pending `{'DOWN', Ref, ...}` from the
-/// caller's mailbox. `[info]` -- returns `true` if the monitor was active,
-/// `false` if it was already cancelled.
+/// Options: `[flush]` -- removes any pending five-element monitor message whose
+/// second element is `Ref`, including a custom monitor tag. `[info]` -- returns
+/// `true` if the monitor was active, `false` if it was already cancelled.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `demonitor_2`.
 #[bif(
@@ -6348,8 +6348,9 @@ fn normalize_timer_ref_for_lookup(r: &Ref, table: &ProcessTable) -> Option<Ref> 
 // erlang:cancel_timer/2
 // ---------------------------------------------------------------------------
 
-/// Parsed `[{async, Bool}, {info, Bool}]` options for `cancel_timer/2` and
-/// `read_timer/2`. OTP defaults: `async=false`, `info=true`
+/// Parsed timer-access options. `cancel_timer/2` accepts `{async, Bool}` and
+/// `{info, Bool}`; `read_timer/2` accepts only `{async, Bool}`. OTP defaults:
+/// `async=false`, `info=true`
 /// (`erl_hl_timer.c` `parse_bif_timer_options`).
 struct TimerInfoOpts {
     async_mode: bool,
@@ -6367,12 +6368,13 @@ impl Default for TimerInfoOpts {
     }
 }
 
-/// Parse the option list for `cancel_timer/2` / `read_timer/2`.
+/// Parse the option list for `cancel_timer/2` or `read_timer/2`.
 ///
-/// Accepts `{async, Bool}` and `{info, Bool}`; any other option, a non-bool
-/// value, or a non-proper list raises badarg. Mirrors OTP
-/// `parse_bif_timer_options` (`erl_hl_timer.c:2352`).
-fn parse_timer_info_opts(opts: &Term) -> Result<TimerInfoOpts, Exception> {
+/// Both accept `{async, Bool}`. `{info, Bool}` is accepted only when
+/// `allow_info` is true (`cancel_timer/2`); OTP passes a null `info` slot from
+/// `read_timer/2`, so the same option is `badarg` there. Any other option, a
+/// non-bool value, or a non-proper list also raises `badarg`.
+fn parse_timer_info_opts(opts: &Term, allow_info: bool) -> Result<TimerInfoOpts, Exception> {
     let mut cur = opts;
     let mut o = TimerInfoOpts::default();
     loop {
@@ -6388,7 +6390,7 @@ fn parse_timer_info_opts(opts: &Term) -> Result<TimerInfoOpts, Exception> {
                 let val = parse_bool(&elems[1])?;
                 if is_atom_named(&elems[0], "async") {
                     o.async_mode = val;
-                } else if is_atom_named(&elems[0], "info") {
+                } else if allow_info && is_atom_named(&elems[0], "info") {
                     o.info = val;
                 } else {
                     return Err(Exception::badarg_no_interner());
@@ -6590,7 +6592,7 @@ fn bif_cancel_timer(
     opts: Term,
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
-    let o = parse_timer_info_opts(&opts)?;
+    let o = parse_timer_info_opts(&opts, true)?;
     access_timer(caller, timer_ref, o, true, table)
 }
 
@@ -6614,7 +6616,9 @@ fn bif_cancel_timer_1(
 }
 
 /// `erlang:read_timer/2` -- read the remaining time on a timer without
-/// cancelling it. Same option shape and result table as `cancel_timer/2`.
+/// cancelling it. Only `{async, Bool}` is accepted; `{info, Bool}` is specific
+/// to `cancel_timer/2` and raises `badarg` here. Async reads still deliver the
+/// standard `{read_timer, Ref, Result}` message.
 ///
 /// OTP source: `erts/emulator/beam/erl_hl_timer.c` `read_timer_2`.
 #[bif(
@@ -6630,7 +6634,7 @@ fn bif_read_timer(
     opts: Term,
     table: &mut ProcessTable,
 ) -> Result<NativeOutcome, Exception> {
-    let o = parse_timer_info_opts(&opts)?;
+    let o = parse_timer_info_opts(&opts, false)?;
     access_timer(caller, timer_ref, o, false, table)
 }
 
@@ -14987,6 +14991,53 @@ mod tests {
         assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
 
+    #[test]
+    fn read_timer_rejects_cancel_only_info_option() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let at = AtomTable::default();
+        let ref_term = Term::reference(fresh_ref(&pt));
+        let info = Term::tuple(vec![
+            Term::atom_indexed(at.intern("info").unwrap()),
+            Term::atom_indexed(at.intern("false").unwrap()),
+        ]);
+        let opts = Term::cons(info, Term::nil());
+
+        let err = bif_read_timer_inner(&caller, ref_term, opts, &mut pt)
+            .expect_err("read_timer/2 accepts only the async option");
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    #[test]
+    fn read_timer_async_option_returns_ok_and_delivers_result_message() {
+        let mut pt = make_table();
+        let caller = pt.spawn(SpawnOpts::default());
+        let at = AtomTable::default();
+        let timer_ref = Term::reference(fresh_ref(&pt));
+        let async_opt = Term::tuple(vec![
+            Term::atom_indexed(at.intern("async").unwrap()),
+            Term::atom_indexed(at.intern("true").unwrap()),
+        ]);
+
+        let result = ret(bif_read_timer_inner(
+            &caller,
+            timer_ref.clone(),
+            Term::cons(async_opt, Term::nil()),
+            &mut pt,
+        )
+        .expect("{async, true} is read_timer/2's supported option"));
+        assert!(is_atom_named(&result, "ok"));
+
+        let messages = pt.get(&caller).unwrap().inbox.peek_all();
+        let ReprView::Tuple(parts) = messages[0].view() else {
+            panic!("read_timer async reply must be a tuple")
+        };
+        assert_eq!(parts.len(), 3);
+        assert!(is_atom_named(&parts[0], "read_timer"));
+        assert_eq!(parts[1], timer_ref);
+        assert!(is_atom_named(&parts[2], "false"));
+    }
+
     // -----------------------------------------------------------------------
     // erlang:send_after/3,4
     // -----------------------------------------------------------------------
@@ -15877,6 +15928,22 @@ mod tests {
             matches!(err.class, dreamvm_error::Class::Error),
             "registering a dead pid must raise badarg"
         );
+        assert_error_info_cause(&err, "notalive");
+    }
+
+    #[test]
+    fn register_exiting_pid_carries_notalive_cause() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = make_pid();
+        let target = pt.spawn(SpawnOpts::default());
+        pt.get_mut(&target)
+            .unwrap()
+            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+        let name = Term::atom_indexed(at.intern("exiting_target").unwrap());
+
+        let err = bif_register_inner(&caller, name, Term::pid(target), &mut pt)
+            .expect_err("an exiting target is not registerable");
         assert_error_info_cause(&err, "notalive");
     }
 

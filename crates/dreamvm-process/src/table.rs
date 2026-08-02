@@ -471,10 +471,12 @@ pub enum NameRegError {
     /// `proc->common.u.alive.reg` and returns 0 with `c_p->fvalue =
     /// am_registered_name` when the process already has a registration.
     PidAlreadyNamed,
-    /// The process is not alive (not in the process table).
+    /// The process is not observably alive (absent, exiting, exited, or
+    /// carrying a queued fatal exit).
     ///
-    /// OTP: `register.c::erts_register_name` sets `c_p->fvalue = am_notalive`
-    /// when `erts_pid2proc` returns NULL.
+    /// OTP: `register.c::erts_register_name` uses `erts_pid2proc`, whose
+    /// liveness predicate rejects `ERTS_PROC_IS_EXITING`, and sets
+    /// `c_p->fvalue = am_notalive` when no live process is returned.
     ProcessNotAlive,
 }
 
@@ -8175,8 +8177,9 @@ impl ProcessTable {
         removed
     }
 
-    /// Scrub a monitor ref's DOWN from `observer`'s mailbox AND signal
-    /// queue -- the `demonitor(Ref, [flush])` contract.
+    /// Scrub a monitor ref's five-element message from `observer`'s mailbox
+    /// and its typed DOWN from the signal queue -- the
+    /// `demonitor(Ref, [flush])` contract.
     ///
     /// Shared by the dead-target arm of [`ProcessTable::demonitor`] and by
     /// [`ProcessTable::flush_down`] (the fired-monitor arm in the
@@ -8198,7 +8201,8 @@ impl ProcessTable {
         self.ingest(observer_pid);
     }
 
-    /// Flush any DOWN carrying `monitor_ref` from `observer`'s mailbox and
+    /// Flush any five-element monitor message carrying `monitor_ref` as its
+    /// second element from `observer`'s mailbox, plus its typed DOWN from the
     /// signal queue, without touching monitor bookkeeping.
     ///
     /// The fired-monitor arm of `erlang:demonitor(Ref, [flush])`: when the
@@ -8208,17 +8212,10 @@ impl ProcessTable {
     /// OTP still flushes in that arm: `demonitor_2` traps to
     /// `erts_internal:flush_monitor_messages/3` unconditionally when
     /// `[flush]` was passed, including the `am_false` result path. Skipping
-    /// it leaves a stale DOWN that surfaces as an unexpected message on the
-    /// observer's next receive (`kernel_sup` logged one on every shell boot
-    /// after the on_load child's proc_lib sync).
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: matching a mailbox DOWN message
-    /// (`crate::signals::flush_down_message`) lazily interns the literal
-    /// `"DOWN"` into a dedicated, freshly created, empty [`AtomTable`] the
-    /// first time any process's mailbox is scanned this way -- a single
-    /// intern into an empty table cannot hit its capacity.
+    /// it leaves a stale monitor message that surfaces on the observer's next
+    /// receive. The mailbox match follows OTP's
+    /// `erts_internal:flush_monitor_messages/3` pattern `{_, Ref, _, _, _}`, so
+    /// custom monitor tags are covered too.
     pub fn flush_down(&mut self, observer_pid: &Pid, monitor_ref: &DreamRef) {
         if monitor_ref.local_parts(&self.identity_domain).is_none() {
             return;
@@ -9363,8 +9360,9 @@ impl ProcessTable {
     /// - The pid already holds a registered name (a process may hold at
     ///   most one name at a time; OTP `register.c::erts_register_name`
     ///   checks `proc->common.u.alive.reg`).
-    /// - The pid is not in the process table (process is not alive; OTP
-    ///   sets `c_p->fvalue = am_notalive`).
+    /// - The pid is not observably alive, including an `Exiting`/`Exited`
+    ///   resident or one with a queued fatal exit (OTP sets
+    ///   `c_p->fvalue = am_notalive`).
     ///
     /// OTP: `erts_register_name`.
     ///
@@ -9373,9 +9371,13 @@ impl ProcessTable {
     /// Returns [`NameRegError::NameAlreadyRegistered`] when `name` is
     /// already bound to another target, [`NameRegError::PidAlreadyNamed`]
     /// when `pid` already holds a different name, and
-    /// [`NameRegError::ProcessNotAlive`] when `pid` is not in this table.
+    /// [`NameRegError::ProcessNotAlive`] when `pid` is not observably alive.
     pub fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
-        if !self.contains(&pid) {
+        // Keep registration on the target's owning table, as before, while
+        // applying the same queued-exit refinement used by public liveness.
+        // Consulting only the VM-wide live set here would admit a sibling
+        // target without serializing the registry write with its exit cleanup.
+        if !self.contains(&pid) || !self.is_alive_observed(&pid) {
             return Err(NameRegError::ProcessNotAlive);
         }
         self.register_id(name, RegisteredId::Pid(pid))
@@ -13422,6 +13424,46 @@ mod tests {
 
         let err = t.register_name(name, dead).unwrap_err();
         assert_eq!(err, NameRegError::ProcessNotAlive);
+    }
+
+    #[test]
+    fn register_name_rejects_exiting_and_exited_process_records() {
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let pid = t.spawn(SpawnOpts::default());
+
+        t.get_mut(&pid)
+            .unwrap()
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
+        assert_eq!(
+            t.register_name(at.intern("exiting_name").unwrap(), pid.clone()),
+            Err(NameRegError::ProcessNotAlive)
+        );
+
+        t.get_mut(&pid).unwrap().transition_to_exited();
+        assert_eq!(
+            t.register_name(at.intern("exited_name").unwrap(), pid),
+            Err(NameRegError::ProcessNotAlive)
+        );
+    }
+
+    #[test]
+    fn register_name_rejects_a_process_observed_dead_from_queued_exit() {
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let source = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.link(&source, &target);
+        t.exit_process(&source, ExitReason::Abnormal(Term::from(42i64)));
+
+        assert!(
+            !t.is_alive_observed(&target),
+            "the queued fatal link exit makes the target observably dead"
+        );
+        assert_eq!(
+            t.register_name(at.intern("doomed_name").unwrap(), target),
+            Err(NameRegError::ProcessNotAlive)
+        );
     }
 
     #[test]

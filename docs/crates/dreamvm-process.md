@@ -292,10 +292,12 @@ and publishes runnable work. See ADR 0022.
 
 An operation that promises to scrub a process signal must likewise fold the
 outer producer before scanning the scheduler-owned inbox.
-`demonitor(Ref, [flush])` relies on this rule so a `DOWN` already staged by a
-sibling cannot evade the flush and reappear on the observer's next receive.
-This mirrors OTP's zero-time flush receive fetching its public signal queue
-before it decides that no matching message exists.
+`demonitor(Ref, [flush])` relies on this rule so a monitor message already
+staged by a sibling cannot evade the flush and reappear on the observer's next
+receive. The mailbox match is OTP's `{_, Ref, _, _, _}`, not an atom-tag check,
+because `monitor/3` may replace `'DOWN'` with a custom `{tag, Tag}` value. This
+mirrors OTP's zero-time flush receive fetching its public signal queue before
+it decides that no matching message exists.
 
 Cross-scheduler relationship admission is serialized with target exit through
 the inbox producer. An operation admitted first is handled by exit cleanup in
@@ -360,7 +362,10 @@ one VM.
 
 `NameRegistry` maintains both name-to-target and target-to-name mappings so the
 one-name-per-live-target rule is checked and exit cleanup can remove the reverse
-entry. A registered target may be a process or a port.
+entry. A registered target may be a process or a port. Process registration
+uses the same observable-liveness boundary as process introspection: absent,
+`Exiting`, `Exited`, and queued-fatal-exit targets are rejected before the
+shared registry is changed.
 
 `AliasRegistry` distinguishes process aliases from native completion aliases.
 The latter carry a type-erased, non-blocking completion sender so a native

@@ -42,11 +42,9 @@
 //! stays `kill`; the trap-exit bypass and the kill-to-killed rewrite are both
 //! guarded by `op == EXIT`. See `deliver_exit_signal` for the full table.
 
-use std::sync::OnceLock;
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
-use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
+use dreamvm_term::{Pid, Ref, ReprView, Term};
 
 use crate::process::{
     ExitStatusReason, MsgToken, OutgoingMonitorTarget, Process, ProcessStatus, SeqTraceToken,
@@ -401,12 +399,13 @@ impl SignalDispatch {
     /// Idempotent: cancelling a ref that is not in the table is a no-op.
     /// The target process's `monitors_in` entry is removed.
     ///
-    /// If `flush = true`, removes any pending `{'DOWN', Ref, ...}` message
-    /// from the observer's mailbox matching the cancelled ref.
+    /// If `flush = true`, removes any pending five-element monitor message
+    /// whose second element matches the cancelled ref, including a custom
+    /// `{tag, Tag}` first element.
     ///
     /// OTP: the `demonitor/1,2` BIF, which removes the monitor from both
     /// sides' tables. With `flush`, scans the mailbox for any already-queued
-    /// DOWN and removes it.
+    /// monitor message and removes it.
     pub fn demonitor(observer: &mut Process, target: &mut Process, mref: &MonitorRef, flush: bool) {
         let monitor_ref = &mref.0;
         // Remove from observer's out-table.
@@ -798,59 +797,29 @@ impl SignalDispatch {
 // Mailbox flush helper
 // ---------------------------------------------------------------------------
 
-/// Remove the first `{'DOWN', Ref, process, _, _}` message from a mailbox
-/// where the ref matches `target_ref`.
+/// Remove the first five-element monitor message whose second element matches
+/// `target_ref`.
 ///
 /// Used by `demonitor(Ref, [flush])` on both the live-target and dead-target
-/// paths -- a dead target has already queued the DOWN, and the post-reply
-/// `gen_server:call` demonitor must scrub it.
+/// paths. OTP matches `{_, Ref, _, _, _}` because `monitor/3` may replace the
+/// ordinary `'DOWN'` first element with a custom `{tag, Tag}` value.
 pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &Ref) {
-    // Remove the first matching DOWN message in arrival order. The token rides
-    // the message entry, so it is excised with the message -- no parallel queue
-    // to keep in sync. System-generated DOWN messages never carry a seq_trace
-    // token anyway. The save pointer is reset (full-queue scan), matching the
-    // prior drain-and-rebuild.
+    // Remove the first matching monitor message in arrival order. The token
+    // rides the message entry, so it is excised with the message -- no parallel
+    // queue to keep in sync. The save pointer is reset (full-queue scan),
+    // matching the prior drain-and-rebuild.
     proc.inbox
-        .flush_first_matching_message(|msg| is_down_for_ref(msg, target_ref));
+        .flush_first_matching_message(|msg| is_monitor_message_for_ref(msg, target_ref));
 }
 
-/// Cached `AtomIndex` for the atom `"DOWN"`.
-///
-/// This is safe because `AtomIndex` equality is defined on the canonical
-/// `erly_symbols::Atom`, not on the packed bits (table index, generation).
-/// Any two `AtomTable` instances that intern `"DOWN"` produce `AtomIndex`
-/// values that compare equal, so the cached index correctly identifies
-/// `"DOWN"` atoms in messages built by any live table in the process.
-static DOWN_ATOM_IDX: OnceLock<AtomIndex> = OnceLock::new();
-
-/// Return the cached `AtomIndex` for `"DOWN"`, initializing it on first call.
-fn down_atom_index() -> &'static AtomIndex {
-    DOWN_ATOM_IDX.get_or_init(|| {
-        let tmp = AtomTable::default();
-        tmp.intern("DOWN").expect("'DOWN' atom intern must succeed")
-    })
-}
-
-/// Check if `term` is a `{'DOWN', Ref, process, _, _}` tuple with the
-/// given ref and with `'DOWN'` as the first element atom.
-///
-/// Both the tuple arity and the `'DOWN'` tag are part of the match; another
-/// five-tuple containing the same reference must remain in the inbox.
-fn is_down_for_ref(term: &Term, target_ref: &Ref) -> bool {
+/// Check OTP's `erts_internal:flush_monitor_messages/3` receive pattern:
+/// `{_, Ref, _, _, _}`.
+fn is_monitor_message_for_ref(term: &Term, target_ref: &Ref) -> bool {
     if let ReprView::Tuple(elems) = term.view()
         && elems.len() == 5
+        && let ReprView::Ref(r) = elems[1].view()
     {
-        // Check the first element is the atom 'DOWN'.
-        if let ReprView::Atom(a) = elems[0].view()
-            && a == down_atom_index()
-        {
-            // Check the ref matches.
-            if let ReprView::Ref(r) = elems[1].view()
-                && r == target_ref
-            {
-                return true;
-            }
-        }
+        return r == target_ref;
     }
     false
 }
@@ -1707,35 +1676,33 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn demonitor_flush_rejects_non_down_5tuple_with_matching_ref() {
-        // A 5-tuple whose second element is the target ref but whose first
-        // element is NOT 'DOWN' must NOT be removed by the flush scan.
-        // This is the correctness guard that is_down_for_ref now enforces:
-        // v0.3+ will introduce other 5-tuple signal shapes, and flushing
-        // them would be a silent data-loss bug.
+    fn demonitor_flush_removes_custom_tag_5tuple_with_matching_ref() {
+        // OTP's monitor flush receive is `{_, Ref, _, _, _}`: monitor/3's
+        // `{tag, Tag}` replaces the first element, so the tag is deliberately
+        // not part of the match.
         let mut observer = make_process();
         let mut target = make_process();
         let at = atom_table();
         let r = make_ref(11);
         let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
 
-        // Inject a 5-tuple with the matching ref but a non-'DOWN' tag atom.
-        let not_down = Term::tuple(vec![
-            Term::atom_indexed(at.intern("DEFINITELY_NOT_DOWN").unwrap()),
+        // Inject a custom-tag monitor message with the matching ref.
+        let custom_down = Term::tuple(vec![
+            Term::atom_indexed(at.intern("custom_down").unwrap()),
             Term::reference(r.clone()),
             Term::atom_indexed(at.intern("process").unwrap()),
             Term::pid(target.pid.clone()),
             Term::atom_indexed(at.intern("normal").unwrap()),
         ]);
-        observer.push_with_token(not_down, None);
+        observer.push_with_token(custom_down, None);
         assert_eq!(observer.inbox.message_len(), 1);
 
-        // demonitor with flush must NOT remove the non-DOWN tuple.
+        // demonitor with flush must remove the custom-tag tuple.
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, true);
         assert_eq!(
             observer.inbox.message_len(),
-            1,
-            "flush must not remove a non-'DOWN' 5-tuple even if the ref matches"
+            0,
+            "flush must remove every monitor 5-tuple whose second element is the ref"
         );
     }
 

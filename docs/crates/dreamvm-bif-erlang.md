@@ -132,6 +132,9 @@ OTP's file layout exactly:
   three-or-five shape, 18-bit first-word limit, fixed ordinary-scheduler
   bound, and five-word pid-before-magic precedence. A missing magic payload
   becomes an ordinary local reference with the same first three encoded words.
+  Timer access keeps OTP's asymmetric option surface: `cancel_timer/2` accepts
+  `{async, Bool}` and `{info, Bool}`, while `read_timer/2` accepts only
+  `{async, Bool}` and rejects `{info, Bool}` with `badarg`.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
   this crate does not run EPMD or distribution sockets. The native-child BIF

@@ -66,6 +66,11 @@ other. `ets:new/2` now requires an atom name for anonymous tables too, and its
 two-element `{heir, Pid}` option matches OTP's silent ownership transfer while
 the explicit three-element form remains message-bearing.
 
+Process edge behavior now matches OTP when monitor tags, exit cleanup, and
+timer options overlap: `demonitor(Ref, [flush])` removes custom-tagged monitor
+messages, registration rejects observably dead targets before publishing a
+name, and `read_timer/2` rejects the cancel-only `{info, Bool}` option.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing
