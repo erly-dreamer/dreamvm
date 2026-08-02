@@ -312,11 +312,18 @@ fn default_config_without_library_dirs_reaches_no_beam_module() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("embedded DREAM boots");
     let node = vm.node();
 
-    let outcome: Result<i64, _> =
-        node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]], Duration::from_secs(2));
+    // Use an OTP function without a native interception. Native BIFs remain
+    // callable without a code source, so `lists:sum/1` does not prove that the
+    // stdlib BEAM module was loaded.
+    let outcome: Result<bool, _> = node.eval_blocking(
+        "ordsets",
+        "is_set",
+        &[Vec::<i64>::new()],
+        Duration::from_secs(2),
+    );
     assert!(
         outcome.is_err(),
-        "an embedded VM with no code source must not resolve `lists` (got {outcome:?})"
+        "an embedded VM with no code source must not resolve `ordsets` (got {outcome:?})"
     );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
