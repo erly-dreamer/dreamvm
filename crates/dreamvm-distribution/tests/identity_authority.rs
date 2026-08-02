@@ -85,7 +85,7 @@ fn spawn_semantic_pids_may_name_third_or_local_nodes_and_peer_is_retained() {
         function: atom("apply"),
         arity: 0,
         arg_list: EtfTerm::Nil,
-        options: vec![SpawnOption::Monitor],
+        options: vec![SpawnOption::Monitor].into(),
         trace_token: None,
     };
 
@@ -132,7 +132,7 @@ fn otp_external_only_roles_reject_exact_current_identities() {
             function: atom("apply"),
             arity: 0,
             arg_list: EtfTerm::Nil,
-            options: Vec::new(),
+            options: Vec::new().into(),
             trace_token: None,
         },
         DistMessage::SpawnRequest {
@@ -143,7 +143,7 @@ fn otp_external_only_roles_reject_exact_current_identities() {
             function: atom("apply"),
             arity: 0,
             arg_list: EtfTerm::Nil,
-            options: Vec::new(),
+            options: Vec::new().into(),
             trace_token: None,
         },
         DistMessage::SpawnReply {

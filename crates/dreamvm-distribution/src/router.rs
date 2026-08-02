@@ -28,7 +28,7 @@ use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term
 fn transfer_term(term: Term) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
 }
-use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
+use erly_erldist::{AltactTarget, SpawnOptList, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
@@ -133,7 +133,7 @@ fn admitted_external_ref(
 /// local authority.
 /// Re-materialise the wire `Opts` list of a `DOP_SPAWN_REQUEST` as an ETF term.
 ///
-/// `erly-erldist` decodes the list into `Vec<SpawnOption>`, naming the handful
+/// `erly-erldist` decodes the list into a `SpawnOptList`, naming the handful
 /// of forms it models and keeping everything else in `SpawnOption::Other` as
 /// the original term, so this reverses exactly what its encoder would emit. The
 /// receiver validates the reconstructed list against OTP's closed accepted set;
@@ -147,8 +147,20 @@ fn admitted_external_ref(
 /// input, and it returns [`DistError::UnsupportedTermShape`] rather than
 /// guessing an encoding -- an option rendered wrong would be validated against
 /// the wrong grammar and could spawn a process the peer did not ask for.
-fn spawn_opts_to_etf(options: &[SpawnOption]) -> Result<erly_etf::Term, DistError> {
+fn spawn_opts_to_etf(options: &SpawnOptList) -> Result<erly_etf::Term, DistError> {
     use erly_etf::Term as EtfTerm;
+    // An improper (or non-list) `Opts` is not a framing fault: OTP's
+    // `erts_parse_spawn_opts` returns 1 for it, `dist.c` folds that into
+    // `am_badopt` like every other non-zero return, and the connection lives.
+    // `SpawnOptList` deliberately withholds the elements decoded before the
+    // tail -- OTP discards its own parse at that point -- so hand the tail
+    // through as the options term. `parse_dist_spawn_opts` rejects anything
+    // that is not `Nil` or `Cons`, which reaches the same `badopt` verdict by
+    // the same authority instead of a second grammar here.
+    let options = match options.options() {
+        Ok(options) => options,
+        Err(tail) => return Ok(tail.clone()),
+    };
     fn atom(name: &[u8]) -> EtfTerm {
         EtfTerm::Atom(erly_symbols::Atom::from_utf8(name).expect("static option atom"))
     }
@@ -180,10 +192,6 @@ fn spawn_opts_to_etf(options: &[SpawnOption]) -> Result<erly_etf::Term, DistErro
             SpawnOption::Priority(p) => Ok(EtfTerm::Tuple(vec![
                 atom(b"priority"),
                 EtfTerm::Atom(p.clone()),
-            ])),
-            SpawnOption::GroupLeader(pid) => Ok(EtfTerm::Tuple(vec![
-                atom(b"group_leader"),
-                EtfTerm::Pid(pid.clone()),
             ])),
             SpawnOption::MaxHeapSize(n) => Ok(EtfTerm::Tuple(vec![
                 atom(b"max_heap_size"),
@@ -4673,7 +4681,7 @@ mod tests {
             function: "f".parse::<ErlAtom>().unwrap(),
             arity: 1,
             arg_list,
-            options: Vec::new(),
+            options: Vec::new().into(),
             trace_token: None,
         };
 
@@ -4723,7 +4731,7 @@ mod tests {
             function: "f".parse::<ErlAtom>().unwrap(),
             arity: 1,
             arg_list,
-            options: Vec::new(),
+            options: Vec::new().into(),
             trace_token: None,
         };
 

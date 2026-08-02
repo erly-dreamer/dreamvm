@@ -489,7 +489,7 @@ async fn spawn_request_round_trip() {
             function: function_atom,
             arity: 0,
             arg_list: EtfTerm::Nil,
-            options: vec![],
+            options: Vec::new().into(),
             trace_token: None,
         })
         .await

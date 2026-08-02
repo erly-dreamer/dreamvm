@@ -492,7 +492,7 @@ async fn spawn_request_link_into_dream_then_child_exit_delivers_exit() {
             function: erly_symbols::Atom::from_utf8(b"node").expect("static"),
             arity: 0,
             arg_list: EtfTerm::Nil,
-            options: vec![SpawnOption::Link],
+            options: vec![SpawnOption::Link].into(),
             trace_token: None,
         })
         .await
@@ -603,7 +603,7 @@ async fn spawn_request_monitor_into_dream_then_child_exit_delivers_down() {
             function: erly_symbols::Atom::from_utf8(b"node").expect("static"),
             arity: 0,
             arg_list: EtfTerm::Nil,
-            options: vec![SpawnOption::Monitor],
+            options: vec![SpawnOption::Monitor].into(),
             trace_token: None,
         })
         .await

@@ -2219,7 +2219,7 @@ impl PeerConnection {
                 // reconstructed here from a set of options this crate happens
                 // to model: an option the peer understands and we do not must
                 // still reach it verbatim.
-                options: spawn_options_from_term(options)?,
+                options: spawn_options_from_term(options)?.into(),
                 trace_token: None,
             })
             .await?;
