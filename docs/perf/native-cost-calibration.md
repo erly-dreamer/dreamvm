@@ -151,6 +151,76 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
   scripts/test_native_cost_calibration.py
 ```
 
+## `binary:encode_hex/1` observational campaign
+
+This prepared native-cost campaign observes the existing explicit
+`binary:encode_hex/1` policy. It does not review or replace that policy. The
+bounded preparer selects exactly the stateless DREAM BIF row from the saved
+census and requires its explicit authoritative disposition, normal schedule,
+descriptor charge ownership, and absent capability. It produces canonical ETF
+for binary inputs of 0, 64, 1,024, and 16,384 bytes. The largest target call
+allocates a 32 KiB result; with the collector defaults, the largest subject run
+performs 4,000 calls.
+
+Prepare the release executable, census, and checked sidecar before quieting the
+host. Resolve the Cargo target through metadata so the same commands work with
+the repository's per-worktree target isolation:
+
+```console
+CARGO_TARGET=$(cargo metadata --no-deps --format-version 1 \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+CAMPAIGN_DIR="$CARGO_TARGET/perf-native-cost/encode-hex-1"
+DREAMVM_BIN="$CARGO_TARGET/release/dreamvm"
+mkdir -p "$CAMPAIGN_DIR"
+
+cargo build --release -p dreamvm-cli
+"$DREAMVM_BIN" inspect native-costs --json \
+  > "$CAMPAIGN_DIR/census.json"
+python3 scripts/native_cost_encode_hex_campaign.py \
+  --census "$CAMPAIGN_DIR/census.json" \
+  > "$CAMPAIGN_DIR/sidecar.json"
+```
+
+Do not rebuild or replace the executable after saving the census. Wait until
+other agents and builds have stopped. The following process check must print no
+workloads, and the ordinary quiet-host checks still apply:
+
+```console
+pgrep -af '([c]argo|[r]ustc|[p]erf|[d]reamvm|native_cost_calibration.py)' || true
+uptime
+```
+
+On this measurement host, CPUs 0 through 7 are separate homogeneous physical
+cores. Verify that topology with `lscpu -e` on another host before changing the
+affinity. Then collect the retained packet with every method parameter
+explicit:
+
+```console
+taskset -c 0-7 python3 scripts/native_cost_calibration.py \
+  --executable "$DREAMVM_BIN" \
+  --sidecar "$CAMPAIGN_DIR/sidecar.json" \
+  --base-iterations 1000 \
+  --rounds 5 \
+  --noise-threshold 0.02 \
+  > "$CAMPAIGN_DIR/evidence.json"
+```
+
+The collector rereads the executable census, validates every generated case,
+and verifies the executable digest before and after the campaign. Preserve the
+census, sidecar, evidence packet, and any failure diagnostic together. A noise
+rejection is not evidence for either classification; rerun the complete
+campaign on a quiet host. The evidence must retain
+`source-explicit-authoritative`, `advisory-physical-work-only`, a null
+`recommended_descriptor_cost`, and `no-policy-recommendation`.
+
+The preparer and collector have a combined no-perf focused check:
+
+```console
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+  scripts/test_native_cost_calibration.py \
+  scripts/test_native_cost_encode_hex_campaign.py
+```
+
 ## First policy review: CRC32 required bounded execution first
 
 The first concrete family reviewed for a growing cost model was
