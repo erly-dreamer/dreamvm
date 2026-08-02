@@ -473,6 +473,15 @@ sixteen-reader snapshot arm measured `318.73 us` versus `7.2396 ms` for the
 legacy arm. Treat those wall values as directional and host-load-qualified;
 rerun the benchmark when evaluating a target machine.
 
+The `match_context_projection` A/B walks a 1 MiB binary as aligned 32-bit
+fields through the shipped `unsafe-arena` representation. The checked unique
+projection measured 1.7264 ms versus 9.0749 ms for the former generic
+copy-on-write projection, a 5.26 times throughput gain. The maintained full
+`subsys_binparse` row simultaneously fell by 44.1% of DREAM instructions and
+preserved exact OTP output. The dated environment, profiles, tier evidence,
+and retain decision live in
+[`bitmatch-ownership-repair-2026-08-02.md`](../perf/runs/bitmatch-ownership-repair-2026-08-02.md).
+
 All DREAM reference sources currently share one process-wide 64-bit atomic
 sequence. Allocation is lock-free on the ordinary path and fails loudly after
 issuing the final value instead of wrapping and reusing a reference identity.

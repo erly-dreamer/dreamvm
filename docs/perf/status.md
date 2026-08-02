@@ -10,6 +10,8 @@ full-system baseline. The current quiet-host CPU, subsystem, wall-clock, and
 hot-BIF baseline is
 [v0.8-pre-aot-baseline-2026-08-01.md](runs/v0.8-pre-aot-baseline-2026-08-01.md).
 It does not refresh application, scaling, memory, or cold-start measurements.
+The binary-match ownership follow-up and refreshed subsystem rows are in
+[bitmatch-ownership-repair-2026-08-02.md](runs/bitmatch-ownership-repair-2026-08-02.md).
 
 ## CPU instruction baseline
 
@@ -50,24 +52,26 @@ repetitions.
 
 | Workload | DREAM instructions | OTP instructions | Instruction ratio | Cycle ratio | Note |
 | --- | ---: | ---: | ---: | ---: | --- |
-| socket receive, binary | 2.329 B | 3.817 B | 0.61 | 0.45 | Boot-sensitive |
-| TLS record | 1.664 B | 3.049 B | 0.55 | 0.51 | Boot-sensitive |
-| zlib codec | 2.353 B | 2.551 B | 0.92 | 1.09 | Boot-sensitive |
-| ETF round trip | 12.798 B | 2.727 B | 4.69 | 8.02 | Term construction and copying |
-| timer churn | 4.516 B | 1.374 B | 3.29 | 2.75 | Boot-sensitive, fix retained |
-| socket receive, list | 362.706 B | 7.520 B | 48.23 | 32.32 | List construction and GC |
-| binary parse | 84.369 B | 2.740 B | 30.80 | 40.34 | Match context and term ownership |
-| counters add, +S1 | 60.640 B | 2.959 B | 20.49 | 14.68 | Term representation and updates |
-| counters add, +S4 | 60.638 B | 2.960 B | 20.49 | 16.31 | No instruction scaling change |
+| socket receive, binary | 2.329 B | 3.817 B | 0.61 | 0.44 | Boot-sensitive |
+| TLS record | 1.665 B | 3.049 B | 0.55 | 0.45 | Boot-sensitive |
+| zlib codec | 2.352 B | 2.551 B | 0.92 | 1.03 | Boot-sensitive |
+| ETF round trip | 12.796 B | 2.727 B | 4.69 | 7.95 | Term construction and copying |
+| timer churn | 4.518 B | 1.376 B | 3.28 | 2.66 | Boot-sensitive, fix retained |
+| socket receive, list | 362.702 B | 7.520 B | 48.23 | 31.67 | List construction and GC |
+| binary parse | 47.185 B | 2.740 B | 17.22 | 19.05 | Shared bit-match command engine |
+| counters add, +S1 | 60.647 B | 2.960 B | 20.49 | 14.22 | Term representation and updates |
+| counters add, +S4 | 60.646 B | 2.960 B | 20.49 | 16.66 | No instruction scaling change |
 
 The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
 making a TLS throughput decision.
 
 The timer signal-queue fix retains its July 17 result. Socket-list remains an
-open repeated-GC-evacuation problem. Binary parse is slightly better than its
-July ratio of 31.31. Small shifts in boot-sensitive rows are not regression
-evidence.
+open repeated-GC-evacuation problem. The checked unique match-context
+projection reduces the binary-parse row by 44.1% of DREAM instructions and
+improves its cycle ratio by 52.8% from the August 1 baseline. Its Criterion A/B
+is 5.26 times faster than the former generic copy-on-write projection. Small
+shifts in boot-sensitive rows are not regression evidence.
 
 ### AOT and JIT attribution
 
@@ -85,6 +89,14 @@ rejects a new guard or type-fact consumer for this subject because even the
 complete generated-body ceiling does not clear the two-percent opportunity
 gate. Future binary-parse work belongs at the bit-match context and term
 ownership boundary, not in speculative native specialization.
+
+The ownership repair validates that routing. A repeated generated campaign
+put retained AOT at `0.999943` times matched generated fallback instructions
+for binary parsing. Its startup-to-ready median was 43.960 ms versus 41.585 ms
+for fallback, so AOT does not improve that startup boundary. Post-repair
+profiles remove `copy_into` and `clone_leaf` from the reported hot set and put
+the shared command engine at 57.58% of AOT and 45.62% of JIT samples. The next
+experiment belongs in shared Rust, not backend-specific lowering.
 
 ## Wall-clock microbenchmarks
 
