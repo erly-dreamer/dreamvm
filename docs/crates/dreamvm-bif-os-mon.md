@@ -111,7 +111,9 @@ Only two MFAs are registered by this crate:
 
 - `os_mon:init/1` returns OTP's `{one_for_one, 4, 3600}` supervisor flags and
   native child specs for the enabled `cpu_sup`, `memsup`, and `disksup`
-  workers; and
+  workers. Its only accepted argument is the empty list passed by
+  `os_mon:start/2`; every other term raises `function_clause` with
+  `os_mon:init/1` at the top of the trace; and
 - `os_mon:stop/1` clears the VM's running monitoring configuration.
 
 `OS_MON_MODULES` therefore contains only `os_mon`. The interpreter uses the

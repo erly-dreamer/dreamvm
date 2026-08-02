@@ -128,6 +128,14 @@ generic AES-CFB8 alias. Complete public metadata maps are differentially
 checked against OTP 29.0.1, and advertised-inventory completeness is also
 checked with the optional OpenSSL backend enabled.
 
+Bounded system and I/O edges now match OTP's wrapper and native boundaries:
+`os_mon:init/1` accepts only `[]`; `prim_file` ignores unknown proper mode
+elements, preserves improper-list and copy-length clause failures, and accepts
+any atom as copy-to-EOF; service-port lookup performs OTP's unsigned extraction
+and 16-bit truncation; and resolver `EAI_ADDRFAMILY` remains distinct from
+`EAI_FAMILY`. A committed real-BEAM differential pins the exact results,
+exception classes, and top MFAs against OTP 29.0.1.
+
 ## [0.7.0] - 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

@@ -70,6 +70,8 @@ static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam"
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
+// Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
+static BOUNDED_IO_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/bounded_io_parity.beam");
 // Public-MFA differential oracle for lists:min/max numeric representatives,
 // concat exception classes, and flatten/2 improper-tail preservation.
 static LISTS_PARITY_EDGES_BEAM: &[u8] = include_bytes!("../fixtures/lists_parity_edges.beam");
@@ -1860,6 +1862,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
+        "bounded_io_parity" => BOUNDED_IO_PARITY_BEAM,
         "lists_parity_edges" => LISTS_PARITY_EDGES_BEAM,
         "remote_monitor_unnamed" => REMOTE_MONITOR_UNNAMED_BEAM,
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
@@ -2464,6 +2467,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match_bits",
         "bitstring_badarg",
         "bitstring_predicates",
+        "bounded_io_parity",
         "boot_action_native_fiber",
         "bs_float_match",
         "bs_match_fail_restore",

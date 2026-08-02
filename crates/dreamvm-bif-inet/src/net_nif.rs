@@ -457,6 +457,17 @@ fn encode_getaddrinfo(res: Result<Vec<AddrInfoOwned>, i32>) -> Term {
 /// Map an `EAI_*` return code to the atom `prim_net_nif.c enet_getaddrinfo`
 /// produces (`esock_make_error`).
 fn eai_reason(code: i32) -> &'static str {
+    // glibc exposes EAI_ADDRFAMILY under GNU feature flags, while the Rust
+    // libc crate deliberately omits that non-POSIX constant on Linux. OTP's
+    // configure sees it and maps it separately from EAI_FAMILY.
+    #[cfg(any(target_os = "linux", target_os = "hurd", target_os = "redox"))]
+    if code == -9 {
+        return "eaddrfamily";
+    }
+    #[cfg(target_os = "android")]
+    if code == 1 {
+        return "eaddrfamily";
+    }
     match code {
         libc::EAI_AGAIN => "eagain",
         libc::EAI_BADFLAGS => "ebadflags",
@@ -506,21 +517,30 @@ pub fn bif_pn_getservbyname_2(name: Term, protocol: Term) -> Result<Term, Except
 
 /// `prim_net:getservbyport(PortNumber, Protocol) -> {ok, Name} | {error, einval}`
 ///
-/// `PortNumber` is a host-order integer; the NIF `htons`es it before the
-/// `/etc/services` lookup. `Protocol == "any"` maps to NULL. A miss is
-/// `{error, einval}`.
+/// `PortNumber` is an unsigned-C-integer-shaped host-order integer; the NIF
+/// truncates it to 16 bits through `htons` before the `/etc/services` lookup.
+/// `Protocol == "any"` maps to NULL. A miss is `{error, einval}`. Non-integer
+/// ports and non-list protocols fail the Erlang wrapper clause.
 ///
 /// OTP: `prim_net_nif.c enet_getservbyport` (`getservbyport_r(3)`).
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyport", arity = 2, cost = 5)]
 pub fn bif_pn_getservbyport_2(port: Term, protocol: Term) -> Result<Term, Exception> {
     let port = match port.view() {
-        ReprView::Int(n) if (0..=0xFFFF).contains(&n) => n as u16,
-        // Out of u16 range: no service can match. OTP `htons` truncates to 16
-        // bits, but no `/etc/services` entry exists for a truncated port, so
-        // the observable result is the same `{error, einval}`.
-        ReprView::Int(_) => return Ok(err_atom("einval")),
-        _ => return Ok(err_atom("einval")),
+        ReprView::Int(n) if n >= 0 => u32::try_from(n).ok(),
+        ReprView::BigInt(n) => n.to_biguint().and_then(|magnitude| {
+            let mut words = magnitude.iter_u32_digits();
+            let low = words.next().unwrap_or(0);
+            words.next().is_none().then_some(low)
+        }),
+        ReprView::Int(_) => None,
+        _ => return Err(getservbyport_function_clause()),
     };
+    let Some(port) = port else {
+        return Ok(err_atom("einval"));
+    };
+    if !matches!(protocol.view(), ReprView::Nil | ReprView::Cons(_, _)) {
+        return Err(getservbyport_function_clause());
+    }
     let proto = match charlist_cstring(&protocol) {
         Some(c) => c,
         None => return Ok(err_atom("einval")),
@@ -530,10 +550,18 @@ pub fn bif_pn_getservbyport_2(port: Term, protocol: Term) -> Result<Term, Except
     } else {
         proto.as_ptr()
     };
-    match getservbyport_lookup(port.to_be() as libc::c_int, proto_ptr) {
+    match getservbyport_lookup((port as u16).to_be() as libc::c_int, proto_ptr) {
         Some(name) => Ok(ok_tuple(charlist(&name))),
         None => Ok(err_atom("einval")),
     }
+}
+
+fn getservbyport_function_clause() -> Exception {
+    Exception::function_clause_no_interner().with_synthetic_top_frame(
+        atom("prim_net"),
+        atom("getservbyport"),
+        Term::int(2),
+    )
 }
 
 /// Serializes the non-reentrant `getservbyname` / `getservbyport`, which share
@@ -1010,6 +1038,21 @@ mod tests {
         let bad_port =
             bif_pn_getservbyport_2_inner(int(64999), charlist("tcp")).expect("no exception");
         assert!(is_error(&bad_port, "einval"));
+
+        let truncated = bif_pn_getservbyport_2_inner(int(65_616), charlist("tcp"))
+            .expect("unsigned C integer port is accepted");
+        assert_eq!(
+            charlist_of(&ok_inner(&truncated).expect("{ok, Name}")).as_deref(),
+            Some("http")
+        );
+        assert!(
+            bif_pn_getservbyport_2_inner(Term::float(80.0), charlist("tcp")).is_err(),
+            "a non-integer port fails the public wrapper clause"
+        );
+        assert!(
+            bif_pn_getservbyport_2_inner(int(80), atom("tcp")).is_err(),
+            "a non-list protocol fails the public wrapper clause"
+        );
     }
 
     /// `getifaddrs/1` returns `{ok, [Entry]}` with the loopback interface
@@ -1105,6 +1148,10 @@ mod tests {
             &encode_getaddrinfo(Err(libc::EAI_AGAIN)),
             "eagain"
         ));
+        #[cfg(any(target_os = "linux", target_os = "hurd", target_os = "redox"))]
+        assert!(is_error(&encode_getaddrinfo(Err(-9)), "eaddrfamily"));
+        #[cfg(target_os = "android")]
+        assert!(is_error(&encode_getaddrinfo(Err(1)), "eaddrfamily"));
     }
 
     // --- test helpers ---

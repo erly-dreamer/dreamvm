@@ -118,6 +118,13 @@ pub(crate) fn copy(
     dst_term: &Term,
     length_term: &Term,
 ) -> Result<NativeOutcome, Exception> {
+    // `prim_file:copy/3` guards Length before entering its body. Validate it
+    // before either descriptor so invalid lengths raise from copy/3 even when
+    // a descriptor term is also malformed.
+    let Some(limit) = copy_limit(length_term) else {
+        return Err(copy_function_clause());
+    };
+
     // Extract both file handles. Both must be #file_descriptor{module=prim_file}.
     let src_handle = crate::handles::extract_handle(src_term)?;
     let dst_handle = crate::handles::extract_handle(dst_term)?;
@@ -131,10 +138,6 @@ pub(crate) fn copy(
     // `file:copy(Src, Dst, 1 bsl 61)` returns `{ok, 11}` for an 11-byte file,
     // not badarg. Accept the i64-fitting bignum (ADR 0013); a bignum beyond
     // i64 saturates to the EOF sentinel (it is far larger than any file).
-    let Some(limit) = copy_limit(length_term) else {
-        return Err(Exception::badarg_no_interner());
-    };
-
     // Clone both Files for the async task (same pattern as sendfile.rs).
     //
     // OTP `prim_file:copy/3` delegates to `file:copy_opened/3`, which drives
@@ -361,6 +364,14 @@ fn copy_limit(length_term: &Term) -> Option<u64> {
     }
 }
 
+fn copy_function_clause() -> Exception {
+    Exception::function_clause_no_interner().with_synthetic_top_frame(
+        Term::atom(Atom::from_utf8(b"prim_file").expect("static atom")),
+        Term::atom(Atom::from_utf8(b"copy").expect("static atom")),
+        Term::int(3),
+    )
+}
+
 fn posix_atom(p: PosixError) -> Atom {
     Atom::from_utf8(p.to_atom_str().as_bytes()).expect("posix atom")
 }
@@ -377,6 +388,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dreamvm_resources::{async_bif, blocking_pool};
+
+    #[test]
+    fn opened_copy_invalid_lengths_fail_the_wrapper_clause_before_descriptors() {
+        for length in [Term::int(-1), Term::float(1.0)] {
+            let error = copy(&Term::nil(), &Term::nil(), &length).unwrap_err();
+            assert_eq!(
+                error.value,
+                Term::atom(Atom::from_utf8(b"function_clause").unwrap())
+            );
+            assert_eq!(
+                error.synthetic_top_frame.as_deref(),
+                Some(&(
+                    Term::atom(Atom::from_utf8(b"prim_file").unwrap()),
+                    Term::atom(Atom::from_utf8(b"copy").unwrap()),
+                    Term::int(3),
+                ))
+            );
+        }
+        assert_eq!(
+            copy_limit(&Term::atom(Atom::from_utf8(b"anything").unwrap())),
+            Some(u64::MAX)
+        );
+    }
 
     use super::*;
 

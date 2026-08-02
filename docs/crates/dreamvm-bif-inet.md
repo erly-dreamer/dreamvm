@@ -211,6 +211,13 @@ RFC 5952 grammars.
 rather than as a value. A non-list `Host` or `Service`, and the case where both
 are `undefined`, raise `error:function_clause`; a term that is a list passes
 the guard and its contents are rejected with `error:badarg`.
+Resolver failures preserve OTP's separate atoms: libc `EAI_ADDRFAMILY` maps to
+`eaddrfamily`, while `EAI_FAMILY` maps to `efamily`.
+`prim_net:getservbyport/2` accepts every port that fits libc's unsigned integer
+extractor and then truncates through the 16-bit `htons` boundary; for example,
+`65616` resolves as port `80`. Negative or out-of-`u32` integers return
+`{error, einval}`, while a non-integer port or non-list protocol fails the
+public clause with `prim_net:getservbyport/2` at the top of the trace.
 Fixed-size hostname and interface-name syscall buffers stay on the stack, and
 their returned bytes are encoded directly as Erlang charlists.
 Classic reverse lookup rereads `/etc/hosts` for every call so host-file edits

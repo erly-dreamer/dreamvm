@@ -40,7 +40,8 @@
 //!   directory can be opened for reading.
 //! - `binary`: accepted but inert (DREAM always returns binaries on read).
 //! - `raw`: accepted but inert (DREAM's BIF layer is always raw).
-//! - All other atoms: ignored (consistent with OTP's `build_fd_data` loop).
+//! - Every other proper-list element, including non-atoms: ignored by the raw
+//!   NIF translator; an improper tail still fails in `build_fd_data/5`.
 //!
 //! ## Thread safety
 //!
@@ -427,7 +428,10 @@ struct Modes {
 /// OTP reference: `efile_translate_modelist`
 /// (`erts/emulator/nifs/common/prim_file_nif.c:505-523`). `exclusive` maps to
 /// `O_EXCL`, `sync` to `O_SYNC`, and `directory` to `O_DIRECTORY` in
-/// `get_flags` / `efile_open`
+/// `get_flags` / `efile_open`. The translator ignores every unknown
+/// proper-list head, regardless of its term type. The Erlang wrapper later
+/// traverses the list in `build_fd_data/5`, so an improper tail raises an
+/// exact `function_clause` from that helper.
 /// (`erts/emulator/nifs/unix/unix_prim_file.c:159-186`); `skip_type_check`
 /// suppresses the post-open `EISDIR` check there. Unrecognised atoms are
 /// ignored (the NIF's "handled further up the chain" arm covers `raw` /
@@ -447,8 +451,8 @@ fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
         match cur.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
-                match cell_h.view() {
-                    ReprView::Atom(a) => match a.atom().as_str() {
+                if let ReprView::Atom(a) = cell_h.view() {
+                    match a.atom().as_str() {
                         "write" => m.write = true,
                         "append" => m.append = true,
                         "read" => m.read = true,
@@ -465,19 +469,28 @@ fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
                         // (`dreamvm-bif-erlang::zlib_mod`). See
                         // `dreamvm-cli/tests/dream_file_compressed_diff.rs`.
                         _ => {}
-                    },
-                    // {read_ahead, N}, {delayed_write, ...} -- inert.
-                    ReprView::Tuple(_) => {}
-                    // Anything else in the mode list is a badarg.
-                    _ => return Err(Exception::badarg_no_interner()),
+                    }
                 }
+                // Unknown tuples, integers, binaries, maps, and every other
+                // proper-list head are ignored by `efile_translate_modelist`.
                 cur = cell_t;
             }
-            // Improper list -- badarg.
-            _ => return Err(Exception::badarg_no_interner()),
+            // The NIF itself accepts the translated prefix, but OTP's
+            // `build_fd_data/5` then walks the original modes and has no
+            // improper-tail clause. DREAM intercepts the wrapper, so attach
+            // that helper as the synthetic top frame explicitly.
+            _ => return Err(build_fd_data_function_clause()),
         }
     }
     Ok(m)
+}
+
+fn build_fd_data_function_clause() -> Exception {
+    Exception::function_clause_no_interner().with_synthetic_top_frame(
+        atom_prim_file(),
+        Term::atom(Atom::from_utf8(b"build_fd_data").expect("static atom")),
+        Term::int(5),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -545,4 +558,32 @@ fn error_closed_term() -> Term {
         atom_error(),
         Term::atom(Atom::from_utf8(b"closed").expect("static atom")),
     ])
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_proper_mode_elements_are_ignored_but_improper_tail_is_a_clause_error() {
+        let unknown = Term::cons(
+            Term::int(42),
+            Term::cons(Term::binary(vec![1, 2]), Term::nil()),
+        );
+        assert!(parse_modes(&unknown).is_ok());
+
+        let improper = Term::cons(Term::int(42), Term::int(7));
+        let error = match parse_modes(&improper) {
+            Ok(_) => panic!("improper mode list must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.synthetic_top_frame.as_deref(),
+            Some(&(
+                atom_prim_file(),
+                Term::atom(Atom::from_utf8(b"build_fd_data").unwrap()),
+                Term::int(5)
+            ))
+        );
+    }
 }

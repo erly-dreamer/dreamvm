@@ -323,7 +323,18 @@ pub fn memsup_memory_data_tuple(worst: Term) -> Term {
 /// `os_mon:start/2` passes, so there is no callback-specific data to decode
 /// here.
 #[dreamvm_bif_macro::bif(module = "os_mon", name = "init", arity = 1, cost = 1)]
-pub fn bif_os_mon_init_1(_init_arg: Term) -> Result<Term, Exception> {
+pub fn bif_os_mon_init_1(init_arg: Term) -> Result<Term, Exception> {
+    // `os_mon.erl` has exactly one callback clause, `init([])`. Because DREAM
+    // intercepts that public MFA, reproduce the bytecode clause head here.
+    if !matches!(init_arg.view(), ReprView::Nil) {
+        return Err(
+            Exception::function_clause_no_interner().with_synthetic_top_frame(
+                atom("os_mon"),
+                atom("init"),
+                Term::int(1),
+            ),
+        );
+    }
     // SupFlags = {one_for_one, MaxRestarts=4, MaxSeconds=3600} -- the OTP unix
     // os_mon supervisor flags, faithfully reproduced.
     let sup_flags = Term::tuple(vec![atom("one_for_one"), Term::int(4), Term::int(3600)]);
@@ -763,5 +774,15 @@ mod tests {
         );
 
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
+    }
+
+    #[test]
+    fn os_mon_init_rejects_every_nonempty_argument() {
+        let error = bif_os_mon_init_1_inner(atom("unexpected")).unwrap_err();
+        assert_eq!(error.value, atom("function_clause"));
+        assert_eq!(
+            error.synthetic_top_frame.as_deref(),
+            Some(&(atom("os_mon"), atom("init"), Term::int(1)))
+        );
     }
 }

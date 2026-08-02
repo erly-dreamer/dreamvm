@@ -66,7 +66,10 @@ surface.
 regular file is refused with `{error, enotdir}`. Opening a directory for
 reading is `{error, eisdir}` unless the caller asked for it with either
 `directory` or `skip_type_check`. Modes handled above this layer, such as
-`raw`, `binary`, and `delayed_write`, are accepted and inert.
+`raw`, `binary`, and `delayed_write`, are accepted and inert. As in
+`efile_translate_modelist`, every unknown proper-list element is ignored,
+including non-atoms. An improper tail is still rejected by the wrapper as
+`function_clause`, with `prim_file:build_fd_data/5` at the top of the trace.
 Modes compose: `append` plus `exclusive` creates a new append-only target but
 returns `{error, eexist}` without changing an existing target.
 
@@ -133,6 +136,11 @@ File positions and bulk-transfer byte counts stay in the host's unsigned
 64-bit domain. Results that exceed DREAM's immediate integer range become
 positive BEAM bignums, matching OTP's unsigned NIF constructors and Erlang-side
 copy accumulation.
+
+Open-handle `prim_file:copy/3` follows its Erlang clause guard before examining
+either descriptor. A negative or non-integer length therefore raises
+`function_clause` from `prim_file:copy/3`; any atom is a valid copy-to-EOF
+sentinel, not only the conventional `infinity` atom.
 
 Every typed `FileInfo` field keeps erly's optionality at the BEAM boundary.
 An absent value becomes OTP's `undefined` atom, while a present value retains
