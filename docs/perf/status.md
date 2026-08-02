@@ -1,15 +1,18 @@
 # Performance status
 
 This page records the latest maintained performance baseline. Ratios are DREAM
-divided by OTP, so lower is better. Measurements compare the default release
-build with OTP 29.0.1 at matched scheduler settings.
+divided by OTP, so lower is better, unless a table labels a throughput ratio
+as OTP divided by DREAM. Measurements compare the default release build with
+OTP 29.0.1 at matched scheduler settings.
 
-The complete v0.7 cut record is
-[v0.7-cut-2026-07-11.md](runs/v0.7-cut-2026-07-11.md). That remains the latest
-full-system baseline. The current quiet-host CPU, subsystem, wall-clock, and
-hot-BIF baseline is
+The latest complete baseline is
+[v0.8-full-baseline-2026-08-02.md](runs/v0.8-full-baseline-2026-08-02.md).
+It refreshes CPU, subsystem, daemon, wall-clock, hot-BIF, application,
+scheduler-saturation, distribution, memory, startup, native-boundary, and
+application-compiler measurements. Every maintained measurement completed;
+the dated record includes the setup failures repaired before rerunning them.
+The preceding CPU-focused baseline is
 [v0.8-pre-aot-baseline-2026-08-01.md](runs/v0.8-pre-aot-baseline-2026-08-01.md).
-It does not refresh application, scaling, memory, or cold-start measurements.
 The binary-match ownership follow-up and refreshed subsystem rows are in
 [bitmatch-ownership-repair-2026-08-02.md](runs/bitmatch-ownership-repair-2026-08-02.md).
 The rejected shared-command follow-up is in
@@ -32,11 +35,11 @@ jemalloc.
 
 | Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| fib | 3.531 B | 2.841 B | 1.24 | 0.612 B | 0.673 B | 0.91 |
-| mutual recursion | 15.729 B | 12.013 B | 1.31 | 2.866 B | 2.649 B | 1.08 |
-| tail-call chain | 2.114 B | 2.944 B | 0.72 | 0.515 B | 0.522 B | 0.99 |
-| ring | 10.704 B | 2.109 B | 5.08 | 4.093 B | 0.843 B | 4.86 |
-| gen_server | 41.170 B | 3.251 B | 12.66 | 14.933 B | 1.249 B | 11.96 |
+| fib | 3.531 B | 2.841 B | 1.24 | 0.610 B | 0.662 B | 0.92 |
+| mutual recursion | 15.693 B | 12.014 B | 1.31 | 2.882 B | 2.646 B | 1.09 |
+| tail-call chain | 2.119 B | 2.944 B | 0.72 | 0.520 B | 0.539 B | 0.97 |
+| ring | 10.729 B | 2.109 B | 5.09 | 4.266 B | 0.847 B | 5.04 |
+| gen_server | 41.192 B | 3.251 B | 12.67 | 14.692 B | 1.247 B | 11.78 |
 
 Native recursion remains near cycle parity with OTP. Ring and gen_server are
 still dominated by process and term machinery, and their instruction ratios
@@ -49,8 +52,8 @@ raw measurement.
 
 | Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| call_ext | 17.009 B | 6.525 B | 2.61 | 2.203 B | 2.845 B | 0.77 |
-| call_ext BIF | 19.419 B | 28.353 B | 0.68 | 2.607 B | 6.544 B | 0.40 |
+| call_ext | 16.980 B | 6.525 B | 2.60 | 2.183 B | 2.842 B | 0.77 |
+| call_ext BIF | 19.419 B | 28.352 B | 0.68 | 2.575 B | 6.561 B | 0.39 |
 
 The `erlang:++/2` call-ext BIF row is materially ahead of OTP by both
 counters. The ordinary cross-module Erlang call retires more instructions but
@@ -64,15 +67,15 @@ campaign, with a same-binary boot sample for every workload process.
 
 | Workload | DREAM instructions | OTP instructions | Instruction ratio | Cycle ratio | Note |
 | --- | ---: | ---: | ---: | ---: | --- |
-| socket receive, binary | 2.329 B | 3.817 B | 0.61 | 0.44 | Boot-sensitive |
-| TLS record | 1.665 B | 3.049 B | 0.55 | 0.45 | Boot-sensitive |
-| zlib codec | 2.352 B | 2.551 B | 0.92 | 1.03 | Boot-sensitive |
-| ETF round trip | 12.796 B | 2.727 B | 4.69 | 7.95 | Term construction and copying |
-| timer churn | 4.518 B | 1.376 B | 3.28 | 2.66 | Boot-sensitive, fix retained |
-| socket receive, list | 362.702 B | 7.520 B | 48.23 | 31.67 | List construction and GC |
-| binary parse | 47.185 B | 2.740 B | 17.22 | 19.05 | Shared bit-match command engine |
-| counters add, +S1 | 12.574 B | 2.958 B | 4.25 | 3.50 | Retained direct checked lowering |
-| counters add, +S4 | 12.572 B | 2.960 B | 4.25 | 4.90 | Helper and term residual |
+| socket receive, binary | 2.327 B | 3.817 B | 0.61 | 0.42 | Boot-sensitive |
+| TLS record | 1.661 B | 3.044 B | 0.55 | 0.45 | Boot-sensitive |
+| zlib codec | 2.353 B | 2.551 B | 0.92 | 1.07 | Boot-sensitive |
+| ETF round trip | 12.790 B | 2.726 B | 4.69 | 7.90 | Term construction and copying |
+| timer churn | 4.518 B | 1.411 B | 3.20 | 2.76 | Boot-sensitive, fix retained |
+| socket receive, list | 362.725 B | 7.518 B | 48.25 | 31.16 | List construction and GC |
+| binary parse | 47.174 B | 2.731 B | 17.27 | 21.18 | Shared bit-match command engine |
+| counters add, +S1 | 12.574 B | 2.959 B | 4.25 | 3.44 | Retained direct checked lowering |
+| counters add, +S4 | 12.553 B | 2.972 B | 4.22 | 4.44 | Helper and term residual |
 
 The TLS row is not a bulk-throughput claim: one short connection gives the
 handshake a large share of the sample. Use a sustained transfer workload before
@@ -151,81 +154,83 @@ result on both VMs.
 
 | Workload | DREAM compute | OTP compute | Ratio | 1.5x bar |
 | --- | ---: | ---: | ---: | --- |
-| ring | 57.04 ms | 14.70 ms | 3.88 | fail |
-| sieve | 153.49 ms | 11.01 ms | 13.94 | fail |
-| factorial | 1,044.33 ms | 530.83 ms | 1.97 | fail |
-| fib | 44.37 ms | 49.89 ms | 0.89 | pass |
-| gen_server | 153.12 ms | 10.53 ms | 14.55 | fail |
-| mutual recursion | 16.16 ms | 12.30 ms | 1.31 | pass |
-| tail-call chain | 103.16 ms | 102.97 ms | 1.00 | pass |
-| call_ext | 34.92 ms | 29.04 ms | 1.20 | pass |
-| call_ext BIF | 9.02 ms | 32.99 ms | 0.27 | pass |
+| ring | 63.13 ms | 14.64 ms | 4.31 | fail |
+| sieve | 163.14 ms | 10.94 ms | 14.92 | fail |
+| factorial | 1,211.85 ms | 615.03 ms | 1.97 | fail |
+| fib | 48.75 ms | 50.36 ms | 0.97 | pass |
+| gen_server | 159.51 ms | 10.59 ms | 15.06 | fail |
+| mutual recursion | 14.45 ms | 12.22 ms | 1.18 | pass |
+| tail-call chain | 108.51 ms | 102.40 ms | 1.06 | pass |
+| call_ext | 39.44 ms | 28.93 ms | 1.36 | pass |
+| call_ext BIF | 13.17 ms | 33.23 ms | 0.40 | pass |
 
-The BIF wall row is close to DREAM's 50.69 ms start-up subtraction floor, so
+The BIF wall row is close to DREAM's 48.14 ms start-up subtraction floor, so
 the larger counter row is the authoritative signal. The full run record also
 contains current DREAM-only Criterion anchors for BIF dispatch, list search,
 and map iteration.
 
 ## Memory and startup
 
-- `scripts/perf-spawn-rss.sh` measured about 4.0 KiB of resident memory per
-  process, compared with about 2.4 KiB on OTP.
-- The current quiet-host
-  [OTP boot archive and BootImage closeout](runs/boot-image-cold-start-2026-07-22.md)
-  measured the historical synthetic kernel row at 105.69-106.04 ms, still above
-  its `<100 ms` bar. The public integrated boundary is separate.
-- The follow-up
-  [selector-free production-default spot](runs/production-default-cold-start-spot-2026-07-22.md)
-  measured 113.49 ms at the integrated image-detached boundary and a 415.434 ms
-  production-process median. It confirmed 202 Stored / 1,326 Deflated entries,
-  no archive selector, and zero accepted, zero raw-fallback, and 74
-  not-considered image admissions. This spot did not run the historical row,
-  so that bar remains open.
-- Storing the exact 202 BEAM entries selected by OTP's no-dot boot script
-  improved the primary embedded CLI median by 3.25% and integrated boot by
-  8.00%, for a 2,028,592-byte larger archive. This bounded policy is now the
-  production default; an explicit `deflated` selector retains the compact
-  all-Deflated alternative.
-- Current BootImage activation regressed the same-binary primary row by 3.50%
-  to 3.58%, added 17.13% to 18.78% instructions, and raised peak RSS by 10.89%
-  to 11.46%. Production bundles no longer attach it. Deterministic producer
-  and carriage remain dormant pending cleanup or a separately evidenced
-  redesign; do not describe it as an accelerator or extend it on this design.
+- `scripts/perf-spawn-rss.sh` measured 5.0 KiB per process at 10,000 DREAM
+  processes, compared with 2.5 KiB on OTP. At 1,000 processes, allocator and
+  page quantization produced 7.7 KiB and 3.1 KiB. The larger population is the
+  maintained baseline.
+- The full cold-start campaign measured scheduler initialization at 0.521 ms,
+  synthetic kernel boot to ready at 129.6 ms, and disk boot to ready at
+  149.3 ms. The historical synthetic `<100 ms` bar fails.
+- BootImage activation measured 170.5 ms at the integrated embedded boundary,
+  versus 156.6 ms with the image disabled. At the public embedded CLI
+  boundary it measured 289.013 ms versus 245.465 ms, with OTP at 95.189 ms.
+- The enabled full-evidence row retires 1.382 billion instructions and 0.644
+  billion cycles with 130,816 KiB peak RSS. The image-disabled control retires
+  1.132 billion instructions and 0.488 billion cycles with 103,608 KiB peak
+  RSS. Current AOT machinery is a hot-code tool, not a startup accelerator.
 
-Startup and process-memory figures remain host-sensitive. The closeout uses a
-warm page cache and is not a first-access or public latency guarantee.
+Startup and process-memory figures remain host-sensitive. The campaign uses a
+warm page cache and is not a first-access latency guarantee.
 
 ## Scheduler scaling
 
-The latest retained Phoenix saturation curve used 32 clients and matched
-scheduler counts. It verifies that the serving path scales across schedulers;
-the remaining gap to OTP is throughput per scheduler.
+The current Phoenix saturation curve uses the locked assembled Tokenboard
+host, 32 clients, pipeline depth 8, and matched scheduler counts. Every
+request completed without an error.
 
 | Schedulers | DREAM requests/s | Scale from DREAM +S1 | OTP requests/s | OTP/DREAM throughput |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1,584 | 1.00x | 45,947 | 29.0x |
-| 4 | 7,562 | 4.77x | 139,961 | 18.5x |
-| 8 | 11,214 | 7.08x | 183,619 | 16.4x |
-| 16 | 13,407 | 8.47x | 202,070 | 15.1x |
+| 1 | 2,302.3 | 1.00x | 46,969.0 | 20.40x |
+| 4 | 66.9 | 0.03x | 138,102.6 | 2,064.31x |
+| 8 | 39.1 | 0.02x | 221,034.8 | 5,653.06x |
+| 16 | 33.2 | 0.01x | 198,055.1 | 5,965.52x |
 
-This is a saturation diagnostic, not the mixed application-latency gate. The
-last complete application basket was recorded on 2026-06-30 in
-[app-latency-2026-06-30.md](runs/app-latency-2026-06-30.md); it predates the
-v0.7 scheduler and JIT work and must be rerun before publication.
+This is a real reversal from the older scaling result, not a missing or failed
+measurement. A retained +S4 diagnostic found normal VM operation, zero request
+errors, short handler body times, and 325 cross-scheduler migrations. A
+requested two-second load took 9.3 seconds to drain. The evidence points to
+saturated cross-scheduler delivery or migration, but does not yet establish
+the exact implementation defect.
+
+The current mixed application basket also completed with zero errors at +S1,
++S4, and +S32. Its aggregate latency ratios are 2.21, 2.10, and 2.09. Fanout
+is the dominant gap, with p99 ratios of 12.14, 7.72, and 7.87.
 
 ## Distribution
 
-`scripts/perf-dist-throughput.sh` measured small-message round trips between
-about 1.15x and 1.46x OTP. The result was sensitive to host noise. Wire-format
-coverage across the 64 KiB fragmentation boundary is a correctness test, not a
-throughput measurement.
+`scripts/perf-dist-throughput.sh` measured 44,294.86 small-message round trips
+per second on DREAM and 69,265.51 on OTP, a 1.56 throughput ratio. Large
+messages measured 12,766.35 and 25,644.97 round trips per second, a 2.01
+ratio, with DREAM sustaining 3.347 GB/s. DREAM's small-message RTT was 21 us
+p50, 27 us p95, and 36 us p99. Two-daemon EPMD registration and listener
+formation took 110.0 ms. The bounded bare-daemon responder probe confirms that
+the listener accepts its peer but cannot answer legacy `rex` calls until an
+OTP release is booted.
 
 ## Rust interop boundary
 
-The latest dedicated native-boundary record is
-[native-boundary-2026-07-15.md](runs/native-boundary-2026-07-15.md). It compares
-raw and typed gen_servers on the same protocol, records the fiber idle-wake
-fix, and profiles the shared monitored-call lifecycle. Use
+The full baseline refreshes the native-boundary medians. Raw and typed
+gen_servers cost 32.300 us and 32.939 us for the control request, while async,
+thread, and fiber callbacks cost 30.888 us, 32.850 us, and 42.675 us.
+`send_owned` reduces deep-list delivery from 51.665 us to 6.2811 us, while the
+small and shared-binary rows remain near parity. Use
 `just native-boundary-bench` for the maintained smoke measurement. The codec,
 resident service, and cross-runtime comparison rules are described in
 [Performance at the Rust and BEAM boundary](../rust-interop/15-performance.md).
@@ -257,18 +262,15 @@ The old combined Jiffy ratio predates the direct parser and should not be used.
 
 ## Application compiler workload
 
-The current instruction baseline is in
-[Elixir compiler correctness baseline](runs/elixir-compiler-correctness-baseline-2026-07-16.md).
-EEx-200 retires 81.174 billion instructions and Plug.Debugger retires 287.154
-billion after switching the collector's private pointer sets to deterministic
-pointer-key hashing. That removes 1.34% and 3.05%, respectively, from the
-post-correctness baseline.
+The current EEx-200 probe retires 94.986 billion instructions and 17.344
+billion branches with a 13.743-second median. Plug.Debugger retires 332.739
+billion instructions and 58.133 billion branches in 24.994 seconds. These are
+17.0% and 15.9% more instructions than the previous maintained rows.
 
-The earlier 3.982-second EEx and 15.85-second Plug medians predate real
-system-task execution and physical-word arena accounting. They remain useful
-history in [the closure ownership run](runs/elixir-compiler-closure-borrow-2026-07-15.md),
-but are not current runtime baselines. Compiler throughput remains an open
-release concern rather than a performance claim.
+The three-round application-only compile probe measured a 6.217-second DREAM
+median and a 0.329-second OTP median, an 18.90x ratio. Its separate boot proxy
+measured 45 ms on DREAM and 106 ms on OTP. Application compilation, not
+process startup, owns this gap.
 
 ## Open performance work
 
@@ -282,8 +284,12 @@ The current measured gaps are:
   specialization does not clear its instruction gate;
 - native-tier setup adds roughly 4.5% instructions and 7% cycles to the
   measured OTP ready boundary for both AOT and dynamic JIT;
-- a fresh mixed-application latency run on the v0.8 codebase; and
-- a full release basket covering application, scaling, memory, and startup.
+- large-message distribution throughput, which is 2.01x slower than OTP;
+- Phoenix fanout latency and its excess reductions;
+- saturated cross-scheduler application delivery, where the assembled host
+  collapses above +S1 despite zero request errors; and
+- application compiler throughput and its 15.9% to 17.0% instruction
+  regression from the previous maintained compiler rows.
 
 Implementation work belongs in [the backlog](../process/backlog.md). Experiment
 notes should explain a measured decision; this page should remain a compact
