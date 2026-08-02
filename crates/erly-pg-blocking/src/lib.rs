@@ -24,7 +24,7 @@
 //!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
-//! let scope = erly_pg_blocking::default_scope();
+//! let scope = erly_pg::default_scope();
 //! let groups = client.which_groups(scope).unwrap();
 //! for g in &groups {
 //!     eprintln!("group: {g:?}");
@@ -96,15 +96,12 @@ pub use client::PgClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::PgClientError;
 
-// Re-export the sans-io sibling's public surface so blocking-client callers
-// do not need a second dep just to name `PgError`, `RpcEnvelope`, or
-// `default_scope`. Per ADR 0017's API-stability commitment.
-pub use erly_pg::{
-    LeaveOutcome, PgError, RpcEnvelope, TermDescription, default_scope,
-    encode_get_local_members_call, encode_get_members_call, encode_join_call, encode_leave_call,
-    encode_which_groups_call, parse_get_local_members_reply, parse_get_members_reply,
-    parse_join_reply, parse_leave_reply, parse_which_groups_reply,
-};
+// Re-export the sans-io sibling's typed shapes so blocking-client callers
+// do not need a second dep just to name `PgError` or `LeaveOutcome`. Per
+// ADR 0017's API-stability commitment. The codec's `encode_*` / `parse_*`
+// functions and the `default_scope()` helper are not forwarded: reaching
+// for them means taking the `erly-pg` dependency deliberately.
+pub use erly_pg::{LeaveOutcome, PgError, RpcEnvelope, TermDescription};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

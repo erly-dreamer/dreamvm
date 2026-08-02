@@ -62,8 +62,6 @@ pub use erly_erldist_tokio::{ConnectOptions, DistTokioError};
 pub use erly_etf::Term;
 pub use erly_port_info::{
     Item, Locking, PortInfo, PortInfoError, PortInfoItem, RpcEnvelope, TermDescription,
-    encode_port_info_call_all, encode_port_info_call_item, encode_ports_call,
-    parse_port_info_item_reply, parse_port_info_reply, parse_ports_reply,
 };
 pub use erly_rpc::{Rpc, ZeroCreation};
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

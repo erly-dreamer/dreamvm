@@ -98,8 +98,9 @@ What this crate adds:
 - `peer(&self) -> &PeerInfo` -- identity of the remote peer.
 - `close(self)` -- explicit drop for symmetry with `DistConnection`.
 - `PortInfoClientError` with the full variant set.
-- Re-exports of the sans-io sibling's public surface so blocking-client
-  callers do not need a second dep.
+- Re-exports of the sans-io sibling's typed shapes so blocking-client
+  callers do not need a second dep. The codec's `encode_*` / `parse_*`
+  functions stay behind the `erly-port-info` dependency.
 
 **Cleanup story.** Port queries are read-only; no cleanup RPCs are
 issued. Drop closes the dist connection via `DistConnection`'s `Drop`.

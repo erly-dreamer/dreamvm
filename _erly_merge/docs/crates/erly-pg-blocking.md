@@ -125,7 +125,8 @@ What this crate adds on top of the codec:
 The blocking methods take their scope and group arguments through
 the codec's wire shape: scopes are atoms, groups are arbitrary
 `Term`. Callers calling against the default scope use
-`erly_pg::default_scope()` (re-exported from this crate).
+`erly_pg::default_scope()`, which is a codec function and so reached
+through the `erly-pg` dependency rather than re-exported here.
 `join` and `leave` consume `impl IntoIterator<Item = Pid>` so
 single or streamed owned pids do not require an intermediate vector.
 

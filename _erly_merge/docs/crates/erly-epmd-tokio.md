@@ -28,7 +28,7 @@ registration.
 pub use erly_epmd::{
     EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse,
     NodeRegistration, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse,
-    Protocol, RegisterRequest, RegisterResponse, best_version,
+    Protocol, RegisterRequest, RegisterResponse,
 };
 
 pub enum CloseStage { BeforeReply, MidReply }

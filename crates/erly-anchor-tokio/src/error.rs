@@ -96,7 +96,7 @@ pub enum AnchorTokioClientError {
     /// `cleanup_now` was called with a timeout shorter than the companion's
     /// reply window for the registered action count.
     ///
-    /// Use [`crate::min_cleanup_timeout`] to compute the minimum sensible
+    /// Use [`erly_anchor::min_cleanup_timeout`] to compute the minimum sensible
     /// timeout.
     #[error(
         "cleanup_now timeout {provided:?} is shorter than the minimum {minimum:?} for \

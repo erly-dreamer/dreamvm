@@ -78,8 +78,8 @@
 //!   exit.
 //! - [`AsyncAnchorClient::dismiss`] - exit the peer-side process without
 //!   running the actions.
-//! - [`min_cleanup_timeout`] - shortest caller-side timeout that still lets
-//!   the companion report cleanup completion.
+//! - [`erly_anchor::min_cleanup_timeout`] - shortest caller-side timeout
+//!   that still lets the companion report cleanup completion.
 //!
 //! ## Related crates
 //!
@@ -107,10 +107,13 @@ mod error;
 pub use client::AsyncAnchorClient;
 pub use error::AnchorTokioClientError;
 
-// Re-export OrphanState so callers see the full vocabulary from one crate.
+// Re-export the codec's typed shapes so callers see the vocabulary this
+// crate hands back from one crate. The codec's `min_cleanup_timeout`
+// helper is not forwarded: reaching for it means taking the `erly-anchor`
+// dependency deliberately.
 pub use erly_anchor::{
     ActionCountOverflow, ActionFailure, CleanupAction, CompanionError, MIN_COMPANION_VERSION,
-    OrphanState, TermDescription, min_cleanup_timeout,
+    OrphanState, TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

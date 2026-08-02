@@ -93,13 +93,14 @@ pub use client::PortInfoClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::PortInfoClientError;
 
-// Re-export the sans-io sibling's public surface so blocking-client callers
+// Re-export the sans-io sibling's typed shapes so blocking-client callers
 // do not need a second dep just to name `PortInfoError`, `Item`, `PortInfo`,
 // `PortInfoItem`, `Locking`, etc. Per ADR 0017's API-stability commitment.
+// The codec's `encode_*` / `parse_*` functions are not forwarded: driving
+// the codec by hand means taking the `erly-port-info` dependency
+// deliberately.
 pub use erly_port_info::{
     Item, Locking, PortInfo, PortInfoError, PortInfoItem, RpcEnvelope, TermDescription,
-    encode_port_info_call_all, encode_port_info_call_item, encode_ports_call,
-    parse_port_info_item_reply, parse_port_info_reply, parse_ports_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.

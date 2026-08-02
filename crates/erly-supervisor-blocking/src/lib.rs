@@ -100,9 +100,12 @@ pub use client::SupervisorClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::SupervisorClientError;
 
-// Re-export the sans-io sibling's public surface so live-client callers
+// Re-export the sans-io sibling's typed shapes so blocking-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
-// API-stability commitment.
+// API-stability commitment. The codec's `encode_*` / `parse_*` functions
+// and the `sup_local` / `sup_pid` term builders are not forwarded:
+// reaching for them means taking the `erly-supervisor` dependency
+// deliberately.
 //
 // `ChildStart` is here because `ChildSpec::new(id, start)` is the only
 // constructor `ChildSpec` has: without it `start_child_typed` cannot be
@@ -111,12 +114,7 @@ pub use erly_supervisor::{
     AutoShutdown, ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildSpec,
     ChildSpecType, ChildSpecValidation, ChildStart, ChildState, ChildType, Modules, Restart,
     RestartChildOk, RpcEnvelope, Shutdown, StartChildResult, SupervisorError, SupervisorTimeout,
-    TermDescription, encode_check_childspecs_call, encode_check_childspecs_with_auto_shutdown_call,
-    encode_count_children_call, encode_get_callback_module_call, encode_get_childspec_call,
-    encode_start_child_call, encode_start_child_call_typed, encode_which_child_call,
-    encode_which_children_call, parse_check_childspecs_reply, parse_count_children_reply,
-    parse_get_callback_module_reply, parse_get_childspec_reply, parse_start_child_reply,
-    parse_which_child_reply, parse_which_children_reply, sup_local, sup_pid,
+    TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

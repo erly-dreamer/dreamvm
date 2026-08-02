@@ -124,9 +124,10 @@ pub enum AnchorTokioClientError {
 ```
 
 `CompanionError`, `OrphanState`, `ActionCountOverflow`, `CleanupAction`,
-`MIN_COMPANION_VERSION`, and `min_cleanup_timeout` are re-exported from
-`erly-anchor` so callers need only one dep for the tokio client and
-its companion vocabulary.
+and `MIN_COMPANION_VERSION` are re-exported from `erly-anchor` so callers
+need only one dep for the tokio client and its companion vocabulary.
+`min_cleanup_timeout` is a codec function and is not forwarded: reaching
+for it means taking the `erly-anchor` dependency deliberately.
 
 `TermDescription` is the canonical type from `erly-etf`, re-exported
 at the crate root through `erly-anchor` so callers can name public

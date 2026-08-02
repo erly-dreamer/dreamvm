@@ -93,7 +93,9 @@ mod error;
 pub use client::{EpmdClient, EpmdRegistration};
 pub use error::{CloseStage, EpmdTokioError, TimeoutStage};
 
-// Re-export wire types so callers do not need a direct erly-epmd dep.
+// Re-export wire types so callers do not need a direct erly-epmd dep. The
+// codec's `best_version` negotiation helper is not forwarded: reaching for
+// it means taking the `erly-epmd` dependency deliberately.
 //
 // `NameLimitKind` is here because it is a field of
 // `EpmdError::NameLengthExceeded`: without it a caller matching that
@@ -101,5 +103,4 @@ pub use error::{CloseStage, EpmdTokioError, TimeoutStage};
 pub use erly_epmd::{
     EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
     OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse,
-    best_version,
 };

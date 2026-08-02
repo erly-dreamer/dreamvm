@@ -98,21 +98,12 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // adding `erly-rpc` as a direct dep.
 pub use erly_rpc::SpawnNotNegotiated;
 
-// Re-export the sans-io sibling's public surface so async-client callers
-// do not need a second dep just to name `GlobalError`, `RpcEnvelope`,
-// `LockId`, `LockRetries`, or the encode/decode functions. Per ADR 0017's
-// API-stability
-// commitment.
-pub use erly_global::{
-    GlobalError, LockId, LockRetries, RpcEnvelope, encode_del_lock_call,
-    encode_del_lock_nodes_call, encode_disconnect_call, encode_info_call,
-    encode_re_register_name_call, encode_register_name_call, encode_registered_names_call,
-    encode_set_lock_call, encode_set_lock_nodes_call, encode_set_lock_retries_call,
-    encode_sync_call, encode_sync_nodes_call, encode_unregister_name_call,
-    encode_whereis_name_call, parse_del_lock_reply, parse_disconnect_reply, parse_info_reply,
-    parse_re_register_name_reply, parse_register_name_reply, parse_registered_names_reply,
-    parse_set_lock_reply, parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
-};
+// Re-export the sans-io sibling's typed shapes so async-client callers
+// do not need a second dep just to name `GlobalError`, `LockId`, or
+// `LockRetries`. Per ADR 0017's API-stability commitment. The codec's
+// `encode_*` / `parse_*` functions are not forwarded: driving the codec by
+// hand means taking the `erly-global` dependency deliberately.
+pub use erly_global::{GlobalError, LockId, LockRetries, RpcEnvelope};
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.

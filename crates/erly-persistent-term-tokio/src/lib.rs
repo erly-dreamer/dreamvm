@@ -84,15 +84,12 @@ pub mod error;
 pub use client::PersistentTermTokioClient;
 pub use error::PersistentTermTokioClientError;
 
-// Re-export the sans-io sibling's public surface so tokio-client callers
+// Re-export the sans-io sibling's typed shapes so tokio-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
-// API-stability commitment.
-pub use erly_persistent_term::{
-    PersistentTermError, PersistentTermInfo, RpcEnvelope, encode_erase_call, encode_get_all_call,
-    encode_get_call, encode_get_default_call, encode_info_call, encode_put_call,
-    encode_put_new_call, parse_erase_reply, parse_get_all_reply, parse_get_default_reply,
-    parse_get_reply, parse_info_reply, parse_put_new_reply, parse_put_reply,
-};
+// API-stability commitment. The codec's `encode_*` / `parse_*` functions
+// are not forwarded: driving the codec by hand means taking the
+// `erly-persistent-term` dependency deliberately.
+pub use erly_persistent_term::{PersistentTermError, PersistentTermInfo, RpcEnvelope};
 
 // Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

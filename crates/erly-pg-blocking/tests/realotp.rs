@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
-use erly_pg_blocking::{LeaveOutcome, PgClient, PgClientError, default_scope};
+use erly_pg::default_scope;
+use erly_pg_blocking::{LeaveOutcome, PgClient, PgClientError};
 use erly_symbols::Atom;
 
 /// The group atom used by the realotp test.

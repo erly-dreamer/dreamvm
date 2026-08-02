@@ -93,8 +93,10 @@ use erly_epmd::{
     encode_kill, encode_names, encode_port_please, encode_register,
 };
 
-// Re-export wire types and negotiation helpers so callers do not need to add
-// erly-epmd as a direct dependency just to work with the typed responses.
+// Re-export wire types so callers do not need to add erly-epmd as a direct
+// dependency just to work with the typed responses. The codec's
+// `best_version` negotiation helper is not forwarded: reaching for it means
+// taking the `erly-epmd` dependency deliberately.
 //
 // `NameLimitKind` is here because it is a field of
 // `EpmdError::NameLengthExceeded`: without it a caller matching that
@@ -102,7 +104,6 @@ use erly_epmd::{
 pub use erly_epmd::{
     EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
     OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse,
-    best_version,
 };
 
 // ---------------------------------------------------------------------------
