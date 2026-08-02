@@ -23,54 +23,21 @@ keep the standard-OTP-success/DREAM-failure count at zero. Coverage includes
 runtime behavior and the per-surface keys listed in
 [the OTP bump procedure](otp-bump-procedure.md), not only exported BIF names.
 
-## UNVERIFIED WORK ON MAIN -- read before trusting a green run
+## Verification status of recent pg / distribution work
 
-A session ended at its token budget with work merged but not verified. No
-preflight has been run on this shape, in either repo. Treat the following as
-suspect until each line is closed.
-
-- **The pg nextest quarantine was DELETED without confirming the tests
-  pass.** `.config/nextest.toml` no longer holds out the six pg entries
-  (three `dreamvm-bif-pg` tests, the whole `dreamvm-host-runtime` `tests::`
-  module, `two_dream_nodes_converge_pg_membership_over_the_wire`,
+- **The pg nextest quarantine is gone and the tests are green.** All six
+  formerly-quarantined entries pass: three `dreamvm-bif-pg` tests, the whole
+  `dreamvm-host-runtime` `tests::` module, and both cross-node ones
+  (`two_dream_nodes_converge_pg_membership_over_the_wire`,
   `dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges`).
-  A default `cargo nextest run` therefore runs all six. The first four were
-  measured clean (five consecutive quarantine-bypassed runs at 482 passing,
-  then three at 483). The two cross-node ones were **failing** when last
-  measured and their fix is the unverified draft below. Expect red.
+  Measured as 746/746 across `dreamvm-bif-pg`, `dreamvm-host-runtime`,
+  `dreamvm-node` and `dreamvm-acceptance`, with the cross-node pair run five
+  times over because both were historically intermittent.
 
-- **The cross-node harness drain is an UNVERIFIED draft** (commit subject
-  `wip(dreamvm-node): UNVERIFIED draft of the pg cross-node harness drain`).
-  Diagnosis is solid and independently confirmed: retiring the `PgOutbound`
-  capture leg moved scope protocol traffic into the scheduler's
-  `pending_dist_sends`, which the real drive loop drains
-  (`driver.rs::flush_pending_dist_sends`, `runtime.rs`) but the hand-rolled
-  harness pumps in `dynamic_member.rs` and `pg_cross_node_convergence.rs`
-  never did. The draft gives them that leg. It was never run, gated, or
-  repeated. If it does not work, the quarantine deletion above must be
-  reverted **or** the tests actually fixed -- the quarantine block's own exit
-  condition says a still-failing test after the substrate move is a NEW bug
-  and must not be re-quarantined.
-
-  Before trusting it, confirm the drain reuses the production
-  `DistSendTarget` routing rather than a second copy in test code; a
-  hand-rolled match there will drift from the real wire shape.
-
-- **`cargo check --workspace --all-targets` passes in both repos.** That is
-  the only thing verified about this shape. Nothing was test-run.
-
-- **`PgOutbound`'s retirement is half-done, deliberately and visibly.** The
-  pg substrate move stopped feeding it: `handle.rs::spawn_in_domain` creates
-  the channel and immediately `drop(outbound_tx)`s it, with a comment saying
-  why (a scope's sends now enter the scheduler's own distribution queue, so
-  re-emitting them through the coordinator would put every protocol term on
-  the wire twice). The type, the `PgOutboundEvents` receiver, and the
-  coordinator's `flush_pg_outbound` drain all still exist and run against a
-  permanently empty channel, and `Node::install_pg_host` still makes callers
-  pass one. Finish the retirement: delete the type, the receiver, the drain,
-  and the parameter. This is verified-but-incomplete, not suspect.
-
-Everything else below is ordinary queued work.
+- **Still owed: a full `just preflight` on this shape**, in this repo and in
+  erly. Neither has been run since the pg substrate move, the spawn-options
+  item, and the `SpawnOptList` adaptation landed. `cargo check --workspace
+  --all-targets` passes in both.
 
 ## Current v0.8 priorities
 
