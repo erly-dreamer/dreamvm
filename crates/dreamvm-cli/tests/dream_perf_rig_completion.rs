@@ -1,8 +1,12 @@
-//! Completion-contract checks for the committed fixed-work message rigs.
+//! Completion and mode-contract checks for the committed fixed-work message
+//! rigs.
 //!
 //! The elapsed values are deliberately not compared between runtimes. This
 //! test protects the stable output schema and proves that both DREAM and the
 //! pinned OTP complete exactly the requested work at a small fixture size.
+//! Each rig asserts `system_info(schedulers) =:= 1`, so a successful record
+//! also proves its escript emulator directive selected the intended runtime
+//! scheduler count.
 
 mod support;
 
@@ -59,21 +63,39 @@ fn assert_completion_record(output: &str, engine: &str, workload: &str, requeste
 }
 
 #[test]
-fn fixed_work_message_rigs_report_exact_completion() {
+fn raw_pingpong_rig_reports_exact_completion() {
     let Some(otp_root) = otp_root() else {
         return;
     };
     const REQUESTED: &str = "7";
+    let script = rig_path("pingpong.escript");
 
-    for (name, workload) in [
-        ("pingpong.escript", "pingpong"),
-        ("gs_pingpong.escript", "gs_pingpong"),
+    let otp = run_otp_escript(&otp_root, &script, &[REQUESTED]);
+    assert_completion_record(&otp, "OTP", "pingpong", 7);
+
+    let dream = run_dream_escript(&otp_root, &script, &[REQUESTED]);
+    assert_completion_record(&dream, "DREAM", "pingpong", 7);
+}
+
+#[test]
+fn gen_server_protocol_ladder_selects_each_mode_and_completes_exact_work() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = rig_path("gs_pingpong.escript");
+
+    for (mode, workload) in [
+        ("call_infinity", "gs_pingpong_call_infinity"),
+        ("send_request", "gs_pingpong_send_request"),
+        ("call_default", "gs_pingpong_call_default"),
     ] {
-        let script = rig_path(name);
-        let otp = run_otp_escript(&otp_root, &script, &[REQUESTED]);
-        assert_completion_record(&otp, "OTP", workload, 7);
+        for (requested_arg, requested) in [("0", 0), ("7", 7)] {
+            let args = [mode, requested_arg];
+            let otp = run_otp_escript(&otp_root, &script, &args);
+            assert_completion_record(&otp, "OTP", workload, requested);
 
-        let dream = run_dream_escript(&otp_root, &script, &[REQUESTED]);
-        assert_completion_record(&dream, "DREAM", workload, 7);
+            let dream = run_dream_escript(&otp_root, &script, &args);
+            assert_completion_record(&dream, "DREAM", workload, requested);
+        }
     }
 }

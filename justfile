@@ -391,7 +391,7 @@ release-pgo: _guard-cargo-target
     echo "== PGO 2/3: training (the gate-basket shapes) =="
     B=target/release/dreamvm
     $B escript docs/perf/rigs/pingpong.escript 200000 > /dev/null
-    $B escript docs/perf/rigs/gs_pingpong.escript 100000 > /dev/null
+    $B escript docs/perf/rigs/gs_pingpong.escript call_default 100000 > /dev/null
     $B escript docs/perf/rigs/parscale.escript 8 3 200000 > /dev/null
     $B escript docs/perf/rigs/mscheduler_stress.escript > /dev/null
     $B run $FIX/fib.beam fib:fib/1 28 > /dev/null
