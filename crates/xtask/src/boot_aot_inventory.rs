@@ -441,7 +441,7 @@ fn build_inventory(options: &InventoryOptions) -> Result<Value, String> {
     let runtime = &manifest.key().dimensions().runtime;
     let archives = open_archives(&options.archives)?;
     validate_runtime(runtime, &archives)?;
-    let bif_table = dreamvm_bif_erlang::BifTable::new();
+    let bif_table = inventory_bif_table();
     validate_linked_abis(runtime, &bif_table)?;
 
     let mut modules = Vec::with_capacity(transcript.len());
@@ -499,6 +499,10 @@ fn build_inventory(options: &InventoryOptions) -> Result<Value, String> {
     let digest = fingerprint(&canonical_json_bytes(&report)?).to_string();
     report["content_sha256"] = Value::String(digest);
     Ok(report)
+}
+
+fn inventory_bif_table() -> dreamvm_bif_erlang::BifTable {
+    dreamvm::build_bif_table()
 }
 
 fn validate_runtime(runtime: &RuntimeIdentity, archives: &[OpenArchive]) -> Result<(), String> {
@@ -1097,7 +1101,7 @@ mod tests {
         )
         .expect("load transcript");
 
-        let bifs = dreamvm_bif_erlang::BifTable::new();
+        let bifs = dreamvm::build_bif_table();
         let runtime = RuntimeIdentity {
             otp_release: "29".to_owned(),
             runtime_profile: "test".to_owned(),
@@ -1138,6 +1142,15 @@ mod tests {
             application_archive,
             transcript,
         }
+    }
+
+    #[test]
+    fn inventory_bif_abi_matches_the_production_manifest_identity() {
+        let inventory =
+            static_bif_abi_fingerprint(&inventory_bif_table()).expect("inventory BIF ABI");
+        let production =
+            static_bif_abi_fingerprint(&dreamvm::build_bif_table()).expect("production BIF ABI");
+        assert_eq!(inventory, production);
     }
 
     #[test]
