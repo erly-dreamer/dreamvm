@@ -112,8 +112,8 @@ rescanning for `FuncInfo` or inferring an end from label numbering.
 `DreamModule::analyze_function` composes these instruction facts into an owned
 `FunctionFacts` value. It contains:
 
-- the canonical module-global instruction range and exact source identity for
-  every instruction in it;
+- the canonical module-global instruction range, source-stable semantic
+  identity, and canonical MFA for every instruction in it;
 - reachability plus `NoFrame` or exact `Open { slots }` frame state;
 - active catch or try handler state, including the frame restored on an
   exception;
@@ -186,11 +186,14 @@ owned `CompilerExecutionIr` for shared AOT/JIT planning. The projection is a
 logical overlay rather than another opcode definition:
 
 - `ExecutionInstruction` points to the authoritative lowered instruction by
-  exact function-generation identity and module-global offset. It retains the
+  source-stable function identity and module-global offset. It retains the
   instruction's reachability, accesses, definitions, and ordered orthogonal
   effects without copying its term-bearing operands.
 - `ExecutionAction` projects one reachable CFG outcome, its optional
   function-local target, and its complete logical register and frame transfer.
+  Statically known external and intercept targets use canonical
+  `erly_symbols::Mfa`; local targets use source labels; `fun` and `apply`
+  retain typed dynamic arity.
 - `ExecutionStatepoint` projects one exact root contract at an instruction,
   `bs_match` command, or conditional `catch_end` subsite. Prefix and sparse
   roots are complete opcode contracts. `BackendDataflow` makes the compiler's
@@ -203,13 +206,27 @@ conventions, side-exit records, or a native ABI. Those decisions require the
 later running-state and backend work. The interpreter's `Instruction` match
 remains the semantic authority.
 
-Source identity is necessary but not sufficient for sharing a complete
-overlay. Call actions can retain a `BifRef`, whose index is valid only in the
-VM registry that bound the analyzed `DreamModule`. A compiler owns this
-transient value with that module binding. It must not place the value in a
-process-global or cross-VM cache keyed only by raw BEAM digest and entry label.
-A future cross-VM analysis cache must symbolize or explicitly rebind those
-registry-local fields.
+`CompilerExecutionIr` is source-stable. It contains no `AtomIndex`, `BifRef`,
+compiler-context address, or other VM-local dispatch state, so independent
+loads of identical raw BEAM produce equal overlays even when their packed atom
+indices and BIF registry slots differ. `ModuleSemanticIdentity` preserves the
+raw digest, or the process-local discriminator for synthetic source, while the
+overlay separately preserves the canonical function MFA and entry label.
+
+`CompilerExecutionIr::bind` is the explicit VM-local resolution seam. It
+validates the semantic module identity, canonical MFA, function entry, exact
+instruction range, and source sequence before returning a borrowed
+`CompilerExecutionBinding`. The binding resolves source offsets into the
+storage-owning `DreamModule`, and its Rust lifetimes prevent either the module
+or overlay from being released while that authority remains usable. This is a
+planning prerequisite, not the runtime `CodeBinding` that will eventually own
+executable text leases, literal ownership, imports, dispatch cells, and code
+epochs.
+
+The VM-neutral overlay source key may key reusable semantic analysis. It must
+never key executable material or recover a VM-local binding. Any executable
+cache must include the explicit runtime code-generation and lifetime authority
+defined by the JIT and AOT architecture.
 
 ## Module representation
 
@@ -273,10 +290,12 @@ while constructing a new module receives a fresh one. Runtime caches use it to
 separate synthetic generations, but it is never serialized or accepted as
 persistent artifact identity. Source identity is artifact provenance, not an
 OTP reflection field, and is semantically separate from the module MD5.
-`DreamModule::generation_identity` projects these existing fields into the
-cache-safe identity used by `FunctionSourceIdentity`: raw modules use their
+`DreamModule::semantic_identity` projects these existing fields into the
+source-stable identity used by `FunctionSourceIdentity`: raw modules use their
 exact BEAM digest, while synthetic modules add their process-local generation
-discriminator. No second digest or generation token is created.
+discriminator. No second digest or generation token is created. This identity
+is safe for reusable semantic facts, but is deliberately insufficient for
+executable cache entries or VM-local code bindings.
 Exports are emitted in function-definition order, matching OTP's runtime
 function table rather than the on-disk `ExpT` order.
 
@@ -455,19 +474,22 @@ restoration and `try_case` X-register invalidation in
 fun-tail dead residuals, and per-command `bs_match` liveness. Compiler-overlay
 checks preserve exact send and mailbox commit effects and actions in
 `trace_events`, plus every allocating command statepoint in `bin_match`. A
-constructed registry-binding check proves identical raw source identity cannot
-erase a VM-local `BifRef`. Constructed malformed functions prove that
-standalone frame mismatches, cross-function control targets, and contradictory
-joins remain typed errors. The complete real-fixture corpus is analyzed as an
-executable-opcode census and pins the one explicit no-return tail-call proof
-dependency described above.
+constructed multi-VM binding checks prove one equal source-stable overlay
+resolves each load's distinct packed atoms and `BifRef`, and rejects a wrong
+source, MFA, range, or source sequence. Compile-fail examples prove the binding
+cannot outlive either borrowed input. Constructed malformed functions prove
+that standalone frame mismatches, cross-function control targets, and
+contradictory joins remain typed errors. The complete real-fixture corpus is
+analyzed as an executable-opcode census and pins the one explicit no-return
+tail-call proof dependency described above.
 The relocatable schema corpus constructs and round-trips every current
 instruction, operand, binary command, binary segment, operand role, fact kind,
 and fact-bound shape. Focused corruption tests cover payload, instruction,
 collection, string, and ETF limits; truncation; unknown primary and secondary
 tags; dangling labels; trailing bytes; and missing required BIFs before live
 atom admission. A pinned factorial `.beam` separately proves deterministic
-bytes and rebinding across different packed atom indices.
+bytes and equal compiler overlays across different atom-table admission order,
+then binds the original overlay to the relocated module material.
 An `application_controller` round trip separately proves that atomic tail-call
 lowering provenance survives artifact binding and produces the same unresolved
 outcome fact.

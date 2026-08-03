@@ -654,6 +654,12 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
     let recording = RecordingAtomLowerer::new(&source_lowerer);
     let bifs = BifTable::new();
     let module = lower(&repr, &recording, &bifs).expect("lower pinned factorial fixture");
+    let source_execution = module
+        .analyze_functions()
+        .expect("source functions analyze")
+        .iter()
+        .map(|facts| facts.compiler_execution_ir())
+        .collect::<Vec<_>>();
     let plan = recording.plan();
 
     let first = encode_relocatable_module(&module, &plan, &bifs).expect("encode lowered fixture");
@@ -664,8 +670,9 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
     );
 
     let target_atoms = AtomTable::default();
-    // Shift the target table's packed indices to prove the bytes carry names,
-    // not source-process AtomIndex values.
+    // Shift the target table's admission order to prove the bytes carry names,
+    // not one VM table's admission state. The process-wide registry may reuse
+    // an already assigned packed index for the same canonical atom.
     target_atoms.intern("unrelated_before_replay").unwrap();
     let target_lowerer = TableLowerer(&target_atoms);
     let atoms_before_prepare = target_atoms.len();
@@ -693,6 +700,20 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
     assert_eq!(decoded.module.instructions, module.instructions);
     assert_eq!(decoded.module.metadata.source_identity, source_identity);
     assert_eq!(decoded.module.metadata.md5, module.metadata.md5);
+
+    let decoded_execution = decoded
+        .module
+        .analyze_functions()
+        .expect("rebound functions analyze")
+        .iter()
+        .map(|facts| facts.compiler_execution_ir())
+        .collect::<Vec<_>>();
+    assert_eq!(decoded_execution, source_execution);
+    for execution in &source_execution {
+        execution
+            .bind(&decoded.module)
+            .expect("source-stable compiler view binds to rebound module material");
+    }
 
     let rebound = encode_relocatable_module(&decoded.module, &decoded.atom_plan, &bifs)
         .expect("re-encode rebound fixture");

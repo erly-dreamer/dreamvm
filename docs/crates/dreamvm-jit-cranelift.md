@@ -318,12 +318,26 @@ accepting assembly-owned runtime provenance.
 
 `dreamvm-ir::CompilerExecutionIr` is now the preliminary backend-neutral
 planning overlay intended for eventual sharing between the AOT and JIT paths.
-It retains exact source generation, logical effects, statepoint inputs, and CFG
-actions while referring back to the interpreter-authoritative instruction
-stream. It deliberately carries no Cranelift values, physical roots, stack
-maps, frame layout, helper ABI, or side-exit encoding. It is transient and
-owned with the exact VM-bound module because a call action may retain a
-registry-local `BifRef`; raw source identity alone is not a cross-VM cache key.
+It retains source-stable semantic identity, canonical function and static-call
+MFAs, logical effects, statepoint inputs, and CFG actions while referring back
+to the interpreter-authoritative instruction stream. It deliberately carries
+no packed atom index, registry-local `BifRef`, compiler-context address,
+Cranelift value, physical root, stack map, frame layout, helper ABI, or
+side-exit encoding. Independent VM loads of identical raw BEAM can therefore
+share the overlay.
+
+`CompilerExecutionIr::bind` validates and borrows one VM-local `DreamModule`
+before resolving storage-owning instructions. Its lifetimes keep both inputs
+live, but it is not the runtime `CodeBinding` described by the architecture
+protocols. The later binding still must own the exact code generation,
+literals, imports, helpers, dispatch cells, invalidation epochs, executable
+text lease, and quiescence obligations.
+
+The overlay's VM-neutral source key may identify reusable semantic analysis or
+pointer-free `TextArtifact` input. It must never be used by itself as an
+executable cache identity or as a way to recover VM-local material. The current
+JIT cache, emitter, dispatch observer, and code-lifetime behavior remain
+unchanged in this contract slice.
 
 This contract slice does not migrate either emitter. The current admission
 scanner and lowering remain the production authority described above. The

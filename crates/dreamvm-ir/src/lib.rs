@@ -73,7 +73,8 @@ mod type_facts;
 
 pub use analysis::{FunctionInstructionRange, InstructionFlow};
 pub use execution::{
-    CompilerExecutionIr, ExecutionAction, ExecutionInstruction, ExecutionStatepoint,
+    CompilerExecutionBinding, CompilerExecutionBindingError, CompilerExecutionIr, ExecutionAction,
+    ExecutionInstruction, ExecutionStatepoint,
 };
 
 pub use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
@@ -89,7 +90,7 @@ pub use semantic::{
     FrameEffect, FrameState, FrameTransfer, FunctionFacts, FunctionSourceIdentity, HandlerEffect,
     HandlerKind, HandlerState, HeapEffect, HeapValueKind, InstructionFacts, InstructionOffset,
     InstructionReachability, InstructionSource, InstructionState, InstructionSubsite,
-    LivenessInput, LogicalRegisterTransfer, MailboxEffect, ModuleGenerationIdentity, RaiseEffect,
+    LivenessInput, LogicalRegisterTransfer, MailboxEffect, ModuleSemanticIdentity, RaiseEffect,
     ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
     StatepointReason, StatepointRoots, UnresolvedOutcomeProof, XRegisterClobber,
 };

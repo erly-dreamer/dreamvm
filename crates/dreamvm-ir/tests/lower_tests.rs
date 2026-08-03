@@ -2793,15 +2793,15 @@ fn compiler_execution_ir_keeps_command_statepoints_logical() {
 }
 
 #[test]
-fn module_generation_identity_reuses_raw_digest_and_separates_synthetic_modules() {
+fn module_semantic_identity_reuses_raw_digest_and_separates_synthetic_modules() {
     let raw_a = lower_fixture("factorial");
     let raw_b = lower_fixture("factorial");
-    assert_eq!(raw_a.generation_identity(), raw_b.generation_identity());
+    assert_eq!(raw_a.semantic_identity(), raw_b.semantic_identity());
     assert!(matches!(
-        raw_a.generation_identity().source(),
+        raw_a.semantic_identity().source(),
         dreamvm_ir::BeamSourceIdentity::RawBeam(_)
     ));
-    assert_eq!(raw_a.generation_identity().synthetic_generation(), None);
+    assert_eq!(raw_a.semantic_identity().synthetic_generation(), None);
 
     let synthetic_a = DreamModule::with_defaults(
         raw_a.name.clone(),
@@ -2816,12 +2816,12 @@ fn module_generation_identity_reuses_raw_digest_and_separates_synthetic_modules(
         dreamvm_ir::LabelOffsets::new(),
     );
     assert_ne!(
-        synthetic_a.generation_identity(),
-        synthetic_b.generation_identity()
+        synthetic_a.semantic_identity(),
+        synthetic_b.semantic_identity()
     );
     assert!(
         synthetic_a
-            .generation_identity()
+            .semantic_identity()
             .synthetic_generation()
             .is_some()
     );
@@ -3446,12 +3446,12 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
             deallocate_slots: 2,
             open_slots: 0,
             target: CallTarget::External {
-                module,
-                function,
-                arity: 1,
+                target,
             },
             ..
-        } if module.atom().as_str() == "erlang" && function.atom().as_str() == "throw"
+        } if target.module.as_str() == "erlang"
+            && target.function.as_str() == "throw"
+            && target.arity == 1
     ));
 }
 

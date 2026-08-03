@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 
-use dreamvm_term::{AtomIndex, BifRef, ReprView};
+use dreamvm_term::ReprView;
+use erly_symbols::Mfa;
 use thiserror::Error;
 
 use crate::{
@@ -12,18 +13,20 @@ use crate::{
     Label, Operand, Register, SyntheticModuleGeneration,
 };
 
-/// Module-generation identity suitable for process-local compiler caches.
+/// Source-stable semantic identity of one lowered module.
 ///
-/// Raw modules are identified by their exact input digest. Synthetic modules
-/// carry the discriminator already stored in [`crate::ModuleMetadata`]. This
-/// type is a projection of those existing fields and creates no new identity.
+/// Raw modules are identified by their exact input digest, which deliberately
+/// compares equal across independent VM loads of the same bytes. Synthetic
+/// modules carry the discriminator already stored in
+/// [`crate::ModuleMetadata`]. This identity may key reusable semantic analysis,
+/// but cannot identify or recover VM-local executable material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ModuleGenerationIdentity {
+pub struct ModuleSemanticIdentity {
     source: BeamSourceIdentity,
     synthetic_generation: Option<SyntheticModuleGeneration>,
 }
 
-impl ModuleGenerationIdentity {
+impl ModuleSemanticIdentity {
     /// Exact source identity carried by the module.
     pub const fn source(self) -> BeamSourceIdentity {
         self.source
@@ -35,11 +38,11 @@ impl ModuleGenerationIdentity {
     }
 }
 
-/// Stable identity of one function within a module generation.
+/// Source-stable identity of one function within a semantic module source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FunctionSourceIdentity {
-    /// Owning module generation.
-    pub generation: ModuleGenerationIdentity,
+    /// Owning module's source-stable semantic identity.
+    pub module: ModuleSemanticIdentity,
     /// Canonical function entry label.
     pub entry: Label,
 }
@@ -358,19 +361,13 @@ pub enum CallTarget {
     },
     /// External MFA target.
     External {
-        /// Target module atom.
-        module: AtomIndex,
-        /// Target function atom.
-        function: AtomIndex,
-        /// Target arity.
-        arity: u32,
+        /// Canonical source-stable target identity.
+        target: Mfa,
     },
     /// Direct BIF intercept.
     Bif {
-        /// Process-local BIF dispatch identity.
-        bif: BifRef,
-        /// Number of argument X registers.
-        arity: u32,
+        /// Canonical source-stable target identity.
+        target: Mfa,
     },
     /// Dynamic fun target.
     Fun {
@@ -633,8 +630,10 @@ pub enum InstructionReachability {
 /// Owned CFG and semantic facts for one lowered function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionFacts {
-    /// Exact function-generation identity.
+    /// Source-stable function identity.
     pub source: FunctionSourceIdentity,
+    /// Canonical module, function, and arity identity.
+    pub function: Mfa,
     range: Range<InstructionOffset>,
     instructions: Box<[InstructionFacts]>,
     edges: Box<[ControlFlowEdge]>,
@@ -805,14 +804,14 @@ fn visit_raise_for_fail(fail: Label, visit: &mut impl FnMut(SemanticEffect)) {
 }
 
 impl DreamModule {
-    /// Return the canonical process-local identity of this module generation.
-    pub fn generation_identity(&self) -> ModuleGenerationIdentity {
+    /// Return the canonical source-stable identity of this module.
+    pub fn semantic_identity(&self) -> ModuleSemanticIdentity {
         let source = self.metadata.source_identity;
         let synthetic_generation = match source {
             BeamSourceIdentity::RawBeam(_) => None,
             BeamSourceIdentity::Synthetic => Some(self.metadata.synthetic_generation),
         };
-        ModuleGenerationIdentity {
+        ModuleSemanticIdentity {
             source,
             synthetic_generation,
         }
@@ -1543,8 +1542,13 @@ impl DreamModule {
                 entry: function.entry,
             },
         )?;
+        let function_mfa = Mfa::new(
+            self.name.atom().clone(),
+            function.name.atom().clone(),
+            function.arity,
+        );
         let source = FunctionSourceIdentity {
-            generation: self.generation_identity(),
+            module: self.semantic_identity(),
             entry: function.entry,
         };
         let mut instructions = Vec::with_capacity(range.len());
@@ -1604,13 +1608,13 @@ impl DreamModule {
                 PropagatedState::Complete(state) => {
                     instructions[local].reachability =
                         InstructionReachability::Reachable(state.public()?);
-                    analyze_instruction(self, &range, offset, state)?
+                    analyze_instruction(self, &range, offset, state, &function_mfa)?
                 }
                 PropagatedState::ProofDependent(proof) => {
                     instructions[local].reachability = InstructionReachability::ProofDependent {
                         proof: proof.clone(),
                     };
-                    analyze_proof_dependent_instruction(self, offset, proof)?
+                    analyze_proof_dependent_instruction(self, offset, proof, &function_mfa)?
                 }
             };
             if outcomes.iter().any(|outcome| {
@@ -1670,6 +1674,7 @@ impl DreamModule {
         }
         Ok(FunctionFacts {
             source,
+            function: function_mfa,
             range: InstructionOffset::new(range.start)..InstructionOffset::new(range.end),
             instructions: instructions.into_boxed_slice(),
             edges,
@@ -1695,12 +1700,13 @@ fn analyze_instruction(
     range: &Range<usize>,
     offset: usize,
     state: &StructuralState,
+    function: &Mfa,
 ) -> Result<Vec<Outcome>, AnalysisError> {
     let source = InstructionOffset::new(offset);
     let instruction = &module.instructions[offset];
     validate_term_uses(instruction, state.frame, source)?;
-    validate_call_target(module, instruction, source)?;
-    if let Some(outcome) = atomic_tail_call_dependency(module, range, offset, state)? {
+    validate_call_target(module, instruction, source, function)?;
+    if let Some(outcome) = atomic_tail_call_dependency(module, range, offset, state, function)? {
         return Ok(vec![outcome]);
     }
     let post_state = structural_transition(module, range, instruction, state, source)?;
@@ -1767,7 +1773,7 @@ fn analyze_instruction(
         crate::InstructionFlow::Jump => analyze_jump(module, range, instruction, source, state),
         crate::InstructionFlow::Call => {
             let target = next_offset(range, source)?;
-            let call_target = call_target(instruction);
+            let call_target = call_target(instruction, function);
             Ok(vec![
                 Outcome {
                     edge: ControlFlowEdge {
@@ -1788,7 +1794,7 @@ fn analyze_instruction(
                 source,
                 target: None,
                 kind: ControlFlowEdgeKind::TailTransfer {
-                    target: call_target(instruction),
+                    target: call_target(instruction, function),
                 },
                 transfer: success_transfer(instruction),
             },
@@ -1815,6 +1821,7 @@ fn atomic_tail_call_dependency(
     range: &Range<usize>,
     offset: usize,
     state: &StructuralState,
+    function: &Mfa,
 ) -> Result<Option<Outcome>, AnalysisError> {
     let Some(site) = module.lowering_provenance.atomic_tail_call_at(offset) else {
         return Ok(None);
@@ -1851,7 +1858,7 @@ fn atomic_tail_call_dependency(
         tail_call_instruction: InstructionOffset::new(tail_call),
         deallocate_slots: *n,
         open_slots: frame.slots,
-        target: call_target(tail_instruction),
+        target: call_target(tail_instruction, function),
     };
     let mut transfer = success_transfer(&module.instructions[offset]);
     transfer.frame = FrameTransfer::ProofDependent {
@@ -1872,6 +1879,7 @@ fn analyze_proof_dependent_instruction(
     module: &DreamModule,
     offset: usize,
     proof: &UnresolvedOutcomeProof,
+    function: &Mfa,
 ) -> Result<Vec<Outcome>, AnalysisError> {
     let source = InstructionOffset::new(offset);
     let UnresolvedOutcomeProof::AtomicTailCallDeallocation {
@@ -1880,13 +1888,13 @@ fn analyze_proof_dependent_instruction(
         ..
     } = proof;
     let instruction = &module.instructions[offset];
-    validate_call_target(module, instruction, source)?;
+    validate_call_target(module, instruction, source, function)?;
     if *tail_call_instruction != source
         || !matches!(
             instruction,
             Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. }
         )
-        || call_target(instruction) != *target
+        || call_target(instruction, function) != *target
     {
         return Err(AnalysisError::MalformedLoweringProvenance {
             instruction: source,
@@ -2421,6 +2429,7 @@ fn validate_call_target(
     module: &DreamModule,
     instruction: &Instruction,
     source: InstructionOffset,
+    function: &Mfa,
 ) -> Result<(), AnalysisError> {
     let valid = match instruction {
         Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => module
@@ -2430,8 +2439,8 @@ fn validate_call_target(
         Instruction::CallExt { arity, dest } | Instruction::CallExtOnly { arity, dest } => {
             *arity == dest.arity
         }
-        Instruction::NifStartBifIntercept { .. }
-        | Instruction::CallFun { .. }
+        Instruction::NifStartBifIntercept { arity, .. } => *arity == function.arity,
+        Instruction::CallFun { .. }
         | Instruction::CallFun2 { .. }
         | Instruction::CallFunLast { .. }
         | Instruction::CallFun2Last { .. }
@@ -2444,7 +2453,7 @@ fn validate_call_target(
     } else {
         Err(AnalysisError::InvalidCallTarget {
             instruction: source,
-            target: call_target(instruction),
+            target: call_target(instruction, function),
         })
     }
 }
@@ -2891,7 +2900,7 @@ fn branch_fail_label(instruction: &Instruction) -> Label {
     }
 }
 
-fn call_target(instruction: &Instruction) -> CallTarget {
+fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarget {
     match instruction {
         Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => {
             CallTarget::Local {
@@ -2901,14 +2910,15 @@ fn call_target(instruction: &Instruction) -> CallTarget {
         }
         Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
             CallTarget::External {
-                module: dest.module.clone(),
-                function: dest.function.clone(),
-                arity: dest.arity,
+                target: Mfa::new(
+                    dest.module.atom().clone(),
+                    dest.function.atom().clone(),
+                    dest.arity,
+                ),
             }
         }
-        Instruction::NifStartBifIntercept { bif, arity } => CallTarget::Bif {
-            bif: *bif,
-            arity: *arity,
+        Instruction::NifStartBifIntercept { .. } => CallTarget::Bif {
+            target: containing_function.clone(),
         },
         Instruction::CallFun { arity }
         | Instruction::CallFun2 { arity, .. }

@@ -2,39 +2,156 @@
 
 use std::ops::Range;
 
+use erly_symbols::Mfa;
+use thiserror::Error;
+
 use crate::{
-    ControlFlowEdgeKind, FReg, FunctionFacts, FunctionSourceIdentity, InstructionOffset,
-    InstructionReachability, InstructionSource, InstructionSubsite, LogicalRegisterTransfer,
-    Register, SemanticEffect, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
+    ControlFlowEdgeKind, DreamModule, FReg, FunctionFacts, FunctionIr, FunctionSourceIdentity,
+    Instruction, InstructionOffset, InstructionReachability, InstructionSource, InstructionSubsite,
+    Label, LogicalRegisterTransfer, ModuleSemanticIdentity, Register, SemanticEffect,
+    StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
 };
 
 /// Owned, backend-neutral compiler view of one lowered function.
 ///
 /// The view deliberately does not copy [`crate::Instruction`] values. Each
 /// [`ExecutionInstruction`] points back into the matching [`crate::DreamModule`]
-/// generation through its exact [`InstructionSource`]. The interpreter's typed
-/// instruction stream therefore remains the authority for opcode semantics and
-/// storage-owning operands.
+/// source through its exact [`InstructionSource`]. The interpreter's typed
+/// instruction stream remains the authority for opcode semantics and
+/// storage-owning, VM-local operands. [`CompilerExecutionIr::bind`] validates
+/// and borrows that authority when a compiler needs to resolve an instruction.
 ///
 /// This is a preliminary AOT/JIT planning seam, not a native ABI. It names
 /// logical registers, semantic effects, control actions, and statepoint inputs,
 /// but no term representation, root slot, stack map, spill location, helper
 /// convention, or resume record.
 ///
-/// The complete view is also not a persistent or cross-VM cache value. Its
-/// exact call actions may contain a VM-registry-local [`dreamvm_term::BifRef`].
-/// A consumer owns it with the analyzed module binding even when the raw BEAM
-/// generation identity matches a module in another VM.
+/// This view is source-stable and may be shared across independent loads of
+/// identical raw BEAM. It contains canonical call identities, not packed atom
+/// indices or VM-registry-local BIF references. Its source identity must never
+/// key executable material: a VM-local binding and its code-lifetime authority
+/// are separate concerns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompilerExecutionIr {
-    /// Exact function-generation identity.
+    /// Source-stable function identity.
     pub source: FunctionSourceIdentity,
+    /// Canonical module, function, and arity identity.
+    pub function: Mfa,
     range: Range<InstructionOffset>,
     instructions: Box<[ExecutionInstruction]>,
     unresolved_outcomes: Box<[UnresolvedOutcomeProof]>,
 }
 
 impl CompilerExecutionIr {
+    /// Validate and borrow this semantic view with one VM-local module load.
+    ///
+    /// The returned value is the explicit compiler-facing path in this crate
+    /// that resolves an [`InstructionSource`] into a storage-owning
+    /// [`Instruction`].
+    /// Its two lifetimes prevent either the module material or semantic view
+    /// from being released while that resolution authority remains usable.
+    ///
+    /// A binding cannot escape the module borrow:
+    ///
+    /// ```compile_fail
+    /// use dreamvm_ir::{CompilerExecutionBinding, CompilerExecutionIr, DreamModule};
+    ///
+    /// fn escape_module(
+    ///     module: &DreamModule,
+    ///     execution: &'static CompilerExecutionIr,
+    /// ) -> CompilerExecutionBinding<'static, 'static> {
+    ///     execution.bind(module).unwrap()
+    /// }
+    /// ```
+    ///
+    /// A binding cannot escape the semantic-view borrow:
+    ///
+    /// ```compile_fail
+    /// use dreamvm_ir::{CompilerExecutionBinding, CompilerExecutionIr, DreamModule};
+    ///
+    /// fn escape_execution(
+    ///     module: &'static DreamModule,
+    ///     execution: &CompilerExecutionIr,
+    /// ) -> CompilerExecutionBinding<'static, 'static> {
+    ///     execution.bind(module).unwrap()
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilerExecutionBindingError`] when the view does not name
+    /// the same semantic module, function, canonical instruction range, and
+    /// instruction-source sequence as `module`.
+    pub fn bind<'module, 'execution>(
+        &'execution self,
+        module: &'module DreamModule,
+    ) -> Result<CompilerExecutionBinding<'module, 'execution>, CompilerExecutionBindingError> {
+        let module_identity = module.semantic_identity();
+        if self.source.module != module_identity {
+            return Err(CompilerExecutionBindingError::ModuleIdentityMismatch {
+                execution: self.source.module,
+                module: module_identity,
+            });
+        }
+
+        let function = module
+            .functions
+            .iter()
+            .find(|function| function.entry == self.source.entry)
+            .ok_or(CompilerExecutionBindingError::MissingFunction {
+                entry: self.source.entry,
+            })?;
+        let module_function = Mfa::new(
+            module.name.atom().clone(),
+            function.name.atom().clone(),
+            function.arity,
+        );
+        if self.function != module_function {
+            return Err(CompilerExecutionBindingError::FunctionMismatch {
+                execution: self.function.clone(),
+                module: module_function,
+            });
+        }
+
+        let module_range = module.function_instruction_range(function).ok_or(
+            CompilerExecutionBindingError::MissingFunction {
+                entry: self.source.entry,
+            },
+        )?;
+        let expected_range =
+            InstructionOffset::new(module_range.start)..InstructionOffset::new(module_range.end);
+        if self.range != expected_range || self.instructions.len() != module_range.len() {
+            return Err(CompilerExecutionBindingError::InstructionRangeMismatch {
+                execution: self.range.clone(),
+                module: expected_range,
+            });
+        }
+
+        for (local, instruction) in self.instructions.iter().enumerate() {
+            let expected = InstructionSource {
+                function: self.source,
+                offset: InstructionOffset::new(module_range.start + local),
+            };
+            if instruction.source.function != expected.function {
+                return Err(CompilerExecutionBindingError::InstructionFunctionMismatch {
+                    instruction: expected.offset,
+                });
+            }
+            if instruction.source.offset != expected.offset {
+                return Err(CompilerExecutionBindingError::InstructionOffsetMismatch {
+                    expected: expected.offset,
+                    actual: instruction.source.offset,
+                });
+            }
+        }
+
+        Ok(CompilerExecutionBinding {
+            module,
+            execution: self,
+            function,
+        })
+    }
+
     /// Canonical half-open module-global instruction range.
     pub fn instruction_range(&self) -> Range<InstructionOffset> {
         self.range.clone()
@@ -74,6 +191,101 @@ impl CompilerExecutionIr {
     }
 }
 
+/// Failure to pair source-stable compiler facts with VM-local module material.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CompilerExecutionBindingError {
+    /// The semantic source identities differ.
+    #[error("compiler execution module identity {execution:?} does not match {module:?}")]
+    ModuleIdentityMismatch {
+        /// Identity retained by the compiler facts.
+        execution: ModuleSemanticIdentity,
+        /// Identity retained by the candidate module.
+        module: ModuleSemanticIdentity,
+    },
+    /// The source entry does not name a function in the candidate module.
+    #[error("compiler execution entry label {entry:?} has no canonical function")]
+    MissingFunction {
+        /// Unresolved function entry.
+        entry: Label,
+    },
+    /// The canonical MFA differs despite a matching source entry.
+    #[error("compiler execution function {execution} does not match {module}")]
+    FunctionMismatch {
+        /// MFA retained by the compiler facts.
+        execution: Mfa,
+        /// MFA derived from the candidate module.
+        module: Mfa,
+    },
+    /// The compiler view does not cover the candidate function exactly.
+    #[error("compiler execution range {execution:?} does not match {module:?}")]
+    InstructionRangeMismatch {
+        /// Range retained by the compiler facts.
+        execution: Range<InstructionOffset>,
+        /// Canonical range derived from the candidate module.
+        module: Range<InstructionOffset>,
+    },
+    /// One compiler node names a different owning function.
+    #[error("compiler instruction at {instruction} names the wrong source function")]
+    InstructionFunctionMismatch {
+        /// Canonical position of the malformed compiler node.
+        instruction: InstructionOffset,
+    },
+    /// One compiler node names a different instruction offset.
+    #[error("compiler instruction offset {actual} does not match {expected}")]
+    InstructionOffsetMismatch {
+        /// Canonical offset required by the compiler node's position.
+        expected: InstructionOffset,
+        /// Offset retained by the compiler node.
+        actual: InstructionOffset,
+    },
+}
+
+/// Borrowed resolution authority for one semantic view and VM-local load.
+///
+/// This narrow seam deliberately does not own executable text, literals,
+/// dispatch cells, or invalidation epochs. The later runtime `CodeBinding`
+/// authority described by the architecture plan owns those resources. This
+/// value only proves that a source-stable view can resolve typed instructions
+/// from one live module without retaining VM-local values itself.
+#[derive(Debug)]
+pub struct CompilerExecutionBinding<'module, 'execution> {
+    module: &'module DreamModule,
+    execution: &'execution CompilerExecutionIr,
+    function: &'module FunctionIr,
+}
+
+impl<'module, 'execution> CompilerExecutionBinding<'module, 'execution> {
+    /// VM-local module material that supplies storage-owning operands.
+    pub const fn module(&self) -> &'module DreamModule {
+        self.module
+    }
+
+    /// Source-stable semantic compiler view.
+    pub const fn execution(&self) -> &'execution CompilerExecutionIr {
+        self.execution
+    }
+
+    /// Canonical function selected within the VM-local module.
+    pub const fn function(&self) -> &'module FunctionIr {
+        self.function
+    }
+
+    /// Resolve one exact source into this binding's VM-local instruction.
+    pub fn resolve_instruction(&self, source: InstructionSource) -> Option<&'module Instruction> {
+        if source.function != self.execution.source
+            || !self.execution.range.contains(&source.offset)
+        {
+            return None;
+        }
+        self.module.instructions.get(source.offset.index())
+    }
+
+    /// Resolve the storage-owning instruction for one compiler node.
+    pub fn resolve_node(&self, node: &ExecutionInstruction) -> Option<&'module Instruction> {
+        self.resolve_instruction(node.source)
+    }
+}
+
 /// One lowered instruction's owned compiler facts.
 ///
 /// The source offset identifies the authoritative instruction to lower. The
@@ -81,7 +293,7 @@ impl CompilerExecutionIr {
 /// plus its outgoing CFG actions and logical statepoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionInstruction {
-    /// Exact instruction and module-generation identity.
+    /// Exact instruction and source-stable function identity.
     pub source: InstructionSource,
     /// Reachability and exact pre-instruction structural state when known.
     pub reachability: InstructionReachability,
@@ -165,7 +377,7 @@ pub struct ExecutionAction {
 /// strategy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExecutionStatepoint {
-    /// Exact instruction and module-generation identity.
+    /// Exact instruction and source-stable function identity.
     pub source: InstructionSource,
     /// Instruction-local statepoint site.
     pub subsite: InstructionSubsite,
@@ -245,6 +457,7 @@ impl From<&FunctionFacts> for CompilerExecutionIr {
 
         Self {
             source: facts.source,
+            function: facts.function.clone(),
             range,
             instructions,
             unresolved_outcomes: facts.unresolved_outcomes().into(),
@@ -255,17 +468,18 @@ impl From<&FunctionFacts> for CompilerExecutionIr {
 #[cfg(test)]
 mod tests {
     use dreamvm_term::{AtomIndex, BifRef};
-    use erly_symbols::Atom;
+    use erly_symbols::{Atom, Mfa};
 
     use super::*;
     use crate::{
-        BeamSourceIdentity, CallTarget, DreamModule, FunctionIr, Instruction, Label, LabelOffsets,
-        RawBeamSha256,
+        BeamSourceIdentity, CallTarget, DreamModule, ExtFunc, FunctionIr, Instruction, Label,
+        LabelOffsets, RawBeamSha256,
     };
 
-    fn module_bound_to(bif: BifRef) -> DreamModule {
-        let module_name = AtomIndex::pack("compiler_binding".parse::<Atom>().unwrap(), 0, 0);
-        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), 1, 0);
+    fn module_bound_to(bif: BifRef, module_index: u32, function_index: u32) -> DreamModule {
+        let module_name =
+            AtomIndex::pack("compiler_binding".parse::<Atom>().unwrap(), module_index, 0);
+        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), function_index, 0);
         let mut labels = LabelOffsets::new();
         labels.insert(Label(1), 0);
         let mut module = DreamModule::with_defaults(
@@ -286,34 +500,214 @@ mod tests {
         module
     }
 
-    fn bound_bif(execution: &CompilerExecutionIr) -> BifRef {
-        execution
-            .actions()
-            .find_map(|action| match &action.kind {
-                ControlFlowEdgeKind::TailTransfer {
-                    target: CallTarget::Bif { bif, .. },
-                } => Some(*bif),
-                _ => None,
-            })
-            .expect("intercept tail action retains its BIF binding")
+    fn resolved_bif(binding: &CompilerExecutionBinding<'_, '_>) -> BifRef {
+        let source = binding.execution().instructions()[1].source;
+        let instruction = binding
+            .resolve_instruction(source)
+            .expect("bound source resolves through its module");
+        let Instruction::NifStartBifIntercept { bif, .. } = instruction else {
+            panic!("bound instruction retains the VM-local BIF reference");
+        };
+        *bif
+    }
+
+    fn external_module_bound_to(
+        bif: BifRef,
+        module_index: u32,
+        function_index: u32,
+        target_module_index: u32,
+        target_function_index: u32,
+    ) -> DreamModule {
+        let module_name =
+            AtomIndex::pack("compiler_caller".parse::<Atom>().unwrap(), module_index, 0);
+        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), function_index, 0);
+        let target_module = AtomIndex::pack(
+            "target_module".parse::<Atom>().unwrap(),
+            target_module_index,
+            0,
+        );
+        let target_function = AtomIndex::pack(
+            "target_function".parse::<Atom>().unwrap(),
+            target_function_index,
+            0,
+        );
+        let mut labels = LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let mut module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 1,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExtOnly {
+                    arity: 1,
+                    dest: ExtFunc::new(target_module, target_function, 1).with_bif_ref(bif),
+                },
+            ],
+            labels,
+        );
+        module.metadata.source_identity =
+            BeamSourceIdentity::RawBeam(RawBeamSha256::digest(b"same external-call raw BEAM"));
+        module
     }
 
     #[test]
-    fn raw_source_identity_does_not_erase_vm_local_bif_binding() {
-        let first = module_bound_to(BifRef::new(7));
-        let second = module_bound_to(BifRef::new(41));
-        let first = first
-            .analyze_function(&first.functions[0])
+    fn source_stable_view_rebinds_to_each_vm_local_module() {
+        let first_module = module_bound_to(BifRef::new(7), 3, 5);
+        let second_module = module_bound_to(BifRef::new(41), 103, 205);
+        assert_ne!(
+            first_module.name.as_packed(),
+            second_module.name.as_packed()
+        );
+        assert_ne!(
+            first_module.functions[0].name.as_packed(),
+            second_module.functions[0].name.as_packed()
+        );
+
+        let first = first_module
+            .analyze_function(&first_module.functions[0])
             .expect("first binding analyzes")
             .compiler_execution_ir();
-        let second = second
-            .analyze_function(&second.functions[0])
+        let second = second_module
+            .analyze_function(&second_module.functions[0])
             .expect("second binding analyzes")
             .compiler_execution_ir();
 
         assert_eq!(first.source, second.source);
-        assert_eq!(bound_bif(&first), BifRef::new(7));
-        assert_eq!(bound_bif(&second), BifRef::new(41));
-        assert_ne!(first, second);
+        assert_eq!(first, second);
+        assert_eq!(
+            first.function,
+            Mfa::new(
+                "compiler_binding".parse().unwrap(),
+                "entry".parse().unwrap(),
+                0
+            )
+        );
+        assert!(first.actions().any(|action| matches!(
+            &action.kind,
+            ControlFlowEdgeKind::TailTransfer {
+                target: CallTarget::Bif { target },
+            } if target == &first.function
+        )));
+
+        let first_binding = first.bind(&first_module).expect("first module binds");
+        let rebound = first
+            .bind(&second_module)
+            .expect("equal raw source rebinds to the second module");
+        assert_eq!(resolved_bif(&first_binding), BifRef::new(7));
+        assert_eq!(resolved_bif(&rebound), BifRef::new(41));
+        assert!(
+            first_binding
+                .resolve_instruction(second.instructions()[1].source)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn static_call_mfa_is_stable_while_local_dispatch_binding_changes() {
+        let first_module = external_module_bound_to(BifRef::new(7), 3, 5, 11, 13);
+        let second_module = external_module_bound_to(BifRef::new(41), 103, 205, 211, 213);
+        let first = first_module
+            .analyze_function(&first_module.functions[0])
+            .expect("first external call analyzes")
+            .compiler_execution_ir();
+        let second = second_module
+            .analyze_function(&second_module.functions[0])
+            .expect("second external call analyzes")
+            .compiler_execution_ir();
+
+        assert_eq!(first, second);
+        assert!(first.actions().any(|action| matches!(
+            &action.kind,
+            ControlFlowEdgeKind::TailTransfer {
+                target: CallTarget::External { target },
+            } if target == &Mfa::new(
+                "target_module".parse().unwrap(),
+                "target_function".parse().unwrap(),
+                1,
+            )
+        )));
+
+        for (execution, module, expected) in [
+            (&first, &first_module, BifRef::new(7)),
+            (&first, &second_module, BifRef::new(41)),
+        ] {
+            let binding = execution.bind(module).expect("external module binds");
+            let Instruction::CallExtOnly { dest, .. } = binding
+                .resolve_node(&execution.instructions()[1])
+                .expect("external call resolves")
+            else {
+                panic!("bound instruction retains its external target");
+            };
+            assert_eq!(dest.bif_ref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn binding_rejects_wrong_source_function_range_and_provenance() {
+        let module = module_bound_to(BifRef::new(7), 3, 5);
+        let execution = module
+            .analyze_function(&module.functions[0])
+            .expect("binding fixture analyzes")
+            .compiler_execution_ir();
+
+        let mut wrong_source = module_bound_to(BifRef::new(7), 3, 5);
+        wrong_source.metadata.source_identity =
+            BeamSourceIdentity::RawBeam(RawBeamSha256::digest(b"different raw BEAM"));
+        assert!(matches!(
+            execution.bind(&wrong_source),
+            Err(CompilerExecutionBindingError::ModuleIdentityMismatch { .. })
+        ));
+
+        let mut first_synthetic = module_bound_to(BifRef::new(7), 3, 5);
+        first_synthetic.metadata.source_identity = BeamSourceIdentity::Synthetic;
+        let mut second_synthetic = module_bound_to(BifRef::new(41), 103, 205);
+        second_synthetic.metadata.source_identity = BeamSourceIdentity::Synthetic;
+        let synthetic_execution = first_synthetic
+            .analyze_function(&first_synthetic.functions[0])
+            .expect("synthetic binding fixture analyzes")
+            .compiler_execution_ir();
+        assert!(matches!(
+            synthetic_execution.bind(&second_synthetic),
+            Err(CompilerExecutionBindingError::ModuleIdentityMismatch { .. })
+        ));
+
+        let mut wrong_entry = execution.clone();
+        wrong_entry.source.entry = Label(9);
+        assert!(matches!(
+            wrong_entry.bind(&module),
+            Err(CompilerExecutionBindingError::MissingFunction { .. })
+        ));
+
+        let mut wrong_function = execution.clone();
+        wrong_function.function.function = "other".parse().unwrap();
+        assert!(matches!(
+            wrong_function.bind(&module),
+            Err(CompilerExecutionBindingError::FunctionMismatch { .. })
+        ));
+
+        let mut wrong_range = execution.clone();
+        wrong_range.range.end = InstructionOffset::new(1);
+        assert!(matches!(
+            wrong_range.bind(&module),
+            Err(CompilerExecutionBindingError::InstructionRangeMismatch { .. })
+        ));
+
+        let mut wrong_node_function = execution.clone();
+        wrong_node_function.instructions[1].source.function.entry = Label(9);
+        assert!(matches!(
+            wrong_node_function.bind(&module),
+            Err(CompilerExecutionBindingError::InstructionFunctionMismatch { .. })
+        ));
+
+        let mut wrong_source_sequence = execution.clone();
+        wrong_source_sequence.instructions[1].source.offset = InstructionOffset::new(0);
+        assert!(matches!(
+            wrong_source_sequence.bind(&module),
+            Err(CompilerExecutionBindingError::InstructionOffsetMismatch { .. })
+        ));
     }
 }
