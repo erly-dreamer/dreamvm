@@ -6,6 +6,19 @@ Status: selected architecture for RA-6. Production generated execution remains
 disabled under the term and heap kernel migration until the admission and
 validation gates in this document pass.
 
+Implementation status: `dreamvm-jit-cranelift` now contains a crate-private V1
+static schema and fail-closed schema verifier precursor shared by the future
+live and object paths. Its transient certificate borrows the complete
+`CompilerExecutionIr`, uses compact ordinals to retain exact action and effect
+meaning, and requires complete semantic equality on rebinding. It is not a
+runtime admission certificate. Production result construction is
+intentionally impossible until real compiler authorities replace the
+test-only evidence constructors, and no generated execution path consumes it.
+The certificate owns no execution-overlay clone, but its borrow keeps the
+caller-owned overlay live for the certificate lifetime. It cannot become a
+lifetime-free persistent artifact. A canonical semantic fingerprint and
+independent runtime binding remain future gates.
+
 This document selects descriptor-verified explicit publication as DREAM's
 first production native root and reconstruction mechanism. A running process
 uses a scheduler-local register bank under its `RunLease`. Generated code
@@ -1382,10 +1395,17 @@ It cannot change descriptor semantics or introduce a second term kernel.
 
 - the migrated term word, compacting heap, and unified root inventory are not
   yet the unconditional production kernel;
-- current `CompilerExecutionIr` still permits `BackendDataflow` inputs that the
-  native verifier must resolve;
-- no production `StatepointDescriptor`, `ExecutionState<'run>`, typed exit, or
-  compact suspended-spill implementation exists;
+- the static schema precursor has no production liveness, allocation,
+  synchronization, action-reconstruction, reduction, or interrupt-policy
+  producer, so current `BackendDataflow` and compiler-created dynamic term
+  roots remain unresolved for production;
+- instruction-wide CFG actions do not yet attribute exact actions to internal
+  `bs_match` and `catch_end` subsites;
+- static word extents and resident-slot compatibility do not prove runtime
+  allocation, base alignment, lifetime, binding-relative literal ownership,
+  or publication ordering;
+- no runtime-bound production `StatepointDescriptor`, `ExecutionState<'run>`,
+  typed exit, or compact suspended-spill implementation exists;
 - current helpers do not all have exact effect classes or panic containment;
 - same-process re-entry lacks the process-owned parent continuation and
   generated-or-interpreter resume protocol;

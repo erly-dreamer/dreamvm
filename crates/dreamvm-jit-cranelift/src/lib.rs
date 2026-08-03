@@ -115,6 +115,11 @@ mod frame;
 #[cfg(feature = "register-storage-tournament")]
 mod register_storage_tournament;
 mod shims;
+// This schema-verification precursor deliberately has no production consumer.
+// Keeping it crate-private prevents an unstable vocabulary from becoming part
+// of the published API before the lowering and runtime authorities exist.
+#[allow(dead_code)]
+pub(crate) mod statepoint;
 mod static_catalog;
 
 pub use artifact_material::{

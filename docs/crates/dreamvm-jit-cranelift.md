@@ -27,6 +27,8 @@ This crate owns:
   code;
 - per-hook hotness, compiled-code, deoptimization, and invalidation state;
 - native yield and unwind records for recursive and process-aware regions;
+- the crate-private static statepoint schema and fail-closed schema verifier
+  shared by future live and object lowering; and
 - admission decisions for the instruction shapes it can execute safely.
 
 It does not own:
@@ -345,6 +347,46 @@ temporary bridge is deleted only after both live and static planning consume
 the overlay with source-attributed parity coverage and no independent effect
 or statepoint inference. The interpreter remains an independent semantic
 oracle throughout that migration.
+
+The crate-private `statepoint` module now supplies the first V1 static schema
+and verification precursor. It consumes one exact `CompilerExecutionIr`,
+which is the lossless compiler projection of `FunctionFacts`, plus sealed
+compiler evidence for facts the IR does not own. The verifier requires exact
+source and subsite identity; sparse semantic and compiler-created dynamic term
+roots; separate materialization, synchronization input, synchronization
+output, and reload inventories; typed canonical locations with static bank and
+spill extents; compact IR action and effect ordinals; exact commit, suspend,
+and exception protocol classes; and one sealed reduction and interrupt policy.
+V1 has no recomputation recipe and rejects raw term-word constants and
+binding-relative literals without an exact owner. It returns no partial
+result. A transient schema certificate borrows the full execution overlay and
+requires complete semantic equality when rebound. It owns no overlay clone,
+but its borrow keeps the caller-owned overlay live for the certificate
+lifetime. That borrowed form cannot enter an object manifest; durable use
+remains blocked on a canonical semantic fingerprint and an independently
+verified runtime binding.
+Hash collections serve only as membership and lookup indexes. Source order and
+supplied inventory order determine stable descriptor and blocker ordering.
+
+This certificate is deliberately not native admission. It proves no runtime
+allocation, location lifetime, publication ordering, code binding, lowering,
+or machine-code property. Production result construction is intentionally
+impossible: the evidence and result constructors exist only in verifier tests
+until real shared compiler authorities produce liveness, allocation,
+synchronization, action reconstruction, and reduction policy. The module is
+crate-private, so this provisional vocabulary is not part of the published
+API.
+
+The first live integration point is
+`JitCompiler::compile_function_with_ext_inner`, after it analyzes and binds the
+selected `FunctionIr`. The matching object integration point is
+`ArtifactModulePlanner::plan_entry`, after the same function analysis and
+before it commits a definition recipe. Both paths must call the same schema
+verifier with evidence from the same producer. Neither call exists yet.
+`BackendDataflow`, compiler-created term liveness, internal-subsite action
+attribution, runtime storage lifetime and binding, synchronization authority,
+reduction policy, and finalized lowering audit remain fail-closed work rather
+than facts inferred by either emitter.
 
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command
@@ -1013,7 +1055,11 @@ Fallback is expected rather than exceptional. Important limits include:
   scheduler's generated code, with the structural observer now exposing that
   duplicate-source work directly;
 - machine-code lifetime tied to the hook and its Cranelift module rather than
-  immediate reclamation at each logical invalidation.
+  immediate reclamation at each logical invalidation;
+- no production producer or consumer for the crate-private static statepoint
+  schema, and therefore no statepoint-based generated admission; and
+- instruction-wide CFG actions do not yet attribute exact action sets to
+  internal `bs_match` and `catch_end` statepoint subsites.
 
 Performance depends heavily on the admitted shape and whether a test proves
 native activation. Historical benchmark snapshots do not belong in this scope
@@ -1036,6 +1082,11 @@ ran. The principal tests are:
 - `tests/register_storage_tournament.rs` for source-ordered candidate
   conservation, rewritten roots, X9 and X17 pressure, density accounting, and
   the independent interpreter oracle;
+- crate-private statepoint verifier tests for complete semantic rebinding,
+  sparse non-prefix roots from committed BEAM fixtures, explicit
+  `BackendDataflow`, compiler-created term roots, compact action and effect
+  inventories, storage bounds, synchronization attribution, policy identity,
+  and mutation-driven fail-closed rejection;
 - the focused bit-syntax, Y-tuple, and error-tail equivalence suites;
 - workspace JIT reload, native-activation, trapping-BIF, and stack-headroom
   regressions using real `.beam` fixtures where bytecode execution is involved.
