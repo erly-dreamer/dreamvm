@@ -179,6 +179,9 @@ extra staged graph build. Rust borrowing and ownership remain natural.
 
 ### RA-3: routing, wake, and balancing on current records
 
+- [x] Select a generation-stamped owner-grant protocol in a counter-first
+  shadow tournament and join `Accepted -> InFlight` to a borrowing run lease,
+  recoverable source guard, move-only boxed resident, and bounded Loom proof.
 - [ ] Replace thief-popped victim tokens with owner-granted transfer under
   current process storage.
 - [ ] Publish coalesced idle demand outside the ordinary process signal stream.
@@ -196,9 +199,13 @@ ingress storage remains coupled to the resident tournament.
 
 ### RA-4: PID directory and resident layout
 
-- [ ] Compare a lazily segmented stable ingress plus scheduler-local hot
+- [x] Compare a lazily segmented stable ingress plus scheduler-local hot
   resident, a VM-stable cell under an exclusive lease, and split indexed hot
-  fields plus stable large owners.
+  fields plus stable large owners. Select the lazily segmented ingress and one
+  scheduler-local boxed resident.
+- [x] Join the selected layout to the owner grant and prove exactly one resident
+  owner across local execution, migration, recovery, endpoint loss, process
+  close, and VM teardown.
 - [ ] Define vacant, active, moving, closing, and dead PID entry states with
   generation, route epoch, reuse, and reclamation policy.
 - [ ] Keep same-owner send on scheduler-local residency rather than a shared

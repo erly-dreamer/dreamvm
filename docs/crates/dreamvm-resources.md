@@ -584,6 +584,7 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 - `loom_current_routing_wake`
 - `loom_owner_grant`
 - `loom_pid_directory_reclamation`
+- `loom_run_transfer_lease`
 - `loom_introspect_reply`
 - `loom_migration`
 
@@ -597,6 +598,7 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inb
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_pid_directory_reclamation
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_run_transfer_lease
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_migration
 ```
@@ -634,6 +636,20 @@ racing close cannot resurrect active authority, and directory, route, and PID
 serial generations refuse to wrap. It does not claim that production storage
 or PID generation has changed. The exact proof and adoption boundary is in the
 [PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
+
+`loom_run_transfer_lease` closes the bounded ownership gap left between the
+selected owner grant and boxed resident. It keeps grant phase, resident state,
+and exact box location separate and moves a non-cloneable owner through the
+real Loom-backed cross-scheduler channel. The model covers run and activation
+exclusion, accepted-before-extraction cancellation, `InFlight` visibility
+before queue publication, endpoint rerouting, panic and channel teardown,
+install failure, process close, VM teardown, stamped capability rejection, and
+terminal generation behavior. Scheduler endpoint close never disposes an open
+process; only process or VM lifecycle authority drops the box. The recovery
+queue is bounded shadow proof machinery, not a production promise that `Drop`
+may allocate or perform an arbitrary fallible send. The exact matrix and
+production deletion boundary are in the
+[owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
 
 `b6_resource_contention` is a diagnostic Criterion benchmark for live-count,
 downcast, and owner-registry contention. Use measurements to justify structural

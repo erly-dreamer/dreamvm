@@ -271,6 +271,16 @@ the close/reuse proof while leaving production storage unchanged. Its
 one-GiB population is explicitly a known-layout byte-budget calculation, not a
 safe capacity.
 
+The load-tolerant
+[owner/run-transfer lease tournament](experiments/run-transfer-lease-tournament.md)
+joins those two selections without changing production. It proves a borrowing
+scheduler-local run lease, recoverable `Accepted -> InFlight` extraction, one
+move-only boxed resident through the real cross-scheduler channel, endpoint
+rerouting, terminal process cleanup, and exact ingress-before-runnable order.
+Its fixed packet compares the current 1,352-byte declared resident extent with
+an 8-byte owning pointer and charges every declared lock, atomic, queue,
+handoff, dereference, and first destination touch.
+
 The collection totals include scheduler-owned slot-boundary, hibernate, and
 taskless process passes. Socket-list totals cover the `dreamvm-bif-inet`
 builders reached by passive TCP receive and passive binary `{header, N}` only.
@@ -422,3 +432,6 @@ The durable implementation queue belongs in
 - [experiments/pid-directory-resident-layout-tournament.md](experiments/pid-directory-resident-layout-tournament.md):
   counter-first RA-4 PID-directory and resident-layout selection, memory
   arithmetic, and bounded lifetime proof.
+- [experiments/run-transfer-lease-tournament.md](experiments/run-transfer-lease-tournament.md):
+  bounded RA-3/RA-4 owner, run-lease, move-only resident, recovery, and endpoint
+  lifecycle proof with exact work and layout comparison.

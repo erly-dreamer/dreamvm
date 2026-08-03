@@ -377,6 +377,15 @@ are mapped precisely:
    allocation only after migration frequency and remote-memory counters show a
    material cost.
 
+The follow-on
+[owner/run-transfer lease tournament](run-transfer-lease-tournament.md) now
+closes prerequisites 1 and 5 for a bounded safe shadow. It connects the RA-3
+accepted grant to one move-only box, uses a borrowing local run lease, proves
+failure and endpoint recovery, and retains ingress-before-runnable ordering.
+Production still must implement those authorities, reconcile every real
+ordering frontier, certify actual thread transfer, and delete cloneable
+migration authority before this layout can replace current storage.
+
 The stable leased cell remains a useful memory control. It should be reopened
 only if measured local shared-line work is negligible or a lease can be
 compiled away under exclusive owner authority. The split indexed candidate

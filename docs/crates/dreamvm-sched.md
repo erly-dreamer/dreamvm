@@ -16,10 +16,10 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates.
 
-The nondefault `balancing-tournament` and `pid-layout-tournament` features add
-maintainer-only shadow kernels over synthetic current-record ownership. They
-are not additional runtime shapes and change no production scheduling,
-directory, PID, inbox, or migration behavior.
+The nondefault `balancing-tournament`, `pid-layout-tournament`, and
+`run-transfer-tournament` features add maintainer-only shadow kernels over
+synthetic current-record ownership. They are not additional runtime shapes and
+change no production scheduling, directory, PID, inbox, or migration behavior.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
 tables, host ingress, native hosts, timers, resource-owner capabilities, and
@@ -531,6 +531,50 @@ cargo run -q -p dreamvm-sched --features pid-layout-tournament \
   --example pid_layout_tournament_packet
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
   --test loom_pid_directory_reclamation
+```
+
+### Owner/run-transfer lease shadow packet
+
+The `run-transfer-tournament` feature joins the selected RA-3 reserved owner
+grant to the selected RA-4 scheduler-local boxed resident. Grant-cell phase,
+resident execution state, and exact box location remain independent. A plain
+local owner lends a non-cloneable, scheduler-thread-bound `RunLease<'a>`; the
+borrow prevents extraction or a second local lease. Shared work begins only at
+the grant and channel frontier.
+
+An exact accepted capability binds VM domain, PID, directory, route, demand,
+and grant generations. A source-owned guard extracts the one resident box,
+then publishes `Accepted -> InFlight` and the advanced route while cleanup is
+still armed. The move-only envelope may enter the real cross-scheduler channel
+or a bounded failure-side recovery owner. Destination installation and every
+rollback reconcile stable ingress and the exact route before publishing one
+runnable token. Notification remains only a poll hint.
+
+Scheduler endpoint close reroutes an open process: source loss still permits a
+valid destination install, destination loss rolls back to a live source, and
+simultaneous loss rehomes to a VM recovery scheduler. Only process close and VM
+teardown dispose the resident. Grant `Failed` and `Exhausted` disable transfer
+but leave local execution available. The Loom proof covers close races,
+accepted cancellation, post-flight unwind, channel-vector teardown, install
+failure, VM-domain rejection, and generation exhaustion without resurrection
+or double drop.
+
+The packet is a shadow ownership proof, not a production migration change. In
+particular, the real resident is not automatically `Send`, the current
+cloneable `CrossSchedSignal` surface cannot remain authority for a move-only
+resident, and the single ingress frontier is only a bounded control. The full
+counter packet, phase-to-location matrix, RA-2 and RA-6 mapping, unsafe review,
+and deletion prerequisites are in the
+[owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
+Run it with:
+
+```console
+cargo test -p dreamvm-sched --features run-transfer-tournament \
+  run_transfer_tournament --lib
+cargo run -q -p dreamvm-sched --features run-transfer-tournament \
+  --example run_transfer_tournament_packet
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
+  --test loom_run_transfer_lease
 ```
 
 ## Traps, fibers, timers, and I/O

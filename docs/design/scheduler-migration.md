@@ -151,8 +151,8 @@ being inferred from this bounded model.
 
 The current production records and routing protocol above remain authority. A
 shadow-only RA-4 tournament selects a stable ingress plus local boxed-resident
-layout for the next ownership proof. It does not install a directory, change
-PID generation, or alter migration.
+layout for the bounded owner/run-transfer proof below. It does not install a
+directory, change PID generation, or alter migration.
 
 The selected candidate allocates 1,024-slot directory segments lazily across
 64 VM-local shards. Each live stable slot carries PID id and serial, directory
@@ -222,8 +222,8 @@ repairs any scheduling token removed during candidate selection.
 
 The current pull and push behavior below remains production authority. A
 shadow-only RA-3 tournament selects a generation-stamped owner-reservation
-protocol for the next proof boundary. It does not install that protocol in a
-scheduler.
+protocol joined to the boxed resident by the bounded proof below. It does not
+install that protocol in a scheduler.
 
 In the selected candidate, an idle destination publishes coalesced demand in
 a VM-local cell outside the process signal stream. A source owner offers the
@@ -240,13 +240,54 @@ destination cancellation, eligibility loss, close, stale grants, and terminal
 generation exhaustion. The exact result and counter boundary are in the
 [owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
 
-Production adoption remains blocked on a concrete run-lease or transfer-lease
-mapping. The proof model serializes record locations under one mutex, while
-production stores `Process` and `Task` separately under scheduler ownership.
-The accepted-to-in-flight transition cannot replace the current path until it
-has one recoverable mapping to physical record removal, channel publication,
-close, and teardown. Recent-IPC evidence also needs a bounded measured source.
-All-busy push balancing and offline evacuation remain separate mechanisms.
+The initial balancing model serializes record locations under one mutex. The
+following bounded proof now selects a concrete borrowing run lease and
+recoverable transfer mapping. Production still stores `Process` and `Task`
+separately and has not adopted either protocol. Recent-IPC evidence also needs
+a bounded measured source. All-busy push balancing and offline evacuation
+remain separate mechanisms.
+
+### Shadow owner/run-transfer lease selection
+
+The safe `run-transfer-tournament` kernel joins the exact RA-3
+`Offered -> Accepted -> InFlight` handoff to ownership of one RA-4 boxed
+resident. Grant phase, execution phase, and physical box location are separate
+axes. A checked phase-to-location matrix admits one source slot, source guard,
+outbound envelope, channel payload, installer, destination slot, recovery
+owner, terminal cleanup owner, or completed drop at a time.
+
+Ordinary execution uses a plain scheduler-local owner and a borrowing,
+non-cloneable `RunLease<'a>`. It performs no shared atomic, lock, queue,
+notification, or recovery operation. Extraction requires exact VM-domain, PID,
+directory, route, demand, and grant generations plus RA-6 root, effect, native,
+GC, and record-borrow quiescence. A source guard remains armed across
+extraction and `InFlight` publication. Guard, envelope, channel payload, and
+installer cleanup move the one box to bounded VM recovery on unwind or
+teardown.
+
+The real channel has no recoverable enqueue-error return, so the proof treats
+pre-send refusal, post-`InFlight` unwind, successful send, and receiver teardown
+as distinct paths. An empty drain after visible `InFlight` proves that grant
+phase and notification do not imply a queued payload. Successful installation
+and rollback drain the bounded ingress frontier and bind the exact route before
+publishing runnable work.
+
+Scheduler closure is not process death. A live destination installs after
+source loss, a live source accepts rollback after destination loss, and an
+explicit third scheduler recovers after both endpoints disappear. Only process
+close and VM teardown drop the resident. Failed or exhausted grant cells still
+permit local execution, and generation counters refuse wrap.
+
+This closes the bounded RA-3/RA-4 prerequisite, not production integration.
+The real migration surface must first combine `Process` and `Task` under one
+physical owner, remove the cloneable `CrossSchedSignal` requirement and
+`MigrationPayload::clone_box`, audit the existing unconditional
+`MigratableProcess` `unsafe impl Send`, provide bounded non-failing recovery,
+and reconcile every actual ingress and control frontier. RA-2 retains fragment
+and term-root authority. RA-6 retains activation and statepoint authority. The
+exact counters, Loom proof, safety boundary, and deletion requirements are in
+the
+[owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
 
 ### Pull from an idle scheduler
 

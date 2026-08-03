@@ -32,10 +32,13 @@ that stale movement. The selected protocol therefore spends additional owner
 polls and control transitions to keep the movement boundary exact.
 
 This is a protocol selection, not permission to replace the current scheduler.
-The resources-side Loom model deliberately serializes record locations under a
-mutex. Production has separate owner-held `Process` and `Task` records. A
-concrete run-lease or transfer-lease mapping must close that difference before
-adoption.
+The initial resources-side Loom model deliberately serializes record locations
+under a mutex while production has separate owner-held `Process` and `Task`
+records. The follow-on
+[owner/run-transfer lease tournament](run-transfer-lease-tournament.md) closes
+that bounded shadow gap with a borrowing local run lease, recoverable source
+guard, and one move-only boxed resident. Production adoption still requires the
+physical storage, ingress, transport, and thread-transfer mappings named there.
 
 ## Fixed-work packet
 
@@ -223,8 +226,9 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
 
 ## Production prerequisites
 
-The selected protocol is ready for an ownership design, not a scheduler patch.
-Production adoption must first define:
+The selected protocol and its follow-on run-transfer proof are ready for a
+production ownership design, not a scheduler patch. Production adoption must
+first define:
 
 - which concrete source run lease protects candidate selection, final
   eligibility recheck, and removal of both `Process` and `Task`;
@@ -239,6 +243,13 @@ Production adoption must first define:
   unmeasured hot-path or per-process memory tax; and
 - how bounded scanning behaves with hundreds of schedulers and simultaneous
   demand cells.
+
+The run-transfer packet answers the first three items for a safe bounded shadow
+and proves that accepted cancellation, endpoint loss, channel teardown, install
+failure, process close, and VM teardown retain one resident owner. Its recovery
+coordinator is deliberately not a production design, and its one ingress
+frontier does not replace the full set of current source/control ordering
+frontiers.
 
 Only then should an implementation run the existing migration, routing,
 delivery, fairness, serving, and scheduler-online correctness suites, followed

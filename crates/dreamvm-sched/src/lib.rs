@@ -157,6 +157,14 @@ pub mod balancing_tournament;
 #[cfg(all(feature = "beam", feature = "pid-layout-tournament"))]
 pub mod pid_layout_tournament;
 
+/// Private, counter-first RA-3/RA-4 run-transfer lease tournament.
+///
+/// The module joins the selected owner-grant and boxed-resident protocols in a
+/// safe shadow kernel. It does not alter production process storage, migration,
+/// routing, ingress, or execution.
+#[cfg(all(feature = "beam", feature = "run-transfer-tournament"))]
+pub mod run_transfer_tournament;
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

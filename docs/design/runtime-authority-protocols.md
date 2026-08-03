@@ -321,6 +321,46 @@ synchronized shared pool, prove run-lease and rewrite coherence, and exercise
 exact roots under forced GC and every exit class. The evidence is in the
 [running-register storage tournament](../perf/experiments/register-storage-tournament.md).
 
+### Bounded owner-to-flight selection
+
+The safe shadow owner/run-transfer tournament closes the bounded authority seam
+between the selected RA-3 owner grant and RA-4 boxed resident. It does not
+change production process storage or migration. Grant phase, resident phase,
+and exact resident-box location remain independent authorities. Their checked
+matrix permits exactly one location at every recorded transition.
+
+Ordinary execution borrows a scheduler-local resident through a non-cloneable,
+thread-bound `RunLease<'a>`. The borrow excludes migration, process close, GC
+or native activation takeover, and another record borrow. Transfer can extract
+the box only after RA-6 publishes roots and a resumable effect phase, then
+releases native activation and all borrows. An exact VM-domain, PID, directory,
+route, demand, and grant capability binds that extraction.
+
+A recoverable source guard bridges physical extraction and the RA-3
+`Accepted -> InFlight` publication. The guard, outbound envelope, real
+cross-scheduler channel payload, and installer are move-only locations for one
+box. Notification is only a poll hint. Destination installation and rollback
+reconcile route and ingress authority before publishing runnable work.
+
+Scheduler endpoint loss reroutes the open process. Source loss permits a valid
+destination install, destination loss rolls back to the source, and losing both
+uses an explicit VM recovery owner. Only process close or VM teardown disposes
+the resident. Grant failure or generation exhaustion disables later migration
+without disabling local execution. Demand and route generations terminalize
+before wrap.
+
+RA-2 remains the only authority for fragments, manifests, binaries, resources,
+and literal leases reachable from the resident. RA-6 remains the only authority
+for native activation, statepoints, roots, and effect commitment. Moving the
+resident neither clones those owners nor invents a second publication meaning.
+
+Production adoption still requires one physical resident, an audited safe
+thread-transfer boundary or an unsafe one feature-gated under ADR 0009,
+move-only migration signals, bounded non-failing recovery, and reconciliation
+of every real ingress and control frontier. The exact state matrix, counter
+packet, Loom boundary, and deletion conditions are in the
+[owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
+
 ## Native statepoints and effect commitment
 
 Native execution separates immutable reconstruction facts, hot running state,
