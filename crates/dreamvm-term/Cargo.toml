@@ -11,6 +11,9 @@ default = []
 # Caller-thread counters for term storage, ownership, and graph-copy work.
 # Normal builds contain neither the counter storage nor recording calls.
 test-observability = []
+# Private RA-1 shadow kernel for comparing execution-word address modes. This
+# never changes the production `Term` representation or ordinary build graph.
+term-address-tournament = []
 # Use one safe `Box` allocation per cons cell instead of the default
 # thread-local slab pool. This changes allocation only; term semantics and the
 # public API stay the same. See ADR 0009.
@@ -90,6 +93,16 @@ harness = false
 [[bench]]
 name = "cons_registry"
 harness = false
+
+# Structural list and tuple traversal through the RA-1 shadow address modes.
+[[bench]]
+name = "term_address_tournament"
+harness = false
+required-features = ["term-address-tournament"]
+
+[[example]]
+name = "term_address_packet"
+required-features = ["term-address-tournament"]
 
 # The crate keeps `unsafe` denied except in its audited representation and
 # allocation kernels, the lifetime-bound `Arena::for_region` constructor, and

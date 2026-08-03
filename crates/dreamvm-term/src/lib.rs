@@ -57,6 +57,8 @@
 //! - `test-observability` exposes caller-thread physical storage and ownership
 //!   counters for maintainer measurement packets. Normal builds contain no
 //!   observer storage or recording statements.
+//! - `term-address-tournament` exposes a private maintainer shadow kernel for
+//!   address-mode experiments. It does not change the production `Term`.
 //!
 //! # BEAM term ordering
 //!
@@ -69,6 +71,10 @@
 //! Resources rank with refs. See `term::term_rank` for the full mapping.
 
 // Copy destinations and the scheduler's thread-local process-arena context.
+#[cfg(feature = "term-address-tournament")]
+#[allow(unsafe_code)]
+#[doc(hidden)]
+pub mod address_tournament;
 mod arena;
 /// Raw cons-cell and region primitives used by the copying collector.
 ///

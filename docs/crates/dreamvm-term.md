@@ -321,6 +321,12 @@ contains its audited tagged-pointer kernel.
 - `test-observability` exposes caller-thread counters for physical storage,
   ownership, graph-copy, and detach work. Normal builds contain neither the
   counter storage nor the recording statements.
+- `term-address-tournament` exposes a maintainer-only shadow kernel for the
+  RA-1 execution-word address tournament. It does not change `Term`, ordinary
+  allocation, collection, or projection. The
+  [first packet](../perf/experiments/term-address-tournament.md) compares one
+  identical process, literal, and attached-fragment graph through tagged
+  pointers, owner-relative offsets, and a process-pointer hybrid.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
