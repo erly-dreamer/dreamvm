@@ -116,7 +116,7 @@ the [word proof packet](../perf/experiments/term-heap-word-proof.md).
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
 
-### Shadow collector evidence
+### Migration collector evidence
 
 The term crate's feature-gated
 [collector and public-root tournament](../perf/experiments/term-collector-root-tournament.md)
@@ -128,9 +128,25 @@ collection through explicit promotion ages and remembered-edge densities, then
 performs actual allocation and hole reuse after multi-page sweep at several
 live densities. It also compile-fails invalid public root and freeze authority
 and reuses the RA-2 fragment lifecycle for a nested multi-root call result.
-That kernel is evidence for a future collector decision, not an alternate
-implementation of this crate. It changes neither production collection policy
-nor the `Rootset` contract.
+That tournament established the bounded tradeoffs used by the selected
+[term and heap migration contract](../design/term-heap-kernel-migration.md).
+The contract now carries the moving hybrid plus process-local freeze direction
+into the production vertical and retains the safe nonmoving design as its
+algorithmic control. This is not a production default flip. The vertical can
+reopen the direction under its documented density, pause, or borrow stop
+conditions.
+
+The maintainer-only `term-major-density-packet` feature depends on
+`term-heap-kernel-migration` and exposes one doc-hidden module for its example
+consumer. It runs repeated safe major collections over the selected migration
+word, comparing moving freeze and call-fragment authority with stable
+nonmoving borrowing under identical application demand. It reports exact work,
+concrete block and side-metadata capacity, simultaneous protocol phases,
+post-shrink storage, and checked 10K and 100K density envelopes. It explicitly
+does not report allocator headers, RSS, cache or TLB cost, or timed pause
+tails. The packet changes neither `ProcessHeap`, production collection policy,
+nor the `Rootset` contract. See the
+[major collection and density envelope](../perf/experiments/term-major-density-envelope.md).
 
 ## Collection and sizing
 
@@ -334,6 +350,8 @@ cargo test -p dreamvm-gc --features unsafe-arena
 cargo test -p dreamvm-gc --features unsafe-arena --doc
 cargo test -p dreamvm-gc --features term-heap-kernel-migration \
   --lib migration_word_proof
+cargo test -p dreamvm-gc --features term-major-density-packet \
+  --lib migration_major_packet
 ```
 
 Changes to pointer classification, forwarding, rewriting, or reclamation also

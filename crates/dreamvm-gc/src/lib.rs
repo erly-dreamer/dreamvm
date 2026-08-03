@@ -101,6 +101,9 @@ mod heap;
 mod hook;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod migration_authority;
+#[cfg(feature = "term-major-density-packet")]
+#[doc(hidden)]
+pub mod migration_major_packet;
 #[cfg(all(
     test,
     feature = "term-heap-kernel-migration",
