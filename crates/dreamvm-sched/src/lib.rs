@@ -143,6 +143,13 @@ pub mod runtime_observation {
     };
 }
 
+/// Private, counter-first RA-3 balancing protocol tournament.
+///
+/// The module is a shadow kernel. It does not install a scheduler policy or
+/// alter process and PID behavior.
+#[cfg(all(feature = "beam", feature = "balancing-tournament"))]
+pub mod balancing_tournament;
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

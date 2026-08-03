@@ -255,6 +255,13 @@ fragment lifecycle that RA-2 has not implemented yet. It intentionally omits
 attach, integrate, retire, and manifest-release values until those transitions
 have explicit owners.
 
+The load-tolerant
+[owner-granted balancing tournament](experiments/owner-granted-balancing-tournament.md)
+compares current victim-token movement with direct and reserved owner grants
+using exact shadow-protocol counters and Rust payload sizes. It selects the
+reservation handshake for a bounded proof while leaving production scheduling
+unchanged until record ownership has a concrete run-lease mapping.
+
 The collection totals include scheduler-owned slot-boundary, hibernate, and
 taskless process passes. Socket-list totals cover the `dreamvm-bif-inet`
 builders reached by passive TCP receive and passive binary `{header, N}` only.
@@ -383,3 +390,5 @@ The durable implementation queue belongs in
   AOT and live-JIT code generation.
 - [experiments/rustler-performance-isolation.md](experiments/rustler-performance-isolation.md):
   source-locked cost and scheduler-ownership audit for the Rustler adapter.
+- [experiments/owner-granted-balancing-tournament.md](experiments/owner-granted-balancing-tournament.md):
+  counter-first RA-3 balancing selection and bounded-proof boundary.

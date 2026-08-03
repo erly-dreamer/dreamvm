@@ -166,6 +166,36 @@ repairs any scheduling token removed during candidate selection.
 
 ## Balancing policy
 
+### Shadow owner-grant selection
+
+The current pull and push behavior below remains production authority. A
+shadow-only RA-3 tournament selects a generation-stamped owner-reservation
+protocol for the next proof boundary. It does not install that protocol in a
+scheduler.
+
+In the selected candidate, an idle destination publishes coalesced demand in
+a VM-local cell outside the process signal stream. A source owner offers the
+exact generation. The destination performs a final drain before accepting, and
+the source rechecks eligibility before moving a whole record. Fresh children
+are preferred, recent IPC is a soft local-affinity hint, and same-NUMA demand
+is preferred with fallback. Notifications prompt state polls but never carry
+authority.
+
+The deterministic packet removes harmful movement in its fixed scenarios and
+substantially reduces shared lock and queue work relative to the current
+victim-token path. Its bounded Loom model covers competing owners,
+destination cancellation, eligibility loss, close, stale grants, and terminal
+generation exhaustion. The exact result and counter boundary are in the
+[owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
+
+Production adoption remains blocked on a concrete run-lease or transfer-lease
+mapping. The proof model serializes record locations under one mutex, while
+production stores `Process` and `Task` separately under scheduler ownership.
+The accepted-to-in-flight transition cannot replace the current path until it
+has one recoverable mapping to physical record removal, channel publication,
+close, and teardown. Recent-IPC evidence also needs a bounded measured source.
+All-busy push balancing and offline evacuation remain separate mechanisms.
+
 ### Pull from an idle scheduler
 
 Before an empty scheduler parks, it probes siblings in rotating order. It
@@ -251,6 +281,9 @@ The protocol is covered at several levels:
   key, unversioned route, close, owner-serial park, and queue membership. It
   proves bounded stage, wake, migration, exit, and ordinary id-reuse
   conservation and pins exact-key wrap as a missing future authority.
+- `loom_owner_grant.rs` proves the selected shadow reservation transitions,
+  notification independence, close authority, and terminal demand-generation
+  exhaustion. It does not claim production record ownership has changed.
 - `steal_on_idle.rs` checks redistribution, progress, bounded migration, and the
   one-scheduler case.
 - `fairness_redistribution_oracle.rs` uses real `.beam` fixtures for balanced and

@@ -582,6 +582,7 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 - `loom_cross_sched_inbox`
 - `loom_decoupled_inbox`
 - `loom_current_routing_wake`
+- `loom_owner_grant`
 - `loom_introspect_reply`
 - `loom_migration`
 
@@ -593,6 +594,7 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_socket_delive
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_migration
 ```
@@ -607,6 +609,18 @@ reuse paths. It does not claim the target route epoch or wake sequence exists.
 The exact `(id, serial)` wrap scenario instead records the smallest stale-wake
 counterexample that requires future generation authority. The detailed proof
 boundary is in `docs/design/scheduler-migration.md`.
+
+`loom_owner_grant` is the bounded resources-side model for the selected
+shadow-only balancing reservation protocol. It uses the real Loom-backed
+cross-scheduler channel and treats notifications only as poll prompts. It
+covers producer publication and drain-before-park, competing source owners,
+destination cancellation after an offer, source eligibility loss after
+acceptance, source and destination close, stale grant notification, and
+terminal generation exhaustion. The model's record-location mutex serializes
+entry into and drain from the channel-owned grant; production migration still
+needs a concrete run-lease or transfer-lease mapping before it can adopt the
+protocol. The exact proof boundary is in the
+[owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
 
 `b6_resource_contention` is a diagnostic Criterion benchmark for live-count,
 downcast, and owner-registry contention. Use measurements to justify structural

@@ -16,6 +16,10 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates.
 
+The nondefault `balancing-tournament` feature adds a maintainer-only shadow
+kernel over synthetic current-record ownership. It is not a third runtime
+shape and changes no production scheduling behavior.
+
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
 tables, host ingress, native hosts, timers, resource-owner capabilities, and
 VM-scoped reply identity. It adds the interpreter pool and BEAM runtime services
@@ -453,6 +457,36 @@ spawned handler may already carry an inherited socket, and the current
 placement path has a separate high-N deadlock regression. Tests may select
 either policy explicitly. Do not describe `+S N` as universal linear scaling;
 pinned work, workload shape, and remaining placement limits still matter.
+
+### Owner-grant shadow packet
+
+The `balancing-tournament` feature compares no migration, the current
+victim-token protocol, direct owner grants, and reserved owner grants across a
+fixed scenario matrix. It reports exact declared demand, owner-poll, lock,
+atomic, queue, handoff, record-movement, notification, stale-grant,
+eligibility, and useful-versus-harmful counters. It also reports
+balancing-specific Rust payload bytes per scheduler and per process.
+
+The selected shadow protocol uses one 128-byte aligned VM-local demand cell per
+scheduler plus a local `Arc` slice handle and poll cursor. It adds no demand
+state to a process. Its packed 64-bit candidate reserves three phase bits, ten
+source-scheduler bits, and 51 generation bits. The source width follows the
+existing 1,024-scheduler configuration maximum. The final generation enters
+terminal `Exhausted` instead of wrapping.
+
+The packet is deterministic and load-tolerant, but it is not a production
+hardware-counter measurement. It counts the explicit shadow primitives and
+does not guess at opaque deque internals. The complete method, result, policy
+selection, and production prerequisites are in the
+[owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
+Run it with:
+
+```console
+cargo test -p dreamvm-sched --features balancing-tournament \
+  balancing_tournament
+cargo run -q -p dreamvm-sched --features balancing-tournament \
+  --example balancing_tournament_packet
+```
 
 ## Traps, fibers, timers, and I/O
 
