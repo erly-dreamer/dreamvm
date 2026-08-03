@@ -23,9 +23,9 @@ use crate::{DreamNode, NodeCoordError};
 
 /// Scheduler-independent form of one outbound send.
 ///
-/// `PendingDistSend` keeps its seq-trace token as ordinary process-local
-/// terms. This form detaches that token as well as the message, making the
-/// complete operation safe to move to the distribution coordinator thread.
+/// `PendingDistSend` already owns heap-independent payloads. This form encodes
+/// its typed seq-trace token into the detached wire tuple used by the
+/// distribution coordinator.
 pub(crate) struct DetachedDistSend {
     target: dreamvm_process::DistSendTarget,
     from: DreamPid,
@@ -136,15 +136,14 @@ pub(crate) fn detach_dist_sends(
     pending
         .into_iter()
         .map(|send| {
-            let from = send.from;
-            let trace_token = send
-                .trace_token
+            let (target, from, msg, token) = send.into_parts();
+            let trace_token = token
                 .as_ref()
                 .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
             DetachedDistSend {
-                target: send.target,
+                target,
                 from,
-                msg: send.msg,
+                msg,
                 trace_token,
             }
         })
@@ -782,12 +781,12 @@ mod detached_send_tests {
             sender: Some(from.clone()),
             ..SeqTraceToken::default()
         };
-        let batch = detach_dist_sends(vec![PendingDistSend {
-            target: DistSendTarget::Pid(DreamPid::external(target)),
+        let batch = detach_dist_sends(vec![PendingDistSend::new(
+            DistSendTarget::Pid(DreamPid::external(target)),
             from,
-            msg: OffHeapTerm::detach(&Term::int(42)),
-            trace_token: Some(token),
-        }]);
+            OffHeapTerm::detach(&Term::int(42)),
+            Some(token),
+        )]);
 
         let len = std::thread::spawn(move || batch.len())
             .join()

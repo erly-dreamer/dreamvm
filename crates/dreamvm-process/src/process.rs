@@ -1375,7 +1375,8 @@ impl SeqTraceToken {
     /// independent off-heap arena because the captured token outlives its source.
     /// Serial / flag / sender fields are immediates and need no copy.
     ///
-    /// With the snapshot collector, `copy_into` is behaviorally a clone.
+    /// `OffHeapTerm` keeps the ownership transition visible in the type, even
+    /// when the selected collector would make an ordinary clone sufficient.
     pub fn detach_label_off_heap(&mut self) {
         self.label = self.label.copy_into(&mut dreamvm_term::Arena::off_heap());
     }
@@ -2333,7 +2334,7 @@ pub enum SpawnIntent {
         /// Target function name atom.
         function: dreamvm_term::AtomIndex,
         /// Positional arguments. Arity is derived from `args.len()`.
-        args: Vec<dreamvm_term::Term>,
+        args: Vec<dreamvm_term::OffHeapTerm>,
     },
     /// Spawn-a-fun intent recorded by `spawn_opt(Fun, _)` when `Fun`'s
     /// arity does not match the empty arg list. The scheduler dispatches
@@ -2345,7 +2346,7 @@ pub enum SpawnIntent {
     BadArityFun {
         /// The original fun term; surfaces as the first element of the
         /// inner badarity tuple `{Fun, []}`.
-        closure: dreamvm_term::Term,
+        closure: dreamvm_term::OffHeapTerm,
     },
     /// Spawn intent recorded by the legacy two-tuple `spawn({M, F})` /
     /// `spawn_opt({M, F}, _)` form. OTP lowers `spawn({M,F}=MF) when
@@ -2365,7 +2366,7 @@ pub enum SpawnIntent {
     BadFunTuple {
         /// The original `{M, F}` 2-tuple; surfaces as the `badfun` payload
         /// (`{badfun, {M, F}}`).
-        tuple: dreamvm_term::Term,
+        tuple: dreamvm_term::OffHeapTerm,
     },
 }
 
@@ -2395,12 +2396,35 @@ impl SpawnIntent {
     ) -> SpawnIntent {
         let args = args
             .into_iter()
-            .map(|a| a.copy_into(&mut dreamvm_term::Arena::off_heap()))
+            .map(|arg| dreamvm_term::OffHeapTerm::detach(&arg))
             .collect();
         SpawnIntent::Mfa {
             module,
             function,
             args,
+        }
+    }
+
+    /// Build the bad-arity child-exit intent with a heap-independent copy of
+    /// the original fun.
+    ///
+    /// The intent is installed on the child while the fun belongs to the
+    /// parent. It can outlive the parent's current scheduler slot, so retaining
+    /// the raw word would let the parent's next collection reclaim the fun
+    /// before the child constructs its `badarity` reason.
+    #[must_use]
+    pub fn bad_arity_fun(closure: &dreamvm_term::Term) -> SpawnIntent {
+        SpawnIntent::BadArityFun {
+            closure: dreamvm_term::OffHeapTerm::detach(closure),
+        }
+    }
+
+    /// Build the legacy bad-fun child-exit intent with a heap-independent copy
+    /// of the original `{Module, Function}` tuple.
+    #[must_use]
+    pub fn bad_fun_tuple(tuple: &dreamvm_term::Term) -> SpawnIntent {
+        SpawnIntent::BadFunTuple {
+            tuple: dreamvm_term::OffHeapTerm::detach(tuple),
         }
     }
 
@@ -4724,6 +4748,27 @@ mod tests {
 
     fn make_process_with_defaults(opts: SpawnOpts, defaults: &SpawnDefaults) -> Process {
         Process::new_with_defaults(test_identity_domain().clone(), make_pid(), opts, defaults)
+    }
+
+    /// A spawn intent outlives the spawning process's scheduler slot. Its
+    /// payload therefore cannot retain a pointer into that process's young
+    /// region, even for the bad-arity child-exit path.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn bad_arity_spawn_intent_payload_is_heap_independent() {
+        let mut source_heap = ProcessHeap::new();
+        let _installed = unsafe { source_heap.install_arena() };
+        let parent_term = Term::cons(Term::int(1), Term::nil());
+        assert!(parent_term.first_arena_resident().is_some());
+
+        let intent = SpawnIntent::bad_arity_fun(&parent_term);
+        let SpawnIntent::BadArityFun { closure } = intent else {
+            unreachable!("constructed bad-arity intent")
+        };
+        closure
+            .as_term()
+            .debug_assert_off_heap("bad-arity spawn intent");
     }
 
     #[test]

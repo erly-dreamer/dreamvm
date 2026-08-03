@@ -4376,12 +4376,12 @@ impl Scheduler {
                 }
             }
             SendDest::RemotePid(target) => {
-                self.kernel.table.pending_dist_sends.push(PendingDistSend {
-                    target: DistSendTarget::Pid(target),
+                self.kernel.table.pending_dist_sends.push(PendingDistSend::new(
+                    DistSendTarget::Pid(target),
                     from,
                     msg,
-                    trace_token: None,
-                });
+                    None,
+                ));
             }
             SendDest::RemoteName { node, name } => {
                 let name = self.kernel.table.intern_atom_for_dist(&name);
@@ -4389,23 +4389,23 @@ impl Scheduler {
                     .kernel
                     .table
                     .intern_atom_for_dist(&node_name_atom(&node));
-                self.kernel.table.pending_dist_sends.push(PendingDistSend {
-                    target: DistSendTarget::RegName { name, node },
+                self.kernel.table.pending_dist_sends.push(PendingDistSend::new(
+                    DistSendTarget::RegName { name, node },
                     from,
                     msg,
-                    trace_token: None,
-                });
+                    None,
+                ));
             }
             SendDest::AliasRef { alias_ref } => {
-                self.kernel.table.pending_dist_sends.push(PendingDistSend {
-                    target: DistSendTarget::AliasRef {
+                self.kernel.table.pending_dist_sends.push(PendingDistSend::new(
+                    DistSendTarget::AliasRef {
                         alias: alias_ref,
                         priority: false,
                     },
                     from,
                     msg,
-                    trace_token: None,
-                });
+                    None,
+                ));
             }
             SendDest::LocalAliasRef { alias_ref } => {
                 self.kernel
@@ -8318,6 +8318,10 @@ impl Scheduler {
                     function: intent_function,
                     args: intent_args,
                 } => {
+                    let intent_args: Vec<Term> = intent_args
+                        .into_iter()
+                        .map(dreamvm_term::OffHeapTerm::into_term)
+                        .collect();
                     // The shared module table is authoritative. Same-slot loads
                     // enter it before this drain. A task-local lookup remains as
                     // a fallback for low-level schedulers whose callers supplied
@@ -8528,7 +8532,10 @@ impl Scheduler {
                         erly_symbols::Atom::from_utf8(b"badarity")
                             .expect("badarity is a valid atom"),
                     );
-                    let inner = dreamvm_term::Term::tuple(vec![closure, dreamvm_term::Term::nil()]);
+                    let inner = dreamvm_term::Term::tuple(vec![
+                        closure.into_term(),
+                        dreamvm_term::Term::nil(),
+                    ]);
                     let reason = dreamvm_term::Term::tuple(vec![badarity_atom, inner]);
                     self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
                 }
@@ -8553,7 +8560,8 @@ impl Scheduler {
                     let badfun_atom = dreamvm_term::Term::atom(
                         erly_symbols::Atom::from_utf8(b"badfun").expect("badfun is a valid atom"),
                     );
-                    let inner = dreamvm_term::Term::tuple(vec![badfun_atom, tuple]);
+                    let inner =
+                        dreamvm_term::Term::tuple(vec![badfun_atom, tuple.into_term()]);
 
                     // Stacktrace `[{erlang, apply, 2, []}]`: the single frame OTP
                     // attaches to the `apply/2` badfun raise.

@@ -1514,9 +1514,7 @@ fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
                     closure.env.clone(),
                 ))
             } else {
-                Some(SpawnIntent::BadArityFun {
-                    closure: fun_or_mf.clone(),
-                })
+                Some(SpawnIntent::bad_arity_fun(fun_or_mf))
             }
         }
         ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -1532,11 +1530,9 @@ fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
             // spawner's slot (it is drained later, after the spawner's
             // slot-boundary GC), so an on-arena tuple would be relocated /
             // reclaimed out from under the still-pending intent under the C4
-            // copying collector. Same boundary discipline `SpawnIntent::mfa`
-            // applies to its args. Flip-OFF, `copy_into` is a plain clone.
-            Some(SpawnIntent::BadFunTuple {
-                tuple: fun_or_mf.copy_into(&mut dreamvm_term::Arena::off_heap()),
-            })
+            // copying collector. The typed constructor applies the same
+            // boundary discipline as `SpawnIntent::mfa` does to its args.
+            Some(SpawnIntent::bad_fun_tuple(fun_or_mf))
         }
         _ => None,
     }
@@ -8366,11 +8362,7 @@ fn bif_erts_internal_spawn_request_4(
     let spawn_args = collect_list(&args_term);
     table.set_spawn_intent(
         &child_erl,
-        SpawnIntent::Mfa {
-            module: module_idx,
-            function: func_idx,
-            args: spawn_args,
-        },
+        SpawnIntent::mfa(module_idx, func_idx, spawn_args),
     );
     let child_pid = child_erl.clone();
 

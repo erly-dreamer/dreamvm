@@ -225,6 +225,12 @@ the sender's movable heap. `OffHeapTerm`, `StagedEntry`, and the staged
 sequence-token forms carry that ownership transition. Do not place a term that
 still borrows the sender's heap into another process's inbox.
 
+Spawn intents are another ownership boundary: the parent constructs their
+arguments or error payload, but the child consumes them after the parent may
+have collected. Every term-shaped spawn-intent payload is therefore an
+`OffHeapTerm`, and callers must use the typed constructors rather than retain a
+raw parent-owned `Term`.
+
 ### Cross-scheduler delivery
 
 Every inbox can expose a stable `InboxProducer` for staged delivery. The shared
@@ -434,6 +440,12 @@ on the pending link-exit value alongside the reason. The connection layer puts
 it on the reverse link-death frames; nothing else on the exit path carries it.
 Both the reason and the token are detached off-heap, because the driver encodes
 them after the dying process's arena is gone.
+
+The same rule applies to an outbound `PendingDistSend`. Its constructor accepts
+an already detached message and detaches the sequential-trace label before the
+operation enters the table-global queue. The node driver can therefore claim a
+pending send after the sender collects without retaining a word into the
+sender's movable heap.
 
 Sequential-trace serial state follows OTP's split representation. The
 process-local clock and last-count live in the lazy cold-state cluster and move

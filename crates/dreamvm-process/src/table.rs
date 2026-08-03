@@ -730,14 +730,56 @@ pub struct PendingDistSend {
     ///
     /// Already stamped via [`Process::advance_seq_trace_for_send`] before being
     /// stored here (the same update applied to local sends).
-    pub trace_token: Option<SeqTraceToken>,
+    trace_token: Option<SeqTraceToken>,
 }
 
 impl PendingDistSend {
-    /// This pending send owns a detached message and therefore has no
-    /// message-shaped process-GC roots. Its seq-trace token can still contain
-    /// an ordinary `Term` label, so a cross-scheduler consumer must detach the
-    /// token before moving the operation to another thread.
+    /// Park an outbound send with every payload detached from process heaps.
+    ///
+    /// The table queue is scheduler-owned rather than process-owned. In
+    /// particular, the sending process may collect before the node driver
+    /// claims this entry. The message is already typed as [`OffHeapTerm`]; this
+    /// constructor applies the same ownership transfer to the sequential-trace
+    /// label, the token's only arbitrary term.
+    #[must_use]
+    pub fn new(
+        target: DistSendTarget,
+        from: Pid,
+        msg: dreamvm_term::OffHeapTerm,
+        mut trace_token: Option<SeqTraceToken>,
+    ) -> Self {
+        if let Some(token) = trace_token.as_mut() {
+            token.detach_label_off_heap();
+        }
+        Self {
+            target,
+            from,
+            msg,
+            trace_token,
+        }
+    }
+
+    /// Borrow the detached sequential-trace token carried by this send.
+    #[must_use]
+    pub fn trace_token(&self) -> Option<&SeqTraceToken> {
+        self.trace_token.as_ref()
+    }
+
+    /// Consume the queue entry into the node driver's transport fields.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        DistSendTarget,
+        Pid,
+        dreamvm_term::OffHeapTerm,
+        Option<SeqTraceToken>,
+    ) {
+        (self.target, self.from, self.msg, self.trace_token)
+    }
+
+    /// This pending send owns a detached message and trace-token label, so it
+    /// has no process-GC roots.
     ///
     /// EXHAUSTIVE DESTRUCTURE (the rootset safety property, mirroring
     /// `Signal::detach_terms`): the
@@ -4443,12 +4485,12 @@ impl ProcessTable {
                         false,
                     ))
                 } else {
-                    self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::Pid(p.clone()),
-                        from: sender_dream_pid.clone(),
-                        msg: detach_remote_msg(msg),
-                        trace_token: sender_token,
-                    });
+                    self.pending_dist_sends.push(PendingDistSend::new(
+                        DistSendTarget::Pid(p.clone()),
+                        sender_dream_pid.clone(),
+                        detach_remote_msg(msg),
+                        sender_token,
+                    ));
                     Ok(None)
                 }
             }
@@ -4516,12 +4558,12 @@ impl ProcessTable {
                     // because `node(HisTheLocker)`'s node atom was untabled.
                     let name = self.intern_for_dist(name_idx);
                     let node = self.intern_for_dist(node_idx);
-                    self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::RegName { name, node },
-                        from: sender_dream_pid.clone(),
-                        msg: detach_remote_msg(msg),
-                        trace_token: sender_token,
-                    });
+                    self.pending_dist_sends.push(PendingDistSend::new(
+                        DistSendTarget::RegName { name, node },
+                        sender_dream_pid.clone(),
+                        detach_remote_msg(msg),
+                        sender_token,
+                    ));
                 }
                 Ok(None)
             }
@@ -4559,15 +4601,15 @@ impl ProcessTable {
                     // `DOP_ALIAS_SEND_TT` over `DOP_ALIAS_SEND` from it, or
                     // sets `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` on the op-37 form.
                     // The flush decides the opcode from this field's presence.
-                    self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::AliasRef {
+                    self.pending_dist_sends.push(PendingDistSend::new(
+                        DistSendTarget::AliasRef {
                             alias: r.clone(),
                             priority,
                         },
-                        from: sender_dream_pid.clone(),
-                        msg: detach_remote_msg(msg),
-                        trace_token: sender_token,
-                    });
+                        sender_dream_pid.clone(),
+                        detach_remote_msg(msg),
+                        sender_token,
+                    ));
                     return Ok(None);
                 }
                 // Local aliases live in a node-global table shared by every
@@ -10875,6 +10917,41 @@ mod tests {
         ProcessTable::new(Arc::new(AtomTable::default()))
     }
 
+    /// The table-global distribution queue is not owned by any one process
+    /// heap. A queued sequential-trace label must therefore detach when the
+    /// send is parked, before the sender reaches its slot-boundary GC.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn pending_dist_send_trace_label_is_heap_independent() {
+        let mut source_heap = dreamvm_gc::ProcessHeap::new();
+        let _installed = unsafe { source_heap.install_arena() };
+        let label = Term::cons(Term::int(7), Term::nil());
+        assert!(label.first_arena_resident().is_some());
+
+        let domain = VmIdentityDomain::new();
+        let from = domain.mint_pid(1, 0).expect("valid local pid");
+        let remote = Pid::external(ErlPid::new(
+            "peer@host".parse().expect("valid peer atom"),
+            2,
+            0,
+            1,
+        ));
+        let send = PendingDistSend::new(
+            DistSendTarget::Pid(remote),
+            from,
+            dreamvm_term::OffHeapTerm::detach(&Term::int(9)),
+            Some(SeqTraceToken {
+                label,
+                ..SeqTraceToken::default()
+            }),
+        );
+        send.trace_token()
+            .expect("trace token retained")
+            .label
+            .debug_assert_off_heap("pending distribution send trace label");
+    }
+
     /// A contained panic that unwound while holding the node-global name or
     /// alias registry must not make either unusable for every later caller.
     ///
@@ -12289,8 +12366,7 @@ mod tests {
         let pending = t.take_pending_dist_sends();
         assert_eq!(pending.len(), 1);
         let token = pending[0]
-            .trace_token
-            .as_ref()
+            .trace_token()
             .expect("the sender's active token must ride the queued alias send");
         assert_eq!(token.label, Term::int(77), "label must survive");
         assert_eq!(
@@ -18064,12 +18140,12 @@ mod tests {
             DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
         );
 
-        t.pending_dist_sends.push(PendingDistSend {
-            target: DistSendTarget::Pid(remote.clone()),
-            from: local.clone(),
-            msg: off(Term::int(1)),
-            trace_token: None,
-        });
+        t.pending_dist_sends.push(PendingDistSend::new(
+            DistSendTarget::Pid(remote.clone()),
+            local.clone(),
+            off(Term::int(1)),
+            None,
+        ));
         t.pending_dist_monitors.push(PendingDistMonitor {
             watcher: local.clone(),
             target: DistMonitorTarget::Pid(remote.clone()),
@@ -18231,12 +18307,12 @@ mod tests {
         let domain = t.identity_domain().clone();
         let local = |id| domain.mint_pid(id, 0).expect("valid local pid");
         let remote = |id| Pid::external(ErlPid::new(Atom::known("n@h"), id, 0, 1));
-        t.pending_dist_sends.push(PendingDistSend {
-            target: DistSendTarget::Pid(remote(1)),
-            from: local(2),
-            msg: off(msg.clone()),
-            trace_token: None,
-        });
+        t.pending_dist_sends.push(PendingDistSend::new(
+            DistSendTarget::Pid(remote(1)),
+            local(2),
+            off(msg.clone()),
+            None,
+        ));
         t.pending_dist_exits.push(PendingDistExit {
             target_node: NodeName::parse("n@h").unwrap(),
             from: local(3),
