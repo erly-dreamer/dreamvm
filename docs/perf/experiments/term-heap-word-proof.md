@@ -1,225 +1,269 @@
 # Term heap word representation proof
 
-Status: safe feature-gated proof, no production representation change
+Status: authoritative feature-gated V0 encoding, no production path change
 
 ## Outcome
 
-The selected hybrid address direction has one viable exact 64-bit word
-partition. The packet preserves direct process addresses without reserving bit
-48, gives external owners practical slot and offset ranges, fits a flat object
-header through DREAM and OTP's 64-bit process-heap ceiling, and keeps
-forwarding and other heap-control states outside ordinary execution values.
+The selected hybrid address contract fits in one exact 64-bit word without an
+address ownership flag or exposed-provenance reconstruction. The migration
+feature now has one central encoding implementation in `dreamvm-term`, not a
+second representation tournament or an integration-test-local candidate.
 
-This result clears the bit-budget and safe address-round-trip part of V0. It
-does not authorize a production constructor change. Slot reuse depends on the
-separate root and edge authority proof establishing that no old execution word
-survives owner retirement. Native frames, re-entry, public borrows, and every
-runtime root must join that proof before integration.
+The packet fixes:
 
-The proof lives in the `dreamvm-term` integration test and compiles only with
-`term-heap-word-proof`. It defines private shadow types and does not alter
-`Term`, its constructors, its public API, GC, mailboxes, the interpreter, or
-native execution.
+- every primary execution tag;
+- the external owner-slot and word-offset partition;
+- flat header, forwarding, and allocator-control fields;
+- one exact transitional descriptor kind for every current owning family;
+- canonical malformed and reserved rejection; and
+- the 64-bit target boundary.
 
-## Execution word
+A test-only `dreamvm-gc` safe backend stores those identical words in stable
+`Box<[MigrationHeapWord]>` owners. It mints fresh branded process scopes,
+recovers direct pointers only from an owning allocation's provenance, models
+the reuse algorithm under caller-supplied complete root and manifest scan
+premises, validates external generations and epochs, and records exact
+structural-work counters.
 
-Every execution value is an eight-byte, eight-aligned word. The low three bits
-select one primary class.
+No current `Term` constructor, `Clone`, `Drop`, projection, collector, mailbox,
+interpreter, or native path uses this encoding yet. Default features and
+default target support are unchanged.
+
+## One central execution table
+
+Every execution word is eight bytes and eight-aligned. Its low three bits name
+one class.
 
 | Bits `[2:0]` | Class | Payload |
 | --- | --- | --- |
-| `000` | Direct process boxed object | Complete eight-aligned process address |
-| `001` | Direct process cons | Complete eight-aligned process address |
+| `000` | Direct process boxed object | Complete eight-aligned address |
+| `001` | Direct process cons | Complete eight-aligned address |
 | `010` | Small integer | Signed i61 in bits `[63:3]` |
-| `011` | Atom | Canonical 24-bit atom-registry index; upper payload bits must be zero |
-| `100` | External boxed object | Owner slot plus word offset |
-| `101` | External cons | Owner slot plus word offset |
-| `110` | Special | Exact `nil` or interpreter-private `non_value` code |
-| `111` | Heap control | Never a valid execution value |
+| `011` | Atom | Canonical 24-bit registry index; upper payload zero |
+| `100` | External boxed object | 28-bit owner slot and 33-bit word offset |
+| `101` | External cons | 28-bit owner slot and 33-bit word offset |
+| `110` | Special | Exact nil or interpreter-private non-value code |
+| `111` | Heap control | Never an execution value |
 
-The direct forms consume only the low alignment bits. Every other address bit,
-including bit 48 and higher bits, remains pointer payload. Zero is invalid.
-Encoding exposes allocation provenance, and the test recovers the pointer with
-Rust's exposed-provenance API while the allocation remains alive. It compares
-addresses and never dereferences the recovered pointer.
+Compile-time assertions pin the boxed, cons, small, atom, special, mask, i61,
+and external-slot constants against the current `Term` and external-manifest
+authorities. Unit tests encode current small integers, atoms, nil, and
+non-value through both implementations and require identical raw words.
 
-That safe round trip does not authenticate arbitrary numeric input. A forged
-nonzero aligned word is structurally representable. Production dereference
-still requires the held `RunLease` and `RegionSet` to establish that the
-address names a live object boundary in the process heap. The representation
-packet intentionally does not fabricate that authority.
+The selected design document carries exact versioned contract anchors. The
+term tests include that document and fail if the anchors disappear. The enum
+tables, encoders, decoders, and tests all consume the same central source
+constants.
 
-The immediate forms retain the current i61 and 24-bit atom contracts. All
-unknown special codes are malformed. `non_value` can be decoded by the
-interpreter boundary but the public-value decoder rejects it.
+## Direct address provenance
 
-## External owner word
+A direct word is an address candidate, not a pointer capability.
+`MigrationWord::direct` reads the numeric address with `ptr.addr()`. It does
+not expose allocation provenance. Structural decoding returns only the address
+and boxed-or-cons class.
 
-External words use this fixed partition:
+The safe proof backend owns a stable boxed word slice and its exact object-start
+map. Its higher-ranked callback creates a fresh invariant process-scope brand.
+Projection performs this sequence:
+
+1. validate the owner identity and full nonzero `u64` heap generation;
+2. check the candidate against the allocation's complete byte extent;
+3. require an exact recorded object start and matching boxed-or-cons class;
+4. derive a raw pointer from the live allocation base with `with_addr`; and
+5. return the corresponding safely indexed word reference.
+
+The test requires the derived pointer to equal the address of that exact slice
+element. There is no integer-to-pointer cast, exposed-address recovery,
+arbitrary-range provenance discovery, dereference before validation, or global
+object table. All address bits are payload, including bit 48 and every higher
+bit. Synthetic high-address words decode structurally but cannot project
+unless an owner actually contains that object start.
+
+The process scope itself cannot escape its callback. A raw copyable word can,
+because roots and object fields must hold words across execution. Reusing its
+address therefore requires a complete stopped root and mutable-interior scan.
+The proof API names that premise directly:
 
 ```text
-63                         31 30                         3 2       0
-+----------------------------+----------------------------+---------+
-| 33-bit owner word offset   | 28-bit nonzero owner slot | primary |
-+----------------------------+----------------------------+---------+
+begin_root_and_interior_scan
+  -> record every live direct word
+  -> complete_root_and_interior_scan
+  -> prove_quiescent
+  -> replace_quiescent
 ```
 
-The exact ranges are:
+A scan containing one edge cannot mint quiescence. A successful replacement
+increments the nonzero `u64` process generation, and an old ticket fails before
+the block is probed. Generation `u64::MAX` permanently disables replacement
+without changing the block.
 
-- owner slots `1..=268435455`;
-- word offsets `0..=8589934591`; and
-- owner capacity `8589934592` words, or 64 GiB at eight bytes per word.
+Calling `complete_root_and_interior_scan` is the proof harness's explicit
+assertion that its input was complete. The test backend does not yet obtain
+that fact from the runtime `RootInventory`. It proves that the reuse algorithm
+is sound under the supplied premise, not that production root discovery
+already supplies the premise or that this backend is production authority.
 
-Slot zero is permanently invalid, so zero-filled or malformed external words
-fail before table access. Boxed and cons references retain distinct primary
-tags, so list and object classification does not consume owner payload bits.
+The future root inventory must make scan completeness real. If an unreported
+word can survive address reuse, this direct design is not sound and production
+integration stops. The proof does not pretend the current handwritten root
+lists already discharge that premise.
 
-The range judgment uses repository and OTP facts rather than the tiny shadow
-workload:
+## External owner field
 
-- `erly-beam-format` parses IFF chunk lengths as big-endian `u32` values and
-  refuses an encoded chunk above the 4 GiB wire ceiling;
-- OTP `erl_term.h:322-323` caps a tuple at `(1 << 24) - 1` elements, so its
-  header and complete element array occupy 128 MiB of eight-byte words;
-- the selected fragment design is segmented, so one external graph can span
-  several owner slots rather than requiring one monolithic allocation; and
-- the current fragment tournament's `ProcessAttachmentMetadata` is 16 bytes
-  on the supported 64-bit target. Filling the slot space would therefore
-  require almost 4 GiB of attachment records before allocator or table
-  overhead.
+The external payload uses all 61 available bits:
 
-The 64 GiB value is a per-owner or per-segment limit, not a limit on all
-external data reachable by a process. If a later flat object family requires
-one contiguous external object beyond this bound, the partition must be
-reopened before that family migrates. It must not silently truncate or add an
-unclassified indirect form.
-
-### Epoch and reuse authority
-
-The word does not contain an owner generation. A table generation cannot be
-compared to a value that is absent from the word, so the contract instead uses
-epoch-scoped access and quiescent slot reuse:
-
-1. Every external resolution first compares a nonzero `u64` access-ticket
-   epoch with the attachment-table epoch.
-2. Owner retirement and replacement require proof that the slot has no live
-   root or interior edge.
-3. Replacement advances the epoch with checked arithmetic, invalidating every
-   older access ticket before the slot can resolve again.
-4. Epoch `u64::MAX` is terminal. Replacement fails without changing the owner
-   or wrapping to zero.
-
-The packet models those laws with explicit results from a future stopped-
-process root and interior scan, then tests stale tickets, live-slot rejection,
-reuse after quiescence, and terminal epoch exhaustion. Its modeled edge count
-is proof-harness accounting. It is not a proposed per-word counter, refcount,
-or owner-table operation on construction or projection. The epoch has
-`u64::MAX` usable nonzero states. This is an exact finite budget, not an
-unlimited-reuse claim.
-
-The model does not prove the production quiescence premise. The centralized
-root inventory, fragment manifests, suspended native state, call fragments,
-and borrow and re-entry types must make an unrecorded stale word impossible.
-If that authority proof fails, the 28-bit slot plus 33-bit offset selection is
-invalid and V0 must reopen the word partition for an in-word owner ticket.
-
-## Heap-control word
-
-Primary tag `111` belongs only to heap storage controlled by the allocator or
-collector. Bits `[5:3]` select a secondary class.
-
-| Bits `[5:3]` | Class | Payload |
+| Field | Bits | Exact range |
 | --- | --- | --- |
-| `000` | Object header | Eight-bit object kind and 50-bit payload-word count |
-| `001` | Forwarding | Checked to-space word offset |
-| `010` | Uninitialized | Payload must be zero |
-| `011` | Free | Payload must be zero |
-| `100..111` | Reserved | Always malformed |
+| Primary class | `[2:0]` | Boxed `100` or cons `101` |
+| Owner slot | `[30:3]` | `1..=268435455` |
+| Word offset | `[63:31]` | `0..=8589934591` |
 
-An object header uses bits `[13:6]` for the kind and bits `[63:14]` for the
-payload-word count. The selected kinds cover every current `Boxed` family plus
-the transitional `LegacyOwned` descriptor. Unknown kind zero and codes above
-the selected set are malformed.
+One owner segment can contain `2^33` words, or 64 GiB. That exceeds the
+big-endian `u32` IFF chunk ceiling and OTP's `(1 << 24) - 1` tuple-arity
+ceiling. At the slot maximum, even the existing 16-byte attachment metadata
+would consume almost 4 GiB before vector or allocator overhead. Segment-based
+fragment construction allows a larger graph to use several owners.
 
-The 50-bit count admits `(1 << 50) - 1` payload words. Including the header,
-one object can occupy exactly `1 << 50` words or `1 << 53` bytes. This equals
-the current 64-bit heap ceiling in `dreamvm-gc/src/heap.rs`, sourced from OTP
-`erts/emulator/beam/erl_gc.c:278-279`:
+The word deliberately carries no generation. Concrete payload generation,
+attachment-table generation, and the table's global replacement epoch remain
+full-width nonzero `u64` authority values outside the hot word. Resolution
+validates the owner-minted table identity, generation, and epoch before the
+slot, then checks offset plus object length with checked arithmetic.
+
+Slot replacement follows the analogous explicit proof path:
 
 ```text
-((Uint64)1 << 53) / sizeof(Eterm)
+begin_root_manifest_and_interior_scan
+  -> record every live external word
+  -> complete_root_manifest_and_interior_scan
+  -> prove_quiescent(slot)
+  -> replace_quiescent
 ```
 
-Forwarding stores a to-space word offset in bits `[63:6]`, but the decoder
-accepts only `0..(1 << 50) - 1`, matching the same heap ceiling. Bounds and
-byte-offset arithmetic are checked against the actual to-space before use.
-Header, forwarding, uninitialized, and free words are all rejected by the
-execution-word decoder. The separate Rust shadow types expose no conversion
-from heap control to execution value.
+One reported edge prevents replacement. Replacement increments the global
+epoch, making an earlier ticket stale before any slot probe. Epoch `u64::MAX`
+terminalizes reuse without releasing or changing the old owner. An old word
+paired with a new ticket would name the new occupant, so complete quiescence is
+load-bearing. As on the direct side, the completion call is a caller-supplied
+test premise rather than a mechanical `RootInventory` and manifest traversal.
+If the production authorities cannot prove that no old word survives, V0 must
+reopen the partition for an in-word generation instead of weakening stale-word
+rejection.
 
-## Narrower-pointer fallback
+## Heap words and transitional descriptors
 
-The candidate remains the same aligned `u64` on a 32-bit host. Direct addresses
-must have zero upper 32 bits. External references and headers keep identical
-bits, while the safe backend rejects an owner resolution or allocation whose
-byte end exceeds the narrower address space. The value therefore occupies two
-native 32-bit machine words without claiming 64-bit hot-path parity.
+Primary tag `111` is heap-private. Bits `[5:3]` select one class.
 
-Attachment validates the complete aligned owner extent with checked byte
-arithmetic before publishing a table entry. A later resolution still checks
-its requested subrange. Property and boundary tests exercise the simulated
-32-bit address ceiling, direct-address encoding, complete owner admission,
-external resolution, near-`u64` overflow, and oversized-header rejection. This
-checkout has only `x86_64-unknown-linux-gnu` installed, so an actual 32-bit
-standard library compile was not available for this packet. The feature has an
-explicit compile boundary accepting only Rust's 32-bit and 64-bit pointer
-targets.
+| Bits `[5:3]` | Class | Canonical payload |
+| --- | --- | --- |
+| `000` | Flat object header | Eight-bit kind and 50-bit payload-word count |
+| `001` | Forwarding | At most a 50-bit to-space word offset |
+| `010` | Uninitialized | Zero |
+| `011` | Free | Zero |
+| `100..111` | Reserved | Always rejected |
 
-Extent arithmetic widens the exclusive end to `u128`. The final aligned
-64-bit word at address `u64::MAX - 7` is therefore admitted and resolved, with
-its exclusive end exactly `1 << 64`; extending that owner by one more word is
-rejected as outside the 64-bit address space.
+A header stores its kind in bits `[13:6]` and payload length in bits
+`[63:14]`. The maximum payload is `(1 << 50) - 1` words. Including the header,
+the maximum object is `1 << 50` words or `1 << 53` bytes, matching the current
+64-bit process-heap ceiling. Checked object-end arithmetic rejects an object
+that would exceed its owner. Forwarding uses bits `[63:6]`, but canonical
+decoding rejects any value above the same 50-bit ceiling and then checks the
+actual to-space length.
 
-## Mechanical evidence
+Future flat object kinds occupy `0x01..=0x0f`: tuple, float, bignum, reference,
+magic-reference shell, fun, port, resource shell, pid, flat map, HAMT
+descriptor, binary shell, bit-binary shell, match context, and native record.
+The kind decoder exhaustively tests all 256 byte values. Zero and every unused
+code are malformed.
 
-Run the complete packet with:
+Transitional legacy descriptors occupy `0x80..=0x8f` in the exact current
+family order: cons, bignum, float, reference, magic reference, fun, port,
+resource, pid, tuple, flat map, HAMT, binary, bit binary, match context, and
+native record. Every descriptor is exactly two words:
 
-```console
-cargo test -p dreamvm-term --features term-heap-word-proof \
-  --test term_heap_word_proof
+```text
+[family-specific header with payload_words=1][opaque current owning Term word]
 ```
+
+Compile-time layout checks pin that opaque slot to the current eight-byte,
+eight-aligned `Term`. The packet does not construct, clone, drop, transmute, or
+project that owner. The family bridge owns those operations. Immediate values
+cannot receive a legacy descriptor, and any legacy header with a payload count
+other than one is malformed. The exact family code makes deletion monotonic:
+each migrated family removes one descriptor kind and its bridge arm.
+
+## Counter evidence
+
+The safe proof backend uses a local checked observer. It adds no global atomics
+and is absent outside feature tests. Every increment uses `checked_add`; an
+overflow returns a typed backend error before further work, so a saturated
+packet can never be interpreted as evidence. The representative successful
+paths record:
+
+| Operation | Structural decode | Direct block probe | Direct projection | External ticket check | External slot probe | External projection |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct boxed projection | 1 | 1 | 1 | 0 | 0 | 0 |
+| External boxed projection | 1 | 0 | 0 | 1 | 1 | 1 |
+
+The direct row mechanically pins the hot-path requirement: it performs no
+external ticket check, slot probe, attachment lookup, or owner-generation
+operation. Structural, header, and forwarding decode counters each count one
+attempt, whether it succeeds or rejects. A decode failure adds exactly one
+malformed rejection. A structurally valid word rejected for class, owner,
+range, object start, or bounds adds exactly one authority rejection instead. A
+stale generation or epoch adds exactly one stale rejection before any owner
+probe. Focused tests pin each denominator, including the overflow error.
+
+## Malformed and stale rejection
 
 The tests cover:
 
-- compile-time size and alignment assertions;
-- every primary tag and disjoint tag assignment;
-- small, atom, external, header, and forwarding property round trips;
-- direct pointer provenance and address round trips without dereference;
-- addresses using bit 48, higher address bits, and the highest aligned `u64`;
-- null, alignment, atom-ceiling, special-code, owner-slot, offset, object-kind,
-  control-class, reserved-payload, and address-width rejection;
-- checked object, external-range, and forwarding arithmetic;
-- public rejection of `non_value` and every heap-control form;
-- stale attachment epochs, live-edge retirement refusal, quiescent reuse, and
-  terminal epoch exhaustion; and
-- the same `u64` encoding under a modeled narrower-pointer backend.
+- null direct words, foreign blocks, interior addresses, and kind mismatch;
+- every primary tag and every object-kind byte;
+- canonical i61, atom, special, header, forwarding, uninitialized, and free
+  upper fields;
+- slot zero, missing slots, offset and object-end bounds, and overflow;
+- heap-control escape to execution and non-value escape to a public value;
+- stale process generation, table generation, table identity, and attachment
+  epoch;
+- live-edge refusal before direct-address or external-slot reuse;
+- generation and epoch exhaustion without wrap or mutation; and
+- total classification or rejection for arbitrary `u64` input.
 
-The packet contains no `unsafe` block. Focused Clippy runs with warnings denied.
+Property tests round-trip every generated i61, atom index, external slot and
+offset, selected object kind, and header size. They classify or reject every
+generated arbitrary raw word. The encoding implementation contains no unsafe
+block.
 
-## Remaining blockers
+## Supported targets
 
-The exact partition is conditional on facts owned by later V0 lanes:
+This migration encoding is an explicit 64-bit pointer contract. Compile-time
+assertions require `u64`, `usize`, pointers, `MigrationWord`, and
+`MigrationHeapWord` to be eight bytes, with word alignment of eight. The bits
+are not a serialized format, so host endianness does not affect classification.
 
-- the root and edge authority must prove quiescence before an owner slot is
-  retired or reused;
-- native frames, side exits, re-entry, public structural borrows, and detached
-  handles must not retain a raw word across an invalidated epoch;
-- `RegionSet` must validate a direct address as a live object boundary before
-  dereference;
-- each object kind still needs its exact payload layout and trace-slot map; and
-- a real safe `ProcessHeap` backend must exercise the 32-bit fallback on a
-  target with an installed standard library.
+Selecting `term-heap-kernel-migration` on a non-64-bit pointer target produces
+one feature-scoped compile diagnostic. The default build does not select the
+feature and does not change its current target set. DREAM will not maintain a
+second migration word for narrower targets without a new product and design
+decision.
 
-None of these missing facts changes the demonstrated bit arithmetic. Any one
-of them can still stop production integration. The first constructor must not
-move until all V0 authority blockers are closed.
+## Mechanical evidence
+
+Run the encoding and safe-backend packets with:
+
+```console
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --lib migration_word
+cargo test -p dreamvm-gc --features term-heap-kernel-migration \
+  --lib migration_word_proof
+cargo clippy -p dreamvm-term -p dreamvm-gc --all-targets \
+  --features term-heap-kernel-migration -- -D warnings
+just term-heap-kernel-matrix
+```
+
+The first production constructor remains blocked on the complete root
+inventory, concrete manifest and storage adapters, and a real `ProcessHeap`
+safe owner backend. Exact per-family payload and trace-slot layouts also remain
+family migration work. Those are authority and integration prerequisites, not
+open questions in the 64-bit bit allocation.

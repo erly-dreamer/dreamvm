@@ -101,6 +101,12 @@ mod heap;
 mod hook;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod migration_authority;
+#[cfg(all(
+    test,
+    feature = "term-heap-kernel-migration",
+    target_pointer_width = "64"
+))]
+mod migration_word_proof;
 mod node_accounting;
 #[cfg(feature = "test-observability")]
 mod observability;

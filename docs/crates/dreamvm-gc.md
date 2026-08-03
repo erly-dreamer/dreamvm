@@ -96,6 +96,23 @@ ordinary containers expose every rewritable child slot. Future manifest kinds
 are classification evidence only and add no eager table. See the
 [family-bridge packet](../perf/experiments/term-heap-family-bridge.md).
 
+The same migration feature compiles a test-only safe backend for the selected
+64-bit execution word. Stable boxed word slices stand in for future process
+and external owners. A higher-ranked process callback mints the only direct
+projection scope, validates heap identity, generation, extent, object start,
+and shape, then derives the candidate from the live allocation base with
+strict-provenance `with_addr`. External resolution requires an owner-minted
+table ticket and rejects a stale generation or replacement epoch before
+probing a slot. Its completion calls model caller-supplied complete root,
+manifest, and mutable-interior scan premises before reuse. They are not yet
+coupled to the runtime `RootInventory`, so the backend proves the conditional
+reuse algorithm and is not production authority. Generation or epoch
+exhaustion terminalizes reuse. Checked local counters prove a direct projection
+does one direct-owner probe and zero external-table probes; counter overflow is
+a typed failure rather than a saturated observation. This backend does not
+change `ProcessHeap`, the current collector, or any production term path. See
+the [word proof packet](../perf/experiments/term-heap-word-proof.md).
+
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
 
@@ -315,6 +332,8 @@ cargo test -p dreamvm-gc
 cargo test -p dreamvm-gc --doc
 cargo test -p dreamvm-gc --features unsafe-arena
 cargo test -p dreamvm-gc --features unsafe-arena --doc
+cargo test -p dreamvm-gc --features term-heap-kernel-migration \
+  --lib migration_word_proof
 ```
 
 Changes to pointer classification, forwarding, rewriting, or reclamation also

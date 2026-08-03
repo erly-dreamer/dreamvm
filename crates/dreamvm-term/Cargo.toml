@@ -15,13 +15,10 @@ test-observability = []
 # collector/root authority, and message-fragment ownership. These never change
 # production `Term`, mailboxes, or GC.
 term-address-tournament = []
-# Safe, test-only proof of the selected non-owning heap word's exact tag,
-# pointer, external-owner, header, and collector-control bit allocation. The
-# feature adds no production module or public API.
-term-heap-word-proof = []
 # Temporary V0 compile-time boundary for the selected non-owning term and heap
-# kernel. It adds authority and family-transition scaffolding only; constructors
-# remain on the legacy representation until the V1 vertical crosses them once.
+# kernel. On 64-bit targets it adds the authoritative future word plus authority
+# and family-transition scaffolding. Constructors remain on the legacy
+# representation until the V1 vertical crosses them once.
 term-heap-kernel-migration = []
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification

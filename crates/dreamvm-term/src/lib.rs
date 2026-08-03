@@ -64,7 +64,8 @@
 //! - `term-heap-kernel-migration` selects the temporary V0 authority boundary
 //!   for the non-owning kernel. It is mutually exclusive with the old arena
 //!   authority and every native entry that still consumes the owning `Term`
-//!   ABI.
+//!   ABI. On 64-bit targets it also exposes the authoritative future execution
+//!   word and heap-control encoding without changing any production term path.
 //!
 //! # BEAM term ordering
 //!
@@ -87,6 +88,14 @@ compile_error!(
 ))]
 compile_error!(
     "`term-heap-kernel-migration` cannot coexist with the legacy owning `Term` ABI required by generated-native entry"
+);
+
+#[cfg(all(
+    feature = "term-heap-kernel-migration",
+    not(target_pointer_width = "64")
+))]
+compile_error!(
+    "`term-heap-kernel-migration` requires a 64-bit pointer target for its one-word address contract"
 );
 
 // Copy destinations and the scheduler's thread-local process-arena context.
@@ -132,6 +141,8 @@ mod legacy_family_bridge;
 mod legacy_owning_term_abi;
 mod magic;
 pub mod match_context;
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+mod migration_word;
 #[allow(unsafe_code)]
 mod off_heap;
 pub mod portable_hash;
@@ -206,6 +217,15 @@ pub use legacy_family_bridge::{
 pub use legacy_owning_term_abi::LegacyOwningTermAbi;
 pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+pub use migration_word::{
+    MAX_MIGRATION_EXTERNAL_OFFSET_WORDS, MAX_MIGRATION_EXTERNAL_OWNER_SLOT,
+    MAX_MIGRATION_HEADER_PAYLOAD_WORDS, MigrationDecodedWord, MigrationDirectKind,
+    MigrationDirectReference, MigrationExternalKind, MigrationExternalReference,
+    MigrationHeapControl, MigrationHeapWord, MigrationObjectHeader, MigrationObjectKind,
+    MigrationPrimaryTag, MigrationWord, MigrationWordError,
+};
 pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};

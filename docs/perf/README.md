@@ -86,8 +86,11 @@ The representation-safe follow-up and retain decision are in
 [process GC immediate-root filtering](runs/process-gc-immediate-root-filter-2026-08-02.md).
 The safe, feature-gated
 [term heap word proof](experiments/term-heap-word-proof.md) fixes the exact
-candidate tag, external-owner, header, forwarding, and narrower-pointer bit
-contract without changing production `Term` or runtime paths.
+selected 64-bit tag, direct-address, external-owner, header, forwarding, and
+legacy-descriptor contract. Its safe backend proves owner-minted direct and
+external projection, strict provenance, complete quiescence before reuse, and
+zero external probes on the direct path without changing production `Term` or
+runtime paths.
 The follow-on
 [external manifest lease authority packet](experiments/external-manifest-lease-authority.md)
 provides the safe consuming term-layer lifetime nucleus and exact attachment

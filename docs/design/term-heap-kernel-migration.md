@@ -2,10 +2,10 @@
 
 ## Status and decision
 
-Status: selected migration contract. Build authority and the one-way legacy
-family bridge are mechanically proved. Production implementation remains
-gated by the representation, root-inventory, external-lease, and safe-backend
-proofs named in this document.
+Status: selected migration contract. Build authority, the exact future word,
+and the one-way legacy family bridge are mechanically proved. Production
+implementation remains gated by the root-inventory, concrete external-lease,
+and production safe-backend proofs named in this document.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
@@ -24,11 +24,12 @@ explicit tag-specific clone, drop, and trace bridge until each remaining family
 migrates. A new cons or tuple word is non-owning from its first implementation;
 it never participates in per-node reference counting or destruction.
 
-This selects a semantic and storage contract. It intentionally does not freeze
-the exact tag bit allocation, heap growth table, promotion age, remembered-set
-representation, fragment integration threshold, or allocator. Those choices
-are either prerequisites to prove immediately before implementation or policy
-parameters to measure in production-shaped code.
+This selects a semantic and storage contract. The V0 representation proof now
+freezes the exact tag, external-reference, object-header, legacy-descriptor,
+and forwarding fields. It intentionally does not freeze the heap growth table,
+promotion age, remembered-set representation, fragment integration threshold,
+or allocator. Those remain policy parameters to measure in production-shaped
+code.
 
 The selection adjudicates these packets against the current production paths:
 
@@ -159,7 +160,7 @@ continues in a call fragment.
 | Owning `Term` clone and drop | Reject | It spreads refcount, destructor, and graph ownership through the hottest value operation. |
 | Direct process addresses | Select | They are the projection leader and avoid a lookup on ordinary list and tuple access. They remain valid only under an exclusive run and root scope. |
 | Full relative addressing | Retain as safe diagnostic control | It is relocation-safe and useful for validation, but the fixed-fold packet measured it at about 2.34 times the tagged-pointer arm. It must not become a second production representation. |
-| Hybrid process and external addressing | Select | The packet measured it at about 1.27 times the tagged-pointer arm while preserving relocation and retirement for literals and fragments. Exact bits remain to prove. |
+| Hybrid process and external addressing | Select | The packet measured it at about 1.27 times the tagged-pointer arm while preserving relocation and retirement for literals and fragments. V0 now fixes the exact 28-bit slot and 33-bit word-offset fields. |
 | Address-bit ownership flags | Reject | Bit 48 is an allocator and architecture assumption, not durable provenance. |
 | Per-object `Rc` or `Arc` boxes | Reject for heap objects | They add allocation, owner traffic, a 48-byte enum floor, and collector ledgers. External byte and resource payloads may still use appropriate shared owners. |
 | Flat headered word objects | Select | They give the collector one layout, let generated code project fields directly, and align allocation cost with words rather than Rust enum size. |
@@ -192,22 +193,53 @@ encodes one of these semantic classes:
 - a reserved forwarding or internal non-value state that cannot escape the
   collector or interpreter boundary that owns it.
 
-The exact partition of primary tags, header subtypes, owner slots, offsets, and
-forwarding state is not selected by prose. A representation proof must show
-that all required classes fit on every supported 64-bit target without using a
-non-canonical address bit or weakening Rust pointer provenance. If the proof
-cannot provide adequate owner-slot and offset ranges while preserving direct
-process projection, implementation stops before changing `Term`.
+The exact partition is now one feature-gated authority in `dreamvm-term`:
 
-The performance selection applies to 64-bit pointer targets. The repository
-contains some 32-bit target branches but does not presently release-qualify a
-32-bit VM. A narrower-pointer build should retain the same `u64` encoding and
-public API, using the safe `ProcessHeap` backend as its portability reference.
-On such a host the value occupies two native machine words and carries no claim
-of 64-bit hot-path parity. The representation proof must at least compile and
-exercise that fallback. If strict provenance or dependencies prevent it, DREAM
-must declare a 64-bit runtime support boundary before integration rather than
-quietly introducing a second narrow-target term representation.
+| Bits `[2:0]` | Execution class | Payload |
+| --- | --- | --- |
+| `000` | Direct process boxed object | Complete eight-aligned address |
+| `001` | Direct process cons | Complete eight-aligned address |
+| `010` | Small integer | Signed i61 |
+| `011` | Atom | Canonical 24-bit registry index, upper payload zero |
+| `100` | External boxed object | 28-bit owner slot plus 33-bit word offset |
+| `101` | External cons | 28-bit owner slot plus 33-bit word offset |
+| `110` | Special | Exact nil or interpreter-private non-value code |
+| `111` | Heap control | Never an execution value |
+
+```text
+migration-word-primary-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control
+migration-word-external-v1: owner-slot=28,word-offset=33,generation=scope-u64
+migration-word-header-v1: control=3,kind=8,payload-words=50
+migration-word-kinds-v1: future=01:tuple,02:float,03:big-int,04:ref,05:magic-ref,06:fun,07:port,08:resource,09:pid,0a:flat-map,0b:hamt-map,0c:binary,0d:bit-binary,0e:match-context,0f:native-record; legacy=80:cons,81:big-int,82:float,83:ref,84:magic-ref,85:fun,86:port,87:resource,88:pid,89:tuple,8a:flat-map,8b:hamt-map,8c:binary,8d:bit-binary,8e:match-context,8f:native-record
+```
+
+Heap-control bits `[5:3]` select header, forwarding, uninitialized, or free.
+Headers use bits `[13:6]` for the exact kind and `[63:14]` for a 50-bit
+payload-word count. The maximum object including its header is `2^50` words,
+which is the existing `2^53`-byte 64-bit heap ceiling. Forwarding offsets are
+also restricted to 50 bits and then checked against actual to-space.
+Transitional descriptor kinds `0x80..=0x8f` each contain exactly one opaque
+current owning `Term` word after their header. There is no generic legacy kind
+that can hide which family still owes clone, drop, trace, or manifest work.
+
+Direct encoding records the pointer address with Rust's strict-provenance
+`addr` operation. It does not expose allocation provenance. An owner-minted,
+lifetime-branded process scope first validates the address against an exact
+object start in a live block and then derives the pointer from that block's
+base with `with_addr`. Structural word decoding alone can never dereference.
+All address bits, including bit 48 and every higher bit, remain payload.
+
+The external field admits slots `1..=268435455` and offsets
+`0..=8589934591`, or 64 GiB per owner segment. Concrete owner generation,
+attachment-table generation, and replacement epoch are full-width nonzero
+`u64` authority values outside the hot word. They never wrap. A stale ticket
+fails before slot access. Slot reuse is sound only after a complete stopped
+root, manifest, and interior-edge scan proves no old word survives.
+
+The selected migration feature is explicitly a 64-bit pointer contract.
+Selecting it on another pointer width fails with one feature-scoped diagnostic.
+The current default representation and default target support are unchanged;
+DREAM does not grow a second migration encoding for a narrower host.
 
 `VmTermContext` and `RegionSet` remain distinct:
 
@@ -221,11 +253,12 @@ quietly introducing a second narrow-target term representation.
 - A public root scope grants only call-bounded semantic projection and
   construction, never direct access to a raw word or owner table.
 
-Ordinary process projection tests the low tag and dereferences its local
-address. It does not discover provenance from arbitrary address ranges and
-does not consult a VM-global object table. An external reference resolves only
-after its tag selects the external path. The owner slot is validated against
-the process's attachment generation before the offset is used.
+Ordinary process projection tests the low tag, validates the candidate against
+the owner scope, and derives its local pointer from the selected live block. It
+does not discover provenance from arbitrary address ranges and does not consult
+a VM-global object table. An external reference resolves only after its tag
+selects the external path. The owner slot is validated against the process's
+attachment generation and epoch before the offset is used.
 
 ### Temporary tag-specific ownership bridge
 
@@ -237,18 +270,19 @@ dispatch has explicit tag classes:
   no-op;
 - migrated fragment and literal references are non-owning words whose
   `RegionSet` attachment owns the lifetime;
-- a `LegacyOwned` boxed tag invokes the existing owner clone and drop contract;
-  and
-- tracing a `LegacyOwned` descriptor visits every mutable interior term slot
+- a family-specific `LegacyOwned` descriptor invokes the existing owner clone
+  and drop contract; and
+- tracing that descriptor visits every mutable interior term slot
   and rewrites any migrated process address it contains.
 
 Every field in a migrated cons or tuple can contain any BEAM term. An edge to
-an unmigrated boxed family is a tagged `LegacyOwned` descriptor that the object
-header scanner dispatches through the bridge. An edge from a fragment to that
-family is detached and recorded in the fragment manifest. An external binary,
-resource, magic, or literal edge is always a descriptor backed by the relevant
-process owner table or fragment manifest. There is no untagged pointer from a
-migrated object into a legacy allocation.
+an unmigrated family is a boxed descriptor whose exact header kind names that
+family and whose single opaque payload word owns the current `Term`. The object
+header scanner dispatches it through the bridge. An edge from a fragment to
+that family is detached and recorded in the fragment manifest. An external
+binary, resource, magic, or literal edge is always a descriptor backed by the
+relevant process owner table or fragment manifest. There is no untagged pointer
+from a migrated object into a legacy allocation.
 
 The reverse direction is equally important. A legacy process-local container
 that can contain terms must expose every interior slot to the bridge so a moved
@@ -527,6 +561,15 @@ Before changing a constructor:
 The proof is checked by compile-time layout assertions, property tests for
 encode and decode, invalid-word rejection tests, and compile-fail authority
 tests. Failure of the bit budget or provenance proof stops implementation.
+
+The exact word and header portion is now implemented by the
+[term heap word proof](../perf/experiments/term-heap-word-proof.md). Its safe
+boxed-block backend stores the identical word, derives direct pointers only
+from live owner provenance, rejects stale scopes and attachment tickets, and
+shows by counters that direct projection performs no external-owner probe. It
+proves reuse under explicit caller-supplied complete-scan premises; it is not
+yet coupled to `RootInventory` and is not production authority. It does not
+change a current `Term` constructor or runtime path.
 
 The one-way family boundary is now implemented by the feature-gated
 [legacy family bridge](../perf/experiments/term-heap-family-bridge.md). It
@@ -858,12 +901,10 @@ work.
 
 ### Facts that block the first constructor change
 
-- An architecture-portable 64-bit tag, header, forwarding, owner-slot, and
-  offset encoding has not yet been written and mechanically checked.
 - One exact root inventory has not yet replaced the normal and hibernate
   handwritten lists, including executable lifecycle exclusions.
-- Binary, resource, magic, and literal manifest leases do not yet have one
-  consuming exactly-once transfer API.
+- Concrete binary, resource, magic, and literal adapters have not yet joined
+  the consuming manifest nucleus and storage owner.
 - The safe new-word owner backend still has to replace its snapshot control,
   but the temporary build authority now makes it impossible to activate with
   `unsafe-arena`. Its zero-sized `ProcessHeap` witness preserves the current
@@ -875,6 +916,17 @@ smallest alternative that can satisfy it.
 
 ### V0 facts now proved
 
+- One authoritative feature-gated 64-bit word now fixes every primary tag,
+  external slot and offset field, flat header kind, transitional legacy kind,
+  and heap-control state. Direct projection derives provenance from an
+  owner-minted block scope, all narrower payloads require canonical upper
+  zeros, and arbitrary words are classified or rejected without panic. The
+  safe proof backend rejects stale generation and epoch tickets, makes the
+  caller-supplied complete-scan premise explicit before reuse, and records zero
+  external probes for direct projection. It is not yet mechanically coupled to
+  `RootInventory` and therefore is not production authority. The focused
+  evidence lives in the
+  [term heap word packet](../perf/experiments/term-heap-word-proof.md).
 - The one-way compile-time family boundary and bidirectional ownership and
   trace bridge enforce the transition rule for every current physical family.
   Process HAMTs fail admission until detached, all ordinary container slots
