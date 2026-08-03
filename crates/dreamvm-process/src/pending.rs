@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct PendingMessageTracker(Arc<AtomicUsize>);
 
 impl PendingMessageTracker {
+    /// Compile-time ownership contract for native-bridge accounting.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self(count) = self;
+        let _: &Arc<AtomicUsize> = count;
+    }
+
     /// Create an empty tracker for one process generation.
     pub fn new() -> Self {
         Self::default()

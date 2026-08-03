@@ -624,6 +624,31 @@ pub enum IntrospectItems {
     OwnerLayer6(OffHeapTerm),
 }
 
+impl IntrospectItems {
+    /// Compile-time ownership contract for parked introspection payloads.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        match self {
+            Self::CurrentStacktrace
+            | Self::Dictionary
+            | Self::StackSize
+            | Self::CatchLevel
+            | Self::Label
+            | Self::Backtrace
+            | Self::CurrentFunction
+            | Self::CurrentLocation
+            | Self::GcInfo => {}
+            Self::DictionaryKey(key) | Self::CheckProcessCode(key) | Self::OwnerLayer6(key) => {
+                let _: &OffHeapTerm = key;
+            }
+            Self::KeyList(items) => {
+                let _: &Vec<KeyListItem> = items;
+            }
+        }
+        let _: fn(&KeyListItem) = KeyListItem::assert_detached_root_contract;
+    }
+}
+
 /// One element of an [`IntrospectItems::KeyList`], in request order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyListItem {
@@ -644,6 +669,22 @@ pub enum KeyListItem {
     /// sibling target's record), so unlike `Resolved` the value is filled at
     /// the owner.
     OwnerResolve(OffHeapTerm),
+}
+
+impl KeyListItem {
+    /// Compile-time ownership contract for one introspection list item.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Snapshot(item) => {
+                let _: &IntrospectItems = item;
+            }
+            Self::Resolved(value) | Self::OwnerResolve(value) => {
+                let _: &OffHeapTerm = value;
+            }
+        }
+        let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
+    }
 }
 
 /// A pollable reply cell for scheduler-owned process introspection.
@@ -673,6 +714,13 @@ pub struct IntrospectReply {
 }
 
 impl IntrospectReply {
+    /// Compile-time ownership contract for the detached reply cell.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        let Self { cell } = self;
+        let _: &Arc<Mutex<Option<OffHeapTerm>>> = cell;
+    }
+
     /// Create an empty reply cell. The requester holds one clone (its trap
     /// future polls it); the parked request on the target holds the other (the
     /// serve point fills it).

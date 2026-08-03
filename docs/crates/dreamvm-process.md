@@ -220,6 +220,15 @@ and message roots needed by garbage collection. Sequence-trace intent travels
 with each message entry; there is no parallel token queue whose indices can
 drift from the messages it describes.
 
+`Inbox::visit_roots_mut` is the only mutable GC-root seam for inbox storage. It
+exhaustively destructures the inbox and every entry, visits the message and
+token-label slots of on-heap entries, and returns a sealed fragment authority.
+Off-heap entries and signals are classified in that same traversal. The outer
+`Process::split_gc_roots` similarly exhausts `Process`, `ProcessFlags`, the
+active sequential-trace token, and `ProcessRareState` before exposing the heap,
+inbox, and rare root-bearing fields to the scheduler. These are compile-time
+owner-shape tripwires rather than runtime queue scans.
+
 Terms crossing a process-ownership or scheduler boundary must be detached from
 the sender's movable heap. `OffHeapTerm`, `StagedEntry`, and the staged
 sequence-token forms carry that ownership transition. Do not place a term that

@@ -7,7 +7,7 @@
 //!
 //! Direct kill signals have higher priority in OTP, so they use a small
 //! separate queue that is drained first. Message terms stored in the receiving
-//! process heap are exposed through [`Inbox::roots_mut`] for copying GC.
+//! process heap are exposed through [`Inbox::visit_roots_mut`] for copying GC.
 //! Signal-carried terms and messages delivered with
 //! `message_queue_data = off_heap` own heap-independent storage and are not
 //! part of that root set.
@@ -104,7 +104,7 @@ pub enum InboxEntry {
         /// `Process::copy_message_home`
         /// copied it into a heap-independent off-heap fragment
         /// (`Arena::off_heap` `Box`/`Arc`-RAII cells) rather than the receiver's
-        /// young `Region`. [`Inbox::roots_mut`] skips these entries so the
+        /// young `Region`. [`Inbox::visit_roots_mut`] skips these entries so the
         /// receiver's copying GC never scans them -- the OTP off-heap
         /// message-queue benefit (`erl_message.c`: off-heap fragments are not in
         /// `setup_rootset`, so a high-mailbox process pays no GC-scan cost for
@@ -120,6 +120,32 @@ pub enum InboxEntry {
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
+}
+
+/// Heap-bearing slots exposed by one on-heap inbox message.
+///
+/// The residency bit applies to the whole message entry. An off-heap message
+/// owns both its payload and any sequential-trace label in its fragment, so
+/// neither slot participates in process collection. Keeping the two kinds in
+/// one visitor prevents the label from becoming a second mailbox root list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum InboxRootKind {
+    /// The queued BEAM message.
+    Message,
+    /// The arbitrary label carried by a live sequential-trace token.
+    SeqTraceLabel,
+}
+
+/// Proof that one inbox traversal classified every attached-fragment slot.
+///
+/// Only [`Inbox::visit_roots_mut`] can mint this token. The visitor exhaustively
+/// distinguishes on-heap message roots from off-heap message fragments and
+/// detached signals before returning it, so the scheduler cannot claim the
+/// attached-fragment category is empty without consulting the owning inbox.
+#[doc(hidden)]
+pub struct InboxFragmentRootAuthority {
+    _private: (),
 }
 
 /// One element of the thread-safe outer staging buffer ([`InboxProducer`]).
@@ -155,6 +181,27 @@ pub enum StagedEntry {
     Signal(Box<StagedSignal>),
 }
 
+impl StagedEntry {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Message {
+                term,
+                token,
+                priority,
+            } => {
+                let _: &dreamvm_term::OffHeapTerm = term;
+                let _: &StagedMsgToken = token;
+                let _: &bool = priority;
+            }
+            Self::Signal(signal) => {
+                let _: *const Box<StagedSignal> = signal;
+            }
+        }
+        let _: fn(&StagedMsgToken) = StagedMsgToken::assert_detached_root_contract;
+        let _: fn(&StagedSignal) = StagedSignal::assert_detached_root_contract;
+    }
+}
+
 #[derive(Debug)]
 struct StagedSeqTraceToken {
     label: dreamvm_term::OffHeapTerm,
@@ -170,6 +217,31 @@ struct StagedSeqTraceToken {
 }
 
 impl StagedSeqTraceToken {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            label,
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        } = self;
+        let _: &dreamvm_term::OffHeapTerm = label;
+        let _: &i64 = serial_prev;
+        let _: &i64 = serial_curr;
+        let _: &bool = send;
+        let _: &bool = recv;
+        let _: &bool = print;
+        let _: &bool = timestamp;
+        let _: &bool = monotonic_timestamp;
+        let _: &bool = strict_monotonic_timestamp;
+        let _: &Option<dreamvm_term::Pid> = sender;
+    }
+
     fn detach(token: SeqTraceToken) -> Self {
         Self {
             label: dreamvm_term::OffHeapTerm::detach(&token.label),
@@ -212,7 +284,25 @@ enum StagedMsgTokenKind {
     Token(Box<StagedSeqTraceToken>),
 }
 
+impl StagedMsgTokenKind {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Undefined | Self::Nil => {}
+            Self::Token(token) => {
+                let _: *const Box<StagedSeqTraceToken> = token;
+            }
+        }
+        let _: fn(&StagedSeqTraceToken) = StagedSeqTraceToken::assert_detached_root_contract;
+    }
+}
+
 impl StagedMsgToken {
+    fn assert_detached_root_contract(&self) {
+        let Self(kind) = self;
+        let _: &StagedMsgTokenKind = kind;
+        let _: fn(&StagedMsgTokenKind) = StagedMsgTokenKind::assert_detached_root_contract;
+    }
+
     fn detach(token: MsgToken) -> Self {
         Self(match token {
             MsgToken::Undefined => StagedMsgTokenKind::Undefined,
@@ -241,6 +331,15 @@ enum StagedExitReason {
 }
 
 impl StagedExitReason {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Normal | Self::Kill => {}
+            Self::Abnormal(reason) => {
+                let _: &dreamvm_term::OffHeapTerm = reason;
+            }
+        }
+    }
+
     fn detach(reason: ExitReason) -> Self {
         match reason {
             ExitReason::Normal => Self::Normal,
@@ -270,6 +369,20 @@ impl StagedExitReason {
 enum StagedSystemTaskKind {
     GarbageCollect { mode: crate::GcRequest },
     CheckProcessCode { module: dreamvm_term::AtomIndex },
+}
+
+impl StagedSystemTaskKind {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::GarbageCollect { mode } => {
+                let _: &crate::GcRequest = mode;
+            }
+            Self::CheckProcessCode { module } => {
+                let _: &dreamvm_term::AtomIndex = module;
+            }
+        }
+        let _: fn(&crate::GcRequest) = crate::GcRequest::assert_gc_field_contract;
+    }
 }
 
 /// A signal whose term payloads use detached transfer representations.
@@ -332,7 +445,93 @@ enum StagedSignalKind {
     },
 }
 
+impl StagedSignalKind {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace_token,
+                priority,
+            } => {
+                let _: &dreamvm_term::Pid = from;
+                let _: &StagedExitReason = reason;
+                let _: &bool = link_exit;
+                let _: &bool = normal_kills;
+                let _: &Option<StagedSeqTraceToken> = trace_token;
+                let _: &bool = priority;
+            }
+            Self::PortExit { from, reason } => {
+                let _: &dreamvm_term::Port = from;
+                let _: &StagedExitReason = reason;
+            }
+            Self::Down {
+                ref_id,
+                object,
+                reason,
+            } => {
+                let _: &Ref = ref_id;
+                let _: &MonitorObject = object;
+                let _: &dreamvm_term::OffHeapTerm = reason;
+            }
+            Self::Monitor { ref_id, by } => {
+                let _: &Ref = ref_id;
+                let _: &dreamvm_term::Pid = by;
+            }
+            Self::Demonitor { ref_id } => {
+                let _: &Ref = ref_id;
+            }
+            Self::Link { from } => {
+                let _: &dreamvm_term::Pid = from;
+            }
+            Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
+                let _: &dreamvm_term::Pid = from;
+                let _: &u64 = id;
+            }
+            Self::SetGroupLeader { new_leader } => {
+                let _: &dreamvm_term::Pid = new_leader;
+            }
+            Self::SystemTask {
+                request_id,
+                requester,
+                kind,
+            } => {
+                let _: &dreamvm_term::OffHeapTerm = request_id;
+                let _: &dreamvm_term::Pid = requester;
+                let _: &StagedSystemTaskKind = kind;
+            }
+            Self::AliasMsg {
+                alias,
+                msg,
+                token,
+                priority,
+            } => {
+                let _: &dreamvm_term::Ref = alias;
+                let _: &dreamvm_term::OffHeapTerm = msg;
+                let _: &StagedMsgToken = token;
+                let _: &bool = priority;
+            }
+            Self::DeferredMessage { id } => {
+                let _: &u64 = id;
+            }
+        }
+        let _: fn(&StagedExitReason) = StagedExitReason::assert_detached_root_contract;
+        let _: fn(&StagedSeqTraceToken) = StagedSeqTraceToken::assert_detached_root_contract;
+        let _: fn(&MonitorObject) = MonitorObject::assert_gc_field_contract;
+        let _: fn(&StagedSystemTaskKind) = StagedSystemTaskKind::assert_detached_root_contract;
+        let _: fn(&StagedMsgToken) = StagedMsgToken::assert_detached_root_contract;
+    }
+}
+
 impl StagedSignal {
+    fn assert_detached_root_contract(&self) {
+        let Self(kind) = self;
+        let _: &StagedSignalKind = kind;
+        let _: fn(&StagedSignalKind) = StagedSignalKind::assert_detached_root_contract;
+    }
+
     fn detach(signal: Signal) -> Self {
         Self(match signal {
             Signal::Exit {
@@ -578,6 +777,27 @@ pub struct InboxProducer {
 }
 
 impl InboxProducer {
+    /// Compile-time ownership contract for the cross-scheduler staging owner.
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            staged,
+            staged_len,
+            staged_messages,
+            staged_signals,
+            closed,
+            nif_send_reservations,
+            nif_send_reservations_drained,
+        } = self;
+        let _: &Mutex<Vec<StagedEntry>> = staged;
+        let _: &AtomicUsize = staged_len;
+        let _: &AtomicUsize = staged_messages;
+        let _: &AtomicUsize = staged_signals;
+        let _: &AtomicBool = closed;
+        let _: &AtomicUsize = nif_send_reservations;
+        let _: &Condvar = nif_send_reservations_drained;
+        let _: fn(&StagedEntry) = StagedEntry::assert_detached_root_contract;
+    }
+
     /// A fresh, empty producer handle.
     fn new(closed: bool) -> Arc<Self> {
         Arc::new(Self {
@@ -1496,10 +1716,27 @@ impl Inbox {
         }
     }
 
-    /// Iterate the ON-HEAP message terms as in-place-rewritable `&mut Term` GC
-    /// root slots (signals and off-heap-fragment messages skipped). These are
-    /// the on-heap message-queue roots OTP's `setup_rootset` lists; the copying
-    /// collector rewrites each slot's relocated pointer in place.
+    /// Mutable iterator over the ON-HEAP message terms only.
+    ///
+    /// Signals carry detached terms, and off-heap messages own independent
+    /// fragments, so neither participates in process collection.
+    pub fn roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        self.entries.iter_mut().filter_map(|entry| match entry {
+            InboxEntry::Message {
+                term,
+                off_heap: false,
+                ..
+            } => Some(term),
+            InboxEntry::Message { off_heap: true, .. } | InboxEntry::Signal(_) => None,
+        })
+    }
+
+    /// Visit every ON-HEAP message entry's in-place-rewritable GC root slots.
+    ///
+    /// The visitor receives the message and, when present, its arbitrary
+    /// sequential-trace label. These are the on-heap message-queue roots OTP's
+    /// `setup_rootset` lists; the copying collector rewrites each slot's
+    /// relocated pointer in place.
     ///
     /// Two classes are deliberately absent:
     ///
@@ -1519,15 +1756,54 @@ impl Inbox {
     ///   runtime switch to `off_heap` stays a root and is relocated correctly.
     ///   Under the flip-OFF reference collector every marker is `false`, so this
     ///   yields the identical set to the pre-change rootset.
-    pub fn roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        self.entries.iter_mut().filter_map(|e| match e {
-            InboxEntry::Message {
-                term,
-                off_heap: false,
-                ..
-            } => Some(term),
-            InboxEntry::Message { off_heap: true, .. } | InboxEntry::Signal(_) => None,
-        })
+    pub fn visit_roots_mut<'a>(
+        &'a mut self,
+        mut visit: impl FnMut(InboxRootKind, &'a mut Term),
+    ) -> InboxFragmentRootAuthority {
+        let Self {
+            entries,
+            high_prio,
+            save_ptr,
+            prio_count,
+            message_count,
+            signal_count,
+            signal_floor,
+            removals,
+            producer,
+        } = self;
+        let _: &mut VecDeque<InboxEntry> = entries;
+        let _: &mut VecDeque<Signal> = high_prio;
+        let _: &mut usize = save_ptr;
+        let _: &mut usize = prio_count;
+        let _: &mut usize = message_count;
+        let _: &mut usize = signal_count;
+        let _: &mut usize = signal_floor;
+        let _: &mut u64 = removals;
+        let _: &mut OnceLock<Arc<InboxProducer>> = producer;
+        let _: fn(&Signal) = Signal::assert_detached_root_contract;
+        let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
+        let _: fn(&MsgToken) = MsgToken::assert_gc_field_contract;
+        for entry in entries {
+            match entry {
+                InboxEntry::Message {
+                    term,
+                    token,
+                    off_heap: false,
+                } => {
+                    visit(InboxRootKind::Message, term);
+                    if let MsgToken::Token(token) = token {
+                        visit(InboxRootKind::SeqTraceLabel, &mut token.label);
+                    }
+                }
+                InboxEntry::Message {
+                    term: _term,
+                    token: _token,
+                    off_heap: true,
+                } => {}
+                InboxEntry::Signal(_signal) => {}
+            }
+        }
+        InboxFragmentRootAuthority { _private: () }
     }
 
     /// Drain all message terms in arrival order, consuming the message portion

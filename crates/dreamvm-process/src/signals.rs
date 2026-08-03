@@ -88,6 +88,17 @@ pub enum ExitReason {
 }
 
 impl ExitReason {
+    /// Compile-time ownership contract for an exit reason retained in a
+    /// process inbox. The enclosing signal boundary detaches `Abnormal`.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Normal | Self::Kill => {}
+            Self::Abnormal(reason) => {
+                let _: &Term = reason;
+            }
+        }
+    }
+
     /// Returns `true` if this is a `Normal` exit.
     pub fn is_normal(&self) -> bool {
         matches!(self, ExitReason::Normal)

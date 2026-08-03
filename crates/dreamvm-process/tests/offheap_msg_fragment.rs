@@ -14,7 +14,8 @@
 //!   NOT the receiver's young `Region`, so the young generation does not grow.
 //!   An `on_heap` (default) message DOES land in the young region.
 //! - **Rootset exclusion.** The off-heap message is absent from
-//!   `Inbox::roots_mut`, the GC rootset the scheduler feeds to `gc_minor`, so
+//!   `Inbox::visit_roots_mut`, the GC traversal the scheduler feeds to
+//!   `gc_minor`, so
 //!   the copying collector never scans it. The `on_heap` message IS a root.
 //! - **Memory safety across the collector.** An off-heap message SURVIVES a
 //!   receiver minor GC value-preserved (it is owned by the inbox entry, not the
@@ -51,6 +52,12 @@ fn list3(a: i64, b: i64, c: i64) -> Term {
         Term::int(a),
         Term::cons(Term::int(b), Term::cons(Term::int(c), Term::nil())),
     )
+}
+
+fn inbox_root_count(process: &mut Process) -> usize {
+    let mut count = 0usize;
+    let _authority = process.inbox.visit_roots_mut(|_, _| count += 1);
+    count
 }
 
 /// `spawn_opt(_, [{message_queue_data, off_heap}])` sets the flag; the default
@@ -104,7 +111,7 @@ fn on_heap_message_is_a_gc_root() {
     let mut p = make_process(&domain, &pid_gen, SpawnOpts::default());
     p.push_msg_token(list3(1, 2, 3), MsgToken::Undefined);
     assert_eq!(
-        p.inbox.roots_mut().count(),
+        inbox_root_count(&mut p),
         1,
         "an on_heap message is a GC root"
     );
@@ -124,7 +131,7 @@ mod arena {
     /// context-in guard remains the sole owner of that dynamic scope.
     fn minor_gc(p: &mut Process) {
         let mut roots = dreamvm_gc::Rootset::with_capacity(4);
-        roots.extend(p.inbox.roots_mut());
+        let _authority = p.inbox.visit_roots_mut(|_, root| roots.push(root));
         p.heap.gc_minor_roots(&mut roots, None);
     }
 
@@ -153,7 +160,7 @@ mod arena {
             "an off_heap message must NOT grow the receiver's young region"
         );
         assert_eq!(
-            off.inbox.roots_mut().count(),
+            inbox_root_count(&mut off),
             0,
             "an off_heap message must be excluded from the GC rootset"
         );
@@ -174,7 +181,7 @@ mod arena {
             on.heap.young_len()
         );
         assert_eq!(
-            on.inbox.roots_mut().count(),
+            inbox_root_count(&mut on),
             1,
             "an on_heap message is a GC root"
         );
@@ -272,7 +279,7 @@ mod arena {
         p.push_msg_token(list3(4, 5, 6), MsgToken::Undefined);
 
         assert_eq!(
-            p.inbox.roots_mut().count(),
+            inbox_root_count(&mut p),
             1,
             "only the pre-switch on_heap message is a GC root; the post-switch \
              off_heap message is excluded"

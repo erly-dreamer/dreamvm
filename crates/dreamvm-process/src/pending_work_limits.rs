@@ -120,6 +120,16 @@ pub struct PendingWorkLimits {
 }
 
 impl PendingWorkLimits {
+    /// Compile-time ownership contract for process-local pending-work limits.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            pending_messages,
+            pending_signals,
+        } = self;
+        let _: &Option<PendingWorkLimit> = pending_messages;
+        let _: &Option<PendingWorkLimit> = pending_signals;
+    }
+
     /// Construct unbounded VM defaults or an unconstrained process policy.
     #[must_use]
     pub const fn new() -> Self {

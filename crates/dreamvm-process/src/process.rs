@@ -137,6 +137,25 @@ pub enum OutgoingMonitorTarget {
 }
 
 impl OutgoingMonitorTarget {
+    /// Compile-time ownership contract for monitor targets retained by a
+    /// process. These fields are identities, never process-heap terms.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Name {
+                name,
+                node,
+                resolved_local_pid,
+            } => {
+                let _: &AtomIndex = name;
+                let _: &AtomIndex = node;
+                let _: &Option<Pid> = resolved_local_pid;
+            }
+        }
+    }
+
     /// Exact process pid used for local relationship cleanup, when one exists.
     #[must_use]
     pub fn process_pid(&self) -> Option<&Pid> {
@@ -224,6 +243,19 @@ pub enum FiberCallTarget {
 }
 
 impl FiberCallTarget {
+    /// Compile-time ownership contract for a parked fiber's call target.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::RemoteName { name, node } => {
+                let _: &AtomIndex = name;
+                let _: &AtomIndex = node;
+            }
+        }
+    }
+
     /// The node that owns the target.
     pub fn node(&self) -> erly_symbols::Atom {
         match self {
@@ -391,6 +423,101 @@ pub enum FiberDeliver {
     CallUnroutable,
 }
 
+impl FiberDeliver {
+    /// Compile-time ownership contract for scheduler-resolved fiber results.
+    /// Arbitrary values are detached before entering this record.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::EffectDone
+            | Self::EffectUnroutable
+            | Self::EffectNoProcess
+            | Self::EffectRemoteUnsupported
+            | Self::EvalTimedOut
+            | Self::CallNoProc
+            | Self::CallUnroutable => {}
+            Self::Demonitored(active) => {
+                let _: &bool = active;
+            }
+            Self::TimerArmed(reference) => {
+                let _: &DreamRef = reference;
+            }
+            Self::TimerAccess(remaining) => {
+                let _: &Option<u64> = remaining;
+            }
+            Self::NodeSnapshot(nodes) => {
+                let _: &Vec<erly_symbols::NodeName> = nodes;
+            }
+            Self::EvalReturn(value) => {
+                let _: &dreamvm_term::OffHeapTerm = value;
+            }
+            Self::EvalRaised {
+                class,
+                reason,
+                stacktrace,
+            } => {
+                let _: &dreamvm_error::Class = class;
+                let _: &dreamvm_term::OffHeapTerm = reason;
+                let _: &dreamvm_term::OffHeapTerm = stacktrace;
+            }
+            Self::SelfPid(pid) => {
+                let _: &Pid = pid;
+            }
+        }
+    }
+}
+
+impl FiberPark {
+    /// Compile-time ownership contract for every parked-fiber variant.
+    /// Replies that may outlive a slot use `OffHeapTerm` explicitly.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Sleep { deadline_ms } => {
+                let _: &u64 = deadline_ms;
+            }
+            Self::RecvAny { deadline_ms } => {
+                let _: &Option<u64> = deadline_ms;
+            }
+            Self::RecvRefs => {}
+            Self::GenCall { reply_ref, server } => {
+                let _: &DreamRef = reply_ref;
+                let _: &FiberCallTarget = server;
+            }
+            Self::ResolverPending { runner } => {
+                let _: &Option<Pid> = runner;
+            }
+            Self::EvalPending {
+                runner,
+                deadline_ms,
+            } => {
+                let _: &Option<Pid> = runner;
+                let _: &u64 = deadline_ms;
+            }
+            Self::Deliver(delivery) => {
+                let _: &FiberDeliver = delivery;
+            }
+            Self::MultiCall {
+                servers,
+                pending,
+                replies,
+                server_down,
+                unroutable,
+                timed_out,
+                deadline_abs,
+            } => {
+                let _: &Vec<Pid> = servers;
+                let _: &Vec<(usize, DreamRef, Pid)> = pending;
+                let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = replies;
+                let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = server_down;
+                let _: &Vec<usize> = unroutable;
+                let _: &Vec<usize> = timed_out;
+                let _: &Option<u64> = deadline_abs;
+            }
+        }
+        let _: fn(&FiberCallTarget) = FiberCallTarget::assert_gc_field_contract;
+        let _: fn(&FiberDeliver) = FiberDeliver::assert_gc_field_contract;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TrapFuture -- the per-process async-BIF completion slot
 // ---------------------------------------------------------------------------
@@ -500,6 +627,27 @@ pub struct PendingIntrospect {
     pub reply: dreamvm_resources::cross_sched::IntrospectReply,
 }
 
+impl PendingIntrospect {
+    /// Compile-time ownership contract for a parked introspection request.
+    /// The reply cell's payload is detached by its owning transport type.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            requester,
+            req_ref,
+            items,
+            reply,
+        } = self;
+        let _: &Pid = requester;
+        let _: &DreamRef = req_ref;
+        let _: &dreamvm_resources::cross_sched::IntrospectItems = items;
+        let _: &dreamvm_resources::cross_sched::IntrospectReply = reply;
+        let _: fn(&dreamvm_resources::cross_sched::IntrospectItems) =
+            dreamvm_resources::cross_sched::IntrospectItems::assert_detached_root_contract;
+        let _: fn(&dreamvm_resources::cross_sched::IntrospectReply) =
+            dreamvm_resources::cross_sched::IntrospectReply::assert_detached_root_contract;
+    }
+}
+
 /// Strength requested for an explicit process collection.
 ///
 /// Multiple requests can arrive before the scheduler reaches the collection
@@ -514,6 +662,13 @@ pub enum GcRequest {
 }
 
 impl GcRequest {
+    /// Compile-time ownership contract for a pending collection request.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Minor | Self::Major => {}
+        }
+    }
+
     /// Merge two pending requests, preserving the stronger requirement.
     pub fn merge(self, other: Self) -> Self {
         if matches!(self, Self::Major) || matches!(other, Self::Major) {
@@ -534,6 +689,18 @@ pub struct PendingSystemGc {
     pub request_id: dreamvm_term::OffHeapTerm,
 }
 
+impl PendingSystemGc {
+    /// Compile-time ownership contract for deferred system-GC reply metadata.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            requester,
+            request_id,
+        } = self;
+        let _: &Pid = requester;
+        let _: &dreamvm_term::OffHeapTerm = request_id;
+    }
+}
+
 /// A system-task code check waiting for the target's live interpreter state.
 #[derive(Debug)]
 pub struct PendingSystemCodeCheck {
@@ -543,6 +710,20 @@ pub struct PendingSystemCodeCheck {
     pub request_id: dreamvm_term::OffHeapTerm,
     /// Module whose old generation is being checked.
     pub module: AtomIndex,
+}
+
+impl PendingSystemCodeCheck {
+    /// Compile-time ownership contract for deferred code-check metadata.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            requester,
+            request_id,
+            module,
+        } = self;
+        let _: &Pid = requester;
+        let _: &dreamvm_term::OffHeapTerm = request_id;
+        let _: &AtomIndex = module;
+    }
 }
 
 /// The in-flight fan-out state of a `soft_purge` / `purge` orchestration (ADR
@@ -602,6 +783,31 @@ pub struct PendingPurgeScan {
     pub completion: Option<PendingPurgeCompletion>,
 }
 
+impl PendingPurgeScan {
+    /// Compile-time ownership contract for a parked purge fan-out.
+    /// Reply cells carry only detached results.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            module,
+            is_hard,
+            return_shape,
+            had_old,
+            replies,
+            completion,
+        } = self;
+        let _: &AtomIndex = module;
+        let _: &bool = is_hard;
+        let _: &PurgeReturnShape = return_shape;
+        let _: &bool = had_old;
+        let _: &Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)> = replies;
+        let _: &Option<PendingPurgeCompletion> = completion;
+        let _: fn(&PurgeReturnShape) = PurgeReturnShape::assert_gc_field_contract;
+        let _: fn(&PendingPurgeCompletion) = PendingPurgeCompletion::assert_gc_field_contract;
+        let _: fn(&dreamvm_resources::cross_sched::IntrospectReply) =
+            dreamvm_resources::cross_sched::IntrospectReply::assert_detached_root_contract;
+    }
+}
+
 /// Internal hard-purge completion state retained by the trapped purger.
 ///
 /// OTP's `erts_code_purger` keeps at most ten monitored kills outstanding. DREAM
@@ -622,6 +828,22 @@ pub struct PendingPurgeCompletion {
     pub did_kill: bool,
 }
 
+impl PendingPurgeCompletion {
+    /// Compile-time ownership contract for hard-purge lifecycle state.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            waiting,
+            in_flight,
+            kill_self,
+            did_kill,
+        } = self;
+        let _: &VecDeque<Pid> = waiting;
+        let _: &Vec<Pid> = in_flight;
+        let _: &bool = kill_self;
+        let _: &bool = did_kill;
+    }
+}
+
 /// The result shape a purge orchestration must produce: a bare `boolean()` for
 /// the `code:*` entry points, or the `{WasOld, DidKill}` 2-tuple for
 /// `erts_code_purger:purge/1` (which `code_server::do_purge/1` calls directly
@@ -632,6 +854,15 @@ pub enum PurgeReturnShape {
     Boolean,
     /// `erts_code_purger:purge/1`: `{WasOld :: boolean(), DidKill :: boolean()}`.
     HardPurgeTuple,
+}
+
+impl PurgeReturnShape {
+    /// Compile-time ownership contract for purge result selection.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Boolean | Self::HardPurgeTuple => {}
+        }
+    }
 }
 
 /// A point-in-time snapshot of the layer-6 GC counters reported by
@@ -758,6 +989,26 @@ pub enum ProcessStatus {
     Exited,
 }
 
+impl ProcessStatus {
+    /// Compile-time ownership contract for process lifecycle status.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Created
+            | Self::Runnable
+            | Self::Running
+            | Self::Waiting
+            | Self::TrapWaiting
+            | Self::Hibernated
+            | Self::Suspended
+            | Self::Exited => {}
+            Self::Exiting(reason) => {
+                let _: &ExitStatusReason = reason;
+            }
+        }
+        let _: fn(&ExitStatusReason) = ExitStatusReason::assert_gc_field_contract;
+    }
+}
+
 /// The DREAM-honest lowercase atom name for a [`ProcessStatus`], used by the
 /// typed introspection twin ([`super::ProcessTable::process_summary`]). This is
 /// a DREAM-native surface (not the OTP-diffed `process_info(P, status)` BIF), so
@@ -786,6 +1037,14 @@ pub fn process_status_atom_name(status: &ProcessStatus) -> &'static str {
 pub struct ExitStatusReason {
     /// `true` if the reason is `normal`; `false` for any abnormal exit.
     pub is_normal: bool,
+}
+
+impl ExitStatusReason {
+    /// Compile-time ownership contract for a lifecycle exit marker.
+    fn assert_gc_field_contract(&self) {
+        let Self { is_normal } = self;
+        let _: &bool = is_normal;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1134,13 @@ pub enum NodeTypeOpt {
 }
 
 impl NodeTypeOpt {
+    /// Compile-time ownership contract for the scalar node filter.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::None | Self::Visible | Self::Hidden | Self::All => {}
+        }
+    }
+
     /// Whether this subscription's `node_type` filter admits an event for a
     /// node of the given visibility (`is_hidden`). Mirrors OTP's
     /// `send_nodes_mon_msgs` per-subscription type switch.
@@ -900,6 +1166,21 @@ impl NodeTypeOpt {
 }
 
 impl MonitorNodesOpts {
+    /// Compile-time ownership contract for a node-monitor subscription.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            info_map,
+            conn_id,
+            node_type,
+            reason,
+        } = self;
+        let _: &bool = info_map;
+        let _: &bool = conn_id;
+        let _: &NodeTypeOpt = node_type;
+        let _: &bool = reason;
+        let _: fn(&NodeTypeOpt) = NodeTypeOpt::assert_gc_field_contract;
+    }
+
     /// The bare `monitor_nodes(true)` / `monitor_nodes(true, [])` subscription:
     /// the whole opts bitmask is zero, so the message is the 2-tuple
     /// `{nodeup|nodedown, Node}` with no Info.
@@ -1365,6 +1646,36 @@ impl Default for SeqTraceToken {
 }
 
 impl SeqTraceToken {
+    /// Compile-time tripwire for the token's process-heap ownership.
+    ///
+    /// The label is the token's only arbitrary term. Every other field is
+    /// scalar or process identity. An added field must be classified here
+    /// before the active-token root authority can compile again.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            label,
+            serial_prev,
+            serial_curr,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic_timestamp,
+            strict_monotonic_timestamp,
+            sender,
+        } = self;
+        let _: &Term = label;
+        let _: &i64 = serial_prev;
+        let _: &i64 = serial_curr;
+        let _: &bool = send;
+        let _: &bool = recv;
+        let _: &bool = print;
+        let _: &bool = timestamp;
+        let _: &bool = monotonic_timestamp;
+        let _: &bool = strict_monotonic_timestamp;
+        let _: &Option<Pid> = sender;
+    }
+
     /// Detach this token's `label` term off-heap so the token survives
     /// independently of the process arena it was captured from.
     ///
@@ -1544,6 +1855,17 @@ pub enum MsgToken {
 }
 
 impl MsgToken {
+    /// Compile-time ownership contract for the three-state inbox token.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Undefined | Self::Nil => {}
+            Self::Token(token) => {
+                let _: *const Box<SeqTraceToken> = token;
+            }
+        }
+        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
+    }
+
     /// Classify a plain / system message's optional token. A tokenless such
     /// message carries `am_undefined` (PRESERVE) -- the receiver's active token
     /// is untouched. This is the mapping the historical two-state
@@ -1704,6 +2026,68 @@ impl Default for ProcessFlags {
 }
 
 impl ProcessFlags {
+    /// Compile-time tripwire for root-bearing process flags.
+    ///
+    /// `seq_trace_token.label` is the only arbitrary term retained here. The
+    /// exhaustive owner pattern prevents a future flag from bypassing the
+    /// scheduler root inventory.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            trap_exit,
+            min_heap_size,
+            priority,
+            async_dist,
+            sensitive,
+            monitor_nodes,
+            kernel_mask,
+            trace_flags,
+            tracer,
+            error_handler,
+            max_heap_size,
+            max_heap_size_kill,
+            max_heap_size_error_logger,
+            fullsweep_after,
+            min_bin_vheap_size,
+            message_queue_data_off_heap,
+            gc_request,
+            save_calls_depth,
+            system_process,
+            seq_trace_token,
+            msgq_mon_high,
+            msgq_mon_low,
+            migration_pinned,
+            is_fiber,
+        } = self;
+        let _: &bool = trap_exit;
+        let _: &usize = min_heap_size;
+        let _: &ProcessPriority = priority;
+        let _: &bool = async_dist;
+        let _: &bool = sensitive;
+        let _: &Vec<MonitorNodesOpts> = monitor_nodes;
+        let _: &KernelMask = kernel_mask;
+        let _: &u32 = trace_flags;
+        let _: &Option<Pid> = tracer;
+        let _: &Option<AtomIndex> = error_handler;
+        let _: &Option<usize> = max_heap_size;
+        let _: &bool = max_heap_size_kill;
+        let _: &bool = max_heap_size_error_logger;
+        let _: &Option<u32> = fullsweep_after;
+        let _: &usize = min_bin_vheap_size;
+        let _: &bool = message_queue_data_off_heap;
+        let _: &Option<GcRequest> = gc_request;
+        let _: &Option<usize> = save_calls_depth;
+        let _: &bool = system_process;
+        let _: &Option<SeqTraceToken> = seq_trace_token;
+        let _: &bool = msgq_mon_high;
+        let _: &bool = msgq_mon_low;
+        let _: &bool = migration_pinned;
+        let _: &bool = is_fiber;
+        let _: fn(&ProcessPriority) = ProcessPriority::assert_gc_field_contract;
+        let _: fn(&MonitorNodesOpts) = MonitorNodesOpts::assert_gc_field_contract;
+        let _: fn(&GcRequest) = GcRequest::assert_gc_field_contract;
+        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
+    }
+
     /// The trace flags in effect after honoring the `sensitive` process flag.
     ///
     /// OTP's `process_flag(sensitive, true)` collapses a tracee's summed trace
@@ -1781,6 +2165,15 @@ pub enum ProcessPriority {
     Normal,
     /// Low priority. OTP: `PRIORITY_LOW`.
     Low,
+}
+
+impl ProcessPriority {
+    /// Compile-time ownership contract for the scalar scheduler priority.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Max | Self::High | Self::Normal | Self::Low => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2375,6 +2768,28 @@ pub enum SpawnIntent {
 }
 
 impl SpawnIntent {
+    /// Compile-time ownership contract for a child entry intent.
+    /// Arguments and error payloads are detached at the parent-child boundary.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Mfa {
+                module,
+                function,
+                args,
+            } => {
+                let _: &AtomIndex = module;
+                let _: &AtomIndex = function;
+                let _: &Vec<dreamvm_term::OffHeapTerm> = args;
+            }
+            Self::BadArityFun { closure } => {
+                let _: &dreamvm_term::OffHeapTerm = closure;
+            }
+            Self::BadFunTuple { tuple } => {
+                let _: &dreamvm_term::OffHeapTerm = tuple;
+            }
+        }
+    }
+
     /// Build an [`SpawnIntent::Mfa`], DETACHING each argument into the
     /// heap-independent off-heap (`Box`-RAII) cons form.
     ///
@@ -2468,6 +2883,15 @@ pub enum AliasMonitorMode {
     ReplyDemonitor,
 }
 
+impl AliasMonitorMode {
+    /// Compile-time ownership contract for alias monitor state.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Demonitor | Self::ReplyDemonitor => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ProcessRareState -- the lazily-allocated cold cluster
 // ---------------------------------------------------------------------------
@@ -2534,6 +2958,15 @@ pub struct PortMonitorOut {
     pub name: Option<AtomIndex>,
 }
 
+impl PortMonitorOut {
+    /// Compile-time ownership contract for a process-owned port monitor.
+    fn assert_gc_field_contract(&self) {
+        let Self { port, name } = self;
+        let _: &DreamPort = port;
+        let _: &Option<AtomIndex> = name;
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum RefRegistryKey {
     Local(LocalRefKey),
@@ -2596,6 +3029,14 @@ pub struct RefRegistryMap<V> {
 }
 
 impl<V> RefRegistryMap<V> {
+    /// Compile-time ownership contract for the registry's own storage.
+    /// The caller remains responsible for linking the value type's contract.
+    fn assert_gc_storage_contract(&self) {
+        let Self { domain, entries } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &HashMap<RefRegistryKey, (DreamRef, V)> = entries;
+    }
+
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
@@ -2689,6 +3130,13 @@ pub struct RefRegistrySet {
 }
 
 impl RefRegistrySet {
+    /// Compile-time ownership contract for reference-only set storage.
+    fn assert_gc_field_contract(&self) {
+        let Self { domain, entries } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &HashMap<RefRegistryKey, DreamRef> = entries;
+    }
+
     fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
@@ -2764,6 +3212,14 @@ pub struct PidRegistryMap<V> {
 }
 
 impl<V> PidRegistryMap<V> {
+    /// Compile-time ownership contract for the registry's own storage.
+    /// The caller remains responsible for linking the value type's contract.
+    fn assert_gc_storage_contract(&self) {
+        let Self { domain, entries } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &HashMap<PidRegistryKey, (Pid, V)> = entries;
+    }
+
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
@@ -2828,6 +3284,13 @@ impl<V> PidRegistryMap<V> {
 pub struct PidRegistrySet(PidRegistryMap<()>);
 
 impl PidRegistrySet {
+    /// Compile-time ownership contract for pid-only set storage.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self(inner) = self;
+        let _: &PidRegistryMap<()> = inner;
+        let _: fn(&PidRegistryMap<()>) = PidRegistryMap::<()>::assert_gc_storage_contract;
+    }
+
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self(PidRegistryMap::new(domain))
     }
@@ -2906,6 +3369,14 @@ pub struct PortRegistryMap<V> {
 }
 
 impl<V> PortRegistryMap<V> {
+    /// Compile-time ownership contract for the registry's own storage.
+    /// The caller remains responsible for linking the value type's contract.
+    pub(crate) fn assert_gc_storage_contract(&self) {
+        let Self { domain, entries } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &HashMap<PortRegistryKey, (DreamPort, V)> = entries;
+    }
+
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
@@ -2945,6 +3416,13 @@ impl<V> PortRegistryMap<V> {
 pub struct PortRegistrySet(PortRegistryMap<()>);
 
 impl PortRegistrySet {
+    /// Compile-time ownership contract for port-only set storage.
+    fn assert_gc_field_contract(&self) {
+        let Self(inner) = self;
+        let _: &PortRegistryMap<()> = inner;
+        let _: fn(&PortRegistryMap<()>) = PortRegistryMap::<()>::assert_gc_storage_contract;
+    }
+
     fn new(domain: VmIdentityDomain) -> Self {
         Self(PortRegistryMap::new(domain))
     }
@@ -3172,6 +3650,115 @@ pub struct ProcessRareState {
 }
 
 impl ProcessRareState {
+    /// Compile-time tripwire for the cold process state's root classification.
+    ///
+    /// Root-bearing collections are named explicitly for the scheduler's
+    /// inventory. Every remaining field is identity-only or owns detached
+    /// storage. The exhaustive pattern makes a newly added field fail to
+    /// compile until its ownership is classified here.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            pending_work_limits,
+            native_pending_messages,
+            deferred_message_builders,
+            next_deferred_message_id,
+            links,
+            priority_links,
+            monitors_out,
+            priority_monitors_out,
+            alias_monitors_out,
+            port_monitors_out,
+            dist_spawn_reply_state,
+            monitors_in,
+            name_monitors_in,
+            links_unlinking,
+            suspenders,
+            suspending,
+            suspending_remote,
+            dist_busy_ports,
+            io_opts,
+            io_reply_waiters,
+            introspect_reply_waiters,
+            pending_purge_scan,
+            last_calls,
+            rand_state,
+            pending_pdict_writes,
+            pending_introspect,
+            pending_system_gc,
+            pending_system_code_checks,
+            fiber_park,
+            fiber_wake_timer,
+        } = self;
+
+        let _: &i64 = seq_trace_clock;
+        let _: &i64 = seq_trace_lastcnt;
+        let _: &Option<PendingWorkLimits> = pending_work_limits;
+        let _: &Option<PendingMessageTracker> = native_pending_messages;
+        let _: &HashMap<u64, Box<dyn DeferredMessageBuilder>> = deferred_message_builders;
+        let _: &u64 = next_deferred_message_id;
+        let _: &PidRegistrySet = links;
+        let _: &PidRegistrySet = priority_links;
+        let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
+        let _: &RefRegistrySet = priority_monitors_out;
+        let _: &RefRegistryMap<AliasMonitorMode> = alias_monitors_out;
+        let _: &RefRegistryMap<PortMonitorOut> = port_monitors_out;
+        let _: &RefRegistryMap<crate::table::DistSpawnReplyState> = dist_spawn_reply_state;
+        let _: &RefRegistryMap<Pid> = monitors_in;
+        let _: &RefRegistryMap<AtomIndex> = name_monitors_in;
+        let _: &PidRegistryMap<u64> = links_unlinking;
+        let _: &PidRegistryMap<u32> = suspenders;
+        let _: &PidRegistrySet = suspending;
+        let _: &PidRegistrySet = suspending_remote;
+        let _: &PortRegistrySet = dist_busy_ports;
+        let _: &HashMap<AtomIndex, Term> = io_opts;
+        let _: &RefRegistryMap<Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>> = io_reply_waiters;
+        let _: &RefRegistryMap<Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>> =
+            introspect_reply_waiters;
+        let _: &Option<PendingPurgeScan> = pending_purge_scan;
+        let _: &VecDeque<(AtomIndex, AtomIndex, u32)> = last_calls;
+        let _: &Option<Box<[u64]>> = rand_state;
+        let _: &Vec<(Term, Term)> = pending_pdict_writes;
+        let _: &Vec<PendingIntrospect> = pending_introspect;
+        let _: &Vec<PendingSystemGc> = pending_system_gc;
+        let _: &Vec<PendingSystemCodeCheck> = pending_system_code_checks;
+        let _: &Option<FiberPark> = fiber_park;
+        let _: &Option<DreamRef> = fiber_wake_timer;
+
+        let _: fn(&PendingWorkLimits) = PendingWorkLimits::assert_gc_field_contract;
+        let _: fn(&PendingMessageTracker) = PendingMessageTracker::assert_gc_field_contract;
+        let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<OutgoingMonitorTarget>) =
+            RefRegistryMap::<OutgoingMonitorTarget>::assert_gc_storage_contract;
+        let _: fn(&OutgoingMonitorTarget) = OutgoingMonitorTarget::assert_gc_field_contract;
+        let _: fn(&RefRegistrySet) = RefRegistrySet::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<AliasMonitorMode>) =
+            RefRegistryMap::<AliasMonitorMode>::assert_gc_storage_contract;
+        let _: fn(&AliasMonitorMode) = AliasMonitorMode::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<PortMonitorOut>) =
+            RefRegistryMap::<PortMonitorOut>::assert_gc_storage_contract;
+        let _: fn(&PortMonitorOut) = PortMonitorOut::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<crate::table::DistSpawnReplyState>) =
+            RefRegistryMap::<crate::table::DistSpawnReplyState>::assert_gc_storage_contract;
+        let _: fn(&crate::table::DistSpawnReplyState) =
+            crate::table::DistSpawnReplyState::assert_detached_root_contract;
+        let _: fn(&RefRegistryMap<Pid>) = RefRegistryMap::<Pid>::assert_gc_storage_contract;
+        let _: fn(&RefRegistryMap<AtomIndex>) =
+            RefRegistryMap::<AtomIndex>::assert_gc_storage_contract;
+        let _: fn(&PidRegistryMap<u64>) = PidRegistryMap::<u64>::assert_gc_storage_contract;
+        let _: fn(&PidRegistryMap<u32>) = PidRegistryMap::<u32>::assert_gc_storage_contract;
+        let _: fn(&PortRegistrySet) = PortRegistrySet::assert_gc_field_contract;
+        let _ = RefRegistryMap::<
+            Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+        >::assert_gc_storage_contract;
+        let _: fn(&PendingPurgeScan) = PendingPurgeScan::assert_gc_field_contract;
+        let _: fn(&PendingIntrospect) = PendingIntrospect::assert_gc_field_contract;
+        let _: fn(&PendingSystemGc) = PendingSystemGc::assert_gc_field_contract;
+        let _: fn(&PendingSystemCodeCheck) = PendingSystemCodeCheck::assert_gc_field_contract;
+        let _: fn(&FiberPark) = FiberPark::assert_gc_field_contract;
+    }
+
     fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             seq_trace_clock: 0,
@@ -3504,6 +4091,81 @@ pub struct Process {
     pub rare: Option<Box<ProcessRareState>>,
 }
 
+/// Process fields borrowed by the scheduler's single GC root inventory.
+#[doc(hidden)]
+pub struct ProcessGcRootParts<'roots> {
+    /// Process heap collected while the remaining fields are borrowed.
+    pub heap: &'roots mut ProcessHeap,
+    /// Arrival-ordered inbox whose on-heap entries are mutable roots.
+    pub inbox: &'roots mut Inbox,
+    /// Active sequential-trace token, when its label is process-owned.
+    pub active_seq_trace_token: &'roots mut Option<SeqTraceToken>,
+    /// Lazily materialized cold state containing rare root-bearing fields.
+    pub rare: &'roots mut Option<Box<ProcessRareState>>,
+    /// Owner view of opaque parked futures and native mailbox awaits.
+    pub opaque: OpaqueProcessRootAuthority<'roots>,
+    /// Proof for the record's detached and identity-only fields.
+    pub detached: DetachedProcessRootAuthority,
+}
+
+/// Owner-minted proof for process fields whose payloads are detached or
+/// identity-only at a collection boundary.
+///
+/// The token has no public constructor. [`Process::split_gc_roots`] mints it
+/// only after exhaustively classifying the process record and the cold-state
+/// record, so the scheduler cannot fabricate an empty process segment.
+#[doc(hidden)]
+pub struct DetachedProcessRootAuthority {
+    _private: (),
+}
+
+impl DetachedProcessRootAuthority {
+    /// Consume the owner-minted proof at the inventory boundary.
+    #[doc(hidden)]
+    pub fn acknowledge(self) {}
+}
+
+/// Named proof obligation for migrating opaque parked captures to non-owning
+/// execution words.
+///
+/// Current trap futures and mailbox-await records retain owning,
+/// heap-independent values. Rust cannot inspect an arbitrary future's capture
+/// graph, so this is intentionally not a claim that closures already provide
+/// a future precise-root map. Before `Term` becomes non-owning, producer APIs
+/// must require detached ownership, a selected call or fragment owner, or an
+/// explicit native statepoint root at construction time.
+#[doc(hidden)]
+pub struct OpaqueCaptureMigrationRequiresCompileProof {
+    _private: (),
+}
+
+/// Sealed owner view of the two opaque parked process fields.
+///
+/// Holding the actual field borrows ties the zero-root classification to the
+/// process owner. The named migration obligation above records why this
+/// current owning-term contract is not sufficient for a future raw-word
+/// representation.
+#[doc(hidden)]
+pub struct OpaqueProcessRootAuthority<'roots> {
+    pending_trap: &'roots mut Option<TrapFuture>,
+    mailbox_await: &'roots mut Option<Box<MailboxAwaitState>>,
+    _migration_proof: std::marker::PhantomData<fn() -> OpaqueCaptureMigrationRequiresCompileProof>,
+}
+
+impl OpaqueProcessRootAuthority<'_> {
+    /// Consume the owner view after classifying both current opaque slots.
+    #[doc(hidden)]
+    pub fn acknowledge_current_owning_contract(self) {
+        let Self {
+            pending_trap,
+            mailbox_await,
+            _migration_proof: _,
+        } = self;
+        let _ = pending_trap;
+        let _ = mailbox_await;
+    }
+}
+
 /// A per-process canary pin onto the OLD generation of a module.
 ///
 /// See [`Process::pinned_code_gen`]. Holding only the module atom is sufficient:
@@ -3517,7 +4179,82 @@ pub struct CodePin {
     pub module: dreamvm_term::AtomIndex,
 }
 
+impl CodePin {
+    /// Compile-time ownership contract for the old-code generation pin.
+    fn assert_gc_field_contract(&self) {
+        let Self { module } = self;
+        let _: &AtomIndex = module;
+    }
+}
+
 impl Process {
+    /// Split the process into its heap and the fields admitted to root
+    /// inventory construction.
+    ///
+    /// The exhaustive process pattern is the lifecycle-record tripwire. A new
+    /// field cannot silently bypass GC classification: this method stops
+    /// compiling until the field is either exposed as a root or accepted as a
+    /// detached or identity-only boundary. The matching cold-state tripwire is
+    /// referenced here without scanning its collections.
+    #[doc(hidden)]
+    pub fn split_gc_roots(&mut self) -> ProcessGcRootParts<'_> {
+        let Self {
+            pid,
+            identity_domain,
+            parent,
+            heap,
+            inbox,
+            unlink_id_counter,
+            flags,
+            status,
+            spawn_intent,
+            receive_timer,
+            receive_timeout_ip,
+            receive_timeout_deadline,
+            receive_timed_out,
+            pinned_code_gen,
+            group_leader,
+            pending_trap,
+            trap_wants_mailbox,
+            mailbox_await,
+            initial_call,
+            reductions,
+            rare,
+        } = self;
+        let _: &Pid = pid;
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Option<Pid> = parent;
+        let _: &AtomicU64 = unlink_id_counter;
+        let _: &ProcessStatus = status;
+        let _: &Option<SpawnIntent> = spawn_intent;
+        let _: &Option<DreamRef> = receive_timer;
+        let _: &Option<usize> = receive_timeout_ip;
+        let _: &Option<u64> = receive_timeout_deadline;
+        let _: &Option<usize> = receive_timed_out;
+        let _: &Option<CodePin> = pinned_code_gen;
+        let _: &Option<Pid> = group_leader;
+        let _: &bool = trap_wants_mailbox;
+        let _: &Option<(AtomIndex, AtomIndex, u32)> = initial_call;
+        let _: &u64 = reductions;
+        let _: fn(&ProcessFlags) = ProcessFlags::assert_gc_field_contract;
+        let _: fn(&ProcessStatus) = ProcessStatus::assert_gc_field_contract;
+        let _: fn(&SpawnIntent) = SpawnIntent::assert_gc_field_contract;
+        let _: fn(&CodePin) = CodePin::assert_gc_field_contract;
+        let _: fn(&ProcessRareState) = ProcessRareState::assert_gc_field_contract;
+        ProcessGcRootParts {
+            heap,
+            inbox,
+            active_seq_trace_token: &mut flags.seq_trace_token,
+            rare,
+            opaque: OpaqueProcessRootAuthority {
+                pending_trap,
+                mailbox_await,
+                _migration_proof: std::marker::PhantomData,
+            },
+            detached: DetachedProcessRootAuthority { _private: () },
+        }
+    }
+
     /// Materialize the default sequential-trace token without changing the
     /// process counters.
     ///
@@ -4420,7 +5157,8 @@ impl Process {
     /// in `message_queue_data => off_heap` mode AND the copying collector is
     /// live. This is exactly the residency
     /// [`Process::copy_message_home`] gives the term, so it is the marker the
-    /// inbox records per message for the GC-rootset exclusion ([`Inbox::roots_mut`]).
+    /// inbox records per message for the GC-rootset exclusion
+    /// ([`Inbox::visit_roots_mut`]).
     ///
     /// Under the snapshot collector there is no moving young region,
     /// so every message is `Box`/pool-RAII regardless of the flag; the marker is

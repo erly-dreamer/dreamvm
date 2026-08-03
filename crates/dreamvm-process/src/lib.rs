@@ -168,6 +168,8 @@ pub use dist_spawn_cleanup_limit::{
 // edge on every consumer.
 pub use dreamvm_bif_traits::KernelMask;
 pub use inbox::{Inbox, InboxEntry, StagedEntry, StagedMsgToken, StagedSignal, TakeMatching};
+#[doc(hidden)]
+pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 #[doc(hidden)]
@@ -187,6 +189,11 @@ pub use process::{
     TrapFuture, clear_scheduler_bindings, record_scheduler_binding, scheduler_bind_type_atom_name,
     scheduler_bind_type_is_set, scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode,
     set_trace_control_word, time_warp_mode_atom_name, trace_control_word,
+};
+#[doc(hidden)]
+pub use process::{
+    DetachedProcessRootAuthority, OpaqueCaptureMigrationRequiresCompileProof,
+    OpaqueProcessRootAuthority, ProcessGcRootParts, ProcessRareState,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 #[doc(hidden)]

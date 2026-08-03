@@ -1680,6 +1680,27 @@ pub struct DistSpawnReplyState {
     pub monitor_tag: Option<dreamvm_term::OffHeapTerm>,
 }
 
+impl DistSpawnReplyState {
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            peer_node,
+            reply_tag,
+            no_smsg,
+            no_emsg,
+            link,
+            monitor,
+            monitor_tag,
+        } = self;
+        let _: &NodeName = peer_node;
+        let _: &dreamvm_term::OffHeapTerm = reply_tag;
+        let _: &bool = no_smsg;
+        let _: &bool = no_emsg;
+        let _: &bool = link;
+        let _: &bool = monitor;
+        let _: &Option<dreamvm_term::OffHeapTerm> = monitor_tag;
+    }
+}
+
 /// A `Hasher` that stores a single `u64` verbatim -- an identity hash for the
 /// packed local-pid key. `write_u64` is the only method the key's `Hash` ever
 /// calls (the key is a `u64`), so the string/byte path is unreachable.

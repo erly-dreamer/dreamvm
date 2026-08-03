@@ -2670,6 +2670,51 @@ pub struct PendingExceptionFrom {
 // ProcessImpl<P> and Process alias
 // ---------------------------------------------------------------------------
 
+/// Owner-minted proof that a scheduler boundary retains no separate public
+/// call root segment.
+///
+/// Public-call arguments currently live in the interpreter X-register prefix
+/// and are therefore admitted by the ordinary execution-root schema. There is
+/// no independent call-frame storage at a scheduler collection boundary.
+#[doc(hidden)]
+pub struct PublicCallRootAuthority {
+    _private: (),
+}
+
+impl PublicCallRootAuthority {
+    /// Consume the owner-minted proof at the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn acknowledge(self) {}
+}
+
+/// Owner-minted proof that current suspended native statepoints contain no
+/// process-heap terms.
+#[doc(hidden)]
+pub struct NativeStatepointRootAuthority {
+    _private: (),
+}
+
+impl NativeStatepointRootAuthority {
+    /// Consume the owner-minted proof at the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn acknowledge(self) {}
+}
+
+/// Zero-root authorities owned by one interpreter process.
+#[doc(hidden)]
+pub struct InterpreterRootAuthorities {
+    public_call: PublicCallRootAuthority,
+    native_statepoint: NativeStatepointRootAuthority,
+}
+
+impl InterpreterRootAuthorities {
+    /// Separate the sealed authorities for semantic inventory classification.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (PublicCallRootAuthority, NativeStatepointRootAuthority) {
+        (self.public_call, self.native_statepoint)
+    }
+}
+
 /// Per-process interpreter state, generic over the pool's scheduling policy.
 ///
 /// `ProcessImpl<P>` carries a `PhantomData<P>` so the monomorphized dispatcher
@@ -8666,6 +8711,74 @@ pub const JIT_IDLE_SLOTS_TO_DISABLE: u16 = 3;
 pub const JIT_REARM_SLOTS: u16 = 64;
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Mint the interpreter-owned zero-root segment authorities.
+    ///
+    /// The public-call segment has no storage apart from roots already present
+    /// in X registers. The current native continuation stores only raw fixnums,
+    /// code identity, and reconstruction metadata; the linked exhaustive proof
+    /// fails to compile if that record later acquires an unclassified field.
+    /// The exhaustive `ProcessImpl` pattern is the outer owner tripwire: a new
+    /// interpreter field cannot sit beside the known registers and silently
+    /// bypass the scheduler inventory.
+    #[doc(hidden)]
+    pub fn gc_root_authorities(&self) -> InterpreterRootAuthorities {
+        let Self {
+            x_regs: _x_regs,
+            y_stack: _y_stack,
+            y_top: _y_top,
+            stack_words: _stack_words,
+            call_stack: _call_stack,
+            fcalls: _fcalls,
+            ip: _ip,
+            pid: _pid,
+            exception: _exception,
+            catch_stack: _catch_stack,
+            module_catch_stack: _module_catch_stack,
+            module: _module,
+            bif_table: _bif_table,
+            module_table: _module_table,
+            code_load_epoch: _code_load_epoch,
+            pdict: _pdict,
+            dispatch_module: _dispatch_module,
+            apply_fun_depth: _apply_fun_depth,
+            fr_regs: _fr_regs,
+            failed_autoload: _failed_autoload,
+            pending_release_install_check: _pending_release_install_check,
+            terminate_on_resume: _terminate_on_resume,
+            mailbox_await_parked: _mailbox_await_parked,
+            yielding_bif: _yielding_bif,
+            resume_via_sentinel_return: _resume_via_sentinel_return,
+            hibernating: _hibernating,
+            pending_apply_fun: _pending_apply_fun,
+            ho_caller_modules: _ho_caller_modules,
+            caught_stacktrace: _caught_stacktrace,
+            caught_class: _caught_class,
+            trace_flags: _trace_flags,
+            pending_exception_from: _pending_exception_from,
+            save_calls_depth: _save_calls_depth,
+            gc_live_hint: _gc_live_hint,
+            alloc_words: _alloc_words,
+            #[cfg(feature = "unsafe-jit")]
+                jit_active: _jit_active,
+            #[cfg(feature = "unsafe-jit")]
+                jit_native_runs: _jit_native_runs,
+            #[cfg(feature = "unsafe-jit")]
+                jit_idle_slots: _jit_idle_slots,
+            #[cfg(feature = "unsafe-jit")]
+                jit_rearm_countdown: _jit_rearm_countdown,
+            #[cfg(feature = "unsafe-jit")]
+                native_recursion: _native_recursion,
+            _policy,
+        } = self;
+        let _ = _policy;
+        let _: fn(&NativeRecursionContinuation) =
+            NativeRecursionContinuation::assert_detached_root_contract;
+        InterpreterRootAuthorities {
+            public_call: PublicCallRootAuthority { _private: () },
+            native_statepoint: NativeStatepointRootAuthority { _private: () },
+        }
+    }
+
     /// Choose this slot's dispatch monomorphization (`JIT = true`/`false`) from
     /// the process's recent native-exec density, and reset the per-slot native
     /// run counter. Called ONCE per slot at [`Dispatcher::run`] entry (the slot
@@ -12543,6 +12656,57 @@ pub struct NativeRecursionContinuation {
     /// Set once at the initial park; MOVED across re-parks so the hot yield/resume
     /// cycle does no per-yield `Arc` refcount traffic.
     pub sites: Arc<[NativeRecursionSite]>,
+}
+
+impl NativeRecursionSite {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            id: _id,
+            resume_ip: _resume_ip,
+            y_len: _y_len,
+        } = self;
+    }
+}
+
+impl NativeRecursionEntry {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Call {
+                return_ip: _return_ip,
+            } => {}
+            Self::TailCall => {}
+        }
+    }
+}
+
+impl NativeRecursionYieldState {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            function: _function,
+            arity: _arity,
+            target_label: _target_label,
+            pending_cont_id: _pending_cont_id,
+            current_x0: _current_x0,
+            current_y0: _current_y0,
+            current_y_len: _current_y_len,
+            current_resume_ip: _current_resume_ip,
+            cont_stack: _cont_stack,
+        } = self;
+    }
+}
+
+impl NativeRecursionContinuation {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            module: _module,
+            entry,
+            state,
+            sites: _sites,
+        } = self;
+        entry.assert_detached_root_contract();
+        state.assert_detached_root_contract();
+        let _: fn(&NativeRecursionSite) = NativeRecursionSite::assert_detached_root_contract;
+    }
 }
 
 /// How the interpreter entered the JIT for a recursion, so the unwind

@@ -34,6 +34,18 @@ pub enum MultiCallCompletion {
     Unroutable,
 }
 
+impl MultiCallCompletion {
+    /// Compile-time proof that retained multi-call payloads are detached.
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Reply(reply) | Self::ServerDown(reply) => {
+                let _: &OffHeapTerm = reply;
+            }
+            Self::Timeout | Self::Unroutable => {}
+        }
+    }
+}
+
 /// The result the scheduler provides when resuming a parked fiber operation.
 #[derive(Debug)]
 pub enum Resume {
@@ -102,6 +114,51 @@ pub enum Resume {
         /// pids retain distinct entries.
         outcomes: Vec<(Pid, MultiCallCompletion)>,
     },
+}
+
+impl Resume {
+    /// Visit every raw term retained by a pending scheduler-to-fiber resume.
+    ///
+    /// This is an exhaustive ownership tripwire, not a claim that an arbitrary
+    /// `Resume` is detached. The public enum accepts ordinary [`Term`] values,
+    /// so an owner that retains one across process collection must either walk
+    /// these slots or prove that no such owner is resident. The multi-call
+    /// payload uses [`OffHeapTerm`] and is classified without traversal.
+    #[doc(hidden)]
+    pub fn visit_term_roots_mut(&mut self, mut visit: impl FnMut(&mut Term)) {
+        match self {
+            Self::Message(term) | Self::EvalReturn(term) | Self::CallFailed(term) => visit(term),
+            Self::EvalRaised {
+                class: _class,
+                reason,
+                stacktrace,
+            } => {
+                visit(reason);
+                visit(stacktrace);
+            }
+            Self::MultiCallDone { outcomes } => {
+                for (_pid, completion) in outcomes {
+                    completion.assert_gc_field_contract();
+                }
+            }
+            Self::Start
+            | Self::TimedOut
+            | Self::TimerFired
+            | Self::EffectDone
+            | Self::EffectUnroutable
+            | Self::EffectNoProcess
+            | Self::EffectRemoteUnsupported
+            | Self::EffectSignalUnsupported
+            | Self::Demonitored(_)
+            | Self::TimerArmed(_)
+            | Self::TimerAccess(_)
+            | Self::NodeSnapshot(_)
+            | Self::EvalTimedOut
+            | Self::EvalUnavailable
+            | Self::SelfPid(_)
+            | Self::CallUnroutable => {}
+        }
+    }
 }
 
 /// When an armed timer should fire.

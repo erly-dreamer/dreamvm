@@ -42,6 +42,19 @@ pub enum MonitorObject {
 }
 
 impl MonitorObject {
+    /// Compile-time ownership contract for a monitor's visible identity.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Name { name, node } => {
+                let _: &AtomIndex = name;
+                let _: &AtomIndex = node;
+            }
+        }
+    }
+
     /// Convert the stored monitor object into its BEAM term shape.
     pub fn into_term(self) -> Term {
         match self {
@@ -79,6 +92,20 @@ pub enum SystemTaskKind {
         /// The module whose old generation the target is scanned against.
         module: dreamvm_term::AtomIndex,
     },
+}
+
+impl SystemTaskKind {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::GarbageCollect { mode } => {
+                let _: &crate::GcRequest = mode;
+            }
+            Self::CheckProcessCode { module } => {
+                let _: &AtomIndex = module;
+            }
+        }
+        let _: fn(&crate::GcRequest) = crate::GcRequest::assert_gc_field_contract;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +384,86 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// Compile-time ownership contract for every signal field retained by an
+    /// inbox. Term-bearing arms are detached before enqueue.
+    pub(crate) fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace_token,
+                priority,
+            } => {
+                let _: &Pid = from;
+                let _: &ExitReason = reason;
+                let _: &bool = link_exit;
+                let _: &bool = normal_kills;
+                let _: &Option<SeqTraceToken> = trace_token;
+                let _: &bool = priority;
+            }
+            Self::PortExit { from, reason } => {
+                let _: &Port = from;
+                let _: &ExitReason = reason;
+            }
+            Self::Down {
+                ref_id,
+                object,
+                reason,
+            } => {
+                let _: &Ref = ref_id;
+                let _: &MonitorObject = object;
+                let _: &Term = reason;
+            }
+            Self::Monitor { ref_id, by } => {
+                let _: &Ref = ref_id;
+                let _: &Pid = by;
+            }
+            Self::Demonitor { ref_id } => {
+                let _: &Ref = ref_id;
+            }
+            Self::Link { from } => {
+                let _: &Pid = from;
+            }
+            Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
+                let _: &Pid = from;
+                let _: &u64 = id;
+            }
+            Self::SetGroupLeader { new_leader } => {
+                let _: &Pid = new_leader;
+            }
+            Self::SystemTask {
+                request_id,
+                requester,
+                kind,
+            } => {
+                let _: &Term = request_id;
+                let _: &Pid = requester;
+                let _: &SystemTaskKind = kind;
+            }
+            Self::AliasMsg {
+                alias,
+                msg,
+                token,
+                priority,
+            } => {
+                let _: &Ref = alias;
+                let _: &Term = msg;
+                let _: &MsgToken = token;
+                let _: &bool = priority;
+            }
+            Self::DeferredMessage { id } => {
+                let _: &u64 = id;
+            }
+        }
+        let _: fn(&ExitReason) = ExitReason::assert_gc_field_contract;
+        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
+        let _: fn(&MonitorObject) = MonitorObject::assert_gc_field_contract;
+        let _: fn(&SystemTaskKind) = SystemTaskKind::assert_gc_field_contract;
+        let _: fn(&MsgToken) = MsgToken::assert_gc_field_contract;
+    }
+
     /// Detach every term payload before the signal enters cross-thread storage.
     #[cfg(feature = "unsafe-arena")]
     pub(crate) fn detach_for_transfer(&mut self) {

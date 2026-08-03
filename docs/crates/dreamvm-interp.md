@@ -463,6 +463,17 @@ state at the handoff. They also enforce the preserved-caller versus
 replacement-MFA stack contract before the scheduler can collect or park the
 process.
 
+The scheduler feeds both continuations and the ordinary running lifecycle into
+one `RootInventory`. `ProcessImpl::gc_root_authorities` exhaustively
+destructures the complete interpreter record, including optional JIT fields,
+before minting sealed public-call and native-statepoint zero authorities. The
+running scope admits its selected X and Y extents, dictionary, caught trace,
+exception, pending exception events, pending apply state, and yielding BIF.
+`hibernate/0` admits X0, the full retained Y stack, dictionary, caught trace,
+and pending apply state. `hibernate/3` admits only its arity-sized replacement
+X prefix, dictionary, and caught trace; executable assertions reject exception,
+yielding, pending-apply, and old-stack state at that boundary.
+
 ## Exceptions and stack traces
 
 BEAM exceptions remain values until they cross the process boundary.
