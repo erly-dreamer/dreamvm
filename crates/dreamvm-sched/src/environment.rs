@@ -223,8 +223,9 @@ pub struct BifDispatch {
     /// per-process state). Holding it behind an `Arc` lets each process's
     /// `ProcessImpl::bif_table` bump a refcount instead of deep-cloning the
     /// whole `(String, String, u32)`-keyed dispatch map -- a deep clone costs
-    /// ~126 kB of heap PER PROCESS on its first slot (the dominant per-process
-    /// RSS component measured by `scripts/perf-spawn-rss.sh`).
+    /// ~126 kB of heap PER PROCESS on its first slot. The dominant RSS
+    /// attribution came from the retired predecessor to
+    /// `scripts/perf-process-density.py`.
     pub bif_table: Arc<BifTable>,
 
     /// Process-aware BIF dispatch table.

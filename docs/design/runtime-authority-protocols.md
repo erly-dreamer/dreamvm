@@ -430,10 +430,11 @@ lightweight-process density.
 Each density workload fixes its ready and quiescent state, scheduler topology,
 live heap and stack shape, mailbox depth and payload, links, monitors, timers,
 resources, and coordinator overhead. The same committed BEAM input runs on
-DREAM and pinned OTP. Each nonzero population is paired with a fresh zero-worker
-sample from the same runtime and repetition, runtime order alternates, and at
-least three repetitions retain raw samples, signed marginals, median, and median
-absolute deviation. Negative marginals are never clipped.
+DREAM and pinned OTP. Each subject provides its own zero-worker and target
+snapshot in one process. One adjacent DREAM/OTP block at a population is the
+independent matched unit, and runtime order is balanced before sampling. Raw
+samples, signed marginals, median, median absolute deviation, interquartile
+range, and range are retained. Negative marginals are never clipped or removed.
 
 PSS is the primary shared-memory measure, but each packet retains RSS, private,
 anonymous, high-water, page-fault, status, and `smaps_rollup` sources needed to
@@ -443,21 +444,35 @@ with an unexplained residual reported rather than assigned to a convenient
 bucket.
 
 The host packet records kernel, page size, allocator, executable identity,
-runtime flags, CPU topology, memory availability, and relevant cgroup limits.
-Before each population, the harness projects its paired baseline plus a
-conservative observed or declared per-process slope. It refuses a run above a
-declared absolute cap, fraction of current available memory, or process-count
-cap, and stops if the post-sample availability floor is breached. The cap and
-stop rule are packet provenance, not hidden harness defaults.
+runtime flags, CPU topology, memory availability, and cgroup membership. It
+resolves the controller mount and evaluates every visible ancestor using that
+ancestor's own current usage and limit. Admission projects a conservative
+observed or declared per-process slope. It refuses a run above a declared
+absolute cap, fraction of current available memory, process-count cap, or
+post-sample availability floor. Event counters, PSI totals, swap growth,
+namespace visibility, the cap, and the stop rule are packet provenance, not
+hidden harness defaults.
 
-For idle and lightly active per-process marginal PSS, the default production
-non-inferiority band is two percent at both 100K and the safe-capacity point.
-A candidate can claim memory neutrality only when the paired median regression
-plus twice the paired median absolute deviation fits inside that band. If host
-noise is wider than the band, the result is inconclusive and gains more
-repetitions or a quieter control; noise does not widen the acceptance bar.
-Another workload may predeclare a tighter bound or a justified unit-specific
-absolute bound, but it cannot invent a looser bound after observing the result.
+The maintained foundation packet is descriptive and cannot select a candidate
+by itself. A later retain-or-reject campaign fixes its population, primary
+metric, margin, matched-block target, maximum attempts, runtime order, and stop
+rule before observing results. It uses an exact distribution-free order bound
+on paired contrasts rather than treating median absolute deviation as a
+confidence interval. Fewer than thirteen valid blocks cannot make a one-sided
+95 percent median claim. Fourteen is the default retained target because it
+balances runtime order; the eleventh sorted contrast is a one-sided upper
+median bound with 97.13 percent achieved coverage, and the fourth is the
+matching lower bound.
+
+For a predeclared relative margin `m`, block `i` uses
+`DREAM_i - (1 + m) * OTP_i`. Memory neutrality requires its upper median bound
+to be at most zero and a separately bounded positive OTP marginal. A lower
+bound above zero establishes a regression; anything between is inconclusive.
+Ratios remain descriptive and are available only when both signed marginals
+are positive. Invalid pressure or correctness blocks are retained with stable
+reasons; statistically surprising but otherwise valid blocks are never
+discarded. An inconclusive campaign starts a separately declared larger
+campaign rather than appending observations opportunistically.
 
 ## Open tournaments and decision gates
 

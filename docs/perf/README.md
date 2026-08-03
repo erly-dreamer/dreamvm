@@ -28,7 +28,7 @@ The maintained entry points are:
   path;
 - `scripts/perf-app-latency.sh` and
   `scripts/perf-phoenix-liveview-load.sh` for application workloads;
-- `scripts/perf-spawn-rss.sh` for process memory;
+- `scripts/perf-process-density.py` for paired idle-process memory density;
 - `scripts/perf-cold-start.sh` for startup;
 - `scripts/perf-aot-generated.py` for the private generated-executable AOT
   boundary;
@@ -84,6 +84,141 @@ The retained X, Y, and other root attribution is recorded in
 [process GC root composition](runs/process-gc-root-composition-2026-08-02.md).
 The representation-safe follow-up and retain decision are in
 [process GC immediate-root filtering](runs/process-gc-immediate-root-filter-2026-08-02.md).
+
+The maintainer-only process-density packet runs the same committed
+`spawn_idle.beam` on DREAM and the mise-pinned OTP runtime. The `dreamvm run`
+path drives one persistent `Scheduler` synchronously through
+`Vm::run_scheduled`, while OTP is explicitly pinned with `+S 1:1`; runtime
+order alternates for each repetition and population. One child provides both
+its stabilized zero-worker baseline and its target-population snapshot. This
+same-PID subtraction avoids treating unrelated VM startup and allocator floors
+as worker memory. One adjacent DREAM/OTP block at a population is the matched
+sampling unit.
+
+The fixture starts workers sequentially. Each worker sends an immediate atom
+before tail-calling its indefinite receive, and the coordinator checks
+`process_info(Pid, status)` until that exact worker is waiting. The coordinator
+retains no population-sized PID or acknowledgement collection.
+
+Worker creation is interruptible and FIFO-gated. The fixture emits a setup
+marker, opens the control FIFO, and emits the stable zero-worker baseline
+marker. It then blocks before every bounded increment until the harness writes
+an exact authorization count and emits a progress marker after each completed
+increment:
+
+```text
+{dreamvm_process_density_ready,Target,Spawned,ProcessCount,Schedulers,
+ SchedulersOnline}
+```
+
+Every marker must report an actual scheduler topology of one total and one
+online scheduler. The first marker establishes the runtime's control-process
+floor. Every later marker must satisfy
+`ProcessCount - InitialProcessCount = Spawned`, so missing workers and hidden
+fixture processes fail the run. The harness then reads `/proc/<pid>/stat`,
+`status`, and `smaps_rollup` from that same child.
+
+The `dreamvm-process-density-v3` packet retains raw fault, virtual, resident,
+file, shared, private, anonymous, huge-page, swap, page-table, and thread
+fields. Missing kernel-optional fields are named in each snapshot and core
+fields fail loudly. Signed baseline marginals are retained for PSS, RSS,
+private, anonymous, and high-water RSS even when allocator noise makes a
+marginal nonpositive. Ratios are descriptive and exist only when both matched
+marginals are positive. Median, median absolute deviation, interquartile range,
+range, and DREAM-minus-OTP contrasts are descriptive summaries. The packet
+makes no noninferiority claim. PSS is the preferred shared-artifact view;
+private and anonymous memory are the process-owned views, while RSS and HWM are
+diagnostics for residency and earlier peaks.
+
+The sampled endpoint is immediate post-spawn parked residency. `--hold-ms`
+keeps the subject alive after its final marker for harness safety; it is not a
+pre-snapshot aging interval. Post-purge or aged-idle shrink is a separate
+future endpoint. PSS can also move when unrelated processes map or unmap a
+shared artifact without changing pressure counters. Private and anonymous
+marginals tolerate unrelated compute better, while a retained PSS comparison
+still needs a stable shared-mapping population, normally a quiet host.
+
+Run the maintained 10K and 100K ladder with:
+
+```console
+just perf-process-density
+```
+
+Use explicit counts to extend the ladder toward a host's safe capacity or to
+run a smoke:
+
+```console
+python3 scripts/perf-process-density.py --counts 0,10 --repetitions 1
+python3 scripts/perf-process-density.py \
+  --counts 10000,100000,200000 --memory-cap-mib 8192 \
+  --output /var/tmp/dreamvm-process-density.json
+```
+
+Before and after every increment, the harness re-reads host memory and the
+subject's cgroup. It resolves cgroup v1 or v2 through `/proc/self/mountinfo`,
+then walks from the membership leaf through every visible ancestor. Admission
+uses the smallest remaining bound, calculated from each ancestor's own current
+usage and hard or `memory.high` limit. The packet records that a cgroup
+namespace can hide authorities above its visible mount root.
+
+The run fails on cgroup event or fail-count increases, `under_oom`, subject or
+cgroup swap growth, excessive host swap activity, changing membership, or
+memory PSI totals beyond the declared fractions. Monotonic counter decreases
+also fail as invalid evidence. These counters make the packet tolerant of
+unrelated compute activity while rejecting memory pressure that can distort
+resident measurements. Each subject window and an outer window spanning the
+complete adjacent DREAM/OTP block are checked, so cleanup and startup gaps do
+not escape validation. Thresholds and every before/after delta remain in the
+packet.
+
+Increments are bounded by both process count and a conservative memory slope.
+After the same child exposes its zero-worker `VmSize`, the parent applies an
+`RLIMIT_AS` ceiling to that child before authorizing workers. Linux has no
+portable per-child RSS ceiling at this boundary, so the packet records that
+limitation instead of claiming a hard RSS sandbox. The harness also enforces
+`--max-processes`, a resident cap, a share of current headroom, and a minimum
+availability floor.
+
+One global monotonic deadline covers tool resolution, startup, FIFO setup,
+worker creation, and sampling. Release compilation stays outside the harness;
+the `just` recipe builds first. Every measured subject starts in its own process
+group. Subject cleanup waits for the whole
+group to disappear and escalates from TERM to KILL when necessary; the registry
+entry is removed only after that proof. Measured subjects run from the
+per-observation temporary
+directory, with Erlang crash dumps directed there, so an expected bounded
+failure cannot dirty the checkout. Signals defer cleanup to the ordinary outer
+`finally` path. When `--output` is supplied, a failed campaign retains
+completed blocks, complete invalid blocks with their health windows, unpaired
+completed observations, attempts, and the failure reason in a partial packet.
+
+The default Erlang executable comes from the repository's mise pin. The
+harness verifies the exact full OTP version and records hashes for the wrapper
+and resolved emulator. `--erl` is an explicit unpinned override and is labeled
+as such. `ERL_AFLAGS`, `ERL_FLAGS`, `ERL_ZFLAGS`, and other ambient Erlang
+runtime overrides are removed for both subjects; their names, but not values,
+are recorded. The packet also records kernel, CPU, affinity, host and cgroup
+memory, resource-limit, libc, and allocator-environment provenance.
+
+The pure harness suite is mandatory in `just gate` and full preflight:
+
+```console
+just test-perf-process-density
+```
+
+The release-binary smoke remains explicit because it starts both runtimes:
+
+```console
+just test-perf-process-density-integration
+```
+
+This is an idle aggregate host-process foundation. It does not complete the
+RA-0 process-density work package, expose VM-internal accounting, distinguish
+every process-memory component listed in the runtime architecture plan, select
+a representation, supply retained statistical inference, or claim a portable
+maximum capacity. A safe-capacity ladder reports only the largest exactly
+completed population as a lower bound. Retained comparisons still need a
+predeclared count ladder and sampling design appropriate for that machine.
 For Phoenix saturation attribution, set `ROUNDTRIPS_PER_CLIENT` on
 `scripts/perf-phoenix-liveview-load.sh`. The harness then requires the same
 positive per-client completion count and zero errors on both VMs instead of

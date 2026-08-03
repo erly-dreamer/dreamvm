@@ -808,6 +808,16 @@ fn cmd_preflight() -> Result<(), String> {
     ];
 
     let total_start = Instant::now();
+    run_external_preflight_stage(
+        "process-density harness tests",
+        "python3",
+        &[
+            "-B",
+            "-m",
+            "unittest",
+            "scripts/test_perf_process_density.py",
+        ],
+    )?;
     for (label, args, rustflags) in stages {
         run_preflight_stage(label, args, *rustflags)?;
     }
@@ -874,6 +884,26 @@ fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> R
     let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "stage `{label}` failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    eprintln!(
+        "preflight: {label} ok ({:.1}s)",
+        stage_start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn run_external_preflight_stage(label: &str, program: &str, args: &[&str]) -> Result<(), String> {
+    let stage_start = Instant::now();
+    eprintln!("preflight: {label} ...");
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to spawn {program} for stage `{label}`: {e}"))?;
     if !status.success() {
         return Err(format!(
             "stage `{label}` failed (exit {})",

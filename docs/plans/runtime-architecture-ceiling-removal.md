@@ -123,6 +123,10 @@ claim and cannot weaken the performance controls silently.
     publication, native, statepoint, compilation, and code-sharing families.
 - [ ] Add the decomposed 10K, 100K, and safe-capacity process-memory harness
   with a pinned-OTP control.
+  The maintained idle aggregate packet now supplies same-PID baselines,
+  adjacent DREAM/OTP blocks, exact topology and process conservation, bounded
+  ancestor-aware admission, pressure validity, and a pinned-OTP control.
+  VM-owned decomposition and a retained safe-capacity campaign remain open.
 - [ ] Add data-only BEAM CFG, use, def, effect, liveness-input, and source facts
   in a DREAM-local interface.
 - [ ] Add a preliminary DREAM compiler execution IR plus action and statepoint

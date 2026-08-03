@@ -14,8 +14,8 @@ re-treading. Update in place as the lever progresses.
 - **Sub-chunks**: ordered breakdown, each sized S/M/L/XL.
 - **Attribution target**: which rig + metric proves it (the app-latency rig,
   `perf-throughput.sh`, `perf-cold-start.sh`, `perf-dist-throughput.sh`,
-  `perf-spawn-rss.sh`), and the before/after signal (usually the in-VM reduction
-  / throughput-scaling counter, since the dev box has no `perf`).
+  `perf-process-density.py`), and the before/after signal (usually the in-VM
+  reduction / throughput-scaling counter, since the dev box has no `perf`).
 - **Risks**: the hard parts; correctness blast radius.
 - **Dependencies / sequencing**: what must land first; what this unblocks.
 - **Safe/unsafe**: does it want ADR-0009 feature-gated unsafe (default-off +

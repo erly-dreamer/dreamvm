@@ -60,6 +60,7 @@ _agent-pool-cache-test:
 
 # Fast pre-commit gate. Keep this list in sync with xtask preflight.
 gate: _guard-cargo-target _agent-pool-cache-test
+    python3 -B -m unittest scripts/test_perf_process_density.py
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p rustler --features serde --all-targets -- -D warnings
@@ -182,6 +183,27 @@ test: _guard-cargo-target
 # See scripts/perf-throughput.sh header + docs/perf/status.md.
 perf-throughput: _guard-cargo-target
     bash scripts/perf-throughput.sh
+
+# Measure idle-process memory density with the same committed BEAM on DREAM
+# and the mise-pinned, single-scheduler OTP runtime. The harness alternates
+# runtime order, uses each subject's initial zero-worker state as its same-PID
+# baseline, gates bounded increments against current host and every visible
+# cgroup ancestor, and emits one versioned JSON packet. This is maintainer
+# evidence, not a gate.
+# See docs/perf/README.md for the sampling and safety boundaries.
+perf-process-density: _guard-cargo-target
+    cargo build --release -p dreamvm-cli
+    python3 scripts/perf-process-density.py
+
+# Exercise the process-density packet, /proc and cgroup parsers, bounded
+# readiness contract, cleanup, pairing, and signed marginal arithmetic.
+test-perf-process-density:
+    python3 -B -m unittest scripts/test_perf_process_density.py
+
+# Run the release-binary DREAM/OTP density smoke. This remains separate from
+# ordinary gates because it starts both runtimes and requires a release build.
+test-perf-process-density-integration: _guard-cargo-target
+    python3 -B -m unittest scripts/test_perf_process_density_integration.py
 
 # Measure the internal generated-executable AOT boundary through the production
 # `dreamvm build --eject` path. This is maintainer evidence, not a public AOT

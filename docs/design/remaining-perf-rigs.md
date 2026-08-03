@@ -2,7 +2,7 @@
 
 The perf-bar measurement infrastructure is mostly landed. The exact
 C-BEAM-relative compute/memory harnesses
-(`scripts/perf-throughput.sh`, `scripts/perf-spawn-rss.sh`) exist; the
+(`scripts/perf-throughput.sh`, `scripts/perf-process-density.py`) exist; the
 contention-class criterion rigs
 (`crates/dreamvm-ets/benches/ets_ops.rs`,
 `crates/dreamvm/benches/sched_contention.rs`) and the Class-4 cold-start
@@ -409,7 +409,7 @@ Four sub-workloads matching the four bar bullets, all bounded:
 - **rolling reload:** dropped-session count (must be 0) + latency-
   variance during reload; matches-OTP verdict.
 - Per-process memory footprint / RSS at saturation (feeds the
-  X-register-scale trigger); reuse the `perf-spawn-rss.sh` RSS-sampling
+  X-register-scale trigger); reuse the `perf-process-density.py` sampling
   approach.
 
 ### 2.5 Not-flaky + not-runaway
@@ -442,7 +442,7 @@ The landed criterion rigs (`cold_start`, `sched_contention`, `ets_ops`)
 all answer a SELF-RELATIVE, in-process, single-node question and are safe
 to run in CI. Both remaining rigs answer a C-BEAM-RELATIVE,
 multi-process, OS-spawning question that does not fit criterion's model,
-the same boundary `perf-throughput.sh` and `perf-spawn-rss.sh`
+the same boundary `perf-throughput.sh` and `perf-process-density.py`
 already sit on. So both new headline rigs are standalone scripts in
 `scripts/`, run in the release-readiness walk, NOT in `just preflight`.
 

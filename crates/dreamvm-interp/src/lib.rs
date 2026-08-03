@@ -12783,8 +12783,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `Arc<BifTable>` (a refcount bump) BEFORE dispatch, so this deep clone
         // never runs per spawned process. The deep clone cost ~126 kB of heap
         // per process and was the dominant per-process RSS component before the
-        // pre-seed landed (see `scripts/perf-spawn-rss.sh`,
-        // docs/crates/dreamvm-interp.md).
+        // pre-seed landed. The measurement came from the retired predecessor
+        // to `scripts/perf-process-density.py`; see docs/crates/dreamvm-interp.md.
         process
             .bif_table
             .get_or_insert_with(|| Arc::new(bif_table.clone()));

@@ -12,7 +12,7 @@
 #   routing + the rex `rpc:call` round-trip.
 #
 #   It is a MEASUREMENT rig, the sibling of `perf-throughput.sh` /
-#   `perf-spawn-rss.sh`. It asserts NO bar number (the 1.5x bar lives in
+#   `perf-process-density.py`. It asserts NO bar number (the 1.5x bar lives in
 #   `performance-bar.md`; this rig feeds it) -- a >1.5x ratio is a finding for
 #   the operator, not a harness error. It self-skips green when its
 #   prerequisites are absent, and it is DELIBERATELY NOT part of `just

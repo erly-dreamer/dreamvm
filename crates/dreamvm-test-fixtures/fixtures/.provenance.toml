@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-08-02T19:15:53Z"
-git_commit       = "c48ac86a662a176d21c5e3f2e0ca0a379706d430"
+generated_at     = "2026-08-03T02:44:55Z"
+git_commit       = "6e2f3e57e17e69675f0e86f0856477cdfc207031"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -300,7 +300,7 @@ soak_ets_churn = "3d61a343981636da6cd90459ace6add74fdf8cc13628aaaabcfc1e71bec64d
 soak_gc_churn = "14b7a47b92f7980bd0a6705d1f8acff4b5cf40ffc13df308a928d5496bbd1dde"
 soak_mailbox = "e2a4d6657f2e491211cde57aac14d9f283d8d8524554fcff5fa959aba53b6abf"
 soak_spawn_churn = "85e86938c052ca4755309f13bec3964ac8d9bd65ef8872287a54c7369f4decb1"
-spawn_idle = "9e942229809922dd18493247d63a8ded0c0ce595d71c6127dde0a4071b225cf2"
+spawn_idle = "245642205ddfb8abe1dfe6bb7778489ac9eeb460ecca2da7e8d664f90bc16a4d"
 ssh_kexinit_decode = "742e8a20d88346aeb9a0a22a69994273de5068102b99d2e4d299a73831acfc11"
 stacktrace_fidelity = "3f4361464cd29e2575b0c92455914a7396d813955e52280ec62d408bae8bb4b2"
 statem_call_timeout_async = "f65d1449beed88f04fe5e0879703a5b3b30c7d386e7925cf81abdbb28ff19bf8"

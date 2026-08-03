@@ -1944,7 +1944,8 @@ impl Scheduler {
                 // Without this, `Dispatcher::new` would deep-clone the whole
                 // `(String, String, u32)`-keyed dispatch map into a per-process
                 // `Arc` on the first slot -- ~126 kB of heap PER PROCESS, the
-                // dominant per-process RSS component (see scripts/perf-spawn-rss.sh).
+                // dominant per-process RSS component in the retired
+                // predecessor to scripts/perf-process-density.py.
                 // OTP's BIF surface is global code, not per-process state; sharing
                 // one Arc is the faithful analog.
                 if task.interp.bif_table.is_none() {

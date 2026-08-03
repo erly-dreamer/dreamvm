@@ -176,10 +176,12 @@ and map iteration.
 
 ## Memory and startup
 
-- `scripts/perf-spawn-rss.sh` measured 5.0 KiB per process at 10,000 DREAM
+- The predecessor to `scripts/perf-process-density.py` measured 5.0 KiB per
+  process at 10,000 DREAM
   processes, compared with 2.5 KiB on OTP. At 1,000 processes, allocator and
-  page quantization produced 7.7 KiB and 3.1 KiB. The larger population is the
-  maintained baseline.
+  page quantization produced 7.7 KiB and 3.1 KiB. These are historical rows
+  from the retired fixture and are not comparable to the current bounded,
+  status-probed fixture without a fresh retained campaign.
 - The full cold-start campaign measured scheduler initialization at 0.521 ms,
   synthetic kernel boot to ready at 129.6 ms, and disk boot to ready at
   149.3 ms. The historical synthetic `<100 ms` bar fails.

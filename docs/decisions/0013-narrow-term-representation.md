@@ -509,7 +509,7 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
 - **N0: Shrink-the-enum stepping stone (SAFE, mandatory).** Box the
   rare large `Repr` variants (`BigInt`, `Tuple` if not already, `HamtMap`)
   to drop `size_of::<Repr>()` 56 -> ~16 bytes. No `unsafe`, no
-  provenance, individually revertable. Re-run `scripts/perf-spawn-rss.sh`
+  provenance, individually revertable. Re-run `scripts/perf-process-density.py`
   to bank the memory win and re-measure the *residual* dispatch/sieve
   deltas, so N3 is entered with measured evidence of exactly what the
   unsafe buys (the ADR-0009 measurement-gate substitute, §4). *Oracle:
