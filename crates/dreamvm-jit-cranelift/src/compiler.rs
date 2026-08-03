@@ -122,8 +122,8 @@ use dreamvm_interp::{
     call_function_shared_with_bif_table, call_function_shared_with_epoch_and_bif_table,
 };
 use dreamvm_ir::{
-    BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole, Register,
-    TypeFactKind,
+    BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole,
+    Register, TypeFactKind,
 };
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
@@ -12059,13 +12059,14 @@ fn emit_instrs(
                 }
             }
 
-            // bs_start_match3 / bs_start_match4: seed or resume the match context
-            // in `dst` from `src`. `shim_bs_start_match` returns 0 on success, 1
-            // when `src` is not a bitstring (branch to the opcode's fail label).
+            // bs_start_match3 / bs_start_match4: either seed a fresh match
+            // context or perform the allocation-free resume move retained by
+            // the source opcode. `shim_bs_start_match` returns 0 on success, 1
+            // when a fresh-start source is not a bitstring.
             // The lattice is flushed first so the fail path (e.g. the fall-through
             // function clause) reads live accumulator values from the slab.
-            Instruction::BsStartMatch3 { fail, src, dst, .. }
-            | Instruction::BsStartMatch4 { fail, src, dst, .. } => {
+            Instruction::BsStartMatch3 { mode, src, dst, .. }
+            | Instruction::BsStartMatch4 { mode, src, dst, .. } => {
                 if block_terminated {
                     continue;
                 }
@@ -12074,13 +12075,17 @@ fn emit_instrs(
                 let dst_enc = encode_register(*dst);
                 let src_v = emit_material_operand(builder, ctx_ptr, src_enc);
                 let dst_v = builder.ins().iconst(I64, dst_enc as i64);
+                let is_resume = matches!(mode, BsStartMode::Resume);
+                let mode_v = builder.ins().iconst(I64, i64::from(is_resume));
                 let offset = process_source_ip(source_ips, idx);
                 if inst_id == 0
                     && let Some(capture) = diagnostics.as_deref_mut()
                 {
                     capture.helper(capture.beam(offset), NativeHelper::BsStartMatch);
-                    let guard = capture.synthetic(SyntheticSourceKind::Guard, Some(offset));
-                    capture.guard(guard, NativeGuardKind::Type);
+                    if !is_resume {
+                        let guard = capture.synthetic(SyntheticSourceKind::Guard, Some(offset));
+                        capture.guard(guard, NativeGuardKind::Type);
+                    }
                 }
                 let ret = call_helper!(
                     builder,
@@ -12090,11 +12095,24 @@ fn emit_instrs(
                     ctx_ptr,
                     src_v,
                     dst_v,
-                    zero
+                    mode_v
                 );
-                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                if is_resume {
+                    if inst_id == 0
+                        && let Some(capture) = diagnostics.as_deref()
+                    {
+                        capture.set_beam_source(builder, offset);
+                    }
+                    continue;
+                }
+                let fail = match mode {
+                    BsStartMode::Branch(fail) => *fail,
+                    BsStartMode::NoFail => Label::NO_FAIL,
+                    BsStartMode::Resume => unreachable!("resume handled above"),
+                };
+                let fail_block = label_or_deopt(&*state, fail, inst_id, deopt_block);
                 let cont = builder.create_block();
-                // ret == 0: context seeded/resumed -> continue; else -> fail.
+                // ret == 0: context seeded; else take the source failure mode.
                 if inst_id == 0
                     && let Some(capture) = diagnostics.as_deref_mut()
                 {
@@ -14831,10 +14849,16 @@ fn branch_target_labels(instr: &Instruction) -> Vec<u32> {
         | Instruction::GetRecordElements { fail, .. }
         | Instruction::IsRecordAccessible { fail, .. }
         | Instruction::GetRecordField { fail, .. }
-        | Instruction::BsStartMatch3 { fail, .. }
-        | Instruction::BsStartMatch4 { fail, .. }
         | Instruction::BsMatch { fail, .. }
         | Instruction::BsGetBinary2 { fail, .. } => vec![fail.0],
+        Instruction::BsStartMatch3 {
+            mode: BsStartMode::Branch(fail),
+            ..
+        }
+        | Instruction::BsStartMatch4 {
+            mode: BsStartMode::Branch(fail),
+            ..
+        } => vec![fail.0],
         Instruction::SelectVal { fail, cases, .. } => {
             let mut v: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
             v.push(fail.0);

@@ -10,10 +10,10 @@ use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
 use crate::{
-    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, LoweringProvenance,
-    MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFacts, RecordDef,
-    RecordFieldDef, Register, project_fact, term_nil,
+    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule,
+    ExtFunc, FReg, FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap,
+    LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFacts,
+    RecordDef, RecordFieldDef, Register, project_fact, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -2253,17 +2253,18 @@ fn lower_instruction_into(
         //   OTP source: erts/emulator/beam/emu/ops.tab:1240 (bs_start_match4
         //   Fail Live Src Ctx). Handled for completeness.
         //
-        // Fail may be an atom (`no_fail` / `resume`) instead of a label; both
-        // mean "no branch" -- the compiler proved Src is a bitstring.
+        // Fail may be `no_fail` or `resume` instead of a label. OTP assigns
+        // distinct allocation and control contracts to those atoms, so the
+        // typed IR retains the mode rather than collapsing both to label 0.
         // ------------------------------------------------------------------
         "bs_start_match3" => {
             expect_arg_count(op, args, 4)?;
-            let fail = lower_bs_fail(op, args, 0)?;
+            let mode = lower_bs_start_mode(op, args, 0)?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let live = require_u(op, args, 2, "live")?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
             out.push(Instruction::BsStartMatch3 {
-                fail,
+                mode,
                 src,
                 live,
                 dst,
@@ -2271,12 +2272,12 @@ fn lower_instruction_into(
         }
         "bs_start_match4" => {
             expect_arg_count(op, args, 4)?;
-            let fail = lower_bs_fail(op, args, 0)?;
+            let mode = lower_bs_start_mode(op, args, 0)?;
             let live = require_u(op, args, 1, "live")?;
             let src = lower_operand(op, args, 2, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
             out.push(Instruction::BsStartMatch4 {
-                fail,
+                mode,
                 live,
                 src,
                 dst,
@@ -2929,17 +2930,29 @@ fn lower_instruction_into(
 // Binary-match lowering helpers
 // ---------------------------------------------------------------------------
 
-/// Lower a `bs_start_match*` fail operand: a `Label`, or an atom
-/// (`no_fail` / `resume`) which means "no branch" -> [`Label::NO_FAIL`].
-fn lower_bs_fail(op: Opcode, args: &[DisasmOperand], pos: usize) -> Result<Label, IrError> {
+/// Lower the exact source mode of a `bs_start_match*` instruction.
+fn lower_bs_start_mode(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+) -> Result<BsStartMode, IrError> {
     match get_arg(op, args, pos, "fail")? {
-        DisasmOperand::Label(n) => Ok(Label(*n)),
-        DisasmOperand::Atom(_) => Ok(Label::NO_FAIL),
+        DisasmOperand::Label(n) => Ok(BsStartMode::Branch(Label(*n))),
+        DisasmOperand::Atom(Some(atom)) if atom.as_str() == "no_fail" => Ok(BsStartMode::NoFail),
+        DisasmOperand::Atom(Some(atom)) if atom.as_str() == "resume" => Ok(BsStartMode::Resume),
+        DisasmOperand::Atom(Some(atom)) => Err(mismatch(
+            op,
+            "fail",
+            &format!(
+                "expected no_fail or resume atom for bs_start_match mode, got {}",
+                atom.as_str()
+            ),
+        )),
         other => Err(mismatch(
             op,
             "fail",
             &format!(
-                "expected Label or Atom for bs_start_match fail, got {:?}",
+                "expected Label, no_fail, or resume for bs_start_match mode, got {:?}",
                 std::mem::discriminant(other)
             ),
         )),

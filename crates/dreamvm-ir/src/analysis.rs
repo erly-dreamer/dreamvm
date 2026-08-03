@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use crate::{
-    BsConstructSegment, BsMatchCommand, DreamModule, FReg, FunctionIr, Instruction, Operand,
-    Register,
+    BsConstructSegment, BsMatchCommand, BsStartMode, DreamModule, FReg, FunctionIr, Instruction,
+    Operand, Register,
 };
 
 /// The normal control-flow shape of one lowered instruction.
@@ -837,6 +837,14 @@ impl Instruction {
             | Instruction::TryCaseEnd { .. }
             | Instruction::IfEnd => InstructionFlow::Raise,
             Instruction::Wait { .. } | Instruction::WaitTimeout { .. } => InstructionFlow::Suspend,
+            Instruction::BsStartMatch4 {
+                mode: BsStartMode::Branch(_),
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::Branch(_),
+                ..
+            } => InstructionFlow::Branch,
             Instruction::IsEqExact { .. }
             | Instruction::IsGe { .. }
             | Instruction::IsLt { .. }
@@ -861,12 +869,12 @@ impl Instruction {
             | Instruction::LoopRec { .. }
             | Instruction::GetMapElements { .. }
             | Instruction::HasMapFields { .. }
+            | Instruction::PutMapAssoc { .. }
             | Instruction::PutMapExact { .. }
             | Instruction::IsMap { .. }
             | Instruction::IsTuple { .. }
             | Instruction::IsNonemptyList { .. }
             | Instruction::TestArity { .. }
-            | Instruction::BsStartMatch4 { .. }
             | Instruction::BsMatch { .. }
             | Instruction::BsSkipBits2 { .. }
             | Instruction::BsTestTail2 { .. }
@@ -874,7 +882,6 @@ impl Instruction {
             | Instruction::BsGetInteger2 { .. }
             | Instruction::BsGetFloat2 { .. }
             | Instruction::BsGetBinary2 { .. }
-            | Instruction::BsStartMatch3 { .. }
             | Instruction::BsCreateBin { .. }
             | Instruction::BsGetUtf8 { .. }
             | Instruction::BsGetUtf16 { .. }
@@ -920,7 +927,6 @@ impl Instruction {
             | Instruction::GetHd { .. }
             | Instruction::GetTl { .. }
             | Instruction::GetList { .. }
-            | Instruction::PutMapAssoc { .. }
             | Instruction::Trim { .. }
             | Instruction::UpdateRecord { .. }
             | Instruction::Timeout
@@ -933,6 +939,14 @@ impl Instruction {
             | Instruction::RecvMarkerBind { .. }
             | Instruction::RecvMarkerClear { .. }
             | Instruction::RecvMarkerUse { .. }
+            | Instruction::BsStartMatch4 {
+                mode: BsStartMode::NoFail | BsStartMode::Resume,
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::NoFail | BsStartMode::Resume,
+                ..
+            }
             | Instruction::BsGetTail { .. }
             | Instruction::BsGetPosition { .. }
             | Instruction::BsSetPosition { .. }

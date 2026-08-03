@@ -13,15 +13,15 @@ use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm};
 use erly_symbols::{Atom, Mfa};
 
 use crate::{
-    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FactBound, FunctionIr, Instruction, Label, LabelOffsets, LineMap, LoweringProvenance,
-    MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFact, OperandTypeFacts,
-    RecordDef, RecordFieldDef, Register, TypeFactKind,
+    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule,
+    ExtFunc, FReg, FactBound, FunctionIr, Instruction, Label, LabelOffsets, LineMap,
+    LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFact,
+    OperandTypeFacts, RecordDef, RecordFieldDef, Register, TypeFactKind,
 };
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 4;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 5;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -802,6 +802,17 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         self.u32(label.0);
     }
 
+    fn bs_start_mode(&mut self, mode: BsStartMode) {
+        match mode {
+            BsStartMode::Branch(label) => {
+                self.u8(0);
+                self.label(label);
+            }
+            BsStartMode::NoFail => self.u8(1),
+            BsStartMode::Resume => self.u8(2),
+        }
+    }
+
     fn flags(&mut self, flags: BsFieldFlags) {
         self.bool(flags.little);
         self.bool(flags.signed);
@@ -1480,13 +1491,13 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.register(*reference);
             }
             Instruction::BsStartMatch4 {
-                fail,
+                mode,
                 live,
                 src,
                 dst,
             } => {
                 self.u32(86);
-                self.label(*fail);
+                self.bs_start_mode(*mode);
                 self.u32(*live);
                 self.operand(src)?;
                 self.register(*dst);
@@ -1597,13 +1608,13 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.register(*dst);
             }
             Instruction::BsStartMatch3 {
-                fail,
+                mode,
                 src,
                 live,
                 dst,
             } => {
                 self.u32(95);
-                self.label(*fail);
+                self.bs_start_mode(*mode);
                 self.operand(src)?;
                 self.u32(*live);
                 self.register(*dst);
@@ -2230,6 +2241,18 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
 
     fn label(&mut self) -> Result<Label, RelocatableCodecError> {
         Ok(Label(self.u32()?))
+    }
+
+    fn bs_start_mode(&mut self) -> Result<BsStartMode, RelocatableCodecError> {
+        match self.u8()? {
+            0 => Ok(BsStartMode::Branch(self.label()?)),
+            1 => Ok(BsStartMode::NoFail),
+            2 => Ok(BsStartMode::Resume),
+            tag => Err(RelocatableCodecError::UnknownTag {
+                kind: "binary start mode",
+                tag: u32::from(tag),
+            }),
+        }
     }
 
     fn flags(&mut self) -> Result<BsFieldFlags, RelocatableCodecError> {
@@ -2947,7 +2970,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 reference: self.register()?,
             },
             86 => Instruction::BsStartMatch4 {
-                fail: self.label()?,
+                mode: self.bs_start_mode()?,
                 live: self.u32()?,
                 src: self.operand()?,
                 dst: self.register()?,
@@ -3021,7 +3044,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 dst: self.register()?,
             },
             95 => Instruction::BsStartMatch3 {
-                fail: self.label()?,
+                mode: self.bs_start_mode()?,
                 src: self.operand()?,
                 live: self.u32()?,
                 dst: self.register()?,

@@ -102,8 +102,8 @@ use dreamvm_error::{
 use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
-    BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
-    Label, Operand, Register,
+    BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule, ExtFunc, FReg,
+    Instruction, Label, Operand, Register,
 };
 use dreamvm_mailbox::SweepAction;
 #[cfg(feature = "test-observability")]
@@ -15166,11 +15166,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::RecvMarkerUse { .. } => self.op_recv_marker_use(module),
 
-            Instruction::BsStartMatch3 { fail, src, dst, .. } => {
-                self.op_bs_start_match3(fail, src, dst, module)
+            Instruction::BsStartMatch3 { mode, src, dst, .. } => {
+                self.op_bs_start_match3(mode, src, dst, module)
             }
-            Instruction::BsStartMatch4 { fail, src, dst, .. } => {
-                self.op_bs_start_match4(fail, src, dst, module)
+            Instruction::BsStartMatch4 { mode, src, dst, .. } => {
+                self.op_bs_start_match4(mode, src, dst, module)
             }
 
             Instruction::BsGetTail { src, dst, .. } => self.op_bs_get_tail(src, dst, module),
@@ -29011,33 +29011,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// bs_start_match3 / bs_start_match4 {fail, src, live, dst}
-    ///
-    /// Build a binary match context from `src` (or reuse an existing
-    /// context). Branches to `fail` if `src` is not a bitstring.
+    /// Start or resume a binary match for `bs_start_match3` and
+    /// `bs_start_match4`.
     /// Opcode helper for [`Instruction::BsStartMatch3`].
     fn op_bs_start_match3(
         &mut self,
-        fail: &Label,
+        mode: &BsStartMode,
         src: &Operand,
         dst: &Register,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        dispatch::binary::start_match(self.process, &self.cur_module, *fail, src, *dst)?;
+        dispatch::binary::start_match(self.process, &self.cur_module, *mode, src, *dst)?;
         Ok(DispatchStep::Continue)
     }
 
     /// Opcode helper for [`Instruction::BsStartMatch4`].
     fn op_bs_start_match4(
         &mut self,
-        fail: &Label,
+        mode: &BsStartMode,
         src: &Operand,
         dst: &Register,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        dispatch::binary::start_match(self.process, &self.cur_module, *fail, src, *dst)?;
+        dispatch::binary::start_match(self.process, &self.cur_module, *mode, src, *dst)?;
         Ok(DispatchStep::Continue)
     }
 
@@ -48937,7 +48935,7 @@ mod tests {
             Instruction::Label { n: 2 },
             // bs_start_match3 X[0] -> X[0]; fail -> L1.
             Instruction::BsStartMatch3 {
-                fail,
+                mode: BsStartMode::Branch(fail),
                 src: Operand::Register(Register::X(0)),
                 live: 1,
                 dst: Register::X(0),
@@ -48988,6 +48986,76 @@ mod tests {
             matches!(result, Err(InterpError::UnsupportedInstruction { .. })),
             "bs_set_position with out-of-bounds pos must return UnsupportedInstruction; got {result:?}"
         );
+    }
+
+    #[test]
+    fn bs_start_resume_moves_the_existing_context_without_restarting() {
+        use std::sync::Arc;
+
+        use dreamvm_term::BinaryMatchContext;
+
+        let module = minimal_module(vec![
+            Instruction::Label { n: 1 },
+            Instruction::BsStartMatch3 {
+                mode: BsStartMode::Resume,
+                src: Operand::Register(Register::X(0)),
+                live: 2,
+                dst: Register::X(1),
+            },
+            Instruction::Return,
+        ]);
+        let context =
+            Term::match_context(BinaryMatchContext::from_bytes(Arc::from([0xAA_u8, 0xBB])));
+        let mut process = make_process();
+        process.x_regs[0] = context.clone();
+        process.ip = 0;
+
+        run(&mut process, &module, &BifTable::new(), None).expect("resume succeeds");
+        let source = process.x_regs[0]
+            .as_match_context()
+            .expect("source context remains intact");
+        let resumed = process.x_regs[1]
+            .as_match_context()
+            .expect("destination receives a context");
+        assert_eq!(source.bit_pos(), resumed.bit_pos());
+        assert_eq!(source.end_bit_pos(), resumed.end_bit_pos());
+        assert_eq!(resumed.bits_remaining(), 16);
+    }
+
+    #[test]
+    fn bs_start_branch_freshens_a_context_at_its_current_cursor() {
+        use std::sync::Arc;
+
+        use dreamvm_term::BinaryMatchContext;
+
+        let module = minimal_module(vec![
+            Instruction::Label { n: 1 },
+            Instruction::BsStartMatch3 {
+                mode: BsStartMode::Branch(Label(2)),
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(1),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        let mut context = BinaryMatchContext::from_bytes(Arc::from([0xAA_u8, 0xBB]));
+        context.set_bit_pos(8).expect("valid cursor");
+        process.x_regs[0] = Term::match_context(context);
+        process.ip = 0;
+
+        run(&mut process, &module, &BifTable::new(), None).expect("fresh start succeeds");
+        let source = process.x_regs[0]
+            .as_match_context()
+            .expect("source remains a context");
+        let fresh = process.x_regs[1]
+            .as_match_context()
+            .expect("destination receives a fresh context");
+        assert_eq!(source.bit_pos(), 8);
+        assert_eq!(fresh.bit_pos(), 8);
+        assert_eq!(fresh.bits_remaining(), 8);
     }
 
     #[test]
@@ -49092,7 +49160,7 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 3 },
             Instruction::BsStartMatch3 {
-                fail,
+                mode: BsStartMode::Branch(fail),
                 src: Operand::Register(Register::X(0)),
                 live: 1,
                 dst: Register::X(0),
@@ -49188,7 +49256,7 @@ mod tests {
             Instruction::Label { n: 3 },
             // bs_start_match3 X[0] -> X[0]; non-binary src branches to fail.
             Instruction::BsStartMatch3 {
-                fail,
+                mode: BsStartMode::Branch(fail),
                 src: Operand::Register(Register::X(0)),
                 live: 1,
                 dst: Register::X(0),
@@ -49315,7 +49383,7 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 3 },
             Instruction::BsStartMatch3 {
-                fail,
+                mode: BsStartMode::Branch(fail),
                 src: Operand::Register(Register::X(0)),
                 live: 1,
                 dst: Register::X(0),
@@ -49422,7 +49490,7 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 3 },
             Instruction::BsStartMatch3 {
-                fail,
+                mode: BsStartMode::Branch(fail),
                 src: Operand::Register(Register::X(0)),
                 live: 1,
                 dst: Register::X(0),
@@ -49536,7 +49604,7 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 3 },
             Instruction::BsStartMatch3 {
-                fail,
+                mode: BsStartMode::Branch(fail),
                 src: Operand::Register(Register::X(0)),
                 live: 1,
                 dst: Register::X(0),

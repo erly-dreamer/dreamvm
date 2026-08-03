@@ -33,7 +33,8 @@
 //! construction side.
 
 use dreamvm_ir::{
-    BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, Label, Operand, Register,
+    BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule, Label, Operand,
+    Register,
 };
 use dreamvm_term::{
     BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
@@ -168,8 +169,8 @@ pub fn reset_bs_match_observability() {
 pub type MatchWrites = SmallVec<[(Register, Term); 4]>;
 
 use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, peek_operand, register_slot_mut,
-    resolve_label, store_register,
+    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, register_slot_mut, resolve_label,
+    store_register,
 };
 
 /// Map `dreamvm_ir::BsFieldFlags` onto `dreamvm_term::FieldFlags`.
@@ -223,46 +224,36 @@ fn branch_fail<P: SchedulingPolicy>(
 
 /// `bs_start_match3` / `bs_start_match4` -- build a match context from `src`.
 ///
-/// If `src` is already a match context, reuse it (the `resume` case). If it is
-/// a binary, build a fresh context. Otherwise branch to `fail`.
+/// `Resume` only reuses or moves the supplied context. The other modes build a
+/// fresh context from a bitstring and either branch or fail without a target.
 pub(crate) fn start_match<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
-    fail: Label,
+    mode: BsStartMode,
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
-    // Resume-in-place no-op (binary-parse hot path): the compiler threads the
-    // context linearly through the SAME register (`bs_start_match3 x -> x`),
-    // then `bs_match x`, then a tail call carrying `x`. When that register
-    // already holds a match context, the `eval_operand` clone + `store_register`
-    // write-back below are two refcount RMW that leave the slot's value
-    // unchanged. Detect `src == dst` and confirm a live context via a no-clone
-    // peek, then skip straight to the IP advance. (A fresh, non-resume start on
-    // the same register -- the subject is still a binary -- falls through to the
-    // seeding paths below unchanged.)
-    let resume_in_place = matches!(src, Operand::Register(r) if *r == dst)
-        && peek_operand(src, process)?.as_match_context().is_some();
-    if resume_in_place {
+    if mode == BsStartMode::Resume {
+        if matches!(src, Operand::Register(register) if *register == dst) {
+            process.ip += 1;
+            return Ok(());
+        }
+        let context = eval_operand(src, process)?;
+        store_register(dst, context, process)?;
         process.ip += 1;
         return Ok(());
     }
 
     let value = eval_operand(src, process)?;
 
-    // Already a match context (resume): reuse as-is.
-    if value.as_match_context().is_some() {
-        store_register(dst, value, process)?;
+    // OTP's internal match context is itself a bitstring. Starting again from
+    // one allocates a fresh context at the current cursor; only the explicit
+    // `resume` mode above performs an allocation-free move.
+    if let Some(ctx) = value.as_match_context() {
+        store_register(dst, Term::match_context(ctx.clone()), process)?;
         process.ip += 1;
-        return Ok(());
-    }
-
-    // A byte-aligned binary (Repr::Binary, or a byte-aligned BitBinary that
-    // cannot exist post-demotion but as_binary stays total over) seeds a fresh
-    // byte context. A genuine sub-byte BitBinary (re-matching a bitstring tail)
-    // seeds the context from its bit view -- the chunk-2 path that makes
-    // `<<_:3, T/bitstring>>` then matching `T` work.
-    if let Some(ctx) = value.binary_match_context() {
+        Ok(())
+    } else if let Some(ctx) = value.binary_match_context() {
         // Whole binaries and large sub-binaries share their backing allocation.
         // The context preserves a sub-binary's byte offset without exposing it.
         store_register(dst, Term::match_context(ctx), process)?;
@@ -274,7 +265,11 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
         process.ip += 1;
         Ok(())
     } else {
-        branch_fail(process, module, fail)
+        match mode {
+            BsStartMode::Branch(fail) => branch_fail(process, module, fail),
+            BsStartMode::NoFail => Err(InterpError::GuardFailedNoBranch),
+            BsStartMode::Resume => unreachable!("resume returns before context construction"),
+        }
     }
 }
 

@@ -455,7 +455,7 @@ fn every_instruction_variant() -> Vec<Instruction> {
         Instruction::RecvMarkerClear { reference: x0 },
         Instruction::RecvMarkerUse { reference: x0 },
         Instruction::BsStartMatch4 {
-            fail,
+            mode: dreamvm_ir::BsStartMode::NoFail,
             live: 1,
             src: reg(),
             dst: x0,
@@ -516,7 +516,7 @@ fn every_instruction_variant() -> Vec<Instruction> {
             dst: x0,
         },
         Instruction::BsStartMatch3 {
-            fail,
+            mode: dreamvm_ir::BsStartMode::Resume,
             src: reg(),
             live: 1,
             dst: x0,

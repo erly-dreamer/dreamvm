@@ -10,12 +10,13 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AnalysisError, AtomLowerer, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc, FReg,
-    FactBound, FloatRegisterClobber, FrameState, FrameTransfer, HandlerKind, HeapEffect,
-    Instruction, InstructionFlow, InstructionOffset, InstructionReachability, InstructionSubsite,
-    IrError, Label, MailboxEffect, Operand, OperandRole, RaiseEffect, Register, ResumeKind,
-    RuntimeCallKind, SemanticEffect, SemanticEffectKind, StatepointReason, TypeFactKind,
-    UnresolvedOutcomeProof, XRegisterClobber, lower,
+    AnalysisError, AtomLowerer, BsStartMode, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc,
+    FReg, FactBound, FloatRegisterClobber, FrameState, FrameTransfer, HandlerEffect, HandlerKind,
+    HeapEffect, HeapValueKind, Instruction, InstructionFlow, InstructionOffset,
+    InstructionReachability, InstructionSubsite, IrError, Label, LivenessInput, MailboxEffect,
+    Operand, OperandRole, RaiseEffect, Register, ResumeKind, RuntimeCallKind, SemanticEffect,
+    SemanticEffectKind, StatepointReason, StatepointRoots, TypeFactKind, UnresolvedOutcomeProof,
+    XRegisterClobber, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
@@ -2305,6 +2306,89 @@ fn try_fixture_facts_restore_handler_frame_and_exception_registers() {
         FrameTransfer::Restore(FrameState::Open { slots: 1 })
     );
     assert_eq!(exception.target, Some(installed.target));
+
+    let try_case = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::TryCase { y: 0 })
+    });
+    let try_case_facts = facts.instruction(try_case).expect("try_case facts exist");
+    assert_eq!(try_case_facts.term_uses(), &[Register::X(3)]);
+    assert!(try_case_facts.term_definitions().contains(&Register::X(0)));
+    let try_case_success = facts
+        .edges()
+        .iter()
+        .find(|edge| {
+            edge.source == try_case && matches!(edge.kind, ControlFlowEdgeKind::FallThrough)
+        })
+        .expect("try_case falls through after consuming the handler");
+    assert_eq!(
+        try_case_success.transfer.x_clobber,
+        XRegisterClobber::From(3)
+    );
+}
+
+#[test]
+fn catch_end_fixture_reports_conditional_sparse_statepoints() {
+    let module = lower_fixture("try_catch_test");
+    let function = named_function(&module, "catch_throw", 1);
+    let facts = module
+        .analyze_function(function)
+        .expect("catch_throw/1 analyzes");
+    let catch_end = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::CatchEnd { .. })
+    });
+    let catch_end_facts = facts.instruction(catch_end).expect("catch_end facts exist");
+    let y = match module.instructions[catch_end.index()] {
+        Instruction::CatchEnd { y } => y,
+        _ => unreachable!("find_instruction returned catch_end"),
+    };
+
+    assert_eq!(
+        catch_end_facts.effects(),
+        &[
+            SemanticEffect {
+                subsite: InstructionSubsite::Instruction,
+                kind: SemanticEffectKind::Handler(HandlerEffect::Consume {
+                    kind: HandlerKind::Catch,
+                    tag: y,
+                }),
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::CatchEndStacktrace,
+                kind: SemanticEffectKind::RuntimeCall(RuntimeCallKind::Stacktrace),
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::CatchEndStacktrace,
+                kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }),
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::CatchEndStacktrace,
+                kind: SemanticEffectKind::Heap(HeapEffect::Consume(HeapValueKind::Stacktrace)),
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::CatchEndExitTuple,
+                kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: Some(3) }),
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::CatchEndExitTuple,
+                kind: SemanticEffectKind::Heap(HeapEffect::Consume(HeapValueKind::Tuple)),
+            },
+        ]
+    );
+    assert_eq!(
+        catch_end_facts.liveness_inputs(),
+        &[
+            LivenessInput {
+                subsite: InstructionSubsite::CatchEndStacktrace,
+                reason: StatepointReason::OpaqueRuntime,
+                roots: StatepointRoots::Exact(Box::from([Register::X(1), Register::X(2),])),
+            },
+            LivenessInput {
+                subsite: InstructionSubsite::CatchEndExitTuple,
+                reason: StatepointReason::GarbageCollection,
+                roots: StatepointRoots::Exact(Box::from([Register::X(1)])),
+            },
+        ]
+    );
 }
 
 #[test]
@@ -2354,10 +2438,10 @@ fn receive_facts_distinguish_message_and_timeout_resume_edges() {
     );
     assert_eq!(
         wait_facts.liveness_inputs(),
-        &[dreamvm_ir::LivenessInput {
+        &[LivenessInput {
             subsite: InstructionSubsite::Instruction,
             reason: StatepointReason::Suspension,
-            live_x_prefix: None,
+            roots: StatepointRoots::BackendDataflow,
         }]
     );
 }
@@ -2402,11 +2486,11 @@ fn compiler_execution_ir_preserves_commit_actions_and_provenance() {
         ]
     );
     assert_eq!(instruction.statepoints().len(), 1);
-    let statepoint = instruction.statepoints()[0];
+    let statepoint = &instruction.statepoints()[0];
     assert_eq!(statepoint.source, instruction.source);
     assert_eq!(statepoint.subsite, InstructionSubsite::Instruction);
     assert_eq!(statepoint.reason, StatepointReason::SendCommit);
-    assert_eq!(statepoint.live_x_prefix, None);
+    assert_eq!(statepoint.roots, StatepointRoots::BackendDataflow);
     assert!(instruction.actions().iter().any(|action| matches!(
         action.kind,
         ControlFlowEdgeKind::Resume {
@@ -2574,10 +2658,10 @@ fn reds_facts_track_trimmed_frames_calls_and_final_deallocation() {
             .instruction(subtract)
             .expect("subtract facts exist")
             .liveness_inputs(),
-        &[dreamvm_ir::LivenessInput {
+        &[LivenessInput {
             subsite: InstructionSubsite::Instruction,
             reason: StatepointReason::OpaqueRuntime,
-            live_x_prefix: Some(2),
+            roots: StatepointRoots::LiveXPrefix(2),
         }]
     );
 
@@ -2607,14 +2691,23 @@ fn bs_match_reports_exact_command_subsite_liveness() {
     let observed: Vec<_> = instruction
         .liveness_inputs()
         .iter()
-        .map(|input| (input.subsite, input.live_x_prefix))
+        .map(|input| (input.subsite, input.roots.clone()))
         .collect();
     assert_eq!(
         observed,
         [
-            (InstructionSubsite::BsMatchCommand(1), Some(1)),
-            (InstructionSubsite::BsMatchCommand(2), Some(2)),
-            (InstructionSubsite::BsMatchCommand(3), Some(3)),
+            (
+                InstructionSubsite::BsMatchCommand(1),
+                StatepointRoots::LiveXPrefix(1)
+            ),
+            (
+                InstructionSubsite::BsMatchCommand(2),
+                StatepointRoots::LiveXPrefix(2)
+            ),
+            (
+                InstructionSubsite::BsMatchCommand(3),
+                StatepointRoots::LiveXPrefix(3)
+            ),
         ]
     );
     let heap_subsites: Vec<_> = instruction
@@ -2659,15 +2752,24 @@ fn compiler_execution_ir_keeps_command_statepoints_logical() {
         .map(|statepoint| {
             assert_eq!(statepoint.source, instruction.source);
             assert_eq!(statepoint.reason, StatepointReason::GarbageCollection);
-            (statepoint.subsite, statepoint.live_x_prefix)
+            (statepoint.subsite, statepoint.roots.clone())
         })
         .collect();
     assert_eq!(
         observed,
         [
-            (InstructionSubsite::BsMatchCommand(1), Some(1)),
-            (InstructionSubsite::BsMatchCommand(2), Some(2)),
-            (InstructionSubsite::BsMatchCommand(3), Some(3)),
+            (
+                InstructionSubsite::BsMatchCommand(1),
+                StatepointRoots::LiveXPrefix(1)
+            ),
+            (
+                InstructionSubsite::BsMatchCommand(2),
+                StatepointRoots::LiveXPrefix(2)
+            ),
+            (
+                InstructionSubsite::BsMatchCommand(3),
+                StatepointRoots::LiveXPrefix(3)
+            ),
         ]
     );
     let effects: Vec<_> = instruction
@@ -2839,7 +2941,72 @@ fn static_calls_require_a_canonical_target_with_matching_arity() {
 }
 
 #[test]
-fn put_map_assoc_has_only_its_infallible_success_outcome() {
+fn control_flow_rejects_labels_owned_by_another_function() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"nonlocal_shape").unwrap(), 0, 0);
+    let first_name = AtomIndex::pack(Atom::from_utf8(b"first").unwrap(), 1, 0);
+    let second_name = AtomIndex::pack(Atom::from_utf8(b"second").unwrap(), 2, 0);
+    let functions = vec![
+        dreamvm_ir::FunctionIr {
+            name: first_name,
+            arity: 1,
+            entry: Label(1),
+        },
+        dreamvm_ir::FunctionIr {
+            name: second_name,
+            arity: 0,
+            entry: Label(2),
+        },
+    ];
+
+    let jump_instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Jump { label: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Return,
+    ];
+    let mut jump_labels = dreamvm_ir::LabelOffsets::new();
+    jump_labels.insert(Label(1), 0);
+    jump_labels.insert(Label(2), 2);
+    let jump_module = DreamModule::with_defaults(
+        name.clone(),
+        functions.clone(),
+        jump_instructions,
+        jump_labels,
+    );
+    assert!(matches!(
+        jump_module.analyze_function(&jump_module.functions[0]),
+        Err(AnalysisError::NonLocalControlTarget {
+            instruction,
+            label: Label(2),
+        }) if instruction == InstructionOffset::new(1)
+    ));
+
+    let branch_instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::IsInteger {
+            fail: Label(2),
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Return,
+    ];
+    let mut branch_labels = dreamvm_ir::LabelOffsets::new();
+    branch_labels.insert(Label(1), 0);
+    branch_labels.insert(Label(2), 3);
+    let branch_module =
+        DreamModule::with_defaults(name, functions, branch_instructions, branch_labels);
+    assert!(matches!(
+        branch_module.analyze_function(&branch_module.functions[0]),
+        Err(AnalysisError::NonLocalControlTarget {
+            instruction,
+            label: Label(2),
+        }) if instruction == InstructionOffset::new(1)
+    ));
+}
+
+#[test]
+fn put_map_assoc_without_validator_proof_retains_exception_outcome() {
     let name = AtomIndex::pack(Atom::from_utf8(b"map_shape").unwrap(), 0, 0);
     let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
     let instructions = vec![
@@ -2867,22 +3034,31 @@ fn put_map_assoc_has_only_its_infallible_success_outcome() {
     );
     let facts = module
         .analyze_function(&module.functions[0])
-        .expect("put_map_assoc has no failure outcome");
+        .expect("put_map_assoc analyzes conservatively");
     let map = InstructionOffset::new(1);
     let outcomes: Vec<_> = facts
         .edges()
         .iter()
         .filter(|edge| edge.source == map)
         .collect();
-    assert_eq!(outcomes.len(), 1);
-    assert!(matches!(outcomes[0].kind, ControlFlowEdgeKind::FallThrough));
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .any(|edge| matches!(edge.kind, ControlFlowEdgeKind::FallThrough))
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|edge| matches!(edge.kind, ControlFlowEdgeKind::ExceptionEscape))
+    );
     assert!(
         facts
             .instruction(map)
             .expect("map facts exist")
             .effects()
             .iter()
-            .all(|effect| !matches!(effect.kind, SemanticEffectKind::Raise(_)))
+            .any(|effect| matches!(effect.kind, SemanticEffectKind::Raise(RaiseEffect::May)))
     );
 }
 
@@ -2978,6 +3154,160 @@ fn lowering_rejects_bif0_target_without_otp_infallibility_contract() {
         ),
         "unexpected lowering error: {error:?}"
     );
+}
+
+#[test]
+fn lowering_preserves_all_bs_start_match_modes() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = one_function_module(
+        "bs_start_modes",
+        "run",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"bs_start_modes").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"run").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_start_match3", 153, 4),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"no_fail").unwrap())),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::XReg(1),
+                ],
+            ),
+            instr(
+                opcode("bs_start_match4", 164, 4),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"resume").unwrap())),
+                    DisasmOperand::U(2),
+                    DisasmOperand::XReg(1),
+                    DisasmOperand::XReg(2),
+                ],
+            ),
+            instr(
+                opcode("bs_start_match3", 153, 4),
+                vec![
+                    DisasmOperand::Label(3),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::XReg(3),
+                ],
+            ),
+            instr(opcode("return", 19, 0), Vec::new()),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(3)]),
+            instr(opcode("return", 19, 0), Vec::new()),
+        ],
+    );
+
+    let lowered = lower(&module, &lowerer, &make_bif_table()).expect("modes lower");
+    assert!(matches!(
+        lowered.instructions[3],
+        Instruction::BsStartMatch3 {
+            mode: BsStartMode::NoFail,
+            ..
+        }
+    ));
+    assert!(matches!(
+        lowered.instructions[4],
+        Instruction::BsStartMatch4 {
+            mode: BsStartMode::Resume,
+            ..
+        }
+    ));
+    assert!(matches!(
+        lowered.instructions[5],
+        Instruction::BsStartMatch3 {
+            mode: BsStartMode::Branch(Label(3)),
+            ..
+        }
+    ));
+
+    let facts = lowered
+        .analyze_function(&lowered.functions[0])
+        .expect("start modes have well-formed control flow");
+    let no_fail = facts
+        .instruction(InstructionOffset::new(3))
+        .expect("no-fail facts");
+    assert_eq!(no_fail.liveness_inputs().len(), 1);
+    assert_eq!(
+        no_fail.liveness_inputs()[0].roots,
+        StatepointRoots::LiveXPrefix(1)
+    );
+    assert!(no_fail.effects().iter().any(|effect| matches!(
+        effect.kind,
+        SemanticEffectKind::Heap(HeapEffect::Ensure { words: None })
+    )));
+    assert!(
+        no_fail
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect.kind, SemanticEffectKind::Raise(RaiseEffect::May)))
+    );
+
+    let resume = facts
+        .instruction(InstructionOffset::new(4))
+        .expect("resume facts");
+    assert!(resume.liveness_inputs().is_empty());
+    assert!(resume.effects().is_empty());
+    let resume_edge = facts
+        .edges()
+        .iter()
+        .find(|edge| edge.source == InstructionOffset::new(4))
+        .expect("resume fall-through edge");
+    assert!(matches!(resume_edge.kind, ControlFlowEdgeKind::FallThrough));
+    assert_eq!(resume_edge.transfer.x_clobber, XRegisterClobber::Preserve);
+}
+
+#[test]
+fn lowering_rejects_unknown_bs_start_match_atom() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = one_function_module(
+        "bs_start_modes",
+        "run",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"bs_start_modes").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"run").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_start_match3", 153, 4),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"maybe").unwrap())),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::XReg(1),
+                ],
+            ),
+            instr(opcode("return", 19, 0), Vec::new()),
+        ],
+    );
+
+    let error = lower(&module, &lowerer, &make_bif_table())
+        .expect_err("unknown start-match atom must not collapse to no-fail");
+    assert!(matches!(
+        error,
+        IrError::OperandMismatch { ref reason, .. }
+            if reason.contains("no_fail or resume")
+    ));
 }
 
 #[test]

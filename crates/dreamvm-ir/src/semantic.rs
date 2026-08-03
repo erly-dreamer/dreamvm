@@ -8,8 +8,8 @@ use dreamvm_term::{AtomIndex, BifRef, ReprView};
 use thiserror::Error;
 
 use crate::{
-    BeamSourceIdentity, BsMatchCommand, DreamModule, FReg, FunctionIr, Instruction, Label, Operand,
-    Register, SyntheticModuleGeneration,
+    BeamSourceIdentity, BsMatchCommand, BsStartMode, DreamModule, FReg, FunctionIr, Instruction,
+    Label, Operand, Register, SyntheticModuleGeneration,
 };
 
 /// Module-generation identity suitable for process-local compiler caches.
@@ -137,6 +137,10 @@ pub enum InstructionSubsite {
     Instruction,
     /// One command within a combined `bs_match` instruction.
     BsMatchCommand(u32),
+    /// Conditional stacktrace materialization within `catch_end`.
+    CatchEndStacktrace,
+    /// Conditional `{'EXIT', Reason}` construction within `catch_end`.
+    CatchEndExitTuple,
 }
 
 /// Logical reason a compiler must preserve live terms at a statepoint.
@@ -156,26 +160,37 @@ pub enum StatepointReason {
     SendCommit,
 }
 
+/// Root contract supplied by BEAM semantics at a compiler statepoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StatepointRoots {
+    /// The opcode carries no independent root contract.
+    ///
+    /// Backends must derive the complete root set from their own dataflow.
+    BackendDataflow,
+    /// The opcode declares the exact live prefix `X(0)..X(n)`.
+    LiveXPrefix(u32),
+    /// The opcode declares an exact, potentially sparse register root set.
+    Exact(Box<[Register]>),
+}
+
 /// One exact liveness input at an instruction or command subsite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LivenessInput {
     /// Instruction-local site at which values must be available.
     pub subsite: InstructionSubsite,
     /// Why this site is a compiler statepoint input.
     pub reason: StatepointReason,
-    /// Exact BEAM X-register live prefix when the opcode carries one.
-    pub live_x_prefix: Option<u32>,
+    /// Authoritative root contract for this statepoint.
+    pub roots: StatepointRoots,
 }
 
 /// Logical heap operation, independent of any selected heap layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeapEffect {
-    /// Ensure capacity and expose the supplied X-register root prefix.
+    /// Ensure heap capacity.
     Ensure {
         /// Requested heap words when the opcode states the amount.
         words: Option<u32>,
-        /// Exact live X-register prefix.
-        live: u32,
     },
     /// Consume previously reserved capacity for a logical value.
     Consume(HeapValueKind),
@@ -286,6 +301,8 @@ pub enum RuntimeCallKind {
     Send,
     /// Runtime binary initialization.
     Binary,
+    /// Runtime stacktrace materialization.
+    Stacktrace,
 }
 
 /// Whether an instruction can or must raise.
@@ -338,11 +355,6 @@ pub enum CallTarget {
         label: Label,
         /// Number of argument X registers.
         arity: u32,
-    },
-    /// Non-canonical shared-code tail target within the module.
-    SharedCode {
-        /// Target label outside the current canonical function range.
-        label: Label,
     },
     /// External MFA target.
     External {
@@ -776,11 +788,11 @@ fn whole_instruction_effect(kind: SemanticEffectKind) -> SemanticEffect {
     }
 }
 
-fn whole_instruction_input(reason: StatepointReason, live_x_prefix: Option<u32>) -> LivenessInput {
+fn whole_instruction_input(reason: StatepointReason, roots: StatepointRoots) -> LivenessInput {
     LivenessInput {
         subsite: InstructionSubsite::Instruction,
         reason,
-        live_x_prefix,
+        roots,
     }
 }
 
@@ -815,10 +827,9 @@ impl Instruction {
     pub fn visit_semantic_effects(&self, visit: &mut impl FnMut(SemanticEffect)) {
         let mut emit = |kind| visit(whole_instruction_effect(kind));
         match self {
-            Instruction::Allocate { stack_need, live } => {
+            Instruction::Allocate { stack_need, .. } => {
                 emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
                     words: Some(0),
-                    live: u32::from(*live),
                 }));
                 emit(SemanticEffectKind::Frame(FrameEffect::Open {
                     slots: *stack_need,
@@ -827,11 +838,10 @@ impl Instruction {
             Instruction::AllocateHeap {
                 stack_need,
                 heap_need,
-                live,
+                ..
             } => {
                 emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
                     words: Some(*heap_need),
-                    live: u32::from(*live),
                 }));
                 emit(SemanticEffectKind::Frame(FrameEffect::Open {
                     slots: *stack_need,
@@ -846,10 +856,9 @@ impl Instruction {
                     remaining: *remaining,
                 }));
             }
-            Instruction::TestHeap { heap_need, live } => {
+            Instruction::TestHeap { heap_need, .. } => {
                 emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
                     words: Some(*heap_need),
-                    live: *live,
                 }));
             }
             Instruction::PutList { .. } => emit(SemanticEffectKind::Heap(HeapEffect::Consume(
@@ -865,50 +874,36 @@ impl Instruction {
                 HeapEffect::Consume(HeapValueKind::Float),
             )),
             Instruction::BuildStacktrace => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: 1,
-                }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
                 emit(SemanticEffectKind::Heap(HeapEffect::Consume(
                     HeapValueKind::Stacktrace,
                 )));
             }
-            Instruction::PutMapAssoc { live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
-                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
-                    HeapValueKind::Map,
-                )));
-            }
-            Instruction::PutMapExact { fail, live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
+            Instruction::PutMapAssoc { fail, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
                 emit(SemanticEffectKind::Heap(HeapEffect::Consume(
                     HeapValueKind::Map,
                 )));
                 visit_raise_for_fail(*fail, visit);
             }
-            Instruction::PutRecord { fail, live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
+            Instruction::PutMapExact { fail, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::Map,
+                )));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::PutRecord { fail, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
                 emit(SemanticEffectKind::Heap(HeapEffect::Consume(
                     HeapValueKind::NativeRecord,
                 )));
                 visit_raise_for_fail(*fail, visit);
             }
-            Instruction::GcBif1 { fail, live, .. }
-            | Instruction::GcBif2 { fail, live, .. }
-            | Instruction::GcBif3 { fail, live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
+            Instruction::GcBif1 { fail, .. }
+            | Instruction::GcBif2 { fail, .. }
+            | Instruction::GcBif3 { fail, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
                 emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Bif));
                 visit_raise_for_fail(*fail, visit);
             }
@@ -988,7 +983,27 @@ impl Instruction {
                 emit(SemanticEffectKind::Handler(HandlerEffect::Consume {
                     kind: HandlerKind::Catch,
                     tag: *y,
-                }))
+                }));
+                visit(SemanticEffect {
+                    subsite: InstructionSubsite::CatchEndStacktrace,
+                    kind: SemanticEffectKind::RuntimeCall(RuntimeCallKind::Stacktrace),
+                });
+                visit(SemanticEffect {
+                    subsite: InstructionSubsite::CatchEndStacktrace,
+                    kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }),
+                });
+                visit(SemanticEffect {
+                    subsite: InstructionSubsite::CatchEndStacktrace,
+                    kind: SemanticEffectKind::Heap(HeapEffect::Consume(HeapValueKind::Stacktrace)),
+                });
+                visit(SemanticEffect {
+                    subsite: InstructionSubsite::CatchEndExitTuple,
+                    kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: Some(3) }),
+                });
+                visit(SemanticEffect {
+                    subsite: InstructionSubsite::CatchEndExitTuple,
+                    kind: SemanticEffectKind::Heap(HeapEffect::Consume(HeapValueKind::Tuple)),
+                });
             }
             Instruction::TryCase { y } | Instruction::TryEnd { y } => {
                 emit(SemanticEffectKind::Handler(HandlerEffect::Consume {
@@ -1008,44 +1023,66 @@ impl Instruction {
             Instruction::RecvMarkerUse { .. } => {
                 emit(SemanticEffectKind::ReceiveMarker(ReceiveMarkerEffect::Use))
             }
-            Instruction::BsStartMatch4 { fail, live, .. }
-            | Instruction::BsStartMatch3 { fail, live, .. }
-            | Instruction::BsGetInteger2 { fail, live, .. }
-            | Instruction::BsGetFloat2 { fail, live, .. }
-            | Instruction::BsGetBinary2 { fail, live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
+            Instruction::BsStartMatch4 {
+                mode: BsStartMode::Branch(fail),
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::Branch(fail),
+                ..
+            } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
                 visit_raise_for_fail(*fail, visit);
             }
-            Instruction::BsGetTail { live, .. } | Instruction::BsGetPosition { live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
+            Instruction::BsStartMatch4 {
+                mode: BsStartMode::NoFail,
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::NoFail,
+                ..
+            } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
+                // The loader does not yet carry OTP's validator proof, so
+                // compiler consumers must conservatively retain the
+                // malformed-source exception path.
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::BsStartMatch4 {
+                mode: BsStartMode::Resume,
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::Resume,
+                ..
+            } => {}
+            Instruction::BsGetInteger2 { fail, .. }
+            | Instruction::BsGetFloat2 { fail, .. }
+            | Instruction::BsGetBinary2 { fail, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::BsGetTail { .. } | Instruction::BsGetPosition { .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
             }
             Instruction::BsMatch { fail, commands, .. } => {
                 for (index, command) in commands.iter().enumerate() {
-                    let Some(live) = bs_match_live(command) else {
+                    if bs_match_live(command).is_none() {
                         continue;
-                    };
+                    }
                     let Ok(index) = u32::try_from(index) else {
                         debug_assert!(false, "bs_match command index exceeds u32");
                         break;
                     };
                     visit(SemanticEffect {
                         subsite: InstructionSubsite::BsMatchCommand(index),
-                        kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: None, live }),
+                        kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }),
                     });
                 }
                 visit_raise_for_fail(*fail, visit);
             }
-            Instruction::BsCreateBin { fail, live, .. } => {
-                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
-                    words: None,
-                    live: *live,
-                }));
+            Instruction::BsCreateBin { fail, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure { words: None }));
                 emit(SemanticEffectKind::Heap(HeapEffect::Consume(
                     HeapValueKind::Binary,
                 )));
@@ -1145,29 +1182,48 @@ impl Instruction {
             Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
                 visit(whole_instruction_input(
                     StatepointReason::GarbageCollection,
-                    Some(u32::from(*live)),
+                    StatepointRoots::LiveXPrefix(u32::from(*live)),
                 ))
             }
             Instruction::TestHeap { live, .. }
             | Instruction::PutMapAssoc { live, .. }
             | Instruction::PutMapExact { live, .. }
             | Instruction::PutRecord { live, .. }
-            | Instruction::BsStartMatch4 { live, .. }
             | Instruction::BsGetTail { live, .. }
             | Instruction::BsGetInteger2 { live, .. }
             | Instruction::BsGetFloat2 { live, .. }
             | Instruction::BsGetBinary2 { live, .. }
-            | Instruction::BsStartMatch3 { live, .. }
             | Instruction::BsGetPosition { live, .. }
             | Instruction::BsCreateBin { live, .. } => visit(whole_instruction_input(
                 StatepointReason::GarbageCollection,
-                Some(*live),
+                StatepointRoots::LiveXPrefix(*live),
             )),
+            Instruction::BsStartMatch4 {
+                mode: BsStartMode::Branch(_) | BsStartMode::NoFail,
+                live,
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::Branch(_) | BsStartMode::NoFail,
+                live,
+                ..
+            } => visit(whole_instruction_input(
+                StatepointReason::GarbageCollection,
+                StatepointRoots::LiveXPrefix(*live),
+            )),
+            Instruction::BsStartMatch4 {
+                mode: BsStartMode::Resume,
+                ..
+            }
+            | Instruction::BsStartMatch3 {
+                mode: BsStartMode::Resume,
+                ..
+            } => {}
             Instruction::GcBif1 { live, .. }
             | Instruction::GcBif2 { live, .. }
             | Instruction::GcBif3 { live, .. } => visit(whole_instruction_input(
                 StatepointReason::OpaqueRuntime,
-                Some(*live),
+                StatepointRoots::LiveXPrefix(*live),
             )),
             Instruction::BsMatch { commands, .. } => {
                 for (index, command) in commands.iter().enumerate() {
@@ -1181,14 +1237,26 @@ impl Instruction {
                     visit(LivenessInput {
                         subsite: InstructionSubsite::BsMatchCommand(index),
                         reason: StatepointReason::GarbageCollection,
-                        live_x_prefix: Some(live),
+                        roots: StatepointRoots::LiveXPrefix(live),
                     });
                 }
             }
             Instruction::BuildStacktrace => visit(whole_instruction_input(
                 StatepointReason::GarbageCollection,
-                Some(1),
+                StatepointRoots::LiveXPrefix(1),
             )),
+            Instruction::CatchEnd { .. } => {
+                visit(LivenessInput {
+                    subsite: InstructionSubsite::CatchEndStacktrace,
+                    reason: StatepointReason::OpaqueRuntime,
+                    roots: StatepointRoots::Exact(Box::from([Register::X(1), Register::X(2)])),
+                });
+                visit(LivenessInput {
+                    subsite: InstructionSubsite::CatchEndExitTuple,
+                    reason: StatepointReason::GarbageCollection,
+                    roots: StatepointRoots::Exact(Box::from([Register::X(1)])),
+                });
+            }
             Instruction::Call { .. }
             | Instruction::CallOnly { .. }
             | Instruction::CallExt { .. }
@@ -1200,7 +1268,10 @@ impl Instruction {
             | Instruction::Apply { .. }
             | Instruction::ApplyLast { .. }
             | Instruction::NifStartBifIntercept { .. } => {
-                visit(whole_instruction_input(StatepointReason::Call, None));
+                visit(whole_instruction_input(
+                    StatepointReason::Call,
+                    StatepointRoots::BackendDataflow,
+                ));
             }
             Instruction::Bif1 { .. }
             | Instruction::Bif2 { .. }
@@ -1208,16 +1279,22 @@ impl Instruction {
             | Instruction::BsInitWritable
             | Instruction::RawRaise => visit(whole_instruction_input(
                 StatepointReason::OpaqueRuntime,
-                None,
+                StatepointRoots::BackendDataflow,
             )),
             Instruction::Wait { .. } | Instruction::WaitTimeout { .. } => {
-                visit(whole_instruction_input(StatepointReason::Suspension, None))
+                visit(whole_instruction_input(
+                    StatepointReason::Suspension,
+                    StatepointRoots::BackendDataflow,
+                ))
             }
             Instruction::RemoveMessage | Instruction::Timeout => visit(whole_instruction_input(
                 StatepointReason::MailboxCommit,
-                None,
+                StatepointRoots::BackendDataflow,
             )),
-            Instruction::Send => visit(whole_instruction_input(StatepointReason::SendCommit, None)),
+            Instruction::Send => visit(whole_instruction_input(
+                StatepointReason::SendCommit,
+                StatepointRoots::BackendDataflow,
+            )),
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
@@ -1264,7 +1341,6 @@ impl Instruction {
             | Instruction::IsNonemptyList { .. }
             | Instruction::BadRecord { .. }
             | Instruction::Catch { .. }
-            | Instruction::CatchEnd { .. }
             | Instruction::Try { .. }
             | Instruction::TryCase { .. }
             | Instruction::TryEnd { .. }
@@ -1869,16 +1945,9 @@ fn branch_failure_outcome(
             FloatRegisterClobber::Preserve,
         );
     }
-    Ok(Outcome {
-        edge: ControlFlowEdge {
-            source,
-            target: None,
-            kind: ControlFlowEdgeKind::TailTransfer {
-                target: CallTarget::SharedCode { label: fail },
-            },
-            transfer: failure_transfer(instruction),
-        },
-        target_state: None,
+    Err(AnalysisError::NonLocalControlTarget {
+        instruction: source,
+        label: fail,
     })
 }
 
@@ -2014,16 +2083,9 @@ fn jump_outcome(
             transfer.float_clobber,
         );
     }
-    Ok(Outcome {
-        edge: ControlFlowEdge {
-            source,
-            target: None,
-            kind: ControlFlowEdgeKind::TailTransfer {
-                target: CallTarget::SharedCode { label },
-            },
-            transfer,
-        },
-        target_state: None,
+    Err(AnalysisError::NonLocalControlTarget {
+        instruction: source,
+        label,
     })
 }
 
@@ -2595,20 +2657,37 @@ fn success_x_clobber(instruction: &Instruction) -> XRegisterClobber {
         | Instruction::PutRecord { live, .. }
         | Instruction::PutMapAssoc { live, .. }
         | Instruction::PutMapExact { live, .. }
-        | Instruction::BsStartMatch4 { live, .. }
         | Instruction::BsGetTail { live, .. }
         | Instruction::BsGetInteger2 { live, .. }
         | Instruction::BsGetFloat2 { live, .. }
         | Instruction::BsGetBinary2 { live, .. }
-        | Instruction::BsStartMatch3 { live, .. }
         | Instruction::BsGetPosition { live, .. }
         | Instruction::BsCreateBin { live, .. } => XRegisterClobber::From(*live),
+        Instruction::BsStartMatch4 {
+            mode: BsStartMode::Branch(_) | BsStartMode::NoFail,
+            live,
+            ..
+        }
+        | Instruction::BsStartMatch3 {
+            mode: BsStartMode::Branch(_) | BsStartMode::NoFail,
+            live,
+            ..
+        } => XRegisterClobber::From(*live),
+        Instruction::BsStartMatch4 {
+            mode: BsStartMode::Resume,
+            ..
+        }
+        | Instruction::BsStartMatch3 {
+            mode: BsStartMode::Resume,
+            ..
+        } => XRegisterClobber::Preserve,
         Instruction::BsMatch { commands, .. } => commands
             .iter()
             .filter_map(bs_match_live)
             .min()
             .map_or(XRegisterClobber::Preserve, XRegisterClobber::From),
         Instruction::BuildStacktrace => XRegisterClobber::From(1),
+        Instruction::TryCase { .. } => XRegisterClobber::From(3),
         Instruction::Call { .. }
         | Instruction::CallOnly { .. }
         | Instruction::CallExt { .. }
@@ -2769,7 +2848,6 @@ fn branch_fail_label(instruction: &Instruction) -> Label {
         | Instruction::IsTuple { fail, .. }
         | Instruction::IsNonemptyList { fail, .. }
         | Instruction::TestArity { fail, .. }
-        | Instruction::BsStartMatch4 { fail, .. }
         | Instruction::BsMatch { fail, .. }
         | Instruction::BsSkipBits2 { fail, .. }
         | Instruction::BsTestTail2 { fail, .. }
@@ -2777,7 +2855,6 @@ fn branch_fail_label(instruction: &Instruction) -> Label {
         | Instruction::BsGetInteger2 { fail, .. }
         | Instruction::BsGetFloat2 { fail, .. }
         | Instruction::BsGetBinary2 { fail, .. }
-        | Instruction::BsStartMatch3 { fail, .. }
         | Instruction::BsCreateBin { fail, .. }
         | Instruction::BsGetUtf8 { fail, .. }
         | Instruction::BsGetUtf16 { fail, .. }
@@ -2802,6 +2879,14 @@ fn branch_fail_label(instruction: &Instruction) -> Label {
         | Instruction::IsFunction2 { fail, .. }
         | Instruction::IsBoolean { fail, .. }
         | Instruction::IsBitstring { fail, .. } => *fail,
+        Instruction::BsStartMatch4 {
+            mode: BsStartMode::Branch(fail),
+            ..
+        }
+        | Instruction::BsStartMatch3 {
+            mode: BsStartMode::Branch(fail),
+            ..
+        } => *fail,
         _ => unreachable!("InstructionFlow::Branch must carry one failure label"),
     }
 }

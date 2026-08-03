@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::{
     ControlFlowEdgeKind, FReg, FunctionFacts, FunctionSourceIdentity, InstructionOffset,
     InstructionReachability, InstructionSource, InstructionSubsite, LogicalRegisterTransfer,
-    Register, SemanticEffect, StatepointReason, UnresolvedOutcomeProof,
+    Register, SemanticEffect, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
 };
 
 /// Owned, backend-neutral compiler view of one lowered function.
@@ -160,11 +160,10 @@ pub struct ExecutionAction {
 /// One logical compiler statepoint at an instruction or command subsite.
 ///
 /// This value preserves the exact liveness input supplied by BEAM semantics.
-/// It does not claim that an X-register prefix is the complete live set, and it
-/// does not assign any logical value to a physical root location. Backends must
-/// combine this input with their own dataflow before selecting a storage or
-/// synchronization strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// It does not assign any logical value to a physical root location. Backends
+/// must honor the root contract before selecting a storage or synchronization
+/// strategy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExecutionStatepoint {
     /// Exact instruction and module-generation identity.
     pub source: InstructionSource,
@@ -172,11 +171,8 @@ pub struct ExecutionStatepoint {
     pub subsite: InstructionSubsite,
     /// Semantic reason values must be available at this site.
     pub reason: StatepointReason,
-    /// Exact BEAM X-register live prefix when the opcode carries one.
-    ///
-    /// `None` means the opcode provides no prefix. It does not mean that no
-    /// terms are live.
-    pub live_x_prefix: Option<u32>,
+    /// Authoritative root contract supplied by BEAM semantics.
+    pub roots: StatepointRoots,
 }
 
 impl FunctionFacts {
@@ -238,7 +234,7 @@ impl From<&FunctionFacts> for CompilerExecutionIr {
                         source: instruction.source,
                         subsite: input.subsite,
                         reason: input.reason,
-                        live_x_prefix: input.live_x_prefix,
+                        roots: input.roots.clone(),
                     })
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),

@@ -91,10 +91,10 @@ that need sets own their storage and deduplication policy.
 A definition is a concrete instruction write, including an invalid-value write
 such as `send` performs to X(1). It is not a complete invalidation set: calls
 write their result to X(0), but their semantic invalidation of other X and float
-registers needs a separate liveness-input vocabulary. Frame exits similarly
-change Y-register lifetime without writing values. These visitors are therefore
-exact value-access facts, but are not sufficient by themselves to build a
-backward liveness pass.
+registers needs separate edge-transfer facts. Frame exits similarly change
+Y-register lifetime without writing values. These visitors are therefore exact
+value-access facts, but are not sufficient by themselves to build a backward
+liveness pass.
 
 `InstructionFlow` classifies normal semantic control flow without duplicating
 the execution opcode enum. `visit_label_targets` reports concrete branch,
@@ -123,8 +123,16 @@ rescanning for `FuncInfo` or inferring an end from label numbering.
   transfer on each edge;
 - orthogonal logical heap, frame, handler, mailbox, receive-marker, call,
   suspension, send-commit, and raise effects; and
-- statepoint liveness inputs, including each allocating subsite within a
-  combined `BsMatch` command list.
+- statepoint root contracts, including each allocating subsite within a
+  combined `BsMatch` command list and each conditional allocation within
+  `CatchEnd`.
+
+`StatepointRoots` is the single source of liveness authority at a statepoint.
+`LiveXPrefix(n)` carries an opcode's exact `X(0)..X(n)` contract,
+`Exact(registers)` carries a potentially sparse register set, and
+`BackendDataflow` requires the compiler to derive roots from its own dataflow.
+Heap ensure effects describe capacity only. They do not duplicate a live prefix
+or override the statepoint root contract.
 
 Analysis validates structural rules only on reachable instructions. This is
 necessary because length-preserving loader rewrites leave dead residual
@@ -137,6 +145,13 @@ liveness, and source information for unreachable instructions.
 open frame, tail calls validate their exact closing shape, and receive waits
 preserve either valid state. Static local calls must name a canonical function
 entry with matching arity.
+Branches and jumps into another canonical function are rejected as non-local
+control targets. The only exception is OTP's recognized `function_clause`
+prologue, which analysis models as an exception outcome rather than shared code.
+
+`put_map_assoc` retains a failure outcome because executable IR does not carry
+OTP validator proof that its source is a map. This is conservative even though
+validated OTP output normally establishes that proof before the instruction.
 
 `FrameTransfer` describes logical BEAM state only. It does not choose stack
 layout, root slots, safepoint encoding, term representation, or a native ABI.
@@ -176,9 +191,10 @@ logical overlay rather than another opcode definition:
   effects without copying its term-bearing operands.
 - `ExecutionAction` projects one reachable CFG outcome, its optional
   function-local target, and its complete logical register and frame transfer.
-- `ExecutionStatepoint` projects one exact liveness input at an instruction or
-  `bs_match` command subsite. Its optional X-register prefix is an opcode input,
-  not a complete root set.
+- `ExecutionStatepoint` projects one exact root contract at an instruction,
+  `bs_match` command, or conditional `catch_end` subsite. Prefix and sparse
+  roots are complete opcode contracts. `BackendDataflow` makes the compiler's
+  own dataflow authoritative when the opcode supplies no independent set.
 
 The overlay keeps dead residual instructions and unresolved source proofs
 explicit. It does not classify effects into replay-safe groups or select term
@@ -281,7 +297,7 @@ source code-server admission and the CLI's deterministic build-time OTP image
 producer. No executable carries the payload yet. These functions are
 intentionally not a public boot-image promise or multi-module envelope.
 
-Schema version 4 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 5 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -290,10 +306,13 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
-Schema 4 retains allocation liveness operands on `put_record`,
+Schema 5 retains allocation liveness operands on `put_record`,
 `put_map_assoc`, and `put_map_exact`. It also persists the exact lowered offsets
 paired by an atomic source `call_last` or `call_ext_last`, so decoding cannot
 mistake an arbitrary adjacent `Deallocate` and tail call for one source opcode.
+Binary match-start instructions retain their distinct branch, `no_fail`, and
+`resume` modes. In particular, `resume` is an existing-context move or no-op,
+not a fresh match-context allocation with an encoded failure label.
 
 The payload preserves the complete BEAM import table in declaration order as a
 top-level `DreamModule::imports` field. Imports are runtime linkage input, not
@@ -302,7 +321,7 @@ binding reconstruct OTP export-entry visibility even when an import is never
 reached by a lowered instruction. Schema 3 added this field and rejects older
 payloads before atom admission.
 
-The schema-2 `NifStart` rule remains in schema 4: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 5: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA
@@ -430,15 +449,18 @@ internal instruction rendering; it is a regression check for DREAM's
 representation, not an OTP oracle.
 Focused semantic-fact checks cover recursive calls and branch joins, exact
 frame opening, trimming, and closing in `bif_reduction_cost:reds/1`, try-handler
-restoration, receive message and timeout resumes, fused fun-tail dead residuals,
-and per-command `bs_match` liveness. Compiler-overlay checks preserve exact
-send and mailbox commit effects and actions in `trace_events`, plus every
-allocating command statepoint in `bin_match`. A constructed registry-binding
-check proves identical raw source identity cannot erase a VM-local `BifRef`.
-Constructed malformed functions prove that
-standalone frame mismatches and contradictory joins remain typed errors. The
-complete real-fixture corpus is analyzed as an executable-opcode census and
-pins the one explicit no-return tail-call proof dependency described above.
+restoration and `try_case` X-register invalidation in
+`try_catch_test:safe_divide/2`, conditional sparse `catch_end` roots in
+`try_catch_test:catch_throw/1`, receive message and timeout resumes, fused
+fun-tail dead residuals, and per-command `bs_match` liveness. Compiler-overlay
+checks preserve exact send and mailbox commit effects and actions in
+`trace_events`, plus every allocating command statepoint in `bin_match`. A
+constructed registry-binding check proves identical raw source identity cannot
+erase a VM-local `BifRef`. Constructed malformed functions prove that
+standalone frame mismatches, cross-function control targets, and contradictory
+joins remain typed errors. The complete real-fixture corpus is analyzed as an
+executable-opcode census and pins the one explicit no-return tail-call proof
+dependency described above.
 The relocatable schema corpus constructs and round-trips every current
 instruction, operand, binary command, binary segment, operand role, fact kind,
 and fact-bound shape. Focused corruption tests cover payload, instruction,

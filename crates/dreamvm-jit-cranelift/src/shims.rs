@@ -2146,38 +2146,6 @@ mod shims_impl {
     // interpreter dispatch. Slot-boundary GC only, like `put_tuple`.
     // -----------------------------------------------------------------------
 
-    /// True if the register named by operand encoding `enc` holds a live match
-    /// context (the `bs_start_match3 x -> x` resume-in-place case).
-    ///
-    /// # Safety
-    ///
-    /// `frame` must be valid; register slots hold initialized `Term`s.
-    unsafe fn reg_slot_is_match_context(frame: *mut JitFrame, enc: u64) -> bool {
-        if enc & LIT_FLAG != 0 {
-            return false;
-        }
-        if enc & Y_REG_FLAG != 0 {
-            let idx = (enc & !Y_REG_FLAG) as usize;
-            let y_len = unsafe { (*frame).y_len };
-            if idx >= y_len {
-                return false;
-            }
-            // SAFETY: idx < y_len; the slot holds an initialized Term.
-            unsafe {
-                (*(*frame).y_regs.add(y_len - 1 - idx))
-                    .as_match_context()
-                    .is_some()
-            }
-        } else {
-            let idx = enc as usize;
-            if idx >= X_REG_COUNT {
-                return false;
-            }
-            // SAFETY: idx < X_REG_COUNT; the slot holds an initialized Term.
-            unsafe { (*(*frame).x_regs.add(idx)).as_match_context().is_some() }
-        }
-    }
-
     /// A mutable borrow of the register slot named by operand encoding `enc`, or
     /// `None` for a literal (no slot) or an out-of-range index.
     ///
@@ -2243,40 +2211,40 @@ mod shims_impl {
         }
     }
 
-    /// `bs_start_match3`/`bs_start_match4` -- build (or resume) a match context
-    /// in `dst` from `src`. Mirrors `dispatch::binary::start_match`.
+    /// Build or resume a match context for `bs_start_match3` and
+    /// `bs_start_match4`. Mirrors `dispatch::binary::start_match`.
     ///
-    /// `src_enc`/`dst_enc` are operand encodings. Returns `0` on success
-    /// (context seeded or resumed) and `1` when `src` is not a bitstring/context
-    /// (branch to the opcode's fail label). The `src == dst` resume-in-place case
-    /// (the linear-threaded hot path) is a no-op.
+    /// `src_enc` and `dst_enc` are operand encodings. `mode` is one for the
+    /// allocation-free resume form and zero for a fresh start. Returns zero on
+    /// success and one when a fresh-start source is not a bitstring.
     pub extern "C" fn shim_bs_start_match(
         frame: *mut JitFrame,
         _ctx: u64,
         src_enc: u64,
         dst_enc: u64,
-        _unused: u64,
+        mode: u64,
     ) -> u64 {
-        // Resume-in-place: `bs_start_match3 x -> x` where x already holds a live
-        // context is a no-op (no clone / re-box), matching the interpreter's
-        // `resume_in_place` fast path.
-        if src_enc == dst_enc {
-            // SAFETY: frame is valid.
-            if unsafe { reg_slot_is_match_context(frame, dst_enc) } {
+        if mode != 0 {
+            if src_enc == dst_enc {
                 return 0;
             }
-        }
-        // SAFETY: frame is valid.
-        let value = unsafe { decode_operand(frame, src_enc) };
-        // Already a match context (resume): reuse as-is.
-        if value.as_match_context().is_some() {
+            // SAFETY: frame is valid.
+            let value = unsafe { decode_operand(frame, src_enc) };
             // SAFETY: frame is valid.
             unsafe { write_reg_enc(frame, dst_enc, value) };
             return 0;
         }
-        // Whole binaries and large sub-binaries share their exact byte window;
-        // a sub-byte bitstring seeds from its bit view.
-        if let Some(ctx) = value.binary_match_context() {
+        // SAFETY: frame is valid.
+        let value = unsafe { decode_operand(frame, src_enc) };
+        // OTP treats an internal match context as a bitstring. A non-resume
+        // start allocates a fresh context at its current cursor.
+        if let Some(ctx) = value.as_match_context() {
+            // SAFETY: frame is valid.
+            unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx.clone())) };
+            0
+        } else if let Some(ctx) = value.binary_match_context() {
+            // Whole binaries and large sub-binaries share their exact byte
+            // window; a sub-byte bitstring seeds from its bit view.
             // SAFETY: frame is valid.
             unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
             0
@@ -2286,7 +2254,7 @@ mod shims_impl {
             unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
             0
         } else {
-            // Not a bitstring -> branch to the opcode's fail label.
+            // Not a bitstring: branch or raise according to the source mode.
             1
         }
     }

@@ -91,7 +91,7 @@ pub use semantic::{
     InstructionReachability, InstructionSource, InstructionState, InstructionSubsite,
     LivenessInput, LogicalRegisterTransfer, MailboxEffect, ModuleGenerationIdentity, RaiseEffect,
     ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
-    StatepointReason, UnresolvedOutcomeProof, XRegisterClobber,
+    StatepointReason, StatepointRoots, UnresolvedOutcomeProof, XRegisterClobber,
 };
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
@@ -166,6 +166,34 @@ impl Label {
     /// BIF-family instructions that are not guarded (i.e. they trap on
     /// arithmetic error rather than branching to an error handler).
     pub const NO_FAIL: Label = Label(0);
+}
+
+/// Source-level operating mode for `bs_start_match3` and `bs_start_match4`.
+///
+/// OTP gives the atom operands `no_fail` and `resume` different execution
+/// contracts. `no_fail` starts a fresh match context under a validator proof
+/// that the source is a bitstring. `resume` only reuses or moves an existing
+/// context and performs no allocation. Keeping those atoms distinct prevents
+/// compiler consumers from manufacturing a garbage-collection statepoint on
+/// the binary-parser resume path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BsStartMode {
+    /// Start a context and branch when the source is not a bitstring.
+    Branch(Label),
+    /// Start a context under OTP's no-failure type proof.
+    NoFail,
+    /// Reuse or move the existing match context without allocation.
+    Resume,
+}
+
+impl BsStartMode {
+    /// Concrete failure label for the branching form.
+    pub const fn branch_label(self) -> Option<Label> {
+        match self {
+            Self::Branch(label) => Some(label),
+            Self::NoFail | Self::Resume => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,14 +1726,14 @@ pub enum Instruction {
     /// Branches to `fail` if `src` is not a binary.  `live` is the number of
     /// live X-registers at this point (GC hint).
     ///
-    /// `fail` may be the special atoms `no_fail` or `resume`:
+    /// `mode` retains the special atoms `no_fail` and `resume`:
     /// - `no_fail`: the compiler guarantees `src` is a binary; no branch.
     /// - `resume`: reuse the existing match context (nop if context == dst).
     ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab` `bs_start_match4`.
     BsStartMatch4 {
-        /// Failure label (or `Label::NO_FAIL` for `no_fail`/`resume` hints).
-        fail: Label,
+        /// Branch, validator-proved start, or allocation-free resume mode.
+        mode: BsStartMode,
         /// Number of live X-registers for collection at this point.
         live: u32,
         /// Source operand (the binary or existing match context).
@@ -1934,8 +1962,8 @@ pub enum Instruction {
     ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab:1267` `i_bs_start_match3`.
     BsStartMatch3 {
-        /// Failure label (or `Label::NO_FAIL`).
-        fail: Label,
+        /// Branch, validator-proved start, or allocation-free resume mode.
+        mode: BsStartMode,
         /// Source binary operand.
         src: Operand,
         /// Live X-register count (GC hint).
@@ -2583,6 +2611,11 @@ impl Instruction {
                     visit_target(*label);
                 }
             }
+            Instruction::BsStartMatch4 { mode, .. } | Instruction::BsStartMatch3 { mode, .. } => {
+                if let Some(label) = mode.branch_label() {
+                    visit_target(label);
+                }
+            }
             Instruction::IsEqExact { fail, .. }
             | Instruction::IsGe { fail, .. }
             | Instruction::IsLt { fail, .. }
@@ -2615,7 +2648,6 @@ impl Instruction {
             | Instruction::Catch { fail, .. }
             | Instruction::Try { fail, .. }
             | Instruction::TestArity { fail, .. }
-            | Instruction::BsStartMatch4 { fail, .. }
             | Instruction::BsMatch { fail, .. }
             | Instruction::BsSkipBits2 { fail, .. }
             | Instruction::BsTestTail2 { fail, .. }
@@ -2623,7 +2655,6 @@ impl Instruction {
             | Instruction::BsGetInteger2 { fail, .. }
             | Instruction::BsGetFloat2 { fail, .. }
             | Instruction::BsGetBinary2 { fail, .. }
-            | Instruction::BsStartMatch3 { fail, .. }
             | Instruction::BsCreateBin { fail, .. }
             | Instruction::BsGetUtf8 { fail, .. }
             | Instruction::BsGetUtf16 { fail, .. }
