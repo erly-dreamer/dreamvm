@@ -21,6 +21,13 @@ unsafe-arena = [
     "dreamvm-mailbox/unsafe-arena",
     "dreamvm-error/unsafe-arena",
 ]
+# Temporary non-owning term-kernel vertical. The process layer forwards the
+# selection to its safe ProcessHeap owner; no process chooses a representation
+# at runtime.
+term-heap-kernel-migration = [
+    "dreamvm-gc/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

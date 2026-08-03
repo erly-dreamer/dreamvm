@@ -15,6 +15,9 @@ default = ["unsafe-arena"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the arena collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
+# Temporary V0 non-owning term-kernel vertical. The runtime forwards the one
+# build-wide selection to the scheduler and its process/heap stack.
+term-heap-kernel-migration = ["dreamvm-sched/term-heap-kernel-migration"]
 # TEST-ONLY leaf-JIT wiring. The VM library (layer 7) must NOT depend on
 # `dreamvm-jit-cranelift` (layer 8) in its RUNTIME graph -- the production factory
 # is wired at the `dreamvm-cli` composition root (layer 9). But the JIT

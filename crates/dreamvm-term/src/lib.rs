@@ -61,6 +61,10 @@
 //!   address-mode, collector/root-authority, and fragment-ownership
 //!   experiments. It does not change the production `Term`, mailbox, or
 //!   collector.
+//! - `term-heap-kernel-migration` selects the temporary V0 authority boundary
+//!   for the non-owning kernel. It is mutually exclusive with the old arena
+//!   authority and every native entry that still consumes the owning `Term`
+//!   ABI.
 //!
 //! # BEAM term ordering
 //!
@@ -71,6 +75,19 @@
 //! ```
 //!
 //! Resources rank with refs. See `term::term_rank` for the full mapping.
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "unsafe-arena"))]
+compile_error!(
+    "`term-heap-kernel-migration` and the legacy `unsafe-arena` heap authority cannot coexist"
+);
+
+#[cfg(all(
+    feature = "term-heap-kernel-migration",
+    feature = "legacy-owning-term-abi"
+))]
+compile_error!(
+    "`term-heap-kernel-migration` cannot coexist with the legacy owning `Term` ABI required by generated-native entry"
+);
 
 // Copy destinations and the scheduler's thread-local process-arena context.
 #[cfg(feature = "term-address-tournament")]
@@ -109,6 +126,8 @@ pub mod fragment_tournament;
 mod cons_pool;
 mod float_fmt;
 mod identity;
+#[cfg(feature = "legacy-owning-term-abi")]
+mod legacy_owning_term_abi;
 mod magic;
 pub mod match_context;
 #[allow(unsafe_code)]
@@ -174,6 +193,9 @@ pub use identity::{
     LocalPidIdentityKey, LocalRefIdentityKey, NodeName, Pid, Port, Ref, magic_ref_counter_words,
     next_ref_counter, ref_counter_words, ref_counter_words_with_thread_id,
 };
+#[cfg(feature = "legacy-owning-term-abi")]
+#[doc(hidden)]
+pub use legacy_owning_term_abi::LegacyOwningTermAbi;
 pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
 pub use off_heap::{OffHeapTerm, TupleElementError};

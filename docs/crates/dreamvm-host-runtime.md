@@ -64,6 +64,13 @@ not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
 [native process capability boundary](../design/native-process-capability-boundary.md).
 
+The optional `dreamvm` dependency has implicit defaults disabled. A composition
+root selects the facade's heap policy explicitly; enabling host-runtime's
+`beam` capability does not silently turn on the old arena. The ordinary CLI
+still selects its arena and JIT features explicitly, while the temporary safe
+term-kernel composition remains possible. See the
+[term-heap kernel build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
+
 ## Runtime model
 
 ### Off-VM access

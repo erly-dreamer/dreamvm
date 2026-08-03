@@ -240,6 +240,11 @@ pub struct ProcessHeap {
     /// the snapshot vectors above.
     #[cfg(feature = "unsafe-arena")]
     regions: Box<HeapRegions>,
+    /// Zero-sized proof that this safe ProcessHeap is the sole heap authority
+    /// for the temporary non-owning family-migration build. External manifest
+    /// attachments remain a lazy or sparse higher-layer sidecar.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    _migration_authority: crate::migration_authority::MigrationHeapAuthority,
 }
 
 #[cfg(feature = "unsafe-arena")]
@@ -309,6 +314,8 @@ impl ProcessHeap {
             // remain stable if the containing Process moves.
             #[cfg(feature = "unsafe-arena")]
             regions: Box::new(HeapRegions::new()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _migration_authority: crate::migration_authority::MigrationHeapAuthority::new(),
         }
     }
 

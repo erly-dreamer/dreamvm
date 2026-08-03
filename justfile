@@ -113,6 +113,10 @@ plt-check: _guard-cargo-target
 check-layers: _guard-cargo-target
     cargo xtask check-layers
 
+# Temporary term-kernel build-authority and safe object-emission matrix.
+term-heap-kernel-matrix: _guard-cargo-target
+    bash scripts/check-term-heap-kernel-matrix.sh
+
 # Format the workspace.
 fmt:
     cargo fmt --all

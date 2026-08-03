@@ -19,6 +19,15 @@ term-address-tournament = []
 # pointer, external-owner, header, and collector-control bit allocation. The
 # feature adds no production module or public API.
 term-heap-word-proof = []
+# Temporary V0 compile-time boundary for the selected non-owning term and heap
+# kernel. It adds authority and family-transition scaffolding only; constructors
+# remain on the legacy representation until the V1 vertical crosses them once.
+term-heap-kernel-migration = []
+# Internal witness selected by every native entry that still consumes the
+# owning `Term` word ABI. The term crate is Cargo's feature-unification
+# convergence point, so it rejects this witness when the temporary migration
+# kernel is selected. Safe lowering and AOT object inspection do not need it.
+legacy-owning-term-abi = []
 # Use one safe `Box` allocation per cons cell instead of the default
 # thread-local slab pool. This changes allocation only; term semantics and the
 # public API stay the same. See ADR 0009.

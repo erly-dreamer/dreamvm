@@ -859,11 +859,15 @@ work.
 - The one-way compile-time family boundary and bidirectional ownership and
   trace bridge have not yet proved that a collector can never see an
   untraceable mixed graph.
-- The safe new-word owner backend and the replacement `unsafe-arena` authority
-  have not yet been separated from the current arena assumptions or made
-  impossible to activate together.
-- Feature-on VM admission has not yet proved that all generated native
-  execution is disabled until RA-6 is complete.
+- The safe new-word owner backend still has to replace its snapshot control,
+  but the temporary build authority now makes it impossible to activate with
+  `unsafe-arena`. Its zero-sized `ProcessHeap` witness preserves the current
+  safe heap and process layouts and adds no eager manifest.
+- Feature-on VM admission now rejects the shared legacy owning-term ABI
+  required by every dynamic JIT and retained AOT entry. Safe lowering and AOT
+  object inspection remain available. The exact feature matrix and diagnostic
+  checks live in the
+  [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 
 These facts require design and proof, not a benchmark between arbitrary heap
 variants. If any proof fails, report the failed invariant and design the

@@ -12,10 +12,18 @@ unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-mailbox/unsafe-arena",
 ]
+# Temporary interpreter-only non-owning term-kernel vertical. The interpreter
+# sees the selected family boundary and safe ProcessHeap through one additive
+# build feature; it does not branch per opcode or process.
+term-heap-kernel-migration = [
+    "dreamvm-term/term-heap-kernel-migration",
+    "dreamvm-gc/term-heap-kernel-migration",
+    "dreamvm-process/term-heap-kernel-migration",
+]
 # Expose the interpreter-to-JIT inversion point. `dreamvm-jit-cranelift`
 # depends on this crate and implements the hook; the top-level runtime registers
 # it without introducing a dependency cycle. Default builds omit the seam.
-unsafe-jit = []
+unsafe-jit = ["dreamvm-term/legacy-owning-term-abi"]
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The
 # forwarded native-boundary observer attributes an exact external call through

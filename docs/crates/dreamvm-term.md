@@ -425,6 +425,13 @@ contains its audited tagged-pointer kernel.
   32-bit pointer backend. It adds no library module or public API. The
   [proof packet](../perf/experiments/term-heap-word-proof.md) records the exact
   ranges and the root-authority facts that still block production integration.
+- `term-heap-kernel-migration` selects the temporary safe V0 build authority.
+  It changes no constructor yet and is rejected if Cargo also selects either
+  `unsafe-arena` or the internal `legacy-owning-term-abi` requirement. Every
+  generated native entry forwards the latter requirement. Safe lowering and
+  AOT object inspection remain available. The
+  [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
+  records the complete composition matrix and deletion condition.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

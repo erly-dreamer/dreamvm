@@ -93,6 +93,11 @@ The follow-on
 provides the safe consuming term-layer lifetime nucleus and exact attachment
 epoch behavior while leaving fragment storage, root policy, and production
 `Term` integration to their owning higher layers.
+The temporary
+[term-heap kernel build authority](experiments/term-heap-kernel-build-authority.md)
+makes the safe migration heap mutually exclusive with the old arena and every
+generated native entry while preserving safe lowering and AOT object
+inspection.
 
 The maintainer-only process-density packet runs the same committed
 `spawn_idle.beam` on DREAM and the mise-pinned OTP runtime. The `dreamvm run`

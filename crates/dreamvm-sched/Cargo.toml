@@ -76,6 +76,15 @@ unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-interp/unsafe-arena",
 ]
+# Select the temporary interpreter-only term-kernel vertical for the complete
+# scheduler-owned process stack. This is one compile-time selection, never a
+# per-process mode.
+term-heap-kernel-migration = [
+    "beam",
+    "dreamvm-gc/term-heap-kernel-migration",
+    "dreamvm-process/term-heap-kernel-migration",
+    "dreamvm-interp/term-heap-kernel-migration",
+]
 # JIT native-resume gate (#25). Compiles the per-worker `FastResumeProbe`
 # install (in `install_vm_globals`) + the type-erased scheduler-quiet reader +
 # the raw run-queue / io accessors it uses. Forwards to the interp seam that

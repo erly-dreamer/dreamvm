@@ -516,6 +516,14 @@ making this crate depend on `dreamvm-jit-cranelift`. The top-level runtime
 registers a factory, and the interpreter asks the hook only at eligible call
 sites.
 
+The feature also forwards `dreamvm-term/legacy-owning-term-abi`. This names
+the current generated-code term contract rather than an interpreter policy.
+Cargo therefore rejects every live or retained native entry when the temporary
+`term-heap-kernel-migration` feature is selected, without adding per-opcode
+checks. Safe interpretation and compiler lowering remain available. The
+[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
+records the checked composition matrix.
+
 The hook receives the running process's `Arc<BifTable>`. When compiled code
 falls back through a fresh interpreter process, that process retains the same
 owner before constructing its dispatcher. Scheduled execution therefore has

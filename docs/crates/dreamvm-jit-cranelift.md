@@ -286,6 +286,14 @@ without that feature, `run_or_interpret` remains a safe interpreter path. The
 workspace's normal CLI feature set enables JIT execution, while an
 interpreter-only CLI build remains supported and tested.
 
+Every `unsafe-jit` composition also selects the term crate's temporary
+`legacy-owning-term-abi` requirement. `CraneliftLeafJit` owns that zero-sized
+witness and lends it to the one raw invocation kernel used by dynamic and
+retained static entries. The term-kernel migration build rejects the witness
+globally. Cranelift IR lowering, object emission, and object inspection remain
+available because they do not enter generated text. See the
+[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
+
 Cranelift construction and runtime binding use safe APIs. Generated code
 is placed in one contiguous arena reservation per compiler, sized under
 PC-rel32 reach, so colocated JIT-to-JIT calls cannot produce the relocation

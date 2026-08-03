@@ -82,6 +82,13 @@ production runtime collector. It does not expose or infer tagged-pointer
 identity, and it does not replace the arena collector's tracing and root
 rewriting contract.
 
+The temporary `term-heap-kernel-migration` feature uses this safe backend and
+adds one private, zero-sized heap-authority witness to `ProcessHeap`. It adds no
+attachment table or eager per-process allocation. Cargo rejects selecting it
+with `unsafe-arena`, and focused 64-bit layout guards retain the existing
+72-byte `ProcessHeap` and 784-byte process hot-record baselines. See the
+[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
+
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
 

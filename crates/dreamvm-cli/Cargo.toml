@@ -19,7 +19,7 @@ name = "dreamvm"
 path = "src/main.rs"
 
 [dependencies]
-dreamvm = { path = "../dreamvm" }
+dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
@@ -183,6 +183,15 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "embedded-source", "unsafe-jit", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
+# Maintainer-only composition of the temporary V0 non-owning term-kernel
+# vertical. It must be selected with `--no-default-features`; the default arena
+# and generated-native execution features are intentionally incompatible.
+term-heap-kernel-migration = [
+    "dreamvm/term-heap-kernel-migration",
+    "dreamvm-interp/term-heap-kernel-migration",
+    "dreamvm-jit-cranelift/term-heap-kernel-migration",
+    "dreamvm-sched/term-heap-kernel-migration",
+]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
 # (optional dep, compiled only when enabled), turns on the interpreter's
 # `LeafJitHook` seam, and `main` registers the Cranelift factory at startup.

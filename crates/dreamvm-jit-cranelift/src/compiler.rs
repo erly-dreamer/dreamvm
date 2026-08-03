@@ -131,6 +131,8 @@ use dreamvm_ir::{
     BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole,
     Register, TypeFactKind,
 };
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_term::LegacyOwningTermAbi;
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
 };
@@ -18326,6 +18328,9 @@ pub fn run_or_interpret(
 /// (it owns a `JITModule`) is sound here.
 #[cfg(feature = "unsafe-jit")]
 pub struct CraneliftLeafJit {
+    /// Compile-time proof that this hook may enter code using owning `Term`
+    /// words. The temporary term-kernel migration build removes this type.
+    term_abi: LegacyOwningTermAbi,
     cache: std::cell::RefCell<JitCache>,
     compiler: std::cell::RefCell<JitCompiler>,
     static_catalog: StaticArtifactCatalog,
@@ -18703,6 +18708,7 @@ impl CraneliftLeafJit {
         let static_catalog = StaticArtifactCatalog::reconcile(linked_static_artifacts()).ok()?;
         let compiler = JitCompiler::new_for_scheduler(bif_table).ok()?;
         Some(Self {
+            term_abi: LegacyOwningTermAbi::claim(),
             cache: std::cell::RefCell::new(JitCache::new()),
             compiler: std::cell::RefCell::new(compiler),
             static_catalog,
@@ -19367,6 +19373,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 None,
                 None,
                 Some(code_load_epoch),
+                &self.term_abi,
             );
             // R1b: attach this SCC's continuation-site metadata to the parked state
             // ONCE, here at the initial entry. The interpreter stores it on the
@@ -19500,6 +19507,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 None,
                 None,
                 Some(code_load_epoch),
+                &self.term_abi,
             );
             total_consumed = total_consumed.saturating_add(before - *fcalls);
 
@@ -19747,6 +19755,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             None,
             Some(proc_ctx),
             Some(&code_load_epoch),
+            &self.term_abi,
         );
 
         let deoptimized = LAST_RUN_DEOPTED.with(|d| d.get());
@@ -19881,6 +19890,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 Some(resume_ref),
                 None,
                 Some(code_load_epoch),
+                &self.term_abi,
             );
             let consumed = burst - burst_fcalls;
             total_consumed = total_consumed.saturating_add(consumed);
@@ -20055,6 +20065,7 @@ pub fn execute_jit(
     native_resume: Option<&NativeRecursionYieldState>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
 ) -> LeafJitOutcome {
+    let term_abi = LegacyOwningTermAbi::claim();
     let inert_binding = CodeBinding::inert();
     let code_ctx = registered_code_ctx(code_ptr).unwrap_or_else(|| inert_binding.code_ctx());
     execute_jit_in_epoch(
@@ -20072,6 +20083,7 @@ pub fn execute_jit(
         native_resume,
         process_ctx,
         None,
+        &term_abi,
     )
 }
 
@@ -20096,6 +20108,7 @@ fn execute_jit_in_epoch(
     native_resume: Option<&NativeRecursionYieldState>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
     code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
+    _term_abi: &LegacyOwningTermAbi,
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
@@ -23660,6 +23673,7 @@ mod tests {
 
         let mut x_regs = vec![Term::nil(); X_REG_COUNT];
         let mut fcalls = 4_000;
+        let term_abi = LegacyOwningTermAbi::claim();
         let outcome = execute_jit_in_epoch(
             NativeCodeHandle {
                 code_ptr: caller.code_ptr,
@@ -23678,6 +23692,7 @@ mod tests {
             None,
             None,
             Some(&rebound_epoch),
+            &term_abi,
         );
 
         match outcome {
@@ -23722,6 +23737,7 @@ mod tests {
             None,
             None,
             Some(&rebound_epoch),
+            &term_abi,
         );
         assert!(matches!(outcome, LeafJitOutcome::NotCompiled));
         assert_eq!(
@@ -24349,6 +24365,7 @@ mod tests {
         let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
             .expect("retained test catalog");
         CraneliftLeafJit {
+            term_abi: LegacyOwningTermAbi::claim(),
             cache: std::cell::RefCell::new(JitCache::new()),
             compiler: std::cell::RefCell::new(
                 JitCompiler::new(Arc::clone(bif_table)).expect("test JIT compiler"),

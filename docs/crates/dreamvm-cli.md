@@ -761,6 +761,9 @@ The composition features are:
   needed to generate portable assembly projects;
 - `unsafe-arena` and `unsafe-jit`, which forward the measured runtime feature
   gates to their implementation crates;
+- `term-heap-kernel-migration`, a doc-hidden maintainer composition that must
+  be selected with `--no-default-features` and rejects both old heap authority
+  and all generated native entries;
 - `test-observability`, which forwards maintainer-only scheduler, process,
   collection, running-process root composition, trap-result ownership, and
   socket-builder counters plus deterministic non-distributed daemon output;
@@ -772,6 +775,13 @@ The composition features are:
 `#![forbid(unsafe_code)]` applies to the CLI crate itself. Unsafe runtime
 features remain isolated in their owning crates under the repository's feature
 gate and evidence rules.
+
+The CLI names the facade with `default-features = false` and owns its runtime
+selection explicitly. Its ordinary defaults still select the shipped arena
+and JIT. With `--no-default-features`, no host-runtime dependency silently
+re-enables the facade's arena default, so the migration composition is a safe,
+interpreter-only build. The focused proof is recorded in the
+[term-heap kernel build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 
 Application-specific builds should select a runtime profile through
 `dream.build.toml` rather than manually reconstructing the generated Cargo

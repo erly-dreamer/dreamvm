@@ -97,6 +97,8 @@
 mod collector;
 mod heap;
 mod hook;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod migration_authority;
 mod node_accounting;
 #[cfg(feature = "test-observability")]
 mod observability;
