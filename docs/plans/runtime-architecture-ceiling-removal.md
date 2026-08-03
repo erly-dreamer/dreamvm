@@ -229,8 +229,13 @@ or GC ledger entries.
 
 ### RA-6: running state, statepoints, and execution engines
 
-- [ ] Compare scheduler-local full registers plus compact spill, a small
+- [x] Compare scheduler-local full registers plus compact spill, a small
   process-inline bank plus pooled overflow, and a hybrid dirty register cache.
+  The [shadow tournament](../perf/experiments/register-storage-tournament.md)
+  retains the full scheduler bank as the provisional capability leader, not a
+  production selection. The next proof compares scheduler-local pooling and
+  remote return against a synchronized shared pool, then adds exact backend
+  roots and dynamic fixed-work counters.
 - [ ] Define `StatepointDescriptor`, `ExecutionState`, and `NativeExitRecord`
   with provenance, materialization, synchronization, effect phase, source,
   generation, reductions, action, and exception reconstruction.

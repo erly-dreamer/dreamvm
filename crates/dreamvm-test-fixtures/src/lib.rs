@@ -210,6 +210,10 @@ static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 // active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
 // is a constant-addend loop for overflow-deopt testing.
 static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam");
+// Real X-register pressure for the RA-6 storage tournament. over8/9 crosses
+// the small inline bank and over16/17 crosses the scheduler dirty cache.
+static REGISTER_STORAGE_PRESSURE_BEAM: &[u8] =
+    include_bytes!("../fixtures/register_storage_pressure.beam");
 // Native-boundary attribution fixture. Its add_loop/2 body reaches the static
 // counters:add/3 BIF through CallExt while retaining a local self-tail loop.
 static SUBSYS_COUNTERS_BEAM: &[u8] = include_bytes!("../fixtures/subsys_counters.beam");
@@ -1913,6 +1917,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
         "lattice_loop" => LATTICE_LOOP_BEAM,
+        "register_storage_pressure" => REGISTER_STORAGE_PRESSURE_BEAM,
         "subsys_counters" => SUBSYS_COUNTERS_BEAM,
         "alloc_pressure_probe" => ALLOC_PRESSURE_PROBE_BEAM,
         "heap_need_probe" => HEAP_NEED_PROBE_BEAM,
@@ -2725,6 +2730,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "rec_saved_y",
         "recv_marker_test",
         "ref_reply_match",
+        "register_storage_pressure",
         "release_restart_intercept_test",
         "remote_call_probe_helper",
         "remote_monitor_unnamed",

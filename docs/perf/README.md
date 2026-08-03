@@ -339,6 +339,12 @@ joins VM-neutral semantic statepoints to exact current-emitter work while
 keeping static CLIF callsites, dynamic native entries, and code-lifetime
 ownership in separate denominators. It is the retained current control for the
 RA-6 execution tournaments, not a target frame or statepoint design.
+The
+[running-register storage tournament](experiments/register-storage-tournament.md)
+replays that control and exact execution facts through the three RA-6 storage
+candidates. It retains A as a provisional capability leader, with pool
+concurrency and dynamic boundary frequency still required before production
+selection.
 The [generated AOT multi-VM measurement](aot-multivm-measurement.md) separates
 an exact minimal-runtime tier ladder from observational OTP startup counters.
 It compares cloned and freshly constructed runtime bundles while each VM owns
@@ -406,6 +412,9 @@ The durable implementation queue belongs in
 - [experiments/current-native-statepoint-observation.md](experiments/current-native-statepoint-observation.md):
   semantic statepoints, current emitted work, register publication, dynamic
   boundary separation, and explicit backend gaps.
+- [experiments/register-storage-tournament.md](experiments/register-storage-tournament.md):
+  source-ordered RA-6 register storage, rewrite coherence, static work, density,
+  adjudication, and production prerequisites.
 - [experiments/rustler-performance-isolation.md](experiments/rustler-performance-isolation.md):
   source-locked cost and scheduler-ownership audit for the Rustler adapter.
 - [experiments/owner-granted-balancing-tournament.md](experiments/owner-granted-balancing-tournament.md):

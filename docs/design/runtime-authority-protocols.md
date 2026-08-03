@@ -310,6 +310,17 @@ process-inline bank with pooled overflow, or a dirty cache over one suspended
 format. Liveness determines published words. No candidate may allocate or scan
 the maximum register bank on every schedule boundary.
 
+The completed shadow comparison retains the scheduler-local full bank plus
+compact spill as a provisional capability leader, with the inline bank as the
+low-X work counterfactual and the dirty cache as the memory-efficient
+challenger. That result is not a production layout selection. Its denominator
+is one source-ordered static visit per retained site, and backend-dataflow
+roots, dynamic frequency, pool synchronization, and remote release remain
+unavailable. Production work must first compare scheduler-local pooling with a
+synchronized shared pool, prove run-lease and rewrite coherence, and exercise
+exact roots under forced GC and every exit class. The evidence is in the
+[running-register storage tournament](../perf/experiments/register-storage-tournament.md).
+
 ## Native statepoints and effect commitment
 
 Native execution separates immutable reconstruction facts, hot running state,

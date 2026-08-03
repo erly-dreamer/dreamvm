@@ -112,6 +112,8 @@ mod compiler;
 mod context;
 mod dispatch;
 mod frame;
+#[cfg(feature = "register-storage-tournament")]
+mod register_storage_tournament;
 mod shims;
 mod static_catalog;
 
@@ -147,6 +149,18 @@ pub use compiler::{
     dynamic_entry_native_completions,
 };
 pub use dispatch::{DispatchSlot, DispatchTable, dispatch_trampoline_hits};
+#[cfg(feature = "register-storage-tournament")]
+pub use register_storage_tournament::{
+    CurrentRegisterStorageControl, DENSITY_PROCESS_COUNTS, DIRTY_CACHE_X_WORDS,
+    FULL_SCHEDULER_X_WORDS, PROCESS_INLINE_X_WORDS, REGISTER_WORD_BYTES, RegisterBoundaryKind,
+    RegisterBoundaryReplayPhase, RegisterBoundaryReplaySite, RegisterBoundaryWork,
+    RegisterDensityPopulation, RegisterDensityRelationship, RegisterRootRewriteCapability,
+    RegisterSemanticEffectSite, RegisterStatepointMask, RegisterStorageCandidate,
+    RegisterStorageCandidatePacket, RegisterStorageDensity, RegisterStorageMemory,
+    RegisterStorageTournamentError, RegisterStorageTournamentPacket, RegisterStorageUnavailable,
+    RegisterStorageVerdict, RegisterStorageWork, TOURNAMENT_SCHEDULERS_PER_VM,
+    run_register_storage_tournament,
+};
 pub use static_catalog::{
     StaticBifInventoryError, StaticCatalogInstallError, StaticEntryFallback,
     StaticMaterialFallback, install_linked_static_artifacts, static_bif_abi_fingerprint,

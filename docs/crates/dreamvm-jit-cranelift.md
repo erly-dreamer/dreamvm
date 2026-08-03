@@ -606,10 +606,15 @@ inventory means the diagnostic schema observed no explicit Cranelift IR or
 machine-frame stack slots. It does not claim that backend register allocation
 introduced zero physical spills.
 
-The current X-home requirement is not per-call scratch. A process is lazily
-widened to 1,024 `Term` homes before its first native run and retains that bank.
-The packet exposes its exact byte extent so RA-6 register candidates cannot
-hide process-density cost inside the otherwise small `JitFrame` layout.
+The current X-home requirement is not per-call scratch. Every interpreter
+process starts with 16 `Term` homes in a process-owned `Vec`. On the measured
+x86_64 host, that means a known 24-byte vector owner and 128 requested payload
+bytes. A process is lazily widened to 1,024 homes before its first native run
+and retains the same vector with an 8,192-byte requested payload. The
+current-native packet exposes the native payload extent. The register-storage
+tournament control joins the owner and initial payload from their production
+Rust definitions so RA-6 candidates cannot hide process-density cost inside
+the otherwise small `JitFrame` layout.
 The Y and continuation payloads belong to the thread-local `JitScratch`
 free-list instead: one live or recycled owner requests 256 `Term` homes and
 8,192 continuation words. Nested deopt re-entry may retain more than one
@@ -627,6 +632,40 @@ one emitted `CountersAddCallExt` site remains distinct from focused warmup
 callsite counts and the unavailable generic native-helper execution count.
 The retained fixture values and interpretation live in
 [current-native statepoint observation](../perf/experiments/current-native-statepoint-observation.md).
+
+### Running-register storage tournament
+
+The `register-storage-tournament` feature adds a safe-Rust, shadow-only RA-6
+comparison. It binds the VM-neutral execution overlay to the exact selected
+module and current-native packet, then replays every reachable instruction,
+statepoint, and native exit once in canonical source order. This denominator
+is static coverage, not a feasible dynamic control-flow path or a runtime
+frequency estimate.
+
+The comparison retains three candidates without changing the production
+emitter or interpreter: a scheduler-local 1,024-word bank with compact process
+spill, eight process-inline X words with pooled overflow, and a 16-word valid
+and dirty scheduler cache over compact spill. Exact roots become dense masks.
+Backend-dataflow roots remain explicitly unavailable and take the full logical
+X and Y extent in the conservative shadow. Modeled rewriting boundaries mutate
+canonical roots, forcing the scheduler bank to reload and the dirty cache to
+invalidate. A shared checksum and independent interpreter calls reject stale
+state or changed BEAM results.
+
+Density has two explicit relationships to the current vector. An
+interpreter-only shadow adds candidate metadata to the existing 24-byte owner
+and 128-byte payload. A selected-function suspended projection replaces the
+current vector with the candidate seam and exact stopped spill; it is not
+current state and requires coordinated interpreter and native migration. The
+small-inline candidate also requires pooled overflow for interpreted functions
+above X7.
+
+The scheduler-local full bank is only the provisional capability leader. A
+production selection still requires a scheduler-local versus synchronized
+pool comparison, remote-release and run-lease protocols, exact backend and
+exit roots, dynamic fixed-work counters, forced-GC validation, and a direct
+`gen_server` vertical. The retained evidence and full adjudication live in the
+[running-register storage tournament](../perf/experiments/register-storage-tournament.md).
 
 These compiler APIs return validated owned records. They do not choose output
 paths or write sidecars. A maintainer capture command remains responsible for
@@ -918,7 +957,10 @@ The crate exposes these groups of maintainer-facing API:
   under `test-observability` for current compilation and ownership work;
 - `JitCurrentNativeObservationPacket` and its source-attributed definition,
   publication, return, layout, and explicit-unavailability vocabulary under
-  `test-observability` for the current native control; and
+  `test-observability` for the current native control;
+- `run_register_storage_tournament` and its value-only work, density,
+  boundary, and explicit-unavailability packets under
+  `register-storage-tournament` for the safe RA-6 shadow comparison; and
 - `CraneliftLeafJit`, `leaf_jit_factory`, and `execute_jit` under `unsafe-jit`
   for runtime wiring and explicit native execution.
 
@@ -991,6 +1033,9 @@ ran. The principal tests are:
 - `tests/recursion_fairness.rs` and `tests/recursion_live.rs` for bounded
   recursive yield and resume;
 - `tests/callext_epoch_guard.rs` for the isolated external-call epoch guard;
+- `tests/register_storage_tournament.rs` for source-ordered candidate
+  conservation, rewritten roots, X9 and X17 pressure, density accounting, and
+  the independent interpreter oracle;
 - the focused bit-syntax, Y-tuple, and error-tail equivalence suites;
 - workspace JIT reload, native-activation, trapping-BIF, and stack-headroom
   regressions using real `.beam` fixtures where bytecode execution is involved.
@@ -1015,4 +1060,7 @@ cargo test -p dreamvm-jit-cranelift
 cargo test -p dreamvm-jit-cranelift --features unsafe-jit
 cargo check -p dreamvm-jit-cranelift --features unsafe-jit,test-observability
 cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
+cargo test -p dreamvm-jit-cranelift \
+  --features register-storage-tournament \
+  --test register_storage_tournament
 ```

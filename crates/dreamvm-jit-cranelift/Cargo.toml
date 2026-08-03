@@ -77,6 +77,10 @@ harness = false
 name = "s3d_budget_ab"
 harness = false
 
+[[example]]
+name = "register_storage_tournament_packet"
+required-features = ["register-storage-tournament"]
+
 [features]
 # Enable actual JIT execution (unsafe: requires transmute for function pointer
 # and raw pointer operations). Off by default for this crate on its own, per
@@ -103,6 +107,11 @@ test-observability = [
     "dreamvm-interp/test-observability",
     "dreamvm-native-code/test-observability",
 ]
+
+# Compile the safe, shadow-only RA-6 register-storage comparison. The feature
+# consumes stopped current-native diagnostics but never installs a production
+# frame, cache, spill, or execution policy.
+register-storage-tournament = ["test-observability"]
 
 # Per ADR 0009 §4: the default build forbids unsafe_code (enforced via
 # `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs).

@@ -231,6 +231,16 @@ physical spill, stack map, frame field, or target statepoint descriptor. Those
 backend quantities remain separate or explicitly unavailable until RA-6
 selects and proves a storage strategy.
 
+The feature-gated RA-6 register-storage tournament consumes the same bound
+overlay unchanged. Its one-pass canonical source replay preserves logical
+uses, definitions, actions, effects, statepoint subsites, and exact root
+contracts while comparing physical storage policies outside this crate. A
+`BackendDataflow` contract remains unavailable and takes a separately counted
+full-logical-extent fallback in the shadow; the tournament does not promote
+that fallback into an IR fact or backend map. See the
+[running-register storage tournament](../perf/experiments/register-storage-tournament.md)
+for the retained work and density evidence.
+
 The VM-neutral overlay source key may key reusable semantic analysis. It must
 never key executable material or recover a VM-local binding. Any executable
 cache must include the explicit runtime code-generation and lifetime authority

@@ -64,7 +64,7 @@ state. A valid capture is read only after diagnostic compilation stops.
 
 ## Initial fixed-function evidence
 
-The retained integration test captures two real BEAM functions with Cranelift
+The retained integration test captures three real BEAM functions with Cranelift
 0.133.1 on the supported x86_64 Linux host profile. Machine bytes and
 frame-to-FP offsets are target products and must be recaptured after a compiler
 or code-generation change. The logical statepoints and CLIF counts are exact
@@ -97,7 +97,9 @@ for the pinned fixtures and current lowering.
 | Full register publications | 0 | 0 | 0 |
 | Partial publication sites | 0 | 2 | 1 |
 | Direct `fcalls` field stores | 12 | 13 | 17 |
-| Required process X-home bytes | 8,192 | 8,192 | 8,192 |
+| Interpreter initial X payload bytes | 128 | 128 | 128 |
+| Process X `Vec` owner bytes | 24 | 24 | 24 |
+| Native-required process X payload bytes | 8,192 | 8,192 | 8,192 |
 | Scratch Y-home payload bytes | 2,048 | 2,048 | 2,048 |
 | Scratch continuation payload bytes | 65,536 | 65,536 | 65,536 |
 | Explicit CLIF stack slots | 0 | 0 | 0 |
@@ -167,11 +169,15 @@ The portable current-boundary layouts in both packets are:
 | Native entry return word | 8 bytes | 8 bytes |
 | Frame status field | 4 bytes | 4 bytes |
 
-Current generated code requires 1,024 X homes. The scheduler hook lazily widens
-the process-owned register bank to that 8,192-byte extent before native entry,
-and the process retains it after return. This is not a transient per-entry
-stack allocation. The compact 272-byte frame therefore does not describe the
-whole current register-home density cost.
+Every interpreter process starts with a 16-element `Vec<Term>`. On the measured
+x86_64 host, its known storage is a 24-byte vector owner plus 128 requested
+payload bytes. Those first two X-storage rows come from the production Rust
+definitions and are joined by the RA-6 tournament control. The current-native
+packet reports that generated code requires 1,024 X homes. The scheduler hook
+lazily widens the same process-owned vector to the 8,192-byte requested payload
+extent before native entry, and the process retains it after return. This is
+not a transient per-entry stack allocation. The compact 272-byte frame
+therefore does not describe the whole current register-home density cost.
 
 Each thread-local recycled `JitScratch` also requests 256 Y homes (2,048
 payload bytes) and 8,192 continuation words (65,536 payload bytes). Its
