@@ -365,6 +365,27 @@ describe outer term storage; they do not claim allocator header bytes or infer
 the private allocation cost of nested binary, map, resource, or closure
 backing.
 
+Detached-graph counters refine the off-heap request bucket at the physical
+copy boundary. A heap-backed `copy_into(Arena::off_heap())` is one current
+detached-graph build, whether reached through `OffHeapTerm::detach` or a direct
+message-home copy. Its iterative traversal records copied tagged words.
+Refcounted binary and bitstring leaves additionally record the exact
+backing-retain action and occurrence-weighted retained slack between the
+backing allocation and logical value bytes. Repeated occurrences of one
+shared root each contribute because each copy performs a physical retain.
+These figures are work and retention-pressure evidence, not unique
+resident-byte accounting. Mutable match contexts do retain backing too, but
+their original logical window is not recoverable from the current cursor
+shape, so this narrower family omits them rather than inferring slack.
+
+The present representation has no fragment header, explicit external
+manifest, or attached, integrated, and retired ownership states. An
+`OffHeapTerm` is a certificate around a detached per-cell graph, while inbox
+storage can own the same graph as a raw `Term`. The observer therefore does not
+publish invented transition or exactly-once manifest-release counters. The
+[detached graph observation note](../perf/experiments/detached-graph-observation.md)
+records this boundary and the RA-2 instrumentation prerequisite.
+
 Taking a snapshot resets only the calling thread. Stopped snapshots merge with
 saturating field-wise addition and retain no term value, address, scheduler,
 or VM identity. This makes the observer suitable for load-tolerant physical

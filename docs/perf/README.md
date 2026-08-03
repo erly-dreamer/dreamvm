@@ -248,6 +248,13 @@ The distributed daemon is outside this observer slice. Counter recording
 perturbs the observed paths, so use this report for attribution and retain a
 separate feature-off run for headline throughput.
 
+The term observer's
+[detached graph evidence](experiments/detached-graph-observation.md) separates
+current physical off-heap copy and refcounted-binary retention from the
+fragment lifecycle that RA-2 has not implemented yet. It intentionally omits
+attach, integrate, retire, and manifest-release values until those transitions
+have explicit owners.
+
 The collection totals include scheduler-owned slot-boundary, hibernate, and
 taskless process passes. Socket-list totals cover the `dreamvm-bif-inet`
 builders reached by passive TCP receive and passive binary `{header, N}` only.

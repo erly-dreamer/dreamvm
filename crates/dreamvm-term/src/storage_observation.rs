@@ -390,6 +390,23 @@ pub struct TermStorageObservationSnapshot {
     pub immediate_detach_roots: u64,
     /// Heap-backed roots passed through [`crate::OffHeapTerm::detach`].
     pub heap_detach_roots: u64,
+    /// Heap-backed graph copies requested into detached storage.
+    ///
+    /// This is the current detached-graph build boundary. DREAM does not yet
+    /// have a contiguous fragment header or builder object.
+    pub detached_graph_builds: u64,
+    /// Tagged words visited while building detached graphs.
+    pub detached_graph_copied_words: u64,
+    /// Refcounted binary backing retains performed by detached graph copies.
+    ///
+    /// These are exact candidate entries for a future external manifest, not
+    /// a claim that the current representation has such a manifest.
+    pub detached_refc_binary_retain_actions: u64,
+    /// Retained binary backing bytes beyond copied logical value bytes.
+    ///
+    /// This is occurrence-weighted. Shared roots reached by distinct copied
+    /// term occurrences contribute once per physical retain action.
+    pub detached_refc_binary_slack_bytes: u64,
 }
 
 impl TermStorageObservationSnapshot {
@@ -425,6 +442,19 @@ impl TermStorageObservationSnapshot {
             other.immediate_detach_roots,
         );
         saturating_add(&mut self.heap_detach_roots, other.heap_detach_roots);
+        saturating_add(&mut self.detached_graph_builds, other.detached_graph_builds);
+        saturating_add(
+            &mut self.detached_graph_copied_words,
+            other.detached_graph_copied_words,
+        );
+        saturating_add(
+            &mut self.detached_refc_binary_retain_actions,
+            other.detached_refc_binary_retain_actions,
+        );
+        saturating_add(
+            &mut self.detached_refc_binary_slack_bytes,
+            other.detached_refc_binary_slack_bytes,
+        );
     }
 }
 
@@ -432,18 +462,28 @@ thread_local! {
     static TERM_STORAGE_OBSERVATION: RefCell<TermStorageObservationSnapshot> =
         RefCell::new(TermStorageObservationSnapshot::default());
     static COPY_INTO_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static DETACHED_GRAPH_COPY_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-pub(crate) struct CopyIntoObservationGuard;
+pub(crate) struct CopyIntoObservationGuard {
+    detached: bool,
+}
 
 impl CopyIntoObservationGuard {
     pub(crate) fn enter(request: TermCopyRequest, mode: TermCopyMode) -> Self {
+        let detached = request == TermCopyRequest::OffHeap;
         update(|counts| {
             increment(&mut counts.graph_copy_requests[request.index()]);
             increment(&mut counts.graph_copy_modes[mode.index()]);
+            if detached {
+                increment(&mut counts.detached_graph_builds);
+            }
         });
         COPY_INTO_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
+        if detached {
+            DETACHED_GRAPH_COPY_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        }
+        Self { detached }
     }
 }
 
@@ -454,6 +494,13 @@ impl Drop for CopyIntoObservationGuard {
             debug_assert!(current > 0, "copy observation depth underflow");
             depth.set(current.saturating_sub(1));
         });
+        if self.detached {
+            DETACHED_GRAPH_COPY_DEPTH.with(|depth| {
+                let current = depth.get();
+                debug_assert!(current > 0, "detached-copy observation depth underflow");
+                depth.set(current.saturating_sub(1));
+            });
+        }
     }
 }
 
@@ -525,16 +572,42 @@ pub(crate) fn record_immediate_copy_root() {
 }
 
 pub(crate) fn record_copied_word(tag: Tag, boxed: Option<&Boxed>) {
-    update(|counts| match tag {
-        Tag::Cons => increment(&mut counts.copied_cons_cells),
-        Tag::Boxed => {
-            let kind = boxed_kind(boxed.expect("boxed copy visit carries payload"));
-            increment(&mut counts.copied_boxed_cells[kind.index()]);
+    let detached = DETACHED_GRAPH_COPY_DEPTH.with(Cell::get) > 0;
+    update(|counts| {
+        if detached {
+            increment(&mut counts.detached_graph_copied_words);
         }
-        Tag::Small(_) | Tag::Atom(_) | Tag::Nil | Tag::NonValue => {
-            increment(&mut counts.copied_immediate_words);
+
+        match tag {
+            Tag::Cons => increment(&mut counts.copied_cons_cells),
+            Tag::Boxed => {
+                let boxed = boxed.expect("boxed copy visit carries payload");
+                let kind = boxed_kind(boxed);
+                increment(&mut counts.copied_boxed_cells[kind.index()]);
+                if detached && let Some((retained, logical)) = refc_binary_profile(boxed) {
+                    increment(&mut counts.detached_refc_binary_retain_actions);
+                    saturating_add(
+                        &mut counts.detached_refc_binary_slack_bytes,
+                        usize_to_u64(retained.saturating_sub(logical)),
+                    );
+                }
+            }
+            Tag::Small(_) | Tag::Atom(_) | Tag::Nil | Tag::NonValue => {
+                increment(&mut counts.copied_immediate_words);
+            }
         }
     });
+}
+
+fn refc_binary_profile(value: &Boxed) -> Option<(usize, usize)> {
+    match value {
+        Boxed::Binary(binary) => Some((binary.refc_info()?.size, binary.as_slice().len())),
+        Boxed::BitBinary(binary) => Some((
+            binary.refc_info()?.size,
+            usize::try_from(binary.bit_len().div_ceil(8)).unwrap_or(usize::MAX),
+        )),
+        _ => None,
+    }
 }
 
 pub(crate) fn record_detach_root(heap_backed: bool) {
@@ -571,6 +644,10 @@ fn increment(value: &mut u64) {
 
 fn saturating_add(value: &mut u64, other: u64) {
     *value = value.saturating_add(other);
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn merge_arrays<const N: usize>(left: &mut [u64; N], right: [u64; N]) {
@@ -625,6 +702,10 @@ mod tests {
             copied_boxed_cells: [scale; BoxedTermKind::COUNT],
             immediate_detach_roots: scale,
             heap_detach_roots: scale,
+            detached_graph_builds: scale,
+            detached_graph_copied_words: scale,
+            detached_refc_binary_retain_actions: scale,
+            detached_refc_binary_slack_bytes: scale,
         }
     }
 
@@ -817,6 +898,38 @@ mod tests {
             snapshot.drop_actions[TermDropAction::OwnedBoxRelease.index()],
             2
         );
+    }
+
+    #[test]
+    fn detached_graph_observation_counts_only_physical_off_heap_copy_work() {
+        let root = Term::binary(vec![0x5a; 256]);
+        let window = root
+            .binary_subrange(64, 128)
+            .expect("large checked subrange");
+        let source = Term::tuple2(window, Term::int(7));
+        reset_term_storage_observation();
+
+        let process_local = source.copy_into(&mut Arena::current());
+        let detached = OffHeapTerm::detach(&source);
+        let immediate = OffHeapTerm::detach(&Term::int(9));
+
+        let snapshot = take_term_storage_observation();
+        assert_eq!(snapshot.detached_graph_builds, 1);
+        assert_eq!(snapshot.detached_graph_copied_words, 3);
+        assert_eq!(snapshot.detached_refc_binary_retain_actions, 1);
+        assert_eq!(snapshot.detached_refc_binary_slack_bytes, 128);
+        assert_eq!(
+            snapshot.graph_copy_requests[TermCopyRequest::OffHeap.index()],
+            snapshot.detached_graph_builds,
+            "each current detached build is one off-heap graph-copy request"
+        );
+        assert_eq!(snapshot.immediate_detach_roots, 1);
+
+        drop(immediate);
+        drop(detached);
+        drop(process_local);
+        drop(source);
+        drop(root);
     }
 
     #[cfg(feature = "safe-cons-box")]
