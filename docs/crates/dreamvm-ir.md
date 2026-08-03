@@ -75,6 +75,45 @@ consumers check the requested capacity before executing the construction that
 follows. Keeping the word count here avoids making the interpreter or JIT
 reconstruct allocation intent from later instructions.
 
+## Instruction analysis facts
+
+`Instruction` exposes allocation-free visitors for exact term-register and
+float-register uses and definitions. These facts include operands carried in
+typed fields and BEAM conventions that are otherwise implicit: call argument
+and result registers, fun and apply operands, `send`, `return`, binary
+construction payloads, and float-register transfers. GC `live` hints are not
+semantic reads and remain outside this surface. Visitors may report the same
+register more than once when an instruction reads it more than once; consumers
+that need sets own their storage and deduplication policy.
+
+A definition is a concrete instruction write, including an invalid-value write
+such as `send` performs to X(1). It is not a complete invalidation set: calls
+write their result to X(0), but their semantic invalidation of other X and float
+registers needs a separate liveness-input vocabulary. Frame exits similarly
+change Y-register lifetime without writing values. These visitors are therefore
+exact value-access facts, but are not sufficient by themselves to build a
+backward liveness pass.
+
+`InstructionFlow` classifies normal semantic control flow without duplicating
+the execution opcode enum. `visit_label_targets` reports concrete branch,
+call, handler, receive, and suspend targets while excluding `Label::NO_FAIL`,
+which is a raise sentinel rather than a target. Both surfaces match
+`Instruction` exhaustively so adding an instruction requires an explicit facts
+decision.
+
+`DreamModule::function_instruction_range` and
+`function_instruction_ranges` provide the canonical executable slice for each
+function. A slice starts at its entry label and ends before the following
+function's complete prologue. Consumers must use these ranges rather than
+rescanning for `FuncInfo` or inferring an end from label numbering.
+
+These are dataflow inputs, not a complete CFG or compiler policy layer. This
+crate does not yet expose effect classification, explicit CFG construction,
+liveness seeds such as call clobbers, or statepoints. Physical root placement,
+term layout, and a native ABI remain outside its ownership. Those decisions
+belong to runtime and compiler consumers that combine these exact facts with
+their own execution contracts.
+
 ## Module representation
 
 `DreamModule` owns one module generation. Its public data includes:

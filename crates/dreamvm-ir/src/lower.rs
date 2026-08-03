@@ -485,8 +485,8 @@ pub(crate) fn check_label_refs(
 ) -> Result<(), IrError> {
     let mut missing = None;
     for instr in instructions {
-        instr.for_each_label(&mut |label| {
-            if missing.is_none() && label != Label::NO_FAIL && !label_offsets.contains_key(&label) {
+        instr.visit_label_targets(&mut |label| {
+            if missing.is_none() && !label_offsets.contains_key(&label) {
                 missing = Some(label);
             }
         });

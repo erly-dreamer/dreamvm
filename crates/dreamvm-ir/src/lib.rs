@@ -35,9 +35,13 @@
 //! - [`DreamModule`] is the lowered module: a flat instruction vector, a dense
 //!   [`LabelOffsets`] table, reflection metadata, and source-line mapping.
 //! - [`Instruction`] is the fixed-width instruction enum; one variant per
-//!   supported BEAM opcode.
+//!   supported BEAM opcode. Its register visitors, [`Instruction::flow`], and
+//!   [`Instruction::visit_label_targets`] expose allocation-free semantic
+//!   facts for compiler consumers.
 //! - [`Operand`], [`Register`], [`Label`], and [`FReg`] name instruction
 //!   sources and targets.
+//! - [`DreamModule::function_instruction_ranges`] provides canonical
+//!   executable slices in function-definition order.
 //! - [`lower`] is the `ModuleRepr` to `DreamModule` transformation.
 //! - [`RelocatableCodecError`] and the `encode_relocatable_module` /
 //!   `decode_relocatable_module` pair form a versioned artifact boundary for
@@ -56,9 +60,12 @@
 //! owns no scheduler, process, or socket. Atom interning is delegated to the
 //! [`AtomLowerer`] trait, so the caller chooses the atom table.
 
+mod analysis;
 mod lower;
 mod relocatable;
 mod type_facts;
+
+pub use analysis::{FunctionInstructionRange, InstructionFlow};
 
 pub use dreamvm_loader::BeamSourceIdentity;
 pub use lower::lower;
@@ -2524,24 +2531,31 @@ pub enum Instruction {
 }
 
 impl Instruction {
-    /// Visit every label this instruction can branch to.
+    /// Visit every concrete label this instruction can transfer to.
+    ///
+    /// [`Label::NO_FAIL`] is a raise sentinel rather than a control-flow
+    /// target, so it is not visited.
     ///
     /// The match is exhaustive on purpose. A new variant carrying a `Label`
-    /// does not compile until it is classified here, which is what keeps
-    /// [`crate::lower::check_label_refs`] from admitting a branch target that
-    /// does not exist.
-    pub(crate) fn for_each_label(&self, visit: &mut impl FnMut(Label)) {
+    /// does not compile until it is classified here. Lowering uses the same
+    /// visitor to reject branch targets that do not exist.
+    pub fn visit_label_targets(&self, visit: &mut impl FnMut(Label)) {
+        let mut visit_target = |label| {
+            if label != Label::NO_FAIL {
+                visit(label);
+            }
+        };
         match self {
             Instruction::SelectVal { fail, cases, .. } => {
-                visit(*fail);
+                visit_target(*fail);
                 for (_, label) in cases {
-                    visit(*label);
+                    visit_target(*label);
                 }
             }
             Instruction::SelectTupleArity { fail, cases, .. } => {
-                visit(*fail);
+                visit_target(*fail);
                 for (_, label) in cases {
-                    visit(*label);
+                    visit_target(*label);
                 }
             }
             Instruction::IsEqExact { fail, .. }
@@ -2608,13 +2622,13 @@ impl Instruction {
             | Instruction::IsFunction { fail, .. }
             | Instruction::IsFunction2 { fail, .. }
             | Instruction::IsBoolean { fail, .. }
-            | Instruction::IsBitstring { fail, .. } => visit(*fail),
+            | Instruction::IsBitstring { fail, .. } => visit_target(*fail),
             Instruction::Call { label, .. }
             | Instruction::CallOnly { label, .. }
-            | Instruction::Jump { label, .. } => visit(*label),
+            | Instruction::Jump { label, .. } => visit_target(*label),
             Instruction::LoopRecEnd { start, .. }
             | Instruction::Wait { start, .. }
-            | Instruction::WaitTimeout { start, .. } => visit(*start),
+            | Instruction::WaitTimeout { start, .. } => visit_target(*start),
             // No branch target.
             Instruction::MakeFun3(_)
             | Instruction::FuncInfo { .. }

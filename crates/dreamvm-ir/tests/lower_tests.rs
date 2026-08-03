@@ -10,8 +10,8 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FReg, FactBound, Instruction, IrError, Label, Operand, OperandRole,
-    Register, TypeFactKind, lower,
+    AtomLowerer, DreamModule, FReg, FactBound, Instruction, InstructionFlow, IrError, Label,
+    Operand, OperandRole, Register, TypeFactKind, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
@@ -2069,6 +2069,50 @@ fn lower_populates_metadata_from_real_beam_fixture() {
 }
 
 #[test]
+fn real_fixture_has_canonical_function_ranges_and_resolved_targets() {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).expect("factorial fixture parses");
+    let table = AtomTable::default();
+    let lowered =
+        lower(&module, &TableLowerer(&table), &make_bif_table()).expect("factorial fixture lowers");
+
+    let ranges: Vec<_> = lowered
+        .function_instruction_ranges()
+        .map(|function_range| function_range.instructions)
+        .collect();
+    assert_eq!(ranges, [3..19, 22..25, 28..32]);
+
+    for function_range in lowered.function_instruction_ranges() {
+        let entry = lowered
+            .label_offsets
+            .get(&function_range.function.entry)
+            .copied()
+            .expect("function entry resolves");
+        assert_eq!(function_range.instructions.start, entry);
+        assert!(function_range.instructions.start < function_range.instructions.end);
+        assert!(function_range.instructions.end <= lowered.instructions.len());
+        assert!(matches!(
+            lowered.instructions[function_range.instructions.start],
+            Instruction::Label { n } if n == function_range.function.entry.0
+        ));
+    }
+
+    for instruction in &lowered.instructions {
+        instruction.visit_label_targets(&mut |target| {
+            let offset = lowered
+                .label_offsets
+                .get(&target)
+                .copied()
+                .expect("every semantic target resolves in a real module");
+            assert!(matches!(
+                lowered.instructions.get(offset),
+                Some(Instruction::Label { n }) if *n == target.0
+            ));
+        });
+    }
+}
+
+#[test]
 fn lower_preserves_an_unused_declared_import() {
     let table = AtomTable::default();
     let lowerer = TableLowerer(&table);
@@ -4053,13 +4097,11 @@ fn cap_exceeded_lowering_does_not_unwind() {
 //      by inspecting an instruction's *named* operand fields alone. Many
 //      instructions read X registers IMPLICITLY by BEAM calling/runtime
 //      convention without naming them in their typed fields: `Send` reads
-//      X(0)/X(1); `Apply`/`CallFun`/`PutTuple`/`Raise` read argument
-//      registers. A naive "does this instruction mention the register?"
-//      liveness check reports those reads as absent and flags a LIVE move as
-//      dead -- a correctness bug (it would drop a value the next `Send`
-//      consumes). Any real elimination pass needs a COMPLETE exact read/write
-//      model for every variant; the conservative reading is "do not
-//      eliminate."
+//      X(0)/X(1), while apply and fun calls read X argument extents. A naive
+//      "does this instruction mention the register?" liveness check reports
+//      those reads as absent and flags a LIVE move as dead -- a correctness
+//      bug (it would drop a value the next `Send` consumes). The production
+//      instruction-facts API is the authority for these reads and writes.
 //
 // Conclusion: there is no safe Move-elimination work for `dreamvm-ir` to do on
 // the real corpus. This test locks that in -- if a loader/erlc change ever
@@ -4068,52 +4110,29 @@ fn cap_exceeded_lowering_does_not_unwind() {
 // `detector_fires_on_a_constructed_self_move` proves the detector is not
 // vacuous: a genuine `move X, X` IS counted.
 
-/// Instructions that read X (or Y) registers WITHOUT naming them in their
-/// typed `Instruction` operand fields, by BEAM calling/runtime convention.
-/// A dst whose live range crosses one of these may be read implicitly, so a
-/// conservative dead-dst check must treat it as a possible read.
-fn reads_registers_implicitly(ins: &Instruction) -> bool {
-    matches!(
-        ins,
-        Instruction::Send
-            | Instruction::Apply { .. }
-            | Instruction::ApplyLast { .. }
-            | Instruction::CallFun { .. }
-            | Instruction::CallFun2 { .. }
-            | Instruction::Raise { .. }
-            | Instruction::PutTuple { .. }
-    )
-}
-
 /// A block boundary that ends the conservative forward dead-dst scan: a label
 /// (a branch target -- the dst may be read on an incoming edge), or an
-/// instruction that transfers control / clobbers the X file.
+/// instruction with non-linear semantic flow. Frame-shape changes remain
+/// boundaries because the same Y index names a different logical slot across
+/// them.
 fn ends_dead_dst_scan(ins: &Instruction) -> bool {
-    matches!(
-        ins,
-        Instruction::Label { .. }
-            | Instruction::Call { .. }
-            | Instruction::CallOnly { .. }
-            | Instruction::CallExt { .. }
-            | Instruction::CallExtOnly { .. }
-            | Instruction::CallFun { .. }
-            | Instruction::CallFun2 { .. }
-            | Instruction::Return
-            | Instruction::Jump { .. }
-            | Instruction::Allocate { .. }
-            | Instruction::Deallocate { .. }
-    )
+    !matches!(ins.flow(), InstructionFlow::FallThrough)
+        || matches!(
+            ins,
+            Instruction::Label { .. }
+                | Instruction::Allocate { .. }
+                | Instruction::AllocateHeap { .. }
+                | Instruction::Deallocate { .. }
+                | Instruction::Trim { .. }
+        )
 }
 
 /// Count provably-safe Move-elimination opportunities in a lowered stream:
 ///   - self-moves (`move R, R`), and
 ///   - dead-destination moves: `move _, D` where, before D is read, D is
 ///     re-assigned by a later `move _, D` whose source does not read D --
-///     scanned only within a straight-line window, bailing conservatively at
-///     any block boundary OR any instruction that reads registers implicitly.
-///
-/// The register-mention test uses the Debug repr, which is sound here ONLY
-/// because the implicit-reader bail handles the operands the Debug repr omits.
+///     scanned only within a straight-line window and bailing conservatively
+///     at any block boundary.
 fn safe_move_elim_opportunities(instrs: &[Instruction]) -> usize {
     let mut count = 0usize;
     for (i, ins) in instrs.iter().enumerate() {
@@ -4125,23 +4144,20 @@ fn safe_move_elim_opportunities(instrs: &[Instruction]) -> usize {
             count += 1;
             continue;
         }
-        let tok = match dst {
-            Register::X(n) => format!("X({n})"),
-            Register::Y(n) => format!("Y({n})"),
-        };
         for next in &instrs[i + 1..] {
-            if ends_dead_dst_scan(next) || reads_registers_implicitly(next) {
-                break; // possibly live -> conservative stop
-            }
-            if let Instruction::Move { src: ns, dst: nd } = next
-                && nd == dst
-                && !format!("{ns:?}").contains(&tok)
-            {
-                count += 1; // dst re-set before any read -> the first move is dead
+            if ends_dead_dst_scan(next) {
                 break;
             }
-            if format!("{next:?}").contains(&tok) {
-                break; // explicit read -> live
+            let mut used = false;
+            next.visit_term_register_uses(&mut |register| used |= register == *dst);
+            if used {
+                break;
+            }
+            let mut defined = false;
+            next.visit_term_register_defs(&mut |register| defined |= register == *dst);
+            if defined {
+                count += 1;
+                break;
             }
         }
     }
