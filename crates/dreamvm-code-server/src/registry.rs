@@ -1940,7 +1940,7 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_ter
             link_exit: false,
             priority: false,
         };
-        if processes.route_delivery_via_directory(routed.clone())
+        if processes.route_delivery_via_directory(&routed)
             || processes.try_route_cross_sched(routed)
         {
             continue;

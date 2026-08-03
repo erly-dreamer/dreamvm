@@ -107,7 +107,7 @@ impl StagedToken {
 /// [`crate::dist_inbox::DistEvent`], it carries a detached exit reason that is
 /// converted at the drain site. The scheduler drain materializes the term and
 /// converts it to `ExitReason` before writing to the table.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum CrossSchedSignal {
     /// A message sent to `target`'s mailbox (`Pid ! Msg`, `erlang:send/2,3`,
     /// `{Name, Node}` resolved to a local pid on another scheduler).
@@ -279,7 +279,7 @@ pub enum CrossSchedSignal {
     /// (the same builder the self-case uses), and delivers the result back.
     ///
     /// This variant carries only the in-VM `Pid`/`Ref` identity plus a compact
-    /// item set, so it stays `Send`, `Clone`, and cheap on the inbox. With one
+    /// item set, so it stays `Send` and cheap to move on the inbox. With one
     /// scheduler, the interpreter elides the inbox hop and parks directly on
     /// the local target with an [`IntrospectReply`] cell. With
     /// multiple schedulers, the request and reply both use the owning scheduler's
@@ -311,8 +311,8 @@ pub enum CrossSchedSignal {
     /// introspected process's. `req_ref` correlates to the trapped requester's
     /// reply slot; `result` is the already-built reply term (a snapshot
     /// proplist/tuple or a `check_process_code` boolean), detached off-heap by the
-    /// serve point before it leaves the target's arena, so it stays `Send` and
-    /// `Clone` on the inbox like every other payload.
+    /// serve point before it leaves the target's arena, so moving the envelope
+    /// onto the inbox cannot retain a process-owned GC root.
     IntrospectReply {
         /// The trapped requester receiving the reply (owning-scheduler-local on
         /// its own home; the router resolves this pid's home, not the target's).
@@ -526,10 +526,9 @@ pub enum CrossSchedSignal {
     /// inbox notify/drain seam; a dedicated typed migration channel is the
     /// measured-cost alternative.
     ///
-    /// Wrapped in [`MigratePayload`] so the enum's `#[derive(Clone, Debug)]` keeps
-    /// working (the wrapper forwards `Clone` to `clone_box` and `Debug` to the
-    /// trait); migration signals are never actually cloned in production (one
-    /// handoff, moved once).
+    /// Wrapped in [`MigratePayload`] so the transport can expose `Debug` while
+    /// retaining move-only ownership. Neither the wrapper nor this envelope is
+    /// `Clone`: a handoff moves the sole process records exactly once.
     Migrate(MigratePayload),
 }
 
@@ -1061,9 +1060,8 @@ impl CrossSchedSystemTask {
 /// [`std::any::Any`].
 ///
 /// The trait exposes only what the transport legitimately needs: the target pid
-/// (for routing and the override directory) and the `Any` downcast plus
-/// `Debug`/`clone_box` plumbing so the enum's derives keep compiling. It deals
-/// in `Pid` only; the records stay opaque.
+/// (for routing and the override directory), the `Any` downcast, and `Debug`.
+/// It deals in `Pid` only; the records stay opaque and move-only.
 pub trait MigrationPayload: std::any::Any + std::fmt::Debug + Send {
     /// The pid of the process being migrated (its routing key + override entry).
     fn target_pid(&self) -> &Pid;
@@ -1071,17 +1069,12 @@ pub trait MigrationPayload: std::any::Any + std::fmt::Debug + Send {
     /// Upcast to [`std::any::Any`] so the owning-layer drain can downcast back to
     /// the concrete payload type it packed.
     fn as_any(self: Box<Self>) -> Box<dyn std::any::Any>;
-
-    /// Clone the boxed payload. Migration signals are never cloned in production
-    /// (one handoff, moved once); this exists solely so [`MigratePayload`] can
-    /// forward `Clone`, keeping `CrossSchedSignal`'s `#[derive(Clone)]` valid.
-    fn clone_box(&self) -> Box<dyn MigrationPayload + Send>;
 }
 
-/// A `Clone`/`Debug`-able newtype wrapper around the boxed migration payload, so
-/// [`CrossSchedSignal`]'s `#[derive(Clone, Debug)]` keeps compiling with an
-/// opaque trait-object field. `Clone` forwards to [`MigrationPayload::clone_box`]
-/// and `Debug` to the trait's `Debug` bound.
+/// A move-only newtype around the boxed migration payload.
+///
+/// `Debug` forwards to the trait's `Debug` bound. Deliberately omitting `Clone`
+/// prevents safe code from duplicating the sole process records in a handoff.
 pub struct MigratePayload(pub Box<dyn MigrationPayload + Send>);
 
 impl MigratePayload {
@@ -1101,12 +1094,6 @@ impl MigratePayload {
     /// the owning-layer drain.
     pub fn into_inner(self) -> Box<dyn MigrationPayload + Send> {
         self.0
-    }
-}
-
-impl Clone for MigratePayload {
-    fn clone(&self) -> Self {
-        MigratePayload(self.0.clone_box())
     }
 }
 

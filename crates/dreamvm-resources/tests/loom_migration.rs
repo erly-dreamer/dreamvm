@@ -41,11 +41,6 @@ impl MigrationPayload for LoomPayload {
     fn as_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
     }
-    fn clone_box(&self) -> Box<dyn MigrationPayload + Send> {
-        Box::new(LoomPayload {
-            pid: self.pid.clone(),
-        })
-    }
 }
 
 fn test_pid(serial: u32) -> Pid {

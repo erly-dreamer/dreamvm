@@ -77,9 +77,9 @@ pub(crate) struct MigratableProcess {
 // continuation before packing either record, and `MigratableProcess::new`
 // asserts that task invariant again at this unsafe boundary.
 // Shared module data is lowered into process-independent storage before it is
-// installed in an `Arc`. Migration routing moves the payload; `clone_box`
-// panics rather than duplicating these records. This certification therefore
-// applies to the single ownership transfer represented by `MigratableProcess`.
+// installed in an `Arc`. Migration routing exposes no clone operation, so this
+// certification applies to the single ownership transfer represented by
+// `MigratableProcess`.
 #[allow(unsafe_code)]
 unsafe impl Send for MigratableProcess {}
 
@@ -125,17 +125,6 @@ impl MigrationPayload for MigratableProcess {
 
     fn as_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
-    }
-
-    fn clone_box(&self) -> Box<dyn MigrationPayload + Send> {
-        // Process and Task are deliberately single-owner records. The transport
-        // derives Clone for its other signal variants, but cloning this variant
-        // would duplicate one live process identity and is an invariant failure.
-        panic!(
-            "MigratableProcess must never be cloned: a migration handoff moves \
-             the single-owner records exactly once (clone would duplicate a \
-             live process's identity)"
-        );
     }
 }
 

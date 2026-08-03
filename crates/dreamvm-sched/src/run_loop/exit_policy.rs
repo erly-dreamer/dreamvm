@@ -326,7 +326,7 @@ impl Scheduler {
             if self
                 .kernel
                 .table
-                .route_delivery_via_directory(routed_exit.clone())
+                .route_delivery_via_directory(&routed_exit)
                 || self.kernel.table.try_route_cross_sched(routed_exit)
             {
                 continue;

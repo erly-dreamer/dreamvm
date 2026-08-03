@@ -5699,7 +5699,7 @@ impl ProcessTable {
             && is_cross_sched_delivery(&signal)
         {
             outbox.record_activity();
-            return self.deliver_cross_sched_via_producer(outbox, dir, signal);
+            return self.deliver_cross_sched_via_producer(outbox, dir, &signal);
         }
         // Coordination signal (or no directory installed -- the R2 routing unit
         // test drives the outbox without a directory): the per-scheduler inbox,
@@ -5739,7 +5739,11 @@ impl ProcessTable {
     /// outbox/directory is installed (N=1), or a closed producer rejects Link,
     /// Unlink, UnlinkAck, Demonitor, or SystemTask and the caller must run its
     /// operation-specific dead-target fallback.
-    pub fn route_delivery_via_directory(&self, signal: CrossSchedSignal) -> bool {
+    ///
+    /// The envelope is borrowed so a caller can consume that same move-only
+    /// value through the static-home fallback when the directory does not handle
+    /// it. A successful producer route clones only the detached fields it stages.
+    pub fn route_delivery_via_directory(&self, signal: &CrossSchedSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
         };
@@ -5752,7 +5756,7 @@ impl ProcessTable {
         let Some(dir) = &self.inbox_directory else {
             return false;
         };
-        if dir.get(&target).is_some() && is_cross_sched_delivery(&signal) {
+        if dir.get(&target).is_some() && is_cross_sched_delivery(signal) {
             outbox.record_activity();
             return self
                 .deliver_cross_sched_via_producer(outbox, dir, signal)
@@ -5771,12 +5775,14 @@ impl ProcessTable {
     /// heap terms are already off-heap-detached by the transport contract (the
     /// same one the per-scheduler-inbox path relied on -- the terms cross a
     /// sibling thread that GCs independently), so staging them into the producer
-    /// needs no further detach.
+    /// needs no further detach. This helper borrows the move-only envelope and
+    /// clones only those detached identity, term, and operation fields that the
+    /// producer takes into ownership.
     fn deliver_cross_sched_via_producer(
         &self,
         outbox: &CrossSchedOutbox,
         dir: &InboxDirectory,
-        signal: CrossSchedSignal,
+        signal: &CrossSchedSignal,
     ) -> CrossSchedRouteOutcome {
         let target = signal.target().clone();
         let Some(target_key) = self.project_local_pid(&target) else {
@@ -5798,7 +5804,13 @@ impl ProcessTable {
                     from,
                     mref,
                     target: watched,
-                } => self.deliver_noproc_down(outbox, dir, from, mref, watched),
+                } => self.deliver_noproc_down(
+                    outbox,
+                    dir,
+                    from.clone(),
+                    mref.clone(),
+                    watched.clone(),
+                ),
                 _ => {}
             }
             // Existing non-link deliveries treat a dead target as handled: send
@@ -5820,9 +5832,9 @@ impl ProcessTable {
                 // the receiver's priority prefix (via the `priority` flag), not the
                 // tail; ordinary sends (`priority == false`) tail-append as before.
                 if !producer.stage_detached_message_token(
-                    msg,
-                    MsgToken::from_staged(token),
-                    priority,
+                    msg.clone(),
+                    MsgToken::from_staged(token.clone()),
+                    *priority,
                 ) {
                     return CrossSchedRouteOutcome::HandledWithoutTransfer;
                 }
@@ -5835,21 +5847,30 @@ impl ProcessTable {
                 ..
             } => {
                 let _ = producer.stage_detached_signal(StagedSignal::exit_detached(
-                    from, reason, link_exit, priority,
+                    from.clone(),
+                    reason.clone(),
+                    *link_exit,
+                    *priority,
                 ));
             }
             CrossSchedSignal::Link { from, .. } => {
-                if !producer.stage_relationship_signal(Signal::Link { from }) {
+                if !producer.stage_relationship_signal(Signal::Link { from: from.clone() }) {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             CrossSchedSignal::Unlink { from, id, .. } => {
-                if !producer.stage_relationship_signal(Signal::Unlink { from, id }) {
+                if !producer.stage_relationship_signal(Signal::Unlink {
+                    from: from.clone(),
+                    id: *id,
+                }) {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
             }
             CrossSchedSignal::UnlinkAck { from, id, .. } => {
-                if !producer.stage_relationship_signal(Signal::UnlinkAck { from, id }) {
+                if !producer.stage_relationship_signal(Signal::UnlinkAck {
+                    from: from.clone(),
+                    id: *id,
+                }) {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
             }
@@ -5858,12 +5879,14 @@ impl ProcessTable {
                     ref_id: mref.clone(),
                     by: from.clone(),
                 }) {
-                    self.deliver_noproc_down(outbox, dir, from, mref, target);
+                    self.deliver_noproc_down(outbox, dir, from.clone(), mref.clone(), target);
                     return CrossSchedRouteOutcome::HandledWithoutTransfer;
                 }
             }
             CrossSchedSignal::Demonitor { mref, .. } => {
-                if !producer.stage_relationship_signal(Signal::Demonitor { ref_id: mref }) {
+                if !producer.stage_relationship_signal(Signal::Demonitor {
+                    ref_id: mref.clone(),
+                }) {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
             }
@@ -5874,14 +5897,14 @@ impl ProcessTable {
                 ..
             } => {
                 let _ = producer.stage_detached_signal(StagedSignal::down_detached(
-                    mref,
-                    crate::MonitorObject::Pid(watched),
-                    reason,
+                    mref.clone(),
+                    crate::MonitorObject::Pid(watched.clone()),
+                    reason.clone(),
                 ));
             }
             CrossSchedSignal::GroupLeader { group_leader, .. } => {
                 producer.stage_signal(Signal::SetGroupLeader {
-                    new_leader: group_leader,
+                    new_leader: group_leader.clone(),
                 })
             }
             CrossSchedSignal::SystemTask {
@@ -5893,7 +5916,7 @@ impl ProcessTable {
                 let kind = match task {
                     dreamvm_resources::CrossSchedSystemTask::GarbageCollect { major } => {
                         SystemTaskKind::GarbageCollect {
-                            mode: if major {
+                            mode: if *major {
                                 crate::GcRequest::Major
                             } else {
                                 crate::GcRequest::Minor
@@ -5901,11 +5924,15 @@ impl ProcessTable {
                         }
                     }
                     dreamvm_resources::CrossSchedSystemTask::CheckProcessCode { module } => {
-                        SystemTaskKind::CheckProcessCode { module }
+                        SystemTaskKind::CheckProcessCode {
+                            module: module.clone(),
+                        }
                     }
                 };
                 if !producer.stage_detached_signal(StagedSignal::system_task_detached(
-                    request_id, requester, kind,
+                    request_id.clone(),
+                    requester.clone(),
+                    kind,
                 )) {
                     return CrossSchedRouteOutcome::NotRouted;
                 }
@@ -6071,8 +6098,7 @@ impl ProcessTable {
                         link_exit: true,
                         priority: false,
                     };
-                    if self.route_delivery_via_directory(exit.clone())
-                        || self.try_route_cross_sched(exit)
+                    if self.route_delivery_via_directory(&exit) || self.try_route_cross_sched(exit)
                     {
                         continue;
                     }
@@ -6110,9 +6136,7 @@ impl ProcessTable {
                         from: dying_pid.clone(),
                         id,
                     };
-                    if self.route_delivery_via_directory(ack.clone())
-                        || self.try_route_cross_sched(ack)
-                    {
+                    if self.route_delivery_via_directory(&ack) || self.try_route_cross_sched(ack) {
                         continue;
                     }
                     let should_wake = if let Some(process) = self.get_mut(&from) {
@@ -6149,8 +6173,7 @@ impl ProcessTable {
                         watched: dying_pid.clone(),
                         reason: OffHeapTerm::detach(&noproc),
                     };
-                    if self.route_delivery_via_directory(down.clone())
-                        || self.try_route_cross_sched(down)
+                    if self.route_delivery_via_directory(&down) || self.try_route_cross_sched(down)
                     {
                         continue;
                     }
@@ -9454,7 +9477,7 @@ impl ProcessTable {
             // is physically resident on a sibling; a direct lookup then misses
             // and would silently lose the signal. Keep the older route as the
             // fallback for N>1 unit configurations without a directory.
-            if self.route_delivery_via_directory(exit_signal.clone())
+            if self.route_delivery_via_directory(&exit_signal)
                 || self.try_route_cross_sched(exit_signal)
             {
                 continue;

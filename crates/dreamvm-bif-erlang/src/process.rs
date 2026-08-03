@@ -3698,7 +3698,7 @@ pub(crate) fn monitor_setup(
                         .monitors_out
                         .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
                 }
-            } else if table.route_delivery_via_directory(CrossSchedSignal::Monitor {
+            } else if table.route_delivery_via_directory(&CrossSchedSignal::Monitor {
                 target: target.clone(),
                 from: caller.clone(),
                 mref: mref.clone(),
@@ -9174,7 +9174,7 @@ fn queue_system_task(
         request_id: dreamvm_term::OffHeapTerm::detach(&request_id),
         task: transport_kind,
     };
-    if table.route_delivery_via_directory(routed.clone()) || table.try_route_cross_sched(routed) {
+    if table.route_delivery_via_directory(&routed) || table.try_route_cross_sched(routed) {
         return true;
     }
     let Some(proc) = table.get_mut(&target_erl) else {

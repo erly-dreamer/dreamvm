@@ -381,11 +381,11 @@ Production integration must close these seams together:
 2. **Borrowing local lease**: map the Rust borrowing proof to scheduler slots,
    GC, native activation, yielding BIFs, close, and process inspection. Remote
    intent may set flags, but cannot obtain a mutable resident borrow.
-3. **Move-only transport**: current `MigrationPayload::clone_box` exists only
-   because `CrossSchedSignal` derives `Clone`, even though migration is
-   documented as move-once and its clone method panics. Split migration from
-   cloneable ordinary signals or remove the blanket clone requirement, then
-   delete `clone_box`. The resident envelope must never expose clone authority.
+3. **Move-only transport**: this prerequisite is complete for the current
+   migration envelope. `CrossSchedSignal` no longer implements `Clone`,
+   migration payloads expose no `clone_box` method, and the old panicking
+   `MigratableProcess::clone_box` bridge is gone. A future combined resident
+   envelope must preserve that move-only authority.
 4. **Audited thread transfer**: current `MigratableProcess` has an unconditional
    local `unsafe impl Send`, justified by moving `Process` and `Task` together
    while raw `Term` is intentionally neither `Send` nor `Sync`. A persistent
@@ -414,8 +414,10 @@ Production integration must close these seams together:
 
 The integration change must update ADR 0014 and ADR 0022, the scheduler and
 resource crate contracts, migration and routing tests, and the unsafe review at
-the same time. It must delete the old duplicate owners and cloneable migration
-authority rather than retaining a permanent bridge.
+the same time. It must delete the old duplicate resident owners rather than
+retaining a permanent bridge. References earlier in this tournament to
+cloneable migration authority describe the historical transport seam; the
+current envelope authority is move-only.
 
 ## Stop and reopen conditions
 

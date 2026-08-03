@@ -5556,7 +5556,7 @@ mod same_process_continuation_tests {
     #[cfg(feature = "test-observability")]
     #[test]
     fn cross_home_process_signal_classification_excludes_control_traffic() {
-        #[derive(Clone, Debug)]
+        #[derive(Debug)]
         struct ProbeMigration {
             pid: DreamPid,
         }
@@ -5568,12 +5568,6 @@ mod same_process_continuation_tests {
 
             fn as_any(self: Box<Self>) -> Box<dyn std::any::Any> {
                 self
-            }
-
-            fn clone_box(
-                &self,
-            ) -> Box<dyn dreamvm_resources::cross_sched::MigrationPayload + Send> {
-                Box::new(self.clone())
             }
         }
 

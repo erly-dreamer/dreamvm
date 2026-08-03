@@ -279,14 +279,15 @@ close and VM teardown drop the resident. Failed or exhausted grant cells still
 permit local execution, and generation counters refuse wrap.
 
 This closes the bounded RA-3/RA-4 prerequisite, not production integration.
-The real migration surface must first combine `Process` and `Task` under one
-physical owner, remove the cloneable `CrossSchedSignal` requirement and
-`MigrationPayload::clone_box`, audit the existing unconditional
-`MigratableProcess` `unsafe impl Send`, provide bounded non-failing recovery,
-and reconcile every actual ingress and control frontier. RA-2 retains fragment
-and term-root authority. RA-6 retains activation and statepoint authority. The
-exact counters, Loom proof, safety boundary, and deletion requirements are in
-the
+The migration transport is already move-only: `CrossSchedSignal` does not
+implement `Clone`, migration payloads expose no `clone_box` method, and the
+old panicking `MigratableProcess::clone_box` bridge is gone. The remaining
+migration surface must combine `Process` and `Task` under one physical owner,
+audit the existing unconditional `MigratableProcess` `unsafe impl Send`,
+provide bounded non-failing recovery, and reconcile every actual ingress and
+control frontier. RA-2 retains fragment and term-root authority. RA-6 retains
+activation and statepoint authority. The exact counters, Loom proof, safety
+boundary, and deletion requirements are in the
 [owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
 
 ### Pull from an idle scheduler

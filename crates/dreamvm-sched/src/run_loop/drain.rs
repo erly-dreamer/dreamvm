@@ -4431,23 +4431,20 @@ impl Scheduler {
             .local_parts(self.kernel.table.identity_domain())
             .is_some()
         {
-            let routed = (!self.kernel.table.home_is_local(target)
-                && self
-                    .kernel
-                    .table
-                    .try_route_cross_sched(CrossSchedSignal::Monitor {
-                        target: target.clone(),
-                        from: watcher.clone(),
-                        mref: ref_.clone(),
-                    }))
-                || self
-                    .kernel
-                    .table
-                    .route_delivery_via_directory(CrossSchedSignal::Monitor {
-                        target: target.clone(),
-                        from: watcher.clone(),
-                        mref: ref_.clone(),
-                    });
+            let routed_monitor = CrossSchedSignal::Monitor {
+                target: target.clone(),
+                from: watcher.clone(),
+                mref: ref_.clone(),
+            };
+            let routed = self
+                .kernel
+                .table
+                .route_delivery_via_directory(&routed_monitor)
+                || (!self.kernel.table.home_is_local(target)
+                    && self
+                        .kernel
+                        .table
+                        .try_route_cross_sched(routed_monitor));
             if routed {
                 if let Some(process) = self.kernel.table.get_mut(&watcher_key) {
                     process
@@ -4662,7 +4659,7 @@ impl Scheduler {
             if self
                 .kernel
                 .table
-                .route_delivery_via_directory(routed_link.clone())
+                .route_delivery_via_directory(&routed_link)
                 || self.kernel.table.try_route_cross_sched(routed_link)
             {
                 if let Some(process) = self.kernel.table.get_mut(&from_key) {
@@ -5134,7 +5131,7 @@ impl Scheduler {
                         && self
                             .kernel
                             .table
-                            .route_delivery_via_directory(routed_link);
+                            .route_delivery_via_directory(&routed_link);
                     if routed {
                         continue;
                     }
@@ -5177,7 +5174,7 @@ impl Scheduler {
                         && self
                             .kernel
                             .table
-                            .route_delivery_via_directory(routed_monitor);
+                            .route_delivery_via_directory(&routed_monitor);
                     if routed {
                         continue;
                     }
@@ -5220,7 +5217,7 @@ impl Scheduler {
                         && self
                             .kernel
                             .table
-                            .route_delivery_via_directory(routed_demonitor);
+                            .route_delivery_via_directory(&routed_demonitor);
                     if routed {
                         continue;
                     }
@@ -5401,15 +5398,15 @@ impl Scheduler {
                                 from: by.clone(),
                                 mref: ref_.clone(),
                             };
-                            let routed = (!self.kernel.table.home_is_local(&target)
-                                && self
-                                    .kernel
-                                    .table
-                                    .try_route_cross_sched(routed_monitor.clone()))
-                                || self
-                                    .kernel
-                                    .table
-                                    .route_delivery_via_directory(routed_monitor);
+                            let routed = self
+                                .kernel
+                                .table
+                                .route_delivery_via_directory(&routed_monitor)
+                                || (!self.kernel.table.home_is_local(&target)
+                                    && self
+                                        .kernel
+                                        .table
+                                        .try_route_cross_sched(routed_monitor));
                             if routed {
                                 // Registered names are node-global, so the name
                                 // can resolve to a process owned by a sibling
@@ -6025,15 +6022,15 @@ impl Scheduler {
             target: target.clone(),
             mref: mref.clone(),
         };
-        let routed = (!self.kernel.table.home_is_local(&target)
-            && self
-                .kernel
-                .table
-                .try_route_cross_sched(routed_demonitor.clone()))
-            || self
-                .kernel
-                .table
-                .route_delivery_via_directory(routed_demonitor);
+        let routed = self
+            .kernel
+            .table
+            .route_delivery_via_directory(&routed_demonitor)
+            || (!self.kernel.table.home_is_local(&target)
+                && self
+                    .kernel
+                    .table
+                    .try_route_cross_sched(routed_demonitor));
         if routed {
             return;
         }
