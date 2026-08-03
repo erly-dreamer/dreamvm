@@ -116,6 +116,13 @@ The insertion sequence is a `u64` correctness guard. Exhausting all sequence
 values is treated as a runtime invariant violation rather than allowing a
 generation collision.
 
+Timer destinations and payloads are detached into `OffHeapTerm` when armed, so
+they never become roots of the arming process. `TimerWheel::gc_root_authority`
+mints the scheduler inventory's sealed zero authority only after exhaustive
+owner-shape checks for the wheel, each live timer, each heap slot, and every
+delivery-kind variant. Minting performs no heap or entry traversal. A new
+retained field therefore fails compilation until its ownership is classified.
+
 ## Runtime integration
 
 `dreamvm-process` owns destination validation, registered-name lookup, message

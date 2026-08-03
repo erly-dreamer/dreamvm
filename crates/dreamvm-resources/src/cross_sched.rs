@@ -75,6 +75,19 @@ pub enum StagedToken {
     Install(OffHeapTerm),
 }
 
+impl StagedToken {
+    /// Compile-time ownership contract for a transported sequence token.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Preserve | Self::Reset => {}
+            Self::Install(token) => {
+                let _: &OffHeapTerm = token;
+            }
+        }
+    }
+}
+
 /// A signal destined for a process owned by a (possibly different) scheduler.
 ///
 /// A one-scheduler VM keeps every local delivery on the direct process-table
@@ -520,6 +533,176 @@ pub enum CrossSchedSignal {
     Migrate(MigratePayload),
 }
 
+impl CrossSchedSignal {
+    /// Compile-time ownership contract for the cross-scheduler envelope.
+    /// All term payloads are detached; migration carries a whole opaque owner.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Send {
+                target,
+                msg,
+                token,
+                priority,
+            } => {
+                let _: &Pid = target;
+                let _: &OffHeapTerm = msg;
+                let _: &StagedToken = token;
+                let _: &bool = priority;
+            }
+            Self::Link { target, from } => {
+                let _: &Pid = target;
+                let _: &Pid = from;
+            }
+            Self::Unlink { target, from, id } | Self::UnlinkAck { target, from, id } => {
+                let _: &Pid = target;
+                let _: &Pid = from;
+                let _: &u64 = id;
+            }
+            Self::Monitor { target, from, mref } => {
+                let _: &Pid = target;
+                let _: &Pid = from;
+                let _: &Ref = mref;
+            }
+            Self::Demonitor { target, mref } => {
+                let _: &Pid = target;
+                let _: &Ref = mref;
+            }
+            Self::MonitorDown {
+                target,
+                mref,
+                watched,
+                reason,
+            } => {
+                let _: &Pid = target;
+                let _: &Ref = mref;
+                let _: &Pid = watched;
+                let _: &OffHeapTerm = reason;
+            }
+            Self::Exit {
+                target,
+                from,
+                reason,
+                link_exit,
+                priority,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = from;
+                let _: &OffHeapTerm = reason;
+                let _: &bool = link_exit;
+                let _: &bool = priority;
+            }
+            Self::GroupLeader {
+                target,
+                group_leader,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = group_leader;
+            }
+            Self::SystemTask {
+                target,
+                requester,
+                request_id,
+                task,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = requester;
+                let _: &OffHeapTerm = request_id;
+                let _: &CrossSchedSystemTask = task;
+            }
+            Self::Wake { target } => {
+                let _: &Pid = target;
+            }
+            Self::IntrospectRequest {
+                target,
+                requester,
+                req_ref,
+                items,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = requester;
+                let _: &Ref = req_ref;
+                let _: &IntrospectItems = items;
+            }
+            Self::IntrospectReply {
+                target,
+                req_ref,
+                result,
+            } => {
+                let _: &Pid = target;
+                let _: &Ref = req_ref;
+                let _: &OffHeapTerm = result;
+            }
+            Self::CheckProcessCode {
+                target,
+                requester,
+                req_ref,
+                module,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = requester;
+                let _: &Ref = req_ref;
+                let _: &OffHeapTerm = module;
+            }
+            Self::SuspendProcess {
+                target,
+                requester,
+                req_ref,
+                unless_suspending,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = requester;
+                let _: &Ref = req_ref;
+                let _: &bool = unless_suspending;
+            }
+            Self::ResumeProcess {
+                target,
+                requester,
+                req_ref,
+            } => {
+                let _: &Pid = target;
+                let _: &Pid = requester;
+                let _: &Ref = req_ref;
+            }
+            Self::ReleaseSuspend { target, suspender } => {
+                let _: &Pid = target;
+                let _: &Pid = suspender;
+            }
+            Self::AccessTimer {
+                arming_home,
+                timer_ref,
+                requester,
+                req_ref,
+                cancel,
+                async_mode,
+                info,
+            } => {
+                let _: &usize = arming_home;
+                let _: &Ref = timer_ref;
+                let _: &Pid = requester;
+                let _: &Ref = req_ref;
+                let _: &bool = cancel;
+                let _: &bool = async_mode;
+                let _: &bool = info;
+            }
+            Self::MigrateRequest {
+                pid,
+                requester_home,
+            } => {
+                let _: &Pid = pid;
+                let _: &usize = requester_home;
+            }
+            Self::Migrate(payload) => {
+                let _: &MigratePayload = payload;
+            }
+        }
+        let _: fn(&StagedToken) = StagedToken::assert_detached_root_contract;
+        let _: fn(&CrossSchedSystemTask) = CrossSchedSystemTask::assert_detached_root_contract;
+        let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
+        let _: fn(&MigratePayload) = MigratePayload::assert_opaque_owner_contract;
+    }
+}
+
 /// Which execution-state snapshot keys an [`CrossSchedSignal::IntrospectRequest`]
 /// asks the target to compute: the DREAM analogue of OTP's `item_ix[]` array
 /// (the `erl_proc_sig_queue.c` process-info request).
@@ -846,6 +1029,21 @@ pub enum CrossSchedSystemTask {
     },
 }
 
+impl CrossSchedSystemTask {
+    /// Compile-time ownership contract for a transported system task.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        match self {
+            Self::GarbageCollect { major } => {
+                let _: &bool = major;
+            }
+            Self::CheckProcessCode { module } => {
+                let _: &dreamvm_term::AtomIndex = module;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MigrationPayload -- the opaque cross-layer cargo the Migrate variant carries.
 // ---------------------------------------------------------------------------
@@ -887,6 +1085,13 @@ pub trait MigrationPayload: std::any::Any + std::fmt::Debug + Send {
 pub struct MigratePayload(pub Box<dyn MigrationPayload + Send>);
 
 impl MigratePayload {
+    /// Compile-time contract for the opaque whole-owner migration envelope.
+    #[doc(hidden)]
+    pub fn assert_opaque_owner_contract(&self) {
+        let Self(payload) = self;
+        let _: *const Box<dyn MigrationPayload + Send> = payload;
+    }
+
     /// Wrap a concrete migration payload for transport on the inbox.
     pub fn new(payload: Box<dyn MigrationPayload + Send>) -> Self {
         MigratePayload(payload)

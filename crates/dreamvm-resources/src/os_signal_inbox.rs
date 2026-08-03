@@ -22,10 +22,25 @@ pub struct OsSignalEvent {
     pub signal_name: String,
 }
 
+impl OsSignalEvent {
+    fn assert_gc_field_contract(&self) {
+        let Self { signal_name } = self;
+        let _: &String = signal_name;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LocalPidKey {
     id: u32,
     serial: u32,
+}
+
+impl LocalPidKey {
+    fn assert_gc_field_contract(&self) {
+        let Self { id, serial } = self;
+        let _: &u32 = id;
+        let _: &u32 = serial;
+    }
 }
 
 #[derive(Debug)]
@@ -34,11 +49,34 @@ struct Subscriber {
     pid: Pid,
 }
 
+impl Subscriber {
+    fn assert_gc_field_contract(&self) {
+        let Self { key, pid } = self;
+        let _: &LocalPidKey = key;
+        let _: &Pid = pid;
+        let _: fn(&LocalPidKey) = LocalPidKey::assert_gc_field_contract;
+    }
+}
+
 #[derive(Debug, Default)]
 struct SubscriptionState {
     subscribers: HashMap<String, Vec<Subscriber>>,
     pending_arms: Vec<String>,
     server_delivery: HashSet<String>,
+}
+
+impl SubscriptionState {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            subscribers,
+            pending_arms,
+            server_delivery,
+        } = self;
+        let _: &HashMap<String, Vec<Subscriber>> = subscribers;
+        let _: &Vec<String> = pending_arms;
+        let _: &HashSet<String> = server_delivery;
+        let _: fn(&Subscriber) = Subscriber::assert_gc_field_contract;
+    }
 }
 
 /// Queue and BEAM subscriptions owned by one VM.
@@ -52,6 +90,25 @@ pub struct OsSignalInbox {
 }
 
 impl OsSignalInbox {
+    /// Compile-time ownership contract for the VM-global OS signal inbox.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(&self) {
+        let Self {
+            identity_domain,
+            events,
+            queued,
+            subscriptions,
+            pending_arms,
+        } = self;
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Mutex<Vec<OsSignalEvent>> = events;
+        let _: &AtomicUsize = queued;
+        let _: &Mutex<SubscriptionState> = subscriptions;
+        let _: &AtomicBool = pending_arms;
+        let _: fn(&OsSignalEvent) = OsSignalEvent::assert_gc_field_contract;
+        let _: fn(&SubscriptionState) = SubscriptionState::assert_gc_field_contract;
+    }
+
     /// Construct an empty VM signal inbox.
     pub fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {

@@ -11,6 +11,12 @@ use std::fmt;
 pub struct DistributedSpawnCleanupLimit(u32);
 
 impl DistributedSpawnCleanupLimit {
+    /// Compile-time ownership contract for the scalar cleanup budget.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self(limit) = self;
+        let _: &u32 = limit;
+    }
+
     /// Default VM-wide cleanup budget.
     pub const DEFAULT: Self = Self(4_096);
 

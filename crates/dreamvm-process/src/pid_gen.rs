@@ -71,6 +71,13 @@ pub struct PidGenerator {
 }
 
 impl PidGenerator {
+    /// Compile-time ownership contract for the VM-local numeric generator.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self { state, id_wrap_max } = self;
+        let _: &AtomicU64 = state;
+        let _: &u32 = id_wrap_max;
+    }
+
     /// Create a numeric generator.
     ///
     /// The first PID issued will have `id = 1, serial = 0` (BEAM skips pid 0;

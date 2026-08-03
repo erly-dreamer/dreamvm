@@ -40,6 +40,21 @@ pub enum MailboxTargetState {
 }
 
 impl MailboxTargetState {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Created
+            | Self::Runnable
+            | Self::Running
+            | Self::Waiting
+            | Self::TrapWaitingMailbox
+            | Self::TrapWaitingOther
+            | Self::Hibernated
+            | Self::Suspended
+            | Self::Exiting
+            | Self::Exited => {}
+        }
+    }
+
     const COUNT: usize = 10;
 
     /// Every state bucket in deterministic diagnostic order.
@@ -116,6 +131,72 @@ pub struct MessageSnapshot {
 }
 
 impl MessageSnapshot {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            local_delivery_attempts,
+            resident_admissions,
+            transfer_handoffs,
+            dead_target_drops,
+            mailbox_enqueues,
+            io_reply_intercepts,
+            mailbox_target_states,
+            payload_copy_operations,
+            token_label_copy_operations,
+            off_heap_detach_operations,
+            alias_stage_attempts,
+            alias_resident_stages,
+            alias_transfer_stages,
+            alias_dead_drops,
+            alias_signal_detach_operations,
+            alias_signal_detach_words,
+            alias_receiver_revalidations,
+            alias_conversions,
+            alias_conversion_drops,
+            alias_conversion_copy_operations,
+            alias_conversion_copy_words,
+            monitor_setups,
+            demonitor_operations,
+            alias_registrations,
+            alias_removals,
+            receive_timer_arms,
+            receive_timer_cancellations,
+            selective_receive_scans,
+            selective_receive_scan_hits,
+            selective_receive_removals,
+        } = self;
+        let _: &u64 = local_delivery_attempts;
+        let _: &u64 = resident_admissions;
+        let _: &u64 = transfer_handoffs;
+        let _: &u64 = dead_target_drops;
+        let _: &u64 = mailbox_enqueues;
+        let _: &u64 = io_reply_intercepts;
+        let _: &[u64; MailboxTargetState::COUNT] = mailbox_target_states;
+        let _: &u64 = payload_copy_operations;
+        let _: &u64 = token_label_copy_operations;
+        let _: &u64 = off_heap_detach_operations;
+        let _: &u64 = alias_stage_attempts;
+        let _: &u64 = alias_resident_stages;
+        let _: &u64 = alias_transfer_stages;
+        let _: &u64 = alias_dead_drops;
+        let _: &u64 = alias_signal_detach_operations;
+        let _: &u64 = alias_signal_detach_words;
+        let _: &u64 = alias_receiver_revalidations;
+        let _: &u64 = alias_conversions;
+        let _: &u64 = alias_conversion_drops;
+        let _: &u64 = alias_conversion_copy_operations;
+        let _: &u64 = alias_conversion_copy_words;
+        let _: &u64 = monitor_setups;
+        let _: &u64 = demonitor_operations;
+        let _: &u64 = alias_registrations;
+        let _: &u64 = alias_removals;
+        let _: &u64 = receive_timer_arms;
+        let _: &u64 = receive_timer_cancellations;
+        let _: &u64 = selective_receive_scans;
+        let _: &u64 = selective_receive_scan_hits;
+        let _: &u64 = selective_receive_removals;
+        let _: fn(&MailboxTargetState) = MailboxTargetState::assert_gc_field_contract;
+    }
+
     /// Concrete local-pid delivery attempts owned by this table.
     pub const fn local_delivery_attempts(self) -> u64 {
         self.local_delivery_attempts
@@ -408,6 +489,12 @@ pub(crate) struct MessageCounters {
 }
 
 impl MessageCounters {
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self { snapshot } = self;
+        let _: &MessageSnapshot = snapshot;
+        let _: fn(&MessageSnapshot) = MessageSnapshot::assert_gc_field_contract;
+    }
+
     #[inline]
     pub(crate) fn record_local_delivery(&mut self, outcome: LocalDeliveryOutcome) {
         self.snapshot.local_delivery_attempts =

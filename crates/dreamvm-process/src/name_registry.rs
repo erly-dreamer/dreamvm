@@ -43,6 +43,19 @@ pub(crate) enum RegisteredId {
     Port(Port),
 }
 
+impl RegisteredId {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Port(port) => {
+                let _: &Port = port;
+            }
+        }
+    }
+}
+
 /// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
 /// `Arc::clone`; all clones observe one another's writes under the lock.
 pub type SharedNameRegistry = Arc<RwLock<NameRegistry>>;
@@ -71,6 +84,17 @@ pub struct NameRegistry {
 }
 
 impl NameRegistry {
+    /// Compile-time ownership contract for registered-name storage.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            name_to_id,
+            id_to_name,
+        } = self;
+        let _: &HashMap<AtomIndex, RegisteredId> = name_to_id;
+        let _: &HashMap<RegisteredId, AtomIndex> = id_to_name;
+        let _: fn(&RegisteredId) = RegisteredId::assert_gc_field_contract;
+    }
+
     /// Register `name` -> `id`, enforcing the two BEAM invariants:
     /// a name is held by at most one target, and a target holds at most one
     /// name. The check-then-insert runs under the caller's write lock, so it is

@@ -116,7 +116,7 @@ use dreamvm_term::{
     AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, OffHeapTerm, Pid, Port as DreamPort,
     Ref as DreamRef, ReprView, Term, VmIdentityDomain,
 };
-use dreamvm_timer::TimerWheel;
+use dreamvm_timer::{TimerRootAuthority, TimerWheel};
 use erly_symbols::{Atom as ErlAtom, NodeName};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
@@ -567,6 +567,24 @@ pub enum DistSendTarget {
     },
 }
 
+impl DistSendTarget {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::RegName { name, node } => {
+                let _: &AtomIndex = name;
+                let _: &AtomIndex = node;
+            }
+            Self::AliasRef { alias, priority } => {
+                let _: &DreamRef = alias;
+                let _: &bool = priority;
+            }
+        }
+    }
+}
+
 /// Reason `ProcessTable::deliver_send` could not route a message.
 ///
 /// Only one variant today (the target term wasn't a recognised shape);
@@ -787,14 +805,19 @@ impl PendingDistSend {
     /// field to `PendingDistSend` fails to compile here until the author either
     /// roots it (push `&mut`) or explicitly binds it to a `_`-name -- so a
     /// new `Term` field can never silently dangle past the GC rootset.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            target: _target,
-            from: _from,
-            msg: _msg,
-            trace_token: _trace_token,
+            target,
+            from,
+            msg,
+            trace_token,
         } = self;
-        std::iter::empty()
+        let _: &DistSendTarget = target;
+        let _: &Pid = from;
+        let _: &dreamvm_term::OffHeapTerm = msg;
+        let _: &Option<SeqTraceToken> = trace_token;
+        let _: fn(&DistSendTarget) = DistSendTarget::assert_detached_root_contract;
+        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
     }
 }
 
@@ -818,18 +841,21 @@ pub struct PendingDistDemonitor {
 impl PendingDistDemonitor {
     /// No collectable `Term`: this op carries only node-strings, pids, and refs.
     ///
-    /// Exhaustive destructure anyway -- see [`PendingDistSend::term_roots_mut`]
+    /// Exhaustive destructure anyway, matching the pending-send proof,
     /// for the rootset safety property. Binding every field to a `_`-name (no
     /// `..`) means adding a `Term` field here fails to compile until the author
     /// roots it, so a Term-free `Pending*` can never silently grow an unrooted
     /// term.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            watcher: _watcher,
-            target: _target,
-            ref_: _ref_,
+            watcher,
+            target,
+            ref_,
         } = self;
-        std::iter::empty()
+        let _: &Pid = watcher;
+        let _: &DistMonitorTarget = target;
+        let _: &DreamRef = ref_;
+        let _: fn(&DistMonitorTarget) = DistMonitorTarget::assert_detached_root_contract;
     }
 }
 
@@ -871,6 +897,18 @@ pub enum DistMonitorTarget {
 }
 
 impl DistMonitorTarget {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Name { node, name } => {
+                let _: &erly_symbols::Atom = node;
+                let _: &erly_symbols::Atom = name;
+            }
+        }
+    }
+
     /// Node used to select the peer connection.
     #[must_use]
     pub fn node_atom(&self) -> erly_symbols::Atom {
@@ -909,6 +947,18 @@ pub enum OffVmRemoteChannelTarget {
 }
 
 impl OffVmRemoteChannelTarget {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Name { node, name } => {
+                let _: &erly_symbols::Atom = node;
+                let _: &erly_symbols::Atom = name;
+            }
+        }
+    }
+
     /// Peer node name used to select the connection.
     pub fn node_atom(&self) -> erly_symbols::Atom {
         match self {
@@ -925,6 +975,17 @@ pub enum OffVmRemoteAction {
     MonitorOnly,
     /// Send a detached `'$gen_call'` request after monitor establishment.
     Call(dreamvm_term::OffHeapTerm),
+}
+
+impl OffVmRemoteAction {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::MonitorOnly => {}
+            Self::Call(request) => {
+                let _: &dreamvm_term::OffHeapTerm = request;
+            }
+        }
+    }
 }
 
 /// One off-VM channel monitor waiting for distribution establishment.
@@ -945,14 +1006,20 @@ pub struct PendingOffVmRemoteChannelMonitor {
 
 impl PendingOffVmRemoteChannelMonitor {
     /// This record owns detached request data and has no process-GC roots.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            ref_: _ref,
-            wire_watcher: _wire_watcher,
-            target: _target,
-            action: _action,
+            ref_,
+            wire_watcher,
+            target,
+            action,
         } = self;
-        std::iter::empty()
+        let _: &DreamRef = ref_;
+        let _: &Pid = wire_watcher;
+        let _: &OffVmRemoteChannelTarget = target;
+        let _: &OffVmRemoteAction = action;
+        let _: fn(&OffVmRemoteChannelTarget) =
+            OffVmRemoteChannelTarget::assert_detached_root_contract;
+        let _: fn(&OffVmRemoteAction) = OffVmRemoteAction::assert_detached_root_contract;
     }
 }
 
@@ -972,12 +1039,10 @@ pub struct PendingOffVmRemoteChannelDemonitor {
 
 impl PendingOffVmRemoteChannelDemonitor {
     /// This record carries no process-arena terms.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        let Self {
-            target_node: _target_node,
-            ref_: _ref,
-        } = self;
-        std::iter::empty()
+    fn assert_detached_root_contract(&self) {
+        let Self { target_node, ref_ } = self;
+        let _: &NodeName = target_node;
+        let _: &DreamRef = ref_;
     }
 }
 
@@ -989,6 +1054,14 @@ struct EstablishedOffVmRemoteChannelMonitor {
 }
 
 impl EstablishedOffVmRemoteChannelMonitor {
+    fn assert_detached_root_contract(&self) {
+        let Self { ref_, target } = self;
+        let _: &DreamRef = ref_;
+        let _: &OffVmRemoteChannelTarget = target;
+        let _: fn(&OffVmRemoteChannelTarget) =
+            OffVmRemoteChannelTarget::assert_detached_root_contract;
+    }
+
     fn into_demonitor(self) -> PendingOffVmRemoteChannelDemonitor {
         PendingOffVmRemoteChannelDemonitor {
             target_node: NodeName::parse(self.target.node_atom().as_str())
@@ -1000,14 +1073,17 @@ impl EstablishedOffVmRemoteChannelMonitor {
 
 impl PendingDistMonitor {
     /// No collectable `Term`: node-strings, pids, refs, name atoms only.
-    /// Exhaustive destructure -- see [`PendingDistDemonitor::term_roots_mut`].
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    /// Exhaustive destructure matches the other pending-record proofs.
+    fn assert_detached_root_contract(&self) {
         let Self {
-            watcher: _watcher,
-            target: _target,
-            ref_: _ref_,
+            watcher,
+            target,
+            ref_,
         } = self;
-        std::iter::empty()
+        let _: &Pid = watcher;
+        let _: &DistMonitorTarget = target;
+        let _: &DreamRef = ref_;
+        let _: fn(&DistMonitorTarget) = DistMonitorTarget::assert_detached_root_contract;
     }
 }
 
@@ -1027,6 +1103,19 @@ pub struct PendingDistNameMonitorBind {
     pub ref_: DreamRef,
     /// Process selected by the registered-name lookup at monitor time.
     pub target: Pid,
+}
+
+impl PendingDistNameMonitorBind {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            peer_node,
+            ref_,
+            target,
+        } = self;
+        let _: &NodeName = peer_node;
+        let _: &DreamRef = ref_;
+        let _: &Pid = target;
+    }
 }
 
 type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<(NodeName, DreamRef), Pid>>>;
@@ -1063,14 +1152,16 @@ pub struct PendingDistLink {
 
 impl PendingDistLink {
     /// No collectable `Term`: node-string + two pids. Exhaustive destructure --
-    /// see [`PendingDistDemonitor::term_roots_mut`].
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    /// matching the other pending-record proofs.
+    fn assert_detached_root_contract(&self) {
         let Self {
-            target_node: _target_node,
-            local: _local,
-            remote: _remote,
+            target_node,
+            local,
+            remote,
         } = self;
-        std::iter::empty()
+        let _: &NodeName = target_node;
+        let _: &Pid = local;
+        let _: &Pid = remote;
     }
 }
 
@@ -1089,6 +1180,19 @@ pub enum DistExitTarget {
     Pid(Pid),
     /// A remote process alias ref -> `DOP_ALTACT_SIG_SEND` exit signal.
     Alias(DreamRef),
+}
+
+impl DistExitTarget {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Alias(reference) => {
+                let _: &DreamRef = reference;
+            }
+        }
+    }
 }
 
 /// One pending outbound `DOP_EXIT2` to a remote pid (or alias).
@@ -1128,17 +1232,22 @@ pub struct PendingDistExit {
 
 impl PendingDistExit {
     /// This pending exit owns a detached reason and has no process-GC roots.
-    /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
+    /// Exhaustive destructure matches the pending-send proof and preserves the
     /// rootset safety property (a new field fails to compile until rooted).
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            target_node: _target_node,
-            from: _from,
-            to: _to,
-            reason: _reason,
-            priority: _priority,
+            target_node,
+            from,
+            to,
+            reason,
+            priority,
         } = self;
-        std::iter::empty()
+        let _: &NodeName = target_node;
+        let _: &Pid = from;
+        let _: &DistExitTarget = to;
+        let _: &dreamvm_term::OffHeapTerm = reason;
+        let _: &bool = priority;
+        let _: fn(&DistExitTarget) = DistExitTarget::assert_detached_root_contract;
     }
 }
 
@@ -1197,15 +1306,17 @@ pub struct PendingDistLinkExit {
 impl PendingDistLinkExit {
     /// This pending link exit owns a detached reason and trace token, and has
     /// no process-GC roots.
-    /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
+    /// Exhaustive destructure matches the pending-send proof and preserves the
     /// rootset safety property (a new field fails to compile until rooted).
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            pid: _pid,
-            reason: _reason,
-            trace_token: _trace_token,
+            pid,
+            reason,
+            trace_token,
         } = self;
-        std::iter::empty()
+        let _: &Pid = pid;
+        let _: &dreamvm_term::OffHeapTerm = reason;
+        let _: &Option<dreamvm_term::OffHeapTerm> = trace_token;
     }
 }
 
@@ -1239,6 +1350,26 @@ pub enum PendingDistRelationshipNoproc {
     },
 }
 
+impl PendingDistRelationshipNoproc {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Link { local, remote } => {
+                let _: &Pid = local;
+                let _: &Pid = remote;
+            }
+            Self::Monitor {
+                local,
+                watcher,
+                ref_,
+            } => {
+                let _: &Pid = local;
+                let _: &Pid = watcher;
+                let _: &DreamRef = ref_;
+            }
+        }
+    }
+}
+
 /// One pending outbound `DOP_UNLINK_ID` to a remote pid.
 ///
 /// Produced by `erlang:unlink/1` when the target pid lives on a remote node.
@@ -1266,15 +1397,18 @@ pub struct PendingDistUnlink {
 
 impl PendingDistUnlink {
     /// No collectable `Term`: node-string, an id, two pids. Exhaustive
-    /// destructure -- see [`PendingDistDemonitor::term_roots_mut`].
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    /// destructure matching the other pending-record proofs.
+    fn assert_detached_root_contract(&self) {
         let Self {
-            target_node: _target_node,
-            id: _id,
-            local: _local,
-            remote: _remote,
+            target_node,
+            id,
+            local,
+            remote,
         } = self;
-        std::iter::empty()
+        let _: &NodeName = target_node;
+        let _: &u64 = id;
+        let _: &Pid = local;
+        let _: &Pid = remote;
     }
 }
 
@@ -1312,18 +1446,24 @@ pub struct PendingDistSpawnReply {
 impl PendingDistSpawnReply {
     /// No collectable `Term`: node-string, pids, ref, an optional pid, an
     /// error-reason `String`, and two bools. Exhaustive destructure -- see
-    /// [`PendingDistDemonitor::term_roots_mut`].
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    /// the other pending-record proofs.
+    fn assert_detached_root_contract(&self) {
         let Self {
-            peer_node: _peer_node,
-            to: _to,
-            request_id: _request_id,
-            result: _result,
-            error_reason: _error_reason,
-            link_setup: _link_setup,
-            monitor_setup: _monitor_setup,
+            peer_node,
+            to,
+            request_id,
+            result,
+            error_reason,
+            link_setup,
+            monitor_setup,
         } = self;
-        std::iter::empty()
+        let _: &NodeName = peer_node;
+        let _: &Pid = to;
+        let _: &DreamRef = request_id;
+        let _: &Option<Pid> = result;
+        let _: &String = error_reason;
+        let _: &bool = link_setup;
+        let _: &bool = monitor_setup;
     }
 }
 
@@ -1382,22 +1522,30 @@ pub struct PendingDistSpawnRequest {
 
 impl PendingDistSpawnRequest {
     /// This pending request owns detached arguments and has no process-GC roots.
-    /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
+    /// Exhaustive destructure matches the pending-send proof and preserves the
     /// rootset safety property. Every field is bound explicitly so adding a raw
     /// term forces this boundary to be reviewed.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            target_node: _target_node,
-            from: _from,
-            group_leader: _group_leader,
-            module: _module,
-            function: _function,
-            arity: _arity,
-            args: _args,
-            request_ref: _request_ref,
-            options: _options,
+            target_node,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            args,
+            request_ref,
+            options,
         } = self;
-        std::iter::empty()
+        let _: &NodeName = target_node;
+        let _: &Pid = from;
+        let _: &Pid = group_leader;
+        let _: &erly_symbols::Atom = module;
+        let _: &erly_symbols::Atom = function;
+        let _: &u32 = arity;
+        let _: &dreamvm_term::OffHeapTerm = args;
+        let _: &DreamRef = request_ref;
+        let _: &dreamvm_term::OffHeapTerm = options;
     }
 }
 
@@ -1430,6 +1578,17 @@ pub enum DistSpawnLinkOutcome {
     /// collected or disappeared. The reason therefore owns an independent
     /// graph rather than borrowing the heap that produced it.
     Exit(dreamvm_term::OffHeapTerm),
+}
+
+impl DistSpawnLinkOutcome {
+    fn assert_detached_root_contract(&self) {
+        match self {
+            Self::Bind => {}
+            Self::Exit(reason) => {
+                let _: &dreamvm_term::OffHeapTerm = reason;
+            }
+        }
+    }
 }
 
 /// Connection work produced by an initiator-side distributed-spawn reply.
@@ -1478,18 +1637,18 @@ pub struct DistSpawnReplyOutcome {
 impl PendingDistSpawnLink {
     /// This transport intent contains identities and a detached exit reason,
     /// so it has no process-GC roots.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+    fn assert_detached_root_contract(&self) {
         let Self {
-            peer_node: _peer_node,
-            requester: _requester,
-            child: _child,
+            peer_node,
+            requester,
+            child,
             outcome,
         } = self;
-        match outcome {
-            DistSpawnLinkOutcome::Bind => {}
-            DistSpawnLinkOutcome::Exit(_reason) => {}
-        }
-        std::iter::empty()
+        let _: &NodeName = peer_node;
+        let _: &Pid = requester;
+        let _: &Pid = child;
+        let _: &DistSpawnLinkOutcome = outcome;
+        let _: fn(&DistSpawnLinkOutcome) = DistSpawnLinkOutcome::assert_detached_root_contract;
     }
 }
 
@@ -1510,6 +1669,23 @@ pub struct DistSpawnCleanupState {
     pub exit_reason: Option<dreamvm_term::OffHeapTerm>,
 }
 
+impl DistSpawnCleanupState {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            peer_node,
+            link,
+            monitor,
+            abandoned,
+            exit_reason,
+        } = self;
+        let _: &NodeName = peer_node;
+        let _: &bool = link;
+        let _: &bool = monitor;
+        let _: &bool = abandoned;
+        let _: &Option<dreamvm_term::OffHeapTerm> = exit_reason;
+    }
+}
+
 /// VM-shared cold registry for post-requester distributed-spawn cleanup.
 ///
 /// A dead pid has no ordinary scheduler owner. Sharing this rare-path map lets
@@ -1521,6 +1697,25 @@ struct DistSpawnCleanupRegistryState {
     migrations_in_flight: usize,
     quarantined_peers: HashMap<NodeName, HashSet<usize>>,
     pending_quarantines: HashSet<NodeName>,
+}
+
+impl DistSpawnCleanupRegistryState {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            entries,
+            scheduler_shards,
+            migrations_in_flight,
+            quarantined_peers,
+            pending_quarantines,
+        } = self;
+        let _: &HashMap<(LocalPidIdentityKey, LocalRefIdentityKey), DistSpawnCleanupState> =
+            entries;
+        let _: &usize = scheduler_shards;
+        let _: &usize = migrations_in_flight;
+        let _: &HashMap<NodeName, HashSet<usize>> = quarantined_peers;
+        let _: &HashSet<NodeName> = pending_quarantines;
+        let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
+    }
 }
 
 impl Default for DistSpawnCleanupRegistryState {
@@ -1542,6 +1737,16 @@ pub struct DistSpawnCleanupRegistry {
 }
 
 impl DistSpawnCleanupRegistry {
+    fn assert_detached_root_contract(&self) {
+        let Self { limit, inner } = self;
+        let _: &DistributedSpawnCleanupLimit = limit;
+        let _: &std::sync::Mutex<DistSpawnCleanupRegistryState> = inner;
+        let _: fn(&DistributedSpawnCleanupLimit) =
+            DistributedSpawnCleanupLimit::assert_gc_field_contract;
+        let _: fn(&DistSpawnCleanupRegistryState) =
+            DistSpawnCleanupRegistryState::assert_detached_root_contract;
+    }
+
     /// Construct an empty VM registry with a checked entry budget.
     #[must_use]
     pub fn new(limit: DistributedSpawnCleanupLimit) -> Self {
@@ -1714,6 +1919,13 @@ impl DistSpawnReplyState {
 #[derive(Default)]
 struct LocalPidHasher(u64);
 
+impl LocalPidHasher {
+    fn assert_gc_field_contract(&self) {
+        let Self(state) = self;
+        let _: &u64 = state;
+    }
+}
+
 impl std::hash::Hasher for LocalPidHasher {
     #[inline]
     fn finish(&self) -> u64 {
@@ -1733,6 +1945,11 @@ impl std::hash::Hasher for LocalPidHasher {
 struct PackedLocalPidKey(u64);
 
 impl PackedLocalPidKey {
+    fn assert_gc_field_contract(&self) {
+        let Self(key) = self;
+        let _: &u64 = key;
+    }
+
     #[inline]
     fn from_parts(id: u32, serial: u32) -> Self {
         Self((id as u64) | ((serial as u64) << 32))
@@ -1837,6 +2054,20 @@ struct LocalPidMap {
 }
 
 impl LocalPidMap {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            inner,
+            #[cfg(feature = "test-observability")]
+            observation,
+        } = self;
+        let _: &HashMap<u64, Process, std::hash::BuildHasherDefault<LocalPidHasher>> = inner;
+        #[cfg(feature = "test-observability")]
+        let _: &crate::authority_observation::ResidentLookupCounters = observation;
+        let _: fn(&LocalPidHasher) = LocalPidHasher::assert_gc_field_contract;
+        let _: for<'a> fn(&'a mut Process) -> crate::process::ProcessGcRootParts<'a> =
+            Process::split_gc_roots;
+    }
+
     fn new() -> Self {
         Self::default()
     }
@@ -1926,6 +2157,13 @@ struct PendingPidIndex {
 }
 
 impl PendingPidIndex {
+    fn assert_gc_field_contract(&self) {
+        let Self { order, seen } = self;
+        let _: &Vec<Pid> = order;
+        let _: &HashSet<u64, std::hash::BuildHasherDefault<LocalPidHasher>> = seen;
+        let _: fn(&LocalPidHasher) = LocalPidHasher::assert_gc_field_contract;
+    }
+
     fn publish(&mut self, pid: &Pid) {
         if self.seen.insert(LocalPidMap::key(pid.id(), pid.serial())) {
             self.order.push(pid.clone());
@@ -1949,11 +2187,94 @@ struct PendingWorkIndex {
     traps: PendingPidIndex,
 }
 
+impl PendingWorkIndex {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            spawn_intents,
+            introspect,
+            traps,
+        } = self;
+        let _: &PendingPidIndex = spawn_intents;
+        let _: &PendingPidIndex = introspect;
+        let _: &PendingPidIndex = traps;
+        let _: fn(&PendingPidIndex) = PendingPidIndex::assert_gc_field_contract;
+    }
+}
+
 struct PreparedNativeTimer {
     dest: OffHeapTerm,
     msg: OffHeapTerm,
     deadline: u64,
     kind: dreamvm_timer::DeliveryKind,
+}
+
+impl PreparedNativeTimer {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            dest,
+            msg,
+            deadline,
+            kind,
+        } = self;
+        let _: &OffHeapTerm = dest;
+        let _: &OffHeapTerm = msg;
+        let _: &u64 = deadline;
+        let _: &dreamvm_timer::DeliveryKind = kind;
+        let _: fn(dreamvm_timer::DeliveryKind) =
+            dreamvm_timer::DeliveryKind::assert_detached_root_contract;
+    }
+}
+
+/// Owner-minted proof for detached process-table records outside distribution
+/// and the timer wheel.
+#[doc(hidden)]
+pub struct TableDetachedRootAuthority {
+    _private: (),
+}
+
+impl TableDetachedRootAuthority {
+    /// Consume the proof at the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn acknowledge(self) {}
+}
+
+/// Owner-minted proof that outbound distribution queues retain no process-heap
+/// terms.
+#[doc(hidden)]
+pub struct OutboundDistributionRootAuthority {
+    _private: (),
+}
+
+impl OutboundDistributionRootAuthority {
+    /// Consume the proof at the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn acknowledge(self) {}
+}
+
+/// Zero-root authorities owned by one scheduler's process table.
+#[doc(hidden)]
+pub struct ProcessTableRootAuthorities {
+    detached: TableDetachedRootAuthority,
+    outbound_distribution: OutboundDistributionRootAuthority,
+    timer_payloads: TimerRootAuthority,
+}
+
+impl ProcessTableRootAuthorities {
+    /// Separate the sealed authorities for semantic inventory classification.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        TableDetachedRootAuthority,
+        OutboundDistributionRootAuthority,
+        TimerRootAuthority,
+    ) {
+        (
+            self.detached,
+            self.outbound_distribution,
+            self.timer_payloads,
+        )
+    }
 }
 
 /// The process registry and lifecycle coordinator for one scheduler.
@@ -2493,6 +2814,26 @@ impl std::fmt::Debug for CrossSchedOutbox {
 }
 
 impl CrossSchedOutbox {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            home,
+            senders,
+            home_of,
+            wake_home,
+            activity,
+            #[cfg(feature = "test-observability")]
+            authority_observation,
+        } = self;
+        let _: &usize = home;
+        let _: &Vec<CrossSchedSender> = senders;
+        let _: *const Box<dyn Fn(&Pid) -> usize + Send + Sync> = home_of;
+        let _: &Option<Box<dyn Fn(usize) + Send + Sync>> = wake_home;
+        let _: &Option<Arc<CrossSchedulerActivity>> = activity;
+        #[cfg(feature = "test-observability")]
+        let _: &crate::authority_observation::RouteWakeCounters = authority_observation;
+        let _: fn(&CrossSchedSignal) = CrossSchedSignal::assert_detached_root_contract;
+    }
+
     #[inline]
     fn record_activity(&self) {
         if let Some(activity) = &self.activity {
@@ -3023,159 +3364,187 @@ impl ProcessTable {
 
     /// Compatibility seam for the slot-boundary GC root builder.
     ///
-    /// Outbound distribution queues now store [`dreamvm_term::OffHeapTerm`], so
-    /// they contribute no process-arena roots. The exhaustive per-record
-    /// `term_roots_mut` methods remain wired here as a maintenance tripwire: a
-    /// future raw `Term` field cannot be added silently without revisiting its
-    /// transfer ownership.
+    /// Outbound distribution queues own detached terms, so they contribute no
+    /// process-arena roots.
     pub fn pending_dist_term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         std::iter::empty()
-            .chain(
-                self.pending_dist_sends
-                    .iter_mut()
-                    .flat_map(PendingDistSend::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_demonitors
-                    .iter_mut()
-                    .flat_map(PendingDistDemonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_monitors
-                    .iter_mut()
-                    .flat_map(PendingDistMonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_off_vm_remote_channel_monitors
-                    .iter_mut()
-                    .flat_map(PendingOffVmRemoteChannelMonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_off_vm_remote_channel_demonitors
-                    .iter_mut()
-                    .flat_map(PendingOffVmRemoteChannelDemonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_links
-                    .iter_mut()
-                    .flat_map(PendingDistLink::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_exits
-                    .iter_mut()
-                    .flat_map(PendingDistExit::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_link_exits
-                    .iter_mut()
-                    .flat_map(PendingDistLinkExit::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_unlinks
-                    .iter_mut()
-                    .flat_map(PendingDistUnlink::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_spawn_requests
-                    .iter_mut()
-                    .flat_map(PendingDistSpawnRequest::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_spawn_links
-                    .iter_mut()
-                    .flat_map(PendingDistSpawnLink::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_spawn_req_replies
-                    .iter_mut()
-                    .flat_map(PendingDistSpawnReply::term_roots_mut),
-            )
     }
 
-    /// Split-borrow the collecting process and the outbound-distribution root
-    /// seam. The second item is empty while every queued payload is detached.
+    /// Split-borrow the collecting process and the empty outbound-distribution
+    /// root seam.
     pub fn get_mut_with_pending_dist_roots(
         &mut self,
         pid: &Pid,
     ) -> (Option<&mut Process>, Vec<&mut Term>) {
-        let proc = pid
+        let process = pid
             .local_parts(&self.identity_domain)
             .map(|(id, serial)| PackedLocalPidKey::from_parts(id, serial))
             .and_then(|key| self.processes.get_mut_by_key(key));
-        // Collect into a `Vec<&mut Term>` (a concrete type with one clear
-        // lifetime) rather than returning an `impl Iterator`: the iterator
-        // adaptor over-captures the `&mut self` borrow under the Rust 2024
-        // capture rules, extending the table borrow to the caller's binding
-        // scope and colliding with later disjoint-field re-borrows. The Vec
-        // moves cleanly into the rootset and drops without that over-capture.
-        // Folds in EVERY `pending_dist_*` queue (not just the four Term-carrying
-        // ones) so each element type's exhaustive `term_roots_mut` destructure
-        // is on the compile path -- see [`Self::pending_dist_term_roots_mut`] for
-        // the compile-enforced-completeness invariant. The rooted set is
-        // identical to that method's.
-        let dist_roots: Vec<&mut Term> = std::iter::empty()
-            .chain(
-                self.pending_dist_sends
-                    .iter_mut()
-                    .flat_map(PendingDistSend::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_demonitors
-                    .iter_mut()
-                    .flat_map(PendingDistDemonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_monitors
-                    .iter_mut()
-                    .flat_map(PendingDistMonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_off_vm_remote_channel_monitors
-                    .iter_mut()
-                    .flat_map(PendingOffVmRemoteChannelMonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_off_vm_remote_channel_demonitors
-                    .iter_mut()
-                    .flat_map(PendingOffVmRemoteChannelDemonitor::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_links
-                    .iter_mut()
-                    .flat_map(PendingDistLink::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_exits
-                    .iter_mut()
-                    .flat_map(PendingDistExit::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_link_exits
-                    .iter_mut()
-                    .flat_map(PendingDistLinkExit::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_unlinks
-                    .iter_mut()
-                    .flat_map(PendingDistUnlink::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_spawn_requests
-                    .iter_mut()
-                    .flat_map(PendingDistSpawnRequest::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_spawn_links
-                    .iter_mut()
-                    .flat_map(PendingDistSpawnLink::term_roots_mut),
-            )
-            .chain(
-                self.pending_dist_spawn_req_replies
-                    .iter_mut()
-                    .flat_map(PendingDistSpawnReply::term_roots_mut),
-            )
-            .collect();
-        (proc, dist_roots)
+        (process, Vec::new())
+    }
+
+    /// Mint the process-table-owned zero-root authorities.
+    ///
+    /// This performs no queue or timer traversal. Every retained outbound
+    /// record has an exhaustive ownership proof linked below, so adding a field
+    /// stops compilation until it is classified as detached, identity-only, or
+    /// promoted into the mutable root schema. Timer-wheel authority is minted
+    /// by the wheel itself under the same rule.
+    #[doc(hidden)]
+    pub fn gc_root_authorities(&self) -> ProcessTableRootAuthorities {
+        let Self {
+            processes,
+            pending_work_limited_processes,
+            prepared_native_timers,
+            pid_gen,
+            identity_domain,
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            pending_work_defaults_cache,
+            pending_wakeups,
+            pending_fiber_apply_cancels,
+            os_signal_inbox,
+            pending_work,
+            dist_port_suspends,
+            pending_self_gc,
+            pending_self_system_task,
+            pending_self_signal_drain,
+            pending_dist_sends,
+            pending_dist_monitors,
+            pending_off_vm_remote_channel_monitors,
+            established_off_vm_remote_channel_monitors,
+            pending_off_vm_remote_channel_demonitors,
+            pending_dist_name_monitor_binds,
+            inbound_dist_name_monitors,
+            pending_dist_demonitors,
+            pending_dist_links,
+            pending_dist_exits,
+            pending_dist_link_exits,
+            pending_dist_relationship_noprocs,
+            pending_dist_unlinks,
+            pending_dist_spawn_requests,
+            pending_dist_spawn_links,
+            dist_spawn_cleanup,
+            pending_dist_spawn_req_replies,
+            alias_table,
+            monitor_tags,
+            name_registry,
+            live_set,
+            timers,
+            export_lookup,
+            native_spawner,
+            process_admission,
+            cross_sched,
+            inbox_directory,
+            receive_trace_hook,
+            #[cfg(feature = "test-observability")]
+            message_observation,
+        } = self;
+        let _: &LocalPidMap = processes;
+        let _: &HashSet<PackedLocalPidKey> = pending_work_limited_processes;
+        let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
+        let _: &Arc<PidGenerator> = pid_gen;
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Arc<AtomTable> = atom_table;
+        let _: &Arc<SpawnDefaultsStore> = spawn_defaults;
+        let _: &Arc<PendingWorkDefaultsStore> = pending_work_defaults;
+        let _: &Cell<PendingWorkDefaultsCache> = pending_work_defaults_cache;
+        let _: &Vec<Pid> = pending_wakeups;
+        let _: &Vec<Pid> = pending_fiber_apply_cancels;
+        let _: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox> = os_signal_inbox;
+        let _: &PendingWorkIndex = pending_work;
+        let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
+        let _: &bool = pending_self_gc;
+        let _: &bool = pending_self_system_task;
+        let _: &bool = pending_self_signal_drain;
+        let _: &Vec<PendingDistSend> = pending_dist_sends;
+        let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
+        let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
+        let _: &HashMap<LocalRefIdentityKey, EstablishedOffVmRemoteChannelMonitor> =
+            established_off_vm_remote_channel_monitors;
+        let _: &Vec<PendingOffVmRemoteChannelDemonitor> = pending_off_vm_remote_channel_demonitors;
+        let _: &Vec<PendingDistNameMonitorBind> = pending_dist_name_monitor_binds;
+        let _: &SharedInboundDistNameMonitors = inbound_dist_name_monitors;
+        let _: &Vec<PendingDistDemonitor> = pending_dist_demonitors;
+        let _: &Vec<PendingDistLink> = pending_dist_links;
+        let _: &Vec<PendingDistExit> = pending_dist_exits;
+        let _: &Vec<PendingDistLinkExit> = pending_dist_link_exits;
+        let _: &Vec<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
+        let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
+        let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
+        let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
+        let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
+        let _: &Vec<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
+        let _: &SharedAliasRegistry = alias_table;
+        let _: fn(&PendingDistSend) = PendingDistSend::assert_detached_root_contract;
+        let _: fn(&PendingDistDemonitor) = PendingDistDemonitor::assert_detached_root_contract;
+        let _: fn(&PendingDistMonitor) = PendingDistMonitor::assert_detached_root_contract;
+        let _: fn(&PendingOffVmRemoteChannelMonitor) =
+            PendingOffVmRemoteChannelMonitor::assert_detached_root_contract;
+        let _: fn(&EstablishedOffVmRemoteChannelMonitor) =
+            EstablishedOffVmRemoteChannelMonitor::assert_detached_root_contract;
+        let _: fn(&PendingOffVmRemoteChannelDemonitor) =
+            PendingOffVmRemoteChannelDemonitor::assert_detached_root_contract;
+        let _: fn(&PendingDistNameMonitorBind) =
+            PendingDistNameMonitorBind::assert_detached_root_contract;
+        let _: fn(&PendingDistLink) = PendingDistLink::assert_detached_root_contract;
+        let _: fn(&PendingDistExit) = PendingDistExit::assert_detached_root_contract;
+        let _: fn(&PendingDistLinkExit) = PendingDistLinkExit::assert_detached_root_contract;
+        let _: fn(&PendingDistRelationshipNoproc) =
+            PendingDistRelationshipNoproc::assert_detached_root_contract;
+        let _: fn(&PendingDistUnlink) = PendingDistUnlink::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnRequest) =
+            PendingDistSpawnRequest::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnLink) = PendingDistSpawnLink::assert_detached_root_contract;
+        let _: fn(&PendingDistSpawnReply) = PendingDistSpawnReply::assert_detached_root_contract;
+        let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
+        let _: fn(&DistSpawnReplyState) = DistSpawnReplyState::assert_detached_root_contract;
+        let _: fn(&PreparedNativeTimer) = PreparedNativeTimer::assert_detached_root_contract;
+        let _: &HashMap<DreamRef, dreamvm_term::OffHeapTerm> = monitor_tags;
+        let _: &SharedNameRegistry = name_registry;
+        let _: &SharedLiveSet = live_set;
+        let _: &Option<Arc<dyn ExportLookup>> = export_lookup;
+        let _: &Option<Arc<dyn NativeSpawner>> = native_spawner;
+        let _: &Arc<crate::process_limit::ProcessAdmission> = process_admission;
+        let _: &Option<CrossSchedOutbox> = cross_sched;
+        let _: &Option<Arc<InboxDirectory>> = inbox_directory;
+        let _: &Option<ReceiveTraceHook> = receive_trace_hook;
+        #[cfg(feature = "test-observability")]
+        let _: &MessageCounters = message_observation;
+
+        let _: fn(&LocalPidMap) = LocalPidMap::assert_gc_field_contract;
+        let _: fn(&PackedLocalPidKey) = PackedLocalPidKey::assert_gc_field_contract;
+        let _: fn(&PidGenerator) = PidGenerator::assert_gc_field_contract;
+        let _: fn(&AtomTable) = AtomTable::assert_gc_field_contract;
+        let _: fn(&SpawnDefaultsStore) = SpawnDefaultsStore::assert_gc_field_contract;
+        let _: fn(&PendingWorkDefaultsStore) = PendingWorkDefaultsStore::assert_gc_field_contract;
+        let _: fn(&PendingWorkDefaultsCache) = PendingWorkDefaultsCache::assert_gc_field_contract;
+        let _: fn(&dreamvm_resources::os_signal_inbox::OsSignalInbox) =
+            dreamvm_resources::os_signal_inbox::OsSignalInbox::assert_detached_root_contract;
+        let _: fn(&PendingWorkIndex) = PendingWorkIndex::assert_gc_field_contract;
+        let _: fn(&PortRegistryMap<PidRegistrySet>) =
+            PortRegistryMap::<PidRegistrySet>::assert_gc_storage_contract;
+        let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
+        let _: fn(&DistSpawnCleanupRegistry) =
+            DistSpawnCleanupRegistry::assert_detached_root_contract;
+        let _: fn(&crate::alias_registry::AliasRegistry) =
+            crate::alias_registry::AliasRegistry::assert_detached_root_contract;
+        let _: fn(&crate::name_registry::NameRegistry) =
+            crate::name_registry::NameRegistry::assert_gc_field_contract;
+        let _: fn(&crate::live_set::LiveSet) = crate::live_set::LiveSet::assert_gc_field_contract;
+        let _: fn(&crate::process_limit::ProcessAdmission) =
+            crate::process_limit::ProcessAdmission::assert_gc_field_contract;
+        let _: fn(&CrossSchedOutbox) = CrossSchedOutbox::assert_detached_root_contract;
+        let _: fn(&InboxDirectory) = InboxDirectory::assert_detached_root_contract;
+        #[cfg(feature = "test-observability")]
+        let _: fn(&MessageCounters) = MessageCounters::assert_gc_field_contract;
+
+        ProcessTableRootAuthorities {
+            detached: TableDetachedRootAuthority { _private: () },
+            outbound_distribution: OutboundDistributionRootAuthority { _private: () },
+            timer_payloads: timers.gc_root_authority(),
+        }
     }
 
     /// Drain accumulated `PendingDistMonitor` entries (analogous to
@@ -18401,7 +18770,7 @@ mod tests {
             outcome: DistSpawnLinkOutcome::Exit(off(spawn_link_reason.clone())),
         });
 
-        assert!(t.pending_dist_term_roots_mut().next().is_none());
+        let _authorities = t.gc_root_authorities();
         assert_eq!(t.pending_dist_sends[0].msg, msg);
         assert_eq!(t.pending_dist_exits[0].reason, exit_reason);
         assert_eq!(t.pending_dist_link_exits[0].reason, linkexit_reason);
@@ -18413,8 +18782,6 @@ mod tests {
         ));
 
         let p = t.spawn(SpawnOpts::default());
-        let (proc, roots) = t.get_mut_with_pending_dist_roots(&p);
-        assert!(proc.is_some());
-        assert!(roots.is_empty());
+        assert!(t.get_mut(&p).is_some());
     }
 }

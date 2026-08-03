@@ -58,6 +58,19 @@ pub struct InboxDirectory {
 }
 
 impl InboxDirectory {
+    /// Compile-time ownership contract for cross-scheduler inbox addressing.
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            domain,
+            shards,
+            len,
+        } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &Vec<RwLock<HashMap<u64, DirectoryEntry>>> = shards;
+        let _: &AtomicUsize = len;
+        let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
+    }
+
     /// Create an empty directory (no entries; the resident fast path applies).
     pub fn new(domain: VmIdentityDomain) -> Self {
         let mut shards = Vec::with_capacity(DIRECTORY_SHARDS);

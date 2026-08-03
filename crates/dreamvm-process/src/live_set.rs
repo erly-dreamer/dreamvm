@@ -42,6 +42,12 @@ struct LocalLivePidKey {
 }
 
 impl LocalLivePidKey {
+    fn assert_gc_field_contract(&self) {
+        let Self { id, serial } = self;
+        let _: &u32 = id;
+        let _: &u32 = serial;
+    }
+
     fn for_domain(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
         Some(Self { id, serial })
@@ -73,6 +79,19 @@ pub struct LiveSet {
 }
 
 impl LiveSet {
+    /// Compile-time ownership contract for the shared liveness index.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            domain,
+            shards,
+            native_resource_domain,
+        } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &[RwLock<HashSet<LocalLivePidKey>>; NUM_SHARDS] = shards;
+        let _: &OnceLock<Arc<dreamvm_resources::NativeResourceDomain>> = native_resource_domain;
+        let _: fn(&LocalLivePidKey) = LocalLivePidKey::assert_gc_field_contract;
+    }
+
     /// Create a fresh, empty live-pid set.
     pub fn new(domain: VmIdentityDomain) -> Self {
         Self {

@@ -2316,6 +2316,30 @@ pub struct SpawnDefaults {
     pub max_heap_size_include_shared_binaries: bool,
 }
 
+impl SpawnDefaults {
+    /// Compile-time ownership contract for VM-wide spawn defaults.
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            fullsweep_after,
+            min_heap_size,
+            min_bin_vheap_size,
+            backtrace_depth,
+            max_heap_size,
+            max_heap_size_kill,
+            max_heap_size_error_logger,
+            max_heap_size_include_shared_binaries,
+        } = self;
+        let _: &u32 = fullsweep_after;
+        let _: &usize = min_heap_size;
+        let _: &usize = min_bin_vheap_size;
+        let _: &usize = backtrace_depth;
+        let _: &usize = max_heap_size;
+        let _: &bool = max_heap_size_kill;
+        let _: &bool = max_heap_size_error_logger;
+        let _: &bool = max_heap_size_include_shared_binaries;
+    }
+}
+
 impl Default for SpawnDefaults {
     fn default() -> Self {
         Self {
@@ -2364,6 +2388,21 @@ thread_local! {
 }
 
 impl SpawnDefaultsStore {
+    /// Compile-time ownership contract for the shared spawn-default store.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            id,
+            current,
+            generation,
+            writer,
+        } = self;
+        let _: &u64 = id;
+        let _: &ArcSwap<SpawnDefaults> = current;
+        let _: &AtomicU64 = generation;
+        let _: &Mutex<()> = writer;
+        let _: fn(&SpawnDefaults) = SpawnDefaults::assert_gc_field_contract;
+    }
+
     /// Create a store with OTP's default process settings.
     pub fn new() -> Self {
         static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);

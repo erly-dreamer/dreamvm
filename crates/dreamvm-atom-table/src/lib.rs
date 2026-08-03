@@ -273,6 +273,11 @@ struct ShardState {
 }
 
 impl ShardState {
+    fn assert_gc_field_contract(&self) {
+        let Self { by_name } = self;
+        let _: &FxHashMap<Arc<str>, AtomIndex> = by_name;
+    }
+
     fn new() -> Self {
         Self {
             by_name: FxHashMap::default(),
@@ -286,6 +291,12 @@ struct Shard {
 }
 
 impl Shard {
+    fn assert_gc_field_contract(&self) {
+        let Self { state } = self;
+        let _: &RwLock<ShardState> = state;
+        let _: fn(&ShardState) = ShardState::assert_gc_field_contract;
+    }
+
     fn new() -> Self {
         Self {
             state: RwLock::new(ShardState::new()),
@@ -326,6 +337,22 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
+    /// Compile-time ownership contract for VM-global atom storage.
+    #[doc(hidden)]
+    pub fn assert_gc_field_contract(&self) {
+        let Self {
+            shards,
+            admission_order,
+            cap,
+            total_count,
+        } = self;
+        let _: *const Box<[Shard]> = shards;
+        let _: &RwLock<Vec<Arc<str>>> = admission_order;
+        let _: &u32 = cap;
+        let _: &AtomicU32 = total_count;
+        let _: fn(&Shard) = Shard::assert_gc_field_contract;
+    }
+
     /// Construct an atom table from a checked VM-level limit.
     #[must_use]
     pub fn with_limit(limit: AtomLimit) -> Self {

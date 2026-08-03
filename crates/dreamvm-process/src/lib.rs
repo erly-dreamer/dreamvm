@@ -219,3 +219,7 @@ pub use table::{
     PendingOffVmRemoteChannelMonitor, ProcessSnapshot, ProcessTable, RegName, SendError,
     SpawnLimitError,
 };
+#[doc(hidden)]
+pub use table::{
+    OutboundDistributionRootAuthority, ProcessTableRootAuthorities, TableDetachedRootAuthority,
+};

@@ -94,6 +94,12 @@ pub(crate) struct ProcessAdmission {
 }
 
 impl ProcessAdmission {
+    /// Compile-time ownership contract for VM-wide process admission state.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self { state } = self;
+        let _: &AtomicU64 = state;
+    }
+
     pub(crate) fn new(limit: u32) -> Self {
         Self {
             state: AtomicU64::new(Self::pack(limit, 0)),

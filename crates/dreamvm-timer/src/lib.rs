@@ -111,6 +111,20 @@ pub enum DeliveryKind {
     FiberWake,
 }
 
+impl DeliveryKind {
+    /// Compile-time proof that delivery policy carries no term payload.
+    #[doc(hidden)]
+    pub fn assert_detached_root_contract(self) {
+        match self {
+            Self::Wrapped
+            | Self::Bare
+            | Self::ReceiveTimeout
+            | Self::AwaitTimeout
+            | Self::FiberWake => {}
+        }
+    }
+}
+
 /// A timer removed from the wheel because its deadline elapsed.
 ///
 /// The destination is left unresolved. For an atom destination, the process
@@ -152,12 +166,65 @@ struct LiveTimer {
     seq: u64,
 }
 
+impl LiveTimer {
+    /// Compile-time tripwire for timer payload ownership.
+    ///
+    /// The exhaustive pattern makes a new field fail to compile until it is
+    /// classified. The only term-bearing fields use `OffHeapTerm`, so no live
+    /// timer can retain a process-arena pointer across a collection.
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            dest,
+            msg,
+            deadline,
+            kind,
+            seq,
+        } = self;
+        let _: &OffHeapTerm = dest;
+        let _: &OffHeapTerm = msg;
+        let _: &u64 = deadline;
+        let _: &DeliveryKind = kind;
+        let _: &u64 = seq;
+        let _: fn(DeliveryKind) = DeliveryKind::assert_detached_root_contract;
+    }
+}
+
+/// Owner-minted proof that a timer wheel has no process-heap roots.
+///
+/// There is intentionally no public constructor or `Default` implementation.
+/// [`TimerWheel::gc_root_authority`] can mint the token only after linking the
+/// wheel and live-entry exhaustive ownership tripwires.
+#[doc(hidden)]
+pub struct TimerRootAuthority {
+    _private: (),
+}
+
+impl TimerRootAuthority {
+    /// Consume the owner-minted proof at the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn acknowledge(self) {}
+}
+
 /// A heap slot ordered by deadline and insertion sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeapSlot {
     deadline: u64,
     seq: u64,
     timer_ref: Ref,
+}
+
+impl HeapSlot {
+    /// Compile-time proof that deadline ordering retains identity only.
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            deadline,
+            seq,
+            timer_ref,
+        } = self;
+        let _: &u64 = deadline;
+        let _: &u64 = seq;
+        let _: &Ref = timer_ref;
+    }
 }
 
 impl Ord for HeapSlot {
@@ -219,6 +286,30 @@ pub fn arming_home_of_ref(r: &Ref) -> Option<usize> {
 }
 
 impl TimerWheel {
+    /// Prove that this wheel contributes no process-heap roots.
+    ///
+    /// This performs no entry traversal. The function-item reference keeps the
+    /// exhaustive `LiveTimer` proof on the compile path, while the exhaustive
+    /// wheel pattern makes a newly retained field require classification.
+    #[doc(hidden)]
+    pub fn gc_root_authority(&self) -> TimerRootAuthority {
+        let Self {
+            heap,
+            entries,
+            seq,
+            identity_domain,
+            arming_home,
+        } = self;
+        let _: &BinaryHeap<Reverse<HeapSlot>> = heap;
+        let _: &HashMap<Ref, LiveTimer> = entries;
+        let _: &u64 = seq;
+        let _: &VmIdentityDomain = identity_domain;
+        let _: &Option<u16> = arming_home;
+        let _: fn(&HeapSlot) = HeapSlot::assert_detached_root_contract;
+        let _: fn(&LiveTimer) = LiveTimer::assert_detached_root_contract;
+        TimerRootAuthority { _private: () }
+    }
+
     /// Create an empty wheel inside an established VM identity domain.
     #[doc(hidden)]
     pub fn new_in_domain(identity_domain: VmIdentityDomain) -> Self {

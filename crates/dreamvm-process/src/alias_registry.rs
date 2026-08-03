@@ -59,6 +59,20 @@ pub struct CompletionSender {
 }
 
 impl CompletionSender {
+    /// Compile-time ownership contract for the opaque one-shot route.
+    /// The public result boundary is `OffHeapTerm`; closure captures remain an
+    /// owning-value contract until a non-owning term representation exists.
+    fn assert_opaque_owner_contract(&self) {
+        let Self {
+            send,
+            monitor_target,
+        } = self;
+        let _: *const Box<
+            dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync,
+        > = send;
+        let _: &Option<Pid> = monitor_target;
+    }
+
     /// Wrap a non-blocking, one-shot send closure. The scheduler / host layer
     /// builds this around its reply channel (e.g. `tokio::sync::oneshot::Sender`)
     /// so the runtime dependency never reaches this crate.
@@ -127,6 +141,20 @@ pub enum AliasTarget {
     Channel(CompletionSender),
 }
 
+impl AliasTarget {
+    fn assert_root_contract(&self) {
+        match self {
+            Self::Pid(pid) => {
+                let _: &Pid = pid;
+            }
+            Self::Channel(sender) => {
+                let _: &CompletionSender = sender;
+            }
+        }
+        let _: fn(&CompletionSender) = CompletionSender::assert_opaque_owner_contract;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AliasRefKey {
     words: [u32; erly_symbols::REF_MAX_IDS],
@@ -134,6 +162,12 @@ struct AliasRefKey {
 }
 
 impl AliasRefKey {
+    fn assert_gc_field_contract(&self) {
+        let Self { words, len } = self;
+        let _: &[u32; erly_symbols::REF_MAX_IDS] = words;
+        let _: &u8 = len;
+    }
+
     fn for_domain(alias: &Ref, domain: &VmIdentityDomain) -> Option<Self> {
         alias.local_parts(domain)?;
         let normalized_len = alias
@@ -157,6 +191,12 @@ struct AliasPidKey {
 }
 
 impl AliasPidKey {
+    fn assert_gc_field_contract(&self) {
+        let Self { id, serial } = self;
+        let _: &u32 = id;
+        let _: &u32 = serial;
+    }
+
     fn for_domain(pid: &Pid, domain: &VmIdentityDomain) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
         Some(Self { id, serial })
@@ -186,6 +226,23 @@ pub struct AliasRegistry {
 }
 
 impl AliasRegistry {
+    /// Compile-time ownership contract for the shared alias registry.
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            domain,
+            alias_to_target,
+            channel_monitors_by_target,
+            priority_aliases,
+        } = self;
+        let _: &VmIdentityDomain = domain;
+        let _: &HashMap<AliasRefKey, (Ref, AliasTarget)> = alias_to_target;
+        let _: &HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)> = channel_monitors_by_target;
+        let _: &HashSet<AliasRefKey> = priority_aliases;
+        let _: fn(&AliasTarget) = AliasTarget::assert_root_contract;
+        let _: fn(&AliasRefKey) = AliasRefKey::assert_gc_field_contract;
+        let _: fn(&AliasPidKey) = AliasPidKey::assert_gc_field_contract;
+    }
+
     /// Create an empty alias registry bound to one VM identity domain.
     ///
     /// The binding prevents source-erased local reference and PID fields from

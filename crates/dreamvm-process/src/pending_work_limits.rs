@@ -260,7 +260,30 @@ impl Default for PendingWorkDefaultsCache {
     }
 }
 
+impl PendingWorkDefaultsCache {
+    /// Compile-time ownership contract for one scheduler's defaults cache.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self { generation, limits } = self;
+        let _: &u64 = generation;
+        let _: &PendingWorkLimits = limits;
+        let _: fn(&PendingWorkLimits) = PendingWorkLimits::assert_gc_field_contract;
+    }
+}
+
 impl PendingWorkDefaultsStore {
+    /// Compile-time ownership contract for the shared defaults store.
+    pub(crate) fn assert_gc_field_contract(&self) {
+        let Self {
+            current,
+            generation,
+            writer,
+        } = self;
+        let _: &ArcSwap<PendingWorkLimits> = current;
+        let _: &AtomicU64 = generation;
+        let _: &Mutex<()> = writer;
+        let _: fn(&PendingWorkLimits) = PendingWorkLimits::assert_gc_field_contract;
+    }
+
     /// Construct an unbounded store.
     #[must_use]
     pub fn new() -> Self {

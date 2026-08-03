@@ -229,6 +229,10 @@ active sequential-trace token, and `ProcessRareState` before exposing the heap,
 inbox, and rare root-bearing fields to the scheduler. These are compile-time
 owner-shape tripwires rather than runtime queue scans.
 
+`ProcessTable` mints its detached distribution and timer authorities only
+after an exhaustive table pattern and linked nested-record proofs. This is a
+compile-time owner-shape tripwire rather than a runtime queue scan.
+
 Terms crossing a process-ownership or scheduler boundary must be detached from
 the sender's movable heap. `OffHeapTerm`, `StagedEntry`, and the staged
 sequence-token forms carry that ownership transition. Do not place a term that
