@@ -147,8 +147,9 @@ identity and arity, but not verified purity, trapping, or no-return behavior,
 so semantic facts retain an opaque runtime boundary and the opcode's possible
 failure or raise outcomes. Opcode-constrained `bif0` is the exception: it names
 the infallible `self/0` or `node/0` operations and has ordinary fallthrough with
-no statepoint. Consumers must not infer a stronger contract from another BIF's
-MFA.
+no statepoint. Lowering rejects any other MFA in a `bif0` operand rather than
+letting that opcode-level proof escape onto an arbitrary runtime call.
+Consumers must not infer a stronger contract from another BIF's MFA.
 
 One pinned OTP module currently exposes a deliberate proof boundary. The OTP
 validator permits a garbage deallocation operand on an atomic `call_last` or

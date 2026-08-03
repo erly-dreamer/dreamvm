@@ -1032,10 +1032,12 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // bif0/2 -- 0-arg BIF (no fail label; always succeeds).
+        // bif0/2 -- opcode-constrained 0-arg BIF (no fail label).
         //
         // Operands: import_index (resolved to ExtFunc), dst_reg.
-        // Used for erlang:self/0 and other 0-arity non-failing BIFs.
+        // OTP only admits erlang:self/0 and erlang:node/0 here. Its generated
+        // loader transformations specialize those two MFAs to `bif0`; an
+        // arbitrary import-table entry is not an opaque zero-argument call.
         // Dispatched at runtime via BifTable then ProcessBifTable (same
         // fallback chain as CallExt). arity in the ExtFunc is always 0.
         //
@@ -1045,7 +1047,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 2)?;
             // arg 0 is the import-table reference (resolved to ExtFunc by
             // erly-beam-disasm's resolve pass); arg 1 is the destination.
-            let dest = require_ext_func(op, args, 0, "dest", atom_table, bif_resolver)?;
+            let dest = require_bif0_target(op, args, 0, atom_table, bif_resolver)?;
             let dst = require_dst_reg(op, args, 1, "dst")?;
             out.push(Instruction::Bif0 { dest, dst });
         }
@@ -3721,6 +3723,38 @@ fn require_ext_func(
             &format!("expected ExtFunc, got {:?}", std::mem::discriminant(other)),
         )),
     }
+}
+
+/// Require one of the two MFAs OTP's loader admits for the `bif0` opcode.
+///
+/// The generated OTP operation table specializes only `erlang:self/0` and
+/// `erlang:node/0` to `bif0`. Accepting an arbitrary import here would erase
+/// that proof and incorrectly let semantic consumers treat a trapping or
+/// raising runtime call as infallible.
+fn require_bif0_target(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    atom_table: &impl AtomLowerer,
+    bif_resolver: &impl BifResolver,
+) -> Result<ExtFunc, IrError> {
+    let valid = matches!(
+        get_arg(op, args, pos, "dest")?,
+        DisasmOperand::ExtFunc {
+            module,
+            function,
+            arity: 0,
+        } if module.as_str() == "erlang"
+            && matches!(function.as_str(), "self" | "node")
+    );
+    if !valid {
+        return Err(mismatch(
+            op,
+            "dest",
+            "bif0 target must be erlang:self/0 or erlang:node/0",
+        ));
+    }
+    require_ext_func(op, args, pos, "dest", atom_table, bif_resolver)
 }
 
 /// Require a BIF reference at `pos`, resolving via `ExtFunc` MFA to a

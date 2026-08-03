@@ -2934,6 +2934,53 @@ fn bif0_has_no_opaque_statepoint_or_exception_outcome() {
 }
 
 #[test]
+fn lowering_rejects_bif0_target_without_otp_infallibility_contract() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = one_function_module(
+        "bif0_shape",
+        "run",
+        0,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"bif0_shape").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_utf8(b"run").unwrap())),
+                    DisasmOperand::U(0),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bif0", 9, 2),
+                vec![
+                    DisasmOperand::ExtFunc {
+                        module: Atom::from_utf8(b"erlang").unwrap(),
+                        function: Atom::from_utf8(b"garbage_collect").unwrap(),
+                        arity: 0,
+                    },
+                    DisasmOperand::XReg(0),
+                ],
+            ),
+            instr(opcode("return", 19, 0), Vec::new()),
+        ],
+    );
+
+    let error = lower(&module, &lowerer, &make_bif_table())
+        .expect_err("arbitrary zero-argument calls are not bif0 operations");
+    assert!(
+        matches!(
+            error,
+            IrError::OperandMismatch { ref reason, .. }
+                if reason.contains("erlang:self/0 or erlang:node/0")
+        ),
+        "unexpected lowering error: {error:?}"
+    );
+}
+
+#[test]
 fn incompatible_reachable_frame_join_is_not_pruned() {
     let name = AtomIndex::pack(Atom::from_utf8(b"join_shape").unwrap(), 0, 0);
     let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
