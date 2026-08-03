@@ -16,6 +16,13 @@
 //! allocation, synchronization, and policy authorities land. Hash maps and
 //! sets are lookup aids only; source order and supplied inventory order
 //! determine descriptor and blocker ordering.
+//! Exact semantic actions and effects are owned by each verified descriptor;
+//! exception recipes reference that action inventory without borrowing IR.
+//! Single-commit effects reject until an exact phase, receipt, and resume
+//! authority exists. Schema observations use checked arithmetic, and primary
+//! verifier inventories reserve fallibly before population. The aggregate
+//! blocker inventory keeps one emergency slot and fallibly reserves before
+//! every growth; a failed growth closes the inventory with one typed blocker.
 
 // Production evidence constructors deliberately remain absent until their
 // compiler authorities land. The extracted precursor therefore retains data
@@ -380,6 +387,7 @@ impl StaticEffectId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatepointActionRequirement {
     action: StaticActionId,
+    semantic: ExecutionAction,
     resume: StaticResumePoint,
     materialize: Box<[StatepointValue]>,
 }
@@ -388,6 +396,11 @@ impl StatepointActionRequirement {
     /// Return the ordinal of the exact action in [`CompilerExecutionIr`].
     pub const fn action(&self) -> StaticActionId {
         self.action
+    }
+
+    /// Return the exact source-attributed semantic action retained from IR.
+    pub const fn semantic(&self) -> &ExecutionAction {
+        &self.semantic
     }
 
     /// Return the resume point derived from the action target.
@@ -420,9 +433,28 @@ pub enum StatepointEffectProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StatepointEffectRequirement {
     /// Ordinal of the exact subsite effect in the authoritative execution IR.
-    pub effect: StaticEffectId,
+    effect: StaticEffectId,
+    /// Exact source-subsite semantic effect retained from execution IR.
+    semantic: SemanticEffect,
     /// Required compiler/runtime protocol class.
-    pub protocol: StatepointEffectProtocol,
+    protocol: StatepointEffectProtocol,
+}
+
+impl StatepointEffectRequirement {
+    /// Return the ordinal of the exact subsite effect in execution IR.
+    pub const fn effect(&self) -> StaticEffectId {
+        self.effect
+    }
+
+    /// Return the exact semantic effect retained from execution IR.
+    pub const fn semantic(&self) -> SemanticEffect {
+        self.semantic
+    }
+
+    /// Return the required compiler/runtime protocol class.
+    pub const fn protocol(&self) -> StatepointEffectProtocol {
+        self.protocol
+    }
 }
 
 /// Explicit reduction rule supplied by the compiler policy layer.
@@ -460,7 +492,8 @@ pub enum StatepointExceptionRequirement {
     NotApplicable,
     /// Exact exception actions and their materialized reconstruction values.
     Reconstruct {
-        /// Instruction-local ordinals of authoritative exception actions.
+        /// Verified references into the descriptor's exact action inventory.
+        /// Each referenced requirement owns its complete `ExecutionAction`.
         actions: Box<[StaticActionId]>,
         /// Exact values selected by the compiler's exception recipe.
         materialize: Box<[StatepointValue]>,
@@ -903,6 +936,70 @@ impl StatepointCompilerResult {
     }
 }
 
+/// Verifier-owned inventory whose reservation must succeed before use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatepointVerifierInventory {
+    /// Aggregate blocker output.
+    Blockers,
+    /// Reachable semantic statepoints and their structural pre-state.
+    ExpectedStatepoints,
+    /// Unique semantic statepoint keys.
+    SemanticStatepointKeys,
+    /// Compiler results indexed by exact semantic key.
+    CompilerResults,
+    /// Verified descriptor output.
+    Descriptors,
+    /// Canonical instruction source identity sequence.
+    ExecutionIdentitySources,
+    /// Semantic actions indexed by their canonical ordinal.
+    ActionIndex,
+    /// Exact action requirements.
+    ActionRequirements,
+    /// Semantic effects indexed by their subsite-local ordinal.
+    EffectIndex,
+    /// Exact effect requirements.
+    EffectRequirements,
+    /// Exact effects selected for one instruction subsite.
+    SubsiteEffects,
+    /// Exception-action references.
+    ExceptionActions,
+}
+
+/// Checked counter or requested-memory field in schema observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatepointSchemaObservationField {
+    /// Verified descriptor count.
+    Descriptors,
+    /// Dynamic root count.
+    Roots,
+    /// Materialization count.
+    Materializations,
+    /// Runtime synchronization input count.
+    SyncInputs,
+    /// Runtime synchronization output count.
+    SyncOutputs,
+    /// Continue-edge reload count.
+    Reloads,
+    /// Canonical location count.
+    Locations,
+    /// Resident-slot count.
+    ResidentSlots,
+    /// Semantic action count.
+    Actions,
+    /// Action materialization count.
+    ActionMaterializations,
+    /// Exception-action count.
+    ExceptionActions,
+    /// Semantic effect count.
+    Effects,
+    /// Requested bytes for descriptor owners.
+    DescriptorOwnerRequestedBytes,
+    /// Requested bytes for borrowed execution IR and direct payloads.
+    BorrowedExecutionIrRequestedBytes,
+    /// Requested bytes for boxed descriptor and identity payloads.
+    BoxedPayloadRequestedBytes,
+}
+
 /// Exact static counts and requested memory owned by a certificate.
 ///
 /// Requested boxed payload excludes allocator headers, capacity slack,
@@ -976,18 +1073,25 @@ impl StatepointExecutionIdentity {
         &self.instruction_sources
     }
 
-    fn from_execution(execution: &CompilerExecutionIr) -> Self {
-        Self {
+    fn from_execution(
+        execution: &CompilerExecutionIr,
+    ) -> Result<Self, StatepointSchemaResourceError> {
+        let mut instruction_sources = reserved_vec(
+            StatepointVerifierInventory::ExecutionIdentitySources,
+            execution.instructions().len(),
+        )?;
+        instruction_sources.extend(
+            execution
+                .instructions()
+                .iter()
+                .map(|instruction| instruction.source),
+        );
+        Ok(Self {
             schema: STATEPOINT_SCHEMA_VERSION,
             source: execution.source,
             range: execution.instruction_range(),
-            instruction_sources: execution
-                .instructions()
-                .iter()
-                .map(|instruction| instruction.source)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        }
+            instruction_sources: instruction_sources.into_boxed_slice(),
+        })
     }
 }
 
@@ -1145,6 +1249,23 @@ pub enum StatepointSchemaBlocker {
     },
     /// The definition contains more statepoints than the schema can identify.
     TooManyStatepoints,
+    /// A verifier-owned inventory length overflowed `usize`.
+    InventoryLengthOverflow {
+        /// Inventory whose exact length could not be represented.
+        inventory: StatepointVerifierInventory,
+    },
+    /// A verifier-owned inventory could not reserve its exact requested size.
+    InventoryReservationFailed {
+        /// Inventory whose allocation failed closed.
+        inventory: StatepointVerifierInventory,
+        /// Minimum total element capacity requested at failure.
+        requested: usize,
+    },
+    /// A schema observation counter or byte calculation overflowed.
+    ObservationOverflow {
+        /// Exact counter or requested-memory field that overflowed.
+        field: StatepointSchemaObservationField,
+    },
     /// Semantic IR repeats one source, subsite, and reason identity.
     DuplicateSemanticStatepointIdentity {
         /// Repeated semantic statepoint.
@@ -1578,6 +1699,15 @@ pub enum StatepointSchemaBlocker {
         /// Protocol supplied by the compiler.
         actual: StatepointEffectProtocol,
     },
+    /// A single-commit effect lacks an exact phase, receipt, and resume policy.
+    MissingSingleCommitPolicy {
+        /// Statepoint whose effect cannot yet be admitted.
+        statepoint: ExecutionStatepoint,
+        /// Exact subsite-local semantic effect ordinal.
+        effect: StaticEffectId,
+        /// Exact semantic effect requiring the policy.
+        semantic: SemanticEffect,
+    },
     /// The compiler omitted sealed reduction and interrupt policy evidence.
     MissingPolicyResolution {
         /// Statepoint missing the policy.
@@ -1654,14 +1784,250 @@ pub enum StatepointSchemaBlocker {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("static statepoint schema is incomplete")]
 pub struct StatepointSchemaRejection {
-    blockers: Box<[StatepointSchemaBlocker]>,
+    storage: StatepointSchemaRejectionStorage,
 }
 
 impl StatepointSchemaRejection {
     /// Return every typed blocker found during one deterministic pass.
-    pub const fn blockers(&self) -> &[StatepointSchemaBlocker] {
-        &self.blockers
+    ///
+    /// A terminal resource rejection has no allocated blocker inventory. Use
+    /// [`Self::resource_error`] to inspect that independent failure.
+    pub fn blockers(&self) -> &[StatepointSchemaBlocker] {
+        match &self.storage {
+            StatepointSchemaRejectionStorage::Blockers(blockers) => blockers,
+            StatepointSchemaRejectionStorage::Resource(_) => &[],
+        }
     }
+
+    /// Return a terminal resource failure reported outside an active semantic
+    /// blocker pass.
+    pub const fn resource_error(&self) -> Option<StatepointSchemaResourceError> {
+        match &self.storage {
+            StatepointSchemaRejectionStorage::Blockers(_) => None,
+            StatepointSchemaRejectionStorage::Resource(error) => Some(*error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatepointSchemaRejectionStorage {
+    Blockers(Vec<StatepointSchemaBlocker>),
+    Resource(StatepointSchemaResourceError),
+}
+
+/// Terminal checked-arithmetic or allocation failure during schema assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatepointSchemaResourceError {
+    /// An exact verifier inventory length overflowed `usize`.
+    InventoryLengthOverflow {
+        /// Inventory whose length could not be represented.
+        inventory: StatepointVerifierInventory,
+    },
+    /// A verifier inventory could not reserve its required capacity.
+    InventoryReservationFailed {
+        /// Inventory whose reservation failed.
+        inventory: StatepointVerifierInventory,
+        /// Minimum total element capacity requested.
+        requested: usize,
+    },
+    /// A schema counter or requested-memory calculation overflowed.
+    ObservationOverflow {
+        /// Counter or requested-memory field that overflowed.
+        field: StatepointSchemaObservationField,
+    },
+}
+
+impl From<StatepointSchemaResourceError> for StatepointSchemaBlocker {
+    fn from(error: StatepointSchemaResourceError) -> Self {
+        match error {
+            StatepointSchemaResourceError::InventoryLengthOverflow { inventory } => {
+                Self::InventoryLengthOverflow { inventory }
+            }
+            StatepointSchemaResourceError::InventoryReservationFailed {
+                inventory,
+                requested,
+            } => Self::InventoryReservationFailed {
+                inventory,
+                requested,
+            },
+            StatepointSchemaResourceError::ObservationOverflow { field } => {
+                Self::ObservationOverflow { field }
+            }
+        }
+    }
+}
+
+fn resource_rejection(error: StatepointSchemaResourceError) -> StatepointSchemaRejection {
+    StatepointSchemaRejection {
+        storage: StatepointSchemaRejectionStorage::Resource(error),
+    }
+}
+
+fn reserved_vec<T>(
+    inventory: StatepointVerifierInventory,
+    requested: usize,
+) -> Result<Vec<T>, StatepointSchemaResourceError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(requested).map_err(|_| {
+        StatepointSchemaResourceError::InventoryReservationFailed {
+            inventory,
+            requested,
+        }
+    })?;
+    Ok(values)
+}
+
+fn reserved_hash_set<T: Eq + std::hash::Hash>(
+    inventory: StatepointVerifierInventory,
+    requested: usize,
+) -> Result<HashSet<T>, StatepointSchemaResourceError> {
+    let mut values = HashSet::new();
+    values.try_reserve(requested).map_err(|_| {
+        StatepointSchemaResourceError::InventoryReservationFailed {
+            inventory,
+            requested,
+        }
+    })?;
+    Ok(values)
+}
+
+fn reserved_hash_map<K: Eq + std::hash::Hash, V>(
+    inventory: StatepointVerifierInventory,
+    requested: usize,
+) -> Result<HashMap<K, V>, StatepointSchemaResourceError> {
+    let mut values = HashMap::new();
+    values.try_reserve(requested).map_err(|_| {
+        StatepointSchemaResourceError::InventoryReservationFailed {
+            inventory,
+            requested,
+        }
+    })?;
+    Ok(values)
+}
+
+fn checked_inventory_add(
+    current: usize,
+    additional: usize,
+    inventory: StatepointVerifierInventory,
+) -> Result<usize, StatepointSchemaResourceError> {
+    current
+        .checked_add(additional)
+        .ok_or(StatepointSchemaResourceError::InventoryLengthOverflow { inventory })
+}
+
+#[derive(Debug)]
+struct StatepointSchemaBlockerInventory {
+    values: Vec<StatepointSchemaBlocker>,
+    closed: bool,
+}
+
+impl StatepointSchemaBlockerInventory {
+    fn new(requested: usize) -> Result<Self, StatepointSchemaResourceError> {
+        let with_emergency_slot =
+            checked_inventory_add(requested, 1, StatepointVerifierInventory::Blockers)?;
+        Ok(Self {
+            values: reserved_vec(StatepointVerifierInventory::Blockers, with_emergency_slot)?,
+            closed: false,
+        })
+    }
+
+    fn push(&mut self, blocker: StatepointSchemaBlocker) {
+        if self.closed || !self.ensure_spare(2) {
+            return;
+        }
+        self.values.push(blocker);
+    }
+
+    fn extend(&mut self, blockers: impl IntoIterator<Item = StatepointSchemaBlocker>) {
+        for blocker in blockers {
+            self.push(blocker);
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn into_rejection(self) -> StatepointSchemaRejection {
+        StatepointSchemaRejection {
+            storage: StatepointSchemaRejectionStorage::Blockers(self.values),
+        }
+    }
+
+    fn into_resource_rejection(
+        mut self,
+        error: StatepointSchemaResourceError,
+    ) -> StatepointSchemaRejection {
+        self.push(error.into());
+        self.into_rejection()
+    }
+
+    fn ensure_spare(&mut self, additional: usize) -> bool {
+        let requested = match self.values.len().checked_add(additional) {
+            Some(requested) => requested,
+            None => {
+                self.close(StatepointSchemaResourceError::InventoryLengthOverflow {
+                    inventory: StatepointVerifierInventory::Blockers,
+                });
+                return false;
+            }
+        };
+        if self.values.capacity() >= requested {
+            return true;
+        }
+        if self.values.try_reserve(additional).is_err() {
+            self.close(StatepointSchemaResourceError::InventoryReservationFailed {
+                inventory: StatepointVerifierInventory::Blockers,
+                requested,
+            });
+            return false;
+        }
+        true
+    }
+
+    fn close(&mut self, error: StatepointSchemaResourceError) {
+        debug_assert!(self.values.capacity() > self.values.len());
+        self.values.push(error.into());
+        self.closed = true;
+    }
+}
+
+fn checked_observation_add(
+    field: StatepointSchemaObservationField,
+    current: &mut usize,
+    additional: usize,
+) -> Result<(), StatepointSchemaResourceError> {
+    *current = current
+        .checked_add(additional)
+        .ok_or(StatepointSchemaResourceError::ObservationOverflow { field })?;
+    Ok(())
+}
+
+fn checked_requested_bytes(
+    field: StatepointSchemaObservationField,
+    count: usize,
+    item_size: usize,
+) -> Result<usize, StatepointSchemaResourceError> {
+    count
+        .checked_mul(item_size)
+        .ok_or(StatepointSchemaResourceError::ObservationOverflow { field })
+}
+
+fn checked_observation_bytes(
+    field: StatepointSchemaObservationField,
+    current: &mut usize,
+    count: usize,
+    item_size: usize,
+) -> Result<(), StatepointSchemaResourceError> {
+    checked_observation_add(
+        field,
+        current,
+        checked_requested_bytes(field, count, item_size)?,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1669,6 +2035,12 @@ struct StatepointKey {
     source: InstructionSource,
     subsite: InstructionSubsite,
     reason: StatepointReason,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndexedCompilerResult<'result> {
+    first: &'result StatepointCompilerResult,
+    duplicate: bool,
 }
 
 impl From<&ExecutionStatepoint> for StatepointKey {
@@ -1850,7 +2222,7 @@ fn storage_identity(location: StatepointLocation) -> LocationStorageIdentity {
 
 fn root_values(
     result: &StatepointCompilerResult,
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> Box<[StatepointValue]> {
     let statepoint = &result.statepoint;
     let registers: Vec<Register> = match &statepoint.roots {
@@ -1950,7 +2322,7 @@ fn root_values(
 fn validate_storage_layout(
     statepoint: &ExecutionStatepoint,
     supplied: Option<&CompilerStorageLayoutResolution>,
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> StatepointStorageLayout {
     let mut layout = match supplied {
         None => {
@@ -1995,7 +2367,7 @@ fn validate_locations(
     roots: &[StatepointValue],
     materialize: &[StatepointValue],
     locations: &[StatepointValueLocation],
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> Box<[StatepointValueLocation]> {
     let materialized = materialize.iter().copied().collect::<HashSet<_>>();
     let resident_slots = storage
@@ -2146,7 +2518,7 @@ fn validate_actions(
     expected: &[ExecutionAction],
     supplied: &[CompilerActionReconstruction],
     materialize: &[StatepointValue],
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> Box<[StatepointActionRequirement]> {
     if expected.len() > u32::MAX as usize {
         blockers.push(StatepointSchemaBlocker::TooManyActions {
@@ -2155,7 +2527,15 @@ fn validate_actions(
         return Box::new([]);
     }
     let materialized = materialize.iter().copied().collect::<HashSet<_>>();
-    let mut by_action = vec![None; expected.len()];
+    let mut by_action = match reserved_vec(StatepointVerifierInventory::ActionIndex, expected.len())
+    {
+        Ok(index) => index,
+        Err(blocker) => {
+            blockers.push(blocker.into());
+            return Box::new([]);
+        }
+    };
+    by_action.resize(expected.len(), None);
     let mut order_matches = supplied.len() == expected.len();
     for (position, reconstruction) in supplied.iter().enumerate() {
         let ordinal = reconstruction.action.0 as usize;
@@ -2204,25 +2584,34 @@ fn validate_actions(
         });
     }
 
-    expected
-        .iter()
-        .enumerate()
-        .filter_map(|(ordinal, action)| {
-            by_action[ordinal].map(|reconstruction| StatepointActionRequirement {
+    let mut requirements = match reserved_vec(
+        StatepointVerifierInventory::ActionRequirements,
+        expected.len(),
+    ) {
+        Ok(requirements) => requirements,
+        Err(blocker) => {
+            blockers.push(blocker.into());
+            return Box::new([]);
+        }
+    };
+    for (ordinal, action) in expected.iter().enumerate() {
+        if let Some(reconstruction) = by_action[ordinal] {
+            requirements.push(StatepointActionRequirement {
                 action: StaticActionId(ordinal as u32),
+                semantic: action.clone(),
                 resume: action_resume(action),
                 materialize: canonical_values(&reconstruction.materialize),
-            })
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
+            });
+        }
+    }
+    requirements.into_boxed_slice()
 }
 
 fn validate_effects(
     statepoint: &ExecutionStatepoint,
     expected: &[SemanticEffect],
     supplied: &[CompilerEffectResolution],
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> Box<[StatepointEffectRequirement]> {
     if expected.len() > u32::MAX as usize {
         blockers.push(StatepointSchemaBlocker::TooManyEffects {
@@ -2230,7 +2619,15 @@ fn validate_effects(
         });
         return Box::new([]);
     }
-    let mut by_effect = vec![None; expected.len()];
+    let mut by_effect = match reserved_vec(StatepointVerifierInventory::EffectIndex, expected.len())
+    {
+        Ok(index) => index,
+        Err(blocker) => {
+            blockers.push(blocker.into());
+            return Box::new([]);
+        }
+    };
+    by_effect.resize(expected.len(), None);
     let mut order_matches = supplied.len() == expected.len();
     for (position, resolution) in supplied.iter().enumerate() {
         let ordinal = resolution.effect.0 as usize;
@@ -2274,15 +2671,24 @@ fn validate_effects(
         });
     }
 
-    expected
-        .iter()
-        .enumerate()
-        .map(|(ordinal, effect)| StatepointEffectRequirement {
+    let mut requirements = match reserved_vec(
+        StatepointVerifierInventory::EffectRequirements,
+        expected.len(),
+    ) {
+        Ok(requirements) => requirements,
+        Err(blocker) => {
+            blockers.push(blocker.into());
+            return Box::new([]);
+        }
+    };
+    for (ordinal, effect) in expected.iter().enumerate() {
+        requirements.push(StatepointEffectRequirement {
             effect: StaticEffectId(ordinal as u32),
+            semantic: *effect,
             protocol: required_effect_protocol(*effect),
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
+        });
+    }
+    requirements.into_boxed_slice()
 }
 
 fn validate_exception(
@@ -2291,14 +2697,25 @@ fn validate_exception(
     effects: &[SemanticEffect],
     supplied: &CompilerExceptionResolution,
     materialize: &[StatepointValue],
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> StatepointExceptionRequirement {
-    let actions = expected_actions
-        .iter()
-        .enumerate()
-        .filter(|(_, action)| is_exception_action(action))
-        .map(|(ordinal, _)| StaticActionId(ordinal as u32))
-        .collect::<Vec<_>>();
+    let mut actions = match reserved_vec(
+        StatepointVerifierInventory::ExceptionActions,
+        expected_actions.len(),
+    ) {
+        Ok(actions) => actions,
+        Err(blocker) => {
+            blockers.push(blocker.into());
+            return StatepointExceptionRequirement::NotApplicable;
+        }
+    };
+    for (ordinal, action) in expected_actions.iter().enumerate() {
+        if is_exception_action(action)
+            && let Ok(ordinal) = u32::try_from(ordinal)
+        {
+            actions.push(StaticActionId(ordinal));
+        }
+    }
     let required = !actions.is_empty()
         || effects
             .iter()
@@ -2377,7 +2794,7 @@ fn validate_synchronization(
     supplied: Option<&CompilerSynchronizationResolution>,
     materialize: &[StatepointValue],
     action_count: usize,
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> (Box<[StatepointSyncInput]>, Box<[StatepointSyncOutput]>) {
     let Some(synchronization) = supplied else {
         blockers.push(StatepointSchemaBlocker::MissingSynchronizationResolution {
@@ -2450,16 +2867,13 @@ fn validate_synchronization(
 fn validate_policy(
     statepoint: &ExecutionStatepoint,
     supplied: Option<&CompilerStatepointPolicy>,
-    blockers: &mut Vec<StatepointSchemaBlocker>,
-) -> (StatepointReductionRule, StatepointInterruptRule) {
+    blockers: &mut StatepointSchemaBlockerInventory,
+) -> Option<(StatepointReductionRule, StatepointInterruptRule)> {
     let Some(policy) = supplied else {
         blockers.push(StatepointSchemaBlocker::MissingPolicyResolution {
             statepoint: statepoint.clone(),
         });
-        return (
-            StatepointReductionRule::NoAdditionalCharge,
-            StatepointInterruptRule::CoveredByBoundedRegion { max_reductions: 0 },
-        );
+        return None;
     };
     if policy.source != statepoint.source || policy.subsite != statepoint.subsite {
         blockers.push(StatepointSchemaBlocker::PolicyIdentityMismatch {
@@ -2473,7 +2887,7 @@ fn validate_policy(
             statepoint: statepoint.clone(),
         });
     }
-    (policy.reduction, policy.interrupt)
+    Some((policy.reduction, policy.interrupt))
 }
 
 fn verify_descriptor(
@@ -2482,7 +2896,7 @@ fn verify_descriptor(
     node_actions: &[ExecutionAction],
     node_effects: &[SemanticEffect],
     result: &StatepointCompilerResult,
-    blockers: &mut Vec<StatepointSchemaBlocker>,
+    blockers: &mut StatepointSchemaBlockerInventory,
 ) -> Option<StaticStatepointDescriptor> {
     let initial_blockers = blockers.len();
     let statepoint = &result.statepoint;
@@ -2577,11 +2991,37 @@ fn verify_descriptor(
         }
     };
 
-    let effects_at_subsite = node_effects
+    let subsite_effect_count = node_effects
         .iter()
         .filter(|effect| effect.subsite == statepoint.subsite)
-        .copied()
-        .collect::<Vec<_>>();
+        .count();
+    let mut effects_at_subsite = match reserved_vec(
+        StatepointVerifierInventory::SubsiteEffects,
+        subsite_effect_count,
+    ) {
+        Ok(effects) => effects,
+        Err(blocker) => {
+            blockers.push(blocker.into());
+            return None;
+        }
+    };
+    effects_at_subsite.extend(
+        node_effects
+            .iter()
+            .filter(|effect| effect.subsite == statepoint.subsite)
+            .copied(),
+    );
+    for (ordinal, effect) in effects_at_subsite.iter().copied().enumerate() {
+        if required_effect_protocol(effect) == StatepointEffectProtocol::SingleCommit
+            && let Ok(ordinal) = u32::try_from(ordinal)
+        {
+            blockers.push(StatepointSchemaBlocker::MissingSingleCommitPolicy {
+                statepoint: statepoint.clone(),
+                effect: StaticEffectId(ordinal),
+                semantic: effect,
+            });
+        }
+    }
     let effects = match &result.effects {
         Some(supplied) => validate_effects(statepoint, &effects_at_subsite, supplied, blockers),
         None => {
@@ -2631,11 +3071,12 @@ fn verify_descriptor(
         )
     };
 
-    let (reduction, interrupt) = validate_policy(statepoint, result.policy.as_ref(), blockers);
+    let policy = validate_policy(statepoint, result.policy.as_ref(), blockers);
 
     if blockers.len() != initial_blockers {
         return None;
     }
+    let (reduction, interrupt) = policy?;
     Some(StaticStatepointDescriptor {
         schema: STATEPOINT_SCHEMA_VERSION,
         id,
@@ -2658,96 +3099,111 @@ fn verify_descriptor(
     })
 }
 
-fn action_direct_payload_bytes(action: &ExecutionAction) -> usize {
-    action
-        .transfer
-        .term_definitions()
-        .len()
-        .saturating_mul(size_of::<Register>())
-        .saturating_add(
-            action
-                .transfer
-                .float_definitions()
-                .len()
-                .saturating_mul(size_of::<FReg>()),
-        )
+fn action_direct_payload_bytes(
+    action: &ExecutionAction,
+    field: StatepointSchemaObservationField,
+) -> Result<usize, StatepointSchemaResourceError> {
+    let mut bytes = checked_requested_bytes(
+        field,
+        action.transfer.term_definitions().len(),
+        size_of::<Register>(),
+    )?;
+    checked_observation_bytes(
+        field,
+        &mut bytes,
+        action.transfer.float_definitions().len(),
+        size_of::<FReg>(),
+    )?;
+    Ok(bytes)
 }
 
-fn borrowed_execution_ir_requested_bytes(execution: &CompilerExecutionIr) -> usize {
-    let mut bytes = size_of::<CompilerExecutionIr>()
-        .saturating_add(
-            execution
-                .instructions()
-                .len()
-                .saturating_mul(size_of::<dreamvm_ir::ExecutionInstruction>()),
-        )
-        .saturating_add(
-            execution
-                .unresolved_outcomes()
-                .len()
-                .saturating_mul(size_of::<UnresolvedOutcomeProof>()),
-        );
+fn borrowed_execution_ir_requested_bytes(
+    execution: &CompilerExecutionIr,
+) -> Result<usize, StatepointSchemaResourceError> {
+    let field = StatepointSchemaObservationField::BorrowedExecutionIrRequestedBytes;
+    let mut bytes = size_of::<CompilerExecutionIr>();
+    checked_observation_bytes(
+        field,
+        &mut bytes,
+        execution.instructions().len(),
+        size_of::<dreamvm_ir::ExecutionInstruction>(),
+    )?;
+    checked_observation_bytes(
+        field,
+        &mut bytes,
+        execution.unresolved_outcomes().len(),
+        size_of::<UnresolvedOutcomeProof>(),
+    )?;
     for instruction in execution.instructions() {
-        bytes = bytes
-            .saturating_add(
-                instruction
-                    .term_uses()
-                    .len()
-                    .saturating_mul(size_of::<Register>()),
-            )
-            .saturating_add(
-                instruction
-                    .term_definitions()
-                    .len()
-                    .saturating_mul(size_of::<Register>()),
-            )
-            .saturating_add(
-                instruction
-                    .float_uses()
-                    .len()
-                    .saturating_mul(size_of::<FReg>()),
-            )
-            .saturating_add(
-                instruction
-                    .float_definitions()
-                    .len()
-                    .saturating_mul(size_of::<FReg>()),
-            )
-            .saturating_add(
-                instruction
-                    .effects()
-                    .len()
-                    .saturating_mul(size_of::<SemanticEffect>()),
-            )
-            .saturating_add(
-                instruction
-                    .statepoints()
-                    .len()
-                    .saturating_mul(size_of::<ExecutionStatepoint>()),
-            )
-            .saturating_add(
-                instruction
-                    .actions()
-                    .len()
-                    .saturating_mul(size_of::<ExecutionAction>()),
-            );
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.term_uses().len(),
+            size_of::<Register>(),
+        )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.term_definitions().len(),
+            size_of::<Register>(),
+        )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.float_uses().len(),
+            size_of::<FReg>(),
+        )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.float_definitions().len(),
+            size_of::<FReg>(),
+        )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.effects().len(),
+            size_of::<SemanticEffect>(),
+        )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.statepoints().len(),
+            size_of::<ExecutionStatepoint>(),
+        )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.actions().len(),
+            size_of::<ExecutionAction>(),
+        )?;
         for statepoint in instruction.statepoints() {
             if let StatepointRoots::Exact(registers) = &statepoint.roots {
-                bytes = bytes.saturating_add(registers.len().saturating_mul(size_of::<Register>()));
+                checked_observation_bytes(
+                    field,
+                    &mut bytes,
+                    registers.len(),
+                    size_of::<Register>(),
+                )?;
             }
         }
         for action in instruction.actions() {
-            bytes = bytes.saturating_add(action_direct_payload_bytes(action));
+            checked_observation_add(
+                field,
+                &mut bytes,
+                action_direct_payload_bytes(action, field)?,
+            )?;
         }
     }
-    bytes
+    Ok(bytes)
 }
 
 fn certificate_observation(
     execution: &CompilerExecutionIr,
     identity: &StatepointExecutionIdentity,
     descriptors: &[StaticStatepointDescriptor],
-) -> StatepointSchemaObservation {
+) -> Result<StatepointSchemaObservation, StatepointSchemaResourceError> {
+    let payload_field = StatepointSchemaObservationField::BoxedPayloadRequestedBytes;
     let mut observation = StatepointSchemaObservation {
         descriptors: descriptors.len(),
         roots: 0,
@@ -2762,123 +3218,138 @@ fn certificate_observation(
         exception_actions: 0,
         effects: 0,
         certificate_owner_bytes: size_of::<StatepointSchemaCertificate<'_>>(),
-        descriptor_owner_requested_bytes: descriptors
-            .len()
-            .saturating_mul(size_of::<StaticStatepointDescriptor>()),
-        borrowed_execution_ir_requested_bytes: borrowed_execution_ir_requested_bytes(execution),
-        boxed_payload_requested_bytes: identity
-            .instruction_sources
-            .len()
-            .saturating_mul(size_of::<InstructionSource>()),
+        descriptor_owner_requested_bytes: checked_requested_bytes(
+            StatepointSchemaObservationField::DescriptorOwnerRequestedBytes,
+            descriptors.len(),
+            size_of::<StaticStatepointDescriptor>(),
+        )?,
+        borrowed_execution_ir_requested_bytes: borrowed_execution_ir_requested_bytes(execution)?,
+        boxed_payload_requested_bytes: checked_requested_bytes(
+            payload_field,
+            identity.instruction_sources.len(),
+            size_of::<InstructionSource>(),
+        )?,
     };
     for descriptor in descriptors {
-        observation.roots = observation.roots.saturating_add(descriptor.roots.len());
-        observation.materializations = observation
-            .materializations
-            .saturating_add(descriptor.materialize.len());
-        observation.sync_inputs = observation
-            .sync_inputs
-            .saturating_add(descriptor.sync_in.len());
-        observation.sync_outputs = observation
-            .sync_outputs
-            .saturating_add(descriptor.sync_out.len());
-        observation.reloads = observation.reloads.saturating_add(descriptor.reload.len());
-        observation.locations = observation
-            .locations
-            .saturating_add(descriptor.locations.len());
-        observation.resident_slots = observation
-            .resident_slots
-            .saturating_add(descriptor.storage.resident_slots.len());
-        observation.actions = observation.actions.saturating_add(descriptor.actions.len());
-        observation.effects = observation.effects.saturating_add(descriptor.effects.len());
+        checked_observation_add(
+            StatepointSchemaObservationField::Roots,
+            &mut observation.roots,
+            descriptor.roots.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::Materializations,
+            &mut observation.materializations,
+            descriptor.materialize.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::SyncInputs,
+            &mut observation.sync_inputs,
+            descriptor.sync_in.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::SyncOutputs,
+            &mut observation.sync_outputs,
+            descriptor.sync_out.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::Reloads,
+            &mut observation.reloads,
+            descriptor.reload.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::Locations,
+            &mut observation.locations,
+            descriptor.locations.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::ResidentSlots,
+            &mut observation.resident_slots,
+            descriptor.storage.resident_slots.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::Actions,
+            &mut observation.actions,
+            descriptor.actions.len(),
+        )?;
+        checked_observation_add(
+            StatepointSchemaObservationField::Effects,
+            &mut observation.effects,
+            descriptor.effects.len(),
+        )?;
 
-        observation.boxed_payload_requested_bytes = observation
-            .boxed_payload_requested_bytes
-            .saturating_add(
-                descriptor
-                    .storage
-                    .resident_slots
-                    .len()
-                    .saturating_mul(size_of::<StatepointResidentSlot>()),
-            )
-            .saturating_add(
-                descriptor
-                    .roots
-                    .len()
-                    .saturating_mul(size_of::<StatepointValue>()),
-            )
-            .saturating_add(
-                descriptor
-                    .materialize
-                    .len()
-                    .saturating_mul(size_of::<StatepointValue>()),
-            )
-            .saturating_add(
-                descriptor
-                    .sync_in
-                    .len()
-                    .saturating_mul(size_of::<StatepointSyncInput>()),
-            )
-            .saturating_add(
-                descriptor
-                    .sync_out
-                    .len()
-                    .saturating_mul(size_of::<StatepointSyncOutput>()),
-            )
-            .saturating_add(
-                descriptor
-                    .reload
-                    .len()
-                    .saturating_mul(size_of::<StatepointValue>()),
-            )
-            .saturating_add(
-                descriptor
-                    .locations
-                    .len()
-                    .saturating_mul(size_of::<StatepointValueLocation>()),
-            )
-            .saturating_add(
-                descriptor
-                    .actions
-                    .len()
-                    .saturating_mul(size_of::<StatepointActionRequirement>()),
-            )
-            .saturating_add(
-                descriptor
-                    .effects
-                    .len()
-                    .saturating_mul(size_of::<StatepointEffectRequirement>()),
-            );
+        for (count, item_size) in [
+            (
+                descriptor.storage.resident_slots.len(),
+                size_of::<StatepointResidentSlot>(),
+            ),
+            (descriptor.roots.len(), size_of::<StatepointValue>()),
+            (descriptor.materialize.len(), size_of::<StatepointValue>()),
+            (descriptor.sync_in.len(), size_of::<StatepointSyncInput>()),
+            (descriptor.sync_out.len(), size_of::<StatepointSyncOutput>()),
+            (descriptor.reload.len(), size_of::<StatepointValue>()),
+            (
+                descriptor.locations.len(),
+                size_of::<StatepointValueLocation>(),
+            ),
+            (
+                descriptor.actions.len(),
+                size_of::<StatepointActionRequirement>(),
+            ),
+            (
+                descriptor.effects.len(),
+                size_of::<StatepointEffectRequirement>(),
+            ),
+        ] {
+            checked_observation_bytes(
+                payload_field,
+                &mut observation.boxed_payload_requested_bytes,
+                count,
+                item_size,
+            )?;
+        }
         for action in descriptor.actions.iter() {
-            observation.action_materializations = observation
-                .action_materializations
-                .saturating_add(action.materialize.len());
-            observation.boxed_payload_requested_bytes =
-                observation.boxed_payload_requested_bytes.saturating_add(
-                    action
-                        .materialize
-                        .len()
-                        .saturating_mul(size_of::<StatepointValue>()),
-                );
+            checked_observation_add(
+                StatepointSchemaObservationField::ActionMaterializations,
+                &mut observation.action_materializations,
+                action.materialize.len(),
+            )?;
+            checked_observation_bytes(
+                payload_field,
+                &mut observation.boxed_payload_requested_bytes,
+                action.materialize.len(),
+                size_of::<StatepointValue>(),
+            )?;
+            checked_observation_add(
+                payload_field,
+                &mut observation.boxed_payload_requested_bytes,
+                action_direct_payload_bytes(&action.semantic, payload_field)?,
+            )?;
         }
         if let StatepointExceptionRequirement::Reconstruct {
             actions,
             materialize,
         } = &descriptor.exception
         {
-            observation.exception_actions =
-                observation.exception_actions.saturating_add(actions.len());
-            observation.boxed_payload_requested_bytes = observation
-                .boxed_payload_requested_bytes
-                .saturating_add(actions.len().saturating_mul(size_of::<StaticActionId>()))
-                .saturating_add(
-                    materialize
-                        .len()
-                        .saturating_mul(size_of::<StatepointValue>()),
-                );
+            checked_observation_add(
+                StatepointSchemaObservationField::ExceptionActions,
+                &mut observation.exception_actions,
+                actions.len(),
+            )?;
+            checked_observation_bytes(
+                payload_field,
+                &mut observation.boxed_payload_requested_bytes,
+                actions.len(),
+                size_of::<StaticActionId>(),
+            )?;
+            checked_observation_bytes(
+                payload_field,
+                &mut observation.boxed_payload_requested_bytes,
+                materialize.len(),
+                size_of::<StatepointValue>(),
+            )?;
         }
     }
-    observation
+    Ok(observation)
 }
 
 /// Verify one complete set of compiler statepoint results against semantic IR.
@@ -2900,13 +3371,49 @@ pub fn verify_statepoint_schema<'execution>(
     execution: &'execution CompilerExecutionIr,
     results: &[StatepointCompilerResult],
 ) -> Result<StatepointSchemaCertificate<'execution>, StatepointSchemaRejection> {
-    let mut blockers = execution
-        .unresolved_outcomes()
+    let expected_count = execution
+        .instructions()
         .iter()
-        .cloned()
-        .map(|proof| StatepointSchemaBlocker::UnresolvedOutcome { proof })
-        .collect::<Vec<_>>();
-    let mut expected = Vec::new();
+        .try_fold(0usize, |count, instruction| {
+            match &instruction.reachability {
+                InstructionReachability::Reachable(_) => checked_inventory_add(
+                    count,
+                    instruction.statepoints().len(),
+                    StatepointVerifierInventory::ExpectedStatepoints,
+                ),
+                InstructionReachability::Unreachable
+                | InstructionReachability::ProofDependent { .. } => Ok(count),
+            }
+        })
+        .map_err(resource_rejection)?;
+    let initial_blocker_capacity = checked_inventory_add(
+        execution.unresolved_outcomes().len(),
+        execution.instructions().len(),
+        StatepointVerifierInventory::Blockers,
+    )
+    .and_then(|count| {
+        checked_inventory_add(count, results.len(), StatepointVerifierInventory::Blockers)
+    })
+    .and_then(|count| {
+        checked_inventory_add(count, expected_count, StatepointVerifierInventory::Blockers)
+    })
+    .map_err(resource_rejection)?;
+    let mut blockers = StatepointSchemaBlockerInventory::new(initial_blocker_capacity)
+        .map_err(resource_rejection)?;
+    blockers.extend(
+        execution
+            .unresolved_outcomes()
+            .iter()
+            .cloned()
+            .map(|proof| StatepointSchemaBlocker::UnresolvedOutcome { proof }),
+    );
+    let mut expected = match reserved_vec(
+        StatepointVerifierInventory::ExpectedStatepoints,
+        expected_count,
+    ) {
+        Ok(expected) => expected,
+        Err(error) => return Err(blockers.into_resource_rejection(error)),
+    };
     for instruction in execution.instructions() {
         match &instruction.reachability {
             InstructionReachability::Unreachable => {}
@@ -2931,7 +3438,13 @@ pub fn verify_statepoint_schema<'execution>(
         blockers.push(StatepointSchemaBlocker::TooManyStatepoints);
     }
 
-    let mut expected_keys = HashSet::new();
+    let mut expected_keys = match reserved_hash_set(
+        StatepointVerifierInventory::SemanticStatepointKeys,
+        expected.len(),
+    ) {
+        Ok(keys) => keys,
+        Err(error) => return Err(blockers.into_resource_rejection(error)),
+    };
     for (statepoint, _) in &expected {
         if !expected_keys.insert(StatepointKey::from(statepoint)) {
             blockers.push(
@@ -2941,7 +3454,11 @@ pub fn verify_statepoint_schema<'execution>(
             );
         }
     }
-    let mut results_by_key: HashMap<StatepointKey, Vec<&StatepointCompilerResult>> = HashMap::new();
+    let mut results_by_key: HashMap<StatepointKey, IndexedCompilerResult<'_>> =
+        match reserved_hash_map(StatepointVerifierInventory::CompilerResults, results.len()) {
+            Ok(index) => index,
+            Err(error) => return Err(blockers.into_resource_rejection(error)),
+        };
     for result in results {
         let key = StatepointKey::from(&result.statepoint);
         if !expected_keys.contains(&key) {
@@ -2949,26 +3466,40 @@ pub fn verify_statepoint_schema<'execution>(
                 statepoint: result.statepoint.clone(),
             });
         }
-        results_by_key.entry(key).or_default().push(result);
+        if let Some(indexed) = results_by_key.get_mut(&key) {
+            indexed.duplicate = true;
+        } else {
+            results_by_key.insert(
+                key,
+                IndexedCompilerResult {
+                    first: result,
+                    duplicate: false,
+                },
+            );
+        }
     }
 
-    let mut descriptors = Vec::new();
+    let mut descriptors =
+        match reserved_vec(StatepointVerifierInventory::Descriptors, expected.len()) {
+            Ok(descriptors) => descriptors,
+            Err(error) => return Err(blockers.into_resource_rejection(error)),
+        };
     for (ordinal, (statepoint, pre_state)) in expected.iter().enumerate() {
         let key = StatepointKey::from(statepoint);
-        let result = match results_by_key.get(&key).map(Vec::as_slice) {
-            None | Some([]) => {
+        let result = match results_by_key.get(&key) {
+            None => {
                 blockers.push(StatepointSchemaBlocker::MissingStatepointResult {
                     statepoint: statepoint.clone(),
                 });
                 continue;
             }
-            Some([result]) => *result,
-            Some(_) => {
+            Some(indexed) if indexed.duplicate => {
                 blockers.push(StatepointSchemaBlocker::DuplicateStatepointResult {
                     statepoint: statepoint.clone(),
                 });
                 continue;
             }
+            Some(indexed) => indexed.first,
         };
         if result.statepoint != *statepoint {
             blockers.push(StatepointSchemaBlocker::StatepointSemanticMismatch {
@@ -2999,14 +3530,14 @@ pub fn verify_statepoint_schema<'execution>(
     }
 
     if !blockers.is_empty() {
-        return Err(StatepointSchemaRejection {
-            blockers: blockers.into_boxed_slice(),
-        });
+        return Err(blockers.into_rejection());
     }
     debug_assert_eq!(descriptors.len(), expected.len());
     let descriptors = descriptors.into_boxed_slice();
-    let identity = StatepointExecutionIdentity::from_execution(execution);
-    let observation = certificate_observation(execution, &identity, &descriptors);
+    let identity =
+        StatepointExecutionIdentity::from_execution(execution).map_err(resource_rejection)?;
+    let observation =
+        certificate_observation(execution, &identity, &descriptors).map_err(resource_rejection)?;
     Ok(StatepointSchemaCertificate {
         identity,
         execution,
@@ -3019,7 +3550,7 @@ pub fn verify_statepoint_schema<'execution>(
 mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Operand, lower};
+    use dreamvm_ir::{AtomLowerer, DreamModule, FrameTransfer, Instruction, Operand, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::AtomIndex;
 
@@ -3348,6 +3879,41 @@ mod tests {
         assert_eq!(STATEPOINT_ROOT_ALIGNMENT, size_of::<u64>());
         assert_eq!(descriptor.storage().running_x_words, 17);
         assert_eq!(descriptor.storage().activation_spill_words, 0);
+        let instruction = execution
+            .instruction(descriptor.source().offset)
+            .expect("descriptor source instruction");
+        assert!(
+            descriptor
+                .actions()
+                .iter()
+                .map(StatepointActionRequirement::semantic)
+                .eq(instruction.actions())
+        );
+        assert!(
+            descriptor
+                .effects()
+                .iter()
+                .map(|requirement| {
+                    (
+                        requirement.effect(),
+                        requirement.semantic(),
+                        requirement.protocol(),
+                    )
+                })
+                .eq(instruction
+                    .effects()
+                    .iter()
+                    .filter(|effect| effect.subsite == descriptor.subsite())
+                    .copied()
+                    .enumerate()
+                    .map(|(ordinal, effect)| {
+                        (
+                            StaticEffectId(ordinal as u32),
+                            effect,
+                            required_effect_protocol(effect),
+                        )
+                    }))
+        );
         let bound = certificate.bind(&execution).unwrap();
         assert_eq!(bound.descriptors(), certificate.descriptors());
 
@@ -3401,8 +3967,17 @@ mod tests {
                 .iter()
                 .any(|result| matches!(result.statepoint.roots, StatepointRoots::BackendDataflow))
         );
-        verify_statepoint_schema(&execution, &complete)
-            .expect("explicit test compiler dataflow discharges every instruction site");
+        let rejection = expect_rejection(&execution, &complete);
+        assert!(rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::MissingSingleCommitPolicy {
+                semantic: SemanticEffect {
+                    kind: SemanticEffectKind::Mailbox(MailboxEffect::Commit),
+                    ..
+                },
+                ..
+            }
+        )));
 
         let mut missing = complete;
         let result = missing
@@ -3862,6 +4437,148 @@ mod tests {
             certificate.bind(&changed_execution),
             Err(StatepointSchemaBindingError::SemanticFacts)
         ));
+    }
+
+    #[test]
+    fn exception_recipes_reference_exact_retained_handler_actions() {
+        let (_module, execution) = fixture_execution("try_catch_test", "catch_throw", 1);
+        let results = complete_test_results(&execution);
+        let result = results
+            .iter()
+            .find(|result| {
+                result.statepoint.subsite == InstructionSubsite::Instruction
+                    && execution
+                        .instruction(result.statepoint.source.offset)
+                        .is_some_and(|instruction| {
+                            instruction.actions().iter().any(|action| {
+                                is_exception_action(action)
+                                    && matches!(&action.transfer.frame, FrameTransfer::Restore(_))
+                            })
+                        })
+            })
+            .expect("catch fixture has an instruction exception statepoint");
+        let instruction = execution
+            .instruction(result.statepoint.source.offset)
+            .expect("statepoint source instruction");
+        let pre_state = match instruction.reachability {
+            InstructionReachability::Reachable(state) => state,
+            _ => panic!("selected statepoint must be reachable"),
+        };
+        assert!(pre_state.active_handler.is_some());
+
+        let mut blockers =
+            StatepointSchemaBlockerInventory::new(0).expect("reserve test descriptor blockers");
+        let descriptor = verify_descriptor(
+            StaticStatepointId(0),
+            pre_state,
+            instruction.actions(),
+            instruction.effects(),
+            result,
+            &mut blockers,
+        )
+        .unwrap_or_else(|| panic!("complete descriptor rejected: {blockers:?}"));
+        let StatepointExceptionRequirement::Reconstruct { actions, .. } = descriptor.exception()
+        else {
+            panic!("handler action must retain an exception recipe");
+        };
+        assert!(!actions.is_empty());
+        assert!(actions.iter().all(|action| {
+            let requirement = &descriptor.actions()[action.get() as usize];
+            requirement.action() == *action && is_exception_action(requirement.semantic())
+        }));
+        assert!(actions.iter().any(|action| {
+            matches!(
+                &descriptor.actions()[action.get() as usize]
+                    .semantic()
+                    .transfer
+                    .frame,
+                FrameTransfer::Restore(_)
+            )
+        }));
+    }
+
+    #[test]
+    fn missing_runtime_policies_remain_typed_fail_closed_inputs() {
+        let (_module, execution) = fixture_execution("wait_timeout_test", "block", 0);
+        let complete = complete_test_results(&execution);
+        let rejection = expect_rejection(&execution, &complete);
+        assert!(rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::MissingSingleCommitPolicy {
+                semantic: SemanticEffect {
+                    kind: SemanticEffectKind::Mailbox(MailboxEffect::Commit),
+                    ..
+                },
+                ..
+            }
+        )));
+
+        let (_module, execution) = fixture_execution("register_storage_pressure", "over8", 9);
+        let mut missing_policy = complete_test_results(&execution);
+        missing_policy[0].policy = None;
+        let rejection = expect_rejection(&execution, &missing_policy);
+        assert!(rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::MissingPolicyResolution { .. }
+        )));
+    }
+
+    #[test]
+    fn schema_observation_and_inventory_bounds_fail_closed() {
+        let field = StatepointSchemaObservationField::BoxedPayloadRequestedBytes;
+        assert_eq!(
+            checked_requested_bytes(field, usize::MAX, 2),
+            Err(StatepointSchemaResourceError::ObservationOverflow { field })
+        );
+        let mut counter = usize::MAX;
+        assert_eq!(
+            checked_observation_add(field, &mut counter, 1),
+            Err(StatepointSchemaResourceError::ObservationOverflow { field })
+        );
+        assert_eq!(counter, usize::MAX);
+        assert!(matches!(
+            reserved_vec::<u8>(StatepointVerifierInventory::Descriptors, usize::MAX),
+            Err(StatepointSchemaResourceError::InventoryReservationFailed {
+                inventory: StatepointVerifierInventory::Descriptors,
+                requested: usize::MAX,
+            })
+        ));
+        assert!(matches!(
+            reserved_hash_set::<u8>(
+                StatepointVerifierInventory::SemanticStatepointKeys,
+                usize::MAX,
+            ),
+            Err(StatepointSchemaResourceError::InventoryReservationFailed {
+                inventory: StatepointVerifierInventory::SemanticStatepointKeys,
+                requested: usize::MAX,
+            })
+        ));
+        assert!(matches!(
+            reserved_hash_map::<u8, u8>(StatepointVerifierInventory::CompilerResults, usize::MAX,),
+            Err(StatepointSchemaResourceError::InventoryReservationFailed {
+                inventory: StatepointVerifierInventory::CompilerResults,
+                requested: usize::MAX,
+            })
+        ));
+
+        let mut blockers =
+            StatepointSchemaBlockerInventory::new(0).expect("reserve the emergency blocker slot");
+        assert!(!blockers.ensure_spare(usize::MAX));
+        blockers.push(StatepointSchemaBlocker::TooManyStatepoints);
+        let rejection = blockers.into_rejection();
+        assert_eq!(rejection.blockers().len(), 1);
+        assert!(matches!(
+            rejection.blockers()[0],
+            StatepointSchemaBlocker::InventoryReservationFailed {
+                inventory: StatepointVerifierInventory::Blockers,
+                requested: usize::MAX,
+            }
+        ));
+
+        let resource = StatepointSchemaResourceError::ObservationOverflow { field };
+        let rejection = resource_rejection(resource);
+        assert!(rejection.blockers().is_empty());
+        assert_eq!(rejection.resource_error(), Some(resource));
     }
 
     #[test]

@@ -364,8 +364,9 @@ compiler evidence for facts the IR does not own. The verifier requires exact
 source and subsite identity; sparse semantic and compiler-created dynamic term
 roots; separate materialization, synchronization input, synchronization
 output, and reload inventories; typed canonical locations with static bank and
-spill extents; compact IR action and effect ordinals; exact commit, suspend,
-and exception protocol classes; and one sealed reduction and interrupt policy.
+spill extents; exact owned IR actions and semantic effects; compact verified
+exception-action references; exact commit, suspend, and exception protocol
+classes; and one sealed reduction and interrupt policy.
 V1 has no recomputation recipe and rejects raw term-word constants and
 binding-relative literals without an exact owner. It returns no partial
 result. A transient schema certificate borrows the full execution overlay and
@@ -376,6 +377,15 @@ remains blocked on a canonical semantic fingerprint and an independently
 verified runtime binding.
 Hash collections serve only as membership and lookup indexes. Source order and
 supplied inventory order determine stable descriptor and blocker ordering.
+Schema observation arithmetic is checked, and the primary statepoint, key,
+result, descriptor, action, effect, and identity inventories reserve fallibly
+before population. A reservation or requested-byte overflow is a typed schema
+blocker, never a saturated measurement.
+The aggregate blocker inventory also reserves before every growth. It keeps
+one emergency slot so a failed growth records the typed reservation blocker
+without another allocation, then closes rather than attempting later growth.
+A terminal resource failure outside an active blocker pass has its own
+allocation-free rejection form.
 
 This certificate is deliberately not native admission. It proves no runtime
 allocation, location lifetime, publication ordering, code binding, lowering,
@@ -462,6 +472,9 @@ liveness, internal-subsite action attribution, runtime
 storage lifetime and binding, synchronization authority, reduction policy, and
 finalized lowering audit remain fail-closed work rather than facts inferred by
 either emitter.
+Single-commit effects also remain rejected until one compiler/runtime
+authority supplies exact prepare, commit-receipt, post-commit, and resume
+policy. A protocol class alone does not establish the effect phase.
 
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command

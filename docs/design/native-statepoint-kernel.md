@@ -9,11 +9,12 @@ validation gates in this document pass.
 Implementation status: `dreamvm-native-statepoint` now contains a shared V1
 static schema and fail-closed schema verifier precursor for the future live
 and object paths. Its transient certificate borrows the complete
-`CompilerExecutionIr`, uses compact ordinals to retain exact action and effect
-meaning, and requires complete semantic equality on rebinding. It is not a
-runtime admission certificate. Production result construction is
-intentionally impossible until real compiler authorities replace the
-test-only evidence constructors, and no generated execution path consumes it.
+`CompilerExecutionIr`, owns each exact `ExecutionAction` and `SemanticEffect`,
+and uses compact checked references from exception recipes into the action
+inventory. It requires complete semantic equality on rebinding. It is not a
+runtime admission certificate. Production result construction is intentionally
+impossible until real compiler authorities replace the test-only evidence
+constructors, and no generated execution path consumes it.
 The certificate owns no execution-overlay clone, but its borrow keeps the
 caller-owned overlay live for the certificate lifetime. It cannot become a
 lifetime-free persistent artifact. A canonical semantic fingerprint and
@@ -1412,6 +1413,8 @@ It cannot change descriptor semantics or introduce a second term kernel.
   compiler invocation, compiler-created dynamic-term liveness, allocation,
   synchronization, action-reconstruction, reduction, or interrupt-policy
   producer;
+- single-commit effects have no exact phase, commit-receipt, or resume-policy
+  producer and therefore receive a typed schema blocker;
 - instruction-wide CFG actions do not yet attribute exact actions to internal
   `bs_match` and `catch_end` subsites;
 - static word extents and resident-slot compatibility do not prove runtime

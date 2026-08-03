@@ -23,10 +23,13 @@ artifact, binds no VM generation, and executes no process.
   and returns no partial certificate.
 - A transient certificate that borrows the complete compiler execution IR and
   requires exact semantic equality when rebound.
+- Exact owned semantic actions and effects. Exception recipes use verified
+  references into the exact action inventory rather than consulting borrowed
+  IR or duplicating frame-transfer payloads.
 - The bounded deterministic backend-dataflow liveness producer for exact
   whole-instruction logical-register roots.
-- Exact structural counters and requested-memory evidence for the bounded
-  backend-dataflow producer.
+- Exact structural counters and requested-memory evidence for the schema and
+  bounded backend-dataflow producer.
 
 ## Out of scope
 
@@ -57,9 +60,9 @@ artifact, binds no VM generation, and executes no process.
   analyses exist. Missing storage, materialization, synchronization, action,
   effect, exception, reduction, or interrupt evidence rejects rather than
   selecting a default.
-- Checked schema-observation arithmetic and fallible verifier inventory
-  reservation remain the next hardening step. The extracted precursor is not
-  a runtime admission certificate.
+- Single-commit effects remain blocked until one authority supplies exact
+  prepare, commit-receipt, post-commit, and resume policy. The static schema
+  does not invent a runtime phase carrier or infer a commit from an opcode.
 - Internal instruction subsites remain rejected until semantic IR attributes
   their exact CFG actions.
 - Runtime binding and publication wait for the scheduler-local bank, exact
@@ -91,9 +94,17 @@ descriptor ordinal.
 - Every root is a dynamic term word with one writable canonical location and
   also appears in the materialization inventory.
 - Every allowed action and exception reconstruction input is materialized.
+- Every action requirement retains its exact `ExecutionAction`, including
+  source, target, outcome kind, register definitions, and frame transfer.
+  Every effect requirement retains its exact `SemanticEffect` and protocol.
+- Exception action ordinals are bounds-checked references into that exact
+  action inventory, so handler and restore-frame semantics remain available
+  without a second copy.
 - An absent compiler inventory is different from a proved empty inventory.
 - Proof-dependent facts, unsupported subsites, duplicate identities, invalid
   locations, and missing policy reject the complete certificate.
+- Missing reduction and interrupt policy has no sentinel descriptor value.
+  Missing single-commit phase and receipt policy is a separate typed blocker.
 - Descriptor and blocker order follows canonical source order. Hash maps and
   sets are lookup aids only.
 
@@ -103,7 +114,13 @@ Descriptor verification runs outside generated execution. Its work is linear
 or sorting-bounded in the exact semantic and compiler inventories. The
 backend-dataflow producer bounds one function to 100 million deterministic
 work units and 256 MiB of requested analysis storage, with checked counter and
-byte arithmetic. Unavailable allocator overhead is not fabricated.
+byte arithmetic. Schema counters, requested byte products and sums, and the
+primary verifier indexes use checked arithmetic and fallible reservation.
+The blocker inventory reserves before every growth and retains an emergency
+slot for the typed allocation blocker, then omits later diagnostics. A
+terminal resource failure outside an active blocker pass, including checked
+post-verification observation, is represented without allocating a diagnostic
+vector. Unavailable allocator overhead is not fabricated.
 
 ## Verification
 
@@ -114,6 +131,9 @@ byte arithmetic. Unavailable allocator overhead is not fabricated.
 - Boundary tests cover large sparse register indices, checked work and memory
   limits, invalid frame mappings, and allocation failure paths that can be
   exercised deterministically.
+- Real handler fixtures prove that exception recipes resolve to retained exact
+  actions carrying the authoritative handler-frame restore. Real mailbox
+  fixtures prove that missing single-commit policy rejects explicitly.
 - Both default and term-kernel migration feature graphs consume the same safe
   descriptor implementation.
 - `just gate` remains the commit checkpoint. Production generated execution is
