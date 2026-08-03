@@ -2067,6 +2067,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
+ "loom",
  "sha2",
  "smallvec",
  "stacker",

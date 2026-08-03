@@ -106,6 +106,8 @@
 #![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
 
 mod artifact_material;
+#[cfg(feature = "code-lifetime-tournament")]
+mod code_lifetime_tournament;
 #[cfg(feature = "test-observability")]
 mod code_observation;
 mod compiler;
@@ -125,6 +127,22 @@ mod static_catalog;
 pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
     decode_static_artifact_material,
+};
+#[cfg(feature = "code-lifetime-tournament")]
+pub use code_lifetime_tournament::{
+    ActiveFrameLease, AdmissionFailure, BindingAdmissionGate, BindingCounters, BindingExitKind,
+    BindingId, BindingMemory, BindingMemorySnapshot, BindingPublicationError,
+    BindingPublicationToken, BindingQuiescence, BindingState, BindingTableId, BindingTableSnapshot,
+    BuildFinishError, BuildJoin, BuildPermit, BuildRejectReason, BuildRequest, BuildResolution,
+    CURRENT_JIT_COMPILER_ARENA_VIRTUAL_RESERVE_BYTES, CanonicalDefinitionClosure, CodeBindingTable,
+    CodeLifetimeMemoryUnavailable, CodeLifetimeProductionBlocker, CodeLifetimeTournamentPacket,
+    DirectTextDependency, ExactGenerationLease, ExitRecordLease, ModuleGeneration, ModuleId,
+    NativeTextMemory, PublicationOutcome, STOPPED_TOKEN_DENSITY_PROCESS_COUNTS,
+    ShareableTextIdentity, ShareableTextIdentityError, SoftPurgeOutcome, StableRuntimeTrampoline,
+    StatepointLease, StoppedTokenDensityProjection, SuspendedBindingLease, TextArtifactId,
+    TextArtifactRef, TextArtifactStore, TextBacking, TextStoreConfigError, TextStoreCounters,
+    TextStoreId, TextStoreLifecycle, TextStoreLimits, TextStoreSnapshot, VmDomainId, VmLifecycle,
+    capture_code_lifetime_tournament,
 };
 #[cfg(feature = "test-observability")]
 pub use code_observation::{
