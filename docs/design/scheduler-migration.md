@@ -247,23 +247,38 @@ separately and has not adopted either protocol. Recent-IPC evidence also needs
 a bounded measured source. All-busy push balancing and offline evacuation
 remain separate mechanisms.
 
+The selected packed cell now has a production-safe authority wrapper in
+`dreamvm-resources`, but the scheduler still does not consume it. The wrapper
+replaces raw numeric transitions with move-only table, home, generation, grant,
+owner, recovery, lifecycle, and terminal-cleanup capabilities. The only source
+operation that receives a candidate first wins `Accepted -> InFlight`; a
+losing close returns both inputs without publishing an owner. It preallocates
+one exact recovery slot per destination. Successful ownership transfer does
+not touch that slot; exceptional flight drop deposits there without allocation.
+The topology-aligned home and lifecycle handle arrays remain table overhead for
+the density packet. Queue publication, resident eligibility, sealed exclusive
+resident construction, routing, wake policy, and deletion of the current thief
+path remain later integration work.
+
 ### Shadow owner/run-transfer lease selection
 
 The safe `run-transfer-tournament` kernel joins the exact RA-3
 `Offered -> Accepted -> InFlight` handoff to ownership of one RA-4 boxed
 resident. Grant phase, execution phase, and physical box location are separate
-axes. A checked phase-to-location matrix admits one source slot, source guard,
-outbound envelope, channel payload, installer, destination slot, recovery
-owner, terminal cleanup owner, or completed drop at a time.
+axes. A checked phase-to-location matrix admits one source slot, source-local
+extraction guard, flight owner, outbound envelope, channel payload, installer,
+destination slot, recovery owner, terminal cleanup owner, or completed drop at
+a time. The grant boundary itself exposes no guarded owner in `Accepted`.
 
 Ordinary execution uses a plain scheduler-local owner and a borrowing,
 non-cloneable `RunLease<'a>`. It performs no shared atomic, lock, queue,
 notification, or recovery operation. Extraction requires exact VM-domain, PID,
 directory, route, demand, and grant generations plus RA-6 root, effect, native,
-GC, and record-borrow quiescence. A source guard remains armed across
-extraction and `InFlight` publication. Guard, envelope, channel payload, and
-installer cleanup move the one box to bounded VM recovery on unwind or
-teardown.
+GC, and record-borrow quiescence. A source-local extraction guard feeds its
+sealed candidate and accepted grant into one operation that first wins
+`Accepted -> InFlight`. Losing that transition returns both inputs for local
+repair. Flight, envelope, channel payload, and installer cleanup move the one
+box to bounded VM recovery on unwind or teardown.
 
 The real channel has no recoverable enqueue-error return, so the proof treats
 pre-send refusal, post-`InFlight` unwind, successful send, and receiver teardown

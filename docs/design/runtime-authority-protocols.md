@@ -329,6 +329,37 @@ change production process storage or migration. Grant phase, resident phase,
 and exact resident-box location remain independent authorities. Their checked
 matrix permits exactly one location at every recorded transition.
 
+The packed grant and its smallest production authority substrate now live in
+`dreamvm-resources`. Raw numeric transitions are private in ordinary builds.
+The workspace-public boundary issues move-only VM, home,
+destination-lifecycle, demand, offer, acceptance, flight, source-recovery, and
+terminal-cleanup capabilities. No physical-owner capability exists in
+`Accepted`. One consuming source operation first wins exact
+`Accepted -> InFlight`, then exposes `FlightOwner`. If close wins, it returns
+the accepted capability and source candidate unchanged without touching the
+fixed recovery slot. `InFlight` alone is the slot-capacity proof. The successful
+capability chain does not touch recovery synchronization, while exceptional
+drop moves the owner into that exact destination slot without allocation.
+
+This substrate deliberately stops before resident extraction or scheduler
+wiring. A real queue or channel must establish the payload happens-before edge
+when it moves `FlightOwner`; neither the relaxed packed cell nor its
+notification can publish resident memory. The recovery-slot mutex establishes
+that edge only for exceptional ownership. VM lifecycle close changes the exact
+packed phase, then terminal cleanup takes the owner through the same slot. It
+does not infer ownership from the lifecycle word. A separate topology-aligned
+lifecycle handle lets close race destination completion without sharing the
+non-`Sync` scheduler home. `NoFlightOutstanding` proves only grant-flight
+quiescence. It may coexist with stale demand or accepted tokens, a
+source-retained candidate, or an already-returned completed owner.
+
+The RAII guarantee assumes trusted internal code runs destructors. Forgetting a
+capability, aborting, or terminating the host can leak ownership and stall a
+generation. Generic `T` also does not prove logical resident uniqueness. The
+resident layer must supply a sealed exclusive payload before this boundary can
+authorize a real process move. The home and lifecycle handle arrays are
+bootstrap/table memory and remain inputs to the later density packet.
+
 Ordinary execution borrows a scheduler-local resident through a non-cloneable,
 thread-bound `RunLease<'a>`. The borrow excludes migration, process close, GC
 or native activation takeover, and another record borrow. Transfer can extract
@@ -336,11 +367,15 @@ the box only after RA-6 publishes roots and a resumable effect phase, then
 releases native activation and all borrows. An exact VM-domain, PID, directory,
 route, demand, and grant capability binds that extraction.
 
-A recoverable source guard bridges physical extraction and the RA-3
-`Accepted -> InFlight` publication. The guard, outbound envelope, real
-cross-scheduler channel payload, and installer are move-only locations for one
-box. Notification is only a poll hint. Destination installation and rollback
-reconcile route and ingress authority before publishing runnable work.
+A later resident layer may use a source-local extraction guard before entering
+the grant boundary, but the grant layer does not expose a guarded owner in
+`Accepted`. Its single source operation consumes the accepted grant and sealed
+candidate, wins `Accepted -> InFlight`, and returns `FlightOwner`; a losing
+transition returns both inputs for source-local repair. Flight, outbound
+envelope, real cross-scheduler channel payload, and installer are then
+move-only locations for one box. Notification is only a poll hint. Destination
+installation and rollback reconcile route and ingress authority before
+publishing runnable work.
 
 Scheduler endpoint loss reroutes the open process. Source loss permits a valid
 destination install, destination loss rolls back to the source, and losing both

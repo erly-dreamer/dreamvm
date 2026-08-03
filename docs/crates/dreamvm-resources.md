@@ -55,6 +55,64 @@ diagnostic cell per source and exposes exact advances across both process and
 host routing. Taking the diagnostic snapshot resets only those observer cells;
 the sequentially consistent generations used by quiescence remain monotone.
 
+## Owner-grant authority
+
+`owner_grant_runtime` is the trusted production authority boundary around the
+private packed owner-grant cell. Construction yields one move-only VM
+authority plus topology-aligned move-only home and destination-lifecycle
+authorities. Demand, offer, acceptance, flight, source recovery, and terminal
+cleanup are opaque capabilities. They expose no numeric source, destination,
+generation, or raw transition API. Safe code must present the exact table and
+role authority at each transition. The separate lifecycle handle lets VM close
+race a source or destination home transition without making either handle
+`Sync`.
+
+Every represented destination preallocates one recovery slot. Its exact state
+cost is one 128-byte packed demand cell plus one
+`Mutex<Option<RecoveryRecord<T>>>`; the private record stores `T`, source, and
+ticket inline. A boxed resident therefore keeps only its box owner in the slot
+rather than reserving another resident extent. Bootstrap also allocates one
+boxed home-handle array and one boxed destination-lifecycle-handle array. Each
+entry retains the shared table plus its private role index. Those arrays are
+table overhead and must remain in the later resident-density packet. A
+one-scheduler VM receives no owner-grant set and allocates none of this state.
+
+`Accepted` never contains or guards `T`. One consuming source call takes the
+accepted capability and source-local candidate, then wins exact
+`Accepted -> InFlight` before constructing a `FlightOwner`. If close wins, the
+call returns the accepted capability and `T` unchanged, touches no recovery
+lock, and leaves the slot empty. Once transfer wins, `InFlight` is the capacity
+proof: the destination cannot admit another grant while the physical owner may
+need recovery. Successful transfer and completion do not inspect recovery
+state. Exceptional `Drop` moves the flight into the exact destination slot
+without allocation or a fallible send. A later take moves it out only after
+releasing the slot lock, and dropping the returned token moves it back.
+Poisoning is recovered because the slot critical section only moves plain
+container state and never calls user code.
+
+A recovery drain racing exceptional deposit may observe an empty slot. The VM
+owner must poll that exact destination again later; this substrate promises no
+wake or notification for recovery-slot deposit.
+
+The slot mutex is the exceptional payload publication edge. The packed cell
+uses relaxed atomics because it never publishes `T`. A future migration queue
+or channel must supply its own send-to-receive happens-before edge for an
+ordinary `FlightOwner`; a notification remains only a poll hint. Lifecycle
+close races only on the packed exact transition. `NoFlightOutstanding` is
+grant-flight quiescence, not resident or process quiescence: stale demand or
+accepted tokens may remain, a source may retain its candidate, or a destination
+may already hold a `CompletedOwner`. If lifecycle close wins after a slot take
+classified the token for source recovery, the failed restore re-deposits the
+owner and later VM drain classifies it for terminal cleanup.
+
+This is a trusted-internal RAII contract. `mem::forget`, process abort, and host
+termination can leak a capability and stall its generation; destructors cannot
+recover those events. Generic `T` proves that this layer does not clone the
+value it receives, but cannot prove that callers did not manufacture two
+logical owners. The resident layer must provide a sealed exclusive payload.
+This substrate does not select peers, scan work, route residents, install
+scheduler policy, or replace the current thief path.
+
 ## Typed resources
 
 `Resource<T>` wraps a `T: Send + Sync + 'static` in a reference-counted system
@@ -598,6 +656,7 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_i
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant_runtime
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_demand_cell
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_pid_directory_reclamation
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_run_transfer_lease

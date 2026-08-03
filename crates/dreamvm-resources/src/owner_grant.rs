@@ -280,6 +280,31 @@ impl DemandTable {
         }))
     }
 
+    /// Construct every cell at one exact generation for bounded proofs.
+    #[cfg(any(test, loom))]
+    #[doc(hidden)]
+    pub fn for_proof(
+        scheduler_count: usize,
+        generation: u64,
+    ) -> Result<Option<Self>, DemandTopologyError> {
+        if scheduler_count == 0 {
+            return Err(DemandTopologyError::Empty);
+        }
+        if scheduler_count > DEMAND_MAX_SCHEDULERS {
+            return Err(DemandTopologyError::TooMany { scheduler_count });
+        }
+        if scheduler_count == 1 {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            cells: (0..scheduler_count)
+                .map(|_| DemandCell::for_proof(scheduler_count, generation))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }))
+    }
+
     /// Return the number of represented scheduler homes.
     #[must_use]
     pub fn len(&self) -> usize {

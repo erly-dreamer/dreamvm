@@ -181,7 +181,8 @@ extra staged graph build. Rust borrowing and ownership remain natural.
 
 - [x] Select a generation-stamped owner-grant protocol in a counter-first
   shadow tournament and join `Accepted -> InFlight` to a borrowing run lease,
-  recoverable source guard, move-only boxed resident, and bounded Loom proof.
+  source-local extraction guard consumed by atomic transfer, move-only boxed
+  resident, and bounded Loom proof.
 - [ ] Replace thief-popped victim tokens with owner-granted transfer under
   current process storage.
 - [ ] Publish coalesced idle demand outside the ordinary process signal stream.
@@ -191,6 +192,21 @@ extra staged graph build. Rust borrowing and ownership remain natural.
   reuse in Loom.
 - [ ] Compare pull, push, fresh-child, recent-IPC pinning, same-NUMA, and
   no-migration policies.
+
+The packed demand cell now sits behind production-safe, move-only authority in
+`dreamvm-resources`. One preallocated recovery slot per destination retains an
+in-flight physical owner across unwind, close, token re-drop, and mutex poison
+recovery. `Accepted` holds no physical owner: one source call wins
+`Accepted -> InFlight` before exposing its token or returns its unchanged
+candidate. Separate topology-aligned home and lifecycle handles make the real
+close races representable without numeric selectors. Unit and Loom coverage
+pin exact table and role rejection, simultaneous destinations, close versus
+transfer and completion, deposit versus drain, source-to-terminal recovery,
+terminal generation exhaustion, and a successful path with no recovery-slot
+access. This is the bounded authority and recovery substrate only. It does not
+wire sealed resident storage, scheduler selection, migration queues,
+notifications, or thief-path deletion, so the production adoption items remain
+open.
 
 Exit: nonparallel Phoenix fixed work is no worse than stealing disabled,
 parallelizable work improves when capacity exists, compute fanout retains

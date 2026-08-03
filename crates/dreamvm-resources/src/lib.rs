@@ -133,9 +133,14 @@ pub mod net_ticktime;
 mod nif_resource;
 pub mod os_monitor;
 pub mod os_signal_inbox;
-#[cfg(any(test, loom))]
+#[cfg(not(loom))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod owner_grant;
+#[cfg(loom)]
 #[doc(hidden)]
 pub mod owner_grant;
+#[doc(hidden)]
+pub mod owner_grant_runtime;
 #[doc(hidden)]
 pub mod process_exit;
 mod resource;
