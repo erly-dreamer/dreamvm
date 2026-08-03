@@ -1,12 +1,14 @@
 # Term address tournament
 
-Status: first shadow packet, no production representation change
+Status: access and lifecycle shadow packets, no production representation change
 
 Date: 2026-08-03
 
 ## Outcome
 
-Retain the hybrid as the next integrated proof candidate: process objects use
+Retain the hybrid as the next integrated proof candidate. The lifecycle packet
+preserves its lead after one process relocation, exact literal-generation
+retirement, and zero-copy fragment detach and reattachment. Process objects use
 tagged pointers, while literal and attached-fragment objects use owner-relative
 offsets. Retain the tagged-pointer arm as the access-cost control and the
 fully checked relative arm as the safe backend. Reject a bounds-checked
@@ -14,9 +16,9 @@ relative resolution on every common process-object projection as the current
 hot layout.
 
 This is not a production selection. The packet does not yet prove moving
-collection, root rewriting, fragment retirement, generated-code access, or
-public Rust borrowing. No `Term`, collector, literal, or message representation
-changes in this experiment.
+collection policy, public root backing, fragment integration or retirement,
+generated-code access, or public Rust borrowing. No `Term`, collector, literal,
+or message representation changes in this experiment.
 
 ## Current boundary
 
@@ -144,21 +146,116 @@ offset arm's added work and is 45.8 percent lower latency than that safe arm in
 this operation, while keeping explicit provenance for immutable external
 spaces.
 
+## Fixed lifecycle operation
+
+The second load-tolerant packet starts from the same logical graph and performs
+one bounded authority sequence for each candidate:
+
+1. Fold the complete graph through a private generation-bound access ticket.
+2. Relocate the process storage, scan and copy its 516 live words, and examine
+   its one root slot. Retain the old allocation until a stale access is rejected,
+   then release it.
+3. Evacuate the nine-word literal tuple into an exact nine-word process reserve,
+   rewrite the process edge, advance the literal generation, reject the old
+   access, and release the retired literal owner.
+4. Detach the 1,048-byte fragment without copying it. Reject process access
+   while detached, fold through the consuming detached owner, reattach that
+   owner, reject the old attachment generation, and fold the complete graph.
+
+The 32-byte access ticket is private experiment authority. It contains one root
+word and process, literal, and attachment generations. It is not a proposed
+public root layout. The nine-word process reserve makes literal evacuation
+work and retained bytes exact; it is not a proposed per-process reserve.
+
+Every complete fold before and after those transitions produces checksum
+`173684`, ordered digest `727723286510832073`, and 329 small values. The
+detached fragment alone produces checksum `133016`, ordered digest
+`371053127644368643`, and 65 small values.
+
+The rejected stale outcomes are exact and ordered:
+
+1. old process generation after relocation;
+2. old literal generation after evacuation;
+3. process access while the fragment is detached; and
+4. old fragment attachment after reattachment.
+
+Reattachment consumes the detached owner, so a second detached access is not
+representable in the shadow API.
+
+## Exact lifecycle work
+
+All arms perform four complete folds, one detached-fragment fold, one process
+relocation, one literal retirement, one fragment detach, one reattach, and four
+stale-owner checks. They copy and scan 516 live process words, classify 258
+process-stored heap-reference words, scan one root, scan and evacuate nine
+literal words, and rewrite the one literal edge. Fragment graph-copy work is
+zero.
+
+| Candidate | Relocation refs rewritten | Relocation refs preserved | Pointer range checks | Root result | Literal edge validation |
+| --- | ---: | ---: | ---: | --- | --- |
+| Tagged pointer | 256 | 2 | 258 | 1 rewrite, 1 range check | 1 pointer range check |
+| Relative offset | 0 | 258 | 0 | 1 preserved | 1 relative decode |
+| Hybrid | 256 | 2 | 256 | 1 rewrite, 1 range check | 1 relative decode |
+
+The two preserved references are the literal and fragment edges. In the
+hybrid they are distinguishable as relative words, so relocation does not
+range-check them. The pure pointer arm checks every heap reference against the
+old process range to find those that need rebasing. The relative arm preserves
+both interior references and the root word, but the access authority still
+advances so a call-scoped access cannot silently cross relocation.
+
+Across successful and rejected accesses, every arm performs eight process
+generation validations, seven literal generation validations, six fragment
+state validations, and five fragment attachment validations. Earlier failures
+short-circuit later checks. All four access attempts are classified as stale,
+so attempts equal rejections and the four rejection families sum to that
+total.
+
+## Exact lifecycle memory
+
+The table reports flat storage payload and the exact inline shadow types. It
+excludes allocator and box control metadata, which Rust does not specify.
+
+| Item | Tagged pointer | Relative offset | Hybrid |
+| --- | ---: | ---: | ---: |
+| Execution word | 8 B | 8 B | 8 B |
+| Transient access ticket | 32 B | 32 B | 32 B |
+| Detached owner inline | 24 B | 24 B | 24 B |
+| Initial live payload | 5,248 B | 5,248 B | 5,248 B |
+| Initial retained storage, including reserve | 5,320 B | 5,320 B | 5,320 B |
+| Initial process evacuation reserve | 72 B | 72 B | 72 B |
+| Retired process allocation peak | 4,200 B | 4,200 B | 4,200 B |
+| Retired literal generation peak | 72 B | 72 B | 72 B |
+| Detached fragment peak | 1,048 B | 1,048 B | 1,048 B |
+| Peak retained storage | 9,520 B | 9,520 B | 9,520 B |
+| Final live and retained payload | 5,248 B | 5,248 B | 5,248 B |
+| Final reserve, retired, and detached bytes | 0 B | 0 B | 0 B |
+
+The peak occurs while both 4,200-byte process allocations are retained during
+stale-root validation. Literal retirement consumes the reserve and releases
+the old 72-byte generation. Fragment detach changes authority, not total
+retained bytes, and reattachment copies no graph words.
+
 ## Judgment and next dependency
 
-- Retain tagged pointers as the upper access control. Do not select the pure
-  pointer layout until a process, literal, and fragment owner contract proves
-  provenance without a universal hot lookup.
+- Retain tagged pointers as the upper access control. This packet proves their
+  moving-process requirement: every process pointer and heap-bearing root must
+  be found and rewritten, while external pointer edges need cold range
+  classification. Do not select the pure pointer layout until its external
+  owner contract avoids a universal hot lookup.
 - Retain relative offsets as the safe backend and relocation control. Reject
   repeated checked resolution for every hot process object in its current
-  form. A borrow that validates a complete object extent once may reopen that
-  cost result, but it must remain a real safe backend.
-- Retain the hybrid as the leader for the next proof. Its process pointers must
-  be tied to a run lease and collector region, and its relative literal and
-  fragment words must be tied to exact-generation and attachment owners.
+  form. Its zero-rewrite relocation result is real, but does not erase the
+  prior 2.34x checked-access result.
+- Retain the hybrid as the integrated proof leader. It pays the pointer arm's
+  process-root and interior rewriting, avoids pointer classification for the
+  external edges, preserves exact literal and attachment authority, and keeps
+  zero-copy fragment movement. This packet does not select a moving collector.
 
-The next packet must add shadow relocation and rewriting for all three arms,
-then exercise one literal-generation retirement and one fragment detach and
-reattach. It also needs a generated-code projection using the same access
-context. Until those authorities exist, this result narrows the tournament but
-does not authorize a production migration.
+The next term-side dependency is an integrated collector and public-root
+tournament. It must combine forced collection with multiple live roots,
+interior sharing, more than one literal generation, attached-fragment retained
+slack, and safe structural borrowing. Fragment placement still needs manifest
+release and escaped-subterm retention evidence. Generated-code projection
+through the same context remains separate required evidence before the address
+winner can be selected.
