@@ -47,7 +47,7 @@
 use std::sync::mpsc;
 
 use dreamvm_resources::socket_delivery::{
-    ActiveMode, SocketDeliveryRegistry, SocketKind, SocketMessage,
+    self, ActiveMode, SocketDeliveryRegistry, SocketKind, SocketMessage,
 };
 use dreamvm_term::{Pid, Term, VmIdentityDomain};
 use loom::sync::Arc;
@@ -69,6 +69,11 @@ fn test_pid(domain: &VmIdentityDomain, n: u32) -> Pid {
 /// to `PendingDelivery::socket_term`. An atom is the cheapest stand-in.
 fn dummy_socket_term() -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(b"socket_handle").expect("valid atom"))
+}
+
+#[test]
+fn off_slot_waker_remains_available_to_loom_builds() {
+    loom::model(|| socket_delivery::waker().wake());
 }
 
 // ---------------------------------------------------------------------------

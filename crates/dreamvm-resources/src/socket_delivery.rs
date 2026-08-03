@@ -991,6 +991,20 @@ pub fn waker() -> SocketDeliveryWaker {
     current_or_fallback().waker()
 }
 
+/// Construct an inert off-slot wake handle for loom builds.
+///
+/// Loom has no slot-scoped or thread-local fallback registry, but modules that
+/// are outside a particular model still need to type-check against the same
+/// wake interface. An empty fan-out is the exact off-slot behavior when no
+/// scheduler callback has been installed: completion data remains published,
+/// and there is simply no parked scheduler to notify.
+#[cfg(loom)]
+pub fn waker() -> SocketDeliveryWaker {
+    SocketDeliveryWaker {
+        wakers: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
 /// Drain all pending socket messages across every armed registration, applying
 /// the active-mode state machine.
 ///

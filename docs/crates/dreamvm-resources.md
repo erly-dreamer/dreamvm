@@ -581,6 +581,7 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 - `loom_socket_delivery`
 - `loom_cross_sched_inbox`
 - `loom_decoupled_inbox`
+- `loom_current_routing_wake`
 - `loom_introspect_reply`
 - `loom_migration`
 
@@ -591,9 +592,21 @@ cargo test -p dreamvm-resources
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_socket_delivery
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_migration
 ```
+
+`loom_current_routing_wake` is a bounded resources-side mirror because the
+production process and scheduler crates pull Tokio and cannot use loom's
+synchronization substitutions. It maps each mirrored field and transition back
+to the production record and uses the real loom-backed `cross_sched::Channel`
+for Wake transport. It proves payload and run-queue conservation for current
+stage, drain, park, migration, close, exit, stale-home, and serial-advancing id
+reuse paths. It does not claim the target route epoch or wake sequence exists.
+The exact `(id, serial)` wrap scenario instead records the smallest stale-wake
+counterexample that requires future generation authority. The detailed proof
+boundary is in `docs/design/scheduler-migration.md`.
 
 `b6_resource_contention` is a diagnostic Criterion benchmark for live-count,
 downcast, and owner-registry contention. Use measurements to justify structural

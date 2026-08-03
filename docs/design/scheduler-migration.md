@@ -100,6 +100,53 @@ from the new scheduler until installation is complete. The migration-stable
 producer records payload order independently of which scheduler posts the wake
 hint.
 
+### Current-record Loom boundary
+
+`loom_current_routing_wake.rs` models the current records, not the target
+`ArrivalCell` protocol:
+
+- the stable producer's mutex-protected staged buffer, acquire/release empty
+  fast path, and close bit;
+- the directory's exact `(id, serial) -> (home, producer)` publication;
+- the migration override's exact `(id, serial) -> home` value;
+- the payload-free wake on the real loom-backed cross-scheduler channel; and
+- the scheduler owner's serial status, pending-wake, and queue-membership
+  decisions.
+
+The model has one process, two scheduler homes, one sender, and a preemption
+bound of three. Within that bound it establishes these conservation points:
+
+- A stage racing a receive park is ingested either before the park-tail recheck
+  or by the surviving wake on the next owner slot. The payload appears once and
+  the runnable process has one queue token.
+- A sender may clone the old directory home while migration is in progress.
+  Its payload remains in the stable producer. The old home forwards the stale
+  wake, the destination retains an early wake by exact key, and destination
+  installation seats the record, replays retained wakes, and ingests the
+  producer. Redundant wakes only coalesce against queue membership.
+- Exit closure and stage share the producer lock. A stage that wins is drained
+  exactly once by exit; a stage that loses is rejected. Reusing the numeric id
+  with an advanced serial cannot deliver the old payload or wake to the
+  replacement.
+
+The same harness records one exact counterexample. `PidGenerator` eventually
+wraps its 32-bit serial. If a node remains alive long enough to repeat the
+complete `(id, serial)` key, a queued payload-free wake from the previous
+occupant is indistinguishable from a wake for the replacement and can schedule
+it spuriously. The closed old producer still prevents payload contamination.
+This is not an ordinary close or id-reuse failure: ordinary reuse advances the
+serial and passes the model. It is the precise point at which the target design
+needs a directory generation and generation-aware wake validation.
+
+The harness does not invent a route epoch, wake sequence, publication frontier,
+or resident generation. It also does not model NIF-send reservation waiting,
+selective-receive index arithmetic, priority ordering, real term ownership,
+timer and port migration, simultaneous multi-key sharding, or repeated
+migration tournaments. Existing process tests cover reservations and inbox
+arithmetic; scheduler integration tests cover the real records, resources, and
+multi-scheduler drive loop. Those concerns remain separate evidence rather than
+being inferred from this bounded model.
+
 ## Eligibility and scheduler-bound state
 
 A process may migrate only when both lifecycle and scheduler checks pass.
@@ -200,6 +247,10 @@ The protocol is covered at several levels:
   delivery and wake races during the in-transit window.
 - `loom_migration.rs` models exactly-once installation, send ordering, override
   publication, and arrival-before-handoff ordering.
+- `loom_current_routing_wake.rs` mirrors the current stable producer, exact pid
+  key, unversioned route, close, owner-serial park, and queue membership. It
+  proves bounded stage, wake, migration, exit, and ordinary id-reuse
+  conservation and pins exact-key wrap as a missing future authority.
 - `steal_on_idle.rs` checks redistribution, progress, bounded migration, and the
   one-scheduler case.
 - `fairness_redistribution_oracle.rs` uses real `.beam` fixtures for balanced and
