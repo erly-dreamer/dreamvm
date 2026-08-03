@@ -346,6 +346,14 @@ contains its audited tagged-pointer kernel.
   exactly-once binary/resource/literal manifest release, and bounded escaped
   subterm retention. All packets remain shadow-only and make no production
   representation selection.
+- `term-heap-word-proof` compiles only the private safe integration-test packet
+  for the selected non-owning heap word. It fixes the candidate primary tags,
+  28-bit external owner slot, 33-bit word offset, 50-bit header size, and
+  heap-private control classes; proves checked direct and external address
+  boundaries; and exercises the identical `u64` encoding under a modeled
+  32-bit pointer backend. It adds no library module or public API. The
+  [proof packet](../perf/experiments/term-heap-word-proof.md) records the exact
+  ranges and the root-authority facts that still block production integration.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -564,6 +572,8 @@ Run the crate tests in each ownership configuration:
 cargo test -p dreamvm-term
 cargo test -p dreamvm-term --features safe-cons-box
 cargo test -p dreamvm-term --features unsafe-arena
+cargo test -p dreamvm-term --features term-heap-word-proof \
+  --test term_heap_word_proof
 cargo test -p dreamvm-term --doc
 ```
 

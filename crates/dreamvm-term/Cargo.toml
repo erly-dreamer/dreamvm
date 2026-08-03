@@ -15,6 +15,10 @@ test-observability = []
 # collector/root authority, and message-fragment ownership. These never change
 # production `Term`, mailboxes, or GC.
 term-address-tournament = []
+# Safe, test-only proof of the selected non-owning heap word's exact tag,
+# pointer, external-owner, header, and collector-control bit allocation. The
+# feature adds no production module or public API.
+term-heap-word-proof = []
 # Use one safe `Box` allocation per cons cell instead of the default
 # thread-local slab pool. This changes allocation only; term semantics and the
 # public API stay the same. See ADR 0009.

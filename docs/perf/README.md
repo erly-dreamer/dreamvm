@@ -84,6 +84,10 @@ The retained X, Y, and other root attribution is recorded in
 [process GC root composition](runs/process-gc-root-composition-2026-08-02.md).
 The representation-safe follow-up and retain decision are in
 [process GC immediate-root filtering](runs/process-gc-immediate-root-filter-2026-08-02.md).
+The safe, feature-gated
+[term heap word proof](experiments/term-heap-word-proof.md) fixes the exact
+candidate tag, external-owner, header, forwarding, and narrower-pointer bit
+contract without changing production `Term` or runtime paths.
 
 The maintainer-only process-density packet runs the same committed
 `spawn_idle.beam` on DREAM and the mise-pinned OTP runtime. The `dreamvm run`
