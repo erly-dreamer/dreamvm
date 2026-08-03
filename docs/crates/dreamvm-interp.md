@@ -30,7 +30,8 @@ dispatcher, and handles its terminal outcome:
 - a CPU-yielding BIF retains its continuation and returns an ordinary
   `Yielded` handoff after each bounded slice;
 - `ModuleNotLoaded` asks the scheduler to load code and retry the instruction;
-- hibernation discards transient process state and waits for a message;
+- hibernation either preserves the caller or installs a replacement MFA, then
+  waits for a message;
 - debugger and introspection requests park at explicit safe points.
 
 This split is load-bearing. An opcode handler must never block a scheduler
@@ -444,6 +445,23 @@ a final exception enters normal catch and unwind handling. Retained terms are
 part of the scheduler's GC root set. The scheduler temporarily pins a task while
 this non-`Send` state is installed. Tail calls and top-level spawned BIFs use the
 same continuation path rather than an asynchronous trap.
+
+### Hibernate lifecycle
+
+Both hibernate forms cross the scheduler boundary through one typed
+continuation. `erlang:hibernate/0` records a caller resume point, makes `ok`
+live in X0, and preserves the call stack and any pending higher-order-BIF
+continuation. `erlang:hibernate/3` records the replacement MFA entry and
+arity, installs its arguments in the live X prefix, and discards every part of
+the old continuation, including the paired higher-order-BIF and caller-module
+stacks.
+
+The continuation derives its own live X extent, so a hibernate kind and an
+incompatible register count cannot travel independently. Interpreter
+assertions require quiescent exception, trap, mailbox-await, and native-work
+state at the handoff. They also enforce the preserved-caller versus
+replacement-MFA stack contract before the scheduler can collect or park the
+process.
 
 ## Exceptions and stack traces
 

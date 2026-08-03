@@ -2012,6 +2012,50 @@ impl SchedulingPolicy for LatencyPolicy {
 // InterpError
 // ---------------------------------------------------------------------------
 
+/// The continuation contract a hibernate request carries across the
+/// interpreter-to-scheduler handoff.
+///
+/// Both forms run the same hibernate collection and park operation. They differ
+/// only in the continuation that becomes observable after a message wakes the
+/// process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum HibernateContinuation {
+    /// `erlang:hibernate/0`: retain the current call and higher-order BIF
+    /// continuation, then return `ok` to the caller after wake.
+    ResumeCaller {
+        /// Instruction after the hibernate call.
+        resume_ip: usize,
+    },
+    /// `erlang:hibernate/3`: abandon the complete current continuation and
+    /// enter the requested MFA from an empty stack after wake.
+    ResumeMfa {
+        /// Entry instruction of the target MFA.
+        resume_ip: usize,
+        /// Arity of the target MFA and live X-register prefix.
+        arity: usize,
+    },
+}
+
+impl HibernateContinuation {
+    /// Instruction at which the process resumes after wake.
+    #[must_use]
+    pub fn resume_ip(self) -> usize {
+        match self {
+            Self::ResumeCaller { resume_ip } | Self::ResumeMfa { resume_ip, .. } => resume_ip,
+        }
+    }
+
+    /// Exact live X-register prefix required by this continuation.
+    #[must_use]
+    pub fn live_x(self) -> usize {
+        match self {
+            Self::ResumeCaller { .. } => 1,
+            Self::ResumeMfa { arity, .. } => arity,
+        }
+    }
+}
+
 /// Errors produced by the interpreter.
 #[derive(Debug, Error)]
 pub enum InterpError {
@@ -2205,68 +2249,18 @@ pub enum InterpError {
         future: DebugFuture,
     },
 
-    /// The process called `erlang:hibernate/3` (`Module:Function(Args)`): it
-    /// DISCARDS the call stack, GC-shrinks the heap, and becomes purely
-    /// message-driven. On the next message it re-enters at `Module:Function`
-    /// with a collapsed stack -- it never returns to the hibernate caller.
+    /// The process requested either hibernate lifecycle.
     ///
-    /// Unlike [`Self::WaitingForMessage`] (which resumes at the instruction
-    /// after the call with the stack intact -- the `erlang:hibernate/0`
-    /// OTP-28 contract), the dispatch loop has already performed the stack
-    /// discard before raising this: `call_stack`, `y_stack`, and `catch_stack`
-    /// are emptied, `x_regs[0..arity]` hold the expanded resume arguments,
-    /// `ip` is the resolved `Module:Function/arity` entry, and
-    /// `dispatch_module` points at the resume module. The scheduler only needs
-    /// to (1) run the hibernate full-sweep GC with the resume args as live
-    /// roots, (2) set `task.interp.ip = resume_ip`, and (3) park the process
-    /// awaiting a message.
-    ///
-    /// `resume_ip` is the `Module:Function/arity` entry offset (NOT the
-    /// post-call instruction). `resume_args` are the expanded `Args` terms,
-    /// passed to the scheduler so the hibernate GC can root them (OTP
-    /// `garbage_collect_hibernate` full-sweeps with `p->arg_reg[0..arity]` as
-    /// roots, `erl_gc.c`).
-    ///
-    /// OTP: `erlang:hibernate/3` -> `erts_hibernate` (`beam_common.c`):
-    /// saves args to `arg_reg`, sets `c_p->stop = c_p->hend - CP_SIZE` (stack
-    /// discard), `c_p->catches = 0`, full-sweep GCs, and deschedules; the wake
-    /// path re-enters via `beam_run_process` applying the stored MFA. The BIF
-    /// never returns (`bif.c` `hibernate_3`).
-    #[error("process hibernating (resume ip: {resume_ip})")]
+    /// [`HibernateContinuation::ResumeCaller`] preserves the current call
+    /// stack and higher-order continuation for `erlang:hibernate/0`.
+    /// [`HibernateContinuation::ResumeMfa`] discards both before installing
+    /// the `erlang:hibernate/3` target MFA. The scheduler derives the exact
+    /// live X-register prefix from this typed value, validates the lifecycle
+    /// handoff, performs the shared full sweep, and parks the process.
+    #[error("process hibernating ({continuation:?})")]
     Hibernate {
-        /// Resolved `Module:Function/arity` entry-point offset to resume at
-        /// when a message arrives.
-        resume_ip: usize,
-        /// Expanded resume arguments (`Args`), passed so the scheduler's
-        /// hibernate full-sweep GC can root them.
-        resume_args: Vec<Term>,
-    },
-
-    /// The process called `erlang:hibernate/0` (OTP 28+): it GC-shrinks the
-    /// heap and becomes message-driven, but -- unlike
-    /// [`Self::Hibernate`] -- it KEEPS its call stack and RETURNS `ok` to its
-    /// caller at `resume_ip` when a message arrives.
-    ///
-    /// OTP: `erlang:hibernate/0` is not a BIF; the loader rewrites the remote
-    /// call into the `i_hibernate` instruction (`emu/ops.tab:896-898`), whose
-    /// body (`emu/trace_instrs.tab:123-135`) calls the SAME
-    /// `erts_hibernate(c_p, reg, 0)` that `hibernate/3` uses -- so the heap
-    /// shrink is identical -- then sets the continuation to
-    /// `$NEXT_INSTRUCTION` with `arg_reg[0] = am_ok` and the stack untouched.
-    /// `erts_hibernate` (`beam_common.c:1568`) roots the live stack through
-    /// `garbage_collect_hibernate` (`erl_gc.c:973`, which copies
-    /// `STACK_START(p) - STACK_TOP(p)`), so the scheduler must hand it the
-    /// FULL rootset, not just the (empty) resume args.
-    ///
-    /// The scheduler's job: (1) if the mailbox is non-empty, skip the GC and
-    /// stay runnable (OTP's `if (!erts_proc_sig_fetch(c_p))` guard); (2)
-    /// otherwise full-sweep with the complete rootset, park `Waiting`, and
-    /// resume at `resume_ip` on the next message.
-    #[error("process hibernating in place (resume ip: {resume_ip})")]
-    HibernateInPlace {
-        /// The instruction after the `erlang:hibernate/0` call: `x_regs[0]`
-        /// already holds the `ok` return value.
-        resume_ip: usize,
+        /// Complete continuation contract prepared by the interpreter.
+        continuation: HibernateContinuation,
     },
 
     /// A cross-module call/apply targeted a module that is not in the
@@ -3788,16 +3782,18 @@ fn resolve_hibernate3(
 /// live `cur_module` are switched to the resume module so the next slot resumes
 /// in the right instruction stream.
 ///
-/// The heap full-sweep + shrink is NOT done here -- the heap lives on the
-/// scheduler's `Process`, not on `ProcessImpl` -- so the scheduler runs it when
-/// it handles [`InterpError::Hibernate`], rooting `resume_args`.
+/// The heap full-sweep + shrink is not done here. The heap lives on the
+/// scheduler's `Process`, so this returns the complete typed continuation the
+/// scheduler uses to derive the live X-register prefix.
 fn do_hibernate3<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     cur_module: &mut Arc<DreamModule>,
     entry_ip: usize,
     target_mod: Arc<DreamModule>,
     args: &[Term],
-) {
+) -> HibernateContinuation {
+    process.assert_hibernate_entry_quiescent();
+
     // Discard the call stack, locals, and catch/try frames (the OTP
     // `c_p->stop = c_p->hend - CP_SIZE; c_p->catches = 0` stack discard).
     process.call_stack.clear();
@@ -3806,6 +3802,14 @@ fn do_hibernate3<P: SchedulingPolicy>(
     process.restore_stack_words(0);
     process.catch_stack.clear();
     process.module_catch_stack.clear();
+
+    // A higher-order BIF continuation is part of the caller that
+    // `hibernate/3` promises never to return to. The caller-module stack is
+    // parallel metadata for those entries and must disappear in the same
+    // transition. Retaining either would keep abandoned terms and code alive,
+    // and could incorrectly resume the old BIF after the target MFA returns.
+    process.pending_apply_fun.clear();
+    process.ho_caller_modules.clear();
 
     // Lay the expanded Args into X[0..arity] (OTP's `arg_reg`).
     if args.len() > process.x_regs.len() {
@@ -3828,6 +3832,26 @@ fn do_hibernate3<P: SchedulingPolicy>(
     // resumed MFA runs (OTP keeps `c_p->current` at the hibernate BIF until the
     // process actually resumes).
     process.hibernating = true;
+
+    let continuation = HibernateContinuation::ResumeMfa {
+        resume_ip: entry_ip,
+        arity: args.len(),
+    };
+    process.assert_hibernate_handoff(continuation);
+    continuation
+}
+
+/// Prepare `erlang:hibernate/0` without disturbing its caller continuation.
+fn do_hibernate0<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    resume_ip: usize,
+) -> HibernateContinuation {
+    process.assert_hibernate_entry_quiescent();
+    process.x_regs[0] =
+        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+    let continuation = HibernateContinuation::ResumeCaller { resume_ip };
+    process.assert_hibernate_handoff(continuation);
+    continuation
 }
 
 /// Per-VM interactive-shell boot-completion gate.
@@ -8788,6 +8812,81 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Validate the execution-state invariants shared by both hibernate
+    /// lifecycles before the request leaves the interpreter.
+    fn assert_hibernate_entry_quiescent(&self) {
+        assert!(
+            self.exception.is_none(),
+            "hibernate cannot hand off with an undrained exception"
+        );
+        assert!(
+            self.yielding_bif.is_none(),
+            "hibernate cannot hand off while native CPU work is still yielding"
+        );
+        assert!(
+            self.pending_exception_from.is_empty(),
+            "hibernate cannot hand off with undrained exception trace events"
+        );
+        assert!(
+            !self.terminate_on_resume && !self.resume_via_sentinel_return,
+            "hibernate cannot hand off with a trap-return one-shot armed"
+        );
+        assert!(
+            !self.mailbox_await_parked,
+            "hibernate cannot hand off while a mailbox await is parked"
+        );
+        assert_eq!(
+            self.apply_fun_depth, 0,
+            "hibernate must occur outside recursive native apply_fun execution"
+        );
+        assert_eq!(
+            self.pending_apply_fun.len(),
+            self.ho_caller_modules.len(),
+            "higher-order continuation and caller-module stacks must stay parallel"
+        );
+    }
+
+    /// Assert the typed interpreter-to-scheduler hibernate handoff.
+    ///
+    /// The scheduler repeats this check immediately before collection. That
+    /// makes any future state added between dispatch and collection fail at the
+    /// lifecycle boundary instead of becoming a silent root omission.
+    #[doc(hidden)]
+    pub fn assert_hibernate_handoff(&self, continuation: HibernateContinuation) {
+        self.assert_hibernate_entry_quiescent();
+        match continuation {
+            HibernateContinuation::ResumeCaller { .. } => {
+                assert!(
+                    !self.hibernating,
+                    "hibernate/0 must not carry the hibernate/3 introspection marker"
+                );
+                assert!(
+                    matches!(
+                        self.x_regs[0].view(),
+                        ReprView::Atom(atom) if atom.atom().as_str() == "ok"
+                    ),
+                    "hibernate/0 must carry its ok result in X0"
+                );
+            }
+            HibernateContinuation::ResumeMfa { .. } => {
+                assert!(self.hibernating, "hibernate/3 must carry its parked marker");
+                assert!(
+                    self.call_stack.is_empty()
+                        && self.y_stack.is_empty()
+                        && self.y_top == 0
+                        && self.stack_words == 0
+                        && self.catch_stack.is_empty()
+                        && self.module_catch_stack.is_empty(),
+                    "hibernate/3 must discard every BEAM stack component"
+                );
+                assert!(
+                    self.pending_apply_fun.is_empty() && self.ho_caller_modules.is_empty(),
+                    "hibernate/3 must discard the complete higher-order continuation"
+                );
+            }
+        }
+    }
+
     /// Ensure the X-register bank is allocated up to (and including) index
     /// `idx`, growing it with nil-filled slots if needed.
     ///
@@ -12869,7 +12968,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// - Scheduling / blocking signals the caller must act on:
     ///   `WaitingForMessage`, `WaitingForTimeout`, `AwaitingMailbox`,
     ///   `MailboxAwaitContinue`, `Yielded`, `DeferredMessageBuildYielded`,
-    ///   `Hibernate`, `HibernateInPlace`, `Trapped`, `ApplyFunRequested`,
+    ///   `Hibernate`, `Trapped`, `ApplyFunRequested`,
     ///   and `HaltCalled`.
     /// - `Exception(exc)`: an Erlang exception propagated uncaught to the
     ///   top of the call stack; becomes the process's exit reason.
@@ -22074,14 +22173,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // every `gen_server` hibernate (OTP 29's `gen_server:loop_hibernate`
                 // calls `erlang:hibernate/0`) reclaim exactly nothing, and parked
                 // unconditionally -- wedging a process whose mailbox was already
-                // non-empty. `HibernateInPlace` carries both duties to the
-                // scheduler, which owns the heap.
-                self.process.x_regs[0] =
-                    Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+                // non-empty. The typed hibernate continuation carries both
+                // duties to the scheduler, which owns the heap.
+                let resume_ip = self.process.ip + 1;
+                let continuation = do_hibernate0(self.process, resume_ip);
                 self.save_dispatch_module();
-                Some(Err(InterpError::HibernateInPlace {
-                    resume_ip: self.process.ip + 1,
-                }))
+                Some(Err(InterpError::Hibernate { continuation }))
             }
             3 => Some(
                 match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
@@ -22090,7 +22187,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         module: target_mod,
                         args,
                     } => {
-                        do_hibernate3(
+                        let continuation = do_hibernate3(
                             self.process,
                             &mut self.cur_module,
                             entry_ip,
@@ -22105,10 +22202,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // scheduler-error arm (whose dispatch_module save is then
                         // a correct no-op) is equivalent to the old
                         // finalize_step path.
-                        Err(InterpError::Hibernate {
-                            resume_ip: self.process.ip,
-                            resume_args: args,
-                        })
+                        Err(InterpError::Hibernate { continuation })
                     }
                     HibernateSetup::Badarg => {
                         Err(InterpError::Exception(Exception::badarg_no_interner()))
@@ -38610,6 +38704,108 @@ mod tests {
 
     fn make_process() -> Process {
         Process::new(test_pid())
+    }
+
+    /// `hibernate/3` never returns to the higher-order BIF whose callback
+    /// invoked it. The continuation and its parallel caller-module entry must
+    /// be dropped with the rest of the old stack before the process parks.
+    #[test]
+    fn hibernate3_discards_pending_higher_order_continuation() {
+        let mut process = make_process();
+        process
+            .pending_apply_fun
+            .push(dreamvm_process::PendingApplyFun {
+                continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                    pairs: vec![(Term::int(1), Term::int(2))],
+                    key: Term::int(1),
+                    idx: 0,
+                },
+                execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
+                resume_ip: 7,
+            });
+
+        let caller_module = Arc::new(minimal_module(vec![Instruction::Return]));
+        process.ho_caller_modules.push(Arc::clone(&caller_module));
+        let target_module = Arc::new(minimal_module(vec![Instruction::Return]));
+        let mut current_module = caller_module;
+
+        let continuation = do_hibernate3(
+            &mut process,
+            &mut current_module,
+            0,
+            target_module,
+            &[Term::int(9), Term::int(10)],
+        );
+
+        assert_eq!(continuation.live_x(), 2);
+        assert!(
+            process.pending_apply_fun.is_empty(),
+            "hibernate/3 must abandon the caller's higher-order continuation"
+        );
+        assert!(
+            process.ho_caller_modules.is_empty(),
+            "hibernate/3 must discard the continuation's parallel module stack"
+        );
+    }
+
+    /// `hibernate/0` returns to its exact caller, including a higher-order BIF
+    /// callback that invoked it. Preparing the park must leave both parallel
+    /// continuation stacks untouched and make exactly the `ok` result live.
+    #[test]
+    fn hibernate0_preserves_pending_higher_order_continuation() {
+        let mut process = make_process();
+        process
+            .pending_apply_fun
+            .push(dreamvm_process::PendingApplyFun {
+                continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                    pairs: vec![(Term::int(1), Term::int(2))],
+                    key: Term::int(1),
+                    idx: 0,
+                },
+                execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
+                resume_ip: 7,
+            });
+        let caller_module = Arc::new(minimal_module(vec![Instruction::Return]));
+        process.ho_caller_modules.push(caller_module);
+
+        let continuation = do_hibernate0(&mut process, 13);
+
+        assert_eq!(continuation.resume_ip(), 13);
+        assert_eq!(continuation.live_x(), 1);
+        assert_eq!(process.pending_apply_fun.len(), 1);
+        assert_eq!(process.ho_caller_modules.len(), 1);
+        assert!(
+            matches!(process.x_regs[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "hibernate/0 must make only its ok return value live in X0"
+        );
+    }
+
+    /// An interpreter exception and a hibernate handoff cannot own the process
+    /// at the same time. Treat that state as an implementation-invariant
+    /// violation rather than silently omitting the exception from the sweep.
+    #[test]
+    fn hibernate_rejects_an_undrained_exception() {
+        let mut process = make_process();
+        process.x_regs[0] = Term::int(99);
+        process.exception = Some(Exception::badarg_no_interner());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = do_hibernate0(&mut process, 1);
+        }));
+
+        let panic = result.expect_err("an undrained exception must reject hibernate");
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(
+            message,
+            Some("hibernate cannot hand off with an undrained exception")
+        );
+        assert_eq!(
+            process.x_regs[0],
+            Term::int(99),
+            "a rejected hibernate handoff must not overwrite X0"
+        );
     }
 
     struct TripleBifCostPolicy;

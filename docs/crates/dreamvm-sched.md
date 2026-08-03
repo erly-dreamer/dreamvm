@@ -751,6 +751,15 @@ token clears a leaked current pointer before region teardown and prevents a
 nested context from restoring a dead heap, but scheduler call sites still
 observe the guard's unsafe lifetime and strict nesting contract.
 
+Hibernate collection accepts the interpreter's typed continuation as the sole
+resume authority. A preserved `hibernate/0` caller implies one live X register
+and keeps its Y stack and pending higher-order-BIF continuation rooted. A
+replacement `hibernate/3` target derives its live X prefix from the MFA arity;
+the interpreter has already discarded the old stack and higher-order
+continuation. The scheduler validates those lifecycle invariants before the
+full sweep and roots mutable process slots directly so a moving collector
+rewrites the state that will actually resume.
+
 A lifecycle-only process has no interpreter root set. Its owner scheduler
 serves system GC from the ordinary native signal drain, rooting its inbox,
 parked process continuations, process-owned options, and pending distribution

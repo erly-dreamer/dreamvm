@@ -22,8 +22,8 @@ use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{
-    CurrentProcessSlot, Dispatcher, InterpError, LatencyPolicy, ProcessBifCtx, ProcessImpl,
-    RunningSlotContext, SchedulerInfo, SchedulingPolicy,
+    CurrentProcessSlot, Dispatcher, HibernateContinuation, InterpError, LatencyPolicy,
+    ProcessBifCtx, ProcessImpl, RunningSlotContext, SchedulerInfo, SchedulingPolicy,
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
@@ -3973,33 +3973,13 @@ impl Scheduler {
                     self.pool.park(&erl_pid);
                     RunResult::Waiting(erl_pid)
                 }
-                Err(InterpError::Hibernate {
-                    resume_ip,
-                    resume_args,
-                }) => {
-                    // `erlang:hibernate/3`. The interpreter already discarded the
-                    // call stack and set up the resume context (`x_regs[0..arity]`
-                    // = args, `dispatch_module` = the resume module); `resume_ip`
-                    // is the `Module:Function/arity` entry. `resume_args` are the
-                    // same terms `x_regs` now holds -- the rootset is built from
-                    // the LIVE `x_regs` slots (see `hibernate_park`), so the value
-                    // copy is not a root; only its length is needed, as
-                    // OTP's `p->arity`.
-                    let live_x = resume_args.len();
-                    drop(resume_args);
-                    self.hibernate_park(&erl_pid, resume_ip, live_x)
-                }
-                Err(InterpError::HibernateInPlace { resume_ip }) => {
-                    // `erlang:hibernate/0` (OTP 28+). Same `erts_hibernate` as
-                    // `hibernate/3` -- full-sweep + shrink + park -- but the call
-                    // stack SURVIVES and the process resumes at `resume_ip` (the
-                    // instruction after the call) with `ok` already in `x_regs[0]`.
-                    // The shared rootset in `hibernate_park` roots `y_stack`, which
-                    // is exactly what OTP's `garbage_collect_hibernate` does when it
-                    // copies the live stack (`erl_gc.c:1013`). OTP's `i_hibernate`
-                    // sets `c_p->arity = 1` (the `ok` in `arg_reg[0]`), so exactly
-                    // one X register is live.
-                    self.hibernate_park(&erl_pid, resume_ip, 1)
+                Err(InterpError::Hibernate { continuation }) => {
+                    // Both hibernate forms use one scheduler operation. The typed
+                    // continuation makes the lifecycle difference executable:
+                    // hibernate/0 retains the caller and implies one live `ok` X
+                    // register; hibernate/3 has already discarded the complete
+                    // caller and carries the target MFA arity.
+                    self.hibernate_park(&erl_pid, continuation)
                 }
                 Err(InterpError::Exception(exc)) => {
                     // Uncaught-exception trace: surfaces class + reason + first
@@ -4533,30 +4513,46 @@ impl Scheduler {
     /// - **The full sweep roots live state, not a value copy.** OTP roots
     ///   `p->arg_reg[0..arity]` plus the whole rootset that
     ///   `garbage_collect_hibernate` walks (stack, dictionary, message queue --
-    ///   `erl_gc.c:973`). Rooting a throwaway `Vec<Term>` copy of the resume
-    ///   args instead would leave the live `x_regs` / `y_stack` slots dangling
-    ///   under the copying collector, which is why the rootset is built from
-    ///   `&mut` slots exactly as the slot-boundary GC builds it.
+    ///   `erl_gc.c:973`). The typed continuation carries no term copy. The
+    ///   collector instead receives the mutable `x_regs`, `y_stack`, and other
+    ///   slots that will actually resume, so a copying collection rewrites the
+    ///   live state rather than an abandoned duplicate.
     ///
-    /// `live_x` is how many X registers carry the resume context -- `arity` for
-    /// `hibernate/3` (the expanded `Args`), `1` for `hibernate/0` (the `ok`
-    /// return value). OTP's hibernate roots exactly `p->arg_reg[0..p->arity]`;
-    /// every X register above that is dead by the BEAM calling convention (live
-    /// values were spilled to Y). DREAM's X bank is a fixed array that the GC
-    /// otherwise roots whole, so hibernate must clear the tail explicitly --
-    /// otherwise a stale multi-megabyte term left in `x5` survives the very
-    /// full-sweep whose entire purpose is to drop it, and the process hibernates
-    /// holding the garbage it went to sleep to release.
+    /// The continuation derives the live X extent: the replacement MFA arity
+    /// for `hibernate/3`, or one `ok` result for `hibernate/0`. There is no
+    /// independent count that can disagree with the lifecycle. OTP's hibernate
+    /// roots exactly `p->arg_reg[0..p->arity]`; every X register above that is
+    /// dead by the BEAM calling convention because live values were spilled to
+    /// Y. DREAM's X bank is a fixed array that the GC otherwise roots whole, so
+    /// hibernate clears the tail explicitly. Otherwise a stale large term in
+    /// `x5` would survive the full sweep whose purpose is to release it.
     ///
     /// Returns the [`RunResult`] for the slot: `Yielded` when the guard applies
     /// (runnable, re-enqueued), `Waiting` when the process parked.
-    fn hibernate_park(&mut self, erl_pid: &DreamPid, resume_ip: usize, live_x: usize) -> RunResult {
+    fn hibernate_park(
+        &mut self,
+        erl_pid: &DreamPid,
+        continuation: HibernateContinuation,
+    ) -> RunResult {
         erl_pid
             .local_parts(self.kernel.table.identity_domain())
             .expect("hibernate target must belong to this VM");
+        let resume_ip = continuation.resume_ip();
+        let live_x = continuation.live_x();
         // The resume point is where the process re-enters either way.
         if let Some(task) = self.pool.get_task_mut(erl_pid) {
+            task.interp.assert_hibernate_handoff(continuation);
+            assert!(
+                live_x <= task.interp.x_regs.len(),
+                "hibernate live X-register prefix exceeds the allocated bank"
+            );
             task.interp.ip = resume_ip;
+            // Retire the logically dead X tail before the pending-work guard.
+            // The immediate-runnable branch skips the hibernate sweep, but its
+            // next ordinary collection still roots the full register bank.
+            for x in task.interp.x_regs.iter_mut().skip(live_x) {
+                *x = Term::nil();
+            }
         }
 
         // OTP's `if (!erts_proc_sig_fetch(c_p))` guard: a fetch folds pending
@@ -4583,11 +4579,6 @@ impl Scheduler {
             let task = self.pool.get_task_mut(erl_pid);
             if let (Some(proc), Some(task)) = (proc, task) {
                 let hook = ForceCloseResourceDropHook;
-                // Drop the dead tail of the X bank (see `live_x`) so the sweep
-                // can actually reclaim it.
-                for x in task.interp.x_regs.iter_mut().skip(live_x) {
-                    *x = Term::nil();
-                }
                 let mut roots = dreamvm_gc::Rootset::with_capacity(
                     task.interp.x_regs.len()
                         + task.interp.y_stack.len()
@@ -4604,6 +4595,13 @@ impl Scheduler {
                     roots.push(v);
                 }
                 roots.push(&mut task.interp.caught_stacktrace);
+                // `hibernate/0` can run inside a higher-order callback and must
+                // return into that callback after wake. `hibernate/3` discarded
+                // this stack as part of its old-continuation teardown, so this
+                // loop is naturally empty for that lifecycle.
+                for pending in task.interp.pending_apply_fun.iter_mut() {
+                    pending.visit_term_roots_mut(|root| roots.push(root));
+                }
                 roots.extend(proc.inbox.roots_mut());
                 // Dist-churn UAF fix: a process can `! RemotePid` then hibernate,
                 // leaving the payload queued for a daemon-loop drain that has not
@@ -5106,6 +5104,167 @@ mod gc_boundary_tests {
     #[test]
     fn a_quiet_boundary_does_not_collect() {
         assert!(!should_collect_at_boundary(false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod hibernate_lifecycle_tests {
+    #[cfg(feature = "unsafe-arena")]
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    #[cfg(feature = "unsafe-arena")]
+    use dreamvm_error::{ApplyFunContinuation, ApplyFunExecution};
+    use dreamvm_interp::HibernateContinuation;
+    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+    #[cfg(feature = "unsafe-arena")]
+    use dreamvm_process::PendingApplyFun;
+    use dreamvm_process::{MsgToken, SpawnOpts};
+    use dreamvm_term::Term;
+
+    use super::*;
+
+    fn parked_process(scheduler: &mut Scheduler) -> DreamPid {
+        let name = scheduler.atom_table().intern("hibernate_root_test").unwrap();
+        let function = scheduler.atom_table().intern("run").unwrap();
+        let mut labels = LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let module = DreamModule::with_defaults(
+            name,
+            vec![FunctionIr {
+                name: function.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+            labels,
+        );
+        scheduler.spawn(
+            module,
+            EntryPoint {
+                function,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        )
+    }
+
+    /// OTP's pending-work guard skips the hibernate sweep, but its live-X
+    /// contract still applies. Retiring the tail before the guard prevents a
+    /// later ordinary collection from retaining stale values as live roots.
+    #[test]
+    fn pending_work_retires_dead_x_tail_before_reenqueue() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let pid = parked_process(&mut scheduler);
+        let task = scheduler
+            .pool
+            .get_task_mut(&pid)
+            .expect("spawned task remains resident");
+        let ok = Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+        task.interp.x_regs[0] = ok.clone();
+        task.interp.x_regs[1] = Term::int(41);
+        task.interp.x_regs[7] = Term::int(99);
+        scheduler
+            .kernel
+            .table
+            .get_mut(&pid)
+            .expect("spawned process remains resident")
+            .inbox
+            .push_message(Term::int(1), MsgToken::Undefined);
+
+        let result = scheduler.hibernate_park(
+            &pid,
+            HibernateContinuation::ResumeCaller { resume_ip: 1 },
+        );
+
+        assert!(matches!(result, RunResult::Yielded(runnable) if runnable == pid));
+        let task = scheduler
+            .pool
+            .get_task_mut(&pid)
+            .expect("reenqueued task remains resident");
+        assert_eq!(task.interp.x_regs[0], ok);
+        assert!(
+            task.interp.x_regs[1..].iter().all(Term::is_nil),
+            "the pending-work branch must retire every X register above live_x"
+        );
+    }
+
+    /// H0 can park from inside a higher-order callback. The callback's unique
+    /// nested value is reachable only through `pending_apply_fun`, so a moving
+    /// hibernate sweep must rewrite that exact slot before reclaiming from-space.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    #[allow(unsafe_code)]
+    fn hibernate0_rewrites_pending_higher_order_roots() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let pid = parked_process(&mut scheduler);
+        let expected = Term::cons(
+            Term::int(41),
+            Term::cons(Term::int(42), Term::cons(Term::int(43), Term::nil())),
+        );
+
+        let nested = {
+            let process = scheduler
+                .kernel
+                .table
+                .get_mut(&pid)
+                .expect("spawned process remains resident");
+            // SAFETY: this test owns the scheduler and its process exclusively;
+            // the guard ends before the scheduler performs the collection.
+            let arena = unsafe { process.heap.install_arena() };
+            let value = Term::cons(
+                Term::int(41),
+                Term::cons(Term::int(42), Term::cons(Term::int(43), Term::nil())),
+            );
+            assert!(value.first_arena_resident().is_some());
+            drop(arena);
+            value
+        };
+        let old_word = nested.clone();
+
+        let task = scheduler
+            .pool
+            .get_task_mut(&pid)
+            .expect("spawned task remains resident");
+        let caller_module = Arc::clone(&task.module);
+        task.interp.x_regs[0] =
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+        task.interp.pending_apply_fun.push(PendingApplyFun {
+            continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: vec![(Term::int(1), nested)],
+                key: Term::int(1),
+                idx: 0,
+            },
+            execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
+            resume_ip: 1,
+        });
+        task.interp.ho_caller_modules.push(caller_module);
+
+        let result = scheduler.hibernate_park(
+            &pid,
+            HibernateContinuation::ResumeCaller { resume_ip: 1 },
+        );
+        assert!(matches!(result, RunResult::Waiting(waiting) if waiting == pid));
+
+        let task = scheduler
+            .pool
+            .get_task_mut(&pid)
+            .expect("hibernating task remains resident");
+        let ApplyFunContinuation::MapsUpdateWith3 { pairs, .. } =
+            &task.interp.pending_apply_fun[0].continuation
+        else {
+            unreachable!("test installed a maps:update_with/3 continuation")
+        };
+        let rewritten = &pairs[0].1;
+        assert!(
+            !rewritten.has_same_tagged_word(&old_word),
+            "hibernate collection must rewrite the continuation's young pointer"
+        );
+        assert_eq!(
+            rewritten, &expected,
+            "rewritten continuation value must preserve its nested structure"
+        );
     }
 }
 
