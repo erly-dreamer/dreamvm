@@ -138,10 +138,10 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
     ];
     assert_eq!(
         registry_lengths,
-        [38, 24, 58, 24, 7, 3, 103, 49, 4, 4, 46, 7, 2],
+        [38, 24, 58, 24, 7, 3, 103, 49, 4, 4, 47, 7, 2],
         "the facade registry walk changed; review order, duplicate precedence, and metadata",
     );
-    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 369);
+    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 370);
 
     // These callbacks are hand-written adapters rather than the generated
     // inventory shim for their MFA: seven persistent-term fallbacks, four
