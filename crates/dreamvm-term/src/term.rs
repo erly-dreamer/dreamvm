@@ -529,9 +529,10 @@ impl SortedMap {
         self.0.iter()
     }
 
-    /// Mutably borrow the underlying sorted pairs for the copying collector's
-    /// boxed-interior trace. The collector evacuates each interior key/value cons
-    /// cell into to-space and rewrites the slot in place.
+    /// Mutably borrow the underlying sorted pairs for a collector-controlled
+    /// boxed-interior trace. The live copying collector evacuates each interior
+    /// key/value cons cell into to-space and rewrites the slot in place. The
+    /// migration bridge uses the same slots to prove future rewrite coverage.
     ///
     /// # Why this does NOT break the sort invariant
     ///
@@ -541,12 +542,12 @@ impl SortedMap {
     /// performed by the collector is therefore
     /// value-preserving -- it cannot reorder keys, and the strictly-ascending
     /// invariant `from_sorted_unchecked` asserts is preserved. The boxed-interior
-    /// trace is the ONLY intended caller; a general public mutable accessor would
-    /// invite a non-value-preserving edit, so this is scoped `pub(crate)`.
+    /// traces are the only intended callers; a general public mutable accessor
+    /// would invite a non-value-preserving edit, so this is scoped `pub(crate)`.
     ///
-    /// Gated to `unsafe-arena` (its only caller is `arena_kernel`, which compiles
-    /// only under that feature) so it is not dead code in the default build.
-    #[cfg(feature = "unsafe-arena")]
+    /// Gated to the mutually exclusive live arena or migration proof features
+    /// so it is not dead code in the default build.
+    #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
     #[inline]
     pub(crate) fn entries_mut(&mut self) -> &mut [(Term, Term)] {
         &mut self.0

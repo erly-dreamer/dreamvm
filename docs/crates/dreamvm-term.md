@@ -432,6 +432,12 @@ contains its audited tagged-pointer kernel.
   AOT object inspection remain available. The
   [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
   records the complete composition matrix and deletion condition.
+  The same feature exposes a doc-hidden zero-sized legacy-family adapter. Its
+  tagged-kernel classifier exhaustively covers every current boxed variant,
+  its one-way marker ledger must shrink when a family migrates, and its trace
+  visits all mutable slots while rejecting shared HAMT interiors. The
+  [family-bridge packet](../perf/experiments/term-heap-family-bridge.md) records
+  the exact obligations and deletion rule.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

@@ -244,7 +244,7 @@ pub struct ProcessHeap {
     /// for the temporary non-owning family-migration build. External manifest
     /// attachments remain a lazy or sparse higher-layer sidecar.
     #[cfg(feature = "term-heap-kernel-migration")]
-    _migration_authority: crate::migration_authority::MigrationHeapAuthority,
+    migration_authority: crate::migration_authority::MigrationHeapAuthority,
 }
 
 #[cfg(feature = "unsafe-arena")]
@@ -315,8 +315,25 @@ impl ProcessHeap {
             #[cfg(feature = "unsafe-arena")]
             regions: Box::new(HeapRegions::new()),
             #[cfg(feature = "term-heap-kernel-migration")]
-            _migration_authority: crate::migration_authority::MigrationHeapAuthority::new(),
+            migration_authority: crate::migration_authority::MigrationHeapAuthority::new(),
         }
+    }
+
+    /// Run with the safe heap's exclusive temporary family-migration authority.
+    ///
+    /// Each invocation creates a fresh invariant brand. Admitted legacy owners
+    /// cannot escape the callback or enter a different heap's scope. The scope
+    /// exposes no migrated-word constructor and keeps every other mutable heap
+    /// operation borrowed out until the callback ends.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_family_migration_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(crate::FamilyMigrationScope<'_, 'scope>) -> R,
+    ) -> R {
+        run(crate::FamilyMigrationScope::new(
+            &mut self.migration_authority,
+        ))
     }
 
     /// Override the maximum minor GC count before a forced major GC.

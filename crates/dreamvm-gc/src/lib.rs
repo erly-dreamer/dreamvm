@@ -95,6 +95,8 @@
 #[cfg(feature = "unsafe-arena")]
 #[allow(unsafe_code)]
 mod collector;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod family_migration;
 mod heap;
 mod hook;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -109,6 +111,12 @@ mod stats;
 // an upward dependency on this crate. Re-export it through the GC surface.
 #[cfg(feature = "unsafe-arena")]
 pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use family_migration::{
+    FamilyMigrationScope, LegacyAdmissionError, LegacyAdmissionFailure, LegacyDetachedTerm,
+    LegacyProcessTerm,
+};
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, heap_sizes_slice,
     next_bin_vheap_size,

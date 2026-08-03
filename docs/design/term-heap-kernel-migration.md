@@ -2,9 +2,10 @@
 
 ## Status and decision
 
-Status: selected migration contract. Production implementation remains gated
-by the representation, root-inventory, and external-lease proofs named in this
-document.
+Status: selected migration contract. Build authority and the one-way legacy
+family bridge are mechanically proved. Production implementation remains
+gated by the representation, root-inventory, external-lease, and safe-backend
+proofs named in this document.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
@@ -527,6 +528,13 @@ The proof is checked by compile-time layout assertions, property tests for
 encode and decode, invalid-word rejection tests, and compile-fail authority
 tests. Failure of the bit budget or provenance proof stops implementation.
 
+The one-way family boundary is now implemented by the feature-gated
+[legacy family bridge](../perf/experiments/term-heap-family-bridge.md). It
+exhaustively matches every current physical family, rejects process HAMTs,
+retains precise future binary, resource, and magic manifest obligations, and
+routes owner and child-slot work through a safe `ProcessHeap` scope. No family
+constructor has crossed yet.
+
 ### V1: interpreter list and tuple kernel
 
 Implement flat cons cells and tuple headers in logical-size heap blocks. Route
@@ -856,22 +864,29 @@ work.
   handwritten lists, including executable lifecycle exclusions.
 - Binary, resource, magic, and literal manifest leases do not yet have one
   consuming exactly-once transfer API.
-- The one-way compile-time family boundary and bidirectional ownership and
-  trace bridge have not yet proved that a collector can never see an
-  untraceable mixed graph.
 - The safe new-word owner backend still has to replace its snapshot control,
   but the temporary build authority now makes it impossible to activate with
   `unsafe-arena`. Its zero-sized `ProcessHeap` witness preserves the current
   safe heap and process layouts and adds no eager manifest.
-- Feature-on VM admission now rejects the shared legacy owning-term ABI
-  required by every dynamic JIT and retained AOT entry. Safe lowering and AOT
-  object inspection remain available. The exact feature matrix and diagnostic
-  checks live in the
-  [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 
 These facts require design and proof, not a benchmark between arbitrary heap
 variants. If any proof fails, report the failed invariant and design the
 smallest alternative that can satisfy it.
+
+### V0 facts now proved
+
+- The one-way compile-time family boundary and bidirectional ownership and
+  trace bridge enforce the transition rule for every current physical family.
+  Process HAMTs fail admission until detached, all ordinary container slots
+  are exposed, and future external leaves retain their exact manifest kinds.
+  Fresh per-callback brands prevent an admitted owner from escaping or entering
+  a different heap's scope. The focused evidence lives in the
+  [legacy family bridge packet](../perf/experiments/term-heap-family-bridge.md).
+- Feature-on VM admission rejects the shared legacy owning-term ABI required by
+  every dynamic JIT and retained AOT entry. Safe lowering and AOT object
+  inspection remain available. The exact feature matrix and diagnostic checks
+  live in the
+  [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 
 ### Facts that block the default flip
 

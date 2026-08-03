@@ -88,6 +88,13 @@ attachment table or eager per-process allocation. Cargo rejects selecting it
 with `unsafe-arena`, and focused 64-bit layout guards retain the existing
 72-byte `ProcessHeap` and 784-byte process hot-record baselines. See the
 [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
+Its doc-hidden callback creates a fresh invariant `FamilyMigrationScope` brand
+while mutably borrowing that witness. Move-only process and detached legacy
+owners cannot escape the callback or enter another heap's scope. Process HAMTs
+are rejected without consumption and only enter through an `OffHeapTerm`;
+ordinary containers expose every rewritable child slot. Future manifest kinds
+are classification evidence only and add no eager table. See the
+[family-bridge packet](../perf/experiments/term-heap-family-bridge.md).
 
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.

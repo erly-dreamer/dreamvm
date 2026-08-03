@@ -126,6 +126,8 @@ pub mod fragment_tournament;
 mod cons_pool;
 mod float_fmt;
 mod identity;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod legacy_family_bridge;
 #[cfg(feature = "legacy-owning-term-abi")]
 mod legacy_owning_term_abi;
 mod magic;
@@ -192,6 +194,12 @@ pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{
     LocalPidIdentityKey, LocalRefIdentityKey, NodeName, Pid, Port, Ref, magic_ref_counter_words,
     next_ref_counter, ref_counter_words, ref_counter_words_with_thread_id,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use legacy_family_bridge::{
+    LegacyExternalManifestKind, LegacyFamilyBridge, LegacyFamilyObligation, LegacyTraceFailure,
+    MigrationTermFamily,
 };
 #[cfg(feature = "legacy-owning-term-abi")]
 #[doc(hidden)]
