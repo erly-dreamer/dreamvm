@@ -1818,6 +1818,15 @@ struct Outcome {
     target_state: Option<PropagatedState>,
 }
 
+type InternalSubsiteAnalysis =
+    Result<(Box<[InstructionSubsiteFacts]>, Vec<UnresolvedOutcomeProof>), AnalysisError>;
+
+struct CompletedStructuralAnalysis {
+    states: Vec<Option<PropagatedState>>,
+    edges_by_source: Vec<Vec<ControlFlowEdge>>,
+    traversal_order: Vec<usize>,
+}
+
 impl DreamModule {
     /// Analyze one function into an owned, outcome-specific semantic CFG.
     ///
@@ -1831,6 +1840,24 @@ impl DreamModule {
     /// any reachable control-flow path violates BEAM frame, handler, register,
     /// target, or join invariants.
     pub fn analyze_function(&self, function: &FunctionIr) -> Result<FunctionFacts, AnalysisError> {
+        self.analyze_function_with_internal_subsite_analyzer(function, internal_subsite_facts)
+    }
+
+    fn analyze_function_with_internal_subsite_analyzer<F>(
+        &self,
+        function: &FunctionIr,
+        mut analyze_internal_subsites: F,
+    ) -> Result<FunctionFacts, AnalysisError>
+    where
+        F: FnMut(
+            &DreamModule,
+            &Range<usize>,
+            usize,
+            &StructuralState,
+            FunctionSourceIdentity,
+            &CompletedStructuralAnalysis,
+        ) -> InternalSubsiteAnalysis,
+    {
         let range = self.function_instruction_range(function).ok_or(
             AnalysisError::MissingFunctionRange {
                 entry: function.entry,
@@ -1891,9 +1918,10 @@ impl DreamModule {
         };
         *entry_state = Some(PropagatedState::Complete(StructuralState::entry()));
         queue.push_back(0usize);
-        let mut unresolved_outcomes = Vec::new();
+        let mut traversal_order = Vec::with_capacity(range.len());
 
         while let Some(local) = queue.pop_front() {
+            traversal_order.push(local);
             let offset = range.start + local;
             let state = states
                 .get(local)
@@ -1904,14 +1932,6 @@ impl DreamModule {
                 PropagatedState::Complete(state) => {
                     instructions[local].reachability =
                         InstructionReachability::Reachable(state.public()?);
-                    let (internal_subsites, unresolved) =
-                        internal_subsite_facts(self, &range, offset, state, source)?;
-                    instructions[local].internal_subsites = internal_subsites;
-                    for proof in unresolved {
-                        if !unresolved_outcomes.contains(&proof) {
-                            unresolved_outcomes.push(proof);
-                        }
-                    }
                     analyze_instruction(self, &range, offset, state, &function_mfa)?
                 }
                 PropagatedState::ProofDependent(proof) => {
@@ -1962,6 +1982,38 @@ impl DreamModule {
             }
         }
 
+        let structural = CompletedStructuralAnalysis {
+            states,
+            edges_by_source,
+            traversal_order,
+        };
+        let mut unresolved_outcomes = Vec::new();
+        for &local in &structural.traversal_order {
+            let state = structural
+                .states
+                .get(local)
+                .and_then(Option::as_ref)
+                .ok_or(AnalysisError::IndexOverflow)?;
+            let PropagatedState::Complete(state) = state else {
+                continue;
+            };
+            let offset = range.start + local;
+            let (internal_subsites, unresolved) =
+                analyze_internal_subsites(self, &range, offset, state, source, &structural)?;
+            instructions[local].internal_subsites = internal_subsites;
+            for proof in unresolved {
+                if !unresolved_outcomes.contains(&proof) {
+                    unresolved_outcomes.push(proof);
+                }
+            }
+        }
+
+        let CompletedStructuralAnalysis {
+            states,
+            edges_by_source,
+            traversal_order: _,
+        } = structural;
+
         let edges = edges_by_source
             .into_iter()
             .flatten()
@@ -2004,7 +2056,8 @@ fn internal_subsite_facts(
     offset: usize,
     _state: &StructuralState,
     _function: FunctionSourceIdentity,
-) -> Result<(Box<[InstructionSubsiteFacts]>, Vec<UnresolvedOutcomeProof>), AnalysisError> {
+    _structural: &CompletedStructuralAnalysis,
+) -> InternalSubsiteAnalysis {
     let instruction_offset = InstructionOffset::new(offset);
 
     match &module.instructions[offset] {
@@ -3480,7 +3533,125 @@ fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarg
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
+
     use super::*;
+
+    #[test]
+    fn internal_subsite_analysis_observes_only_a_completed_structural_cfg() {
+        let module_name = AtomIndex::pack(Atom::from_utf8(b"completed_cfg").unwrap(), 0, 0);
+        let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+        let mut labels = crate::LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        labels.insert(Label(2), 4);
+        labels.insert(Label(3), 7);
+        labels.insert(Label(4), 10);
+        let mut module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 1,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::IsInteger {
+                    fail: Label(2),
+                    src: Operand::Register(Register::X(0)),
+                },
+                Instruction::Jump { label: Label(3) },
+                Instruction::Return,
+                Instruction::Label { n: 2 },
+                Instruction::Move {
+                    src: Operand::Register(Register::X(0)),
+                    dst: Register::X(0),
+                },
+                Instruction::Jump { label: Label(3) },
+                Instruction::Label { n: 3 },
+                Instruction::BsMatch {
+                    fail: Label(4),
+                    ctx: Operand::Register(Register::X(0)),
+                    commands: vec![BsMatchCommand::GetTail {
+                        live: 1,
+                        unit: 1,
+                        dst: Register::X(1),
+                    }],
+                },
+                Instruction::Return,
+                Instruction::Label { n: 4 },
+                Instruction::Return,
+            ],
+            labels,
+        );
+
+        let observed_internal_site = Cell::new(0usize);
+        let facts = module
+            .analyze_function_with_internal_subsite_analyzer(
+                &module.functions[0],
+                |module, range, offset, state, function, structural| {
+                    if offset == 8 {
+                        observed_internal_site.set(observed_internal_site.get() + 1);
+                        assert!(matches!(
+                            structural.states.get(7),
+                            Some(Some(PropagatedState::Complete(_)))
+                        ));
+                        let site_visit = structural
+                            .traversal_order
+                            .iter()
+                            .position(|local| *local == 8)
+                            .expect("internal site was structurally visited");
+                        let late_predecessor_visit = structural
+                            .traversal_order
+                            .iter()
+                            .position(|local| *local == 6)
+                            .expect("late join predecessor was structurally visited");
+                        assert!(site_visit < late_predecessor_visit);
+                        assert!(structural.edges_by_source[6].iter().any(|edge| {
+                            edge.source == InstructionOffset::new(6)
+                                && edge.target == Some(InstructionOffset::new(7))
+                                && matches!(edge.kind, ControlFlowEdgeKind::Jump)
+                        }));
+                    }
+                    internal_subsite_facts(module, range, offset, state, function, structural)
+                },
+            )
+            .expect("compatible join reaches internal-site analysis");
+        assert_eq!(observed_internal_site.get(), 1);
+        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                instruction,
+                command: 0,
+                ..
+            } if *instruction == InstructionOffset::new(8)
+        )));
+
+        module.instructions[5] = Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        };
+        observed_internal_site.set(0);
+        let error = module
+            .analyze_function_with_internal_subsite_analyzer(
+                &module.functions[0],
+                |module, range, offset, state, function, structural| {
+                    if offset == 8 {
+                        observed_internal_site.set(observed_internal_site.get() + 1);
+                    }
+                    internal_subsite_facts(module, range, offset, state, function, structural)
+                },
+            )
+            .expect_err("mutated frame join must fail structurally");
+        assert!(matches!(
+            error,
+            AnalysisError::IncompatibleJoin { target }
+                if target == InstructionOffset::new(7)
+        ));
+        assert_eq!(observed_internal_site.get(), 0);
+    }
 
     #[test]
     fn frame_restore_maps_arbitrary_valid_boundaries() {

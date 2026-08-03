@@ -130,6 +130,12 @@ rescanning for `FuncInfo` or inferring an end from label numbering.
   combined `BsMatch` command list and each conditional allocation within
   `CatchEnd`.
 
+Structural propagation drains the complete function worklist and rejects any
+incompatible join before internal-site analysis begins. The internal phase
+therefore reads one immutable, completed state and edge snapshot. It never
+publishes blockers or actions derived from a partial CFG, while retaining the
+original traversal order for observable unresolved-proof ordering.
+
 `StatepointRoots` is the single source of liveness authority at a statepoint.
 `LiveXPrefix(n)` carries an opcode's exact `X(0)..X(n)` contract,
 `Exact(registers)` carries a potentially sparse register set, and
