@@ -27,8 +27,8 @@ This crate owns:
   code;
 - per-hook hotness, compiled-code, deoptimization, and invalidation state;
 - native yield and unwind records for recursive and process-aware regions;
-- the crate-private static statepoint schema and fail-closed schema verifier
-  shared by future live and object lowering; and
+- the compiler-facing integration seam for the shared static statepoint schema
+  and fail-closed verifier used by future live and object lowering; and
 - admission decisions for the instruction shapes it can execute safely.
 
 It does not own:
@@ -356,8 +356,9 @@ the overlay with source-attributed parity coverage and no independent effect
 or statepoint inference. The interpreter remains an independent semantic
 oracle throughout that migration.
 
-The crate-private `statepoint` module now supplies the first V1 static schema
-and verification precursor. It consumes one exact `CompilerExecutionIr`,
+The backend-neutral `dreamvm-native-statepoint` crate now supplies the first V1
+static schema and verification precursor. It consumes one exact
+`CompilerExecutionIr`,
 which is the lossless compiler projection of `FunctionFacts`, plus sealed
 compiler evidence for facts the IR does not own. The verifier requires exact
 source and subsite identity; sparse semantic and compiler-created dynamic term
@@ -380,8 +381,8 @@ This certificate is deliberately not native admission. It proves no runtime
 allocation, location lifetime, publication ordering, code binding, lowering,
 or machine-code property. General result construction remains impossible.
 There is no builder, setter, `Default`, serialization form, or externally
-mintable evidence. The module is crate-private, so this provisional vocabulary
-is not part of the published API.
+mintable evidence. The JIT retains only a crate-private alias while the
+provisional vocabulary is owned and documented by its shared contract crate.
 
 The first real compiler evidence producer resolves only whole-instruction
 `BackendDataflow` logical roots. It computes canonical X-then-Y live-in sets
@@ -1130,7 +1131,7 @@ Fallback is expected rather than exceptional. Important limits include:
   duplicate-source work directly;
 - machine-code lifetime tied to the hook and its Cranelift module rather than
   immediate reclamation at each logical invalidation;
-- no production producer or consumer for the crate-private static statepoint
+- no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
 - instruction-wide CFG actions do not yet attribute exact action sets to
   internal `bs_match` and `catch_end` statepoint subsites.
@@ -1156,7 +1157,7 @@ ran. The principal tests are:
 - `tests/register_storage_tournament.rs` for source-ordered candidate
   conservation, rewritten roots, X9 and X17 pressure, density accounting, and
   the independent interpreter oracle;
-- crate-private statepoint verifier tests for complete semantic rebinding,
+- shared statepoint verifier tests for complete semantic rebinding,
   sparse non-prefix roots from committed BEAM fixtures, explicit
   `BackendDataflow`, compiler-created term roots, compact action and effect
   inventories, storage bounds, synchronization attribution, policy identity,

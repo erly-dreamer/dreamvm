@@ -1700,6 +1700,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-native-code",
+ "dreamvm-native-statepoint",
  "dreamvm-resources",
  "dreamvm-term",
  "sha2",
@@ -1794,6 +1795,14 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-loader",
  "sha2",
+]
+
+[[package]]
+name = "dreamvm-native-statepoint"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-ir",
+ "thiserror",
 ]
 
 [[package]]

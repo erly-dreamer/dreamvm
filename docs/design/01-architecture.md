@@ -22,7 +22,7 @@ layers above them rather than redefining the lower tiers.
 | 4 | VM terms and `.beam` loading | `dreamvm-term`, `dreamvm-loader` |
 | 5 | Shared runtime vocabulary and data structures | `dreamvm-atom-table`, `dreamvm-error`, `dreamvm-nif`, `dreamvm-messaging`, `dreamvm-fiber`, `dreamvm-mailbox`, `dreamvm-resources`, `dreamvm-etf`, `dreamvm-timer`, `dreamvm-trace`, `dreamvm-native-code` |
 | 6 | Processes, IR, GC, persistent terms, and most BIF implementations | `dreamvm-process`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
-| 7 | Bytecode execution and VM subsystems | `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 7 | Bytecode execution and VM subsystems | `dreamvm-native-statepoint`, `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
 | 8 | Host and protocol adapters, plus BEAM build support | `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-jit-cranelift`, `dreamvm-bif-pg`, `dreamvm-build` |
 | 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
 | 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |

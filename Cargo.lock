@@ -2062,6 +2062,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-native-code",
+ "dreamvm-native-statepoint",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-fixtures",
@@ -2190,6 +2191,20 @@ dependencies = [
  "dreamvm-test-fixtures",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "dreamvm-native-statepoint"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
+ "dreamvm-ir",
+ "dreamvm-loader",
+ "dreamvm-term",
+ "dreamvm-test-fixtures",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]

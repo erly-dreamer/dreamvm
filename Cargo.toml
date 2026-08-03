@@ -13,6 +13,10 @@ members = [
     # Object emission and unsafe invocation remain in backend/runtime crates.
     "crates/dreamvm-native-code",
     "crates/dreamvm-ir",
+    # Shared, safe data contract and verifier for AOT/JIT statepoints. Runtime
+    # publication and borrowed execution capabilities remain in scheduler
+    # owners above it.
+    "crates/dreamvm-native-statepoint",
     # Versioned, deterministic, sans-I/O envelope for pre-lowered runtime
     # modules (layer 7). Runtime selection and admission remain downstream.
     "crates/dreamvm-boot-image",

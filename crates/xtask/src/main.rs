@@ -3156,6 +3156,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // no async, no block_on (the same posture OTP takes reading /proc).
         ("dreamvm-bif-os-mon", 6),
         // Layer 7: interpreter + top-level library facade; v0.2 scheduler; v0.3 ETS + code-server + port.
+        // Backend-neutral native-statepoint schema and verifier. Deps:
+        // dreamvm-ir (L6) only. Cranelift producers sit above it, while the
+        // later scheduler-owned runtime capability consumes its verified data.
+        ("dreamvm-native-statepoint", 7),
         ("dreamvm-interp", 7),
         ("dreamvm", 7),
         ("dreamvm-sched", 7),

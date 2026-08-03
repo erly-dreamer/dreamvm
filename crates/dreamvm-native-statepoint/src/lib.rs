@@ -1,6 +1,6 @@
-//! Static native-statepoint schema and fail-closed schema verification.
+//! Backend-neutral native-statepoint schema and fail-closed verification.
 //!
-//! This module is deliberately disconnected from generated execution. It
+//! This crate is deliberately disconnected from generated execution. It
 //! consumes [`CompilerExecutionIr`] as the semantic authority, joins only
 //! sealed compiler evidence for facts that the IR does not carry, and produces
 //! an opaque [`StatepointSchemaCertificate`] only for a complete static schema.
@@ -16,6 +16,11 @@
 //! allocation, synchronization, and policy authorities land. Hash maps and
 //! sets are lookup aids only; source order and supplied inventory order
 //! determine descriptor and blocker ordering.
+
+// Production evidence constructors deliberately remain absent until their
+// compiler authorities land. The extracted precursor therefore retains data
+// and the bounded audit that are currently exercised only by focused tests.
+#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;

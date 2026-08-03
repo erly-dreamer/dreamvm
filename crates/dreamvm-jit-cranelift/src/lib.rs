@@ -115,11 +115,11 @@ mod frame;
 #[cfg(feature = "register-storage-tournament")]
 mod register_storage_tournament;
 mod shims;
-// This schema-verification precursor deliberately has no production consumer.
-// Keeping it crate-private prevents an unstable vocabulary from becoming part
-// of the published API before the lowering and runtime authorities exist.
-#[allow(dead_code)]
-pub(crate) mod statepoint;
+// Preserve the existing crate-private planning path while the shared schema
+// and verifier live in their backend-neutral crate. No production compiler
+// consumer invokes this alias yet.
+#[allow(dead_code, unused_imports)]
+pub(crate) use dreamvm_native_statepoint as statepoint;
 mod static_catalog;
 
 pub use artifact_material::{

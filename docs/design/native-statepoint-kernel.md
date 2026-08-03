@@ -6,9 +6,9 @@ Status: selected architecture for RA-6. Production generated execution remains
 disabled under the term and heap kernel migration until the admission and
 validation gates in this document pass.
 
-Implementation status: `dreamvm-jit-cranelift` now contains a crate-private V1
-static schema and fail-closed schema verifier precursor shared by the future
-live and object paths. Its transient certificate borrows the complete
+Implementation status: `dreamvm-native-statepoint` now contains a shared V1
+static schema and fail-closed schema verifier precursor for the future live
+and object paths. Its transient certificate borrows the complete
 `CompilerExecutionIr`, uses compact ordinals to retain exact action and effect
 meaning, and requires complete semantic equality on rebinding. It is not a
 runtime admission certificate. Production result construction is
