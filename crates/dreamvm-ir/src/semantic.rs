@@ -1,7 +1,10 @@
 //! Owned per-function semantic facts for compiler consumers.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
+use std::mem::size_of;
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use dreamvm_term::ReprView;
@@ -1072,6 +1075,9 @@ pub enum AnalysisError {
     /// A numeric offset or subsite cannot be represented by the public facts.
     #[error("semantic fact index exceeds its supported range")]
     IndexOverflow,
+    /// Collector-safety analysis would exceed its bounded workspace.
+    #[error("collector-safety analysis exceeds its bounded workspace")]
+    CollectorSafetyResourceLimit,
 }
 
 fn whole_instruction_effect(kind: SemanticEffectKind) -> SemanticEffect {
@@ -1827,6 +1833,800 @@ struct CompletedStructuralAnalysis {
     traversal_order: Vec<usize>,
 }
 
+const COLLECTOR_SAFETY_WORDS: usize = 16;
+const COLLECTOR_SAFETY_X_LIMIT: u16 = 1023;
+const COLLECTOR_SAFETY_Y_LIMIT: u16 = 1024;
+const COLLECTOR_SAFETY_MAX_WORK: usize = 100_000_000;
+const COLLECTOR_SAFETY_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// One exact match-context fact that may cross a collector statepoint.
+///
+/// The current slice does not yet establish a concrete context type from a
+/// BEAM validator proof. Retaining the fact in the common transfer state keeps
+/// that later authority in one forward analysis rather than adding a parallel
+/// type pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MatchContextFact {
+    register: Register,
+    tail_unit: NonZeroU32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExceptionMarker {
+    Never,
+    Always,
+    Maybe,
+}
+
+/// Facts known at a reachable instruction before it runs.
+///
+/// A set bit denotes a collector-safe word, either an initialized term or a
+/// known invalid sentinel. X(1023) is deliberately absent: OTP reserves it as
+/// loader scratch, while this state tracks only semantic X(0)..X(1022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CollectorSafetyKnown {
+    x_safe: [u64; COLLECTOR_SAFETY_WORDS],
+    y_safe: [u64; COLLECTOR_SAFETY_WORDS],
+    exceptional_y_safe: [u64; COLLECTOR_SAFETY_WORDS],
+    exception_marker: ExceptionMarker,
+    match_context: Option<MatchContextFact>,
+}
+
+impl CollectorSafetyKnown {
+    fn entry(arity: u32) -> Self {
+        let mut state = Self {
+            x_safe: [0; COLLECTOR_SAFETY_WORDS],
+            y_safe: [0; COLLECTOR_SAFETY_WORDS],
+            exceptional_y_safe: [0; COLLECTOR_SAFETY_WORDS],
+            exception_marker: ExceptionMarker::Never,
+            match_context: None,
+        };
+        for x in 0..arity.min(u32::from(COLLECTOR_SAFETY_X_LIMIT)) {
+            state.set_x_safe(u16::try_from(x).expect("bounded X register"), true);
+        }
+        state
+    }
+
+    fn register_safe(&self, register: Register) -> Option<bool> {
+        match register {
+            Register::X(index) if index < COLLECTOR_SAFETY_X_LIMIT => {
+                Some(bit(&self.x_safe, usize::from(index)))
+            }
+            Register::Y(index) if index < COLLECTOR_SAFETY_Y_LIMIT => {
+                Some(bit(&self.y_safe, usize::from(index)))
+            }
+            Register::Y(_) => None,
+            Register::X(_) => None,
+        }
+    }
+
+    fn set_register_safe(&mut self, register: Register, safe: bool) -> bool {
+        match register {
+            Register::X(index) if index < COLLECTOR_SAFETY_X_LIMIT => {
+                set_bit(&mut self.x_safe, usize::from(index), safe);
+                true
+            }
+            Register::Y(index) if index < COLLECTOR_SAFETY_Y_LIMIT => {
+                set_bit(&mut self.y_safe, usize::from(index), safe);
+                true
+            }
+            Register::Y(_) => false,
+            Register::X(_) => false,
+        }
+    }
+
+    fn set_x_safe(&mut self, index: u16, safe: bool) {
+        debug_assert!(index < COLLECTOR_SAFETY_X_LIMIT);
+        set_bit(&mut self.x_safe, usize::from(index), safe);
+    }
+
+    fn all_exceptional_y_safe(&self, slots: u16) -> bool {
+        !matches!(self.exception_marker, ExceptionMarker::Never)
+            && (0..slots).all(|index| bit(&self.exceptional_y_safe, usize::from(index)))
+    }
+
+    fn clear_x_from(&mut self, first: u32) {
+        let first = usize::try_from(first).unwrap_or(usize::MAX);
+        for index in first..usize::from(COLLECTOR_SAFETY_X_LIMIT) {
+            set_bit(&mut self.x_safe, index, false);
+        }
+        if self.match_context.is_some_and(
+            |context| matches!(context.register, Register::X(index) if usize::from(index) >= first),
+        ) {
+            self.match_context = None;
+        }
+        if first == 0 {
+            self.exception_marker = ExceptionMarker::Never;
+            self.exceptional_y_safe = [0; COLLECTOR_SAFETY_WORDS];
+        }
+    }
+
+    fn apply_frame_transfer(&mut self, frame: &FrameTransfer) -> bool {
+        match frame {
+            FrameTransfer::Preserve => true,
+            FrameTransfer::Open { slots } | FrameTransfer::Close { slots } => {
+                if *slots > COLLECTOR_SAFETY_Y_LIMIT {
+                    return false;
+                }
+                self.y_safe = [0; COLLECTOR_SAFETY_WORDS];
+                self.exceptional_y_safe = [0; COLLECTOR_SAFETY_WORDS];
+                if matches!(
+                    self.match_context,
+                    Some(MatchContextFact {
+                        register: Register::Y(_),
+                        ..
+                    })
+                ) {
+                    self.match_context = None;
+                }
+                true
+            }
+            FrameTransfer::Trim { words, remaining } => {
+                if words
+                    .checked_add(*remaining)
+                    .is_none_or(|slots| slots > COLLECTOR_SAFETY_Y_LIMIT)
+                {
+                    return false;
+                }
+                self.y_safe = shift_bits_down(self.y_safe, *words);
+                self.exceptional_y_safe = shift_bits_down(self.exceptional_y_safe, *words);
+                if let Some(context) = self.match_context {
+                    self.match_context = match context.register {
+                        Register::Y(index) if index >= *words => Some(MatchContextFact {
+                            register: Register::Y(index - *words),
+                            tail_unit: context.tail_unit,
+                        }),
+                        Register::Y(_) => None,
+                        Register::X(_) => Some(context),
+                    };
+                }
+                true
+            }
+            FrameTransfer::Restore(restore) => {
+                if restore.source_slots() > COLLECTOR_SAFETY_Y_LIMIT
+                    || restore.restored_slots() > COLLECTOR_SAFETY_Y_LIMIT
+                {
+                    return false;
+                }
+                self.y_safe = shift_bits_up(self.y_safe, restore.trimmed_slots());
+                self.exceptional_y_safe =
+                    shift_bits_up(self.exceptional_y_safe, restore.trimmed_slots());
+                if let Some(context) = self.match_context {
+                    self.match_context = match context.register {
+                        Register::Y(index) => index
+                            .checked_add(restore.trimmed_slots())
+                            .filter(|index| *index < COLLECTOR_SAFETY_Y_LIMIT)
+                            .map(|index| MatchContextFact {
+                                register: Register::Y(index),
+                                tail_unit: context.tail_unit,
+                            }),
+                        Register::X(_) => Some(context),
+                    };
+                }
+                true
+            }
+            FrameTransfer::ProofDependent { .. } => false,
+        }
+    }
+
+    fn merge(self, incoming: Self) -> Self {
+        let (exception_marker, exceptional_y_safe) = merge_exception_state(self, incoming);
+        Self {
+            x_safe: and_bits(self.x_safe, incoming.x_safe),
+            y_safe: and_bits(self.y_safe, incoming.y_safe),
+            exceptional_y_safe,
+            exception_marker,
+            match_context: (self.match_context == incoming.match_context)
+                .then_some(self.match_context)
+                .flatten(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// The deliberately inline state gives the per-function workspace one explicit
+// bounded allocation. Boxing would turn each dataflow update into a fallible
+// allocation and make the peak-memory contract dependent on allocator shape.
+#[allow(clippy::large_enum_variant)]
+enum RawCollectorSafetyState {
+    Unreachable,
+    ProofUnavailable,
+    Known(CollectorSafetyKnown),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectorSafetyState {
+    Unreachable,
+    ProofUnavailable,
+    Known(u32),
+}
+
+struct CollectorSafetyAnalysis {
+    states: Vec<CollectorSafetyState>,
+    known: Vec<CollectorSafetyKnown>,
+}
+
+/// Tracks actual retained capacities across every simultaneously-live buffer.
+///
+/// Allocator rounding occurs inside `try_reserve_exact`, so the caller first
+/// rejects an impossible requested capacity and then records the actual
+/// retained capacity immediately after that fallible allocation. The 256 MiB
+/// limit therefore bounds analysis admission and retained workspace, not an
+/// allocator's transient internal over-allocation while servicing a request.
+#[derive(Debug, Clone, Copy)]
+struct CollectorSafetyWorkspace {
+    limit: usize,
+    retained: usize,
+    peak: usize,
+}
+
+impl CollectorSafetyWorkspace {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            retained: 0,
+            peak: 0,
+        }
+    }
+
+    fn replace(&mut self, previous: usize, next: usize) -> Result<(), AnalysisError> {
+        let retained = self
+            .retained
+            .checked_sub(previous)
+            .and_then(|retained| retained.checked_add(next))
+            .ok_or(AnalysisError::CollectorSafetyResourceLimit)?;
+        if retained > self.limit {
+            return Err(AnalysisError::CollectorSafetyResourceLimit);
+        }
+        self.retained = retained;
+        self.peak = self.peak.max(retained);
+        Ok(())
+    }
+
+    fn preflight_replace(&self, previous: usize, next: usize) -> Result<(), AnalysisError> {
+        self.retained
+            .checked_sub(previous)
+            .and_then(|retained| retained.checked_add(next))
+            .filter(|retained| *retained <= self.limit)
+            .map(|_| ())
+            .ok_or(AnalysisError::CollectorSafetyResourceLimit)
+    }
+}
+
+fn collector_safety_capacity_bytes<T>(capacity: usize) -> Result<usize, AnalysisError> {
+    capacity
+        .checked_mul(size_of::<T>())
+        .ok_or(AnalysisError::CollectorSafetyResourceLimit)
+}
+
+fn reserve_collector_safety_vec<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    workspace: &mut CollectorSafetyWorkspace,
+) -> Result<(), AnalysisError> {
+    let previous = collector_safety_capacity_bytes::<T>(values.capacity())?;
+    let required = values
+        .len()
+        .checked_add(additional)
+        .ok_or(AnalysisError::CollectorSafetyResourceLimit)?;
+    workspace.preflight_replace(previous, collector_safety_capacity_bytes::<T>(required)?)?;
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| AnalysisError::CollectorSafetyResourceLimit)?;
+    workspace.replace(
+        previous,
+        collector_safety_capacity_bytes::<T>(values.capacity())?,
+    )
+}
+
+fn reserve_collector_safety_deque<T>(
+    values: &mut VecDeque<T>,
+    additional: usize,
+    workspace: &mut CollectorSafetyWorkspace,
+) -> Result<(), AnalysisError> {
+    let previous = collector_safety_capacity_bytes::<T>(values.capacity())?;
+    let required = values
+        .len()
+        .checked_add(additional)
+        .ok_or(AnalysisError::CollectorSafetyResourceLimit)?;
+    workspace.preflight_replace(previous, collector_safety_capacity_bytes::<T>(required)?)?;
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| AnalysisError::CollectorSafetyResourceLimit)?;
+    workspace.replace(
+        previous,
+        collector_safety_capacity_bytes::<T>(values.capacity())?,
+    )
+}
+
+impl CollectorSafetyAnalysis {
+    fn state_at(&self, local: usize) -> CollectorSafetyState {
+        self.states
+            .get(local)
+            .copied()
+            .unwrap_or(CollectorSafetyState::Unreachable)
+    }
+
+    fn known_at(&self, local: usize) -> Option<&CollectorSafetyKnown> {
+        let CollectorSafetyState::Known(index) = self.state_at(local) else {
+            return None;
+        };
+        self.known.get(usize::try_from(index).ok()?)
+    }
+}
+
+fn bit(words: &[u64; COLLECTOR_SAFETY_WORDS], index: usize) -> bool {
+    words
+        .get(index / u64::BITS as usize)
+        .is_some_and(|word| word & (1_u64 << (index % u64::BITS as usize)) != 0)
+}
+
+fn set_bit(words: &mut [u64; COLLECTOR_SAFETY_WORDS], index: usize, set: bool) {
+    let Some(word) = words.get_mut(index / u64::BITS as usize) else {
+        return;
+    };
+    let mask = 1_u64 << (index % u64::BITS as usize);
+    if set {
+        *word |= mask;
+    } else {
+        *word &= !mask;
+    }
+}
+
+fn and_bits(
+    left: [u64; COLLECTOR_SAFETY_WORDS],
+    right: [u64; COLLECTOR_SAFETY_WORDS],
+) -> [u64; COLLECTOR_SAFETY_WORDS] {
+    std::array::from_fn(|index| left[index] & right[index])
+}
+
+fn shift_bits_down(
+    words: [u64; COLLECTOR_SAFETY_WORDS],
+    amount: u16,
+) -> [u64; COLLECTOR_SAFETY_WORDS] {
+    let amount = usize::from(amount);
+    std::array::from_fn(|target| {
+        let source_bit = target * u64::BITS as usize + amount;
+        let source_word = source_bit / u64::BITS as usize;
+        let shift = source_bit % u64::BITS as usize;
+        let lower = words.get(source_word).copied().unwrap_or(0) >> shift;
+        if shift == 0 {
+            lower
+        } else {
+            lower
+                | (words.get(source_word + 1).copied().unwrap_or(0) << (u64::BITS as usize - shift))
+        }
+    })
+}
+
+fn shift_bits_up(
+    words: [u64; COLLECTOR_SAFETY_WORDS],
+    amount: u16,
+) -> [u64; COLLECTOR_SAFETY_WORDS] {
+    let amount = usize::from(amount);
+    std::array::from_fn(|target| {
+        let source_bit = target * u64::BITS as usize;
+        let source_word = source_bit / u64::BITS as usize;
+        let shift = amount % u64::BITS as usize;
+        let whole_words = amount / u64::BITS as usize;
+        let source = source_word.checked_sub(whole_words);
+        let lower = source
+            .and_then(|index| words.get(index))
+            .copied()
+            .unwrap_or(0)
+            << shift;
+        if shift == 0 {
+            lower
+        } else {
+            lower
+                | (source
+                    .and_then(|index| index.checked_sub(1))
+                    .and_then(|index| words.get(index))
+                    .copied()
+                    .unwrap_or(0)
+                    >> (u64::BITS as usize - shift))
+        }
+    })
+}
+
+fn merge_exception_state(
+    left: CollectorSafetyKnown,
+    right: CollectorSafetyKnown,
+) -> (ExceptionMarker, [u64; COLLECTOR_SAFETY_WORDS]) {
+    let left_has_exception = !matches!(left.exception_marker, ExceptionMarker::Never);
+    let right_has_exception = !matches!(right.exception_marker, ExceptionMarker::Never);
+    let has_normal = !matches!(left.exception_marker, ExceptionMarker::Always)
+        || !matches!(right.exception_marker, ExceptionMarker::Always);
+    let marker = match (left_has_exception || right_has_exception, has_normal) {
+        (false, _) => ExceptionMarker::Never,
+        (true, false) => ExceptionMarker::Always,
+        (true, true) => ExceptionMarker::Maybe,
+    };
+    let exceptional_y_safe = match (left_has_exception, right_has_exception) {
+        (true, true) => and_bits(left.exceptional_y_safe, right.exceptional_y_safe),
+        (true, false) => left.exceptional_y_safe,
+        (false, true) => right.exceptional_y_safe,
+        (false, false) => [0; COLLECTOR_SAFETY_WORDS],
+    };
+    (marker, exceptional_y_safe)
+}
+
+fn collector_safety_cmp(left: &CollectorSafetyKnown, right: &CollectorSafetyKnown) -> Ordering {
+    left.x_safe
+        .cmp(&right.x_safe)
+        .then_with(|| left.y_safe.cmp(&right.y_safe))
+        .then_with(|| left.exceptional_y_safe.cmp(&right.exceptional_y_safe))
+        .then_with(|| {
+            exception_marker_key(left.exception_marker)
+                .cmp(&exception_marker_key(right.exception_marker))
+        })
+        .then_with(|| {
+            match_context_key(left.match_context).cmp(&match_context_key(right.match_context))
+        })
+}
+
+const fn exception_marker_key(marker: ExceptionMarker) -> u8 {
+    match marker {
+        ExceptionMarker::Never => 0,
+        ExceptionMarker::Always => 1,
+        ExceptionMarker::Maybe => 2,
+    }
+}
+
+fn match_context_key(context: Option<MatchContextFact>) -> (u8, u16, u32) {
+    match context {
+        None => (0, 0, 0),
+        Some(MatchContextFact {
+            register: Register::X(index),
+            tail_unit,
+        }) => (1, index, tail_unit.get()),
+        Some(MatchContextFact {
+            register: Register::Y(index),
+            tail_unit,
+        }) => (2, index, tail_unit.get()),
+    }
+}
+
+fn analyze_collector_safety(
+    module: &DreamModule,
+    range: &Range<usize>,
+    function: &FunctionIr,
+    structural: &CompletedStructuralAnalysis,
+) -> Result<CollectorSafetyAnalysis, AnalysisError> {
+    let length = range.len();
+    let mut workspace = CollectorSafetyWorkspace::new(COLLECTOR_SAFETY_MAX_BYTES);
+
+    let mut states = Vec::new();
+    reserve_collector_safety_vec(&mut states, length, &mut workspace)?;
+    states.resize(length, RawCollectorSafetyState::Unreachable);
+    let mut queued = Vec::new();
+    reserve_collector_safety_vec(&mut queued, length, &mut workspace)?;
+    queued.resize(length, false);
+    let mut queue = VecDeque::new();
+    reserve_collector_safety_deque(&mut queue, length, &mut workspace)?;
+    let Some(entry) = states.first_mut() else {
+        return Err(AnalysisError::MissingFunctionRange {
+            entry: function.entry,
+        });
+    };
+    *entry = collector_safety_entry_state(function.arity);
+    queue.push_back(0);
+    queued[0] = true;
+
+    let mut work = 0_usize;
+    while let Some(local) = queue.pop_front() {
+        queued[local] = false;
+        let state = states[local];
+        if matches!(state, RawCollectorSafetyState::Unreachable) {
+            continue;
+        }
+        let offset = range.start + local;
+        for edge in structural
+            .edges_by_source
+            .get(local)
+            .ok_or(AnalysisError::IndexOverflow)?
+        {
+            consume_collector_safety_work(&mut work, COLLECTOR_SAFETY_MAX_WORK)?;
+            let Some(target) = edge.target else {
+                continue;
+            };
+            let target_local = target
+                .index()
+                .checked_sub(range.start)
+                .filter(|target| *target < length)
+                .ok_or(AnalysisError::IndexOverflow)?;
+            let incoming = match state {
+                RawCollectorSafetyState::Known(state) => {
+                    transfer_collector_safety(&module.instructions[offset], state, edge)
+                }
+                RawCollectorSafetyState::ProofUnavailable => {
+                    RawCollectorSafetyState::ProofUnavailable
+                }
+                RawCollectorSafetyState::Unreachable => {
+                    unreachable!("unreachable states do not queue")
+                }
+            };
+            let merged = merge_collector_safety_state(states[target_local], incoming);
+            if merged == states[target_local] {
+                continue;
+            }
+            states[target_local] = merged;
+            if !queued[target_local] {
+                queue.push_back(target_local);
+                queued[target_local] = true;
+            }
+        }
+    }
+
+    // Final state values are interned only after the fixed point. This keeps
+    // the transfer loop simple while ensuring every consumer sees canonical
+    // proof values rather than one copy per instruction.
+    let mut known_locals = Vec::new();
+    reserve_collector_safety_vec(&mut known_locals, length, &mut workspace)?;
+    for (local, state) in states.iter().enumerate() {
+        if matches!(state, RawCollectorSafetyState::Known(_)) {
+            known_locals.push(local);
+        }
+    }
+    known_locals.sort_unstable_by(|left, right| {
+        let (RawCollectorSafetyState::Known(left), RawCollectorSafetyState::Known(right)) =
+            (states[*left], states[*right])
+        else {
+            unreachable!("known locals retain only known collector states");
+        };
+        collector_safety_cmp(&left, &right)
+    });
+    let mut known = Vec::new();
+    reserve_collector_safety_vec(&mut known, known_locals.len(), &mut workspace)?;
+    for &local in &known_locals {
+        let RawCollectorSafetyState::Known(value) = states[local] else {
+            unreachable!("known local state changed after the fixed point");
+        };
+        if known.last().copied() != Some(value) {
+            known.push(value);
+        }
+    }
+    let mut canonical = Vec::new();
+    reserve_collector_safety_vec(&mut canonical, length, &mut workspace)?;
+    for state in states.iter().copied() {
+        let state = match state {
+            RawCollectorSafetyState::Unreachable => CollectorSafetyState::Unreachable,
+            RawCollectorSafetyState::ProofUnavailable => CollectorSafetyState::ProofUnavailable,
+            RawCollectorSafetyState::Known(value) => {
+                let index = known
+                    .binary_search_by(|candidate| collector_safety_cmp(candidate, &value))
+                    .map_err(|_| AnalysisError::IndexOverflow)?;
+                CollectorSafetyState::Known(
+                    u32::try_from(index)
+                        .map_err(|_| AnalysisError::CollectorSafetyResourceLimit)?,
+                )
+            }
+        };
+        canonical.push(state);
+    }
+
+    let queue_bytes = collector_safety_capacity_bytes::<usize>(queue.capacity())?;
+    workspace.replace(queue_bytes, 0)?;
+    drop(queue);
+    let queued_bytes = collector_safety_capacity_bytes::<bool>(queued.capacity())?;
+    workspace.replace(queued_bytes, 0)?;
+    drop(queued);
+    let known_locals_bytes = collector_safety_capacity_bytes::<usize>(known_locals.capacity())?;
+    workspace.replace(known_locals_bytes, 0)?;
+    drop(known_locals);
+    let states_bytes =
+        collector_safety_capacity_bytes::<RawCollectorSafetyState>(states.capacity())?;
+    workspace.replace(states_bytes, 0)?;
+    drop(states);
+
+    Ok(CollectorSafetyAnalysis {
+        states: canonical,
+        known,
+    })
+}
+
+fn collector_safety_entry_state(arity: u32) -> RawCollectorSafetyState {
+    if arity > u32::from(COLLECTOR_SAFETY_X_LIMIT) {
+        RawCollectorSafetyState::ProofUnavailable
+    } else {
+        RawCollectorSafetyState::Known(CollectorSafetyKnown::entry(arity))
+    }
+}
+
+fn consume_collector_safety_work(work: &mut usize, limit: usize) -> Result<(), AnalysisError> {
+    *work = work
+        .checked_add(1)
+        .filter(|work| *work <= limit)
+        .ok_or(AnalysisError::CollectorSafetyResourceLimit)?;
+    Ok(())
+}
+
+fn merge_collector_safety_state(
+    existing: RawCollectorSafetyState,
+    incoming: RawCollectorSafetyState,
+) -> RawCollectorSafetyState {
+    match (existing, incoming) {
+        (RawCollectorSafetyState::Unreachable, incoming) => incoming,
+        (existing, RawCollectorSafetyState::Unreachable) => existing,
+        (RawCollectorSafetyState::ProofUnavailable, _)
+        | (_, RawCollectorSafetyState::ProofUnavailable) => {
+            RawCollectorSafetyState::ProofUnavailable
+        }
+        (RawCollectorSafetyState::Known(existing), RawCollectorSafetyState::Known(incoming)) => {
+            RawCollectorSafetyState::Known(existing.merge(incoming))
+        }
+    }
+}
+
+fn transfer_collector_safety(
+    instruction: &Instruction,
+    state: CollectorSafetyKnown,
+    edge: &ControlFlowEdge,
+) -> RawCollectorSafetyState {
+    if instruction_uses_out_of_range_register(instruction) {
+        return RawCollectorSafetyState::ProofUnavailable;
+    }
+    let mut next = state;
+    if let XRegisterClobber::From(first) = edge.transfer.x_clobber {
+        next.clear_x_from(first);
+    }
+    if !next.apply_frame_transfer(&edge.transfer.frame) {
+        return RawCollectorSafetyState::ProofUnavailable;
+    }
+
+    match instruction {
+        Instruction::Allocate { .. } | Instruction::AllocateHeap { .. } => {}
+        Instruction::InitYregs { regs } => {
+            for register in regs {
+                set_collector_register_safe(&mut next, Register::Y(*register), true);
+                overwrite_match_context(&mut next, Register::Y(*register));
+            }
+        }
+        Instruction::Move { src, dst } => {
+            let safe = operand_collector_safe(state, src);
+            let Some(safe) = safe else {
+                return RawCollectorSafetyState::ProofUnavailable;
+            };
+            if !set_collector_register_safe(&mut next, *dst, safe) {
+                return RawCollectorSafetyState::ProofUnavailable;
+            }
+            move_match_context(&mut next, state, src, *dst);
+            if matches!(dst, Register::X(0)) && !matches!(src, Operand::Register(Register::X(0))) {
+                clear_exception_marker(&mut next);
+            }
+        }
+        Instruction::Swap { a, b } => {
+            let (Some(a_safe), Some(b_safe)) = (state.register_safe(*a), state.register_safe(*b))
+            else {
+                return RawCollectorSafetyState::ProofUnavailable;
+            };
+            if !set_collector_register_safe(&mut next, *a, b_safe)
+                || !set_collector_register_safe(&mut next, *b, a_safe)
+            {
+                return RawCollectorSafetyState::ProofUnavailable;
+            }
+            swap_match_context(&mut next, state, *a, *b);
+            if matches!(a, Register::X(0)) || matches!(b, Register::X(0)) {
+                clear_exception_marker(&mut next);
+            }
+        }
+        _ => {
+            for register in &edge.transfer.term_definitions {
+                if !set_collector_register_safe(&mut next, *register, true) {
+                    return RawCollectorSafetyState::ProofUnavailable;
+                }
+                overwrite_match_context(&mut next, *register);
+                if matches!(register, Register::X(0)) {
+                    clear_exception_marker(&mut next);
+                }
+            }
+        }
+    }
+
+    if matches!(edge.kind, ControlFlowEdgeKind::ExceptionToHandler { .. }) {
+        next.set_x_safe(0, true);
+        for index in 1..=3 {
+            next.set_x_safe(index, true);
+        }
+        next.exception_marker = ExceptionMarker::Always;
+        next.exceptional_y_safe = next.y_safe;
+        next.match_context = None;
+    }
+    RawCollectorSafetyState::Known(next)
+}
+
+fn instruction_uses_out_of_range_register(instruction: &Instruction) -> bool {
+    let mut unsupported = false;
+    instruction.visit_term_register_uses(&mut |register| {
+        unsupported |= !collector_safety_register_is_semantic(register);
+    });
+    instruction.visit_term_register_defs(&mut |register| {
+        unsupported |= !collector_safety_register_is_semantic(register);
+    });
+    unsupported
+}
+
+const fn collector_safety_register_is_semantic(register: Register) -> bool {
+    match register {
+        Register::X(index) => index < COLLECTOR_SAFETY_X_LIMIT,
+        Register::Y(index) => index < COLLECTOR_SAFETY_Y_LIMIT,
+    }
+}
+
+fn operand_collector_safe(state: CollectorSafetyKnown, operand: &Operand) -> Option<bool> {
+    match operand {
+        Operand::Literal(_) => Some(true),
+        Operand::Register(register) => state.register_safe(*register),
+    }
+}
+
+fn set_collector_register_safe(
+    state: &mut CollectorSafetyKnown,
+    register: Register,
+    safe: bool,
+) -> bool {
+    if !state.set_register_safe(register, safe) {
+        return false;
+    }
+    if let Register::Y(index) = register {
+        set_bit(&mut state.exceptional_y_safe, usize::from(index), safe);
+    }
+    true
+}
+
+fn clear_exception_marker(state: &mut CollectorSafetyKnown) {
+    state.exception_marker = ExceptionMarker::Never;
+    state.exceptional_y_safe = [0; COLLECTOR_SAFETY_WORDS];
+}
+
+fn overwrite_match_context(state: &mut CollectorSafetyKnown, register: Register) {
+    if state
+        .match_context
+        .is_some_and(|context| context.register == register)
+    {
+        state.match_context = None;
+    }
+}
+
+fn move_match_context(
+    target: &mut CollectorSafetyKnown,
+    source: CollectorSafetyKnown,
+    operand: &Operand,
+    destination: Register,
+) {
+    overwrite_match_context(target, destination);
+    if matches!(operand, Operand::Register(register) if source.match_context.is_some_and(|context| context.register == *register))
+    {
+        let context = source.match_context.expect("matched context exists");
+        target.match_context = Some(MatchContextFact {
+            register: destination,
+            tail_unit: context.tail_unit,
+        });
+    }
+}
+
+fn swap_match_context(
+    target: &mut CollectorSafetyKnown,
+    source: CollectorSafetyKnown,
+    left: Register,
+    right: Register,
+) {
+    let Some(context) = source.match_context else {
+        return;
+    };
+    target.match_context = match context.register {
+        register if register == left => Some(MatchContextFact {
+            register: right,
+            tail_unit: context.tail_unit,
+        }),
+        register if register == right => Some(MatchContextFact {
+            register: left,
+            tail_unit: context.tail_unit,
+        }),
+        _ => Some(context),
+    };
+}
+
 impl DreamModule {
     /// Analyze one function into an owned, outcome-specific semantic CFG.
     ///
@@ -1856,6 +2656,7 @@ impl DreamModule {
             &StructuralState,
             FunctionSourceIdentity,
             &CompletedStructuralAnalysis,
+            Option<&CollectorSafetyAnalysis>,
         ) -> InternalSubsiteAnalysis,
     {
         let range = self.function_instruction_range(function).ok_or(
@@ -1987,6 +2788,9 @@ impl DreamModule {
             edges_by_source,
             traversal_order,
         };
+        let collector_safety = collector_safety_is_needed(self, &range, &structural)
+            .then(|| analyze_collector_safety(self, &range, function, &structural))
+            .transpose()?;
         let mut unresolved_outcomes = Vec::new();
         for &local in &structural.traversal_order {
             let state = structural
@@ -1998,8 +2802,15 @@ impl DreamModule {
                 continue;
             };
             let offset = range.start + local;
-            let (internal_subsites, unresolved) =
-                analyze_internal_subsites(self, &range, offset, state, source, &structural)?;
+            let (internal_subsites, unresolved) = analyze_internal_subsites(
+                self,
+                &range,
+                offset,
+                state,
+                source,
+                &structural,
+                collector_safety.as_ref(),
+            )?;
             instructions[local].internal_subsites = internal_subsites;
             for proof in unresolved {
                 if !unresolved_outcomes.contains(&proof) {
@@ -2050,13 +2861,27 @@ impl DreamModule {
     }
 }
 
+fn collector_safety_is_needed(
+    module: &DreamModule,
+    range: &Range<usize>,
+    structural: &CompletedStructuralAnalysis,
+) -> bool {
+    structural.traversal_order.iter().any(|local| {
+        matches!(
+            module.instructions[range.start + local],
+            Instruction::CatchEnd { .. }
+        )
+    })
+}
+
 fn internal_subsite_facts(
     module: &DreamModule,
-    _range: &Range<usize>,
+    range: &Range<usize>,
     offset: usize,
-    _state: &StructuralState,
-    _function: FunctionSourceIdentity,
-    _structural: &CompletedStructuralAnalysis,
+    state: &StructuralState,
+    function: FunctionSourceIdentity,
+    structural: &CompletedStructuralAnalysis,
+    collector_safety: Option<&CollectorSafetyAnalysis>,
 ) -> InternalSubsiteAnalysis {
     let instruction_offset = InstructionOffset::new(offset);
 
@@ -2217,22 +3042,91 @@ fn internal_subsite_facts(
             Ok((Box::new([]), unresolved))
         }
         Instruction::CatchEnd { .. } => {
-            let unresolved = [
-                InstructionSubsite::CatchEndStacktrace,
-                InstructionSubsite::CatchEndExitTuple,
-            ]
-            .into_iter()
-            .map(
-                |subsite| UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
-                    instruction: instruction_offset,
-                    subsite,
-                    gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
-                },
-            )
-            .collect();
-            Ok((Box::new([]), unresolved))
+            let local = offset
+                .checked_sub(range.start)
+                .ok_or(AnalysisError::IndexOverflow)?;
+            let slots = require_open_frame(state.frame, instruction_offset)?.slots;
+            let Some(safety) = collector_safety.and_then(|analysis| analysis.known_at(local))
+            else {
+                return unavailable_catch_end_sites(instruction_offset);
+            };
+            if matches!(safety.exception_marker, ExceptionMarker::Never) {
+                return Ok((Box::new([]), Vec::new()));
+            }
+            if !safety.all_exceptional_y_safe(slots) {
+                return unavailable_catch_end_sites(instruction_offset);
+            }
+            let edge = structural
+                .edges_by_source
+                .get(local)
+                .and_then(|edges| {
+                    edges
+                        .iter()
+                        .find(|edge| matches!(edge.kind, ControlFlowEdgeKind::FallThrough))
+                })
+                .ok_or(AnalysisError::IndexOverflow)?;
+            let source = InstructionSource {
+                function,
+                offset: instruction_offset,
+            };
+            let subsite_facts = [
+                catch_end_subsite(
+                    source,
+                    InstructionSubsite::CatchEndStacktrace,
+                    state.public()?,
+                    edge,
+                ),
+                catch_end_subsite(
+                    source,
+                    InstructionSubsite::CatchEndExitTuple,
+                    state.public()?,
+                    edge,
+                ),
+            ];
+            Ok((Box::new(subsite_facts), Vec::new()))
         }
         _ => Ok((Box::new([]), Vec::new())),
+    }
+}
+
+fn unavailable_catch_end_sites(instruction: InstructionOffset) -> InternalSubsiteAnalysis {
+    let unresolved = [
+        InstructionSubsite::CatchEndStacktrace,
+        InstructionSubsite::CatchEndExitTuple,
+    ]
+    .into_iter()
+    .map(
+        |subsite| UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+            instruction,
+            subsite,
+            gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+        },
+    )
+    .collect();
+    Ok((Box::new([]), unresolved))
+}
+
+fn catch_end_subsite(
+    source: InstructionSource,
+    subsite: InstructionSubsite,
+    pre_state: InstructionState,
+    edge: &ControlFlowEdge,
+) -> InstructionSubsiteFacts {
+    let target = edge.target.map(|offset| {
+        InstructionSite::instruction(InstructionSource {
+            function: source.function,
+            offset,
+        })
+    });
+    InstructionSubsiteFacts {
+        site: InstructionSite::new(source, subsite),
+        pre_state,
+        actions: Box::from([ExecutionAction {
+            source: InstructionSite::new(source, subsite),
+            target,
+            kind: edge.kind.clone(),
+            transfer: edge.transfer.clone(),
+        }]),
     }
 }
 
@@ -3540,6 +4434,465 @@ mod tests {
 
     use super::*;
 
+    fn catch_end_module(initialize_frame: bool, may_raise: bool) -> (DreamModule, usize) {
+        let module_name = AtomIndex::pack(Atom::from_utf8(b"catch_end_facts").unwrap(), 0, 0);
+        let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+        let mut labels = crate::LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let mut instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Allocate {
+                stack_need: 2,
+                live: 0,
+            },
+        ];
+        if initialize_frame {
+            instructions.push(Instruction::InitYregs { regs: vec![1] });
+        }
+        instructions.push(Instruction::Catch {
+            y: 0,
+            fail: Label(2),
+        });
+        if may_raise {
+            instructions.push(Instruction::Send);
+        }
+        instructions.push(Instruction::Jump { label: Label(3) });
+        let handler = instructions.len();
+        labels.insert(Label(2), handler);
+        instructions.push(Instruction::Label { n: 2 });
+        instructions.push(Instruction::Jump { label: Label(3) });
+        let catch_end = instructions.len();
+        labels.insert(Label(3), catch_end);
+        instructions.push(Instruction::Label { n: 3 });
+        instructions.push(Instruction::CatchEnd { y: 0 });
+        instructions.push(Instruction::Deallocate { n: 2 });
+        instructions.push(Instruction::Return);
+        let catch_end = catch_end + 1;
+        (
+            DreamModule::with_defaults(
+                module_name,
+                vec![FunctionIr {
+                    name: function_name,
+                    arity: 2,
+                    entry: Label(1),
+                }],
+                instructions,
+                labels,
+            ),
+            catch_end,
+        )
+    }
+
+    #[test]
+    fn catch_end_sites_require_exception_path_frame_safety() {
+        let (module, catch_end) = catch_end_module(true, true);
+        let facts = module
+            .analyze_function(&module.functions[0])
+            .expect("initialized exception path is analyzable");
+        let instruction = facts
+            .instruction(InstructionOffset::new(catch_end))
+            .expect("catch_end remains in the canonical range");
+        assert_eq!(instruction.internal_subsites().len(), 2);
+        assert_eq!(
+            instruction.internal_subsites()[0].site().subsite(),
+            InstructionSubsite::CatchEndStacktrace
+        );
+        assert_eq!(
+            instruction.internal_subsites()[1].site().subsite(),
+            InstructionSubsite::CatchEndExitTuple
+        );
+        for subsite in instruction.internal_subsites() {
+            assert_eq!(subsite.actions().len(), 1);
+            assert_eq!(subsite.actions()[0].source, subsite.site());
+            assert_eq!(
+                subsite.actions()[0].target.map(InstructionSite::offset),
+                Some(InstructionOffset::new(catch_end + 1))
+            );
+        }
+        assert!(!facts.unresolved_outcomes().iter().any(|proof| {
+            matches!(
+                proof,
+                UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                    instruction,
+                    subsite:
+                        InstructionSubsite::CatchEndStacktrace
+                        | InstructionSubsite::CatchEndExitTuple,
+                    ..
+                } if *instruction == InstructionOffset::new(catch_end)
+            )
+        }));
+    }
+
+    #[test]
+    fn catch_end_without_an_exception_path_has_no_internal_sites() {
+        let (module, catch_end) = catch_end_module(true, false);
+        let facts = module
+            .analyze_function(&module.functions[0])
+            .expect("normal catch path is analyzable");
+        let instruction = facts
+            .instruction(InstructionOffset::new(catch_end))
+            .expect("catch_end remains in the canonical range");
+        assert!(instruction.internal_subsites().is_empty());
+        assert!(!facts.unresolved_outcomes().iter().any(|proof| {
+            matches!(
+                proof,
+                UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                    instruction,
+                    subsite:
+                        InstructionSubsite::CatchEndStacktrace
+                        | InstructionSubsite::CatchEndExitTuple,
+                    ..
+                } if *instruction == InstructionOffset::new(catch_end)
+            )
+        }));
+    }
+
+    #[test]
+    fn catch_end_rejects_an_exception_path_with_an_uninitialized_y_slot() {
+        let (module, catch_end) = catch_end_module(false, true);
+        let facts = module
+            .analyze_function(&module.functions[0])
+            .expect("uninitialized frame remains structurally analyzable");
+        let instruction = facts
+            .instruction(InstructionOffset::new(catch_end))
+            .expect("catch_end remains in the canonical range");
+        assert!(instruction.internal_subsites().is_empty());
+        assert!(facts.unresolved_outcomes().iter().any(|proof| {
+            matches!(
+                proof,
+                UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                    instruction,
+                    subsite: InstructionSubsite::CatchEndExitTuple,
+                    gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+                } if *instruction == InstructionOffset::new(catch_end)
+            )
+        }));
+    }
+
+    #[test]
+    fn collector_safety_keeps_exception_setup_and_restore_exact() {
+        let mut state = CollectorSafetyKnown::entry(0);
+        set_collector_register_safe(&mut state, Register::Y(0), true);
+        let restore = FrameRestore::new(1, 2).expect("larger handler frame restores");
+        assert!(state.apply_frame_transfer(&FrameTransfer::Restore(restore)));
+        assert_eq!(state.register_safe(Register::Y(0)), Some(false));
+        assert_eq!(state.register_safe(Register::Y(1)), Some(true));
+
+        let edge = ControlFlowEdge {
+            source: InstructionOffset::new(0),
+            target: Some(InstructionOffset::new(1)),
+            kind: ControlFlowEdgeKind::ExceptionToHandler {
+                kind: HandlerKind::Catch,
+            },
+            transfer: LogicalRegisterTransfer {
+                term_definitions: Box::from([
+                    Register::X(0),
+                    Register::X(1),
+                    Register::X(2),
+                    Register::X(3),
+                ]),
+                float_definitions: Box::new([]),
+                x_clobber: XRegisterClobber::From(0),
+                float_clobber: FloatRegisterClobber::All,
+                frame: FrameTransfer::Preserve,
+            },
+        };
+        let RawCollectorSafetyState::Known(state) =
+            transfer_collector_safety(&Instruction::Send, state, &edge)
+        else {
+            panic!("known exception transfer remains collector-safe");
+        };
+        assert_eq!(state.exception_marker, ExceptionMarker::Always);
+        for index in 0..=3 {
+            assert_eq!(state.register_safe(Register::X(index)), Some(true));
+        }
+        assert!(!state.all_exceptional_y_safe(2));
+        assert!(bit(&state.exceptional_y_safe, 1));
+    }
+
+    #[test]
+    fn collector_safety_rejects_loader_scratch_without_guessing() {
+        let edge = ControlFlowEdge {
+            source: InstructionOffset::new(0),
+            target: Some(InstructionOffset::new(1)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer: empty_transfer(),
+        };
+        let result = transfer_collector_safety(
+            &Instruction::Move {
+                src: Operand::Register(Register::X(1023)),
+                dst: Register::X(0),
+            },
+            CollectorSafetyKnown::entry(0),
+            &edge,
+        );
+        assert_eq!(result, RawCollectorSafetyState::ProofUnavailable);
+    }
+
+    #[test]
+    fn collector_safety_accepts_y1023_and_rejects_y1024() {
+        let mut state = CollectorSafetyKnown::entry(0);
+        assert!(set_collector_register_safe(
+            &mut state,
+            Register::Y(1023),
+            true
+        ));
+        assert_eq!(state.register_safe(Register::Y(1023)), Some(true));
+        assert!(!set_collector_register_safe(
+            &mut state,
+            Register::Y(1024),
+            true
+        ));
+        assert_eq!(state.register_safe(Register::Y(1024)), None);
+
+        let edge = ControlFlowEdge {
+            source: InstructionOffset::new(0),
+            target: Some(InstructionOffset::new(1)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer: empty_transfer(),
+        };
+        let RawCollectorSafetyState::Known(after_y1023) = transfer_collector_safety(
+            &Instruction::Move {
+                src: Operand::Register(Register::Y(1023)),
+                dst: Register::X(0),
+            },
+            state,
+            &edge,
+        ) else {
+            panic!("highest semantic Y register remains available");
+        };
+        assert_eq!(after_y1023.register_safe(Register::X(0)), Some(true));
+        let result = transfer_collector_safety(
+            &Instruction::Move {
+                src: Operand::Register(Register::Y(1024)),
+                dst: Register::X(0),
+            },
+            state,
+            &edge,
+        );
+        assert_eq!(result, RawCollectorSafetyState::ProofUnavailable);
+    }
+
+    #[test]
+    fn collector_safety_entry_rejects_an_implicit_loader_scratch_argument() {
+        assert!(matches!(
+            collector_safety_entry_state(1023),
+            RawCollectorSafetyState::Known(_)
+        ));
+        assert_eq!(
+            collector_safety_entry_state(1024),
+            RawCollectorSafetyState::ProofUnavailable
+        );
+    }
+
+    #[test]
+    fn collector_safety_joins_definite_and_exceptional_facts_separately() {
+        let mut safe = CollectorSafetyKnown::entry(0);
+        set_collector_register_safe(&mut safe, Register::Y(0), true);
+        let both_safe = safe.merge(safe);
+        assert_eq!(both_safe.register_safe(Register::Y(0)), Some(true));
+        let unsafe_join = CollectorSafetyKnown::entry(0);
+        let merged = safe.merge(unsafe_join);
+        assert_eq!(merged.register_safe(Register::Y(0)), Some(false));
+
+        let mut exceptional = CollectorSafetyKnown::entry(0);
+        set_collector_register_safe(&mut exceptional, Register::Y(0), true);
+        exceptional.exception_marker = ExceptionMarker::Always;
+        exceptional.exceptional_y_safe = exceptional.y_safe;
+        let mixed = exceptional.merge(CollectorSafetyKnown::entry(0));
+        assert_eq!(mixed.exception_marker, ExceptionMarker::Maybe);
+        assert_eq!(mixed.register_safe(Register::Y(0)), Some(false));
+        assert!(mixed.all_exceptional_y_safe(1));
+    }
+
+    #[test]
+    fn collector_safety_proof_unavailability_flows_through_joins() {
+        let known = RawCollectorSafetyState::Known(CollectorSafetyKnown::entry(0));
+        let unavailable = RawCollectorSafetyState::ProofUnavailable;
+        assert_eq!(
+            merge_collector_safety_state(known, unavailable),
+            RawCollectorSafetyState::ProofUnavailable
+        );
+        assert_eq!(
+            merge_collector_safety_state(unavailable, known),
+            RawCollectorSafetyState::ProofUnavailable
+        );
+    }
+
+    #[test]
+    fn collector_safety_models_allocation_moves_swaps_and_caller_clobbers() {
+        let allocation = ControlFlowEdge {
+            source: InstructionOffset::new(0),
+            target: Some(InstructionOffset::new(1)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer: LogicalRegisterTransfer {
+                term_definitions: Box::from([Register::Y(0), Register::Y(1)]),
+                float_definitions: Box::new([]),
+                x_clobber: XRegisterClobber::From(0),
+                float_clobber: FloatRegisterClobber::Preserve,
+                frame: FrameTransfer::Open { slots: 2 },
+            },
+        };
+        let RawCollectorSafetyState::Known(mut state) = transfer_collector_safety(
+            &Instruction::Allocate {
+                stack_need: 2,
+                live: 0,
+            },
+            CollectorSafetyKnown::entry(2),
+            &allocation,
+        ) else {
+            panic!("allocation stays analyzable");
+        };
+        assert_eq!(state.register_safe(Register::Y(0)), Some(false));
+        assert_eq!(state.register_safe(Register::Y(1)), Some(false));
+
+        let init = ControlFlowEdge {
+            source: InstructionOffset::new(1),
+            target: Some(InstructionOffset::new(2)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer: empty_transfer(),
+        };
+        let RawCollectorSafetyState::Known(state_after_init) =
+            transfer_collector_safety(&Instruction::InitYregs { regs: vec![0, 1] }, state, &init)
+        else {
+            panic!("initialization stays analyzable");
+        };
+        state = state_after_init;
+        assert_eq!(state.register_safe(Register::Y(0)), Some(true));
+        assert_eq!(state.register_safe(Register::Y(1)), Some(true));
+
+        let RawCollectorSafetyState::Known(state_after_move) = transfer_collector_safety(
+            &Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(1),
+            },
+            state,
+            &init,
+        ) else {
+            panic!("move stays analyzable");
+        };
+        let RawCollectorSafetyState::Known(state_after_swap) = transfer_collector_safety(
+            &Instruction::Swap {
+                a: Register::X(0),
+                b: Register::X(1),
+            },
+            state_after_move,
+            &init,
+        ) else {
+            panic!("swap stays analyzable");
+        };
+        assert_eq!(state_after_swap.register_safe(Register::X(0)), Some(true));
+        assert_eq!(state_after_swap.register_safe(Register::X(1)), Some(false));
+
+        let send = ControlFlowEdge {
+            source: InstructionOffset::new(2),
+            target: Some(InstructionOffset::new(3)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer: success_transfer(&Instruction::Send),
+        };
+        let RawCollectorSafetyState::Known(after_send) =
+            transfer_collector_safety(&Instruction::Send, state_after_swap, &send)
+        else {
+            panic!("send result and invalidation are explicit");
+        };
+        assert_eq!(after_send.register_safe(Register::X(0)), Some(true));
+        assert_eq!(after_send.register_safe(Register::X(1)), Some(true));
+        assert_eq!(after_send.register_safe(Register::X(2)), Some(false));
+    }
+
+    #[test]
+    fn collector_safety_trims_restores_and_clears_exception_markers() {
+        let mut state = CollectorSafetyKnown::entry(0);
+        set_collector_register_safe(&mut state, Register::Y(0), true);
+        set_collector_register_safe(&mut state, Register::Y(1), false);
+        set_collector_register_safe(&mut state, Register::Y(2), true);
+        assert!(state.apply_frame_transfer(&FrameTransfer::Trim {
+            words: 1,
+            remaining: 2,
+        }));
+        assert_eq!(state.register_safe(Register::Y(0)), Some(false));
+        assert_eq!(state.register_safe(Register::Y(1)), Some(true));
+        assert!(state.apply_frame_transfer(&FrameTransfer::Restore(
+            FrameRestore::new(2, 3).expect("restore shape is ordered"),
+        )));
+        assert_eq!(state.register_safe(Register::Y(0)), Some(false));
+        assert_eq!(state.register_safe(Register::Y(1)), Some(false));
+        assert_eq!(state.register_safe(Register::Y(2)), Some(true));
+
+        state.exception_marker = ExceptionMarker::Always;
+        state.exceptional_y_safe = state.y_safe;
+        state.set_x_safe(1, true);
+        let edge = ControlFlowEdge {
+            source: InstructionOffset::new(0),
+            target: Some(InstructionOffset::new(1)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer: success_transfer(&Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            }),
+        };
+        let RawCollectorSafetyState::Known(after_overwrite) = transfer_collector_safety(
+            &Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            state,
+            &edge,
+        ) else {
+            panic!("overwrite stays analyzable");
+        };
+        assert_eq!(after_overwrite.exception_marker, ExceptionMarker::Never);
+    }
+
+    #[test]
+    fn collector_safety_workspace_tracks_rounding_peaks_and_limits() {
+        let mut workspace = CollectorSafetyWorkspace::new(32);
+        workspace
+            .replace(0, 8)
+            .expect("first rounded allocation fits");
+        workspace
+            .replace(8, 16)
+            .expect("rounded replacement updates retained bytes");
+        workspace
+            .replace(0, 12)
+            .expect("canonicalization peak includes old and new buffers");
+        assert_eq!(workspace.retained, 28);
+        assert_eq!(workspace.peak, 28);
+        workspace
+            .replace(16, 0)
+            .expect("old raw buffer is released");
+        assert_eq!(workspace.retained, 12);
+        assert_eq!(
+            workspace.replace(0, 21),
+            Err(AnalysisError::CollectorSafetyResourceLimit)
+        );
+        assert_eq!(
+            CollectorSafetyWorkspace::new(usize::MAX).replace(1, usize::MAX),
+            Err(AnalysisError::CollectorSafetyResourceLimit)
+        );
+    }
+
+    #[test]
+    fn collector_safety_bounds_work_and_skips_functions_without_catch_end() {
+        let mut work = 0;
+        consume_collector_safety_work(&mut work, 1).expect("first edge fits the bound");
+        assert_eq!(
+            consume_collector_safety_work(&mut work, 1),
+            Err(AnalysisError::CollectorSafetyResourceLimit)
+        );
+
+        let (mut module, catch_end) = catch_end_module(true, false);
+        let structural = CompletedStructuralAnalysis {
+            states: Vec::new(),
+            edges_by_source: Vec::new(),
+            traversal_order: (0..module.instructions.len()).collect(),
+        };
+        let range = 0..module.instructions.len();
+        assert!(collector_safety_is_needed(&module, &range, &structural));
+        module.instructions[catch_end] = Instruction::Label { n: 99 };
+        assert!(!collector_safety_is_needed(&module, &range, &structural));
+    }
+
     #[test]
     fn internal_subsite_analysis_observes_only_a_completed_structural_cfg() {
         let module_name = AtomIndex::pack(Atom::from_utf8(b"completed_cfg").unwrap(), 0, 0);
@@ -3591,7 +4944,7 @@ mod tests {
         let facts = module
             .analyze_function_with_internal_subsite_analyzer(
                 &module.functions[0],
-                |module, range, offset, state, function, structural| {
+                |module, range, offset, state, function, structural, collector_safety| {
                     if offset == 8 {
                         observed_internal_site.set(observed_internal_site.get() + 1);
                         assert!(matches!(
@@ -3615,7 +4968,15 @@ mod tests {
                                 && matches!(edge.kind, ControlFlowEdgeKind::Jump)
                         }));
                     }
-                    internal_subsite_facts(module, range, offset, state, function, structural)
+                    internal_subsite_facts(
+                        module,
+                        range,
+                        offset,
+                        state,
+                        function,
+                        structural,
+                        collector_safety,
+                    )
                 },
             )
             .expect("compatible join reaches internal-site analysis");
@@ -3637,11 +4998,19 @@ mod tests {
         let error = module
             .analyze_function_with_internal_subsite_analyzer(
                 &module.functions[0],
-                |module, range, offset, state, function, structural| {
+                |module, range, offset, state, function, structural, collector_safety| {
                     if offset == 8 {
                         observed_internal_site.set(observed_internal_site.get() + 1);
                     }
-                    internal_subsite_facts(module, range, offset, state, function, structural)
+                    internal_subsite_facts(
+                        module,
+                        range,
+                        offset,
+                        state,
+                        function,
+                        structural,
+                        collector_safety,
+                    )
                 },
             )
             .expect_err("mutated frame join must fail structurally");

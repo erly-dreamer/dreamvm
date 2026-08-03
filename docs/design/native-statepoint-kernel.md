@@ -15,9 +15,13 @@ inventory. `InstructionSite` gives instruction-wide and proven internal
 actions one canonical source and target location. Logical `bs_match` command
 sites retain roots and effects but withhold pre-state and actions until semantic
 IR can independently prove the match-context type, whole-frame Y
-initialization, and applicable tail-unit and initialized-X prerequisites. Both
-`catch_end` construction sites likewise retain roots and effects but withhold
-site facts until whole-frame Y initialization is proven. The schema requires
+initialization, and applicable tail-unit and initialized-X prerequisites.
+`catch_end` derives its two construction-site facts only from the post-CFG
+collector-safety proof that an exception path has every restored Y slot
+initialized. A proven normal-only path retains no site. An exception-capable
+path retains both distinct runtime-conditional sites until class proof exists.
+`bs_match` still withholds site facts until its separate
+physical-write and outer-validator authorities exist. The schema requires
 complete semantic equality on rebinding. It is not a runtime
 admission certificate. Production result construction is intentionally
 impossible until real compiler authorities replace the test-only evidence

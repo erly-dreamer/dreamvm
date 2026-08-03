@@ -187,13 +187,29 @@ are not emitted by the pinned compiler. A reachable occurrence records
 `UnresolvedOutcomeProof::FoldedBsMatchUtfCommand`, poisons its suffix, and
 likewise remains unavailable for native admission.
 
-`catch_end` retains logical stacktrace and exit-tuple statepoints with their
-sparse root contracts and effects. Both may allocate after OTP verifies every
-Y register in the frame is initialized. Structural state currently tracks
-frame shape, not that whole-frame initialization proof, so both internal sites
-record `WholeFrameYInitializationUnavailable` and expose no pre-state or action
-inventory. The broader normal, throw, error, and exit entry split remains
-instruction-wide.
+One private forward collector-safety analysis runs only after structural CFG
+completion. It distinguishes unreachable, proof-unavailable, and known states;
+tracks semantic X(0)..X(1022), Y(0)..Y(1023), exception-path Y safety, and the
+future match-context plus nonzero tail-unit fact. X(1023) remains loader
+scratch and either out-of-range register makes the affected proof unavailable.
+Transfers explicitly model
+copies, swaps, overwrites, Y allocation and initialization, caller clobbers,
+exception setup, and exact frame restoration. Its workspace has fallible
+allocation plus fixed memory and work bounds, and interned final states.
+
+`catch_end` now derives its stacktrace and exit-tuple sites only when an
+exception-capable path reaches it with every restored Y slot collector-safe.
+A proven normal-only path exposes neither site nor an unresolved proof. The
+two runtime-conditional construction sites retain separate source identities
+and exact fallthrough actions until class-specific proof exists. A missing
+exception-path initialization proof remains
+`WholeFrameYInitializationUnavailable`. `bs_match` keeps its existing
+fail-closed boundary until the pending physical-write authority is available.
+
+The pass is skipped for a function with no reachable `catch_end`, its only
+current consumer. This avoids allocating collector-safety workspace on the
+ordinary semantic-only path while preserving one shared forward-pass boundary
+for later internal-site consumers.
 
 Analysis validates structural rules only on reachable instructions. This is
 necessary because length-preserving loader rewrites leave dead residual
