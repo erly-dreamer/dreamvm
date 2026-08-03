@@ -49,8 +49,10 @@
 //! ```erlang
 //! %% Shape 1 -- spawned fun whose body tail-calls a trapping BIF.
 //! go(Path) ->
-//!     {ok, Fd} = prim_file:open(Path, [write]),
-//!     {Child, Ref} = spawn_monitor(fun() -> prim_file:sync(Fd) end),
+//!     {Child, Ref} = spawn_monitor(fun() ->
+//!         {ok, Fd} = prim_file:open(Path, [write]),
+//!         prim_file:sync(Fd)
+//!     end),
 //!     receive {'DOWN', Ref, process, Child, R} -> R end.  %% == child exit reason
 //!
 //! %% Shape 2 -- HO BIF (ets:foldl) whose callback traps; the differential.
@@ -61,8 +63,10 @@
 //!     ets:foldl(fun(_O, Acc) -> prim_file:sync(Fd), Acc + 1 end, 0, T).  %% C BEAM: 3
 //! ```
 //!
-//! `prim_file:sync/1` is the least-setup trapping BIF (one open Fd, no socket /
-//! group-leader dance). It traps via `dreamvm-bif-file::sync` -> `trap_io` ->
+//! `prim_file:sync/1` is the least-setup trapping BIF (one child-owned open Fd,
+//! no socket / group-leader dance). Raw file descriptors are controller-bound,
+//! so the spawned process opens its own descriptor before making the tail call.
+//! The BIF traps via `dreamvm-bif-file::sync` -> `trap_io` ->
 //! `spawn_blocking(fsync)` once the per-slot pid attribution is live. The harness
 //! drives a multi-thread runtime + the explicit `run_one` loop so the fsync
 //! future actually resolves (the current-thread `Vm` runtime never drives the
@@ -251,12 +255,17 @@ fn inner() {
         "-module(trap_probe).\n\
          -export([go/1, go_nontail/1, fold/1]).\n\
          go(Path) ->\n\
-             {ok, Fd} = prim_file:open(Path, [write]),\n\
-             {Child, Ref} = spawn_monitor(fun() -> prim_file:sync(Fd) end),\n\
+             {Child, Ref} = spawn_monitor(fun() ->\n\
+                 {ok, Fd} = prim_file:open(Path, [write]),\n\
+                 prim_file:sync(Fd)\n\
+             end),\n\
              receive {'DOWN', Ref, process, Child, R} -> R end.\n\
          go_nontail(Path) ->\n\
-             {ok, Fd} = prim_file:open(Path, [write]),\n\
-             {Child, Ref} = spawn_monitor(fun() -> prim_file:sync(Fd), ok end),\n\
+             {Child, Ref} = spawn_monitor(fun() ->\n\
+                 {ok, Fd} = prim_file:open(Path, [write]),\n\
+                 prim_file:sync(Fd),\n\
+                 ok\n\
+             end),\n\
              receive {'DOWN', Ref, process, Child, R} -> R end.\n\
          fold(Path) ->\n\
              {ok, Fd} = prim_file:open(Path, [write]),\n\
@@ -267,11 +276,12 @@ fn inner() {
              ets:foldl(fun(_O, Acc) -> prim_file:sync(Fd), Acc + 1 end, 0, T).\n",
     );
 
-    // Shape 1 (B-CT-TRAP headline): a spawned fun whose body tail-calls a
-    // trapping BIF runs with an empty call stack. Pre-fix the child PANICKED the
-    // scheduler (UnsupportedInstruction trap_from_top_level_tail_call). The
-    // parent monitors the child and returns the DOWN reason, so the parent's
-    // exit value IS the child's exit reason -- it must be `normal`.
+    // Shape 1 (B-CT-TRAP headline): a spawned fun opens its controller-bound
+    // descriptor, then tail-calls a trapping BIF with an empty call stack.
+    // Pre-fix the child PANICKED the scheduler (UnsupportedInstruction
+    // trap_from_top_level_tail_call). The parent monitors the child and returns
+    // the DOWN reason, so the parent's exit value IS the child's exit reason --
+    // it must be `normal`.
     match run_probe(&dir, "go", &probe_path) {
         Ok(value) => assert_eq!(
             as_atom(&value).as_deref(),
