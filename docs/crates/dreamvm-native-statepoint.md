@@ -26,6 +26,11 @@ artifact, binds no VM generation, and executes no process.
 - Exact owned semantic actions and effects. Exception recipes use verified
   references into the exact action inventory rather than consulting borrowed
   IR or duplicating frame-transfer payloads.
+- Exact internal-site structural state and actions only when semantic IR proves
+  every prerequisite. Current `bs_match` sites lack match-context type,
+  whole-frame Y initialization, and, where applicable, tail-unit or live-X
+  initialization authority. Both conditional `catch_end` sites lack
+  whole-frame Y-initialization authority.
 - The bounded deterministic backend-dataflow liveness producer for exact
   whole-instruction logical-register roots.
 - Exact structural counters and requested-memory evidence for the schema and
@@ -63,8 +68,17 @@ artifact, binds no VM generation, and executes no process.
 - Single-commit effects remain blocked until one authority supplies exact
   prepare, commit-receipt, post-commit, and resume policy. The static schema
   does not invent a runtime phase carrier or infer a commit from an opcode.
-- Internal instruction subsites remain rejected until semantic IR attributes
-  their exact CFG actions.
+- Folded UTF commands inside `bs_match` remain rejected through an explicit
+  unresolved semantic proof because the pinned OTP compiler does not emit
+  those command forms.
+- OTP-emitted `bs_match` commands remain rejected even with `live = 0` because
+  structural IR cannot yet carry the outer validator's concrete match-context
+  type or whole-frame Y-initialization proof. `get_tail` additionally needs the
+  tail unit from that context type, and nonzero live prefixes need
+  `verify_live/2`'s initialized-X proof. Their logical statepoints, roots, and
+  effects remain visible without actions or certificates.
+- Both `catch_end` construction sites retain sparse roots and effects but no
+  exact site facts or certificate until whole-frame Y initialization is proven.
 - Runtime binding and publication wait for the scheduler-local bank, exact
   activation spill, unified root inventory, and code-lifetime protocols.
 
@@ -95,13 +109,16 @@ descriptor ordinal.
   also appears in the materialization inventory.
 - Every allowed action and exception reconstruction input is materialized.
 - Every action requirement retains its exact `ExecutionAction`, including
-  source, target, outcome kind, register definitions, and frame transfer.
+  canonical `InstructionSite` source and target, outcome kind, register
+  definitions, and frame transfer.
+  The statepoint join rejects unless every contained action source is exactly
+  the joined site; private constructors are not treated as sufficient proof.
   Every effect requirement retains its exact `SemanticEffect` and protocol.
 - Exception action ordinals are bounds-checked references into that exact
   action inventory, so handler and restore-frame semantics remain available
   without a second copy.
 - An absent compiler inventory is different from a proved empty inventory.
-- Proof-dependent facts, unsupported subsites, duplicate identities, invalid
+- Proof-dependent facts, unavailable site facts, duplicate identities, invalid
   locations, and missing policy reject the complete certificate.
 - Missing reduction and interrupt policy has no sentinel descriptor value.
   Missing single-commit phase and receipt policy is a separate typed blocker.
@@ -120,12 +137,29 @@ The blocker inventory reserves before every growth and retains an emergency
 slot for the typed allocation blocker, then omits later diagnostics. A
 terminal resource failure outside an active blocker pass, including checked
 post-verification observation, is represented without allocating a diagnostic
-vector. Unavailable allocator overhead is not fabricated.
+vector. The execution-overlay requested-byte field covers projected node,
+subsite, action, and direct payload storage. It excludes allocator headers and
+capacity slack, and it does not count the simultaneously live `FunctionFacts`
+source from which the owned overlay is currently cloned. That duplication is
+compiler-only memory, not certificate or process-resident memory. A later
+single-owner compiler handoff deletes the duplicate; until then, peak-memory
+measurement must add both owners and allocator capacity rather than treating
+this field as a complete compiler peak. Unavailable overhead is not fabricated.
 
 ## Verification
 
 - Real `.beam` fixtures prove sparse and prefix roots, handler and trim frame
   transfers, exact source identity, and lossless execution-IR binding.
+- Real `bin_match` proves that command-local roots remain visible while missing
+  context type, whole-frame Y initialization, and initialized-X provenance
+  withhold actions and reject certification. Real `try_catch_test` fixtures
+  prove sparse `catch_end` roots and typed whole-frame Y-initialization blockers;
+  separate exact instruction sites prove handler reconstruction recipes.
+- Constructed command lists prove every positive ensure unit is accepted by the
+  command replay, fixed extraction subtracts encoded `Size`, and invalid ensure
+  units, equality widths, insufficient budgets, variable binary size, get-tail
+  reset, poisoned suffixes, context gaps, and action-source disagreement remain
+  typed, fail-closed inputs rather than success-only certificates.
 - Mutation tests remove, duplicate, reorder, mistype, or misattribute every
   evidence family and require a typed rejection with no partial certificate.
 - Boundary tests cover large sparse register indices, checked work and memory

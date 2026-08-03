@@ -11,14 +11,27 @@ static schema and fail-closed schema verifier precursor for the future live
 and object paths. Its transient certificate borrows the complete
 `CompilerExecutionIr`, owns each exact `ExecutionAction` and `SemanticEffect`,
 and uses compact checked references from exception recipes into the action
-inventory. It requires complete semantic equality on rebinding. It is not a
-runtime admission certificate. Production result construction is intentionally
+inventory. `InstructionSite` gives instruction-wide and proven internal
+actions one canonical source and target location. Logical `bs_match` command
+sites retain roots and effects but withhold pre-state and actions until semantic
+IR can independently prove the match-context type, whole-frame Y
+initialization, and applicable tail-unit and initialized-X prerequisites. Both
+`catch_end` construction sites likewise retain roots and effects but withhold
+site facts until whole-frame Y initialization is proven. The schema requires
+complete semantic equality on rebinding. It is not a runtime
+admission certificate. Production result construction is intentionally
 impossible until real compiler authorities replace the test-only evidence
 constructors, and no generated execution path consumes it.
 The certificate owns no execution-overlay clone, but its borrow keeps the
 caller-owned overlay live for the certificate lifetime. It cannot become a
 lifetime-free persistent artifact. A canonical semantic fingerprint and
 independent runtime binding remain future gates.
+The current owned overlay is itself cloned from `FunctionFacts`. Its requested
+byte observation covers projected instruction, subsite, action, and direct
+payload storage, but not the simultaneous semantic source, allocator headers,
+or capacity slack. This is honest compiler-only double storage. The future
+single-owner compilation handoff is the deletion boundary; until it exists,
+peak measurements report both representations and allocator capacity.
 
 This document selects descriptor-verified explicit publication as DREAM's
 first production native root and reconstruction mechanism. A running process
@@ -541,8 +554,8 @@ permission to publish an unknown set.
 `FrameRecipe` names the exact pre-state and outcome transfer for X, Y, float
 registers, call frames, continuation frames, and the active exception handler.
 It derives from `FunctionFacts`, `InstructionState`, and reachable
-`ControlFlowEdge` values. It does not infer a missing edge from the opcode in a
-backend.
+`ControlFlowEdge` values and analyzer-owned internal-subsite facts. It does not
+infer a missing edge from the opcode in a backend.
 
 `ActionSet` exhaustively lists the outcomes that can cross the generated
 boundary. A descriptor cannot return an unlisted numeric status. The initial
@@ -560,10 +573,12 @@ Stop
 Takeover
 ```
 
-`ResumePoint` is also typed. It distinguishes retry before a source
-instruction, transfer along one exact semantic edge, continuation after a
-committed operation, and function return. A deopt is never implicitly "restart
-this function from its entry arguments."
+`ResumePoint` is also typed. Its semantic transfer target is one exact
+`InstructionSite`, including an internal command or conditional-construction
+subsite when applicable. It distinguishes retry before a source instruction,
+transfer along one exact semantic edge, continuation after a committed
+operation, and function return. A deopt is never implicitly "restart this
+function from its entry arguments."
 
 The descriptor's resume point is semantic. A compatible text artifact may map
 it to a verified private resume entry that rebuilds generated SSA from the
@@ -1100,7 +1115,7 @@ The verifier requires:
 4. every explicit and implicit term and float-register use and definition;
 5. every normal, guard-fail, exceptional, call, tail-call, return,
    suspension, and effect edge;
-6. exact frame and handler state at every source and subsite; and
+6. exact frame, handler state, and actions at every source and subsite; and
 7. compiler-resolved liveness for every `BackendDataflow` root input.
 
 An unsupported or ambiguous fact rejects the definition. The backend does not
@@ -1415,8 +1430,13 @@ It cannot change descriptor semantics or introduce a second term kernel.
   producer;
 - single-commit effects have no exact phase, commit-receipt, or resume-policy
   producer and therefore receive a typed schema blocker;
-- instruction-wide CFG actions do not yet attribute exact actions to internal
-  `bs_match` and `catch_end` subsites;
+- forward-looking folded UTF commands inside `bs_match` have no pinned OTP 29
+  command-local action proof and therefore remain typed unresolved outcomes;
+- every allocating `bs_match` command lacks independent match-context type and
+  whole-frame Y-initialization proof, `get_tail` lacks the concrete context tail
+  unit, and nonzero-live commands additionally lack initialized-X-prefix proof;
+- both conditional `catch_end` sites lack independent whole-frame
+  Y-initialization proof and therefore remain typed unresolved outcomes;
 - static word extents and resident-slot compatibility do not prove runtime
   allocation, base alignment, lifetime, binding-relative literal ownership,
   or publication ordering;

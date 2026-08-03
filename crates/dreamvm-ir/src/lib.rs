@@ -73,8 +73,8 @@ mod type_facts;
 
 pub use analysis::{FunctionInstructionRange, InstructionFlow};
 pub use execution::{
-    CompilerExecutionBinding, CompilerExecutionBindingError, CompilerExecutionIr, ExecutionAction,
-    ExecutionInstruction, ExecutionStatepoint,
+    CompilerExecutionBinding, CompilerExecutionBindingError, CompilerExecutionIr,
+    ExecutionInstruction, ExecutionStatepoint, ExecutionStatepointFacts,
 };
 
 pub use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
@@ -86,14 +86,15 @@ pub use relocatable::{
     prepare_relocatable_module,
 };
 pub use semantic::{
-    AnalysisError, CallTarget, ControlFlowEdge, ControlFlowEdgeKind, FloatRegisterClobber,
-    FrameEffect, FrameRestore, FrameState, FrameTransfer, FunctionFacts, FunctionSourceIdentity,
-    HandlerEffect, HandlerKind, HandlerState, HeapEffect, HeapValueKind, InstructionFacts,
-    InstructionOffset, InstructionReachability, InstructionSource, InstructionState,
-    InstructionSubsite, LivenessInput, LogicalRegisterTransfer, MailboxEffect,
-    ModuleSemanticIdentity, RaiseEffect, ReceiveMarkerEffect, ResumeKind, RuntimeCallKind,
-    SemanticEffect, SemanticEffectKind, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
-    XRegisterClobber,
+    AnalysisError, BsMatchProofGap, BsMatchRemainingProof, CallTarget, ControlFlowEdge,
+    ControlFlowEdgeKind, ExecutionAction, FloatRegisterClobber, FrameEffect, FrameRestore,
+    FrameState, FrameTransfer, FunctionFacts, FunctionSourceIdentity, HandlerEffect, HandlerKind,
+    HandlerState, HeapEffect, HeapValueKind, InstructionFacts, InstructionOffset,
+    InstructionReachability, InstructionSite, InstructionSource, InstructionState,
+    InstructionSubsite, InstructionSubsiteFacts, InternalSiteProofGap, LivenessInput,
+    LogicalRegisterTransfer, MailboxEffect, ModuleSemanticIdentity, RaiseEffect,
+    ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
+    StatepointReason, StatepointRoots, UnresolvedOutcomeProof, XRegisterClobber,
 };
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
@@ -1878,7 +1879,7 @@ pub enum Instruction {
         fail: Label,
         /// Match-context register operand.
         ms: Operand,
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field size in units (register or literal).
         size: Operand,
@@ -1905,7 +1906,7 @@ pub enum Instruction {
         fail: Label,
         /// Match-context register operand.
         ms: Operand,
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field size in units (register or literal).
         size: Operand,
@@ -2784,7 +2785,7 @@ pub enum BsMatchCommand {
     /// as an integer into `dst`. OTP `i_bs_get_fixed_integer` /
     /// `i_bs_extract_integer`.
     Integer {
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field flags (signed / endianness).
         flags: BsFieldFlags,
@@ -2799,7 +2800,7 @@ pub enum BsMatchCommand {
     /// as a sub-binary into `dst`. A `size` of `all` (`None`) extracts the
     /// remaining bits. OTP `i_bs_get_fixed_binary` / `i_bs_get_binary_all2`.
     Binary {
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field flags (endianness; not meaningful for binaries but carried).
         flags: BsFieldFlags,
@@ -2825,7 +2826,7 @@ pub enum BsMatchCommand {
         stride: u64,
     },
     /// `{get_tail, Live, Unit, Dst}` -- bind the remaining bits as a sub-binary
-    /// into `dst`. The tail length must be a multiple of `unit` bits.
+    /// into `dst`.
     ///
     /// The middle field is the bits-per-`Unit`, not a register: OTP codegen
     /// emits it via `bs_translate_instr({bs_ensured_get_tail,Live,Ctx,Unit,
@@ -2835,9 +2836,11 @@ pub enum BsMatchCommand {
     /// count; the emulator and JIT generators both discard it (they read
     /// only `Ctx`/`current[0]` and `Dst`/`current[2]`).
     GetTail {
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
-        /// Bits-per-unit; the remaining length must be a multiple of this.
+        /// Encoded unit field. OTP validation and generated code obtain the
+        /// result unit from the current match-context type and ignore this
+        /// command operand.
         unit: u32,
         /// Destination register for the tail binary.
         dst: Register,
@@ -2849,7 +2852,7 @@ pub enum BsMatchCommand {
     /// The OTP 29 compiler emits standalone `bs_get_utf8` opcodes instead;
     /// this variant is here for forward-compat.
     Utf8 {
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field flags (endianness hints; not meaningful for UTF-8 but
         /// carried through for symmetry with utf16/utf32).
@@ -2861,7 +2864,7 @@ pub enum BsMatchCommand {
     ///
     /// Big-endian by default; `flags.little = true` selects little-endian.
     Utf16 {
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field flags (endianness).
         flags: BsFieldFlags,
@@ -2873,7 +2876,7 @@ pub enum BsMatchCommand {
     ///
     /// Big-endian by default; `flags.little = true` selects little-endian.
     Utf32 {
-        /// Live X-register count (GC hint; unused).
+        /// Live X-register prefix required by OTP validation and GC.
         live: u32,
         /// Field flags (endianness).
         flags: BsFieldFlags,

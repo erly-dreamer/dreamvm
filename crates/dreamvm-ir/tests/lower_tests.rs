@@ -10,13 +10,14 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AnalysisError, AtomLowerer, BsStartMode, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc,
+    AnalysisError, AtomLowerer, BsFieldFlags, BsMatchCommand, BsMatchProofGap,
+    BsMatchRemainingProof, BsStartMode, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc,
     FReg, FactBound, FloatRegisterClobber, FrameState, FrameTransfer, HandlerEffect, HandlerKind,
     HeapEffect, HeapValueKind, Instruction, InstructionFlow, InstructionOffset,
-    InstructionReachability, InstructionSubsite, IrError, Label, LivenessInput, MailboxEffect,
-    Operand, OperandRole, RaiseEffect, Register, ResumeKind, RuntimeCallKind, SemanticEffect,
-    SemanticEffectKind, StatepointReason, StatepointRoots, TypeFactKind, UnresolvedOutcomeProof,
-    XRegisterClobber, lower,
+    InstructionReachability, InstructionSubsite, InternalSiteProofGap, IrError, Label,
+    LivenessInput, MailboxEffect, Operand, OperandRole, RaiseEffect, Register, ResumeKind,
+    RuntimeCallKind, SemanticEffect, SemanticEffectKind, StatepointReason, StatepointRoots,
+    TypeFactKind, UnresolvedOutcomeProof, XRegisterClobber, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
@@ -2430,9 +2431,9 @@ fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
             .iter()
             .find(|action| matches!(&action.transfer.frame, FrameTransfer::Restore(_)))
             .expect("projected restore action");
-        assert_eq!(action.source.function, facts.source);
-        assert_eq!(action.source.offset, source);
-        assert_eq!(action.target.map(|target| target.offset), target);
+        assert_eq!(action.source.function(), facts.source);
+        assert_eq!(action.source.offset(), source);
+        assert_eq!(action.target.map(|target| target.offset()), target);
         assert_eq!(action.transfer.frame, FrameTransfer::Restore(mapping));
     }
 }
@@ -2500,6 +2501,95 @@ fn catch_end_fixture_reports_conditional_sparse_statepoints() {
             },
         ]
     );
+
+    let instruction_pre_state = catch_end_facts
+        .pre_state()
+        .copied()
+        .expect("catch_end is reachable");
+    assert!(instruction_pre_state.active_handler.is_some());
+    assert!(catch_end_facts.internal_subsites().is_empty());
+    for subsite in [
+        InstructionSubsite::CatchEndStacktrace,
+        InstructionSubsite::CatchEndExitTuple,
+    ] {
+        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                instruction,
+                subsite: actual,
+                gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+            } if *instruction == catch_end && *actual == subsite
+        )));
+    }
+}
+
+#[test]
+fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"nested_catch_sites").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Allocate {
+            stack_need: 2,
+            live: 0,
+        },
+        Instruction::Catch {
+            y: 0,
+            fail: Label(2),
+        },
+        Instruction::Catch {
+            y: 1,
+            fail: Label(3),
+        },
+        Instruction::CatchEnd { y: 1 },
+        Instruction::CatchEnd { y: 0 },
+        Instruction::Deallocate { n: 2 },
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Return,
+        Instruction::Label { n: 3 },
+        Instruction::Return,
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    labels.insert(Label(2), 8);
+    labels.insert(Label(3), 10);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("nested catches analyze");
+    let inner = facts
+        .instruction(InstructionOffset::new(4))
+        .expect("inner catch_end facts");
+    let instruction_handler = inner
+        .pre_state()
+        .and_then(|state| state.active_handler)
+        .expect("inner handler active at instruction entry");
+    assert_eq!(instruction_handler.tag, 1);
+
+    assert!(inner.internal_subsites().is_empty());
+    for subsite in [
+        InstructionSubsite::CatchEndStacktrace,
+        InstructionSubsite::CatchEndExitTuple,
+    ] {
+        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                instruction,
+                subsite: actual,
+                gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+            } if *instruction == InstructionOffset::new(4) && *actual == subsite
+        )));
+    }
 }
 
 #[test]
@@ -2615,9 +2705,9 @@ fn compiler_execution_ir_preserves_commit_actions_and_provenance() {
             .any(|action| matches!(action.kind, ControlFlowEdgeKind::ExceptionEscape))
     );
     for action in instruction.actions() {
-        assert_eq!(action.source, instruction.source);
+        assert_eq!(action.source.source(), instruction.source);
         if let Some(target) = action.target {
-            assert_eq!(target.function, facts.source);
+            assert_eq!(target.function(), facts.source);
         }
     }
 
@@ -2789,7 +2879,7 @@ fn reds_facts_track_trimmed_frames_calls_and_final_deallocation() {
 }
 
 #[test]
-fn bs_match_reports_exact_command_subsite_liveness() {
+fn bs_match_retains_command_liveness_but_withholds_unproved_actions() {
     let module = lower_fixture("bin_match");
     let function = named_function(&module, "parse_header", 1);
     let facts = module
@@ -2840,10 +2930,44 @@ fn bs_match_reports_exact_command_subsite_liveness() {
             InstructionSubsite::BsMatchCommand(3),
         ]
     );
+
+    assert!(instruction.internal_subsites().is_empty());
+    for (command, live) in [(1, 1), (2, 2), (3, 3)] {
+        for gap in [
+            InternalSiteProofGap::MatchContextTypeUnavailable,
+            InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+        ] {
+            assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+                proof,
+                UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                    instruction,
+                    command: actual,
+                    gap: BsMatchProofGap::SitePrerequisite { gap: actual_gap },
+                    ..
+                } if *instruction == bit_match && *actual == command && *actual_gap == gap
+            )));
+        }
+        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                instruction,
+                command: actual,
+                gap: BsMatchProofGap::LivePrefixInitializationUnproven { live: actual_live },
+                ..
+            } if *instruction == bit_match && *actual == command && *actual_live == live
+        )));
+    }
+    assert!(!facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            gap: BsMatchProofGap::PriorCommandUnresolved { .. },
+            ..
+        }
+    )));
 }
 
 #[test]
-fn compiler_execution_ir_keeps_command_statepoints_logical() {
+fn compiler_execution_ir_keeps_unproved_command_statepoints_logical() {
     let module = lower_fixture("bin_match");
     let function = named_function(&module, "parse_header", 1);
     let facts = module
@@ -2863,6 +2987,7 @@ fn compiler_execution_ir_keeps_command_statepoints_logical() {
         .map(|statepoint| {
             assert_eq!(statepoint.source, instruction.source);
             assert_eq!(statepoint.reason, StatepointReason::GarbageCollection);
+            assert!(instruction.statepoint_facts(statepoint).is_none());
             (statepoint.subsite, statepoint.roots.clone())
         })
         .collect();
@@ -2901,6 +3026,639 @@ fn compiler_execution_ir_keeps_command_statepoints_logical() {
             .map(|(subsite, _)| *subsite)
             .collect::<Vec<_>>()
     );
+}
+
+fn constructed_bs_match_module_with_context(
+    name: &str,
+    ctx: Operand,
+    commands: Vec<BsMatchCommand>,
+) -> DreamModule {
+    let module_name = AtomIndex::pack(Atom::from_utf8(name.as_bytes()).unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    labels.insert(Label(2), 3);
+    DreamModule::with_defaults(
+        module_name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 1,
+            entry: Label(1),
+        }],
+        vec![
+            Instruction::Label { n: 1 },
+            Instruction::BsMatch {
+                fail: Label(2),
+                ctx,
+                commands,
+            },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ],
+        labels,
+    )
+}
+
+fn constructed_bs_match_module(name: &str, commands: Vec<BsMatchCommand>) -> DreamModule {
+    constructed_bs_match_module_with_context(name, Operand::Register(Register::X(0)), commands)
+}
+
+fn assert_bs_match_site_is_unresolved(
+    module: &DreamModule,
+    expected_remaining: BsMatchRemainingProof,
+    expected_gap: BsMatchProofGap,
+) {
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("malformed command sequence remains analyzable and fail-closed");
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            instruction,
+            remaining,
+            gap,
+            ..
+        } if *instruction == InstructionOffset::new(1)
+            && *remaining == expected_remaining
+            && *gap == expected_gap
+    )));
+    let instruction = facts
+        .instruction(InstructionOffset::new(1))
+        .expect("constructed bs_match facts");
+    assert!(instruction.internal_subsites().is_empty());
+    let execution = facts.compiler_execution_ir();
+    let node = execution
+        .instruction(InstructionOffset::new(1))
+        .expect("constructed compiler node");
+    assert_eq!(node.statepoints().len(), 1);
+    assert!(node.statepoint_facts(&node.statepoints()[0]).is_none());
+}
+
+#[test]
+fn bs_match_replay_subtracts_encoded_size_not_runtime_field_width() {
+    // Unit-level semantic replay deliberately covers a valid command shape
+    // independently of the current compiler's normalization choices. OTP 29's
+    // integer/binary `validate_bs_match/5` clause passes encoded `Size`, not
+    // `Size * Unit`, to `consume_bits/3`.
+    let integer = constructed_bs_match_module(
+        "encoded_integer_size",
+        vec![
+            BsMatchCommand::EnsureAtLeast { size: 8, unit: 1 },
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 2,
+                unit: 8,
+                dst: Register::X(1),
+            },
+        ],
+    );
+    let facts = integer
+        .analyze_function(&integer.functions[0])
+        .expect("constructed integer command shape analyzes");
+    assert!(!facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 1,
+            gap: BsMatchProofGap::InsufficientEnsuredBits { .. },
+            ..
+        }
+    )));
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 1,
+            remaining: BsMatchRemainingProof::Ensured(8),
+            gap: BsMatchProofGap::SitePrerequisite {
+                gap: InternalSiteProofGap::MatchContextTypeUnavailable,
+            },
+            ..
+        }
+    )));
+
+    let binary = constructed_bs_match_module(
+        "encoded_binary_size",
+        vec![
+            BsMatchCommand::EnsureExactly { stride: 7 },
+            BsMatchCommand::Binary {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: Some(1),
+                unit: 8,
+                dst: Register::X(1),
+            },
+        ],
+    );
+    let facts = binary
+        .analyze_function(&binary.functions[0])
+        .expect("fixed binary command shape analyzes");
+    assert!(!facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 1,
+            gap: BsMatchProofGap::InsufficientEnsuredBits { .. },
+            ..
+        }
+    )));
+
+    let insufficient = constructed_bs_match_module(
+        "insufficient_encoded_size",
+        vec![
+            BsMatchCommand::EnsureExactly { stride: 1 },
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 2,
+                unit: 8,
+                dst: Register::X(1),
+            },
+        ],
+    );
+    assert_bs_match_site_is_unresolved(
+        &insufficient,
+        BsMatchRemainingProof::Ensured(1),
+        BsMatchProofGap::InsufficientEnsuredBits { required: 2 },
+    );
+
+    let variable_binary = constructed_bs_match_module(
+        "variable_binary_site",
+        vec![BsMatchCommand::Binary {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: None,
+            unit: 8,
+            dst: Register::X(1),
+        }],
+    );
+    assert_bs_match_site_is_unresolved(
+        &variable_binary,
+        BsMatchRemainingProof::Ensured(0),
+        BsMatchProofGap::VariableBinarySize,
+    );
+}
+
+#[test]
+fn get_tail_resets_the_ensured_budget_before_a_consuming_suffix() {
+    let get_tail = constructed_bs_match_module(
+        "get_tail_resets_ensure",
+        vec![
+            BsMatchCommand::EnsureExactly { stride: 8 },
+            BsMatchCommand::GetTail {
+                live: 1,
+                unit: 8,
+                dst: Register::X(1),
+            },
+            BsMatchCommand::Integer {
+                live: 0,
+                flags: BsFieldFlags::default(),
+                size: 1,
+                unit: 8,
+                dst: Register::X(2),
+            },
+        ],
+    );
+    let facts = get_tail
+        .analyze_function(&get_tail.functions[0])
+        .expect("the invalid suffix remains analyzable and fail-closed");
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            instruction,
+            command: 2,
+            remaining: BsMatchRemainingProof::Ensured(0),
+            gap: BsMatchProofGap::InsufficientEnsuredBits { required: 1 },
+        } if *instruction == InstructionOffset::new(1)
+    )));
+    let instruction = facts
+        .instruction(InstructionOffset::new(1))
+        .expect("constructed bs_match facts");
+    assert!(instruction.internal_subsites().is_empty());
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 1,
+            gap: BsMatchProofGap::SitePrerequisite {
+                gap: InternalSiteProofGap::MatchContextTailUnitUnavailable,
+            },
+            ..
+        }
+    )));
+    let execution = facts.compiler_execution_ir();
+    let node = execution
+        .instruction(InstructionOffset::new(1))
+        .expect("constructed compiler node");
+    assert!(node.statepoint_facts(&node.statepoints()[0]).is_none());
+    assert!(node.statepoint_facts(&node.statepoints()[1]).is_none());
+}
+
+#[test]
+fn bs_match_verify_live_replays_bounds_and_initialized_prefix_proof() {
+    for (name, live, expected_gap) in [
+        (
+            "unproved_live_one",
+            1,
+            BsMatchProofGap::LivePrefixInitializationUnproven { live: 1 },
+        ),
+        (
+            "unproved_live_limit",
+            1023,
+            BsMatchProofGap::LivePrefixInitializationUnproven { live: 1023 },
+        ),
+        (
+            "invalid_live_above_limit",
+            1024,
+            BsMatchProofGap::InvalidLiveCount { live: 1024 },
+        ),
+    ] {
+        let module = constructed_bs_match_module_with_context(
+            name,
+            Operand::Register(Register::X(0)),
+            vec![
+                BsMatchCommand::EnsureExactly { stride: 0 },
+                BsMatchCommand::GetTail {
+                    live,
+                    unit: 1,
+                    dst: Register::X(0),
+                },
+            ],
+        );
+        assert_bs_match_site_is_unresolved(
+            &module,
+            BsMatchRemainingProof::Ensured(0),
+            expected_gap,
+        );
+    }
+
+    let zero = constructed_bs_match_module_with_context(
+        "context_outside_zero_live",
+        Operand::Register(Register::X(0)),
+        vec![
+            BsMatchCommand::EnsureExactly { stride: 0 },
+            BsMatchCommand::GetTail {
+                live: 0,
+                unit: 1,
+                dst: Register::X(0),
+            },
+        ],
+    );
+    assert_bs_match_site_is_unresolved(
+        &zero,
+        BsMatchRemainingProof::Ensured(0),
+        BsMatchProofGap::ContextOutsideLivePrefix {
+            context: 0,
+            live: 0,
+        },
+    );
+}
+
+#[test]
+fn bs_match_literal_and_y_contexts_do_not_invent_outer_type_proof() {
+    let literal = constructed_bs_match_module_with_context(
+        "literal_match_context",
+        Operand::Literal(off(Term::nil())),
+        vec![BsMatchCommand::GetTail {
+            live: 0,
+            unit: 1,
+            dst: Register::X(0),
+        }],
+    );
+    assert_bs_match_site_is_unresolved(
+        &literal,
+        BsMatchRemainingProof::Ensured(0),
+        BsMatchProofGap::SitePrerequisite {
+            gap: InternalSiteProofGap::InvalidMatchContextOperand,
+        },
+    );
+
+    let module_name = AtomIndex::pack(Atom::from_utf8(b"y_match_context").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    labels.insert(Label(2), 6);
+    let y_context = DreamModule::with_defaults(
+        module_name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 1,
+            entry: Label(1),
+        }],
+        vec![
+            Instruction::Label { n: 1 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 1,
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::Y(0),
+            },
+            Instruction::BsMatch {
+                fail: Label(2),
+                ctx: Operand::Register(Register::Y(0)),
+                commands: vec![BsMatchCommand::GetTail {
+                    live: 0,
+                    unit: 1,
+                    dst: Register::X(0),
+                }],
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ],
+        labels,
+    );
+    let facts = y_context
+        .analyze_function(&y_context.functions[0])
+        .expect("structurally valid Y context remains fail-closed");
+    let instruction = InstructionOffset::new(3);
+    for gap in [
+        InternalSiteProofGap::MatchContextTypeUnavailable,
+        InternalSiteProofGap::MatchContextTailUnitUnavailable,
+        InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+    ] {
+        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                instruction: actual_instruction,
+                command: 0,
+                gap: BsMatchProofGap::SitePrerequisite { gap: actual_gap },
+                ..
+            } if *actual_instruction == instruction && *actual_gap == gap
+        )));
+    }
+    assert!(
+        facts
+            .instruction(instruction)
+            .expect("Y-context bs_match facts")
+            .internal_subsites()
+            .is_empty()
+    );
+}
+
+#[test]
+fn bs_match_rejects_invalid_ensure_units_and_eq_widths() {
+    let invalid_unit = constructed_bs_match_module(
+        "invalid_ensure_unit",
+        vec![
+            BsMatchCommand::EnsureAtLeast { size: 8, unit: 0 },
+            BsMatchCommand::GetTail {
+                live: 0,
+                unit: 1,
+                dst: Register::X(0),
+            },
+        ],
+    );
+    let facts = invalid_unit
+        .analyze_function(&invalid_unit.functions[0])
+        .expect("zero ensure unit remains analyzable and fail-closed");
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 0,
+            gap: BsMatchProofGap::InvalidEnsureUnit { unit: 0 },
+            ..
+        }
+    )));
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 1,
+            gap: BsMatchProofGap::PriorCommandUnresolved { command: 0 },
+            ..
+        }
+    )));
+
+    for unit in [1, 257, u32::MAX] {
+        let module = constructed_bs_match_module(
+            "positive_ensure_unit",
+            vec![
+                BsMatchCommand::EnsureAtLeast { size: 0, unit },
+                BsMatchCommand::GetTail {
+                    live: 0,
+                    unit: 1,
+                    dst: Register::X(0),
+                },
+            ],
+        );
+        let facts = module
+            .analyze_function(&module.functions[0])
+            .expect("every positive command-validator unit analyzes");
+        assert!(!facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                gap: BsMatchProofGap::InvalidEnsureUnit { .. }
+                    | BsMatchProofGap::PriorCommandUnresolved { .. },
+                ..
+            }
+        )));
+    }
+
+    let invalid_eq = constructed_bs_match_module(
+        "invalid_eq_width",
+        vec![
+            BsMatchCommand::EnsureExactly { stride: 65 },
+            BsMatchCommand::Eq { bits: 65, value: 0 },
+            BsMatchCommand::GetTail {
+                live: 0,
+                unit: 1,
+                dst: Register::X(0),
+            },
+        ],
+    );
+    let facts = invalid_eq
+        .analyze_function(&invalid_eq.functions[0])
+        .expect("invalid equality width remains analyzable and fail-closed");
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 1,
+            remaining: BsMatchRemainingProof::Ensured(65),
+            gap: BsMatchProofGap::InvalidEqWidth { bits: 65 },
+            ..
+        }
+    )));
+    assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            command: 2,
+            gap: BsMatchProofGap::PriorCommandUnresolved { command: 1 },
+            ..
+        }
+    )));
+
+    let valid_eq = constructed_bs_match_module(
+        "valid_eq_width_limit",
+        vec![
+            BsMatchCommand::EnsureExactly { stride: 64 },
+            BsMatchCommand::Eq { bits: 64, value: 0 },
+            BsMatchCommand::GetTail {
+                live: 0,
+                unit: u32::MAX,
+                dst: Register::X(0),
+            },
+        ],
+    );
+    let facts = valid_eq
+        .analyze_function(&valid_eq.functions[0])
+        .expect("64-bit equality width is valid");
+    assert!(!facts.unresolved_outcomes().iter().any(|proof| matches!(
+        proof,
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            gap: BsMatchProofGap::InvalidEqWidth { .. }
+                | BsMatchProofGap::PriorCommandUnresolved { .. },
+            ..
+        }
+    )));
+    assert!(
+        facts
+            .instruction(InstructionOffset::new(1))
+            .expect("bs_match facts")
+            .internal_subsites()
+            .is_empty()
+    );
+}
+
+#[test]
+fn every_invalid_bs_match_command_poisons_the_suffix() {
+    let malformed = vec![
+        BsMatchCommand::EnsureAtLeast { size: 0, unit: 0 },
+        BsMatchCommand::Eq { bits: 65, value: 0 },
+        BsMatchCommand::Eq { bits: 1, value: 0 },
+        BsMatchCommand::Skip { stride: 1 },
+        BsMatchCommand::Integer {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: 1,
+            unit: 1,
+            dst: Register::X(0),
+        },
+        BsMatchCommand::Binary {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: Some(1),
+            unit: 1,
+            dst: Register::X(0),
+        },
+        BsMatchCommand::Binary {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            size: None,
+            unit: 1,
+            dst: Register::X(0),
+        },
+        BsMatchCommand::GetTail {
+            live: 0,
+            unit: 1,
+            dst: Register::X(0),
+        },
+        BsMatchCommand::Utf8 {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            dst: Register::X(0),
+        },
+        BsMatchCommand::Utf16 {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            dst: Register::X(0),
+        },
+        BsMatchCommand::Utf32 {
+            live: 0,
+            flags: BsFieldFlags::default(),
+            dst: Register::X(0),
+        },
+    ];
+
+    for (case, malformed) in malformed.into_iter().enumerate() {
+        let module = constructed_bs_match_module(
+            &format!("poisoned_bs_match_suffix_{case}"),
+            vec![
+                malformed,
+                BsMatchCommand::EnsureExactly { stride: 0 },
+                BsMatchCommand::GetTail {
+                    live: 0,
+                    unit: 1,
+                    dst: Register::X(0),
+                },
+            ],
+        );
+        let facts = module
+            .analyze_function(&module.functions[0])
+            .expect("malformed command suffix remains analyzable and fail-closed");
+        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                command: 2,
+                gap: BsMatchProofGap::PriorCommandUnresolved { command: 0 },
+                ..
+            }
+        )));
+        assert!(
+            facts
+                .instruction(InstructionOffset::new(1))
+                .expect("constructed bs_match facts")
+                .internal_subsites()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn folded_utf_bs_match_subsite_remains_an_unresolved_native_proof() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"folded_utf_site").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::BsMatch {
+            fail: Label(2),
+            ctx: Operand::Register(Register::X(0)),
+            commands: vec![BsMatchCommand::Utf8 {
+                live: 1,
+                flags: BsFieldFlags::default(),
+                dst: Register::X(1),
+            }],
+        },
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Return,
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    labels.insert(Label(2), 3);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("forward-looking command stays analyzable but unresolved");
+    assert_eq!(
+        facts.unresolved_outcomes(),
+        &[UnresolvedOutcomeProof::FoldedBsMatchUtfCommand {
+            instruction: InstructionOffset::new(1),
+            command: 0,
+        }]
+    );
+    let instruction = facts
+        .instruction(InstructionOffset::new(1))
+        .expect("bs_match facts");
+    assert!(instruction.internal_subsites().is_empty());
+
+    let execution = facts.compiler_execution_ir();
+    let node = execution
+        .instruction(InstructionOffset::new(1))
+        .expect("compiler bs_match node");
+    let statepoint = &node.statepoints()[0];
+    assert_eq!(statepoint.subsite, InstructionSubsite::BsMatchCommand(0));
+    assert!(node.statepoint_facts(statepoint).is_none());
 }
 
 #[test]
@@ -3468,7 +4226,9 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
     let mut analyzed_modules = 0usize;
     let mut analyzed_functions = 0usize;
     let mut failures = Vec::new();
-    let mut unresolved = Vec::new();
+    let mut unresolved_tail_calls = Vec::new();
+    let mut unresolved_bs_match = Vec::new();
+    let mut unresolved_internal_sites = Vec::new();
 
     for &name in dreamvm_test_fixtures::list_fixtures() {
         let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -3483,10 +4243,53 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                 Ok(facts) => {
                     analyzed_functions += 1;
                     for proof in facts.unresolved_outcomes() {
-                        let UnresolvedOutcomeProof::AtomicTailCallDeallocation {
-                            tail_call_instruction,
-                            ..
-                        } = proof;
+                        let tail_call_instruction = match proof {
+                            UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+                                tail_call_instruction,
+                                ..
+                            } => tail_call_instruction,
+                            UnresolvedOutcomeProof::FoldedBsMatchUtfCommand { .. } => {
+                                panic!(
+                                    "pinned OTP fixture contains a folded UTF bs_match command: {proof:?}"
+                                )
+                            }
+                            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                                gap:
+                                    BsMatchProofGap::LivePrefixInitializationUnproven { .. }
+                                    | BsMatchProofGap::SitePrerequisite { .. },
+                                ..
+                            } => {
+                                unresolved_bs_match.push((
+                                    name,
+                                    function.name.atom().as_str().to_owned(),
+                                    function.arity,
+                                    proof.clone(),
+                                ));
+                                continue;
+                            }
+                            UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                                gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+                                ..
+                            } => {
+                                unresolved_internal_sites.push((
+                                    name,
+                                    function.name.atom().as_str().to_owned(),
+                                    function.arity,
+                                    proof.clone(),
+                                ));
+                                continue;
+                            }
+                            UnresolvedOutcomeProof::UnprovenBsMatchCommand { .. } => {
+                                panic!(
+                                    "pinned OTP fixture has a malformed bs_match command: {proof:?}"
+                                )
+                            }
+                            UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                                ..
+                            } => {
+                                panic!("unexpected internal-site prerequisite gap: {proof:?}")
+                            }
+                        };
                         let dependent = facts
                             .instruction(*tail_call_instruction)
                             .expect("proof names an instruction in the function");
@@ -3495,7 +4298,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                             InstructionReachability::ProofDependent { .. }
                         ));
                         assert_eq!(dependent.term_uses(), &[Register::X(0)]);
-                        unresolved.push((
+                        unresolved_tail_calls.push((
                             name,
                             function.name.atom().as_str().to_owned(),
                             function.arity,
@@ -3546,8 +4349,20 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
         "semantic analysis rejected real lowered functions:\n{}",
         failures.join("\n")
     );
-    assert_eq!(unresolved.len(), 1, "unexpected unresolved outcome proofs");
-    let (fixture, function, arity, proof) = &unresolved[0];
+    assert!(
+        !unresolved_bs_match.is_empty(),
+        "fixture coverage must exercise fail-closed bs_match prerequisites"
+    );
+    assert!(
+        !unresolved_internal_sites.is_empty(),
+        "fixture coverage must exercise fail-closed catch_end prerequisites"
+    );
+    assert_eq!(
+        unresolved_tail_calls.len(),
+        1,
+        "unexpected unresolved tail-call proofs"
+    );
+    let (fixture, function, arity, proof) = &unresolved_tail_calls[0];
     assert_eq!(*fixture, "otp/application_controller");
     assert_eq!(function, "-load/2-fun-0-");
     assert_eq!(*arity, 2);

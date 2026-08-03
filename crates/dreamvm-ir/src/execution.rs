@@ -6,10 +6,10 @@ use erly_symbols::Mfa;
 use thiserror::Error;
 
 use crate::{
-    ControlFlowEdgeKind, DreamModule, FReg, FunctionFacts, FunctionIr, FunctionSourceIdentity,
-    Instruction, InstructionOffset, InstructionReachability, InstructionSource, InstructionSubsite,
-    Label, LogicalRegisterTransfer, ModuleSemanticIdentity, Register, SemanticEffect,
-    StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
+    DreamModule, ExecutionAction, FReg, FunctionFacts, FunctionIr, FunctionSourceIdentity,
+    Instruction, InstructionOffset, InstructionReachability, InstructionSite, InstructionSource,
+    InstructionSubsite, InstructionSubsiteFacts, Label, ModuleSemanticIdentity, Register,
+    SemanticEffect, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
 };
 
 /// Owned, backend-neutral compiler view of one lowered function.
@@ -165,7 +165,12 @@ impl CompilerExecutionIr {
         &self.instructions
     }
 
-    /// Iterate all reachable outcome actions in source and outcome order.
+    /// Iterate reachable whole-instruction CFG actions in source and outcome
+    /// order.
+    ///
+    /// Internal-subsite actions are intentionally excluded. Consumers obtain
+    /// them through [`ExecutionInstruction::internal_subsites`] or the joined
+    /// [`ExecutionInstruction::statepoint_facts`] projection.
     pub fn actions(&self) -> impl Iterator<Item = &ExecutionAction> {
         self.instructions
             .iter()
@@ -304,6 +309,7 @@ pub struct ExecutionInstruction {
     effects: Box<[SemanticEffect]>,
     statepoints: Box<[ExecutionStatepoint]>,
     actions: Box<[ExecutionAction]>,
+    internal_subsites: Box<[InstructionSubsiteFacts]>,
 }
 
 impl ExecutionInstruction {
@@ -345,28 +351,85 @@ impl ExecutionInstruction {
         &self.actions
     }
 
+    /// Analyzer-owned facts for reachable internal statepoint subsites.
+    pub fn internal_subsites(&self) -> &[InstructionSubsiteFacts] {
+        &self.internal_subsites
+    }
+
+    /// Return exact structural state and actions at one statepoint site.
+    ///
+    /// Whole-instruction facts come from instruction reachability and the
+    /// ordinary CFG. Internal facts are analyzer-owned and never inferred from
+    /// the containing instruction's aggregate actions.
+    pub fn statepoint_facts(
+        &self,
+        statepoint: &ExecutionStatepoint,
+    ) -> Option<ExecutionStatepointFacts<'_>> {
+        let site = statepoint.site();
+        if site.source() != self.source {
+            return None;
+        }
+        match site.subsite() {
+            InstructionSubsite::Instruction => {
+                let InstructionReachability::Reachable(pre_state) = self.reachability else {
+                    return None;
+                };
+                if self.actions.iter().any(|action| action.source != site) {
+                    return None;
+                }
+                Some(ExecutionStatepointFacts {
+                    site,
+                    pre_state,
+                    actions: &self.actions,
+                })
+            }
+            _ => self
+                .internal_subsites
+                .iter()
+                .find(|facts| facts.site() == site)
+                .filter(|facts| {
+                    facts
+                        .actions()
+                        .iter()
+                        .all(|action| action.source == facts.site())
+                })
+                .map(|facts| ExecutionStatepointFacts {
+                    site,
+                    pre_state: facts.pre_state(),
+                    actions: facts.actions(),
+                }),
+        }
+    }
+
     /// Whether this compiler node is reachable from the function entry.
     pub const fn is_reachable(&self) -> bool {
         !matches!(&self.reachability, InstructionReachability::Unreachable)
     }
 }
 
-/// One possible semantic control action after a lowered instruction.
-///
-/// An action is an owned, source-attributed projection of one
-/// [`crate::ControlFlowEdge`]. It states the exact logical outcome and register
-/// transfer without choosing a machine branch, call convention, side-exit
-/// encoding, or interpreter-resume ABI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecutionAction {
-    /// Instruction whose outcome performs this action.
-    pub source: InstructionSource,
-    /// Function-local target, or `None` when the action exits the function.
-    pub target: Option<InstructionSource>,
-    /// Exact semantic outcome.
-    pub kind: ControlFlowEdgeKind,
-    /// Logical register and frame transfer on this outcome.
-    pub transfer: LogicalRegisterTransfer,
+/// Borrowed exact facts for one reachable compiler statepoint.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionStatepointFacts<'facts> {
+    site: InstructionSite,
+    pre_state: crate::InstructionState,
+    actions: &'facts [ExecutionAction],
+}
+
+impl<'facts> ExecutionStatepointFacts<'facts> {
+    /// Return the exact semantic location.
+    pub const fn site(self) -> InstructionSite {
+        self.site
+    }
+
+    /// Return the structural state immediately before this site.
+    pub const fn pre_state(self) -> crate::InstructionState {
+        self.pre_state
+    }
+
+    /// Return every exact semantic outcome from this site.
+    pub const fn actions(self) -> &'facts [ExecutionAction] {
+        self.actions
+    }
 }
 
 /// One logical compiler statepoint at an instruction or command subsite.
@@ -385,6 +448,13 @@ pub struct ExecutionStatepoint {
     pub reason: StatepointReason,
     /// Authoritative root contract supplied by BEAM semantics.
     pub roots: StatepointRoots,
+}
+
+impl ExecutionStatepoint {
+    /// Return the canonical exact instruction/subsite location.
+    pub const fn site(&self) -> InstructionSite {
+        InstructionSite::new(self.source, self.subsite)
+    }
 }
 
 impl FunctionFacts {
@@ -417,10 +487,12 @@ impl From<&FunctionFacts> for CompilerExecutionIr {
                 offset: edge.source,
             };
             actions_by_instruction[local].push(ExecutionAction {
-                source,
-                target: edge.target.map(|offset| InstructionSource {
-                    function: facts.source,
-                    offset,
+                source: InstructionSite::instruction(source),
+                target: edge.target.map(|offset| {
+                    InstructionSite::instruction(InstructionSource {
+                        function: facts.source,
+                        offset,
+                    })
                 }),
                 kind: edge.kind.clone(),
                 transfer: edge.transfer.clone(),
@@ -451,6 +523,7 @@ impl From<&FunctionFacts> for CompilerExecutionIr {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 actions: actions.into_boxed_slice(),
+                internal_subsites: instruction.internal_subsites().into(),
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -472,8 +545,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BeamSourceIdentity, CallTarget, DreamModule, ExtFunc, FunctionIr, Instruction, Label,
-        LabelOffsets, RawBeamSha256,
+        BeamSourceIdentity, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc, FunctionIr,
+        Instruction, Label, LabelOffsets, RawBeamSha256,
     };
 
     fn module_bound_to(bif: BifRef, module_index: u32, function_index: u32) -> DreamModule {
@@ -709,5 +782,86 @@ mod tests {
             wrong_source_sequence.bind(&module),
             Err(CompilerExecutionBindingError::InstructionOffsetMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn statepoint_fact_join_rejects_a_disagreeing_action_source() {
+        let module_name = AtomIndex::pack("site_join".parse::<Atom>().unwrap(), 0, 0);
+        let function_name = AtomIndex::pack("entry".parse::<Atom>().unwrap(), 1, 0);
+        let mut labels = LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        labels.insert(Label(2), 6);
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::Allocate {
+                    stack_need: 1,
+                    live: 0,
+                },
+                Instruction::Catch {
+                    y: 0,
+                    fail: Label(2),
+                },
+                Instruction::CatchEnd { y: 0 },
+                Instruction::Deallocate { n: 1 },
+                Instruction::Return,
+                Instruction::Label { n: 2 },
+                Instruction::Deallocate { n: 1 },
+                Instruction::Return,
+            ],
+            labels,
+        );
+        let mut execution = module
+            .analyze_function(&module.functions[0])
+            .expect("valid catch_end instruction analyzes")
+            .compiler_execution_ir();
+        let statepoint = execution.instructions[3].statepoints()[0].clone();
+        assert!(
+            execution.instructions[3]
+                .statepoint_facts(&statepoint)
+                .is_none()
+        );
+
+        // Production analysis intentionally withholds this internal site until
+        // Y-initialization authority exists. Inject a test-only semantic fact
+        // to keep the exact action-source join itself covered.
+        let site = statepoint.site();
+        let InstructionReachability::Reachable(pre_state) = &execution.instructions[3].reachability
+        else {
+            panic!("catch_end is reachable");
+        };
+        let pre_state = *pre_state;
+        let mut action = execution.instructions[3].actions[0].clone();
+        action.source = site;
+        action.target = Some(InstructionSite::instruction(
+            execution.instructions[4].source,
+        ));
+        execution.instructions[3].internal_subsites =
+            Box::from([InstructionSubsiteFacts::for_test(
+                site,
+                pre_state,
+                Box::from([action]),
+            )]);
+        assert!(
+            execution.instructions[3]
+                .statepoint_facts(&statepoint)
+                .is_some()
+        );
+
+        let wrong_source = InstructionSite::instruction(execution.instructions[0].source);
+        execution.instructions[3].internal_subsites[0]
+            .replace_first_action_source_for_test(wrong_source);
+        assert!(
+            execution.instructions[3]
+                .statepoint_facts(&statepoint)
+                .is_none(),
+            "the projection/certification join must fail closed on source disagreement"
+        );
     }
 }

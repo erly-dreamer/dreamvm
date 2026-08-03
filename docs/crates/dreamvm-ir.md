@@ -121,6 +121,9 @@ rescanning for `FuncInfo` or inferring an end from label numbering.
   returns, exceptions, runtime completion, and receive resumption;
 - exact term and float definitions, caller-saved clobbers, and logical frame
   transfer on each edge;
+- exact structural pre-state and ordered source/target actions only at internal
+  sites whose validator prerequisites are proven, with typed unresolved facts
+  for unavailable sites;
 - orthogonal logical heap, frame, handler, mailbox, receive-marker, call,
   suspension, send-commit, and raise effects; and
 - statepoint root contracts, including each allocating subsite within a
@@ -133,6 +136,58 @@ rescanning for `FuncInfo` or inferring an end from label numbering.
 `BackendDataflow` requires the compiler to derive roots from its own dataflow.
 Heap ensure effects describe capacity only. They do not duplicate a live prefix
 or override the statepoint root contract.
+
+The per-command `bs_match` statepoints are DREAM semantic locations. OTP 29's
+loader expands the command list and may hoist one aggregate `test_heap` before
+the first heap-needing command. The logical command sites do not claim that
+OTP places a physical heap test at every command. Their root contracts and
+heap effects remain visible even when an exact command-local pre-state and
+action inventory is unavailable.
+
+Semantic analysis does not infer success-only behavior merely because OTP 29
+normally emits integer, binary, skip, and get-tail commands in ensured form. It
+replays the command-list `Ensured` argument used by `beam_validator`, beginning
+at zero. `ensure_at_least` accepts every positive context unit and replaces
+`Ensured` with its encoded size. `ensure_exactly` replaces it with its encoded
+stride. Equality widths are limited to 64 bits. Equality and skip subtract
+their encoded width or stride. Fixed integer and binary extraction subtract
+the encoded `Size`, not `Size * Unit`. Source bit-field limits are separate
+compiler and loader obligations; this replay does not invent a 256-unit cap.
+`get_tail` obtains its concrete tail unit from the outer context type and resets
+`Ensured` to zero. Once any command is intrinsically invalid or unsupported,
+every later command receives a typed prior-command gap; a later ensure cannot
+make an OTP-invalid list certifiable again.
+
+The outer `bs_match` validator also proves that the context register has the
+concrete match-context type and that the whole Y frame is initialized before
+an allocating command. The current structural IR owns neither proof. It also
+does not own the concrete context unit required by `get_tail`. Literal context
+operands are invalid; X and Y context registers fail closed with a missing type
+proof. Consequently every current allocating command site has roots and an
+effect but no exact internal pre-state, actions, or native certificate,
+including commands with `live = 0`.
+
+OTP `verify_live/2` accepts a live count from 0 through 1023 and additionally
+proves that every X register below that count is initialized. Retaining an X
+context inside the prefix is necessary but not sufficient. A reachable command
+with `live > 0` therefore records `LivePrefixInitializationUnproven` in addition
+to its outer prerequisite gaps. Function arity and compiler provenance are not
+used as substitutes for missing proof. A context outside the live prefix or an
+invalid live count poisons the suffix because the validator rejects it;
+unavailable analyzer authority alone does not rewrite the otherwise valid
+`Ensured` replay. Ensure and literal-match failure remains represented by the
+instruction-wide branch outcome. Forward-looking folded UTF command variants
+are not emitted by the pinned compiler. A reachable occurrence records
+`UnresolvedOutcomeProof::FoldedBsMatchUtfCommand`, poisons its suffix, and
+likewise remains unavailable for native admission.
+
+`catch_end` retains logical stacktrace and exit-tuple statepoints with their
+sparse root contracts and effects. Both may allocate after OTP verifies every
+Y register in the frame is initialized. Structural state currently tracks
+frame shape, not that whole-frame initialization proof, so both internal sites
+record `WholeFrameYInitializationUnavailable` and expose no pre-state or action
+inventory. The broader normal, throw, error, and exit entry split remains
+instruction-wide.
 
 Analysis validates structural rules only on reachable instructions. This is
 necessary because length-preserving loader rewrites leave dead residual
@@ -189,8 +244,12 @@ logical overlay rather than another opcode definition:
   source-stable function identity and module-global offset. It retains the
   instruction's reachability, accesses, definitions, and ordered orthogonal
   effects without copying its term-bearing operands.
-- `ExecutionAction` projects one reachable CFG outcome, its optional
-  function-local target, and its complete logical register and frame transfer.
+- `InstructionSite` is the canonical exact location for an action source or
+  target. It combines one source-stable instruction with its instruction,
+  command, or conditional-construction subsite without parallel fields that
+  can disagree.
+- `ExecutionAction` projects one reachable CFG outcome, its optional exact
+  site target, and its complete logical register and frame transfer.
   Statically known external and intercept targets use canonical
   `erly_symbols::Mfa`; local targets use source labels; `fun` and `apply`
   retain typed dynamic arity.
@@ -198,6 +257,11 @@ logical overlay rather than another opcode definition:
   `bs_match` command, or conditional `catch_end` subsite. Prefix and sparse
   roots are complete opcode contracts. `BackendDataflow` makes the compiler's
   own dataflow authoritative when the opcode supplies no independent set.
+- `ExecutionInstruction::statepoint_facts` joins one statepoint with its exact
+  structural pre-state and ordered actions. Whole-instruction statepoints use
+  the existing CFG actions. Internal statepoints use only analyzer-owned
+  subsite facts and never borrow the aggregate instruction action set. The join
+  fails closed unless every returned action names that exact site as its source.
 
 The overlay keeps dead residual instructions and unresolved source proofs
 explicit. It does not classify effects into replay-safe groups or select term
@@ -205,6 +269,14 @@ storage, root slots, stack maps, spills, synchronization masks, helper calling
 conventions, side-exit records, or a native ABI. Those decisions require the
 later running-state and backend work. The interpreter's `Instruction` match
 remains the semantic authority.
+
+The current overlay is owned and cloned from `FunctionFacts`, so compiler peak
+memory can temporarily contain both representations. Requested-byte reporting
+for the overlay covers its projected instruction, subsite, action, and direct
+payload storage only. It excludes the simultaneous `FunctionFacts` owner,
+allocator headers, and capacity slack. The duplication is deleted or measured
+as one combined compiler peak when compilation moves to a single consuming
+semantic owner; it is not descriptor or process-resident memory.
 
 `CompilerExecutionIr` is source-stable. It contains no `AtomIndex`, `BifRef`,
 compiler-context address, or other VM-local dispatch state, so independent
@@ -515,11 +587,16 @@ representation, not an OTP oracle.
 Focused semantic-fact checks cover recursive calls and branch joins, exact
 frame opening, trimming, and closing in `bif_reduction_cost:reds/1`, try-handler
 restoration and `try_case` X-register invalidation in
-`try_catch_test:safe_divide/2`, conditional sparse `catch_end` roots in
-`try_catch_test:catch_throw/1`, receive message and timeout resumes, fused
-fun-tail dead residuals, and per-command `bs_match` liveness. Compiler-overlay
-checks preserve exact send and mailbox commit effects and actions in
-`trace_events`, plus every allocating command statepoint in `bin_match`. A
+`try_catch_test:safe_divide/2`, conditional sparse `catch_end` roots and typed
+whole-frame Y-initialization blockers in `try_catch_test:catch_throw/1`, receive
+message and timeout resumes, fused fun-tail dead residuals, and per-command
+`bs_match` liveness with actions withheld for exact outer prerequisite gaps.
+Constructed command lists pin OTP's encoded-size replay, positive ensure-unit
+boundaries, context and Y-initialization blockers, invalid suffix poisoning,
+and the typed folded UTF outcome.
+Compiler-overlay checks preserve exact send and mailbox commit effects and
+actions in `trace_events`, plus every allocating command statepoint and its
+fail-closed missing site facts in `bin_match`. A
 constructed multi-VM binding checks prove one equal source-stable overlay
 resolves each load's distinct packed atoms and `BifRef`, and rejects a wrong
 source, MFA, range, or source sequence. Compile-fail examples prove the binding

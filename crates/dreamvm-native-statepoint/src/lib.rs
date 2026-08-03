@@ -35,9 +35,10 @@ use std::ops::Range;
 
 use dreamvm_ir::{
     CompilerExecutionIr, ControlFlowEdgeKind, ExecutionAction, ExecutionStatepoint, FReg,
-    FunctionSourceIdentity, InstructionOffset, InstructionReachability, InstructionSource,
-    InstructionState, InstructionSubsite, MailboxEffect, Register, SemanticEffect,
-    SemanticEffectKind, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
+    FunctionSourceIdentity, InstructionOffset, InstructionReachability, InstructionSite,
+    InstructionSource, InstructionState, InstructionSubsite, InstructionSubsiteFacts,
+    MailboxEffect, Register, SemanticEffect, SemanticEffectKind, StatepointReason, StatepointRoots,
+    UnresolvedOutcomeProof,
 };
 use thiserror::Error;
 
@@ -353,19 +354,19 @@ pub struct StatepointSyncOutput {
 /// Semantic resume point derived from one authoritative CFG action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StaticResumePoint {
-    /// Resume at the exact target instruction.
-    Instruction(InstructionSource),
+    /// Resume at the exact target instruction subsite.
+    Site(InstructionSite),
     /// Leave the current function through the named outcome family.
     LeaveFunction,
 }
 
-/// Instruction-local semantic action ordinal.
+/// Statepoint-site-local semantic action ordinal.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StaticActionId(u32);
 
 impl StaticActionId {
-    /// Return the canonical action ordinal in the IR node.
+    /// Return the canonical action ordinal at the statepoint site.
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -553,7 +554,7 @@ impl StaticStatepointDescriptor {
         self.reason
     }
 
-    /// Return the exact structural state before the source instruction.
+    /// Return the exact structural state before the statepoint subsite.
     pub const fn pre_state(&self) -> InstructionState {
         self.pre_state
     }
@@ -1000,11 +1001,14 @@ pub enum StatepointSchemaObservationField {
     BoxedPayloadRequestedBytes,
 }
 
-/// Exact static counts and requested memory owned by a certificate.
+/// Exact static counts plus separately classified requested memory observed by
+/// a certificate.
 ///
-/// Requested boxed payload excludes allocator headers, capacity slack,
-/// retained runtime bytes, code binding state, and resident process storage.
-/// Those quantities remain unavailable rather than being inferred.
+/// Requested borrowed-overlay and boxed payload bytes exclude allocator
+/// headers and capacity slack. Borrowed-overlay bytes also exclude the
+/// simultaneously live semantic source from which the overlay is cloned.
+/// Retained runtime bytes, code binding state, and resident process storage
+/// remain unavailable rather than being inferred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatepointSchemaObservation {
     /// Verified descriptors.
@@ -1036,8 +1040,12 @@ pub struct StatepointSchemaObservation {
     /// Requested bytes for descriptor Rust owners.
     pub descriptor_owner_requested_bytes: usize,
     /// Requested owner and directly boxed payload bytes for the borrowed
-    /// [`CompilerExecutionIr`]. This is reported separately and is not
-    /// retained descriptor memory.
+    /// [`CompilerExecutionIr`] overlay. This includes projected instruction,
+    /// subsite, and action payload, but excludes allocator headers and capacity
+    /// slack. It also excludes the simultaneously live
+    /// [`dreamvm_ir::FunctionFacts`] source from which the current owned
+    /// overlay is cloned. This is reported separately as compiler-only memory
+    /// and is not retained descriptor memory.
     pub borrowed_execution_ir_requested_bytes: usize,
     /// Requested bytes in all boxed descriptor and identity payloads.
     pub boxed_payload_requested_bytes: usize,
@@ -1597,10 +1605,10 @@ pub enum StatepointSchemaBlocker {
         /// Statepoint missing the inventory.
         statepoint: ExecutionStatepoint,
     },
-    /// The IR carries only instruction-wide CFG actions for an internal
-    /// statepoint subsite, so an exact subsite action set is unavailable.
-    SubsiteActionsUnattributed {
-        /// Internal subsite that remains uncertifiable.
+    /// Semantic IR has no exact structural state and action inventory for one
+    /// reachable statepoint site.
+    StatepointSiteFactsUnavailable {
+        /// Statepoint whose exact site facts remain unavailable.
         statepoint: ExecutionStatepoint,
     },
     /// One instruction has more actions than the compact schema can identify.
@@ -2179,10 +2187,9 @@ fn required_effect_protocol(effect: SemanticEffect) -> StatepointEffectProtocol 
 }
 
 fn action_resume(action: &ExecutionAction) -> StaticResumePoint {
-    action.target.map_or(
-        StaticResumePoint::LeaveFunction,
-        StaticResumePoint::Instruction,
-    )
+    action
+        .target
+        .map_or(StaticResumePoint::LeaveFunction, StaticResumePoint::Site)
 }
 
 fn is_exception_action(action: &ExecutionAction) -> bool {
@@ -2893,7 +2900,7 @@ fn validate_policy(
 fn verify_descriptor(
     id: StaticStatepointId,
     pre_state: InstructionState,
-    node_actions: &[ExecutionAction],
+    site_actions: &[ExecutionAction],
     node_effects: &[SemanticEffect],
     result: &StatepointCompilerResult,
     blockers: &mut StatepointSchemaBlockerInventory,
@@ -2962,7 +2969,7 @@ fn verify_descriptor(
         statepoint,
         result.synchronization.as_ref(),
         &materialize,
-        node_actions.len(),
+        site_actions.len(),
         blockers,
     );
     let reload = match &result.reload {
@@ -3032,43 +3039,32 @@ fn verify_descriptor(
         }
     };
 
-    let (actions, exception) = if statepoint.subsite == InstructionSubsite::Instruction {
-        let actions = match &result.actions {
-            Some(supplied) => {
-                validate_actions(statepoint, node_actions, supplied, &materialize, blockers)
-            }
-            None => {
-                blockers.push(StatepointSchemaBlocker::MissingActionInventory {
-                    statepoint: statepoint.clone(),
-                });
-                Box::new([])
-            }
-        };
-        let exception = match &result.exception {
-            Some(supplied) => validate_exception(
-                statepoint,
-                node_actions,
-                &effects_at_subsite,
-                supplied,
-                &materialize,
-                blockers,
-            ),
-            None => {
-                blockers.push(StatepointSchemaBlocker::MissingExceptionResolution {
-                    statepoint: statepoint.clone(),
-                });
-                StatepointExceptionRequirement::NotApplicable
-            }
-        };
-        (actions, exception)
-    } else {
-        blockers.push(StatepointSchemaBlocker::SubsiteActionsUnattributed {
-            statepoint: statepoint.clone(),
-        });
-        (
-            Vec::<StatepointActionRequirement>::new().into_boxed_slice(),
-            StatepointExceptionRequirement::NotApplicable,
-        )
+    let actions = match &result.actions {
+        Some(supplied) => {
+            validate_actions(statepoint, site_actions, supplied, &materialize, blockers)
+        }
+        None => {
+            blockers.push(StatepointSchemaBlocker::MissingActionInventory {
+                statepoint: statepoint.clone(),
+            });
+            Box::new([])
+        }
+    };
+    let exception = match &result.exception {
+        Some(supplied) => validate_exception(
+            statepoint,
+            site_actions,
+            &effects_at_subsite,
+            supplied,
+            &materialize,
+            blockers,
+        ),
+        None => {
+            blockers.push(StatepointSchemaBlocker::MissingExceptionResolution {
+                statepoint: statepoint.clone(),
+            });
+            StatepointExceptionRequirement::NotApplicable
+        }
     };
 
     let policy = validate_policy(statepoint, result.policy.as_ref(), blockers);
@@ -3177,6 +3173,12 @@ fn borrowed_execution_ir_requested_bytes(
             instruction.actions().len(),
             size_of::<ExecutionAction>(),
         )?;
+        checked_observation_bytes(
+            field,
+            &mut bytes,
+            instruction.internal_subsites().len(),
+            size_of::<InstructionSubsiteFacts>(),
+        )?;
         for statepoint in instruction.statepoints() {
             if let StatepointRoots::Exact(registers) = &statepoint.roots {
                 checked_observation_bytes(
@@ -3193,6 +3195,21 @@ fn borrowed_execution_ir_requested_bytes(
                 &mut bytes,
                 action_direct_payload_bytes(action, field)?,
             )?;
+        }
+        for subsite in instruction.internal_subsites() {
+            checked_observation_bytes(
+                field,
+                &mut bytes,
+                subsite.actions().len(),
+                size_of::<ExecutionAction>(),
+            )?;
+            for action in subsite.actions() {
+                checked_observation_add(
+                    field,
+                    &mut bytes,
+                    action_direct_payload_bytes(action, field)?,
+                )?;
+            }
         }
     }
     Ok(bytes)
@@ -3357,8 +3374,8 @@ fn certificate_observation(
 /// The verifier derives source, roots, structural state, ordered actions, and
 /// ordered effects only from `execution`. Compiler results may resolve only
 /// the physical and policy facts that semantic IR deliberately does not own.
-/// Internal instruction subsites remain rejected until their CFG actions gain
-/// exact semantic attribution.
+/// Internal instruction subsites certify only when the execution IR supplies
+/// their exact pre-state and action inventory.
 ///
 /// The returned certificate borrows `execution`; it is a transient planning
 /// proof rather than a text-artifact or runtime binding.
@@ -3423,14 +3440,15 @@ pub fn verify_statepoint_schema<'execution>(
                     proof: proof.clone(),
                 });
             }
-            InstructionReachability::Reachable(pre_state) => {
-                expected.extend(
-                    instruction
-                        .statepoints()
-                        .iter()
-                        .cloned()
-                        .map(|statepoint| (statepoint, *pre_state)),
-                );
+            InstructionReachability::Reachable(_) => {
+                for statepoint in instruction.statepoints().iter().cloned() {
+                    if instruction.statepoint_facts(&statepoint).is_none() {
+                        blockers.push(StatepointSchemaBlocker::StatepointSiteFactsUnavailable {
+                            statepoint: statepoint.clone(),
+                        });
+                    }
+                    expected.push(statepoint);
+                }
             }
         }
     }
@@ -3445,7 +3463,7 @@ pub fn verify_statepoint_schema<'execution>(
         Ok(keys) => keys,
         Err(error) => return Err(blockers.into_resource_rejection(error)),
     };
-    for (statepoint, _) in &expected {
+    for statepoint in &expected {
         if !expected_keys.insert(StatepointKey::from(statepoint)) {
             blockers.push(
                 StatepointSchemaBlocker::DuplicateSemanticStatepointIdentity {
@@ -3484,7 +3502,7 @@ pub fn verify_statepoint_schema<'execution>(
             Ok(descriptors) => descriptors,
             Err(error) => return Err(blockers.into_resource_rejection(error)),
         };
-    for (ordinal, (statepoint, pre_state)) in expected.iter().enumerate() {
+    for (ordinal, statepoint) in expected.iter().enumerate() {
         let key = StatepointKey::from(statepoint);
         let result = match results_by_key.get(&key) {
             None => {
@@ -3517,10 +3535,13 @@ pub fn verify_statepoint_schema<'execution>(
             });
             continue;
         };
+        let Some(site_facts) = node.statepoint_facts(statepoint) else {
+            continue;
+        };
         if let Some(descriptor) = verify_descriptor(
             StaticStatepointId(ordinal),
-            *pre_state,
-            node.actions(),
+            site_facts.pre_state(),
+            site_facts.actions(),
             node.effects(),
             result,
             &mut blockers,
@@ -3550,7 +3571,10 @@ pub fn verify_statepoint_schema<'execution>(
 mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{AtomLowerer, DreamModule, FrameTransfer, Instruction, Operand, lower};
+    use dreamvm_ir::{
+        AtomLowerer, BsMatchProofGap, DreamModule, FrameTransfer, Instruction,
+        InternalSiteProofGap, Operand, lower,
+    };
     use dreamvm_loader::parse_beam;
     use dreamvm_term::AtomIndex;
 
@@ -3706,7 +3730,9 @@ mod tests {
         )
     }
 
-    fn complete_test_results(execution: &CompilerExecutionIr) -> Vec<StatepointCompilerResult> {
+    fn test_results_for_exact_sites(
+        execution: &CompilerExecutionIr,
+    ) -> Vec<StatepointCompilerResult> {
         let mut results = Vec::new();
         for node in execution
             .instructions()
@@ -3716,6 +3742,9 @@ mod tests {
             for statepoint in node.statepoints() {
                 // This is synthetic compiler evidence for verifier tests. It
                 // does not assert that the current emitter computed dataflow.
+                let Some(site_facts) = node.statepoint_facts(statepoint) else {
+                    continue;
+                };
                 let semantic_roots = test_only_exact_roots(statepoint);
                 let effects_at_subsite = node
                     .effects()
@@ -3723,7 +3752,7 @@ mod tests {
                     .filter(|effect| effect.subsite == statepoint.subsite)
                     .copied()
                     .collect::<Vec<_>>();
-                let exception_required = node.actions().iter().any(is_exception_action)
+                let exception_required = site_facts.actions().iter().any(is_exception_action)
                     || effects_at_subsite
                         .iter()
                         .any(|effect| matches!(effect.kind, SemanticEffectKind::Raise(_)));
@@ -3750,7 +3779,7 @@ mod tests {
                     .map(|(ordinal, value)| test_only_location(value, ordinal as u32))
                     .collect::<Vec<_>>();
                 let storage = test_only_storage(statepoint, &locations);
-                let actions = node
+                let actions = site_facts
                     .actions()
                     .iter()
                     .enumerate()
@@ -3843,6 +3872,22 @@ mod tests {
         results
     }
 
+    fn complete_test_results(execution: &CompilerExecutionIr) -> Vec<StatepointCompilerResult> {
+        let expected = execution
+            .instructions()
+            .iter()
+            .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
+            .map(|node| node.statepoints().len())
+            .sum::<usize>();
+        let results = test_results_for_exact_sites(execution);
+        assert_eq!(
+            results.len(),
+            expected,
+            "test fixture contains a statepoint without exact semantic site facts"
+        );
+        results
+    }
+
     fn rejection_has(
         rejection: &StatepointSchemaRejection,
         predicate: impl Fn(&StatepointSchemaBlocker) -> bool,
@@ -3928,7 +3973,7 @@ mod tests {
     }
 
     #[test]
-    fn real_sparse_subsites_preserve_non_prefix_roots_and_block_unknown_actions() {
+    fn real_sparse_subsites_fail_closed_without_y_initialization_proof() {
         let (_module, execution) = fixture_execution("try_catch_test", "catch_throw", 1);
         let sparse = execution
             .statepoints()
@@ -3945,16 +3990,131 @@ mod tests {
             StatepointRoots::Exact(roots) => !roots.contains(&Register::X(0)),
             _ => false,
         }));
+        for statepoint in &sparse {
+            let node = execution
+                .instruction(statepoint.source.offset)
+                .expect("sparse statepoint source belongs to execution IR");
+            assert!(node.statepoint_facts(statepoint).is_none());
+            assert!(execution.unresolved_outcomes().iter().any(|proof| matches!(
+                proof,
+                UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                    instruction,
+                    subsite,
+                    gap: dreamvm_ir::InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+                } if *instruction == statepoint.source.offset && *subsite == statepoint.subsite
+            )));
+        }
 
-        let rejection = expect_rejection(&execution, &complete_test_results(&execution));
+        let rejection = expect_rejection(&execution, &[]);
         assert!(rejection_has(&rejection, |blocker| matches!(
             blocker,
-            StatepointSchemaBlocker::SubsiteActionsUnattributed { statepoint }
+            StatepointSchemaBlocker::UnresolvedOutcome {
+                proof: UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable { .. }
+            }
+        )));
+        assert!(rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::StatepointSiteFactsUnavailable { statepoint }
                 if matches!(
                     statepoint.subsite,
                     InstructionSubsite::CatchEndStacktrace
                         | InstructionSubsite::CatchEndExitTuple
                 )
+        )));
+    }
+
+    #[test]
+    fn real_bs_match_subsites_fail_closed_without_outer_validator_proofs() {
+        let (_module, execution) = fixture_execution("bin_match", "parse_header", 1);
+        assert!(execution.unresolved_outcomes().iter().any(|proof| matches!(
+            proof,
+            UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                gap: dreamvm_ir::BsMatchProofGap::SitePrerequisite { .. },
+                ..
+            }
+        )));
+        let commands = execution
+            .instructions()
+            .iter()
+            .flat_map(|node| node.statepoints().iter())
+            .filter(|statepoint| {
+                matches!(statepoint.subsite, InstructionSubsite::BsMatchCommand(_))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 3);
+        assert_eq!(
+            commands
+                .iter()
+                .map(|statepoint| (statepoint.subsite, statepoint.roots.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    InstructionSubsite::BsMatchCommand(1),
+                    StatepointRoots::LiveXPrefix(1),
+                ),
+                (
+                    InstructionSubsite::BsMatchCommand(2),
+                    StatepointRoots::LiveXPrefix(2),
+                ),
+                (
+                    InstructionSubsite::BsMatchCommand(3),
+                    StatepointRoots::LiveXPrefix(3),
+                ),
+            ]
+        );
+        for (statepoint, live) in commands.iter().zip([1, 2, 3]) {
+            let node = execution
+                .instruction(statepoint.source.offset)
+                .expect("statepoint source belongs to execution IR");
+            assert!(node.statepoint_facts(statepoint).is_none());
+            let InstructionSubsite::BsMatchCommand(command) = statepoint.subsite else {
+                unreachable!("filtered command statepoint")
+            };
+            for gap in [
+                InternalSiteProofGap::MatchContextTypeUnavailable,
+                InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+            ] {
+                assert!(execution.unresolved_outcomes().iter().any(|proof| matches!(
+                    proof,
+                    UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        command: actual_command,
+                        gap: BsMatchProofGap::SitePrerequisite { gap: actual_gap },
+                        ..
+                    } if *actual_command == command && *actual_gap == gap
+                )));
+            }
+            assert!(execution.unresolved_outcomes().iter().any(|proof| matches!(
+                proof,
+                UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                    command: actual_command,
+                    gap: BsMatchProofGap::LivePrefixInitializationUnproven {
+                        live: actual_live,
+                    },
+                    ..
+                } if *actual_command == command && *actual_live == live
+            )));
+        }
+        assert!(
+            !execution.unresolved_outcomes().iter().any(|proof| matches!(
+                proof,
+                UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                    gap: BsMatchProofGap::PriorCommandUnresolved { .. },
+                    ..
+                }
+            ))
+        );
+
+        let rejection = expect_rejection(&execution, &[]);
+        assert!(rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::UnresolvedOutcome {
+                proof: UnresolvedOutcomeProof::UnprovenBsMatchCommand { .. }
+            }
+        )));
+        assert!(rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::StatepointSiteFactsUnavailable { statepoint }
+                if matches!(statepoint.subsite, InstructionSubsite::BsMatchCommand(_))
         )));
     }
 
@@ -4442,7 +4602,7 @@ mod tests {
     #[test]
     fn exception_recipes_reference_exact_retained_handler_actions() {
         let (_module, execution) = fixture_execution("try_catch_test", "catch_throw", 1);
-        let results = complete_test_results(&execution);
+        let results = test_results_for_exact_sites(&execution);
         let result = results
             .iter()
             .find(|result| {
@@ -4627,7 +4787,7 @@ mod tests {
         );
 
         let (_module, execution) = fixture_execution("try_catch_test", "catch_throw", 1);
-        let mut empty_recipe = complete_test_results(&execution);
+        let mut empty_recipe = test_results_for_exact_sites(&execution);
         let result = empty_recipe
             .iter_mut()
             .find(|result| {

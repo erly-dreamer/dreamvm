@@ -90,6 +90,52 @@ pub struct InstructionSource {
     pub offset: InstructionOffset,
 }
 
+/// Exact semantic location within one lowered instruction.
+///
+/// This is the canonical source and target identity for statepoint-local
+/// control actions. Whole-instruction actions use [`InstructionSubsite::Instruction`];
+/// internal actions retain the exact command or conditional construction site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstructionSite {
+    instruction: InstructionSource,
+    subsite: InstructionSubsite,
+}
+
+impl InstructionSite {
+    /// Name one exact instruction and subsite.
+    pub const fn new(instruction: InstructionSource, subsite: InstructionSubsite) -> Self {
+        Self {
+            instruction,
+            subsite,
+        }
+    }
+
+    /// Name the whole-instruction site for one source.
+    pub const fn instruction(instruction: InstructionSource) -> Self {
+        Self::new(instruction, InstructionSubsite::Instruction)
+    }
+
+    /// Return the containing instruction identity.
+    pub const fn source(self) -> InstructionSource {
+        self.instruction
+    }
+
+    /// Return the module-global instruction offset.
+    pub const fn offset(self) -> InstructionOffset {
+        self.instruction.offset
+    }
+
+    /// Return the owning function generation.
+    pub const fn function(self) -> FunctionSourceIdentity {
+        self.instruction.function
+    }
+
+    /// Return the exact instruction-local subsite.
+    pub const fn subsite(self) -> InstructionSubsite {
+        self.subsite
+    }
+}
+
 /// Logical stack-frame shape before an instruction executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameState {
@@ -385,7 +431,8 @@ pub enum CallTarget {
 ///
 /// These entries are explicit analysis results, not inferred dead code. A
 /// compiler may still consume all independent source, use/definition,
-/// effect, and liveness facts while declining the dependent frame transfer.
+/// effect, and liveness facts while declining the dependent transfer or
+/// internal-site action.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum UnresolvedOutcomeProof {
     /// DREAM split one atomic BEAM tail-call opcode into `Deallocate` and a
@@ -402,6 +449,136 @@ pub enum UnresolvedOutcomeProof {
         open_slots: u16,
         /// Exact source call target.
         target: CallTarget,
+    },
+    /// The executable IR retained a forward-looking folded UTF command that
+    /// the pinned OTP compiler does not emit in a `bs_match` command list.
+    /// Exact command-local success and failure actions are therefore unknown.
+    FoldedBsMatchUtfCommand {
+        /// Lowered `bs_match` instruction.
+        instruction: InstructionOffset,
+        /// Zero-based command subsite within the instruction.
+        command: u32,
+    },
+    /// One `bs_match` command lacks a command-sequence or outer-site proof
+    /// required to treat its runtime helper as an ensured, success-only
+    /// operation.
+    ///
+    /// DREAM can construct executable IR that the pinned OTP validator rejects.
+    /// Semantic analysis therefore proves the remaining-bit invariant from the
+    /// command list itself instead of trusting compiler provenance.
+    UnprovenBsMatchCommand {
+        /// Lowered `bs_match` instruction.
+        instruction: InstructionOffset,
+        /// Zero-based command subsite within the instruction.
+        command: u32,
+        /// Remaining-bit knowledge immediately before the command.
+        remaining: BsMatchRemainingProof,
+        /// Exact proof obligation that was not satisfied.
+        gap: BsMatchProofGap,
+    },
+    /// One internal statepoint lacks an outer validator prerequisite that the
+    /// current semantic state does not own.
+    InternalSitePrerequisiteUnavailable {
+        /// Containing lowered instruction.
+        instruction: InstructionOffset,
+        /// Exact internal statepoint subsite.
+        subsite: InstructionSubsite,
+        /// Missing validator prerequisite.
+        gap: InternalSiteProofGap,
+    },
+}
+
+/// Analyzer-owned replay of OTP's `Ensured` argument while validating a
+/// `bs_match` command list.
+///
+/// OTP does not interpret this as the runtime bit width of a field. Both
+/// ensure commands replace it with their encoded size, and each equality,
+/// skip, or fixed extraction subtracts its encoded command size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BsMatchRemainingProof {
+    /// An earlier command made the replay unavailable.
+    Unproven,
+    /// Current validator `Ensured` value.
+    Ensured(u64),
+}
+
+impl BsMatchRemainingProof {
+    fn consume(self, size: u64) -> Option<Self> {
+        match self {
+            Self::Unproven => None,
+            Self::Ensured(remaining) => remaining.checked_sub(size).map(Self::Ensured),
+        }
+    }
+}
+
+/// Missing outer validator authority for an internal statepoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InternalSiteProofGap {
+    /// The `bs_match` context operand is a literal, which cannot hold a match
+    /// context.
+    InvalidMatchContextOperand,
+    /// Semantic state does not yet carry the outer validator's proof that the
+    /// context register contains a match context.
+    MatchContextTypeUnavailable,
+    /// Semantic state does not yet carry the context's concrete tail unit,
+    /// which `get_tail` obtains from the context type rather than its encoded
+    /// command unit.
+    MatchContextTailUnitUnavailable,
+    /// Semantic state tracks frame shape but not OTP's whole-frame
+    /// initialized-Y obligation at a potentially allocating site.
+    WholeFrameYInitializationUnavailable,
+}
+
+/// Exact reason a `bs_match` command cannot receive success-only site facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BsMatchProofGap {
+    /// `ensure_at_least` carries a zero context unit.
+    InvalidEnsureUnit {
+        /// Rejected unit.
+        unit: u32,
+    },
+    /// A literal equality width exceeds the pinned validator's 64-bit form.
+    InvalidEqWidth {
+        /// Rejected literal width.
+        bits: u64,
+    },
+    /// The validator's current `Ensured` value is smaller than this encoded
+    /// command size.
+    InsufficientEnsuredBits {
+        /// Encoded size subtracted by OTP's command validator.
+        required: u64,
+    },
+    /// The pinned OTP validator accepts only fixed integer sizes in this
+    /// command shape; `all` is normalized to `get_tail` before validation.
+    VariableBinarySize,
+    /// The command's live-X prefix does not retain an X-register match context.
+    ContextOutsideLivePrefix {
+        /// Match-context X-register index.
+        context: u16,
+        /// Command live-X prefix length.
+        live: u32,
+    },
+    /// The command live count exceeds the pinned validator's X-register cap.
+    InvalidLiveCount {
+        /// Rejected live-X prefix length.
+        live: u32,
+    },
+    /// Structural IR cannot yet prove that every X register below `live` is
+    /// initialized, as required by OTP `verify_live/2`.
+    LivePrefixInitializationUnproven {
+        /// Live-X prefix whose initialization needs an independent authority.
+        live: u32,
+    },
+    /// An outer instruction/site prerequisite is unavailable.
+    SitePrerequisite {
+        /// Exact missing prerequisite.
+        gap: InternalSiteProofGap,
+    },
+    /// An earlier invalid or unsupported command makes the entire suffix
+    /// unacceptable to the pinned validator.
+    PriorCommandUnresolved {
+        /// First command that invalidated the command-list proof.
+        command: u32,
     },
 }
 
@@ -596,6 +773,69 @@ pub struct ControlFlowEdge {
     pub transfer: LogicalRegisterTransfer,
 }
 
+/// One exact source/subsite-attributed semantic control action.
+///
+/// Whole-instruction compiler actions and internal statepoint actions share
+/// this representation so a source or target subsite cannot disagree with a
+/// parallel instruction-only location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionAction {
+    /// Exact semantic site whose outcome performs this action.
+    pub source: InstructionSite,
+    /// Exact semantic target, or `None` when the action exits the function.
+    pub target: Option<InstructionSite>,
+    /// Exact semantic outcome.
+    pub kind: ControlFlowEdgeKind,
+    /// Logical register and frame transfer on this outcome.
+    pub transfer: LogicalRegisterTransfer,
+}
+
+/// Exact structural state and actions at one internal instruction subsite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionSubsiteFacts {
+    site: InstructionSite,
+    pre_state: InstructionState,
+    actions: Box<[ExecutionAction]>,
+}
+
+impl InstructionSubsiteFacts {
+    /// Return the exact source and subsite identity.
+    pub const fn site(&self) -> InstructionSite {
+        self.site
+    }
+
+    /// Return the exact frame and nearest handler before this subsite.
+    pub const fn pre_state(&self) -> InstructionState {
+        self.pre_state
+    }
+
+    /// Return all exact semantic outcomes from this subsite.
+    pub fn actions(&self) -> &[ExecutionAction] {
+        &self.actions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        site: InstructionSite,
+        pre_state: InstructionState,
+        actions: Box<[ExecutionAction]>,
+    ) -> Self {
+        Self {
+            site,
+            pre_state,
+            actions,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_first_action_source_for_test(&mut self, source: InstructionSite) {
+        self.actions
+            .first_mut()
+            .expect("test subsite has an action")
+            .source = source;
+    }
+}
+
 /// Owned semantic facts for one instruction in a canonical function range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstructionFacts {
@@ -609,6 +849,7 @@ pub struct InstructionFacts {
     float_definitions: Box<[FReg]>,
     effects: Box<[SemanticEffect]>,
     liveness_inputs: Box<[LivenessInput]>,
+    internal_subsites: Box<[InstructionSubsiteFacts]>,
 }
 
 impl InstructionFacts {
@@ -644,6 +885,11 @@ impl InstructionFacts {
     /// Exact statepoint and GC liveness inputs.
     pub fn liveness_inputs(&self) -> &[LivenessInput] {
         &self.liveness_inputs
+    }
+
+    /// Exact structural state and actions for internal statepoint subsites.
+    pub fn internal_subsites(&self) -> &[InstructionSubsiteFacts] {
+        &self.internal_subsites
     }
 
     /// Whether the instruction is reachable from the function entry.
@@ -1630,6 +1876,7 @@ impl DreamModule {
                 float_definitions: float_definitions.into_boxed_slice(),
                 effects: effects.into_boxed_slice(),
                 liveness_inputs: liveness_inputs.into_boxed_slice(),
+                internal_subsites: Box::new([]),
             });
         }
 
@@ -1644,6 +1891,7 @@ impl DreamModule {
         };
         *entry_state = Some(PropagatedState::Complete(StructuralState::entry()));
         queue.push_back(0usize);
+        let mut unresolved_outcomes = Vec::new();
 
         while let Some(local) = queue.pop_front() {
             let offset = range.start + local;
@@ -1656,6 +1904,14 @@ impl DreamModule {
                 PropagatedState::Complete(state) => {
                     instructions[local].reachability =
                         InstructionReachability::Reachable(state.public()?);
+                    let (internal_subsites, unresolved) =
+                        internal_subsite_facts(self, &range, offset, state, source)?;
+                    instructions[local].internal_subsites = internal_subsites;
+                    for proof in unresolved {
+                        if !unresolved_outcomes.contains(&proof) {
+                            unresolved_outcomes.push(proof);
+                        }
+                    }
                     analyze_instruction(self, &range, offset, state, &function_mfa)?
                 }
                 PropagatedState::ProofDependent(proof) => {
@@ -1711,7 +1967,6 @@ impl DreamModule {
             .flatten()
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let mut unresolved_outcomes = Vec::new();
         for state in states.into_iter().flatten() {
             let PropagatedState::ProofDependent(proof) = state else {
                 continue;
@@ -1740,6 +1995,222 @@ impl DreamModule {
             .iter()
             .map(|function| self.analyze_function(function))
             .collect()
+    }
+}
+
+fn internal_subsite_facts(
+    module: &DreamModule,
+    _range: &Range<usize>,
+    offset: usize,
+    _state: &StructuralState,
+    _function: FunctionSourceIdentity,
+) -> Result<(Box<[InstructionSubsiteFacts]>, Vec<UnresolvedOutcomeProof>), AnalysisError> {
+    let instruction_offset = InstructionOffset::new(offset);
+
+    match &module.instructions[offset] {
+        Instruction::BsMatch { commands, .. } => {
+            let mut unresolved = Vec::new();
+            // OTP enters validate_bs_match/5 with Ensured=0. This is an
+            // abstract validator budget, not the runtime field width.
+            let mut remaining = BsMatchRemainingProof::Ensured(0);
+            let mut poisoned_by = None;
+            for (command_index, command) in commands.iter().enumerate() {
+                let index =
+                    u32::try_from(command_index).map_err(|_| AnalysisError::IndexOverflow)?;
+                let before = remaining;
+                if let Some(command) = poisoned_by {
+                    unresolved.push(UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        instruction: instruction_offset,
+                        command: index,
+                        remaining: BsMatchRemainingProof::Unproven,
+                        gap: BsMatchProofGap::PriorCommandUnresolved { command },
+                    });
+                    continue;
+                }
+                let mut gap = None;
+
+                match command {
+                    BsMatchCommand::EnsureAtLeast { size, unit } => {
+                        if *unit == 0 {
+                            gap = Some(BsMatchProofGap::InvalidEnsureUnit { unit: *unit });
+                        } else {
+                            // The command validator accepts every positive
+                            // context unit here. Source field-unit limits are
+                            // a separate compiler/loader obligation.
+                            remaining = BsMatchRemainingProof::Ensured(*size);
+                        }
+                    }
+                    BsMatchCommand::EnsureExactly { stride } => {
+                        remaining = BsMatchRemainingProof::Ensured(*stride);
+                    }
+                    BsMatchCommand::Eq { bits, .. } => {
+                        if *bits > 64 {
+                            gap = Some(BsMatchProofGap::InvalidEqWidth { bits: *bits });
+                        } else if let Some(after) = remaining.consume(*bits) {
+                            remaining = after;
+                        } else {
+                            gap =
+                                Some(BsMatchProofGap::InsufficientEnsuredBits { required: *bits });
+                        }
+                    }
+                    BsMatchCommand::Skip { stride } => {
+                        if let Some(after) = remaining.consume(*stride) {
+                            remaining = after;
+                        } else {
+                            gap = Some(BsMatchProofGap::InsufficientEnsuredBits {
+                                required: *stride,
+                            });
+                        }
+                    }
+                    BsMatchCommand::Integer { size, .. }
+                    | BsMatchCommand::Binary {
+                        size: Some(size), ..
+                    } => {
+                        // OTP 29's `validate_bs_match/5` clause for integer and
+                        // binary commands calls `consume_bits(I, Size,
+                        // Ensured)`. It subtracts the encoded command Size, not
+                        // the source bit-syntax Size * Unit field width. See
+                        // lib/compiler/src/beam_validator.erl.
+                        if let Some(after) = remaining.consume(*size) {
+                            remaining = after;
+                        } else {
+                            gap =
+                                Some(BsMatchProofGap::InsufficientEnsuredBits { required: *size });
+                        }
+                    }
+                    BsMatchCommand::Binary { size: None, .. } => {
+                        gap = Some(BsMatchProofGap::VariableBinarySize);
+                    }
+                    BsMatchCommand::GetTail { .. } => {
+                        // OTP ignores the encoded unit, obtains the concrete
+                        // unit from the outer context type, and resets the
+                        // command budget. The concrete unit is deliberately
+                        // not guessed here.
+                        remaining = BsMatchRemainingProof::Ensured(0);
+                    }
+                    BsMatchCommand::Utf8 { .. }
+                    | BsMatchCommand::Utf16 { .. }
+                    | BsMatchCommand::Utf32 { .. } => {
+                        unresolved.push(UnresolvedOutcomeProof::FoldedBsMatchUtfCommand {
+                            instruction: instruction_offset,
+                            command: index,
+                        });
+                        remaining = BsMatchRemainingProof::Unproven;
+                        poisoned_by = Some(index);
+                        continue;
+                    }
+                }
+
+                if let Some(gap) = gap {
+                    unresolved.push(UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        instruction: instruction_offset,
+                        command: index,
+                        remaining: before,
+                        gap,
+                    });
+                    remaining = BsMatchRemainingProof::Unproven;
+                    poisoned_by = Some(index);
+                    continue;
+                }
+
+                let Some(live) = bs_match_live(command) else {
+                    continue;
+                };
+
+                let context_gap = match &module.instructions[offset] {
+                    Instruction::BsMatch {
+                        ctx: Operand::Literal(_),
+                        ..
+                    } => InternalSiteProofGap::InvalidMatchContextOperand,
+                    Instruction::BsMatch {
+                        ctx: Operand::Register(_),
+                        ..
+                    } => InternalSiteProofGap::MatchContextTypeUnavailable,
+                    _ => unreachable!("bs_match arm must retain a bs_match instruction"),
+                };
+                for gap in [
+                    Some(context_gap),
+                    matches!(command, BsMatchCommand::GetTail { .. })
+                        .then_some(InternalSiteProofGap::MatchContextTailUnitUnavailable),
+                    Some(InternalSiteProofGap::WholeFrameYInitializationUnavailable),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    unresolved.push(UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        instruction: instruction_offset,
+                        command: index,
+                        remaining: before,
+                        gap: BsMatchProofGap::SitePrerequisite { gap },
+                    });
+                }
+                if let Some(gap) = bs_match_live_gap(&module.instructions[offset], live) {
+                    unresolved.push(UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        instruction: instruction_offset,
+                        command: index,
+                        remaining: before,
+                        gap,
+                    });
+                    if matches!(
+                        gap,
+                        BsMatchProofGap::ContextOutsideLivePrefix { .. }
+                            | BsMatchProofGap::InvalidLiveCount { .. }
+                    ) {
+                        remaining = BsMatchRemainingProof::Unproven;
+                        poisoned_by = Some(index);
+                    }
+                }
+            }
+            Ok((Box::new([]), unresolved))
+        }
+        Instruction::CatchEnd { .. } => {
+            let unresolved = [
+                InstructionSubsite::CatchEndStacktrace,
+                InstructionSubsite::CatchEndExitTuple,
+            ]
+            .into_iter()
+            .map(
+                |subsite| UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                    instruction: instruction_offset,
+                    subsite,
+                    gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+                },
+            )
+            .collect();
+            Ok((Box::new([]), unresolved))
+        }
+        _ => Ok((Box::new([]), Vec::new())),
+    }
+}
+
+fn bs_match_context_gap(instruction: &Instruction, live: u32) -> Option<BsMatchProofGap> {
+    let Instruction::BsMatch { ctx, .. } = instruction else {
+        return None;
+    };
+    match ctx {
+        Operand::Register(Register::X(context)) if u32::from(*context) >= live => {
+            Some(BsMatchProofGap::ContextOutsideLivePrefix {
+                context: *context,
+                live,
+            })
+        }
+        Operand::Register(Register::X(_) | Register::Y(_)) | Operand::Literal(_) => None,
+    }
+}
+
+fn bs_match_live_gap(instruction: &Instruction, live: u32) -> Option<BsMatchProofGap> {
+    if let Some(gap) = bs_match_context_gap(instruction, live) {
+        return Some(gap);
+    }
+    if live > 1023 {
+        Some(BsMatchProofGap::InvalidLiveCount { live })
+    } else if live > 0 {
+        // Structural analysis currently tracks frame and handler state,
+        // not per-X-register initialization. Function arity and command
+        // provenance are not substitutes for OTP verify_live/2.
+        Some(BsMatchProofGap::LivePrefixInitializationUnproven { live })
+    } else {
+        None
     }
 }
 
@@ -1934,7 +2405,12 @@ fn analyze_proof_dependent_instruction(
         tail_call_instruction,
         target,
         ..
-    } = proof;
+    } = proof
+    else {
+        return Err(AnalysisError::MalformedLoweringProvenance {
+            instruction: source,
+        });
+    };
     let instruction = &module.instructions[offset];
     validate_call_target(module, instruction, source, function)?;
     if *tail_call_instruction != source

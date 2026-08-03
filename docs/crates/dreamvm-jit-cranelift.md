@@ -387,6 +387,13 @@ without another allocation, then closes rather than attempting later growth.
 A terminal resource failure outside an active blocker pass has its own
 allocation-free rejection form.
 
+The execution overlay is currently cloned from the simultaneously live
+`FunctionFacts` source. Schema requested-byte accounting covers the overlay's
+projected instruction, subsite, and action payload only. It excludes that
+source copy, allocator headers, and capacity slack. Combined compiler peak
+memory must therefore account for both owners until a future single-owner
+handoff deletes the duplicate and establishes the new measurement boundary.
+
 This certificate is deliberately not native admission. It proves no runtime
 allocation, location lifetime, publication ordering, code binding, lowering,
 or machine-code property. General result construction remains impossible.
@@ -468,10 +475,14 @@ verifier with evidence from the same producer. Neither call exists yet.
 The producer has no ordinary compiler invocation in this slice. Future live
 and static consumers must invoke this same authority at the named boundaries;
 neither may rederive liveness from emitter diagnostics. Compiler-created term
-liveness, internal-subsite action attribution, runtime
-storage lifetime and binding, synchronization authority, reduction policy, and
-finalized lowering audit remain fail-closed work rather than facts inferred by
-either emitter.
+liveness, `bs_match` context type, whole-frame Y initialization, tail-unit and
+initialized-X-prefix proof, folded-UTF subsite proof, the broader conditional
+`catch_end` entry split, runtime storage lifetime and binding, synchronization
+authority, reduction policy, and finalized lowering audit remain fail-closed
+work rather than facts inferred by either emitter. Semantic IR retains logical
+roots and effects for both `catch_end` sites and all allocating `bs_match`
+commands, but it supplies no internal action inventory until their exact
+prerequisites are proven. Emitters do not widen that evidence.
 Single-commit effects also remain rejected until one compiler/runtime
 authority supplies exact prepare, commit-receipt, post-commit, and resume
 policy. A protocol class alone does not establish the effect phase.
@@ -1146,8 +1157,10 @@ Fallback is expected rather than exceptional. Important limits include:
   immediate reclamation at each logical invalidation;
 - no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
-- instruction-wide CFG actions do not yet attribute exact action sets to
-  internal `bs_match` and `catch_end` statepoint subsites.
+- all allocating and folded UTF commands in `bs_match` remain typed unresolved,
+  both conditional `catch_end` sites lack whole-frame Y-initialization proof,
+  and the broader normal, throw, error, and exit entry split remains
+  instruction-wide.
 
 Performance depends heavily on the admitted shape and whether a test proves
 native activation. Historical benchmark snapshots do not belong in this scope

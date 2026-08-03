@@ -611,33 +611,33 @@ fn analyze_backend_dataflow(
             if increment(&mut observation.cfg_actions).is_err() {
                 return counter_overflow(observation, "CFG actions");
             }
-            if action.source != node.source {
+            if action.source.source() != node.source {
                 blockers.push(|| BackendDataflowAnalysisBlocker::ActionSourceMismatch {
                     expected: node.source.offset,
-                    actual: action.source.offset,
-                    actual_function_matches: action.source.function == execution.source,
+                    actual: action.source.offset(),
+                    actual_function_matches: action.source.function() == execution.source,
                 });
             }
             if let Some(target) = action.target {
-                match execution.instruction(target.offset) {
-                    None if target.function != execution.source => {
+                match execution.instruction(target.offset()) {
+                    None if target.function() != execution.source => {
                         blockers.push(|| {
                             BackendDataflowAnalysisBlocker::ActionTargetOutsideFunction {
-                                source: action.source.offset,
-                                target: target.offset,
+                                source: action.source.offset(),
+                                target: target.offset(),
                                 target_function_matches: false,
                             }
                         });
                     }
                     None => blockers.push(|| {
                         BackendDataflowAnalysisBlocker::ActionTargetOutsideFunction {
-                            source: action.source.offset,
-                            target: target.offset,
+                            source: action.source.offset(),
+                            target: target.offset(),
                             target_function_matches: true,
                         }
                     }),
                     Some(target_node)
-                        if target.function != execution.source
+                        if target.function() != execution.source
                             || !matches!(
                                 target_node.reachability,
                                 InstructionReachability::Reachable(_)
@@ -645,8 +645,8 @@ fn analyze_backend_dataflow(
                     {
                         blockers.push(|| {
                             BackendDataflowAnalysisBlocker::ActionTargetNotReachable {
-                                source: action.source.offset,
-                                target: target.offset,
+                                source: action.source.offset(),
+                                target: target.offset(),
                             }
                         });
                     }
@@ -684,7 +684,7 @@ fn analyze_backend_dataflow(
                         return counter_overflow(observation, "proof-dependent transfers");
                     }
                     blockers.push(|| BackendDataflowAnalysisBlocker::ProofDependentTransfer {
-                        source: action.source.offset,
+                        source: action.source.offset(),
                         proof: proof.clone(),
                     });
                 }
@@ -891,7 +891,7 @@ fn analyze_backend_dataflow(
             let Some(target) = action.target else {
                 continue;
             };
-            let target_local = target.offset.index() - range.start.index();
+            let target_local = target.offset().index() - range.start.index();
             let target_row = row_by_local[target_local];
             predecessor_counts[target_row] = predecessor_counts[target_row]
                 .checked_add(1)
@@ -921,7 +921,7 @@ fn analyze_backend_dataflow(
             let Some(target) = action.target else {
                 continue;
             };
-            let target_local = target.offset.index() - range.start.index();
+            let target_local = target.offset().index() - range.start.index();
             let target_row = row_by_local[target_local];
             predecessors[target_row].push(source_row);
         }
@@ -1016,7 +1016,7 @@ fn analyze_backend_dataflow(
             let Some(target) = action.target else {
                 continue;
             };
-            let target_local = target.offset.index() - range.start.index();
+            let target_local = target.offset().index() - range.start.index();
             let target_row = row_by_local[target_local];
             let target_bounds = bitset_row_bounds(target_row, words_per_set, live.len())
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
@@ -1033,7 +1033,7 @@ fn analyze_backend_dataflow(
                     continue;
                 }
                 let source_register = transfer_register(
-                    action.source,
+                    action.source.source(),
                     register,
                     &action.transfer.frame,
                     action.transfer.x_clobber,
@@ -1047,7 +1047,7 @@ fn analyze_backend_dataflow(
                     .map_err(|blocker| singleton_rejection(observation, blocker))?;
                 let source_index = register_index(&registers, source_register)
                     .ok_or(BackendDataflowAnalysisBlocker::RegisterMappingUnavailable {
-                        source: action.source.offset,
+                        source: action.source.offset(),
                         target_register: register,
                         source_register,
                     })
@@ -1362,7 +1362,7 @@ fn close_vocabulary_under_frame_mappings(
                     let Register::Y(index) = register else {
                         continue;
                     };
-                    if closure_source_y(action.source.offset, *index, &action.transfer.frame)?
+                    if closure_source_y(action.source.offset(), *index, &action.transfer.frame)?
                         .is_some()
                     {
                         candidate_count = candidate_count.checked_add(1).ok_or(
@@ -1418,7 +1418,7 @@ fn close_vocabulary_under_frame_mappings(
                         continue;
                     };
                     if let Some(source_index) =
-                        closure_source_y(action.source.offset, index, &action.transfer.frame)?
+                        closure_source_y(action.source.offset(), index, &action.transfer.frame)?
                     {
                         candidates.push(Register::Y(source_index));
                     }
@@ -2254,7 +2254,7 @@ mod tests {
         let restore = execution
             .actions()
             .find_map(|action| match &action.transfer.frame {
-                FrameTransfer::Restore(frame) => Some((action.source, *frame)),
+                FrameTransfer::Restore(frame) => Some((action.source.source(), *frame)),
                 _ => None,
             })
             .expect("fixture restore edge");
@@ -2335,7 +2335,7 @@ mod tests {
                 FrameTransfer::Restore(mapping)
                     if mapping.source_slots() == 2 && mapping.restored_slots() == 4 =>
                 {
-                    Some((action.source, *mapping))
+                    Some((action.source.source(), *mapping))
                 }
                 _ => None,
             })
