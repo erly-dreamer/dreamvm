@@ -496,13 +496,60 @@ follows the existing ordinary-definition diagnostic seam. Specializations,
 process-aware bodies, and recursive or fused definitions need their diagnostic
 producer support before they can enter this exact identity index.
 
-Attempt and interpreter denominators do not belong to this publication seam.
-Hotness skips, cached interpreter-only results, compile rejections, and later
-demotions are decided by `CraneliftLeafJit` and `JitCache`, while
-`NativeDiagnosticBatch` observes only selected compiler work. A later
-hook-owned capture integration must count those outcomes against the same run
-epoch. This slice reports finalized definitions only and does not fabricate a
-complete denominator.
+`JitCodeObservation` is the separate structural denominator for the current
+live mechanism. It must be installed before scheduler hooks are constructed.
+Under `test-observability`, each hook registers its scheduler-local compiler,
+and each public live compiler entry brackets one synchronous job. The observer
+retains the exact raw or synthetic module generation, requested function and
+arity, and entry label when present. Per-source rows retain the distinct
+scheduler compilers which requested that source, so cross-scheduler duplicate
+compilation is measured directly rather than inferred from process-wide cache
+insertions.
+
+The compiler definition seam reads the completed Cranelift machine-code buffer
+before context clear. It reports definition count and exact buffer bytes to the
+current job even when later finalization fails. Those bytes remain a
+compiler-retained gauge until that scheduler-local `JITModule` drops. The
+binding owner separately reports binding groups, code contexts, material table
+entries, dispatch-slot references, and local-context edges at construction and
+final-owner drop. It also reports epoch-owner references and the external
+binding-owner edges retained by cross-group local contexts. The live entry
+registry reports exact publication and reclamation. Scheduler cache gauges keep
+callable dynamic roots, demoted graveyard roots, interpreter-only decisions,
+retained-static bindings, and retained-static fallbacks separate.
+
+Hook-owned events classify cold hotness bypass, stack-headroom bypass,
+process-context rejection, cached interpreter-only selection, static-catalog
+outcomes, epoch clears, and compiler success or failure. Counts and source rows
+are work evidence, not elapsed-time samples, so unrelated host load does not
+change them. A stopped-boundary snapshot is required. Reset clears event and
+source totals while preserving current ownership gauges; a packet which needs
+creation and reclamation conservation installs the observer before hook
+construction and does not reset across live owners.
+
+The current architecture cannot truthfully expose several requested families:
+
+- There is no compile queue or asynchronous compile job, so queue depth and
+  queue wait do not exist. A live request performs one synchronous compiler
+  call on its scheduler thread.
+- Cranelift does not expose exact arena committed, reserved, alignment, or
+  allocator metadata bytes at this owner. Completed function-buffer bytes are
+  exact, but they are not an RSS or committed-page estimate.
+- Rust and Cranelift allocation headers and spare capacities do not have one
+  exact byte-accounting owner. Binding metadata is reported as physical owner
+  and entry counts, not fabricated bytes.
+- Cache retirement does not retire executable text. It retires a cache root
+  and keeps its binding in the graveyard, while all emitted text remains in the
+  scheduler-local module until compiler drop. Active versus retired text bytes
+  therefore do not exist in the current mechanism.
+- One job may emit internal callees, wrappers, and fused bodies. Their bytes are
+  charged exactly to the requested source job, but complete per-definition role
+  identity remains available only where the diagnostic producer supports it.
+- Linked static text belongs to the final executable and linker mappings, not
+  the live `JITModule`. This observer counts its scheduler-local binding roots,
+  not static text or proportional executable pages.
+- Per-job CPU time has no portable exact current owner. Use hardware counters
+  around a fixed work packet rather than substituting scheduler wall time.
 
 These compiler APIs return validated owned records. They do not choose output
 paths or write sidecars. A maintainer capture command remains responsible for
@@ -790,6 +837,8 @@ The crate exposes these groups of maintainer-facing API:
 - `NativeLiveCodeRecorder`, `NativeLiveCodeCaptureClock`, and
   `NativeLiveCodeCaptureError` under `test-observability` for finalized live
   address inventory;
+- `JitCodeObservation` and its stopped-boundary aggregate and exact-source rows
+  under `test-observability` for current compilation and ownership work;
 - `CraneliftLeafJit`, `leaf_jit_factory`, and `execute_jit` under `unsafe-jit`
   for runtime wiring and explicit native execution.
 
@@ -839,7 +888,8 @@ Fallback is expected rather than exceptional. Important limits include:
 - approximate reduction charging for recursive SCC bursts outside the
   typed-hot retained resume shape;
 - per-thread warmup and caches, so one scheduler cannot reuse another
-  scheduler's generated code;
+  scheduler's generated code, with the structural observer now exposing that
+  duplicate-source work directly;
 - machine-code lifetime tied to the hook and its Cranelift module rather than
   immediate reclamation at each logical invalidation.
 

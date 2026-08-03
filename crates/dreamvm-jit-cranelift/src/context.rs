@@ -22,6 +22,8 @@ use dreamvm_native_code::{
 use dreamvm_term::Term;
 
 use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
+#[cfg(feature = "test-observability")]
+use crate::code_observation::{BindingGroupObservation, BindingShape, record_binding_group};
 use crate::dispatch::DispatchSlot;
 
 /// Runtime services shared by one compiled code binding.
@@ -303,6 +305,8 @@ struct CodeBindingGroup {
     _epoch_owners: Box<[Option<Arc<dreamvm_interp::CodeLoadEpoch>>]>,
     _slot_owners: Box<[Box<[Arc<DispatchSlot>]>]>,
     _external_bindings: Box<[Arc<CodeBinding>]>,
+    #[cfg(feature = "test-observability")]
+    _observation: Option<BindingGroupObservation>,
 }
 
 pub(crate) struct CodeBinding {
@@ -363,6 +367,29 @@ impl CodeBinding {
 
     pub(crate) fn batch(specs: Vec<CodeBindingSpec>) -> Vec<Arc<Self>> {
         assert!(!specs.is_empty(), "a binding group needs at least one body");
+
+        #[cfg(feature = "test-observability")]
+        let observation_shape = BindingShape {
+            contexts: specs.len() as u64,
+            material_entries: specs
+                .iter()
+                .map(|spec| spec.materials.entries.len() as u64)
+                .sum(),
+            dispatch_slots: specs.iter().map(|spec| spec.slot_owners.len() as u64).sum(),
+            local_context_edges: specs
+                .iter()
+                .map(|spec| spec.local_contexts.len() as u64)
+                .sum(),
+            epoch_owners: specs
+                .iter()
+                .filter(|spec| spec.epoch_owner.is_some())
+                .count() as u64,
+            external_owner_edges: specs
+                .iter()
+                .flat_map(|spec| &spec.local_contexts)
+                .filter(|binding| matches!(binding, LocalContextBinding::External(_)))
+                .count() as u64,
+        };
 
         let helper_entries = crate::shims::runtime_helper_bindings();
         validate_runtime_helper_table(HELPER_CATALOG_VERSION, helper_entries)
@@ -476,6 +503,8 @@ impl CodeBinding {
             _epoch_owners: epoch_owners.into_boxed_slice(),
             _slot_owners: slot_owners.into_boxed_slice(),
             _external_bindings: external_bindings.into_boxed_slice(),
+            #[cfg(feature = "test-observability")]
+            _observation: record_binding_group(observation_shape),
         });
         (0..group.codes.len())
             .map(|index| {
@@ -547,6 +576,9 @@ pub(crate) fn register_binding(
             native_target: Arc::as_ptr(native_target) as usize,
         },
     );
+    drop(registry);
+    #[cfg(feature = "test-observability")]
+    crate::code_observation::record_native_entry_binding_published(code_ptr);
 }
 
 pub(crate) fn unregister_binding(code_ptr: *const u8) {
@@ -554,6 +586,8 @@ pub(crate) fn unregister_binding(code_ptr: *const u8) {
         .lock()
         .expect("JIT binding registry poisoned")
         .remove(&(code_ptr as usize));
+    #[cfg(feature = "test-observability")]
+    crate::code_observation::record_native_entry_binding_reclaimed(code_ptr);
 }
 
 #[cfg(feature = "unsafe-jit")]

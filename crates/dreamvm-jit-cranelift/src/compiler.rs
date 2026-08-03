@@ -131,6 +131,13 @@ use dreamvm_term::fixnum::{
 use dreamvm_term::{AtomIndex, Term};
 
 use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
+#[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+use crate::code_observation::{CompileBypass, StaticBindingOutcome};
+#[cfg(feature = "test-observability")]
+use crate::code_observation::{
+    CompileKind, CompileObservationScope, CompileOutcome, CompilerObservation, CompilerOwner,
+    record_emitted_definition,
+};
 use crate::context::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
     CODE_CTX_SLOTS_OFFSET, CodeBinding, CodeBindingSpec, LocalContextBinding,
@@ -250,6 +257,28 @@ pub enum JitError {
         /// Exact capture invariant that could not be represented truthfully.
         message: String,
     },
+}
+
+#[cfg(feature = "test-observability")]
+fn finish_compile_observation(
+    observation: &mut Option<CompileObservationScope>,
+    result: &Result<CompiledFunction, JitError>,
+) {
+    let outcome = match result {
+        Ok(_) => CompileOutcome::Succeeded,
+        Err(JitError::UnsupportedOpcode { .. }) => CompileOutcome::Unsupported,
+        Err(JitError::FunctionNotFound { .. }) => CompileOutcome::MissingFunction,
+        Err(JitError::DiagnosticCapture { .. }) => CompileOutcome::DiagnosticFailure,
+        Err(
+            JitError::Module(_)
+            | JitError::CompilerPoisoned
+            | JitError::ArenaReservation { .. }
+            | JitError::FinalizePanicked { .. },
+        ) => CompileOutcome::BackendFailure,
+    };
+    if let Some(observation) = observation {
+        observation.finish(outcome);
+    }
 }
 
 // Opt-in native diagnostic capture.
@@ -1591,6 +1620,10 @@ pub struct JitCompiler {
     /// contain neither this field nor a publication-path branch.
     #[cfg(feature = "test-observability")]
     live_code_recorder: Option<NativeLiveCodeRecorder>,
+    /// Exact current-mechanism compiler owner used only by an explicitly
+    /// installed structural observer.
+    #[cfg(feature = "test-observability")]
+    code_observation: Option<CompilerObservation>,
     /// Set after a [`JitError::FinalizePanicked`]: cranelift is not
     /// panic-safe, so a mid-finalize panic can leave the shared `JITModule`'s
     /// bookkeeping inconsistent. Once poisoned, every subsequent compile
@@ -1613,6 +1646,17 @@ impl JitCompiler {
     /// module, or [`JitError::ArenaReservation`] if the contiguous code arena
     /// cannot be reserved.
     pub fn new(bif_table: Arc<BifTable>) -> Result<Self, JitError> {
+        Self::new_for_owner(bif_table, false)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn new_for_scheduler(bif_table: Arc<BifTable>) -> Result<Self, JitError> {
+        Self::new_for_owner(bif_table, true)
+    }
+
+    fn new_for_owner(bif_table: Arc<BifTable>, scheduler_owner: bool) -> Result<Self, JitError> {
+        #[cfg(not(feature = "test-observability"))]
+        let _ = scheduler_owner;
         // Cranelift's x86_64 `return_call` lowering requires frame pointers.
         // Tail-cycle SCCs use `return_call`; release A/B keeps fib and mutual
         // recursion neutral while cutting `jit_tailchain` roughly in half.
@@ -1644,6 +1688,12 @@ impl JitCompiler {
             bif_table,
             #[cfg(feature = "test-observability")]
             live_code_recorder: None,
+            #[cfg(feature = "test-observability")]
+            code_observation: CompilerObservation::attach(if scheduler_owner {
+                CompilerOwner::Scheduler
+            } else {
+                CompilerOwner::Direct
+            }),
             poisoned: false,
         })
     }
@@ -1657,6 +1707,52 @@ impl JitCompiler {
     pub fn with_live_code_recorder(mut self, recorder: NativeLiveCodeRecorder) -> Self {
         self.live_code_recorder = Some(recorder);
         self
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    fn observe_bypass(&self, bypass: CompileBypass) {
+        if let Some(observer) = self.code_observation.as_ref() {
+            observer.record_bypass(bypass);
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    fn observe_dynamic_cache(&self, cache: &JitCache) {
+        if let Some(observer) = self.code_observation.as_ref() {
+            observer.set_dynamic_cache(
+                cache.compiled.len(),
+                cache.retired.len(),
+                cache.interpreter_only.len(),
+            );
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    fn observe_static_cache(&self, active: usize, fallback: usize) {
+        if let Some(observer) = self.code_observation.as_ref() {
+            observer.set_static_cache(active, fallback);
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    fn observe_static_attempt(&self) {
+        if let Some(observer) = self.code_observation.as_ref() {
+            observer.record_static_attempt();
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    fn observe_static_outcome(&self, outcome: StaticBindingOutcome) {
+        if let Some(observer) = self.code_observation.as_ref() {
+            observer.record_static_outcome(outcome);
+        }
+    }
+
+    #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
+    fn observe_epoch_clear(&self) {
+        if let Some(observer) = self.code_observation.as_ref() {
+            observer.record_epoch_clear();
+        }
     }
 
     /// Compile one function by name from `module` (no cross-module context).
@@ -1681,13 +1777,21 @@ impl JitCompiler {
         name: AtomIndex,
         arity: u32,
     ) -> Result<CompiledFunction, JitError> {
+        #[cfg(feature = "test-observability")]
+        let mut observation = self
+            .code_observation
+            .as_ref()
+            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Leaf));
         if self.poisoned {
-            return Err(JitError::CompilerPoisoned);
+            let result = Err(JitError::CompilerPoisoned);
+            #[cfg(feature = "test-observability")]
+            finish_compile_observation(&mut observation, &result);
+            return result;
         }
         // No epoch -> the ext-caller path is never taken, so the scratch
         // dispatch table is never populated.
         let mut scratch_dispatch = DispatchTable::default();
-        match self.compile_function_with_ext_inner(
+        let result = match self.compile_function_with_ext_inner(
             module,
             name,
             arity,
@@ -1702,7 +1806,10 @@ impl JitCompiler {
                 Err(JitError::FinalizePanicked { message })
             }
             Err(error) => Err(error),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        finish_compile_observation(&mut observation, &result);
+        result
     }
 
     /// Compile one function while collecting an opt-in diagnostic for one
@@ -1728,11 +1835,19 @@ impl JitCompiler {
         arity: u32,
         diagnostics: &mut NativeDiagnosticBatch,
     ) -> Result<CompiledFunction, JitError> {
+        #[cfg(feature = "test-observability")]
+        let mut observation = self
+            .code_observation
+            .as_ref()
+            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Diagnostic));
         if self.poisoned {
-            return Err(JitError::CompilerPoisoned);
+            let result = Err(JitError::CompilerPoisoned);
+            #[cfg(feature = "test-observability")]
+            finish_compile_observation(&mut observation, &result);
+            return result;
         }
         let mut scratch_dispatch = DispatchTable::default();
-        match self.compile_function_with_ext_inner(
+        let result = match self.compile_function_with_ext_inner(
             module,
             name,
             arity,
@@ -1747,7 +1862,10 @@ impl JitCompiler {
                 Err(JitError::FinalizePanicked { message })
             }
             Err(error) => Err(error),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        finish_compile_observation(&mut observation, &result);
+        result
     }
 
     /// Compile one cross-module caller while collecting an opt-in diagnostic.
@@ -1770,10 +1888,18 @@ impl JitCompiler {
         dispatch: &mut DispatchTable,
         diagnostics: &mut NativeDiagnosticBatch,
     ) -> Result<CompiledFunction, JitError> {
+        #[cfg(feature = "test-observability")]
+        let mut observation = self
+            .code_observation
+            .as_ref()
+            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Diagnostic));
         if self.poisoned {
-            return Err(JitError::CompilerPoisoned);
+            let result = Err(JitError::CompilerPoisoned);
+            #[cfg(feature = "test-observability")]
+            finish_compile_observation(&mut observation, &result);
+            return result;
         }
-        match self.compile_function_with_ext_inner(
+        let result = match self.compile_function_with_ext_inner(
             module,
             name,
             arity,
@@ -1788,7 +1914,10 @@ impl JitCompiler {
                 Err(JitError::FinalizePanicked { message })
             }
             Err(error) => Err(error),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        finish_compile_observation(&mut observation, &result);
+        result
     }
 
     /// Compile one function, threading a cross-module `CallExt` target view.
@@ -1821,10 +1950,18 @@ impl JitCompiler {
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         dispatch: &mut DispatchTable,
     ) -> Result<CompiledFunction, JitError> {
+        #[cfg(feature = "test-observability")]
+        let mut observation = self
+            .code_observation
+            .as_ref()
+            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Leaf));
         if self.poisoned {
-            return Err(JitError::CompilerPoisoned);
+            let result = Err(JitError::CompilerPoisoned);
+            #[cfg(feature = "test-observability")]
+            finish_compile_observation(&mut observation, &result);
+            return result;
         }
-        match self.compile_function_with_ext_inner(
+        let result = match self.compile_function_with_ext_inner(
             module,
             name,
             arity,
@@ -1846,7 +1983,10 @@ impl JitCompiler {
                 Err(JitError::FinalizePanicked { message })
             }
             Err(e) => Err(e),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        finish_compile_observation(&mut observation, &result);
+        result
     }
 
     /// Compile one function for execution from a scheduled process context.
@@ -1864,17 +2004,28 @@ impl JitCompiler {
         name: AtomIndex,
         arity: u32,
     ) -> Result<CompiledFunction, JitError> {
+        #[cfg(feature = "test-observability")]
+        let mut observation = self
+            .code_observation
+            .as_ref()
+            .map(|observer| observer.begin_compile(module, &name, arity, CompileKind::Process));
         if self.poisoned {
-            return Err(JitError::CompilerPoisoned);
+            let result = Err(JitError::CompilerPoisoned);
+            #[cfg(feature = "test-observability")]
+            finish_compile_observation(&mut observation, &result);
+            return result;
         }
-        match self.compile_process_function_inner(module, name, arity) {
+        let result = match self.compile_process_function_inner(module, name, arity) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 self.poisoned = true;
                 Err(JitError::FinalizePanicked { message })
             }
             Err(e) => Err(e),
-        }
+        };
+        #[cfg(feature = "test-observability")]
+        finish_compile_observation(&mut observation, &result);
+        result
     }
 
     fn compile_process_function_inner(
@@ -7595,6 +7746,15 @@ fn define_shared_clif(
         context.set_disasm(true);
     }
     module_backend.define_function(func_id, context)?;
+    #[cfg(feature = "test-observability")]
+    record_emitted_definition(
+        context
+            .compiled_code()
+            .expect("successful Cranelift definition retains completed code")
+            .buffer
+            .data()
+            .len(),
+    );
     if let Some(capture) = diagnostics {
         let function = raw_function.expect("observed definition retains pre-define CLIF");
         capture.pending_evidence = Some(capture_compiler_evidence(
@@ -18252,7 +18412,7 @@ impl CraneliftLeafJit {
     fn new() -> Option<Self> {
         let bif_table = Arc::new(BifTable::new());
         let static_catalog = StaticArtifactCatalog::reconcile(linked_static_artifacts()).ok()?;
-        let compiler = JitCompiler::new(bif_table).ok()?;
+        let compiler = JitCompiler::new_for_scheduler(bif_table).ok()?;
         Some(Self {
             cache: std::cell::RefCell::new(JitCache::new()),
             compiler: std::cell::RefCell::new(compiler),
@@ -18263,6 +18423,25 @@ impl CraneliftLeafJit {
             deopt_counts: std::cell::RefCell::new(HashMap::new()),
             epoch: std::cell::RefCell::new(None),
         })
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn observe_bypass(&self, bypass: CompileBypass) {
+        self.compiler.borrow().observe_bypass(bypass);
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn observe_dynamic_cache(&self) {
+        let cache = self.cache.borrow();
+        self.compiler.borrow().observe_dynamic_cache(&cache);
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn observe_static_cache(&self) {
+        self.compiler.borrow().observe_static_cache(
+            self.static_entries.borrow().len(),
+            self.static_fallbacks.borrow().len(),
+        );
     }
 
     /// Drop the whole compiled cache when a code load has landed since it was
@@ -18302,6 +18481,12 @@ impl CraneliftLeafJit {
             self.call_counts.borrow_mut().clear();
             self.deopt_counts.borrow_mut().clear();
             *self.epoch.borrow_mut() = Some((Arc::clone(epoch), current));
+            #[cfg(feature = "test-observability")]
+            {
+                self.compiler.borrow().observe_epoch_clear();
+                self.observe_dynamic_cache();
+                self.observe_static_cache();
+            }
         }
     }
 
@@ -18315,6 +18500,8 @@ impl CraneliftLeafJit {
         bif_table: &BifTable,
         epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> StaticEntryInstall {
+        #[cfg(feature = "test-observability")]
+        self.compiler.borrow().observe_static_attempt();
         let Some(generation) = self
             .epoch
             .borrow()
@@ -18322,6 +18509,10 @@ impl CraneliftLeafJit {
             .filter(|(owner, _)| Arc::ptr_eq(owner, epoch))
             .map(|(_, generation)| *generation)
         else {
+            #[cfg(feature = "test-observability")]
+            self.compiler
+                .borrow()
+                .observe_static_outcome(StaticBindingOutcome::EpochRetry);
             return StaticEntryInstall::EpochChanged;
         };
         let graph = match self.static_catalog.bind_entry(
@@ -18332,8 +18523,18 @@ impl CraneliftLeafJit {
             bif_table,
             Arc::clone(epoch),
         ) {
-            StaticEntryAdmission::Absent => return StaticEntryInstall::Absent,
+            StaticEntryAdmission::Absent => {
+                #[cfg(feature = "test-observability")]
+                self.compiler
+                    .borrow()
+                    .observe_static_outcome(StaticBindingOutcome::Absent);
+                return StaticEntryInstall::Absent;
+            }
             StaticEntryAdmission::NonNative(reason) => {
+                #[cfg(feature = "test-observability")]
+                self.compiler
+                    .borrow()
+                    .observe_static_outcome(StaticBindingOutcome::NonNative);
                 return StaticEntryInstall::NonNative(reason);
             }
             StaticEntryAdmission::Bound(graph) => graph,
@@ -18344,6 +18545,10 @@ impl CraneliftLeafJit {
         // so discard the unpublished graph and retry under the next epoch.
         if epoch.load() != generation {
             self.sync_epoch(epoch);
+            #[cfg(feature = "test-observability")]
+            self.compiler
+                .borrow()
+                .observe_static_outcome(StaticBindingOutcome::EpochRetry);
             return StaticEntryInstall::EpochChanged;
         }
 
@@ -18363,7 +18568,18 @@ impl CraneliftLeafJit {
         // graph and any dispatch targets before native text can be selected.
         if epoch.load() != generation {
             self.sync_epoch(epoch);
+            #[cfg(feature = "test-observability")]
+            self.compiler
+                .borrow()
+                .observe_static_outcome(StaticBindingOutcome::EpochRetry);
             return StaticEntryInstall::EpochChanged;
+        }
+        #[cfg(feature = "test-observability")]
+        {
+            self.observe_static_cache();
+            self.compiler
+                .borrow()
+                .observe_static_outcome(StaticBindingOutcome::Installed);
         }
         StaticEntryInstall::Installed
     }
@@ -18404,6 +18620,12 @@ impl CraneliftLeafJit {
 
         let mut cache = self.cache.borrow_mut();
         demote_recursion_set(&mut cache, module, func, arity, scc_group);
+        #[cfg(feature = "test-observability")]
+        {
+            self.compiler.borrow().observe_dynamic_cache(&cache);
+            drop(cache);
+            self.observe_static_cache();
+        }
     }
 
     fn record_static_fallback(
@@ -18419,6 +18641,11 @@ impl CraneliftLeafJit {
         self.cache
             .borrow_mut()
             .mark_interpreter_only(module, func, arity);
+        #[cfg(feature = "test-observability")]
+        {
+            self.observe_static_cache();
+            self.observe_dynamic_cache();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18460,6 +18687,8 @@ impl CraneliftLeafJit {
             }
         }
         if self.static_fallbacks.borrow().contains_key(&key) {
+            #[cfg(feature = "test-observability")]
+            self.observe_bypass(CompileBypass::InterpreterOnlyCache);
             return Some(LeafJitOutcome::InterpreterOnly);
         }
         if !self.static_entries.borrow().contains_key(&key) {
@@ -18535,6 +18764,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // `NotCompiled` (ask again next call), not `InterpreterOnly`. See
         // `JIT_STACK_RED_ZONE`.
         if native_stack_headroom_low() {
+            #[cfg(feature = "test-observability")]
+            self.observe_bypass(CompileBypass::StackHeadroom);
             return LeafJitOutcome::NotCompiled;
         }
 
@@ -18634,7 +18865,11 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         native_recursion_sites,
                     )
                 }
-                JitCacheLookup::InterpreterOnly => return LeafJitOutcome::InterpreterOnly,
+                JitCacheLookup::InterpreterOnly => {
+                    #[cfg(feature = "test-observability")]
+                    self.observe_bypass(CompileBypass::InterpreterOnlyCache);
+                    return LeafJitOutcome::InterpreterOnly;
+                }
                 JitCacheLookup::Unknown => {
                     // Hotness gate: count the call; run it in the interpreter until it
                     // has been seen `JIT_HOTNESS_THRESHOLD` times, then compile. Avoids
@@ -18647,6 +18882,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         *c >= JIT_HOTNESS_THRESHOLD
                     };
                     if !hot {
+                        #[cfg(feature = "test-observability")]
+                        self.observe_bypass(CompileBypass::Cold);
                         return LeafJitOutcome::NotCompiled;
                     }
                     // Cross-module `CallExt` target view (P2): every ALREADY-COMPILED
@@ -18680,15 +18917,18 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         .as_ref()
                         .map(|(_, observed)| *observed)
                         .unwrap_or_else(|| code_load_epoch.load());
-                    let mut compiler = self.compiler.borrow_mut();
-                    match compiler.compile_function_with_ext(
-                        module,
-                        func.clone(),
-                        arity,
-                        &ext_view,
-                        code_load_epoch,
-                        &mut cache.dispatch,
-                    ) {
+                    let compiled = {
+                        let mut compiler = self.compiler.borrow_mut();
+                        compiler.compile_function_with_ext(
+                            module,
+                            func.clone(),
+                            arity,
+                            &ext_view,
+                            code_load_epoch,
+                            &mut cache.dispatch,
+                        )
+                    };
+                    match compiled {
                         Ok(compiled) => {
                             // A mutual-recursion compile also registers the SCC
                             // siblings under their own keys (each owns its literals),
@@ -18712,12 +18952,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             {
                                 cache.dispatch.install(&key.mfa(), ptr, generation);
                             }
+                            #[cfg(feature = "test-observability")]
+                            self.compiler.borrow().observe_dynamic_cache(&cache);
                         }
                         Err(_) => {
                             // Not a JIT-able leaf (recursion / unsupported/looping op)
                             // -> permanently interpreter-only; tell the caller to stop
                             // asking.
                             cache.mark_interpreter_only(module, func, arity);
+                            #[cfg(feature = "test-observability")]
+                            self.compiler.borrow().observe_dynamic_cache(&cache);
                             return LeafJitOutcome::InterpreterOnly;
                         }
                     }
@@ -19048,6 +19292,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // `!process_jit_ops_enabled()` delegation to `try_call` is guarded there
         // too, but checking here keeps the process path bounded on its own.
         if native_stack_headroom_low() {
+            #[cfg(feature = "test-observability")]
+            self.observe_bypass(CompileBypass::StackHeadroom);
             return LeafJitOutcome::NotCompiled;
         }
 
@@ -19070,6 +19316,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         }
 
         if !dreamvm_interp::process_jit_context_admitted(proc_ctx) {
+            #[cfg(feature = "test-observability")]
+            self.observe_bypass(CompileBypass::ProcessContext);
             return LeafJitOutcome::NotCompiled;
         }
 
@@ -19112,6 +19360,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     }
                 }
                 JitCacheLookup::InterpreterOnly => {
+                    #[cfg(feature = "test-observability")]
+                    self.observe_bypass(CompileBypass::InterpreterOnlyCache);
                     ProcessCallPlan::Finish(LeafJitOutcome::InterpreterOnly)
                 }
                 JitCacheLookup::Unknown => {
@@ -19122,6 +19372,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         *c >= JIT_HOTNESS_THRESHOLD
                     };
                     if !hot {
+                        #[cfg(feature = "test-observability")]
+                        self.observe_bypass(CompileBypass::Cold);
                         return LeafJitOutcome::NotCompiled;
                     }
 
@@ -19134,6 +19386,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             insert_compiled_with_siblings(
                                 &mut cache, module, func, arity, compiled,
                             );
+                            #[cfg(feature = "test-observability")]
+                            self.compiler.borrow().observe_dynamic_cache(&cache);
                             match cache.compiled.get(&key) {
                                 Some(c) if c.process_aware => {
                                     ProcessCallPlan::RunProcess(c.entry_handle())
@@ -19211,6 +19465,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             let mut cache = self.cache.borrow_mut();
             cache.retire_key(&key);
             cache.mark_interpreter_only(module, func, arity);
+            #[cfg(feature = "test-observability")]
+            self.compiler.borrow().observe_dynamic_cache(&cache);
         }
 
         #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]

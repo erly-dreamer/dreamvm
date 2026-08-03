@@ -64,11 +64,11 @@
 )]
 #![cfg_attr(
     feature = "test-observability",
-    doc = "- [`NativeLiveCodeRecorder`] inventories exact finalized definitions\n  from observed live diagnostic compiles."
+    doc = "- [`NativeLiveCodeRecorder`] inventories exact finalized definitions\n  from observed live diagnostic compiles.\n- [`JitCodeObservation`] reports exact current compilation, text, binding,\n  cache, and duplicate-source work."
 )]
 #![cfg_attr(
     not(feature = "test-observability"),
-    doc = "- `NativeLiveCodeRecorder` inventories exact finalized definitions\n  from observed live diagnostic compiles (requires `test-observability`)."
+    doc = "- `NativeLiveCodeRecorder` inventories exact finalized definitions\n  from observed live diagnostic compiles (requires `test-observability`).\n- `JitCodeObservation` reports exact current compilation, text, binding,\n  cache, and duplicate-source work (requires `test-observability`)."
 )]
 //! - [`JitCompiler`] lowers IR regions to Cranelift IR and native code.
 //! - [`JitCache`] maps exact module generations to compiled or
@@ -106,6 +106,8 @@
 #![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
 
 mod artifact_material;
+#[cfg(feature = "test-observability")]
+mod code_observation;
 mod compiler;
 mod context;
 mod dispatch;
@@ -116,6 +118,11 @@ mod static_catalog;
 pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
     decode_static_artifact_material,
+};
+#[cfg(feature = "test-observability")]
+pub use code_observation::{
+    JitCodeObservation, JitCodeObservationError, JitCodeObservationSnapshot,
+    JitCompileSourceIdentity, JitCompileSourceSnapshot,
 };
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
