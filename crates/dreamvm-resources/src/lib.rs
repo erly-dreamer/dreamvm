@@ -133,6 +133,9 @@ pub mod net_ticktime;
 mod nif_resource;
 pub mod os_monitor;
 pub mod os_signal_inbox;
+#[cfg(any(test, loom))]
+#[doc(hidden)]
+pub mod owner_grant;
 #[doc(hidden)]
 pub mod process_exit;
 mod resource;

@@ -583,6 +583,7 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 - `loom_decoupled_inbox`
 - `loom_current_routing_wake`
 - `loom_owner_grant`
+- `loom_demand_cell`
 - `loom_pid_directory_reclamation`
 - `loom_run_transfer_lease`
 - `loom_introspect_reply`
@@ -597,6 +598,7 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_i
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_demand_cell
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_pid_directory_reclamation
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_run_transfer_lease
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
@@ -625,6 +627,21 @@ entry into and drain from the channel-owned grant; production migration still
 needs a concrete run-lease or transfer-lease mapping before it can adopt the
 protocol. The exact proof boundary is in the
 [owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
+
+`loom_demand_cell` model-checks the shared, packed 64-bit `DemandCell` proof
+surface for the next owner-grant integration slice. It imports the real
+transition code, not a reduced mirror. The raw state machine is compiled only
+for standard unit tests and `cfg(loom)`. Ordinary builds cannot name it until
+the later move-only source, grant, and cleanup authorities control its
+transitions. The cell has four phase bits, ten source-home bits, and 50
+non-wrapping generation bits. A one-scheduler VM installs neither the table nor
+its advisory hint. `target_has_atomic = "64"` establishes target support for
+the operations, not that they are lock-free; production adoption must prove
+that property on each supported target. The word itself publishes no pointer
+or payload, so all of its operations are relaxed. Queue, channel, and lifecycle
+owners retain their own happens-before edges. The 128-byte-aligned cell
+contains a coalescing hint that only prompts bounded source polling and never
+authorizes a grant.
 
 `loom_pid_directory_reclamation` is the bounded resources-side model for the
 selected shadow-only PID-directory and resident-layout lifetime protocol. It

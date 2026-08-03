@@ -470,8 +470,8 @@ balancing-specific Rust payload bytes per scheduler and per process.
 
 The selected shadow protocol uses one 128-byte aligned VM-local demand cell per
 scheduler plus a local `Arc` slice handle and poll cursor. It adds no demand
-state to a process. Its packed 64-bit candidate reserves three phase bits, ten
-source-scheduler bits, and 51 generation bits. The source width follows the
+state to a process. Its packed 64-bit candidate reserves four phase bits, ten
+source-scheduler bits, and 50 generation bits. The source width follows the
 existing 1,024-scheduler configuration maximum. The final generation enters
 terminal `Exhausted` instead of wrapping.
 

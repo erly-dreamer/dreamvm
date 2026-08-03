@@ -147,28 +147,32 @@ policy input.
 
 ## Candidate ticket layout
 
-The candidate assumes DREAM's current 64-bit runtime posture and a lock-free
-`AtomicU64` for each cell. The packed state is:
+The candidate requires a lock-free `AtomicU64` for each cell. The proof module
+only checks `target_has_atomic = "64"`, which establishes compiler-target
+support for these operations but does not prove the lock-free property.
+Production adoption must establish that property for every supported target.
+The packed state is:
 
 | Bits | Field |
 | --- | --- |
-| 0 through 2 | phase |
-| 3 through 12 | source scheduler |
-| 13 through 63 | generation |
+| 0 through 3 | phase |
+| 4 through 13 | source scheduler |
+| 14 through 63 | generation |
 
 The ten source bits follow the existing configuration maximum of 1,024
 schedulers. Values 0 through 1,023 represent every scheduler home. No extra
 sentinel is required because source bits are meaningful only in `Offered`,
-`Accepted`, `InFlight`, and `ClosingInFlight` phases. The remaining 51 bits
-permit generations 0 through 2,251,799,813,685,247.
+`Accepted`, `InFlight`, and `ClosingInFlight` phases. The four-bit phase field
+reserves invalid encodings for fail-closed detection. The remaining 50 bits
+permit generations 0 through 1,125,899,906,842,623.
 
 An operation that would increment the final generation must publish terminal
 `Exhausted` instead. It must never wrap and reuse a ticket. The proof establishes
 terminal exhaustion only. Recovery is a separate policy decision: disabling
 balancing for the exhausted destination, replacing the cell under proven
 VM-wide quiescence, or restarting the VM are possible choices, but none is
-selected by this experiment. A future 32-bit target or a target without a
-lock-free 64-bit atomic must reopen the physical layout.
+selected by this experiment. A future target without 64-bit atomics must reject
+this implementation and reopen the physical layout.
 
 ## Selected transition protocol
 
@@ -190,6 +194,16 @@ found by the destination's final drain cancels `Demand`, `Offered`, or
 `Demand` generation; one compare-exchange can win. After acceptance, the source
 must recheck all migration eligibility while it still owns the record. An
 eligibility loss cancels without movement.
+
+Permanent shutdown may close `Demand`, `Offered`, or `Accepted` directly.
+In particular, `Accepted -> Closed` beats a racing source
+`Accepted -> InFlight`; the source then retains or restores its candidate
+because it never published transfer authority. `ClosingInFlight` is reachable
+only after the source has published `InFlight`. The later move-only cleanup
+authority selects either `ClosingInFlight -> Idle(g + 1)` for reusable
+process-close cleanup or `ClosingInFlight -> Closed` for terminal VM or table
+cleanup. The packed cell validates the phase, source, and generation only. It
+does not choose cleanup ownership or move a record.
 
 Notifications do not authorize any transition. A missed, duplicated, or stale
 notification can only delay a state poll. The destination repeats the relevant
