@@ -8,14 +8,14 @@
 //! is the highest-severity risk in that reshape: under the `unsafe-arena`
 //! copying collector a missed message root is a use-after-free. The rootset
 //! walk that the scheduler folds into the slot-boundary GC changed from
-//! `Mailbox::roots_mut` to `Inbox::roots_mut`, which must yield exactly the
+//! `Mailbox::roots_mut` to `Inbox::visit_roots_mut`, which must yield exactly the
 //! MESSAGE term slots of the unified deque while SKIPPING signal entries.
 //!
 //! Two properties matter, both exercised here against the real interp +
 //! scheduler + arena GC (no mocks):
 //!
 //!   1. A heap-bearing MESSAGE sitting in the inbox ACROSS a self-GC survives
-//!      -- i.e. `Inbox::roots_mut` rooted it. This is the UAF guard.
+//!      This proves `Inbox::visit_roots_mut` rooted it. This is the UAF guard.
 //!   2. A heap-bearing SIGNAL (`Signal::Down` carrying a heap reason term)
 //!      coexisting in the same inbox across that GC is NOT corrupted -- it is
 //!      detached off-heap at enqueue (`Process::push_signal`), so it is
@@ -158,7 +158,7 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     // fires at `erlang:garbage_collect/0`:
     //   (a) a heap-bearing MESSAGE -- copied into the receiver's young region
     //       by `push_with_token`, so it is arena-resident and MUST be rooted by
-    //       `Inbox::roots_mut` or the GC reclaims it.
+    //       `Inbox::visit_roots_mut` or the GC reclaims it.
     //   (b) a heap-bearing `Signal::Down` -- detached off-heap at enqueue, so
     //       it is heap-independent and correctly NOT a root.
     let msg_payload = heap_payload(sched.atom_table(), "msg_tag");
@@ -196,7 +196,7 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     let ret = exit_value.expect("inbox_gc:run/0 must run to completion and return the message");
 
     // The returned message must still be the intact `{msg_tag, [10, 20, 30]}` --
-    // proving `Inbox::roots_mut` rooted the message term across the self-GC.
+    // proving `Inbox::visit_roots_mut` rooted the message term across the self-GC.
     let ReprView::Tuple(elems) = ret.view() else {
         panic!("returned message must be a tuple, got {:?}", ret.view());
     };

@@ -371,6 +371,71 @@ impl SortPost {
 }
 
 impl ApplyFunContinuation {
+    /// Exact immutable count of slots visited by
+    /// [`Self::visit_term_roots_mut`].
+    ///
+    /// Count and enumeration are one contract over the same exhaustive enum.
+    /// The scheduler snapshots this value for capacity planning and rejects a
+    /// collection if the later single mutable enumeration disagrees.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the combined retained collections cannot be represented by a
+    /// `usize`. Such a continuation cannot fit in the supported address space.
+    pub fn term_root_count(&self) -> usize {
+        fn sum(parts: impl IntoIterator<Item = usize>) -> usize {
+            parts
+                .into_iter()
+                .try_fold(0usize, usize::checked_add)
+                .expect("apply-fun term root count overflowed")
+        }
+
+        match self {
+            Self::MapsUpdateWith3 { pairs, .. } | Self::MapsUpdateWith4 { pairs, .. } => sum([
+                pairs.len().checked_mul(2).expect("root count overflowed"),
+                1,
+            ]),
+            Self::EtsFold { objects, .. } => sum([objects.len(), 2]),
+            Self::ListsFiltermap { input, out, .. } => sum([input.len(), out.len(), 2]),
+            Self::ListsZipwith { xs, ys, out, .. } => sum([xs.len(), ys.len(), out.len(), 1]),
+            Self::ListsZipwith3 {
+                xs, ys, zs, out, ..
+            } => sum([xs.len(), ys.len(), zs.len(), out.len(), 1]),
+            Self::ListsMerge {
+                a, b, out, phase, ..
+            } => {
+                let dedup = match phase {
+                    MergePhase::Merge => 0,
+                    MergePhase::Dedup(state) => state.result.len(),
+                };
+                sum([a.len(), b.len(), out.len(), 1, dedup])
+            }
+            Self::ListsSort { state, post, .. } => {
+                let post = match post {
+                    SortPost::Plain | SortPost::Usort(None) => 0,
+                    SortPost::Usort(Some(state)) => state.result.len(),
+                    SortPost::MapsIterator { .. } => 1,
+                };
+                sum([state.src.len(), state.buf.len(), 1, post])
+            }
+            Self::MapsMergeWith {
+                result, collisions, ..
+            } => sum([
+                result.len().checked_mul(2).expect("root count overflowed"),
+                collisions
+                    .len()
+                    .checked_mul(3)
+                    .expect("root count overflowed"),
+                1,
+            ]),
+            Self::MapsIntersectWith { shared, result, .. } => sum([
+                shared.len().checked_mul(3).expect("root count overflowed"),
+                result.len().checked_mul(2).expect("root count overflowed"),
+                1,
+            ]),
+        }
+    }
+
     /// Visit every mutable `Term` slot a parked higher-order-BIF continuation
     /// holds live across a scheduler slot (its input snapshots, accumulator,
     /// fun term, and the work-in-progress output).
@@ -694,8 +759,11 @@ pub trait YieldingBifContinuation: 'static {
     /// Visit every retained term slot that remains live across slices.
     fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
 
-    /// Number of slots reported by [`Self::term_roots_mut`]. Used to size the
-    /// scheduler rootset before mutable task and process borrows are opened.
+    /// Exact number of slots reported by [`Self::term_roots_mut`].
+    ///
+    /// This method is immutable and must not change continuation state. The
+    /// scheduler uses it only for capacity planning, then checks it against the
+    /// subsequent single mutable enumeration before collection can proceed.
     fn term_root_count(&self) -> usize;
 }
 
@@ -735,7 +803,11 @@ pub trait DeferredMessageBuilder: 'static {
     /// Visit every retained process-heap term.
     fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
 
-    /// Number of slots returned by [`Self::term_roots_mut`].
+    /// Exact number of slots returned by [`Self::term_roots_mut`].
+    ///
+    /// This method is immutable and must not change builder state. The
+    /// scheduler uses it only for capacity planning, then checks it against the
+    /// subsequent single mutable enumeration before collection can proceed.
     fn term_root_count(&self) -> usize;
 }
 

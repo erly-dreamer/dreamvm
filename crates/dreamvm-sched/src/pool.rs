@@ -11,7 +11,7 @@ use dreamvm_interp::SchedulingPolicy;
 use dreamvm_term::Pid;
 
 use crate::queue::{Priority, PriorityQueue, StealHandles};
-use crate::task::Task;
+use crate::task::{Task, TaskGcRootParts};
 
 /// Identity hasher over the packed `(id, serial)` of a local pid.
 ///
@@ -167,6 +167,30 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Used by the scheduler to drive the task's interpreter state.
     pub fn get_task_mut(&mut self, pid: &Pid) -> Option<&mut Task<P>> {
         self.tasks.get_mut(&pool_key(pid))
+    }
+
+    /// Borrow a task through the process-GC owner seam.
+    ///
+    /// The exhaustive pool pattern proves that the resident wrapper contains
+    /// no term-bearing storage beside its task map. The task then performs its
+    /// own exhaustive split before exposing interpreter roots.
+    pub(crate) fn split_task_gc_roots(
+        &mut self,
+        pid: &Pid,
+    ) -> Option<TaskGcRootParts<'_, P>> {
+        let Self {
+            run_queue,
+            in_queue,
+            tasks,
+            #[cfg(feature = "test-observability")]
+            wake_observation,
+        } = self;
+        let _: &mut PriorityQueue = run_queue;
+        let _: &mut PidHashSet = in_queue;
+        let _: &mut PidHashMap<Task<P>> = tasks;
+        #[cfg(feature = "test-observability")]
+        let _: &mut crate::authority_observation::WakeMembershipCounters = wake_observation;
+        tasks.get_mut(&pool_key(pid)).map(Task::split_gc_roots)
     }
 
     /// Borrow a task immutably for read-only runtime snapshots.

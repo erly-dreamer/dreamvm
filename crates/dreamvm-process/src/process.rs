@@ -576,6 +576,17 @@ pub struct PendingApplyFun {
 }
 
 impl PendingApplyFun {
+    /// Exact immutable count of slots visited by
+    /// [`Self::visit_term_roots_mut`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the continuation's combined retained collections cannot be
+    /// represented by a `usize`.
+    pub fn term_root_count(&self) -> usize {
+        self.continuation.term_root_count()
+    }
+
     /// Visit every mutable collectable `Term` slot the parked HO-BIF
     /// continuation holds, so a copying GC can trace and rewrite them in
     /// place. A parked continuation outlives the slot that installed it; its
@@ -4759,24 +4770,6 @@ impl Process {
         if let Some(rare) = self.rare_opt_mut() {
             rare.deferred_message_builders.remove(&id);
         }
-    }
-
-    /// Number of GC root slots retained by unfinished mailbox builders.
-    pub fn deferred_message_root_count(&self) -> usize {
-        self.rare_opt().map_or(0, |rare| {
-            rare.deferred_message_builders
-                .values()
-                .map(|builder| builder.term_root_count())
-                .sum()
-        })
-    }
-
-    /// Mutable GC roots retained by unfinished mailbox builders.
-    pub fn deferred_message_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        self.rare
-            .iter_mut()
-            .flat_map(|rare| rare.deferred_message_builders.values_mut())
-            .flat_map(|builder| builder.term_roots_mut())
     }
 
     /// Non-materialising mutable access to the cold-state cluster.

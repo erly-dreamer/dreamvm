@@ -122,6 +122,76 @@ pub enum InboxEntry {
     Signal(Box<Signal>),
 }
 
+#[inline]
+fn message_gc_root_count(token: &MsgToken, off_heap: bool) -> usize {
+    if off_heap {
+        0
+    } else {
+        1 + usize::from(matches!(token, MsgToken::Token(_)))
+    }
+}
+
+/// Layout-neutral message and GC-root accounting for one inbox.
+///
+/// The supported runtime uses 64-bit words. The low field retains the former
+/// hot message counter, while the high field adds the exact mutable-root count
+/// without adding another word to every process. A mailbox cannot approach the
+/// message bound before its entries exhaust the supported process heap.
+#[derive(Default)]
+struct InboxMessageCounts(u64);
+
+impl InboxMessageCounts {
+    const MESSAGE_BITS: u32 = 31;
+    const MESSAGE_MASK: u64 = (1_u64 << Self::MESSAGE_BITS) - 1;
+    const ROOT_SHIFT: u32 = Self::MESSAGE_BITS;
+    const ROOT_MAX: u64 = (1_u64 << (u64::BITS - Self::ROOT_SHIFT)) - 1;
+
+    #[inline]
+    fn message_len(&self) -> usize {
+        usize::try_from(self.0 & Self::MESSAGE_MASK)
+            .expect("the packed inbox message count fits usize")
+    }
+
+    #[inline]
+    fn gc_root_count(&self) -> usize {
+        usize::try_from(self.0 >> Self::ROOT_SHIFT).expect("the packed inbox root count fits usize")
+    }
+
+    fn add(&mut self, messages: usize, gc_roots: usize) {
+        let messages = self
+            .message_len()
+            .checked_add(messages)
+            .expect("inbox message count overflowed");
+        let gc_roots = self
+            .gc_root_count()
+            .checked_add(gc_roots)
+            .expect("inbox GC root count overflowed");
+        let messages = u64::try_from(messages).expect("inbox message count fits u64");
+        let gc_roots = u64::try_from(gc_roots).expect("inbox GC root count fits u64");
+        assert!(
+            messages <= Self::MESSAGE_MASK,
+            "inbox exceeded its supported message bound"
+        );
+        assert!(
+            gc_roots <= Self::ROOT_MAX,
+            "inbox exceeded its supported GC root bound"
+        );
+        self.0 = messages | (gc_roots << Self::ROOT_SHIFT);
+    }
+
+    fn remove(&mut self, messages: usize, gc_roots: usize) {
+        let messages = self
+            .message_len()
+            .checked_sub(messages)
+            .expect("inbox message count underflowed");
+        let gc_roots = self
+            .gc_root_count()
+            .checked_sub(gc_roots)
+            .expect("inbox GC root count underflowed");
+        self.0 = (messages as u64) | ((gc_roots as u64) << Self::ROOT_SHIFT);
+    }
+}
+
 /// Heap-bearing slots exposed by one on-heap inbox message.
 ///
 /// The residency bit applies to the whole message entry. An off-heap message
@@ -1187,14 +1257,22 @@ pub struct Inbox {
     /// flush, a sweep) shrinks it by one. Signal drains never touch it (signals
     /// live at index `>= prio_count`).
     ///
-    /// Invariant: `prio_count <= message_count` and every entry in
+    /// Invariant: `prio_count <= message_len()` and every entry in
     /// `entries[..prio_count]` is an `InboxEntry::Message`.
     prio_count: usize,
-    /// Cached count of [`InboxEntry::Message`] entries in `entries`, so
-    /// `message_len` / `message_is_empty` stay O(1) on the hot path.
-    message_count: usize,
+    /// Packed count of [`InboxEntry::Message`] entries and the exact number of
+    /// in-place term slots [`Self::visit_roots_mut`] will expose from on-heap
+    /// messages and their live sequence-trace labels.
+    ///
+    /// Packing both values into the former message-count word keeps the hot
+    /// process layout unchanged. The collector uses the O(1) root half to
+    /// reserve a large default on-heap mailbox in one allocation. Residency is
+    /// counted per message, so a large off-heap mailbox does not cause an
+    /// equally large empty reservation.
+    message_counts: InboxMessageCounts,
     /// Cached count of pending signals across BOTH the high-priority queue and
-    /// the `InboxEntry::Signal` entries in `entries`. Mirrors `message_count`
+    /// the `InboxEntry::Signal` entries in `entries`. Mirrors the packed
+    /// message count
     /// so `signal_len` / `signal_is_empty` -- polled every scheduler slot --
     /// stay O(1) instead of scanning the whole deque. Every signal
     /// enqueue/dequeue updates it; a debug reconciliation against the O(n) scan
@@ -1251,7 +1329,7 @@ impl Inbox {
             high_prio: VecDeque::new(),
             save_ptr: 0,
             prio_count: 0,
-            message_count: 0,
+            message_counts: InboxMessageCounts::default(),
             signal_count: 0,
             signal_floor: 0,
             removals: 0,
@@ -1331,7 +1409,7 @@ impl Inbox {
     /// selective-receive `save_ptr` scan, the in-place signal->message fold, the
     /// high-priority preempt) operates over it UNCHANGED. The fold reuses
     /// [`Inbox::push_message`] / [`Inbox::push_signal`], so it is behaviourally
-    /// a deferred batch of those calls -- arrival order, `message_count`, and
+    /// a deferred batch of those calls. Arrival order, message accounting, and
     /// high-priority routing are all identical to a directly-pushed entry.
     ///
     /// `save_ptr` is deliberately untouched: a staged entry folds in at the
@@ -1367,6 +1445,16 @@ impl Inbox {
         (start..self.entries.len()).find(|&i| matches!(self.entries[i], InboxEntry::Message { .. }))
     }
 
+    #[inline]
+    fn add_message_counts(&mut self, count: usize, gc_roots: usize) {
+        self.message_counts.add(count, gc_roots);
+    }
+
+    #[inline]
+    fn remove_message_counts(&mut self, count: usize, gc_roots: usize) {
+        self.message_counts.remove(count, gc_roots);
+    }
+
     // -- message side -------------------------------------------------------
 
     /// Append a message (with optional boxed token) at the tail, in arrival
@@ -1377,8 +1465,9 @@ impl Inbox {
 
     /// Residency-aware tail append: like [`Self::push_message`], but records
     /// whether the message lives in an off-heap fragment (`off_heap == true`,
-    /// the `message_queue_data => off_heap` mode) so [`Self::roots_mut`] can
-    /// exclude it from the receiver's GC rootset. The choke point is
+    /// the `message_queue_data => off_heap` mode) so
+    /// [`Self::visit_roots_mut`] can exclude it from the receiver's GC rootset.
+    /// The choke point is
     /// `Process::copy_message_home`: it
     /// copies the term into the off-heap arena iff the flag is set, and the
     /// caller ([`Process::push_msg_token`](crate::Process::push_msg_token))
@@ -1386,12 +1475,12 @@ impl Inbox {
     /// never disagree. `off_heap == false` is the on-heap default every other
     /// caller (tests, the legacy [`Self::ingest`] fold) gets.
     pub fn push_message_with_residency(&mut self, term: Term, token: MsgToken, off_heap: bool) {
+        self.add_message_counts(1, message_gc_root_count(&token, off_heap));
         self.entries.push_back(InboxEntry::Message {
             term,
             token,
             off_heap,
         });
-        self.message_count += 1;
     }
 
     /// Insert a *priority message* (EEP-76) at the tail of the priority prefix,
@@ -1435,6 +1524,7 @@ impl Inbox {
         off_heap: bool,
     ) {
         let i = self.prio_count;
+        self.add_message_counts(1, message_gc_root_count(&token, off_heap));
         self.entries.insert(
             i,
             InboxEntry::Message {
@@ -1443,7 +1533,6 @@ impl Inbox {
                 off_heap,
             },
         );
-        self.message_count += 1;
         self.prio_count += 1;
         if i < self.save_ptr {
             self.save_ptr = i;
@@ -1460,10 +1549,10 @@ impl Inbox {
     #[inline]
     fn debug_assert_prio_prefix(&self) {
         debug_assert!(
-            self.prio_count <= self.message_count,
-            "prio_count {} exceeds message_count {}",
+            self.prio_count <= self.message_len(),
+            "prio_count {} exceeds message_len {}",
             self.prio_count,
-            self.message_count
+            self.message_len()
         );
         debug_assert!(
             self.entries
@@ -1493,13 +1582,20 @@ impl Inbox {
 
     /// Number of queued messages (excludes signals).
     pub fn message_len(&self) -> usize {
-        self.message_count
+        self.message_counts.message_len()
+    }
+
+    /// Exact O(1) capacity needed for the inbox portion of a process GC root
+    /// set. On-heap message terms and token labels count; detached signals and
+    /// off-heap message fragments do not.
+    pub fn gc_root_capacity_hint(&self) -> usize {
+        self.message_counts.gc_root_count()
     }
 
     /// Messages admitted to this process across both the scheduler-owned
     /// inbox and its cross-scheduler staging buffer.
     pub fn pending_message_len(&self) -> usize {
-        self.message_count
+        self.message_len()
             + self
                 .producer
                 .get()
@@ -1508,7 +1604,7 @@ impl Inbox {
 
     /// Whether the inbox holds no messages (signals may still be queued).
     pub fn message_is_empty(&self) -> bool {
-        self.message_count == 0
+        self.message_len() == 0
     }
 
     /// Whether the current receive has a message left to scan.
@@ -1560,12 +1656,15 @@ impl Inbox {
             if let InboxEntry::Message { term, .. } = &self.entries[i]
                 && matcher(term)
             {
-                let InboxEntry::Message { term, .. } =
-                    self.entries.remove(i).expect("index is in-bounds")
+                let InboxEntry::Message {
+                    term,
+                    token,
+                    off_heap,
+                } = self.entries.remove(i).expect("index is in-bounds")
                 else {
                     unreachable!("index matched Message above")
                 };
-                self.message_count -= 1;
+                self.remove_message_counts(1, message_gc_root_count(&token, off_heap));
                 self.save_ptr = 0;
                 if i < self.signal_floor {
                     self.signal_floor -= 1;
@@ -1612,10 +1711,8 @@ impl Inbox {
                 let InboxEntry::Message { term, token, .. } = self.remove_entry(i) else {
                     unreachable!("index matched Message above")
                 };
-                // `remove_entry` adjusts save_ptr / signal_floor / prio prefix and
-                // bumps `removals`, but (serving signal drains) does NOT touch the
-                // message count -- decrement it here for the message we removed.
-                self.message_count -= 1;
+                // `remove_entry` adjusts positional state and exact message/root
+                // accounting for the message it removed.
                 return TakeMatching::Matched { term, token };
             }
         }
@@ -1667,10 +1764,13 @@ impl Inbox {
     /// `Signal`.
     pub fn consume_current_message(&mut self) -> Option<MsgToken> {
         let i = self.first_message_index_from(self.save_ptr)?;
-        let InboxEntry::Message { token, .. } = self.entries.remove(i).expect("in-bounds") else {
+        let InboxEntry::Message {
+            token, off_heap, ..
+        } = self.entries.remove(i).expect("in-bounds")
+        else {
             unreachable!("first_message_index_from yields a Message")
         };
-        self.message_count -= 1;
+        self.remove_message_counts(1, message_gc_root_count(&token, off_heap));
         self.save_ptr = 0;
         if i < self.signal_floor {
             self.signal_floor -= 1;
@@ -1716,21 +1816,6 @@ impl Inbox {
         }
     }
 
-    /// Mutable iterator over the ON-HEAP message terms only.
-    ///
-    /// Signals carry detached terms, and off-heap messages own independent
-    /// fragments, so neither participates in process collection.
-    pub fn roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        self.entries.iter_mut().filter_map(|entry| match entry {
-            InboxEntry::Message {
-                term,
-                off_heap: false,
-                ..
-            } => Some(term),
-            InboxEntry::Message { off_heap: true, .. } | InboxEntry::Signal(_) => None,
-        })
-    }
-
     /// Visit every ON-HEAP message entry's in-place-rewritable GC root slots.
     ///
     /// The visitor receives the message and, when present, its arbitrary
@@ -1756,6 +1841,11 @@ impl Inbox {
     ///   runtime switch to `off_heap` stays a root and is relocated correctly.
     ///   Under the flip-OFF reference collector every marker is `false`, so this
     ///   yields the identical set to the pre-change rootset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the packed root count has drifted from the entries visited.
+    /// This indicates an internal inbox mutation invariant violation.
     pub fn visit_roots_mut<'a>(
         &'a mut self,
         mut visit: impl FnMut(InboxRootKind, &'a mut Term),
@@ -1765,7 +1855,7 @@ impl Inbox {
             high_prio,
             save_ptr,
             prio_count,
-            message_count,
+            message_counts,
             signal_count,
             signal_floor,
             removals,
@@ -1775,7 +1865,7 @@ impl Inbox {
         let _: &mut VecDeque<Signal> = high_prio;
         let _: &mut usize = save_ptr;
         let _: &mut usize = prio_count;
-        let _: &mut usize = message_count;
+        let _: &mut InboxMessageCounts = message_counts;
         let _: &mut usize = signal_count;
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
@@ -1783,6 +1873,7 @@ impl Inbox {
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
         let _: fn(&MsgToken) = MsgToken::assert_gc_field_contract;
+        let mut visited_roots = 0usize;
         for entry in entries {
             match entry {
                 InboxEntry::Message {
@@ -1791,8 +1882,10 @@ impl Inbox {
                     off_heap: false,
                 } => {
                     visit(InboxRootKind::Message, term);
+                    visited_roots += 1;
                     if let MsgToken::Token(token) = token {
                         visit(InboxRootKind::SeqTraceLabel, &mut token.label);
+                        visited_roots += 1;
                     }
                 }
                 InboxEntry::Message {
@@ -1803,6 +1896,11 @@ impl Inbox {
                 InboxEntry::Signal(_signal) => {}
             }
         }
+        assert_eq!(
+            message_counts.gc_root_count(),
+            visited_roots,
+            "packed inbox GC root count drifted from the complete visitor"
+        );
         InboxFragmentRootAuthority { _private: () }
     }
 
@@ -1831,8 +1929,16 @@ impl Inbox {
             InboxEntry::Signal(_) => false,
         });
         if let Some(i) = found {
-            self.entries.remove(i);
-            self.message_count -= 1;
+            let Some(removed) = self.entries.remove(i) else {
+                return false;
+            };
+            let InboxEntry::Message {
+                token, off_heap, ..
+            } = removed
+            else {
+                unreachable!("position matched a Message")
+            };
+            self.remove_message_counts(1, message_gc_root_count(&token, off_heap));
             self.save_ptr = 0;
             if i < self.signal_floor {
                 self.signal_floor -= 1;
@@ -1880,7 +1986,7 @@ impl Inbox {
                     }
                     action => {
                         removed.push(SweepRemoval { term, action });
-                        self.message_count -= 1;
+                        self.remove_message_counts(1, message_gc_root_count(&token, off_heap));
                         if msg_index < prio_count {
                             self.prio_count -= 1;
                         }
@@ -1924,14 +2030,22 @@ impl Inbox {
     /// Clear the seq_trace token on every queued message (backs
     /// `system_flag(reset_seq_trace, true)`).
     pub fn clear_message_tokens(&mut self) {
+        let mut removed_roots = 0usize;
         for entry in self.entries.iter_mut() {
-            if let InboxEntry::Message { token, .. } = entry {
+            if let InboxEntry::Message {
+                token, off_heap, ..
+            } = entry
+            {
                 // OTP clears a queued message's token to `am_undefined` (PRESERVE),
                 // not `NIL`: `erts_proc_sig_clear_seq_trace_tokens` ->
                 // `ERTS_CLEAR_SEQ_TOKEN_VALUE` (`erl_proc_sig_queue.c:82`).
+                if !*off_heap && matches!(token, MsgToken::Token(_)) {
+                    removed_roots += 1;
+                }
                 *token = MsgToken::Undefined;
             }
         }
+        self.remove_message_counts(0, removed_roots);
     }
 
     // -- signal side --------------------------------------------------------
@@ -1964,6 +2078,12 @@ impl Inbox {
     /// mailbox save pointer).
     fn remove_entry(&mut self, i: usize) -> InboxEntry {
         let entry = self.entries.remove(i).expect("index in-bounds");
+        if let InboxEntry::Message {
+            token, off_heap, ..
+        } = &entry
+        {
+            self.remove_message_counts(1, message_gc_root_count(token, *off_heap));
+        }
         // v0.8 A5: bump the removals counter so a live mailbox-await watermark
         // (a physical index this shift-adjust does NOT reach) knows to re-scan.
         self.removals = self.removals.wrapping_add(1);
@@ -2175,6 +2295,7 @@ impl Inbox {
         token: MsgToken,
         off_heap: bool,
     ) {
+        self.add_message_counts(1, message_gc_root_count(&token, off_heap));
         self.entries.insert(
             index,
             InboxEntry::Message {
@@ -2183,7 +2304,6 @@ impl Inbox {
                 off_heap,
             },
         );
-        self.message_count += 1;
         // The converted message sits at `index`; everything at or below it is
         // messages, so the floor advances past it -- this is what makes the
         // steady-state (convert-in-arrival-order) scan O(1). (`index` below the
@@ -2214,6 +2334,11 @@ impl Inbox {
     ) {
         debug_assert!(!messages.is_empty());
         let count = messages.len();
+        if !off_heap {
+            self.add_message_counts(count, count);
+        } else {
+            self.add_message_counts(count, 0);
+        }
         for (offset, term) in messages.into_iter().enumerate() {
             self.entries.insert(
                 index + offset,
@@ -2224,7 +2349,6 @@ impl Inbox {
                 },
             );
         }
-        self.message_count += count;
         if count > 1 {
             // Replacing one slot with multiple entries shifts every later
             // physical index. A native mailbox-await watermark lives outside
@@ -2975,6 +3099,43 @@ mod tests {
         // next_signal on an empty inbox stays at zero.
         assert!(ib.next_signal().is_none());
         check(&ib, 0);
+    }
+
+    #[test]
+    fn gc_root_capacity_hint_tracks_residency_tokens_and_removal() {
+        let mut ib = Inbox::new();
+        let token = SeqTraceToken {
+            label: Term::tuple(vec![int(7), int(8)]),
+            ..SeqTraceToken::default()
+        };
+
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Token(Box::new(token.clone())));
+        ib.push_message_with_residency(int(3), MsgToken::Token(Box::new(token)), true);
+        assert_eq!(
+            ib.gc_root_capacity_hint(),
+            3,
+            "two on-heap messages plus one on-heap token label are roots; the off-heap entry is not"
+        );
+
+        ib.clear_message_tokens();
+        assert_eq!(ib.gc_root_capacity_hint(), 2);
+
+        assert_eq!(
+            ib.try_receive(|term| term.as_int() == Some(1)),
+            RecvResult::Consumed(int(1))
+        );
+        assert_eq!(ib.gc_root_capacity_hint(), 1);
+
+        assert!(ib.flush_first_matching_message(|term| term.as_int() == Some(2)));
+        assert_eq!(ib.gc_root_capacity_hint(), 0);
+
+        let mut visited = 0usize;
+        let _authority = ib.visit_roots_mut(|_, _| visited += 1);
+        assert_eq!(
+            visited, 0,
+            "the remaining off-heap message exposes no roots"
+        );
     }
 
     // -- arrival order is preserved by construction (chunk-1 substrate) -----

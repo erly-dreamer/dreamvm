@@ -133,9 +133,9 @@ entry. Adding a new signal payload therefore requires updating both the staged
 representation and its detach/materialize conversion; copying the raw `Term`
 across threads is not safe under the moving collector.
 
-`Inbox::roots_mut` is part of the collector contract. Queue refactors must prove
-that every on-heap message remains reachable and every off-heap entry remains
-independent.
+`Inbox::visit_roots_mut` is part of the collector contract. Queue refactors must
+prove that every on-heap message remains reachable and every off-heap entry
+remains independent.
 
 ## Performance constraints
 

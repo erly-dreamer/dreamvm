@@ -304,6 +304,19 @@ impl Exception {
             )
     }
 
+    /// Exact number of mutable slots returned by [`Self::term_roots_mut`].
+    ///
+    /// This immutable declaration lets the scheduler reserve its root vector
+    /// without invoking a mutable visitor. Collection verifies the declaration
+    /// against the subsequent single enumeration before it can run the mover.
+    pub fn term_root_count(&self) -> usize {
+        1 + usize::from(self.top_frame_args.is_some())
+            + usize::from(self.captured_stack.is_some())
+            + usize::from(self.top_frame_error_info.is_some())
+            + usize::from(self.provided_stacktrace.is_some())
+            + 3 * usize::from(self.synthetic_top_frame.is_some())
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
@@ -1283,6 +1296,7 @@ mod tests {
     #[test]
     fn term_root_traversal_reaches_every_collectable_slot() {
         let mut exception = exception_with_every_term_slot();
+        assert_eq!(exception.term_root_count(), 8);
         let replacement = Term::int(99);
         let mut count = 0;
         for root in exception.term_roots_mut() {

@@ -739,8 +739,45 @@ exist because violating this rule is a use-after-free, not merely bad output.
 
 ## Garbage collection and limits
 
-GC runs at a scheduler boundary with the interpreter registers, stack,
-dictionary, caught stacktrace, inbox, and outstanding boundary terms rooted.
+GC runs at a scheduler boundary through one `RootInventory` schema with the
+interpreter registers, stack, dictionary, caught stacktrace, inbox, and
+outstanding boundary terms rooted. Running, `hibernate/0`, `hibernate/3`, and
+taskless paths select typed lifecycle scopes rather than assembling parallel
+root lists. The process, interpreter, scheduler task and resident pool,
+process table, inbox, and timer wheel mint sealed authorities only after an
+exhaustive owner-shape classification, so a new field cannot bypass the
+inventory through a bare nested borrow.
+
+The outer `ProcessKernel` also proves execution-owner exclusivity for every
+scope. A running or hibernating scope combines its resident task authority
+with a kernel-minted proof that neither the native-fiber registry nor the
+opaque Rust-host registry owns the pid. The schema can therefore classify
+both native-owner categories as absent explicitly; their absence is not
+inferred merely because the task came from the scheduler pool. That proof
+retains shared borrows of both registries until the typed scope consumes it,
+while the process table is returned as a disjoint mutable borrow. A native
+owner therefore cannot appear between the absence check and root traversal.
+
+The arena collector decides from physical young occupancy before splitting
+those owners or enumerating roots. A non-collecting slot therefore performs no
+root scan or native-owner registry proof. After the physical gate, an immutable
+`RootCountPlan` counts every exact typed segment, including dynamic provider
+declarations, before one mutable enumeration. The safe compatibility collector
+uses the same nonmutating plan to predict its snapshot occupancy. A GC trace
+event can deliver a message between prediction and collection, so the safe path
+refreshes the plan after trace delivery. Collection verifies category counts
+against that plan in every build and fails closed before moving if a provider's
+declared count disagrees. Immediate X and Y words are excluded by the shared
+admission rule in the arena build, while their full examined extents remain
+diagnostic metadata.
+
+The inbox maintains an exact O(1) count of on-heap message and sequence-token
+slots in the same packed word as its message count. Arena collections reserve
+that mailbox portion once, so a large default on-heap mailbox does not
+repeatedly grow the root vector and no extra word taxes every process. Off-heap
+messages do not inflate the reservation because their fragment terms are not
+process-heap roots.
+
 Under `unsafe-arena`, context-in is one audited unsafe call that returns a
 restoration guard. The scheduler holds the guard through dispatch and
 slot-boundary collection, then drops it before any exit or migration arm can
@@ -761,12 +798,18 @@ full sweep and roots mutable process slots directly so a moving collector
 rewrites the state that will actually resume.
 
 A lifecycle-only process has no interpreter root set. Its owner scheduler
-serves system GC from the ordinary native signal drain, rooting its inbox,
-parked process continuations, process-owned options, and pending distribution
-terms. VM accounting is updated before the result is delivered. Processing the
-same unified signal stream means an older fatal exit wins and the unfinished
-task replies `false`; a task-less code check returns `false` because there are
-no BEAM frames to inspect.
+serves system GC from the ordinary native signal drain using the taskless
+variant of the same schema. Before that variant can claim native execution
+roots absent, the outer `ProcessKernel` exhaustively classifies its fields and
+checks that neither the Rust-host registry nor the native-fiber registry owns
+the pid. A resident opaque owner cannot expose arbitrary user state or a
+suspended coroutine stack, so system GC replies `false` instead of inventing a
+zero-root proof. A plain runtime helper has an owner-minted absence proof and
+collects its inbox, process continuations, and process-owned options normally.
+VM accounting is updated before a successful result is delivered. Processing
+the same unified signal stream means an older fatal exit wins and the
+unfinished task replies `false`; a taskless code check returns `false` because
+there are no BEAM frames to inspect.
 
 That drain is the whole signal path for a Rust host or a fiber, so it applies
 the same conversion rules the interpreter's own drain does. A link-propagated
@@ -885,14 +928,17 @@ derived from the mutually exclusive presented categories, so it always
 reconciles as
 `x_register_root_slots + y_stack_root_slots + other_root_slots`, including
 after stopped-scheduler merges. The `other` category includes the process
-dictionary, caught stacktrace, mailbox, exception and continuation state,
-pending process terms, and distribution terms that are present for a given
-collection. It is a measured remainder of the completed rootset rather than a
-separately inferred inventory.
+dictionary, caught stacktrace, mailbox, active sequence-trace labels,
+exception and continuation state, and deferred process state that is present
+for a given collection. Process-table outbound distribution owns detached
+copies and contributes zero process-heap roots. The category is a measured
+remainder of the completed rootset rather than a separately inferred
+inventory.
 
-This domain intentionally excludes taskless system-task collection and the
-hibernate compaction path. Those paths assemble different roots outside the
-ordinary running-process seam. The forwarded `dreamvm-gc` collection observer
+This observation domain intentionally reports only ordinary running-process
+collections. Taskless system-task collection and hibernate compaction select
+different typed lifecycle variants of the same root schema, but do not feed
+this running-only counter. The forwarded `dreamvm-gc` collection observer
 continues to count all collector entries and therefore remains the aggregate
 domain when a diagnostic needs those collections too.
 

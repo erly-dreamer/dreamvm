@@ -93,13 +93,23 @@ The production copying collector already proves that the runtime can rewrite
 roots and move process-resident cons cells at a scheduler boundary. It does not
 yet prove a complete moving object heap because boxes remain stable.
 
-The scheduler assembles `Rootset`, currently a `Vec<&mut Term>`, by hand. The
-normal and hibernate paths maintain separate inventories. The normal path
-includes exception state and several pending runtime values that the hibernate
-path omits. Some omissions may be unreachable by lifecycle, but that fact is
-not encoded in one root authority. A full moving heap cannot rely on duplicated
-lists plus comments. Root completeness is therefore a proof prerequisite, not
-a reason to keep stable boxes.
+The scheduler now builds `Rootset`, currently a `Vec<&mut Term>`, through one
+typed `RootInventory`. Running, `hibernate/0`, `hibernate/3`, and taskless
+collection select lifecycle variants of the same schema. The schema performs
+the X and Y immediate-word admission once before either collector adapter sees
+a slot. Its mutable slots drive collection and the poison diagnostic. An
+immutable exact-count plan covers every typed segment after the arena's
+physical collection gate, or before the safe collector's snapshot prediction.
+The adapter checks its one mutable enumeration against that plan before a
+collector can move anything. Exhaustive owner splits on
+the process, interpreter, scheduler task and pool, process table, inbox, and
+timer wheel make a newly retained field fail to compile until it is classified.
+The outer process kernel additionally checks its native-fiber and opaque
+Rust-host registries before minting the execution-owner authority required by
+a running or hibernating scope. The move-only authority retains shared borrows
+of those registries until the typed scope consumes it. The same split returns the
+process table as a disjoint mutable borrow, so registry mutation cannot make
+the absence proof stale while collection rewrites process roots.
 
 The collector packet showed that a simple non-moving first-fit heap can retain
 holes and perform poorly even when total free capacity is sufficient. Its
@@ -547,8 +557,8 @@ Before changing a constructor:
 - prove direct pointer alignment and provenance without reserving bit 48;
 - prove external owner-slot and offset ranges against realistic literal and
   attachment counts;
-- centralize the mutable root inventory and encode why a root class is absent
-  in a lifecycle state;
+- retain the centralized mutable root inventory and its executable lifecycle
+  exclusions as the constructor migration proceeds;
 - define consuming external-lease acquire, transfer, partition, and release
   operations;
 - define the one-way family migration boundary and its bidirectional
@@ -567,9 +577,10 @@ The exact word and header portion is now implemented by the
 boxed-block backend stores the identical word, derives direct pointers only
 from live owner provenance, rejects stale scopes and attachment tickets, and
 shows by counters that direct projection performs no external-owner probe. It
-proves reuse under explicit caller-supplied complete-scan premises; it is not
-yet coupled to `RootInventory` and is not production authority. It does not
-change a current `Term` constructor or runtime path.
+proves reuse under explicit caller-supplied complete-scan premises. The
+production scheduler now supplies one `RootInventory`, but the word proof does
+not yet consume that runtime authority and is not production authority. It does
+not change a current `Term` constructor or runtime path.
 
 The one-way family boundary is now implemented by the feature-gated
 [legacy family bridge](../perf/experiments/term-heap-family-bridge.md). It
@@ -659,20 +670,58 @@ The inventory covers, where live:
 - pending apply targets, BIF continuations, and yielding runtime state;
 - deferred term builders, pending dictionary writes, and I/O options;
 - every on-heap mailbox term and any heap-bearing receive marker or token;
-- pending distribution and timer payload roots held in the resident process;
+- detached distribution and timer payload ownership boundaries;
 - public call root slots and call-fragment result roots;
 - attached-fragment root words and owner tickets; and
 - later interpreter spills and JIT or AOT statepoint slots.
 
-Identity-only fields that cannot hold a heap reference are classified in the
-same schema and omitted by type, not by a second handwritten list. A lifecycle
-state that makes a root class impossible carries an executable assertion. The
-normal and hibernate paths therefore select states of one inventory rather
-than maintaining overlapping inventories.
+Identity-only and detached fields that cannot hold a process-heap reference
+are classified in the same schema with sealed, owner-minted zero authorities,
+not by a second handwritten list. A lifecycle state that makes a root class
+impossible carries an executable assertion. The current lifecycle matrix is:
 
-The implementation should visit borrowed root segments or reusable small
-slot tables. It should not allocate a fresh general-purpose vector or clone
-term owners merely to describe every collection.
+| Scope | X roots | Y roots | Additional interpreter roots |
+| --- | --- | --- | --- |
+| Running | Selected live extent | Selected live extent | Dictionary, caught stacktrace, exception, pending exception trace, pending apply, yielding BIF |
+| `hibernate/0` | X0 exactly | Full retained Y stack | Dictionary, caught stacktrace, pending apply |
+| `hibernate/3` | Replacement MFA arity exactly | None | Dictionary and caught stacktrace |
+| Taskless | None by type | None by type | None by type; collection also requires proof that no opaque Rust host or native fiber owns the process |
+
+Every scope then adds the shared process roots: the active sequential-trace
+label, on-heap inbox message and token slots, deferred builders, pending
+dictionary writes, and I/O options. Off-heap inbox fragments, signals,
+distribution queues, monitor tags, and timer payloads remain detached and are
+classified without traversal. `ProcessImpl`, `Task`, `Pool`, `Process`,
+`ProcessFlags`, `ProcessRareState`, `Inbox`, `ProcessTable`, and `TimerWheel`
+all use exhaustive patterns without `..`; nested retained record proofs extend
+that compile-time tripwire to distribution and timer entries.
+
+An opaque native execution owner is not called root-free. `Resume` exposes an
+exhaustive raw-term visitor, but safe Rust cannot enumerate arbitrary user
+state inside a Rust host or a suspended coroutine stack. Running and
+hibernating collection combines a task split with an outer `ProcessKernel`
+proof that both native registries lack that pid. Taskless collection receives
+its zero authority from the same owner classification. A resident opaque owner
+makes taskless system GC reply `false`; encountering one beside a scheduler
+task violates the execution-owner invariant instead of silently omitting its
+state. The authority keeps both registries immutably borrowed through
+inventory consumption, so this is a temporal absence proof rather than a
+zero-sized result of an earlier check. A future type-level detached-capture
+contract may replace that refusal.
+
+The implementation visits borrowed root segments into the collector adapter.
+The arena build checks physical collection pressure before opening mutable root
+segments, counting roots, or proving native-owner absence, so a non-collecting
+slot performs no registry or root scan. Once admitted, immutable field lengths
+and exact provider count contracts reserve the complete root vector in one
+allocation. The safe compatibility build uses the same nonmutating plan because
+it must predict the snapshots it adds to its young vector. If GC trace delivery
+mutates the collecting process, the safe path refreshes the plan before the
+single mutable enumeration. The inbox supplies an exact O(1) on-heap root count
+packed into its existing message-count word, which reserves a large default
+mailbox once without over-reserving for detached off-heap fragments or growing
+the hot process record. Neither path clones term owners merely to describe
+roots.
 
 ### Rewrite authority
 
@@ -901,8 +950,6 @@ work.
 
 ### Facts that block the first constructor change
 
-- One exact root inventory has not yet replaced the normal and hibernate
-  handwritten lists, including executable lifecycle exclusions.
 - Concrete binary, resource, magic, and literal adapters have not yet joined
   the consuming manifest nucleus and storage owner.
 - The safe new-word owner backend still has to replace its snapshot control,
@@ -916,6 +963,11 @@ smallest alternative that can satisfy it.
 
 ### V0 facts now proved
 
+- One typed `RootInventory` now owns running, `hibernate/0`, `hibernate/3`,
+  and taskless collection. It links exhaustive storage-owner splits, consumes
+  sealed zero-root authorities, and refuses taskless collection when an opaque
+  native execution owner remains resident. The focused evidence lives in the
+  [collector and root packet](../perf/experiments/term-collector-root-tournament.md).
 - One authoritative feature-gated 64-bit word now fixes every primary tag,
   external slot and offset field, flat header kind, transitional legacy kind,
   and heap-control state. Direct projection derives provenance from an
@@ -923,9 +975,9 @@ smallest alternative that can satisfy it.
   zeros, and arbitrary words are classified or rejected without panic. The
   safe proof backend rejects stale generation and epoch tickets, makes the
   caller-supplied complete-scan premise explicit before reuse, and records zero
-  external probes for direct projection. It is not yet mechanically coupled to
-  `RootInventory` and therefore is not production authority. The focused
-  evidence lives in the
+  external probes for direct projection. It does not yet consume the production
+  `RootInventory` authority and therefore is not production authority. The
+  focused evidence lives in the
   [term heap word packet](../perf/experiments/term-heap-word-proof.md).
 - The one-way compile-time family boundary and bidirectional ownership and
   trace bridge enforce the transition rule for every current physical family.

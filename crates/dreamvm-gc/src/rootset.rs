@@ -30,9 +30,11 @@
 //! - parked continuations and pending runtime terms.
 //!
 //! OTP's `setup_rootset` additionally lists `seq_trace_token`,
-//! `group_leader`, and `parent`. In DREAM these are identity values
-//! (`SeqTraceToken`, `Option<ErlPid>`), not heap-bearing `Term`s: they carry
-//! no collectable cons spine, so they are deliberately not term roots.
+//! `group_leader`, and `parent`. DREAM's group leader and parent are identity
+//! values (`Option<ErlPid>`), so they are deliberately not term roots. A
+//! sequence-trace token can retain a heap-bearing label, however. Its label is
+//! therefore a collectable root while the token is active or owned by an inbox
+//! entry.
 
 use dreamvm_term::Term;
 

@@ -223,7 +223,9 @@ drift from the messages it describes.
 `Inbox::visit_roots_mut` is the only mutable GC-root seam for inbox storage. It
 exhaustively destructures the inbox and every entry, visits the message and
 token-label slots of on-heap entries, and returns a sealed fragment authority.
-Off-heap entries and signals are classified in that same traversal. The outer
+Off-heap entries and signals are classified in that same traversal. Its exact
+message and root counts share the former message-count word, so O(1) capacity
+planning adds no universal process-record word. The outer
 `Process::split_gc_roots` similarly exhausts `Process`, `ProcessFlags`, the
 active sequential-trace token, and `ProcessRareState` before exposing the heap,
 inbox, and rare root-bearing fields to the scheduler. These are compile-time
@@ -653,9 +655,11 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
   in the target's signal stream. Garbage-collection replies are emitted only
   after the scheduler completes and accounts for the collection;
   `check_process_code` reuses the target-owned old-generation frame scanner.
-  Lifecycle-only Rust and runtime-helper processes use the scheduler's native
-  signal drain: their GC roots are collected before `true`, and their lack of
-  BEAM frames makes a code check `false`.
+  Lifecycle-only processes use the scheduler's native signal drain. A plain
+  runtime helper is collected before `true`. A Rust host or native fiber owns
+  opaque user execution state that the collector cannot enumerate, so an
+  explicit GC request currently replies `false` rather than asserting that
+  state is root-free. Their lack of BEAM frames makes a code check `false`.
 - `async_dist` and `sensitive` process flags are stored and reported but do not
   yet apply their OTP runtime behavior.
 - `min_heap_size` sets initial capacity and is reported through process flags,

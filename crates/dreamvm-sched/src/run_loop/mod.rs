@@ -34,6 +34,10 @@ use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
 #[cfg(feature = "test-observability")]
 use crate::fast_resume_observation::FastResumeDeclineReason;
+use crate::process_kernel::TaskGcOwnerParts;
+#[cfg(feature = "test-observability")]
+use crate::root_inventory::RootCategory;
+use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
     build_port_monitor_down_msg, check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill,
@@ -88,8 +92,6 @@ fn should_collect_at_boundary(
 }
 
 struct RunningGcSnapshot {
-    mailbox_roots_len: usize,
-    deferred_message_roots_len: usize,
     heap_before_gc: usize,
     young_limit: usize,
     gc_request: Option<dreamvm_process::GcRequest>,
@@ -113,8 +115,6 @@ impl Drop for SnapshotAllocPressureGuard {
 impl Default for RunningGcSnapshot {
     fn default() -> Self {
         Self {
-            mailbox_roots_len: 0,
-            deferred_message_roots_len: 0,
             heap_before_gc: 0,
             young_limit: usize::MAX,
             gc_request: None,
@@ -122,6 +122,31 @@ impl Default for RunningGcSnapshot {
             tracer: None,
         }
     }
+}
+
+/// Declare the safe collector's current running-process roots.
+///
+/// This reads typed fields and immutable exact-count contracts only. It does
+/// not open native-owner authority or call a mutable continuation visitor. A GC
+/// start trace can deliver a message to the collecting process between this
+/// prediction and collection, so callers refresh the plan after such a runtime
+/// mutation.
+#[cfg(not(feature = "unsafe-arena"))]
+fn plan_running_gc_roots(
+    kernel: &crate::process_kernel::ProcessKernel,
+    pool: &crate::Pool<LatencyPolicy>,
+    pid: &DreamPid,
+    x_root_extent: usize,
+    y_gc_extent: usize,
+) -> Option<RootCountPlan> {
+    let process = kernel.table.get(pid)?;
+    let task = pool.get_task(pid)?;
+    Some(RootCountPlan::running(
+        process,
+        &task.interp,
+        x_root_extent,
+        y_gc_extent,
+    ))
 }
 
 /// RAII guard that clears all VM-global thread-local registries on drop.
@@ -2774,7 +2799,7 @@ impl Scheduler {
                 #[cfg(feature = "unsafe-arena")]
                 let slot_yielded = matches!(result, Err(InterpError::Yielded { .. }));
 
-                let (x_root_extent, y_gc_extent, interp_roots_len): (usize, usize, usize) = self
+                let (x_root_extent, y_gc_extent): (usize, usize) = self
                     .pool
                     .get_task_mut(&erl_pid)
                     .map(|task| {
@@ -2867,45 +2892,15 @@ impl Scheduler {
                         let extent = task.interp.y_stack.len();
                         let y_gc_extent = extent.min(task.interp.y_stack.len());
 
-                        let interp_roots_len = x_root_extent
-                            + y_gc_extent
-                            + task.interp.pdict.len() * 2
-                            + task
-                                .interp
-                                .yielding_bif
-                                .as_ref()
-                                .map_or(0, |continuation| continuation.term_root_count())
-                            // caught_stacktrace (ftrace analogue): one slot.
-                            + 1;
-                        (x_root_extent, y_gc_extent, interp_roots_len)
+                        (x_root_extent, y_gc_extent)
                     })
-                    .unwrap_or((0, 0, 0));
+                    .unwrap_or((0, 0));
 
-                // The GC reaches roots as in-place-
-                // rewritable `&mut Term` slots built at the collection point below
-                // (no value snapshot -- the old `.cloned().collect()` deep-cloned
-                // every live list spine on every collection). Here we only need the
-                // *count* so the trace-pair and `will_gc` prediction blocks (which
-                // borrow `self.kernel.table` immutably and so cannot co-exist with the
-                // mutable root-slot borrows) can run before the GC borrow opens.
-                //
-                // The complete OTP root set (`setup_rootset`, `erl_gc.c:2585`):
-                //   - X registers (live extent),
-                //   - Y stack / call-stack frames (live extent),
-                //   - process dictionary (key + value slots),
-                //   - caught-stacktrace term (OTP `c_p->ftrace`),
-                //   - on-heap message queue (mailbox).
-                // `seq_trace_token`, `group_leader`, `parent` are in OTP's set too,
-                // but in DREAM they are identity values (`SeqTraceToken`,
-                // `Option<DreamPid>`), not heap-bearing `Term`s, so they carry no
-                // collectable cons spine and are not term roots.
                 let gc_snapshot: RunningGcSnapshot = self
                     .kernel
                     .table
                     .get(&erl_pid)
                     .map(|p| RunningGcSnapshot {
-                        mailbox_roots_len: p.inbox.message_len(),
-                        deferred_message_roots_len: p.deferred_message_root_count(),
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
                         gc_request: p.flags.gc_request,
@@ -2916,18 +2911,23 @@ impl Scheduler {
                         tracer: p.flags.tracer.clone(),
                     })
                     .unwrap_or_default();
-                // Table-global outbound-dist queue terms parked across this GC (the
-                // dist-churn UAF fix). Counted so `with_capacity` and the `will_gc`
-                // young-fullness prediction stay exact -- under the snapshot collector
-                // snapshot model these roots are pushed into the young gen like every
-                // other root, so the post-push occupancy `will_gc` mirrors must
-                // include them.
-                let pending_dist_roots_len: usize =
-                    self.kernel.table.pending_dist_term_roots_mut().count();
-                let roots_len: usize = interp_roots_len
-                    + gc_snapshot.mailbox_roots_len
-                    + gc_snapshot.deferred_message_roots_len
-                    + pending_dist_roots_len;
+
+                // Only the safe compatibility collector needs a prediction
+                // plan. It snapshots every root into its young Vec before
+                // deciding whether that push crossed the limit. The production
+                // arena collector decides from physical occupancy and does not
+                // count or enumerate a non-collecting slot's roots.
+                #[cfg(not(feature = "unsafe-arena"))]
+                let predicted_root_plan = plan_running_gc_roots(
+                    &self.kernel,
+                    &self.pool,
+                    &erl_pid,
+                    x_root_extent,
+                    y_gc_extent,
+                );
+                #[cfg(not(feature = "unsafe-arena"))]
+                let predicted_roots_len =
+                    predicted_root_plan.map_or(0, RootCountPlan::capacity);
 
                 // Chain B trace + system_monitor hooks both need state from inside
                 // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -2950,23 +2950,27 @@ impl Scheduler {
                 // processes observe the correct causal ordering: start arrives
                 // before the GC pause, end arrives after.
                 //
-                // `will_gc` must exactly predict the `should_gc` decision made
-                // inside the proc borrow below (`young_full() || explicit_gc`),
-                // because the actual GC fires only on allocation pressure, not
-                // every slot. The borrow runs GC iff the young generation, after
-                // the `roots.len()` root snapshots are pushed below -- exceeds its
-                // occupancy limit, or an explicit self/system-task GC is pending.
-                // Predicting it here (before the borrow) keeps the
-                // `gc_minor_start` / `gc_minor_end` trace pair balanced: a start is
-                // emitted iff a matching collection (and its end) will run.
-                //
-                // young_len + roots.len() is the post-push occupancy; comparing it
-                // strictly above young_limit mirrors `ProcessHeap::young_full()`
-                // after the root push. An exact fit remains usable.
+                // `will_gc` exactly mirrors the later boundary decision so the
+                // start/end trace pair stays balanced. The arena reads physical
+                // young occupancy directly. The safe model includes the root
+                // snapshots it is about to push into its compatibility Vec.
+                #[cfg(feature = "unsafe-arena")]
+                let will_gc = should_collect_at_boundary(
+                    gc_snapshot.heap_before_gc > gc_snapshot.young_limit,
+                    allocation_pressure,
+                    gc_snapshot.gc_request.is_some(),
+                    heap_capacity_request.is_some(),
+                );
+                #[cfg(not(feature = "unsafe-arena"))]
+                let predicted_heap_full = gc_snapshot
+                    .heap_before_gc
+                    .checked_add(predicted_roots_len)
+                    .is_none_or(|occupancy| occupancy > gc_snapshot.young_limit);
+                #[cfg(not(feature = "unsafe-arena"))]
                 let will_gc = allocation_pressure
                     || heap_capacity_request.is_some()
                     || gc_snapshot.gc_request.is_some()
-                    || gc_snapshot.heap_before_gc + roots_len > gc_snapshot.young_limit;
+                    || predicted_heap_full;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     emit_gc_event(
@@ -2977,6 +2981,25 @@ impl Scheduler {
                         heap_before_gc,
                     );
                 }
+                // The trace delivery above is a runtime mutation. In
+                // particular, a process tracing itself can gain an on-heap
+                // inbox message and sequence-token root. Refresh the safe
+                // plan after that mutation so collection capacity and the
+                // enumeration contract describe the same root-stable interval
+                // as the actual traversal. The initial plan remains
+                // only the pre-trace collection-trigger prediction.
+                #[cfg(not(feature = "unsafe-arena"))]
+                let collection_root_plan = if will_gc && gc_tracer.is_some() {
+                    plan_running_gc_roots(
+                        &self.kernel,
+                        &self.pool,
+                        &erl_pid,
+                        x_root_extent,
+                        y_gc_extent,
+                    )
+                } else {
+                    predicted_root_plan
+                };
                 let gc_timing_on = will_gc
                     && (msacc_on
                         || dreamvm_bif_erlang::trace::system_monitor_gc_on(
@@ -3019,17 +3042,38 @@ impl Scheduler {
                 // dictionary/exception state (in `task.interp`) AND the on-heap
                 // mailbox (in `proc.mailbox`) -- as `&mut Term` slots in one place,
                 // with no value snapshot.
-                let interp_task = self.pool.get_task_mut(&erl_pid);
-                // Split-borrow the collecting process AND the table-global
-                // outbound-dist term roots (the dist-churn UAF fix): `proc` and
-                // `pending_dist_roots` reach DISJOINT `ProcessTable` fields, so both
-                // `&mut` borrows co-exist. `pending_dist_roots` is consumed into the
-                // rootset below; it borrows only the four `pending_dist_*` Vecs, not
-                // the `processes` map `proc` came from.
-                let (proc_opt, pending_dist_roots) =
-                    self.kernel.table.get_mut_with_pending_dist_roots(&erl_pid);
-                let mut pending_dist_roots = Some(pending_dist_roots);
-                if let (Some(proc), Some(task)) = (proc_opt, interp_task) {
+                // The arena's physical occupancy decision precedes this split.
+                // A non-collecting slot therefore performs no Rust-host scan,
+                // fiber lookup, or other native-owner absence proof. The safe
+                // collector already declared immutable root counts for its
+                // prediction and always enters this owner scope to perform its
+                // one mutable enumeration and materialize snapshots.
+                #[cfg(feature = "unsafe-arena")]
+                let collection_owner = will_gc.then(|| {
+                    self.kernel
+                        .split_task_gc_owner(&erl_pid)
+                        .expect("an interpreter task cannot share a native execution owner")
+                });
+                #[cfg(not(feature = "unsafe-arena"))]
+                let collection_owner = Some(
+                    self.kernel
+                        .split_task_gc_owner(&erl_pid)
+                        .expect("an interpreter task cannot share a native execution owner"),
+                );
+                if let Some(TaskGcOwnerParts {
+                    table,
+                    table_authorities: collection_authorities,
+                    native_owner: collection_native_owner,
+                }) = collection_owner
+                {
+                    #[cfg(feature = "unsafe-arena")]
+                    let diagnostic_native_owner =
+                        collection_native_owner.for_post_collection_diagnostic();
+                    #[cfg(feature = "unsafe-arena")]
+                    let diagnostic_authorities = table.gc_root_authorities();
+                    let interp_task = self.pool.split_task_gc_roots(&erl_pid);
+                    let proc_opt = table.get_mut(&erl_pid);
+                    if let (Some(proc), Some(mut task)) = (proc_opt, interp_task) {
                     // Drain an explicit self-GC request or a served system task.
                     //
                     // The process GC request is armed by the self-GC BIFs or the
@@ -3075,22 +3119,20 @@ impl Scheduler {
                     // + structural-liveness cost documented in
                     // `docs/perf/status.md` (the list/GC lever).
                     //
-                    // Gating on `young_full()` matches BEAM's heap-full model: the
-                    // root snapshot accumulates into the young generation across
-                    // slots, and GC fires only once the young heap exceeds its
-                    // occupancy limit (`young_limit`, BEAM's 233-word default). An
-                    // explicit self/system-task GC still forces a
-                    // collection regardless of occupancy.
+                    // Gating on `young_full()` matches BEAM's heap-full model.
+                    // In the safe compatibility build, root snapshots accumulate
+                    // in the young vector across slots. In the arena build, actual
+                    // process allocations accumulate in the young region. GC fires
+                    // once the selected storage exceeds `young_limit` (BEAM's
+                    // 233-word default). An explicit self/system-task GC still
+                    // forces collection regardless of occupancy.
                     //
-                    // Heap-full safety: DREAM's young generation is a grow-on-demand
-                    // `Vec<Term>` (no fixed capacity bound; `young_limit` is a GC
-                    // *trigger* threshold, not a hard cap), so deferring the
-                    // collection cannot overflow or corrupt the heap -- the Vec
-                    // simply holds more root snapshots until `young_full()` is true
-                    // at a subsequent slot boundary, where the collection then runs.
-                    // Build the complete root set as in-place-rewritable `&mut Term`
-                    // slots, push them into the young generation, and run GC -- all
-                    // inside this tight scope so the root-slot borrows of
+                    // Safe-build heap-full safety: its young generation is a
+                    // grow-on-demand `Vec<Term>` (`young_limit` is a trigger, not a
+                    // hard cap), so deferred collection leaves additional snapshots
+                    // in the vector until a subsequent boundary collects. Build the
+                    // complete root set as in-place-rewritable `&mut Term` slots and
+                    // keep collection inside this tight scope so the root-slot borrows of
                     // `proc.mailbox` and `task.interp` release before the max-heap
                     // and capture logic below touches `proc` again.
                     //
@@ -3102,7 +3144,6 @@ impl Scheduler {
                     // they are distinct fields, so the borrow checker permits both.
                     #[cfg_attr(not(feature = "unsafe-arena"), allow(unused_labels))]
                     let should_gc = 'gc_scope: {
-                        let proc_heap = &mut proc.heap;
                         // Under unsafe-arena (the default), the young gen is
                         // filled by actual heap allocations during the slot,
                         // NOT by root snapshots (the root push is cfg-gated
@@ -3112,7 +3153,7 @@ impl Scheduler {
                         // allocation happens, this skips the rootset entirely.
                         #[cfg(feature = "unsafe-arena")]
                         if !should_collect_at_boundary(
-                            proc_heap.young_full(),
+                            proc.heap.young_full(),
                             allocation_pressure,
                             explicit_gc.is_some(),
                             heap_capacity_request.is_some(),
@@ -3124,100 +3165,35 @@ impl Scheduler {
                         // the full-sweep resize path, leaving `minor_gcs` at zero
                         // and avoiding an empty old generation.
                         let reservation_on_empty_heap = heap_capacity_request.is_some()
-                            && proc_heap.young_len() == 0
-                            && proc_heap.old_len() == 0;
-                        // The arena path scans all conservative X/Y storage but
-                        // appends only heap-bearing slots. Reserve the exact
-                        // non-register inventory plus bounded headroom for the
-                        // interpreter's common small register working set. A
-                        // genuinely heap-dense bank grows the vector normally.
+                            && proc.heap.young_len() == 0
+                            && proc.heap.old_len() == 0;
+                        let current_stack_words = task.interp.stack_words;
+                        // The arena reaches this point only on a collecting
+                        // slot. Declare every exact typed segment now, after the
+                        // physical gate, so the single mutable enumeration can
+                        // reserve once and verify its contract before moving.
                         #[cfg(feature = "unsafe-arena")]
-                        let root_capacity = roots_len
-                            .saturating_sub(x_root_extent.saturating_add(y_gc_extent))
-                            .saturating_add(x_root_extent.min(16))
-                            .saturating_add(y_gc_extent.min(16));
-                        #[cfg(not(feature = "unsafe-arena"))]
-                        let root_capacity = roots_len;
-                        let mut roots = dreamvm_gc::Rootset::with_capacity(root_capacity);
-                        #[cfg(feature = "unsafe-arena")]
-                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
-                        let x_presented_roots = roots.extend_heap_bearing(
-                            task.interp.x_regs[..x_root_extent].iter_mut(),
+                        let root_plan = RootCountPlan::running(
+                            proc,
+                            task.interp,
+                            x_root_extent,
+                            y_gc_extent,
                         );
                         #[cfg(not(feature = "unsafe-arena"))]
-                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
-                        let x_presented_roots = {
-                            roots.extend(task.interp.x_regs[..x_root_extent].iter_mut());
-                            x_root_extent
-                        };
-                        #[cfg(feature = "unsafe-arena")]
-                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
-                        let y_presented_roots = roots.extend_heap_bearing(
-                            task.interp.y_stack[..y_gc_extent].iter_mut(),
+                        let root_plan = collection_root_plan
+                            .expect("a resident process and task have a GC root plan");
+                        let (proc_heap, scope) = RootScope::split_running(
+                            proc,
+                            &mut task,
+                            collection_native_owner,
+                            x_root_extent,
+                            y_gc_extent,
+                            collection_authorities,
                         );
-                        #[cfg(not(feature = "unsafe-arena"))]
-                        #[cfg_attr(not(feature = "test-observability"), allow(unused_variables))]
-                        let y_presented_roots = {
-                            roots.extend(task.interp.y_stack[..y_gc_extent].iter_mut());
-                            y_gc_extent
-                        };
-                        for (k, v) in task.interp.pdict.iter_mut() {
-                            roots.push(k);
-                            roots.push(v);
-                        }
-                        roots.push(&mut task.interp.caught_stacktrace);
-                        roots.extend(proc.inbox.roots_mut());
-
-                        // Include process-resident `Term` state beyond the historical
-                        // x_regs/y_stack/pdict/mailbox/caught_stacktrace set. Under
-                        // the snapshot model an incomplete rootset was masked by
-                        // structural-`=:=` coincidence; under the copying trace an
-                        // omitted root is a use-after-free (the term survives the GC
-                        // pointing at a bulk-reclaimed from-space cell). These are
-                        // OTP `setup_rootset` entries: the in-flight exception
-                        // (`fvalue`/`ftrace`) and saved NIF/BIF trap arguments
-                        // (parked higher-order-BIF continuations).
-                        if let Some(exc) = task.interp.exception.as_mut() {
-                            roots.extend(exc.term_roots_mut());
-                        }
-                        for paf in task.interp.pending_apply_fun.iter_mut() {
-                            paf.visit_term_roots_mut(|root| roots.push(root));
-                        }
-                        if let Some(continuation) = task.interp.yielding_bif.as_mut() {
-                            roots.extend(continuation.term_roots_mut());
-                        }
-                        // Pending pdict writes and io-server option terms are
-                        // process-resident across the slot. Split-borrow
-                        // `proc.rare` (a distinct field from the
-                        // outstanding `proc_heap = &mut proc.heap` borrow above).
-                        if let Some(r) = proc.rare.as_deref_mut() {
-                            for builder in r.deferred_message_builders.values_mut() {
-                                roots.extend(builder.term_roots_mut());
-                            }
-                            for (k, v) in r.pending_pdict_writes.iter_mut() {
-                                roots.push(k);
-                                roots.push(v);
-                            }
-                            for v in r.io_opts.values_mut() {
-                                roots.push(v);
-                            }
-                        }
-                        // Table-global outbound-dist queue terms (the dist-churn UAF
-                        // fix): a `!` / `exit/2` / `spawn_request` to a remote target
-                        // built its payload in this process's slot (arena-resident)
-                        // and parked it for the runtime owner, which drains it only
-                        // after this boundary GC. Rooting it here makes
-                        // the Cheney pass trace + rewrite the payload so the daemon
-                        // never ETF-encodes a reclaimed cell. Empty in the no-dist
-                        // case (the iterator yields nothing). See
-                        // `ProcessTable::get_mut_with_pending_dist_roots`. Taken out
-                        // of the `Option` so the borrow it holds on the table's
-                        // `pending_dist_*` Vecs ends with the rootset (consumed into
-                        // `roots`), not at the enclosing block where it would extend
-                        // past the later pool/table re-borrows.
-                        if let Some(dist_roots) = pending_dist_roots.take() {
-                            roots.extend(dist_roots);
-                        }
+                        let mut inventory = RootInventory::collect(scope, root_plan)
+                            .expect("the immutable GC root plan must match enumeration");
+                        #[cfg(feature = "test-observability")]
+                        let root_report = inventory.report();
 
                         // Push the root terms into the young generation. This is
                         // equivalent to BEAM's `test_heap` instruction pre-allocating
@@ -3232,7 +3208,7 @@ impl Scheduler {
                         // slot), and the GC's Cheney scan rewrites the rootset slots
                         // directly. `young_full()` reads the region's physical-word count.
                         #[cfg(not(feature = "unsafe-arena"))]
-                        for slot in roots.iter() {
+                        for slot in inventory.rootset().iter() {
                             proc_heap.alloc(slot.clone());
                         }
 
@@ -3247,18 +3223,22 @@ impl Scheduler {
                         if should_gc {
                             #[cfg(feature = "test-observability")]
                             {
+                                let counts = root_report.counts();
+                                let x_presented_roots = counts.get(RootCategory::XRegister);
+                                let y_presented_roots = counts.get(RootCategory::YStack);
                                 let classified_roots = x_presented_roots
                                     .checked_add(y_presented_roots)
                                     .expect("running-process X and Y root count overflow");
-                                let other_roots = roots.len().checked_sub(classified_roots).expect(
-                                    "running-process rootset must contain its X and Y extents",
-                                );
+                                let other_roots = counts
+                                    .total()
+                                    .checked_sub(classified_roots)
+                                    .expect("running-process root count underflow");
                                 self.gc_root_observation.record_collection(
                                     x_presented_roots,
                                     y_presented_roots,
                                     other_roots,
-                                    x_root_extent,
-                                    y_gc_extent,
+                                    root_report.x_extent(),
+                                    root_report.y_extent(),
                                 );
                             }
                             // Capture the pre-collection high-water occupancy for the
@@ -3287,13 +3267,11 @@ impl Scheduler {
                                 if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major))
                                     || reservation_on_empty_heap
                                 {
-                                    proc_heap.gc_major_roots(&mut roots, Some(&hook))
+                                    proc_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
                                 } else {
-                                    proc_heap.gc_minor_roots(&mut roots, Some(&hook))
+                                    proc_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
                                 };
-                            let current_stack_need = task
-                                .interp
-                                .stack_words
+                            let current_stack_need = current_stack_words
                                 .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
                             let non_heap_need =
                                 heap_capacity_request.unwrap_or(0).max(current_stack_need);
@@ -3321,11 +3299,6 @@ impl Scheduler {
                         }
                         should_gc
                     };
-                    // The pending-dist roots were consumed into `roots` above (now
-                    // dropped). Explicitly drop the (now-`None`) holder so the borrow
-                    // it held on the table's `pending_dist_*` Vecs ends HERE, before
-                    // the post-GC sections re-borrow `self.pool` / `self.kernel.table`.
-                    drop(pending_dist_roots);
                     if let Some(start) = gc_start {
                         gc_elapsed = start.elapsed();
                     }
@@ -3383,66 +3356,28 @@ impl Scheduler {
                     #[cfg(feature = "unsafe-arena")]
                     if should_gc && dreamvm_term::leak_poison_enabled() {
                         let self_id = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
-                        let report = |field: &str, t: &Term| {
-                            if let Some((o, freed, addr)) = t.first_foreign_cons(self_id) {
+                        let diagnostic_x_extent = task.interp.x_regs.len();
+                        let diagnostic_y_extent = task.interp.y_stack.len();
+                        let (_, scope) = RootScope::split_running(
+                            proc,
+                            &mut task,
+                            diagnostic_native_owner,
+                            diagnostic_x_extent,
+                            diagnostic_y_extent,
+                            diagnostic_authorities,
+                        );
+                        RootInventory::diagnose(scope, |category, ordinal, term| {
+                            if let Some((owner, freed, addr)) =
+                                term.first_foreign_cons(self_id)
+                            {
                                 eprintln!(
-                                    "C9 MISSED-ROOT: pid {erl_pid:?} field `{field}` holds cons \
-                                 {addr:#x} owner={o:#x} freed={freed} AFTER its own GC -- this \
-                                 field was omitted from the GC rootset"
+                                    "C9 MISSED-ROOT: pid {erl_pid:?} field `{}[{ordinal}]` holds \
+                                     cons {addr:#x} owner={owner:#x} freed={freed} AFTER its own \
+                                     GC; this field was omitted from the GC rootset",
+                                    category.name(),
                                 );
                             }
-                        };
-                        report("caught_stacktrace", &task.interp.caught_stacktrace);
-                        if let Some(exc) = task.interp.exception.as_mut() {
-                            for (n, t) in exc.term_roots_mut().enumerate() {
-                                report(&format!("exception.root[{n}]"), t);
-                            }
-                        }
-                        for (n, (k, v)) in task.interp.pdict.iter().enumerate() {
-                            report(&format!("pdict[{n}].k"), k);
-                            report(&format!("pdict[{n}].v"), v);
-                        }
-                        for (n, m) in proc.inbox.message_iter().enumerate() {
-                            report(&format!("mailbox[{n}]"), m);
-                        }
-                        if let Some(r) = proc.rare_opt() {
-                            for (rf, slot) in r.io_reply_waiters.iter() {
-                                if let Ok(g) = slot.lock()
-                                    && let Some(t) = g.as_ref()
-                                {
-                                    report(&format!("io_reply_waiters[{rf:?}]"), t);
-                                }
-                            }
-                            for (k, v) in r.io_opts.iter() {
-                                report(&format!("io_opts[{k:?}]"), v);
-                            }
-                        }
-                        if let Some(r) = proc.rare_opt() {
-                            for (n, (k, v)) in r.pending_pdict_writes.iter().enumerate() {
-                                report(&format!("pending_pdict_writes[{n}].k"), k);
-                                report(&format!("pending_pdict_writes[{n}].v"), v);
-                            }
-                        }
-                        for (n, paf) in task.interp.pending_apply_fun.iter_mut().enumerate() {
-                            let mut m = 0;
-                            paf.visit_term_roots_mut(|t| {
-                                report(&format!("interp.pending_apply_fun[{n}].root[{m}]"), t);
-                                m += 1;
-                            });
-                        }
-                        if let Some(continuation) = task.interp.yielding_bif.as_mut() {
-                            for (n, term) in continuation.term_roots_mut().enumerate() {
-                                report(&format!("interp.yielding_bif.root[{n}]"), term);
-                            }
-                        }
-                        // Also scan the full X/Y register files (the main GC roots a
-                        // possibly-narrowed extent; a value beyond it is the suspect).
-                        for (n, r) in task.interp.x_regs.iter().enumerate() {
-                            report(&format!("x_regs[{n}]"), r);
-                        }
-                        for (n, r) in task.interp.y_stack.iter().enumerate() {
-                            report(&format!("y_stack[{n}]"), r);
-                        }
+                        });
                         // Scan the OLD region directly: a survivor cell whose interior
                         // the trace failed to rewrite (incl. a boxed interior the
                         // cons-only verifier misses) even if unreachable from a root.
@@ -3567,6 +3502,7 @@ impl Scheduler {
                     gc_heap_old = proc.heap.old_len();
                     if did_gc_cell.get() {
                         completed_system_gcs = proc.drain_pending_system_gc();
+                    }
                     }
                 }
 
@@ -4574,45 +4510,35 @@ impl Scheduler {
         }
 
         {
-            let (proc, pending_dist_roots) =
-                self.kernel.table.get_mut_with_pending_dist_roots(erl_pid);
-            let task = self.pool.get_task_mut(erl_pid);
-            if let (Some(proc), Some(task)) = (proc, task) {
+            let TaskGcOwnerParts {
+                table,
+                table_authorities,
+                native_owner,
+            } = self
+                .kernel
+                .split_task_gc_owner(erl_pid)
+                .expect("an interpreter task cannot share a native execution owner");
+            let proc = table.get_mut(erl_pid);
+            let task = self.pool.split_task_gc_roots(erl_pid);
+            if let (Some(proc), Some(mut task)) = (proc, task) {
                 let hook = ForceCloseResourceDropHook;
-                let mut roots = dreamvm_gc::Rootset::with_capacity(
-                    task.interp.x_regs.len()
-                        + task.interp.y_stack.len()
-                        + pending_dist_roots.len()
-                        + 4,
-                );
-                roots.extend(task.interp.x_regs.iter_mut());
-                // `hibernate/3` discarded the stack, so this is empty there;
-                // `hibernate/0` KEEPS it, and OTP's hibernate sweep copies the
-                // live stack (`erl_gc.c:1013`), so it must be rooted.
-                roots.extend(task.interp.y_stack.iter_mut());
-                for (k, v) in task.interp.pdict.iter_mut() {
-                    roots.push(k);
-                    roots.push(v);
-                }
-                roots.push(&mut task.interp.caught_stacktrace);
-                // `hibernate/0` can run inside a higher-order callback and must
-                // return into that callback after wake. `hibernate/3` discarded
-                // this stack as part of its old-continuation teardown, so this
-                // loop is naturally empty for that lifecycle.
-                for pending in task.interp.pending_apply_fun.iter_mut() {
-                    pending.visit_term_roots_mut(|root| roots.push(root));
-                }
-                roots.extend(proc.inbox.roots_mut());
-                // Dist-churn UAF fix: a process can `! RemotePid` then hibernate,
-                // leaving the payload queued for a daemon-loop drain that has not
-                // run yet. Same rationale as the slot-boundary GC.
-                roots.extend(pending_dist_roots);
-
                 // The hibernate full sweep charges reductions. OTP
                 // `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
                 // `BUMP_REDS(p, gc_cost(final_size, final_size))`;
                 // `hibernate_reduction_cost` reproduces that over `total_kept`.
-                let stats = proc.heap.hibernate_roots(&mut roots, Some(&hook));
+                let root_plan = RootCountPlan::hibernate(proc, task.interp, continuation);
+                let stats = {
+                    let (heap, scope) = RootScope::split_hibernate(
+                        proc,
+                        &mut task,
+                        native_owner,
+                        continuation,
+                        table_authorities,
+                    );
+                    let mut inventory = RootInventory::collect(scope, root_plan)
+                        .expect("the immutable hibernate root plan must match enumeration");
+                    heap.hibernate_roots(inventory.rootset_mut(), Some(&hook))
+                };
                 self.env.vm_registries.gc_accounting.record(&stats);
                 let hib_reds = stats.hibernate_reduction_cost();
                 if hib_reds > 0 {
@@ -5148,6 +5074,24 @@ mod hibernate_lifecycle_tests {
             },
             SpawnOpts::default(),
         )
+    }
+
+    /// A quiet arena slot must decide from physical occupancy before proving
+    /// that no opaque native execution owner exists. The proof counter is
+    /// test-only and compile-time absent from production.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn noncollecting_arena_slot_skips_native_owner_registry_proof() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let _pid = parked_process(&mut scheduler);
+
+        assert_eq!(scheduler.kernel.native_gc_owner_proof_checks(), 0);
+        let _ = scheduler.run_one();
+        assert_eq!(
+            scheduler.kernel.native_gc_owner_proof_checks(),
+            0,
+            "physical occupancy must reject collection before native-owner proof"
+        );
     }
 
     /// OTP's pending-work guard skips the hibernate sweep, but its live-X

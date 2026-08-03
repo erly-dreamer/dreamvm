@@ -22,6 +22,8 @@ use dreamvm_node_substrate::{
     ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery,
 };
 #[cfg(feature = "beam")]
+use dreamvm_process::ProcessTableRootAuthorities;
+#[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
@@ -35,6 +37,8 @@ use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
+#[cfg(feature = "beam")]
+use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 
 /// Capacity and per-pass drain limit for untrusted host ingress.
 ///
@@ -62,15 +66,53 @@ struct NativeFiber {
     park: NativeFiberPark,
 }
 
+#[cfg(feature = "beam")]
+impl NativeFiber {
+    /// Compile-time tripwire for native-fiber execution storage.
+    ///
+    /// `resume` exposes its ordinary term slots, while the coroutine is opaque
+    /// and therefore blocks taskless collection whenever this owner is
+    /// resident. No zero-root authority is minted from this record.
+    fn assert_gc_field_contract(&mut self) {
+        let Self {
+            future: _future,
+            resume,
+            park: _park,
+        } = self;
+        resume.visit_term_roots_mut(|_slot| {});
+        let _: fn(&NativeFiberPark) = NativeFiberPark::assert_gc_field_contract;
+    }
+}
+
 struct NativeFiberEntry {
     pid: DreamPid,
     fiber: NativeFiber,
+}
+
+#[cfg(feature = "beam")]
+impl NativeFiberEntry {
+    fn assert_gc_field_contract(&mut self) {
+        let Self { pid: _pid, fiber } = self;
+        fiber.assert_gc_field_contract();
+    }
 }
 
 /// VM-scoped fiber registry keyed only after local provenance validation.
 struct NativeFiberRegistry {
     identity_domain: dreamvm_term::VmIdentityDomain,
     entries: HashMap<(u32, u32), NativeFiberEntry>,
+}
+
+#[cfg(feature = "beam")]
+impl NativeFiberRegistry {
+    /// Compile-time tripwire for the registry owner shape.
+    fn assert_gc_field_contract(&mut self) {
+        let Self {
+            identity_domain: _identity_domain,
+            entries: _entries,
+        } = self;
+        let _: fn(&mut NativeFiberEntry) = NativeFiberEntry::assert_gc_field_contract;
+    }
 }
 
 impl NativeFiberRegistry {
@@ -107,6 +149,12 @@ impl NativeFiberRegistry {
     fn keys(&self) -> impl Iterator<Item = &DreamPid> {
         self.entries.values().map(|entry| &entry.pid)
     }
+
+    #[cfg(feature = "beam")]
+    fn contains(&self, pid: &DreamPid) -> bool {
+        self.key(pid)
+            .is_some_and(|key| self.entries.contains_key(&key))
+    }
 }
 
 struct HostOpRouter {
@@ -138,6 +186,126 @@ enum NativeFiberPark {
     },
 }
 
+#[cfg(feature = "beam")]
+impl NativeFiberPark {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Ready
+            | Self::Sleep(_)
+            | Self::RecvAny(_)
+            | Self::RecvRefs
+            | Self::GenCall {
+                reply_ref: _,
+                server: _,
+            } => {}
+            Self::MultiCall {
+                servers: _,
+                pending: _,
+                replies,
+                server_down,
+                unroutable: _,
+                timed_out: _,
+                deadline: _,
+            } => {
+                let _: &Vec<(usize, OffHeapTerm)> = replies;
+                let _: &Vec<(usize, OffHeapTerm)> = server_down;
+            }
+        }
+    }
+}
+
+/// Lifetime-bound proof that no opaque native execution owner is resident.
+///
+/// The shared registry borrows prevent either registry from changing between
+/// the absence check and inventory consumption. The process table remains a
+/// disjoint mutable borrow so collection can still rewrite process-owned roots.
+#[cfg(feature = "beam")]
+struct NativeOwnerAbsence<'owner> {
+    rust_hosts: &'owner [Box<dyn dreamvm_rust_process::DriveRustProcess>],
+    fibers: &'owner NativeFiberRegistry,
+}
+
+#[cfg(feature = "beam")]
+impl NativeOwnerAbsence<'_> {
+    fn acknowledge(self) {
+        let Self { rust_hosts, fibers } = self;
+        let _: &[Box<dyn dreamvm_rust_process::DriveRustProcess>] = rust_hosts;
+        let _: &NativeFiberRegistry = fibers;
+    }
+}
+
+/// Proof that a taskless process has no opaque native execution owner.
+///
+/// The process kernel alone can mint this after checking both native owner
+/// registries. A resident Rust host or stackful fiber blocks collection: safe
+/// Rust cannot inspect arbitrary user state or a suspended coroutine stack,
+/// and neither public type proves that all possible captures are detached.
+#[cfg(feature = "beam")]
+pub(crate) struct TasklessNativeOwnerAuthority<'owner> {
+    absence: NativeOwnerAbsence<'owner>,
+}
+
+#[cfg(feature = "beam")]
+impl TasklessNativeOwnerAuthority<'_> {
+    pub(crate) fn acknowledge(self) {
+        self.absence.acknowledge();
+    }
+}
+
+/// Proof that a scheduler task is the process's only execution owner.
+///
+/// [`TaskGcRootParts`](crate::task::TaskGcRootParts) proves that the scheduler
+/// owns an interpreter task. This complementary authority is minted only by
+/// the process kernel after it checks that neither native-owner registry has
+/// the same pid. Together they make task/native-owner exclusivity explicit at
+/// the running and hibernation GC boundaries.
+#[cfg(feature = "beam")]
+pub(crate) struct TaskNativeOwnerAuthority<'owner> {
+    absence: NativeOwnerAbsence<'owner>,
+}
+
+#[cfg(feature = "beam")]
+impl<'owner> TaskNativeOwnerAuthority<'owner> {
+    pub(crate) fn acknowledge(self) {
+        self.absence.acknowledge();
+    }
+
+    /// Mint a second move-only proof for the post-collection poison scan.
+    ///
+    /// Both proofs retain shared borrows of the same native-owner registries,
+    /// so neither registry can change between collection and diagnosis.
+    #[cfg(feature = "unsafe-arena")]
+    pub(crate) fn for_post_collection_diagnostic(&self) -> Self {
+        Self {
+            absence: NativeOwnerAbsence {
+                rust_hosts: self.absence.rust_hosts,
+                fibers: self.absence.fibers,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TasklessGcBlock {
+    RustHost,
+    NativeFiber,
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct TaskGcOwnerParts<'owner> {
+    pub(crate) table: &'owner mut ProcessTable,
+    pub(crate) table_authorities: ProcessTableRootAuthorities,
+    pub(crate) native_owner: TaskNativeOwnerAuthority<'owner>,
+}
+
+#[cfg(feature = "beam")]
+struct TasklessGcOwnerParts<'owner> {
+    table: &'owner mut ProcessTable,
+    table_authorities: ProcessTableRootAuthorities,
+    native_owner: TasklessNativeOwnerAuthority<'owner>,
+}
+
 /// Ownership point for DREAM process identity and lifecycle semantics.
 ///
 /// A native-only build drives it directly and therefore does not link the
@@ -164,6 +332,10 @@ pub struct ProcessKernel {
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
     rust_hosts: Vec<Box<dyn dreamvm_rust_process::DriveRustProcess>>,
     fibers: NativeFiberRegistry,
+    /// Test-only proof that a non-collecting arena slot does not inspect opaque
+    /// native-owner registries before the physical collection gate.
+    #[cfg(test)]
+    native_gc_owner_proof_checks: u64,
     eval_pending: EvalPending,
     live_node: LiveNodeIdentity,
     external_ingress_notify: Arc<tokio::sync::Notify>,
@@ -206,6 +378,102 @@ fn assert_process_kernel_is_send() {
 }
 
 impl ProcessKernel {
+    /// Split the table from lifetime-bound native-owner absence evidence.
+    ///
+    /// The exhaustive kernel projection is a compile-time tripwire: adding a
+    /// new execution-owner registry requires deciding whether it blocks GC
+    /// before either taskless or interpreter-task authority can be minted.
+    #[cfg(feature = "beam")]
+    fn split_native_gc_owner(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<(&mut ProcessTable, NativeOwnerAbsence<'_>), TasklessGcBlock> {
+        let Self {
+            table,
+            atom_table: _atom_table,
+            host_op_tx: _host_op_tx,
+            host_op_rx: _host_op_rx,
+            host_op_router: _host_op_router,
+            bounded_tx: _bounded_tx,
+            bounded_rx: _bounded_rx,
+            external_ingress_active: _external_ingress_active,
+            quiescence_wake: _quiescence_wake,
+            pending_quiescence_acks: _pending_quiescence_acks,
+            query_tx: _query_tx,
+            query_rx: _query_rx,
+            query_router: _query_router,
+            spawn_child_tx: _spawn_child_tx,
+            spawn_child_rx: _spawn_child_rx,
+            rust_hosts,
+            fibers,
+            #[cfg(test)]
+            native_gc_owner_proof_checks,
+            eval_pending: _eval_pending,
+            live_node: _live_node,
+            external_ingress_notify: _external_ingress_notify,
+            reply_scope: _reply_scope,
+            resource_owner_registry: _resource_owner_registry,
+            gc_accounting: _gc_accounting,
+        } = self;
+        #[cfg(test)]
+        {
+            *native_gc_owner_proof_checks = native_gc_owner_proof_checks.saturating_add(1);
+        }
+        let _: fn(&mut NativeFiberRegistry) = NativeFiberRegistry::assert_gc_field_contract;
+        if fibers.contains(pid) {
+            return Err(TasklessGcBlock::NativeFiber);
+        }
+        if rust_hosts.iter().any(|host| host.pid() == pid) {
+            return Err(TasklessGcBlock::RustHost);
+        }
+        Ok((table, NativeOwnerAbsence { rust_hosts, fibers }))
+    }
+
+    /// Split an interpreter task's outer process-kernel GC owner.
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_task_gc_owner(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<TaskGcOwnerParts<'_>, TasklessGcBlock> {
+        let (table, absence) = self.split_native_gc_owner(pid)?;
+        let table_authorities = table.gc_root_authorities();
+        Ok(TaskGcOwnerParts {
+            table,
+            table_authorities,
+            native_owner: TaskNativeOwnerAuthority { absence },
+        })
+    }
+
+    /// Number of native-owner absence proofs requested from this kernel.
+    ///
+    /// The counter exists only in scheduler unit tests. Production builds have
+    /// neither the field nor the recording statement.
+    #[cfg(test)]
+    pub(crate) const fn native_gc_owner_proof_checks(&self) -> u64 {
+        self.native_gc_owner_proof_checks
+    }
+
+    /// Split the outer taskless-process GC owner.
+    ///
+    /// A process may lack an interpreter task yet still be driven by an opaque
+    /// Rust host or stackful native fiber. Those owners can retain arbitrary
+    /// user state that safe Rust cannot enumerate, so collection is rejected
+    /// while either owner is resident. The returned authority proves absence
+    /// only after exhaustively classifying the complete kernel record.
+    #[cfg(feature = "beam")]
+    fn split_taskless_gc_owner(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<TasklessGcOwnerParts<'_>, TasklessGcBlock> {
+        let (table, absence) = self.split_native_gc_owner(pid)?;
+        let table_authorities = table.gc_root_authorities();
+        Ok(TasklessGcOwnerParts {
+            table,
+            table_authorities,
+            native_owner: TasklessNativeOwnerAuthority { absence },
+        })
+    }
+
     /// Retain a VM-owned pid only after proving it belongs to this kernel.
     fn local_pid_key(&self, pid: &DreamPid) -> Option<DreamPid> {
         pid.local_parts(self.table.identity_domain())?;
@@ -274,6 +542,8 @@ impl ProcessKernel {
             spawn_child_rx,
             rust_hosts: Vec::new(),
             fibers: NativeFiberRegistry::new(identity_domain.clone()),
+            #[cfg(test)]
+            native_gc_owner_proof_checks: 0,
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_node,
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
@@ -2468,11 +2738,14 @@ impl ProcessKernel {
     ) {
         let (tag, result) = match kind {
             SystemTaskKind::GarbageCollect { mode } => {
-                let Some(stats) = self.collect_taskless_process(pid, mode) else {
-                    return;
-                };
-                self.gc_accounting.record(&stats);
-                ("garbage_collect", true)
+                match self.collect_taskless_process(pid, mode) {
+                    Ok(Some(stats)) => {
+                        self.gc_accounting.record(&stats);
+                        ("garbage_collect", true)
+                    }
+                    Ok(None) => return,
+                    Err(_opaque_native_owner) => ("garbage_collect", false),
+                }
             }
             SystemTaskKind::CheckProcessCode { .. } => {
                 // No interpreter task means no instruction pointer, stack, or
@@ -2499,43 +2772,37 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         mode: dreamvm_process::GcRequest,
-    ) -> Option<dreamvm_gc::GcStats> {
-        let (process, pending_dist_roots) = self.table.get_mut_with_pending_dist_roots(pid);
-        let process = process?;
-        let deferred_message_roots_len = process.deferred_message_root_count();
-        let process_heap = &mut process.heap;
-        let mut roots = dreamvm_gc::Rootset::with_capacity(
-            process.inbox.message_len() + deferred_message_roots_len + pending_dist_roots.len() + 4,
-        );
-        roots.extend(process.inbox.roots_mut());
-        if let Some(rare) = process.rare.as_deref_mut() {
-            for builder in rare.deferred_message_builders.values_mut() {
-                roots.extend(builder.term_roots_mut());
-            }
-            for (key, value) in rare.pending_pdict_writes.iter_mut() {
-                roots.push(key);
-                roots.push(value);
-            }
-            roots.extend(rare.io_opts.values_mut());
-        }
-        roots.extend(pending_dist_roots);
+    ) -> Result<Option<dreamvm_gc::GcStats>, TasklessGcBlock> {
+        let TasklessGcOwnerParts {
+            table,
+            table_authorities,
+            native_owner,
+        } = self.split_taskless_gc_owner(pid)?;
+        let Some(process) = table.get_mut(pid) else {
+            return Ok(None);
+        };
+        let root_plan = RootCountPlan::taskless(process);
+        let (process_heap, scope) =
+            RootScope::split_taskless(process, table_authorities, native_owner);
+        let mut inventory = RootInventory::collect(scope, root_plan)
+            .expect("the immutable taskless root plan must match enumeration");
 
         // The safe collector stores snapshots in the process heap; the arena
         // collector already owns the cells and rewrites these root slots.
         #[cfg(not(feature = "unsafe-arena"))]
-        for root in roots.iter() {
+        for root in inventory.rootset().iter() {
             process_heap.alloc(root.clone());
         }
 
         let hook = dreamvm_gc::ForceCloseResourceDropHook;
-        Some(match mode {
+        Ok(Some(match mode {
             dreamvm_process::GcRequest::Minor => {
-                process_heap.gc_minor_roots(&mut roots, Some(&hook))
+                process_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
             }
             dreamvm_process::GcRequest::Major => {
-                process_heap.gc_major_roots(&mut roots, Some(&hook))
+                process_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
             }
-        })
+        }))
     }
 
     /// Drive installed Rust hosts and report each host's work to `observe`.
@@ -3283,8 +3550,57 @@ mod tests {
     use dreamvm_process::signal_queue::MonitorObject;
 
     use super::*;
+    #[cfg(feature = "beam")]
+    use crate::root_inventory::{RootCategory, RootLifecycle};
 
     struct TwoSliceDeferredBuilder(bool);
+
+    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
+    struct TasklessRootBuilder(Term);
+
+    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
+    impl dreamvm_error::DeferredMessageBuilder for TasklessRootBuilder {
+        fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
+            unreachable!("the root-inventory test does not resume deferred work")
+        }
+
+        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+            Box::new(std::iter::once(&mut self.0))
+        }
+
+        fn term_root_count(&self) -> usize {
+            1
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
+    fn taskless_heap_term(value: i64) -> Term {
+        Term::cons(Term::int(value), Term::nil())
+    }
+
+    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
+    fn assert_taskless_singleton(term: &Term, expected: i64) {
+        let (head, tail) = term
+            .as_cons()
+            .expect("root remains a cons after collection");
+        assert_eq!(head.as_int(), Some(expected));
+        assert!(tail.is_nil());
+    }
+
+    fn inbox_root_count(process: &mut dreamvm_process::Process) -> usize {
+        let mut count = 0usize;
+        let _authority = process.inbox.visit_roots_mut(|_, _| count += 1);
+        count
+    }
+
+    fn deferred_builder_root_count(process: &dreamvm_process::Process) -> usize {
+        process.rare_opt().map_or(0, |rare| {
+            rare.deferred_message_builders
+                .values()
+                .map(|builder| builder.term_root_count())
+                .sum()
+        })
+    }
 
     impl dreamvm_error::DeferredMessageBuilder for TwoSliceDeferredBuilder {
         fn resume(&mut self) -> dreamvm_error::DeferredMessageBuildStep {
@@ -3307,6 +3623,174 @@ mod tests {
         fn term_root_count(&self) -> usize {
             0
         }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn taskless_scope_requires_and_reports_absent_native_owners() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        let root_plan =
+            RootCountPlan::taskless(kernel.table.get(&pid).expect("resident taskless process"));
+        let TasklessGcOwnerParts {
+            table,
+            table_authorities,
+            native_owner,
+        } = kernel
+            .split_taskless_gc_owner(&pid)
+            .expect("plain taskless process has no opaque native owner");
+        let process = table.get_mut(&pid).expect("resident taskless process");
+        let (_, scope) = RootScope::split_taskless(process, table_authorities, native_owner);
+        let report = RootInventory::collect(scope, root_plan)
+            .expect("count contract matches enumeration")
+            .report();
+
+        assert_eq!(report.lifecycle(), RootLifecycle::Taskless);
+        assert_eq!(report.counts().total(), 0);
+        for category in [
+            RootCategory::PublicCall,
+            RootCategory::NativeStatepoint,
+            RootCategory::SchedulerTaskBoundary,
+            RootCategory::NativeFiberResume,
+            RootCategory::OpaqueNativeExecutionOwner,
+        ] {
+            assert!(report.counts().has_zero_contract(category), "{category:?}");
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "unsafe-arena"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn taskless_collection_rewrites_every_mutable_process_root_category() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        let io_key = kernel
+            .table
+            .atom_table()
+            .intern("taskless_moving_root_io")
+            .expect("test atom");
+        let arena = {
+            let process = kernel.table.get_mut(&pid).expect("resident process");
+            // SAFETY: this test exclusively owns the kernel, keeps the heap
+            // alive through collection, and installs every arena term in a
+            // process slot exposed by the taskless inventory.
+            unsafe { process.heap.install_arena() }
+        };
+        {
+            let process = kernel.table.get_mut(&pid).expect("resident process");
+            process.flags.seq_trace_token = Some(dreamvm_process::SeqTraceToken {
+                label: taskless_heap_term(101),
+                ..dreamvm_process::SeqTraceToken::default()
+            });
+            process.inbox.push_message(
+                taskless_heap_term(102),
+                dreamvm_process::MsgToken::Token(Box::new(dreamvm_process::SeqTraceToken {
+                    label: taskless_heap_term(103),
+                    ..dreamvm_process::SeqTraceToken::default()
+                })),
+            );
+            let rare = process.rare_mut();
+            rare.deferred_message_builders
+                .insert(1, Box::new(TasklessRootBuilder(taskless_heap_term(104))));
+            rare.pending_pdict_writes
+                .push((taskless_heap_term(105), taskless_heap_term(106)));
+            rare.io_opts.insert(io_key.clone(), taskless_heap_term(107));
+        }
+
+        kernel
+            .collect_taskless_process(&pid, dreamvm_process::GcRequest::Minor)
+            .expect("plain taskless process has no opaque owner")
+            .expect("resident taskless process collects");
+
+        let process = kernel.table.get_mut(&pid).expect("resident process");
+        assert_taskless_singleton(
+            &process
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .expect("active token")
+                .label,
+            101,
+        );
+        assert_taskless_singleton(&process.inbox.peek_all()[0], 102);
+        assert_taskless_singleton(
+            &process
+                .inbox
+                .message_token(0)
+                .flatten()
+                .expect("message token")
+                .label,
+            103,
+        );
+        let rare = process.rare_opt_mut().expect("seeded rare process state");
+        let builder = rare
+            .deferred_message_builders
+            .get_mut(&1)
+            .expect("deferred builder");
+        let mut builder_roots = builder.term_roots_mut();
+        assert_taskless_singleton(builder_roots.next().expect("deferred root"), 104);
+        assert!(builder_roots.next().is_none());
+        drop(builder_roots);
+        assert_taskless_singleton(&rare.pending_pdict_writes[0].0, 105);
+        assert_taskless_singleton(&rare.pending_pdict_writes[0].1, 106);
+        assert_taskless_singleton(rare.io_opts.get(&io_key).expect("io option"), 107);
+        drop(arena);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn taskless_collection_refuses_native_owner_fiber() {
+        let mut kernel = ProcessKernel::new();
+        let future = FiberFuture::from_body(
+            FiberBuild {
+                label: "taskless-gc-owner".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            |_fiber| Ok(normal_result_term()),
+        )
+        .expect("fiber stack allocation");
+        let pid = kernel.spawn_fiber(future, SpawnOpts::default());
+
+        assert!(matches!(
+            kernel.split_task_gc_owner(&pid),
+            Err(TasklessGcBlock::NativeFiber)
+        ));
+        assert!(matches!(
+            kernel.split_taskless_gc_owner(&pid),
+            Err(TasklessGcBlock::NativeFiber)
+        ));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn every_collection_lifecycle_refuses_native_owner_rust_host() {
+        struct OpaqueHost;
+
+        impl dreamvm_rust_process::RustProcess for OpaqueHost {
+            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+                Vec::new()
+            }
+        }
+
+        let mut kernel = ProcessKernel::new();
+        let (pid, host) = dreamvm_rust_process::spawn_rust_process(
+            OpaqueHost,
+            SpawnOpts::default(),
+            &mut kernel.table,
+        )
+        .expect("test process capacity");
+        kernel.install_rust_host(Box::new(host), "gc_owner_test");
+
+        assert!(matches!(
+            kernel.split_task_gc_owner(&pid),
+            Err(TasklessGcBlock::RustHost)
+        ));
+        assert!(matches!(
+            kernel.split_taskless_gc_owner(&pid),
+            Err(TasklessGcBlock::RustHost)
+        ));
     }
 
     #[derive(Encode)]
@@ -3563,7 +4047,7 @@ mod tests {
         assert!(kernel.drain_native_process_signals(&pid));
         let process = kernel.table.get_mut(&pid).expect("live process");
         assert!(process.has_deferred_message_builders());
-        assert_eq!(process.deferred_message_root_count(), 0);
+        assert_eq!(deferred_builder_root_count(process), 0);
         assert_eq!(process.heap.young_len(), young_before);
 
         assert!(kernel.drain_native_process_signals(&pid));
@@ -3571,7 +4055,7 @@ mod tests {
         assert!(!process.has_deferred_message_builders());
         assert_eq!(process.heap.young_len(), young_before);
         assert_eq!(
-            process.inbox.roots_mut().count(),
+            inbox_root_count(process),
             0,
             "completed off-heap DATA is marked outside the process rootset"
         );
@@ -3597,7 +4081,7 @@ mod tests {
         assert!(kernel.drain_native_process_signals(&pid));
         let process = kernel.table.get_mut(&pid).expect("live process");
         assert_eq!(process.heap.young_len() - young_before, 512);
-        assert!(process.deferred_message_root_count() > 0);
+        assert!(deferred_builder_root_count(process) > 0);
 
         assert!(kernel.drain_native_process_signals(&pid));
         let process = kernel.table.get_mut(&pid).expect("live process");
@@ -3606,7 +4090,7 @@ mod tests {
             607,
             "completion adds only its 7 tuple words and reuses the 300 owner cons cells"
         );
-        assert_eq!(process.inbox.roots_mut().count(), 1);
+        assert_eq!(inbox_root_count(process), 1);
     }
 
     #[test]

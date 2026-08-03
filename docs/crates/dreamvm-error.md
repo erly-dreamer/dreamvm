@@ -78,7 +78,11 @@ Each `resume` reports reductions for the completed slice and either yields or
 returns a term or exception. It also enumerates every retained term through
 `term_roots_mut`, allowing the scheduler's collector to trace and rewrite the
 state between turns. These continuations remain runnable; they are not async
-trap futures and do not enter `TrapWaiting`.
+trap futures and do not enter `TrapWaiting`. `term_root_count` is the immutable
+exact-count half of the same contract: it must not change continuation state
+and must equal the next complete mutable enumeration. The scheduler reserves
+from that declaration and rejects the inventory before collection if they
+disagree.
 
 `DeferredMessageBuilder` is the corresponding internal protocol for a message
 whose payload must be constructed directly in the receiving mailbox's
@@ -86,7 +90,9 @@ residency. Each bounded slice reports its reductions and roots; completion
 replaces an arrival-ordered signal placeholder with one or more messages. The
 builder is deliberately not `Send`, so the process stays on its owner scheduler
 until construction finishes. The socket parser or other producer owns the
-algorithm; this crate owns only the cross-layer continuation vocabulary.
+algorithm; this crate owns only the cross-layer continuation vocabulary. Its
+`term_root_count` has the same immutable, exact, enumeration-checked contract
+as a yielding continuation.
 
 `MailboxAwait` matches refs only at the fixed positions used by OTP reply,
 monitor, and timer messages. It never runs a user predicate while scanning a
@@ -98,7 +104,8 @@ protocol and must be released on match, timeout, or interruption.
 ETS operations. Algorithm drivers live in their BIF crates. Every stored term
 must pass through `visit_term_roots_mut`; the visitor avoids collector-time
 iterator allocation. The arena build also detaches the continuation before it
-survives another scheduler slot.
+survives another scheduler slot. `term_root_count` is exhaustive over the same
+typed variants and supplies the scheduler's nonmutating capacity declaration.
 
 `BifFn`, `BifRegistration`, and `BifDeclaration` are the shared stateless-BIF
 inventory vocabulary. `BifCostModel` is the executable descriptor vocabulary:

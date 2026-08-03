@@ -22,6 +22,70 @@ not change `Term`, the production arena collector, root enumeration, or public
 projection APIs. The new collector module contains no `unsafe` block or
 `allow(unsafe_code)` exemption. No host timing participates in this packet.
 
+## Production root-authority follow-through
+
+The later production follow-through now supplies the root prerequisite this
+packet intentionally left unchanged. `dreamvm-sched::root_inventory` is the
+single semantic schema for running, `hibernate/0`, `hibernate/3`, and taskless
+collection. The collector `Rootset` and arena poison diagnostic consume that
+schema. Safe prediction instead uses an immutable exact-count plan over the
+same typed segments, never a mutable visitor prepass.
+
+Focused category fixtures record these exact admitted-slot totals:
+
+| Lifecycle fixture | Safe compatibility | Arena | Extent or exclusion proved |
+| --- | ---: | ---: | --- |
+| Running | 18 | 16 | Two X and two Y slots examined; one immediate in each bank is excluded only by the arena admission rule; all fourteen shared and runtime categories are unchanged |
+| `hibernate/0` | 4 | 2 | X0 and two Y slots examined; immediate X0 and one immediate Y slot are excluded by the arena rule |
+| `hibernate/3` | 3 | 2 | Exactly the arity-two replacement X prefix; no Y or abandoned continuation |
+| Taskless helper | 0 | 0 | No interpreter or native owner by type and owner-minted absence proof |
+
+The counts are structural counters, not timing measurements. Collection checks
+its single mutable enumeration category for category against the immutable plan
+and refuses to expose a rootset to the mover on disagreement. When GC trace
+delivery can mutate the collecting process, the safe path refreshes its plan
+after delivery so capacity and comparison cover the same root-stable interval
+as collection. The arena path performs no count plan, native-owner proof, or
+inventory traversal until after the physical collection gate.
+Off-heap inbox fixtures independently prove that message and sequential-trace
+payload fragments do not enter either rootset. An exact O(1) inbox root count,
+packed into the existing message-count word, reserves a large on-heap mailbox
+in one allocation without reserving for a similarly large off-heap mailbox or
+adding a per-process word. Category verification runs in every build; report
+retention remains limited to tests and explicit observability.
+The lifecycle unit fixtures instantiate both compile-time admission policies,
+so the exact safe and arena totals remain covered even though workspace test
+dependencies enable the production arena by default.
+
+The arena tests also perform real moving collections and dereference every
+mutable category afterward. The matrix covers running state, both hibernation
+contracts, the hibernate caller stack and higher-order continuation, shared
+rare process state, inbox terms and tokens, and taskless process roots. Zero
+categories remain owner and lifecycle impossibility proofs rather than dummy
+mutable slots.
+
+The owner proof is deliberately wider than `Process`: exhaustive no-`..`
+patterns cover `ProcessFlags`, `ProcessRareState`, `Inbox`, `ProcessImpl`, the
+scheduler `Task` and resident `Pool`, `ProcessTable`, timer records and wheel,
+and retained distribution records. Sealed zero authorities are minted by those
+owners. The outer `ProcessKernel` mints running and hibernation authority only
+after proving that the scheduler task does not share its pid with an opaque
+Rust host or native fiber, and refuses taskless GC while either native owner is
+resident. The move-only authority retains shared borrows of both registries
+until the typed inventory scope consumes it, while returning the process table
+as a disjoint mutable borrow. The proof therefore cannot go stale before root
+traversal. `Resume` has an exhaustive raw-term visitor, but an arbitrary host
+value or suspended coroutine stack is not falsely certified as detached.
+
+Reproduce the focused production checks with:
+
+```bash
+cargo check -p dreamvm-sched --lib --no-default-features --features beam
+cargo test -p dreamvm-sched --features unsafe-arena root_inventory --lib
+cargo test -p dreamvm-sched native_owner --lib
+cargo test -p dreamvm-process --test offheap_msg_fragment
+```
+
 The useful result is a sharper trade:
 
 - The moving arms reclaim the process hole and finish with 632 B of process

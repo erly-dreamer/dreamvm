@@ -28,6 +28,7 @@ mod module_registry;
 mod pool;
 pub mod queue;
 pub mod routing;
+mod root_inventory;
 mod run_loop;
 pub mod scheduler_set;
 mod task;

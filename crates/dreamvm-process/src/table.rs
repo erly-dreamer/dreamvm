@@ -3362,27 +3362,6 @@ impl ProcessTable {
         self.pending_dist_spawn_req_replies.clear();
     }
 
-    /// Compatibility seam for the slot-boundary GC root builder.
-    ///
-    /// Outbound distribution queues own detached terms, so they contribute no
-    /// process-arena roots.
-    pub fn pending_dist_term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        std::iter::empty()
-    }
-
-    /// Split-borrow the collecting process and the empty outbound-distribution
-    /// root seam.
-    pub fn get_mut_with_pending_dist_roots(
-        &mut self,
-        pid: &Pid,
-    ) -> (Option<&mut Process>, Vec<&mut Term>) {
-        let process = pid
-            .local_parts(&self.identity_domain)
-            .map(|(id, serial)| PackedLocalPidKey::from_parts(id, serial))
-            .and_then(|key| self.processes.get_mut_by_key(key));
-        (process, Vec::new())
-    }
-
     /// Mint the process-table-owned zero-root authorities.
     ///
     /// This performs no queue or timer traversal. Every retained outbound

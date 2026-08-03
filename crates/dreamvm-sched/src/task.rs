@@ -63,6 +63,28 @@ pub struct Task<P: SchedulingPolicy> {
     pub(crate) profile_runnable: bool,
 }
 
+/// Scheduler task fields admitted to one process-GC inventory.
+#[doc(hidden)]
+pub(crate) struct TaskGcRootParts<'roots, P: SchedulingPolicy> {
+    /// Interpreter-owned execution roots.
+    pub(crate) interp: &'roots mut ProcessImpl<P>,
+    /// Proof that the remaining task fields are identity or metadata only.
+    pub(crate) detached: TaskDetachedRootAuthority,
+}
+
+/// Owner-minted proof for scheduler task fields outside interpreter state.
+///
+/// The token is sealed inside this module. [`Task::split_gc_roots`] mints it
+/// only after exhaustively destructuring the owning task record.
+#[doc(hidden)]
+pub(crate) struct TaskDetachedRootAuthority {
+    _private: (),
+}
+
+impl TaskDetachedRootAuthority {
+    pub(crate) fn acknowledge(&self) {}
+}
+
 impl<P: SchedulingPolicy> Task<P> {
     /// Create a new task.
     ///
@@ -85,6 +107,30 @@ impl<P: SchedulingPolicy> Task<P> {
             priority,
             migrated_at_slot: None,
             profile_runnable: false,
+        }
+    }
+
+    /// Split this task at the scheduler's process-GC ownership seam.
+    ///
+    /// The exhaustive pattern prevents a future term-bearing task field from
+    /// sitting beside `interp` without an explicit inventory decision.
+    pub(crate) fn split_gc_roots(&mut self) -> TaskGcRootParts<'_, P> {
+        let Self {
+            pid,
+            interp,
+            module,
+            priority,
+            migrated_at_slot,
+            profile_runnable,
+        } = self;
+        let _: &Pid = pid;
+        let _: &Arc<DreamModule> = module;
+        let _: &Priority = priority;
+        let _: &Option<u64> = migrated_at_slot;
+        let _: &bool = profile_runnable;
+        TaskGcRootParts {
+            interp,
+            detached: TaskDetachedRootAuthority { _private: () },
         }
     }
 }
