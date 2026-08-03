@@ -106,9 +106,11 @@ claim and cannot weaken the performance controls silently.
 
 ### RA-0: contracts, counters, and memory attribution
 
-- [ ] Record term-space, public-root, fragment, ingress, wake, run-lease,
+- [x] Record term-space, public-root, fragment, ingress, wake, run-lease,
   statepoint, and code-lifetime state machines, alternatives, and decision
-  gates in repository designs or ADRs without selecting tournament layouts.
+  gates in the
+  [runtime authority protocols](../design/runtime-authority-protocols.md)
+  without selecting tournament layouts.
 - [ ] Add structural counters for term storage, fragments, resident lookups,
   route epochs, wake sequences, register publication, dynamic native work,
   statepoints, compilation, and code sharing.

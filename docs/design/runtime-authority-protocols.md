@@ -1,0 +1,523 @@
+# Runtime authority protocols
+
+## Status and purpose
+
+This document defines the target contracts for the runtime architecture
+ceiling-removal program. It gives prototypes one vocabulary for ownership,
+lifetime, publication, migration, native reconstruction, and code retirement.
+It does not describe the current production implementation and does not select
+a tournament layout.
+
+The accepted ADRs and current crate designs remain authoritative until a
+replacement is measured, selected, and integrated. In particular, changes to
+term representation, scheduler ownership, delivery, Rust interop, AOT
+publication, or identity provenance must amend or supersede the relevant ADR
+in the same functional commit that changes production behavior.
+
+This design freezes three things before prototypes begin:
+
+- the authorities that must remain distinct;
+- the state transitions and safety properties every candidate must preserve;
+  and
+- the evidence required to select a physical representation.
+
+The [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
+owns sequencing, measurements, migration, and deletion.
+
+## Authority model
+
+The target runtime separates semantic context, storage lifetime, mutation,
+cross-thread admission, execution, and native text. The names below are
+conceptual roles. A prototype may combine several roles in one allocation or
+split one role across private types, but it cannot merge their authority.
+
+| Role | Owns or authorizes | Does not authorize |
+| --- | --- | --- |
+| `VmTermContext` | VM-local atoms, identity projection, literal lookup, and semantic tables | Keeping a term graph alive or routing by itself |
+| `RegionSet` or `TermStorage` | Reachable process heaps, fragments, literal generations, binaries, resources, and other external payloads | Concurrent process mutation or VM semantic identity |
+| Root scope | Call-scoped, GC-safe access to public borrowed terms | Suspension, escape, or exposure of private execution words |
+| Fragment | One self-contained transferable term graph and its external manifest | References into a mutable sender or receiver heap |
+| `ArrivalCell` | Stable delivery admission, PID generation, route epoch, close state, and wake publication | Access to the mutable resident process body |
+| `ResidentBody` | Lifecycle, heap, stack, mailbox, suspended execution state, and cold process state | Cross-thread mutation without a run lease |
+| `RunLease` | Exclusive scheduler mutation of one resident body | Concurrent activation or implicit ownership of ingress |
+| `StatepointDescriptor` | Static reconstruction, synchronization, effect, source, and action metadata | Mutable process state or code lifetime |
+| `ExecutionState` | Borrowed cursors, cached values, and hot state for the process under the current run lease | Ownership of the heap, stack, resident body, or state after publication |
+| `NativeExitRecord` | Cold payload for a typed side exit | Routine helper-call state materialization |
+| `TextArtifact` | Immutable native text and native-offset metadata | VM-local literals, imports, exports, or code-generation policy |
+| `CodeBinding` | One VM module generation's literals, imports, helpers, dispatch, epochs, and text lease | Host-global semantic state or a text-cache identity by itself |
+
+Semantic equality, ordering, and hashing are separate from routing authority.
+A VM-domain capability may authorize a local route, but it cannot become an
+observable equality, order, hash, display, or wire field.
+
+## Term spaces and directed reachability
+
+The target execution word is copyable and non-owning. Registers, stack slots,
+heap fields, native spills, and message roots copy one word. A validated storage
+owner keeps every reachable object and external payload alive. This target does
+not yet choose absolute pointers, owner-relative offsets, or a hybrid encoding.
+
+A live process can read several spaces through one access context:
+
+- its mutable process heap;
+- attached immutable fragments;
+- exact-generation module literals; and
+- declared external binary, resource, identity, and finalizer payloads.
+
+Reachability is directed:
+
+| Source | Allowed ordinary edges | Forbidden ordinary edges |
+| --- | --- | --- |
+| Process heap | Its own heap, attached immutable fragments, exact-generation literals, external payloads | Another mutable process heap |
+| Transferable fragment | The same fragment and external payloads in its manifest | Sender or receiver heaps and unrelated fragments |
+| Literal generation | The same immutable literal generation and declared external payloads | Process heaps and short-lived fragments |
+| Detached owner | Its self-contained fragment, or an explicitly pinned exact literal generation | Unpinned VM storage and mutable process storage |
+
+Segment provenance must be recoverable without a universal object-table lookup
+on every tuple, list, or boxed projection. A detached value that retains a
+literal pins the exact generation or copies the literal into its own fragment.
+Cross-context maps use canonical keys or retain the complete term context and
+storage lifetime needed by their keys.
+
+The address encoding and collector remain separate decisions. Each candidate
+must demonstrate projection, validation, collection, fragment attachment,
+literal access, generated-code access, and a safe backend. Guessing storage
+ownership from an arbitrary address without a validated region contract is not
+an accepted design.
+
+## Public root scope
+
+Public Rust terms remain call-scoped handles. Their logical lifecycle is:
+
+```text
+Created -> Active -> Borrowed -> Active -> Closed
+                  -> Projected value -> Active
+```
+
+Allocation or a runtime call that may collect is permitted only when every live
+logical term is represented by the selected root mechanism. After collection,
+the scope either observes rewritten roots or uses storage whose address did not
+move. A raw structural borrow cannot cross that boundary unless its backing is
+proven stable by the type contract.
+
+The following rules hold for every physical root candidate:
+
+- a borrowed term cannot outlive its scope;
+- a scope cannot suspend, migrate to another process, or become an owned term;
+- allocation cannot invalidate a live public handle silently;
+- borrowed slices refer only to storage stable for the slice lifetime;
+- asynchronous, thread, dirty, and fiber work receives owned terms or
+  resources; and
+- an escaped result is built into an authorized process, call, message, or
+  detached storage owner.
+
+The tournament compares GC-rewritable root slots, Rust-enforced borrow and
+freeze, call-fragment allocation while process storage is frozen, and nonmoving
+structural borrowing. The public semantic contract is selected here. Its
+physical backing is not.
+
+## Fragment and manifest lifecycle
+
+A fragment owns one flat, self-contained term graph plus a manifest of external
+payload leases. Its lifecycle is:
+
+```text
+Building -> SealedUnique -> InTransit -> AttachedUnique -> Integrated
+                  |                         |                 |
+                  |                         +-> Retired <-----+
+                  +-> SharedImmutable -> AttachedShared -> Retired
+```
+
+`Building` is private and mutable. Construction failure releases every manifest
+entry already recorded. Sealing validates graph bounds, directed reachability,
+the root offset, and the external manifest before publication.
+
+Only `SealedUnique` can transfer without shared ownership. Sharing makes the
+fragment immutable. Attachment adds the complete fragment to the receiver's
+`RegionSet`; it does not copy graph nodes or transfer mutable access. Only an
+attached fragment proven unique may be integrated into process storage.
+
+If a subterm escapes a mailbox entry, the whole containing fragment is attached
+before the mailbox root is removed. A small escaped root must not retain an
+unbounded large dead graph silently. Retained bytes, live bytes, root offsets,
+age, and compaction work are measured so the selected policy can copy or
+integrate when that retention cliff is reached.
+
+Every binary, resource, external identity, and finalizer lease enters the
+manifest exactly once. Retirement either transfers a lease into another
+validated owner or releases it exactly once. Dropped sends, failed builds,
+selective receive, collection, integration, process exit, VM teardown, and
+panic paths all obey the same rule.
+
+Direct fragment construction is allowed only for a consuming builder or fresh
+unpublished data with proven non-aliasing and no sender observation. An ordinary
+BEAM send whose sender retains the value copies its graph once into a fragment.
+
+## PID directory and arrival lifecycle
+
+A PID names one generational VM-local directory entry. Directory lookup
+validates identity and yields delivery and route metadata, not mutable process
+state. The abstract lifecycle is:
+
+```text
+Vacant(g) -> Active(g, owner, epoch)
+Active(g, owner, epoch) -> Moving(g, source, destination, epoch)
+Moving(g, source, destination, epoch) -> Active(g, destination, epoch + 1)
+Active(g, owner, epoch) -> Closing(g, terminal owner, epoch)
+Moving(g, source, destination, epoch) -> Closing(g, terminal owner, epoch + 1)
+Closing(g, terminal owner, epoch) -> Dead(g) -> Vacant(g + 1)
+```
+
+The concrete generation width and reclamation mechanism remain open. A stale
+PID, generation, or route epoch never authorizes a delivery or resident lookup.
+PID reuse cannot expose the previous entry's staged work, wake state, process
+body, or external leases.
+
+A successful directory lookup returns a pinned arrival handle whose lifetime
+covers the complete admission attempt. Closing and PID reuse cannot reclaim or
+repurpose the old cell while that handle or a reservation derived from it
+exists. Admission revalidates generation, close state, and the accepted route
+epoch at its linearization point. `Arc`, epoch reclamation, and retention until
+VM teardown remain competing mechanisms, but every candidate must prove this
+no-ABA lifetime rule.
+
+An `ArrivalCell` remains valid while an active or moving PID can accept work.
+It contains only stable admission and routing state. The scheduler holding the
+run lease owns the `ResidentBody`. Same-owner delivery may use a scheduler-local
+resident path after validating the current generation and epoch, but only when
+it linearizes with the same admission sequence and first ingests every earlier
+staged entry. It cannot become a second unordered delivery path. Cross-owner
+delivery stages through the arrival protocol.
+
+During `Moving`, a sender may observe the source epoch, the destination epoch,
+or an explicit transition state. Every allowed observation must either stage to
+the stable cell or retry against a newer epoch. It cannot drop, duplicate, or
+apply the entry directly to both residents. `Closing` rejects new user delivery
+according to exact BEAM exit semantics while allowing the lifecycle protocol to
+drain or discard already admitted work deterministically. When close races
+migration, one transition wins the route epoch and names exactly one terminal
+owner. Closing either aborts transfer before the source publishes handoff, or
+completes takeover and closes on the destination. Only the terminal owner
+drains or discards admitted entries. `Dead` cannot publish until reservations
+accepted under earlier epochs are committed or classified and both sides have
+acknowledged the transfer result. The losing transition retries against that
+result or cancels before admission linearizes.
+
+## Stage, wake, drain, and park protocol
+
+Admission and notification use monotonic publication, not a Boolean wake bit.
+The conceptual counters are:
+
+- `published`, the greatest sequence assigned after an entry is visible;
+- `observed`, the greatest sequence the owner has drained or classified;
+- `notified`, the greatest sequence for which a wake has been published; and
+- `owner_epoch`, the scheduler route generation that may consume the work.
+
+The states derive from these values:
+
+```text
+Quiescent: published == observed
+Pending:   published > observed
+Notified:  notified covers a pending sequence for the current owner epoch
+Draining:  the owner holds the run lease and advances observed
+Moving:    the old owner publishes observed and transfers the epoch
+Closed:    no new sequence may be admitted
+```
+
+The protocol obeys these ordering rules:
+
+1. Admission has one linearization point at which the complete entry is visible
+   and the committed publication frontier advances. If producers reserve
+   positions out of order, the implementation maintains a contiguous committed
+   frontier or an equivalent proof. An uncommitted reservation never appears in
+   `published`, and an owner never classifies an uncommitted entry.
+2. A producer notifies the current owner when its publication is not already
+   covered by a notification. Redundant notifications may be coalesced.
+3. Only the current owner drains entries and advances `observed`.
+4. Before parking, the owner checks publication after advertising its intent to
+   park. New work therefore observes either an active owner or a park state that
+   it must notify.
+5. Migration publishes the source observation point, changes the owner epoch,
+   and forces a destination notification when `published > observed`.
+6. Close prevents new publication, accounts for every reserved sequence, and
+   reaches `Closed` only after pending entries have their defined disposition.
+
+The exact atomics, queue storage, batching, and notification transport remain
+open. Loom models must cover producer versus drain, clear versus stage, park
+versus stage, migration versus stage, close versus stage, stale route retry,
+PID reuse, sequence wrap, and destination takeover before a production change.
+
+## Run lease, register publication, and migration
+
+One scheduler at a time may mutate a `ResidentBody`. The lifecycle is:
+
+```text
+Resident -> Runnable -> Leased(owner, epoch) -> Quiescing -> Published
+   ^                                                   |          |
+   |                                                   |          +-> Moving
+   +----------------------- Suspended <----------------+                 |
+   +--------------------------------------------------------------------+
+```
+
+Acquiring a `RunLease` validates the PID generation, resident generation,
+owner epoch, and queue membership. The lease gives exclusive access to the
+heap, stack, mailbox, execution state, and lifecycle fields. Queue membership
+is represented once and cannot coexist with an active lease.
+
+Before suspension, handoff, or migration, the owner reaches a statepoint and
+publishes every live register, root, continuation, reduction charge, interrupt,
+and side-effect phase required by the suspended format. Migration then moves or
+rebinds only published state. The destination cannot execute until ingress and
+wake ownership have transferred and the source lease is no longer usable.
+
+Same-process nested execution may reuse the same lease through an explicit
+re-entry record. It cannot acquire a competing lease, run another BEAM process
+while unpublished cached roots remain live, or permit two native activations to
+mutate one process concurrently.
+
+The tournament may store running registers in a scheduler-local bank, a small
+process-inline bank with pooled overflow, or a dirty cache over one suspended
+format. Liveness determines published words. No candidate may allocate or scan
+the maximum register bank on every schedule boundary.
+
+## Native statepoints and effect commitment
+
+Native execution separates immutable reconstruction facts, hot running state,
+and cold side-exit payloads:
+
+- `StatepointDescriptor` records source instruction, the artifact-local binding
+  identity needed to recover the exact VM module generation, logical values,
+  provenance, representation, materialization recipes, synchronization mask,
+  effect phase, reduction rule, possible actions, and exception reconstruction;
+- `ExecutionState` borrows the resident body under its `RunLease` and caches
+  register values plus heap, stack, reduction, interrupt, and code-context
+  cursors needed on the hot path; it owns none of the underlying storage; and
+- `NativeExitRecord` carries only the cold payload selected by a typed exit.
+
+Statepoint construction consumes one exhaustive semantic-facts authority. A
+verifier must account for explicit and implicit register uses and writes,
+caller-saved X and float-register invalidation, normal and exceptional handler
+edges, calls, tail calls, suspension and resume edges, and exact function range
+and source mapping. It derives each synchronization mask from logical liveness
+and rejects compilation when an instruction or edge has no fact. Forced-GC and
+poisoned-register tests then prove that omitting any required root or material
+value fails before the metadata can authorize native execution.
+
+The abstract transition is:
+
+```text
+Running
+  -> StatepointPrepared
+  -> RuntimeOperation(effect phase)
+  -> Running | Yield | Suspend | Raise | Deopt | Stop
+```
+
+Each effectful operation advances through named phases:
+
+```text
+NotStarted -> Prepared -> Committed -> Resumed
+```
+
+An exit before `Committed` may retry from `NotStarted`. An exit after
+`Committed` resumes after the effect or uses a continuation that cannot replay
+it. No status value may leave the phase ambiguous. Reduction charging,
+exception construction, tracing takeover, and interrupt observation follow the
+same single-commit rule.
+
+Helpers publish only fields named by the statepoint synchronization mask.
+Inline tag tests, loads, word moves, guards, small arithmetic, and checked bump
+allocation do not use a uniform indirect helper convention. Leaf helpers use
+exact signatures. Allocation and suspension are statepoints. Effectful BIFs and
+runtime operations return typed actions.
+
+Explicit verified spills are the conservative control for the first integrated
+proof because their roots can be enumerated without depending on backend stack
+map behavior. This does not select them as the production layout. Stack maps,
+fixed homes, and nonmoving trace maps enter the same tournament, and may replace
+measured spill work only after forced-GC, exception, yield, deoptimization,
+reload, and migration tests show complete roots and exact reconstruction. Rust
+panics are caught before generated `extern "C"` boundaries, and unwinding
+through generated frames is forbidden.
+
+## Text artifacts and code bindings
+
+Immutable native text and VM semantic binding have independent lifetimes.
+
+`TextArtifact` follows:
+
+```text
+Building -> Validated -> Published -> Retiring -> Reclaimed
+       \-> Rejected
+```
+
+Its identity includes source identity, compiler schema, target, CPU features,
+native ABI, and every code-affecting option. It contains no VM-local literal,
+import, export, resource, or process state. An initial host-shared prototype
+store is bounded and non-evicting. Reaching its byte or entry cap causes compile
+bypass or an explicit admission failure, not unbounded retention.
+
+`CodeBinding` follows:
+
+```text
+Staged -> Current -> Old -> Purging -> Retired -> Reclaimed
+          Current -> Purging -> Retired -> Reclaimed
+```
+
+A binding owns one VM module generation's literals, imports, helper bindings,
+dispatch publication, epochs, and lease on compatible text. Local calls within
+old code remain in the exact old generation. External and dynamic calls resolve
+through the VM-local current-export state. Cross-artifact direct calls require
+a common lifetime lease or a stable trampoline.
+
+A native entry receives a VM-local binding context together with the
+artifact-local definition or statepoint identity. The artifact identity alone
+cannot recover a VM generation. The binding and active-frame leases remain
+held across helper calls and typed exits until execution has either resumed
+under the same binding or published complete suspended state. An exit record
+cannot outlive the binding needed to interpret its descriptor.
+
+Purge first prevents new eligible entries, then waits for active frames,
+suspended continuations, statepoints, and exact-generation term references to
+quiesce. Text can retire only after every binding and active frame lease is
+gone. A late compilation result may enter a compatible artifact store, but it
+cannot publish over a newer VM generation.
+
+The durable publication ABI, private generated ABI, and effect-classed helper
+ABIs are distinct. A stable AOT entry shape does not force every local generated
+call to pay its context-delivery cost.
+
+## Memory and work accounting
+
+Every prototype reports physical work and retained memory before it can replace
+production state. Counters are feature-gated, value-only observations whose
+disabled path is shown to disappear or remain immaterial.
+
+Every work packet fixes its logical-work denominator before execution. It names
+the reset boundary, readiness boundary, terminal snapshot boundary, scheduler
+and VM topology, and aggregation rule. Per-scheduler and per-VM counters sum
+only after each owner stops, and the packet records conservation identities
+such as attempts equaling classified outcomes. A counter without a fixed-work
+denominator or reset boundary is diagnostic only and cannot select a candidate.
+
+The minimum work packet includes:
+
+- term copies, drops, allocated words, promoted words, traced words, and
+  provenance classifications;
+- fragment builds, copied words, attached bytes, integrated bytes, retained
+  slack, manifest entries, and exactly-once releases;
+- directory and resident lookups, route retries, epoch changes, stage outcomes,
+  published entries, notifications, drains, empty wakes, and stranded-work
+  assertions;
+- run-lease acquisition, live and dirty register words, publication, migration
+  bytes, first-turn cost, and remote access after migration;
+- native direct operations, helper effects, statepoints, spills, exits, resumes,
+  and reconstructed values; and
+- compile jobs, queue and CPU time, text bytes, metadata bytes, duplicate source
+  identities, bindings, active frames, and retained retired text.
+
+The minimum memory packet separates live payload from resident, arrival,
+directory, queue, timer, monitor, alias, register, heap, stack, mailbox,
+fragment, allocator, native text, and native metadata bytes. It records
+committed, reserved, active, retained, resident, peak, and post-peak shrink
+where those concepts apply.
+
+Process-density controls cover idle, sleeping, runnable, mailbox-bearing,
+linked, monitored, native-resource, spawn-churn, and post-peak processes at
+10K, 100K, and increasing counts up to the safe host limit. Shared artifacts
+use proportional set size. Performance gains do not excuse a material loss of
+lightweight-process density.
+
+Each density workload fixes its ready and quiescent state, scheduler topology,
+live heap and stack shape, mailbox depth and payload, links, monitors, timers,
+resources, and coordinator overhead. The same committed BEAM input runs on
+DREAM and pinned OTP. Each nonzero population is paired with a fresh zero-worker
+sample from the same runtime and repetition, runtime order alternates, and at
+least three repetitions retain raw samples, signed marginals, median, and median
+absolute deviation. Negative marginals are never clipped.
+
+PSS is the primary shared-memory measure, but each packet retains RSS, private,
+anonymous, high-water, page-fault, status, and `smaps_rollup` sources needed to
+explain it. Internal categories are mutually exclusive or explicitly marked as
+shared or overlapping. Their sum is reconciled against allocator and OS totals,
+with an unexplained residual reported rather than assigned to a convenient
+bucket.
+
+The host packet records kernel, page size, allocator, executable identity,
+runtime flags, CPU topology, memory availability, and relevant cgroup limits.
+Before each population, the harness projects its paired baseline plus a
+conservative observed or declared per-process slope. It refuses a run above a
+declared absolute cap, fraction of current available memory, or process-count
+cap, and stops if the post-sample availability floor is breached. The cap and
+stop rule are packet provenance, not hidden harness defaults.
+
+For idle and lightly active per-process marginal PSS, the default production
+non-inferiority band is two percent at both 100K and the safe-capacity point.
+A candidate can claim memory neutrality only when the paired median regression
+plus twice the paired median absolute deviation fits inside that band. If host
+noise is wider than the band, the result is inconclusive and gains more
+repetitions or a quieter control; noise does not widen the acceptance bar.
+Another workload may predeclare a tighter bound or a justified unit-specific
+absolute bound, but it cannot invent a looser bound after observing the result.
+
+## Open tournaments and decision gates
+
+The protocol is selected, but these physical choices remain open:
+
+| Domain | Required candidates | Selection gate |
+| --- | --- | --- |
+| Term address | Tagged pointer, owner-relative offset, credible hybrid | Integrated projection, construction, provenance, GC, generated code, memory, and safe-backend packet |
+| Collector | Generational moving, nonmoving page or Immix-like, bounded migration hybrid | Allocation, locality, fragments, native roots, Rust borrowing, peak memory, tail latency, and density |
+| Public roots | Rewritable slots, borrow and freeze, call fragment, nonmoving borrow | Allocation and forced-GC safety, API coherence, root cost, re-entry, and no escape |
+| Fragment placement | Retain attached, integrate on collection, eager copy, size and age hybrid | Send, receive, selective receive, escaped subterm, GC, drop, retained bytes, and tail work |
+| Process residency | Stable arrival plus movable resident, stable leased cell, split hot header | Short turns, migration, cross-NUMA first turn, remote frees, lookup count, and density |
+| Ingress | Stable per-process admission, scheduler batch plus epoch retry | FIFO, close, migration, wake proof, staged work, cache traffic, and memory slope |
+| Balancing | Owner grant, direct lease claim, policy variants including no migration | Fixed work, parallel gain, locality, fairness, residence, and transfer cost |
+| Running registers | Scheduler bank, small inline plus overflow, dirty cache | Live and dirty words, roots, spill work, continuation cost, and density |
+| Native roots | Explicit spills, stack maps, fixed homes, nonmoving trace maps | Forced GC, every exit class, register pressure, metadata, and generated work |
+| Native calls | Bounded machine stack, flat continuation dispatch, hybrid | Calls, tail calls, stack growth, exceptions, tracing, reload, deopt, and GC |
+| Baseline engine | Full Cranelift CFG, threaded or superinstruction executor, template baseline, linked AOT control | Cold compile, code size, first use, dynamic direct coverage, steady work, and startup |
+| Interrupts | Atomic reason word, scheduler cache plus remote flags | Polling work, coalescing, ordering, clear and recheck, and takeover bound |
+| Text scope | VM-local, shared baseline plus VM-specialized optimized, fully shared, linked AOT plus host JIT | One, two, and many VMs across compile count, PSS, startup, hot work, reload, purge, and shutdown |
+
+A candidate stops when it adds a universal lookup, reference count, lock, or
+allocation to a common term, process, send, call, or schedule path without
+removing more measured work. It also stops when it cannot model a lifetime race,
+materially harms process density, weakens Rust ownership, taxes one or two VMs
+only for fleet mode, or creates a permanent dual representation.
+
+A performance-neutral candidate can still win when it creates a simpler or
+safer invariant required by a retained downstream design. Its consumer and
+bridge-deletion condition must be named, and its performance and memory packet
+must show no material regression.
+
+## Ownership and integration order
+
+Term representation, heap layout, collector policy, fragment layout, process
+residency, scheduler policy, native action semantics, code binding, and VM
+identity leases remain DREAM responsibilities. Generic data-only BEAM facts are
+proved in DREAM first. They move into erly only when the extracted API is
+coherent and has another real consumer.
+
+One implementation owns each protocol at a time. Crates may expose views and
+typed adapters, but they cannot create parallel generation, route, wake,
+fragment, root, statepoint, or code-lifetime meanings. Temporary bridges are
+narrow, measured, and deleted when their named migration gate closes.
+
+The integration order follows the dependency chain:
+
+1. Freeze protocols, counters, memory attribution, and compiler facts.
+2. Select term addressing, collector, public root, and fragment contracts in
+   shadow kernels.
+3. Select ingress, wake, balancing, PID directory, and resident layouts while
+   production storage remains available as a control.
+4. Migrate common term families with verifier and forced-GC coverage.
+5. Select running state, statepoints, baseline execution, native calls, and
+   text scope in one integrated vertical.
+6. Integrate the selected resident and execution paths, then delete duplicate
+   keying, ownership, replay, and text mechanisms.
+7. Revisit specialized maps, mailboxes, registries, and fleet scheduling only
+   on the retained substrate.
+
+Every selected production change updates the relevant ADR, crate scope, public
+contract when user-visible, correctness matrix, performance packet, and memory
+packet in the same functional chunk.

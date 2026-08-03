@@ -132,6 +132,12 @@ a process table. They submit typed effects or queries, wake the owner, and let
 the scheduler apply the result. This keeps ordering visible and prevents two
 threads from independently mutating one process.
 
+The [runtime authority protocols](runtime-authority-protocols.md) define the
+target ownership, reachability, ingress, wake, run-lease, statepoint, and code
+lifetime contracts for the active architecture tournament. They are target
+contracts rather than a description of the current production layout; accepted
+ADRs remain authoritative until a measured replacement is integrated.
+
 All schedulers in a VM share an `Environment` containing VM-owned registries
 and configuration. Each scheduler owns its run queue, resident process table,
 I/O receivers, caches, and scheduler-local accounting. Multiple `Vm`

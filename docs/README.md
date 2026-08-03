@@ -24,7 +24,8 @@ vocabulary each audience is least likely to know.
 The rest of the tree is written primarily for maintainers and contributors:
 
 - [Contributing guide](../CONTRIBUTING.md)
-- [Architecture](design/01-architecture.md) and
+- [Architecture](design/01-architecture.md), the target
+  [runtime authority protocols](design/runtime-authority-protocols.md), and
   [roadmap](design/02-roadmap.md)
 - [Architecture decisions](decisions/README.md)
 - [Project stewardship](stewardship/README.md), including the
