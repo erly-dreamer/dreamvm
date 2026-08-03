@@ -1,6 +1,8 @@
 //! Print the load-tolerant RA-1 collector and public-root packet.
 
-use dreamvm_term::collector_tournament::{CollectorRootCandidate, collector_packet};
+use dreamvm_term::collector_tournament::{
+    CollectorRootCandidate, collector_followon_packet, collector_packet,
+};
 
 fn main() {
     for candidate in CollectorRootCandidate::ALL {
@@ -117,4 +119,147 @@ fn main() {
             packet.conserves()
         );
     }
+
+    let followon = collector_followon_packet();
+    for packet in &followon.moving {
+        let roots = packet.root_work;
+        let work = packet.work;
+        let memory = packet.memory;
+        println!(
+            "followon=moving workload={} promotion_age={} cycles={} mutation_edges_per_cycle={} logical_objects_allocated={} logical_words_allocated={} roots_scanned={} roots_rewritten={} roots_preserved={} object_visits={} word_visits={} fields_scanned={} reference_fields={} forwarding_probes={} forwarding_inserts={} forwarding_hits={} objects_copied={} words_copied={} age_checks={} objects_promoted={} words_promoted={} young_objects_reclaimed={} young_words_reclaimed={} graph_refs_rewritten={} graph_refs_preserved={} barriers={} remembered_scans={} remembered_rewrites={} remembered_preserved={} word_bytes={} root_slot_bytes={} initial_payload_bytes={} peak_payload_bytes={} final_live_bytes={} final_retained_bytes={} final_slack_bytes={} final_old_bytes={} final_young_bytes={} peak_modeled_forwarding_slot_bytes={} forwarding_structure_overhead_available={} allocator_metadata_available={} locality_cost_available={} semantic_checks={} semantic_failures={} semantic_digest={} conserves={}",
+            packet.workload.name(),
+            packet.promotion_age,
+            packet.cycles,
+            packet.mutation_edges_per_cycle,
+            packet.logical_objects_allocated,
+            packet.logical_words_allocated,
+            roots.slots_scanned,
+            roots.slots_rewritten,
+            roots.slots_preserved,
+            work.source_objects_visited,
+            work.source_words_visited,
+            work.fields_scanned,
+            work.reference_fields_scanned,
+            work.forwarding_probes,
+            work.forwarding_inserts,
+            work.forwarding_hits,
+            work.objects_copied,
+            work.words_copied,
+            work.promotion_age_checks,
+            work.objects_promoted,
+            work.words_promoted,
+            work.young_objects_reclaimed,
+            work.young_words_reclaimed,
+            work.graph_references_rewritten,
+            work.graph_references_preserved,
+            work.barrier_writes,
+            work.remembered_entries_scanned,
+            work.remembered_edges_rewritten,
+            work.remembered_edges_preserved,
+            memory.execution_word_bytes,
+            memory.root_slot_bytes,
+            memory.initial_payload_bytes,
+            memory.peak_payload_bytes,
+            memory.final_live_payload_bytes,
+            memory.final_retained_payload_bytes,
+            memory.final_retained_slack_bytes,
+            memory.final_old_payload_bytes,
+            memory.final_young_payload_bytes,
+            memory.peak_modeled_forwarding_slot_bytes,
+            memory.forwarding_structure_overhead_available,
+            memory.allocator_metadata_available,
+            memory.locality_cost_available,
+            packet.semantic_checks,
+            packet.semantic_failures,
+            packet.final_semantic_digest,
+            packet.conserves(),
+        );
+    }
+    for packet in &followon.nonmoving {
+        let work = packet.work;
+        let memory = packet.memory;
+        println!(
+            "followon=nonmoving workload={} live_density={}/{} collections={} roots_scanned={} roots_rewritten={} mark_probes={} mark_inserts={} mark_hits={} objects_visited={} words_visited={} fields_scanned={} sweep_visits={} objects_swept={} words_reclaimed={} initial_coalesced_holes={} allocation_requests={} allocation_words={} hole_search_probes={} hole_reuses={} hole_words_reused={} exact_fits={} hole_splits={} pages_added={} new_page_allocation_words={} word_bytes={} root_slot_bytes={} initial_pages={} final_pages={} page_words={} initial_live_bytes={} initial_retained_bytes={} peak_payload_bytes={} final_live_bytes={} final_retained_bytes={} final_free_bytes={} mark_bitmap_bytes={} initial_page_metadata_bytes={} final_page_metadata_bytes={} peak_hole_metadata_bytes={} final_holes={} allocator_metadata_available={} locality_cost_available={} aliases={} semantic_before={} semantic_after_sweep={} allocation_digest={} conserves={}",
+            packet.workload.name(),
+            packet.live_density_numerator,
+            packet.live_density_denominator,
+            work.collections,
+            work.root_slots_scanned,
+            work.root_slots_rewritten,
+            work.mark_probes,
+            work.mark_inserts,
+            work.mark_hits,
+            work.objects_visited,
+            work.words_visited,
+            work.fields_scanned,
+            work.sweep_objects_visited,
+            work.objects_swept,
+            work.words_reclaimed,
+            work.initial_coalesced_holes,
+            work.allocation_requests,
+            work.allocation_words,
+            work.hole_search_probes,
+            work.hole_reuses,
+            work.hole_words_reused,
+            work.hole_exact_fits,
+            work.hole_splits,
+            work.pages_added,
+            work.new_page_allocation_words,
+            memory.execution_word_bytes,
+            memory.root_slot_bytes,
+            memory.initial_pages,
+            memory.final_pages,
+            memory.page_words,
+            memory.initial_live_payload_bytes,
+            memory.initial_retained_payload_bytes,
+            memory.peak_payload_bytes,
+            memory.final_live_payload_bytes,
+            memory.final_retained_payload_bytes,
+            memory.final_free_payload_bytes,
+            memory.mark_bitmap_bytes,
+            memory.initial_page_metadata_bytes,
+            memory.final_page_metadata_bytes,
+            memory.peak_hole_metadata_bytes,
+            memory.final_holes,
+            memory.allocator_metadata_available,
+            memory.locality_cost_available,
+            packet.aliases_preserved,
+            packet.semantic_digest_before,
+            packet.semantic_digest_after_sweep,
+            packet.allocation_digest,
+            packet.conserves(),
+        );
+    }
+    let call = followon.call_fragment;
+    println!(
+        "followon=call_fragment roots_built={} roots_integrated={} built_words={} integrated_words={} references_swizzled={} root_offsets_rewritten={} cross_root_aliases={} source_copy_passes={} source_words_copied={} fragment_bytes_attached={} manifest_entries_transferred={} release_attempts={} release_successes={} duplicate_releases={} binary_releases={} resource_releases={} literal_releases={} authority_transitions={} stale_checks={} stale_rejections={} semantic_preserved={} provenance_before={} provenance_after={} peak_payload_bytes={} receiver_retained_payload_bytes={} manifest_metadata_bytes={} conserves={} generated_code_root_dependency={}",
+        call.roots_built,
+        call.roots_integrated,
+        call.built_words,
+        call.integrated_words,
+        call.references_swizzled,
+        call.root_offsets_rewritten,
+        call.cross_root_alias_relations,
+        call.source_copy_passes,
+        call.source_words_copied,
+        call.fragment_bytes_attached,
+        call.manifest_entries_transferred,
+        call.manifest_release_attempts,
+        call.manifest_release_successes,
+        call.duplicate_manifest_releases,
+        call.binary_releases,
+        call.resource_releases,
+        call.literal_releases,
+        call.authority_transitions,
+        call.stale_authority_checks,
+        call.stale_authority_rejections,
+        call.semantic_observations_preserved,
+        call.provenance_digest_before,
+        call.provenance_digest_after,
+        call.peak_payload_bytes,
+        call.receiver_retained_payload_bytes,
+        call.manifest_metadata_bytes,
+        call.conserves(),
+        followon.generated_code_root_dependency,
+    );
 }

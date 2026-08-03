@@ -2,8 +2,10 @@
 
 ## Outcome
 
-This packet keeps four collector and public-root combinations alive. It does
-not select a production collector:
+The first stage of this packet keeps four collector and public-root
+combinations alive. The follow-on stage exercises repeated promotion,
+remembered-set density, real hole reuse, nested call fragments, and
+compile-fail public authority. Neither stage selects a production collector:
 
 - A generational moving collector with GC-rewritable root slots is the compact
   moving baseline.
@@ -32,6 +34,17 @@ The useful result is a sharper trade:
   allocation, three-word integration, freeze and thaw transitions, and one
   deferred collection request. It supplies an ability that mutable root slots
   alone cannot supply safely.
+- Promotion age one minimizes repeated copy work but retains prematurely
+  promoted garbage. Age three eliminates that slack in all three repeated
+  workloads while copying and rewriting more surviving young structure.
+- First-fit nonmoving allocation reuses every clustered hole request without
+  page growth. Alternating eight-word holes require two new pages for the same
+  request stream even though the sweep reclaimed more words than the stream
+  requests.
+- The nested call-fragment row reuses the RA-2 consuming authority and exact
+  manifest owner. It integrates three roots, preserves seven cross-root alias
+  relations, and releases one binary, resource, and literal entry exactly
+  once.
 
 This evidence is sufficient to reject several cross-product combinations. It
 is not sufficient to choose moving or nonmoving storage for production.
@@ -48,7 +61,9 @@ cargo test -p dreamvm-term --features term-address-tournament \
 ```
 
 The example prints every counter used below. The tests assert exact graph,
-barrier, forwarding, mark, borrow, stale-ticket, and memory conservation.
+barrier, forwarding, promotion, mark, sweep, hole reuse, borrow, stale-ticket,
+fragment-release, and memory conservation. Feature-enabled doctests compile
+the invalid public-authority examples and require each one to fail.
 
 ## Candidate reduction
 
@@ -323,6 +338,181 @@ the 256 B hole, marks across both process pages, and pays logical bitmap state.
 This packet proves the hole is coalesced and available, but it does not yet
 prove a production allocator can reuse it cheaply.
 
+## Repeated-collection follow-on
+
+The follow-on fixes four minor cycles and allocates the same 104 logical
+two-word objects in every moving row. Twelve old anchor objects remain live.
+A four-object cohort survives every cycle, another four-object cohort loses
+its root after two cycles, and each cycle allocates twelve two-object mutation
+chains. The workload changes how many old anchors publish those chains:
+
+| Workload | Old-to-young edges per cycle | Barrier writes and remembered scans |
+| --- | ---: | ---: |
+| Sparse clustered | 1 | 4 / 4 |
+| Balanced alternating | 4 | 16 / 16 |
+| Dense scattered | 12 | 48 / 48 |
+
+Every remembered entry names a real young edge. Each scan rewrites that edge
+through the forwarding map. Four root slots are scanned on every cycle. One
+root aliases the first remembered chain and another names an interior node of
+the long-lived chain, so forwarding hits and alias conservation are exercised
+rather than inferred.
+
+Promotion age is the number of completed minor survivals required before a
+copied object enters old storage. An age-one row promotes a one-cycle mutation
+cohort immediately. Age two lets that cohort die young but promotes the
+medium-lived cohort. Age three lets both die young and promotes only the
+long-lived cohort.
+
+### Repeated moving work
+
+Visits are source objects, fields, and reference fields. Forwarding is probes,
+inserts, and hits. Copy, promotion, and reclamation are execution words.
+
+| Workload | Age | Visits | Forwarding | Copy | Promote | Reclaim | Root rewrites | Graph rewrites |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse clustered | 1 | 16 / 16 / 10 | 21 / 16 / 5 | 32 | 32 | 176 | 7 | 10 |
+| Sparse clustered | 2 | 24 / 24 / 16 | 30 / 24 / 6 | 48 | 16 | 188 | 10 | 16 |
+| Sparse clustered | 3 | 28 / 28 / 19 | 35 / 28 / 7 | 56 | 8 | 196 | 12 | 19 |
+| Balanced alternating | 1 | 40 / 40 / 22 | 45 / 40 / 5 | 80 | 80 | 128 | 7 | 22 |
+| Balanced alternating | 2 | 48 / 48 / 28 | 54 / 48 / 6 | 96 | 16 | 176 | 10 | 28 |
+| Balanced alternating | 3 | 52 / 52 / 31 | 59 / 52 / 7 | 104 | 8 | 184 | 12 | 31 |
+| Dense scattered | 1 | 104 / 104 / 54 | 109 / 104 / 5 | 208 | 208 | 0 | 7 | 54 |
+| Dense scattered | 2 | 112 / 112 / 60 | 118 / 112 / 6 | 224 | 16 | 144 | 10 | 60 |
+| Dense scattered | 3 | 116 / 116 / 63 | 123 / 116 / 7 | 232 | 8 | 152 | 12 | 63 |
+
+All rows perform 16 root-slot scans. Forwarding probes equal inserts plus hits,
+and inserts equal copied objects. Every copied object receives one explicit age
+check. All graph references reached in copied young objects require rewriting
+in this workload; none names an already-old object. Four semantic comparisons
+per row preserve logical ids and values while physical incarnations change.
+
+### Repeated moving memory
+
+The first collection begins with 704 B of payload in every row. Peak payload
+holds old storage, complete young from-space, and copied destination words at
+the same time. Final live and retained values include the stable old anchors.
+Modeled forwarding slots charge one logical `usize` per young from-space
+object at the largest pass; they are separate from payload. Physical map
+structure and allocator overhead are unavailable, are reported as such, and
+are not included in those slot-byte figures.
+
+| Workload | Age | Peak | Final live | Final retained | Final slack | Final old / young | Modeled forwarding slots |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse clustered | 1 | 864 B | 288 B | 448 B | 160 B | 448 / 0 B | 256 B |
+| Sparse clustered | 2 | 896 B | 288 B | 352 B | 64 B | 320 / 32 B | 272 B |
+| Sparse clustered | 3 | 896 B | 288 B | 288 B | 0 B | 256 / 32 B | 272 B |
+| Balanced alternating | 1 | 1,216 B | 384 B | 832 B | 448 B | 832 / 0 B | 256 B |
+| Balanced alternating | 2 | 1,088 B | 384 B | 448 B | 64 B | 320 / 128 B | 320 B |
+| Balanced alternating | 3 | 1,088 B | 384 B | 384 B | 0 B | 256 / 128 B | 320 B |
+| Dense scattered | 1 | 2,240 B | 640 B | 1,856 B | 1,216 B | 1,856 / 0 B | 256 B |
+| Dense scattered | 2 | 1,600 B | 640 B | 704 B | 64 B | 320 / 384 B | 448 B |
+| Dense scattered | 3 | 1,600 B | 640 B | 640 B | 0 B | 256 / 384 B | 448 B |
+
+Age one is the copy-work leader, but its retained old garbage scales directly
+with mutation density. Age three is the retained-memory leader in this bounded
+survival distribution, but performs 24 to 75 percent more copy words than age
+one and rewrites more roots. Age two is a middle control, not an automatic
+winner. A production threshold needs real survival histograms, full-collection
+interaction, allocation and locality cost, pause tails, and process-density
+evidence.
+
+## Multi-page nonmoving allocation follow-on
+
+The nonmoving rows begin with four 64-word pages. Each page contains eight
+eight-word objects. The live masks create clustered, alternating, or scattered
+holes while keeping the page size, object size, and post-sweep requests fixed.
+Each page contributes one duplicate root, so every row records four mark hits.
+No root is rewritten.
+
+After the actual sweep, first-fit allocation requests 24, 16, 8, 24, 16, and
+8 words in that order. Hole search mutates the real free list, removes exact
+fits, splits larger holes, and adds a page only when no current hole fits. The
+packet pairwise asserts that every retained live object, every post-sweep
+allocation, and every remaining hole occupies a valid disjoint page interval.
+
+### Mark, sweep, and reuse work
+
+| Workload | Live objects | Roots | Mark probes / inserts / hits | Mark visits, words / fields | Swept objects / words | Initial coalesced holes | Search probes | Reuses / words | Exact / split | Pages added / direct words |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse clustered | 8 / 32 | 12 | 12 / 8 / 4 | 8, 64 / 56 | 24 / 192 | 4 | 6 | 6 / 96 | 2 / 4 | 0 / 0 |
+| Balanced alternating | 16 / 32 | 20 | 20 / 16 / 4 | 16, 128 / 112 | 16 / 128 | 16 | 66 | 4 / 56 | 3 / 1 | 2 / 40 |
+| Dense scattered | 24 / 32 | 28 | 28 / 24 / 4 | 24, 192 / 168 | 8 / 64 | 8 | 34 | 4 / 56 | 3 / 1 | 2 / 40 |
+
+Every sweep visits all 32 initial objects. Every row performs six allocation
+requests for 96 words. The sparse clustered row serves all work from holes.
+The balanced alternating row reclaimed 128 words, more than the request
+stream, but no eight-word hole can serve the first 24-word request. It grows by
+two pages and performs 66 searches. This rejects aggregate free words as a
+sufficient nonmoving-allocation policy.
+
+### Nonmoving memory
+
+| Workload | Root slots | Initial live / retained | Peak and final retained | Final live / free | Final pages / holes | Mark bitmap | Page metadata, initial / final | Peak hole metadata |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse clustered | 96 B | 512 / 2,048 B | 2,048 B | 1,280 / 768 B | 4 / 2 | 4 B | 64 / 64 B | 96 B |
+| Balanced alternating | 160 B | 1,024 / 2,048 B | 3,072 B | 1,792 / 1,280 B | 6 / 15 | 4 B | 64 / 96 B | 408 B |
+| Dense scattered | 224 B | 1,536 / 2,048 B | 3,072 B | 2,304 / 768 B | 6 / 7 | 4 B | 64 / 96 B | 216 B |
+
+Root slots charge one execution word for each scanned root, including the four
+intentional duplicate roots. The bitmap is one bit per initial object. Page
+metadata uses the exact 16 B shadow descriptor and hole metadata uses the exact
+24 B shadow range. Vector, map, queue, allocator-header, capacity-rounding,
+cache, TLB, and locality costs are unavailable and excluded. The packet reports
+them as unavailable rather than assigning them zero cost.
+
+Clustered first-fit is the bounded reuse leader. Alternating holes are the stop
+condition for this naive first-fit shape: scan work and page growth remain high
+despite sufficient aggregate free space. A later production-shaped tournament
+should compare size classes, segregated fits, allocation cursors, or Immix-like
+lines only after a selected object and page layout makes their metadata real.
+
+## Nested call fragment and public authority
+
+The call-fragment follow-on does not define another fragment state machine.
+The narrow helper inside `fragment_tournament` owns construction and returns a
+value-only summary through `collector_tournament`. It exercises the existing
+consuming sequence:
+
+```text
+MutableBuilder -> Unique -> Attached -> Integrated -> Retired
+```
+
+The exact owner builds 29 words. Three nested roots jointly reach 25 words and
+eleven internal references. Integration rewrites all three root offsets and
+the eleven references while preserving seven cross-root alias relations. The
+consuming builder performs no source copy. Attachment retains 232 B; exact
+integration peaks at 432 B while source and destination coexist. The receiver
+retains 200 B at the post-integration observation point, then retirement drops
+that payload to zero.
+
+One binary, resource, and exact-generation literal manifest entry transfers to
+the integrated owner. Three release attempts produce three successes and no
+duplicate. Four consuming authority transitions produce four stale-ticket
+rejections. The combined provenance digest is
+`10630722549510659123` before and after integration. Manifest metadata is
+48 B.
+
+The public shadow authority has feature-enabled compile-fail coverage for the
+following exact contracts:
+
+- a structural borrow cannot cross the modeled DREAM suspension or trap
+  boundary, which requires owned `Send + 'static` state;
+- structural borrows and freeze scopes cannot escape their owner and call
+  scope;
+- mutation and collection require exclusive mutable root-scope authority and
+  conflict with a live structural borrow or freeze scope; and
+- distinct bounded marker classes cannot be mixed at re-entry.
+
+This makes no broader claim that Rust forbids arbitrary `.await` while an
+ordinary borrow is live. Owned values pass the modeled suspension boundary,
+and a matching process capability passes re-entry in the positive unit proof.
+The marker classes are a compile-time control, not a proposal to mint one Rust
+nominal type per runtime process. Two owners using the same marker still reject
+an owner-id mismatch dynamically. Production re-entry additionally requires
+VM identity, PID generation, directory generation, and owner epoch in that
+capability.
+
 ## Judgment and next dependencies
 
 No candidate wins every axis:
@@ -336,24 +526,36 @@ No candidate wins every axis:
 - Keep nonmoving relative storage as the fully safe control and a possible
   cold or diagnostic backend. This packet does not overturn its prior hot
   access deficit.
+- Keep promotion ages one, two, and three until a real survival distribution
+  supplies the policy input. Stop age one for mutation-heavy churn when
+  promoted dead retention grows as it does here. Stop a deeper threshold when
+  repeated copy, root rewrite, and pause work exceed its retained-memory gain.
+- Keep clustered first-fit only as the simple reuse control. Stop it as a
+  general page policy at the alternating-hole result, where aggregate free
+  words hide unusable extents and linear search work.
 
-The follow-on
-[fragment ownership and retained-slack packet](term-fragment-tournament.md)
-now closes the bounded manifest-release and escaped-subterm case. The next
-collector packet must close the remaining evidence this graph leaves open:
+Together with the
+[fragment ownership and retained-slack packet](term-fragment-tournament.md),
+this follow-on closes the bounded repeated-minor, remembered-density,
+multi-page reuse, nested multi-root call-fragment, exactly-once manifest, and
+compile-fail public-authority dependencies. It deliberately does not turn
+those ability leaders into a production collector selection.
 
-- repeat minor collections through a real age and promotion threshold;
-- vary old-to-young mutation rate and remembered-set density;
-- allocate after sweep and prove hole reuse rather than only hole discovery;
-- vary live density and hole distribution across several pages;
+The remaining dependencies are:
+
 - carry the fragment packet's adoption and exact-integration policy into a
   production-shaped collector once fragment ownership exists;
-- give call fragments nested references and more than one escaped root;
-- compile-fail public borrow scopes that attempt to suspend, escape, mutate,
-  or collect through the wrong authority;
-- feed the same root and projection authority into generated-code access;
-- only after counter evidence narrows the designs, add locality and allocation
-  timing on a suitably controlled host.
+- compare major/full collection, post-peak shrink, fragmentation under churn,
+  pause tails, and lightweight-process density;
+- replace unavailable allocator, cache, TLB, and locality costs with a
+  production-shaped layout and controlled timing after counters narrow it;
+- replace the bounded static re-entry marker with a production dynamic
+  capability carrying VM identity, PID generation, directory generation, and
+  owner epoch; and
+- feed the selected root and projection authority into generated-code access
+  in RA-6. That compiler-owned dependency remains outside this packet.
 
-These remain selection dependencies. This packet identifies leaders for
-specific abilities, not a production collector winner.
+The moving and nonmoving graphs have different physical denominators, so their
+absolute byte totals do not form a cross-row speed or density ranking. This
+packet identifies leaders and stop conditions for specific abilities, not a
+production collector winner.

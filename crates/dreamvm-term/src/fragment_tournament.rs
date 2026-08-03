@@ -467,6 +467,46 @@ pub struct FailurePacket {
     pub releases: ReleaseSummary,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CollectorCallFragmentPacket {
+    pub(super) roots_built: u64,
+    pub(super) roots_integrated: u64,
+    pub(super) built_words: u64,
+    pub(super) integrated_words: u64,
+    pub(super) integrated_references_swizzled: u64,
+    pub(super) root_offsets_rewritten: u64,
+    pub(super) manifest_entries_transferred: u64,
+    pub(super) cross_root_alias_relations: u64,
+    pub(super) construction: ConstructionWork,
+    pub(super) authority: AuthorityWork,
+    pub(super) delivery: DeliveryWork,
+    pub(super) values_before: [SemanticObservation; 3],
+    pub(super) values_after: [SemanticObservation; 3],
+    pub(super) releases: ReleaseSummary,
+    pub(super) peak_payload_bytes: u64,
+    pub(super) receiver_retained_payload_bytes: u64,
+    pub(super) manifest_metadata_bytes: u64,
+}
+
+impl CollectorCallFragmentPacket {
+    #[must_use]
+    pub(super) fn conserves(&self) -> bool {
+        self.roots_built == 3
+            && self.roots_integrated == self.roots_built
+            && self.root_offsets_rewritten == self.roots_built
+            && self.values_before == self.values_after
+            && self.cross_root_alias_relations == 7
+            && self.manifest_entries_transferred == 3
+            && self.releases.release_attempts == self.releases.release_successes
+            && self.releases.release_successes == 3
+            && self.releases.duplicate_release_attempts == 0
+            && self.releases.binary_releases == 1
+            && self.releases.resource_releases == 1
+            && self.releases.literal_releases == 1
+            && self.authority.stale_owner_checks == self.authority.stale_owner_rejections
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Small(i64),
@@ -661,6 +701,50 @@ fn normal_graph(origin_vm: VmId) -> LogicalGraph {
         root: 0,
         escape_root: 0,
         nodes,
+        manifest,
+    }
+}
+
+fn collector_call_graph(origin_vm: VmId) -> LogicalGraph {
+    let manifest = manifest_triplet(25_000, origin_vm, true).to_vec();
+    LogicalGraph {
+        shape: MessageShape::NormalShared,
+        root: 0,
+        escape_root: 1,
+        nodes: vec![
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(1), Field::Node(2), Field::Node(3)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(4), Field::Node(5), Field::External(0)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(4), Field::Node(6), Field::External(1)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(4), Field::Node(6), Field::External(2)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(7), Field::Node(7), Field::Atom(31)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(4), Field::Small(501)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Node(4), Field::Node(7)],
+            },
+            LogicalNode {
+                group: 0,
+                fields: vec![Field::Small(777), Field::Atom(37)],
+            },
+        ],
         manifest,
     }
 }
@@ -1102,7 +1186,12 @@ impl FragmentStorage {
     }
 
     fn reachable(&self, root: Location) -> Vec<Location> {
-        let mut queue = VecDeque::from([root]);
+        self.reachable_roots(&[root])
+    }
+
+    fn reachable_roots(&self, roots: &[Location]) -> Vec<Location> {
+        assert!(!roots.is_empty());
+        let mut queue = roots.iter().copied().collect::<VecDeque<_>>();
         let mut seen = BTreeSet::new();
         let mut ordered = Vec::new();
         while let Some(location) = queue.pop_front() {
@@ -1118,6 +1207,19 @@ impl FragmentStorage {
             }
         }
         ordered
+    }
+
+    fn alias_relations(&self, roots: &[Location]) -> u64 {
+        let mut incoming = BTreeMap::<Location, u64>::new();
+        for location in self.reachable_roots(roots) {
+            let words = self.words(location).expect("reachable object extent");
+            for word in &words[1..] {
+                if word & TAG_MASK == TAG_REF {
+                    *incoming.entry(decode_ref(*word)).or_default() += 1;
+                }
+            }
+        }
+        incoming.values().map(|count| count.saturating_sub(1)).sum()
     }
 
     fn validate(&self, root: Location, require_complete_manifest: bool) -> (u64, u64) {
@@ -1170,12 +1272,12 @@ impl FragmentStorage {
         (self, retired)
     }
 
-    fn copy_reachable_exact(
+    fn copy_reachable_roots_exact(
         mut self,
-        root: Location,
+        roots: &[Location],
         destination_vm: VmId,
-    ) -> (Self, DeliveryWork) {
-        let reachable = self.reachable(root);
+    ) -> (Self, Vec<Location>, DeliveryWork) {
+        let reachable = self.reachable_roots(roots);
         let mut offsets = BTreeMap::new();
         let mut next = 0;
         for location in &reachable {
@@ -1224,11 +1326,15 @@ impl FragmentStorage {
                 words,
                 manifest,
             }],
-            root: offsets[&root],
-            escape_root: offsets[&root],
+            root: offsets[&roots[0]],
+            escape_root: offsets[&roots[0]],
         };
-        copied.validate(copied.root, true);
-        (copied, work)
+        let rewritten_roots = roots.iter().map(|root| offsets[root]).collect::<Vec<_>>();
+        for root in &rewritten_roots {
+            copied.validate(*root, false);
+        }
+        assert_eq!(copied.manifest_len(), manifest_ids.len());
+        (copied, rewritten_roots, work)
     }
 }
 
@@ -1724,21 +1830,38 @@ impl Attached {
         work: &mut AuthorityWork,
         delivery: &mut DeliveryWork,
     ) -> Integrated {
+        let root = self.root;
+        let (integrated, roots) = self.integrate_roots(&[root], destination, work, delivery);
+        assert_eq!(roots.len(), 1);
+        integrated
+    }
+
+    fn integrate_roots(
+        self,
+        roots: &[Location],
+        destination: VmId,
+        work: &mut AuthorityWork,
+        delivery: &mut DeliveryWork,
+    ) -> (Integrated, Vec<Location>) {
         assert!(check_vm(&self.guard, destination, work));
         let ticket = self.ticket();
         let storage = match self.payload {
             AttachedPayload::Unique(storage) => storage,
             AttachedPayload::Shared(_) => panic!("shared fragment cannot integrate"),
         };
-        let (storage, integration) = storage.copy_reachable_exact(self.root, destination);
+        let (storage, rewritten_roots, integration) =
+            storage.copy_reachable_roots_exact(roots, destination);
         merge_delivery(delivery, integration);
         self.guard
             .transition(AuthorityState::Attached, AuthorityState::Integrated, work);
         record_stale(&self.guard, ticket, work);
-        Integrated {
-            storage,
-            guard: self.guard,
-        }
+        (
+            Integrated {
+                storage,
+                guard: self.guard,
+            },
+            rewritten_roots,
+        )
     }
 
     fn retire(self, work: &mut AuthorityWork) -> Retired {
@@ -1767,6 +1890,10 @@ impl Integrated {
 
     fn observe(&self) -> SemanticObservation {
         observe(&self.storage, self.storage.root)
+    }
+
+    fn observe_at(&self, root: Location) -> SemanticObservation {
+        observe(&self.storage, root)
     }
 
     fn retire(self, work: &mut AuthorityWork) -> Retired {
@@ -2464,6 +2591,63 @@ fn merge_construction(target: &mut ConstructionWork, source: ConstructionWork) {
 }
 
 #[must_use]
+pub(super) fn collector_call_fragment_packet() -> CollectorCallFragmentPacket {
+    let graph = collector_call_graph(VM_ONE);
+    let plan = exact_plan(&graph);
+    let roots = [
+        plan.placements[1].location,
+        plan.placements[2].location,
+        plan.placements[3].location,
+    ];
+    let mut authority = AuthorityWork::default();
+    let mut delivery = DeliveryWork::default();
+    let builder = MutableBuilder::new(
+        graph,
+        ConstructionCandidate::ExactOffset,
+        SourceAuthority::ConsumingBuilder,
+        45_000,
+        VM_ONE,
+        false,
+    );
+    let (unique, construction, probes, temporary_words) = builder.seal(&mut authority);
+    assert_eq!(temporary_words, 0);
+    let built_words = unique.storage.live_words();
+    let values_before = roots.map(|root| unique.observe(root));
+    let aliases_before = unique.storage.alias_relations(&roots);
+    let attached = unique.attach(VM_ONE, &mut authority, &mut delivery);
+    let (integrated, rewritten_roots) =
+        attached.integrate_roots(&roots, VM_ONE, &mut authority, &mut delivery);
+    let values_after = core::array::from_fn(|index| integrated.observe_at(rewritten_roots[index]));
+    let aliases_after = integrated.storage.alias_relations(&rewritten_roots);
+    let integrated_words = integrated.storage.live_words();
+    let retired = integrated.retire(&mut authority);
+    assert_eq!(retired.state(), AuthorityState::Retired);
+    assert_eq!(aliases_before, aliases_after);
+
+    let packet = CollectorCallFragmentPacket {
+        roots_built: roots.len() as u64,
+        roots_integrated: rewritten_roots.len() as u64,
+        built_words: built_words as u64,
+        integrated_words: integrated_words as u64,
+        integrated_references_swizzled: delivery.receiver_references_swizzled,
+        root_offsets_rewritten: rewritten_roots.len() as u64,
+        manifest_entries_transferred: delivery.manifest_entries_transferred,
+        cross_root_alias_relations: aliases_after,
+        construction,
+        authority,
+        delivery,
+        values_before,
+        values_after,
+        releases: release_summary(&probes),
+        peak_payload_bytes: ((built_words + integrated_words) * WORD_BYTES) as u64,
+        receiver_retained_payload_bytes: (integrated_words * WORD_BYTES) as u64,
+        manifest_metadata_bytes: (probes.len() * size_of::<ManifestMetadata>()) as u64,
+    };
+    assert!(packet.conserves());
+    packet
+}
+
+#[must_use]
 pub fn failed_builder_packet() -> FailurePacket {
     let graph = tiny_graph(VM_ONE);
     let plan = exact_plan(&graph);
@@ -2652,6 +2836,22 @@ mod tests {
         assert_eq!(packet.releases.duplicate_release_attempts, 0);
         assert_eq!(packet.authority.mutable_to_retired, 1);
         assert_eq!(packet.authority.stale_owner_rejections, 1);
+    }
+
+    #[test]
+    fn collector_call_fragment_integrates_nested_roots_through_one_authority() {
+        let packet = collector_call_fragment_packet();
+        assert!(packet.conserves());
+        assert_eq!(packet.built_words, 29);
+        assert_eq!(packet.integrated_words, 25);
+        assert_eq!(packet.integrated_references_swizzled, 11);
+        assert_eq!(packet.root_offsets_rewritten, 3);
+        assert_eq!(packet.cross_root_alias_relations, 7);
+        assert_eq!(packet.manifest_entries_transferred, 3);
+        assert_eq!(packet.releases.release_successes, 3);
+        assert_eq!(packet.peak_payload_bytes, 432);
+        assert_eq!(packet.receiver_retained_payload_bytes, 200);
+        assert_eq!(packet.manifest_metadata_bytes, 48);
     }
 
     #[test]

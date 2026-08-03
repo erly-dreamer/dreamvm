@@ -147,6 +147,16 @@ correctness matrix, and named state-machine authority.
 - [ ] Prove cross-context equality, ordering, hashing, formatting, identity,
   and routing authority without a universal hot-path object table.
 
+The maintained shadow evidence now includes repeated minor collection through
+promotion ages one to three, sparse through dense remembered edges, actual
+post-sweep allocation across clustered through scattered multi-page holes,
+nested multi-root call-fragment integration through the RA-2 authority, and
+compile-fail call-scoped borrow and freeze controls. These close bounded
+selection dependencies without selecting a production collector. Real
+allocator and locality cost, major collection, pause tails, process density,
+production fragment integration, and generated-code roots remain open. The
+last item belongs to RA-6 and is not duplicated in the RA-1 shadow kernel.
+
 Exit: word addressing, collector, public borrow, and access-context leaders are
 selected for integrated work. Final collector selection waits for fragment,
 process-heap, native-statepoint, density, and tail evidence.

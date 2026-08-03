@@ -10,6 +10,14 @@
 use core::mem::size_of;
 use std::collections::VecDeque;
 
+mod followon;
+
+pub use followon::{
+    CallFragmentFollowonPacket, CollectorFollowonPacket, CollectorWorkload, FreezeScope,
+    MovingFollowonPacket, NonmovingFollowonPacket, ProcessOne, ProcessTwo, ReentryCapability,
+    RootScope, ShadowRootOwner, StructuralRootBorrow, collector_followon_packet, suspend_owned,
+};
+
 const TAG_MASK: u64 = 0b111;
 const TAG_BOXED: u64 = 0b000;
 const TAG_CONS: u64 = 0b001;

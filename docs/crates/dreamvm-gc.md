@@ -92,9 +92,14 @@ The term crate's feature-gated
 compares one generational moving design with two root authorities against
 hybrid and fully safe nonmoving controls. It exercises a required remembered
 old-to-young edge, root rewriting, stable structural borrowing, page holes,
-literal generations, and fragment slack. That kernel is evidence for a future
-collector decision, not an alternate implementation of this crate. It changes
-neither production collection policy nor the `Rootset` contract.
+literal generations, and fragment slack. Its follow-on repeats minor
+collection through explicit promotion ages and remembered-edge densities, then
+performs actual allocation and hole reuse after multi-page sweep at several
+live densities. It also compile-fails invalid public root and freeze authority
+and reuses the RA-2 fragment lifecycle for a nested multi-root call result.
+That kernel is evidence for a future collector decision, not an alternate
+implementation of this crate. It changes neither production collection policy
+nor the `Rootset` contract.
 
 ## Collection and sizing
 

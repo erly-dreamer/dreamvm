@@ -333,6 +333,12 @@ contains its audited tagged-pointer kernel.
   [collector and public-root packet](../perf/experiments/term-collector-root-tournament.md)
   forces one generational moving or nonmoving collection over multiple roots,
   two literal generations, fragment slack, and safe structural borrowing. The
+  follow-on repeats minor collection through explicit promotion ages and
+  remembered-edge densities, performs real post-sweep first-fit allocation
+  across clustered, alternating, and scattered holes, reuses the fragment
+  authority for a nested multi-root call result, and compile-fails invalid
+  root and freeze capability use. Generated-code root access remains an RA-6
+  dependency rather than a term-layer experiment. The
   [fragment ownership packet](../perf/experiments/term-fragment-tournament.md)
   compares exact, chunked, and seal-time-swizzled construction with inline,
   attached, shared, adopted, directly constructed, cross-VM-copied, and

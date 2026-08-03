@@ -169,7 +169,7 @@ impl AddressWork {
             && self.pointer_resolutions
                 == self.pointer_unclassified_resolutions
                     + self.pointer_space_resolutions.iter().sum::<u64>()
-            && self.relative_resolutions == self.relative_space_resolutions.iter().sum()
+            && self.relative_resolutions == self.relative_space_resolutions.iter().sum::<u64>()
             && self.relative_resolutions == self.base_selections
             && self.word_loads == self.pointer_word_loads + self.relative_word_loads
             && self.bounds_validations == self.relative_resolutions + self.relative_word_loads
@@ -212,8 +212,8 @@ impl AddressBuildWork {
     #[must_use]
     pub fn conserves(&self) -> bool {
         self.heap_reference_words == self.pointer_reference_words + self.relative_reference_words
-            && self.pointer_reference_words == self.pointer_space_references.iter().sum()
-            && self.relative_reference_words == self.relative_space_references.iter().sum()
+            && self.pointer_reference_words == self.pointer_space_references.iter().sum::<u64>()
+            && self.relative_reference_words == self.relative_space_references.iter().sum::<u64>()
     }
 }
 

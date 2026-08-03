@@ -291,6 +291,20 @@ from every payload and peak total.
 
 ## Production prerequisites
 
+The collector follow-on reuses this module's protocol through a narrow
+crate-internal helper rather than publishing another fragment entry point. A
+consuming exact builder creates a 29-word nested call fragment, attaches it,
+and integrates three roots whose reachable union is 25 words. The integration
+rewrites eleven references and three roots, preserves seven cross-root aliases
+and exact provenance, transfers all three manifest entries, and releases them
+once when the receiver retires. The maintained results and public value-only
+summary live in the
+[collector packet](term-collector-root-tournament.md#nested-call-fragment-and-public-authority).
+
+The 200 B receiver-retained figure is observed after integration and before
+retirement. Retirement reduces the call-fragment payload to zero. Peak payload
+is 432 B while the 232 B source and 200 B receiver coexist.
+
 No production integration should begin until these boundaries exist together:
 
 - a selected execution-word and collector contract from the RA-1 tournaments;

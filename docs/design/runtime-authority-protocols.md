@@ -116,6 +116,17 @@ freeze, call-fragment allocation while process storage is frozen, and nonmoving
 structural borrowing. The public semantic contract is selected here. Its
 physical backing is not.
 
+The safe shadow follow-on makes the negative authority boundary executable.
+Structural borrows and freeze scopes cannot escape their call, conflict with
+mutation and collection authority, and cannot cross the modeled DREAM
+suspension boundary that requires owned `Send + 'static` state. Process-typed
+marker controls reject different classes at compile time and validate the
+exact owner id at runtime. Those markers are a bounded proof, not a proposal to
+mint one nominal Rust type per process. Production re-entry also validates VM
+identity, PID generation, directory generation, and owner epoch dynamically.
+This is a narrow runtime-boundary claim, not a claim that Rust forbids every
+`.await` while any borrow is live.
+
 ## Fragment and manifest lifecycle
 
 A fragment owns one flat, self-contained term graph plus a manifest of external
@@ -165,6 +176,12 @@ an explicit boundary copy creates destination ownership while preserving
 external provenance. Every live and dead binary, resource, and literal
 manifest entry has one final release owner. Production remains blocked on a
 real fragment header, mailbox attachment, collector policy, and lease APIs.
+
+The collector follow-on consumes that same shadow protocol for a nested
+multi-root call fragment. It does not define parallel builder, attachment,
+integration, ticket, or release states. Exact integration preserves cross-root
+aliases and provenance, transfers the reachable manifest entries, and releases
+them when the integrated receiver retires.
 
 ## PID directory and arrival lifecycle
 
