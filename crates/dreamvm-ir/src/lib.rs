@@ -42,6 +42,10 @@
 //!   sources and targets.
 //! - [`DreamModule::function_instruction_ranges`] provides canonical
 //!   executable slices in function-definition order.
+//! - [`FunctionFacts`] owns source-attributed CFG, access, effect, and
+//!   liveness inputs. [`CompilerExecutionIr`] projects those facts into the
+//!   preliminary backend-neutral node, action, and statepoint vocabulary used
+//!   for shared AOT/JIT planning.
 //! - [`lower`] is the `ModuleRepr` to `DreamModule` transformation.
 //! - [`RelocatableCodecError`] and the `encode_relocatable_module` /
 //!   `decode_relocatable_module` pair form a versioned artifact boundary for
@@ -61,12 +65,16 @@
 //! [`AtomLowerer`] trait, so the caller chooses the atom table.
 
 mod analysis;
+mod execution;
 mod lower;
 mod relocatable;
 mod semantic;
 mod type_facts;
 
 pub use analysis::{FunctionInstructionRange, InstructionFlow};
+pub use execution::{
+    CompilerExecutionIr, ExecutionAction, ExecutionInstruction, ExecutionStatepoint,
+};
 
 pub use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 pub use lower::lower;

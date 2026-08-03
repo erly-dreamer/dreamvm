@@ -13,8 +13,9 @@ use dreamvm_ir::{
     AnalysisError, AtomLowerer, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc, FReg,
     FactBound, FloatRegisterClobber, FrameState, FrameTransfer, HandlerKind, HeapEffect,
     Instruction, InstructionFlow, InstructionOffset, InstructionReachability, InstructionSubsite,
-    IrError, Label, Operand, OperandRole, Register, ResumeKind, SemanticEffectKind,
-    StatepointReason, TypeFactKind, UnresolvedOutcomeProof, XRegisterClobber, lower,
+    IrError, Label, MailboxEffect, Operand, OperandRole, RaiseEffect, Register, ResumeKind,
+    RuntimeCallKind, SemanticEffect, SemanticEffectKind, StatepointReason, TypeFactKind,
+    UnresolvedOutcomeProof, XRegisterClobber, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
@@ -2362,6 +2363,99 @@ fn receive_facts_distinguish_message_and_timeout_resume_edges() {
 }
 
 #[test]
+fn compiler_execution_ir_preserves_commit_actions_and_provenance() {
+    let module = lower_fixture("trace_events");
+    let function = named_function(&module, "send_msg", 2);
+    let facts = module
+        .analyze_function(function)
+        .expect("send_msg/2 analyzes");
+    let execution = facts.compiler_execution_ir();
+
+    assert_eq!(execution.source, facts.source);
+    assert_eq!(execution.instruction_range(), facts.instruction_range());
+    assert_eq!(execution.instructions().len(), facts.instructions().len());
+    assert_eq!(execution.unresolved_outcomes(), facts.unresolved_outcomes());
+
+    let send = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::Send)
+    });
+    let instruction = execution
+        .instruction(send)
+        .expect("send compiler node exists");
+    assert_eq!(instruction.source.function, facts.source);
+    assert_eq!(instruction.source.offset, send);
+    assert_eq!(
+        instruction.effects(),
+        &[
+            SemanticEffect {
+                subsite: InstructionSubsite::Instruction,
+                kind: SemanticEffectKind::RuntimeCall(RuntimeCallKind::Send),
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::Instruction,
+                kind: SemanticEffectKind::SendCommit,
+            },
+            SemanticEffect {
+                subsite: InstructionSubsite::Instruction,
+                kind: SemanticEffectKind::Raise(RaiseEffect::May),
+            },
+        ]
+    );
+    assert_eq!(instruction.statepoints().len(), 1);
+    let statepoint = instruction.statepoints()[0];
+    assert_eq!(statepoint.source, instruction.source);
+    assert_eq!(statepoint.subsite, InstructionSubsite::Instruction);
+    assert_eq!(statepoint.reason, StatepointReason::SendCommit);
+    assert_eq!(statepoint.live_x_prefix, None);
+    assert!(instruction.actions().iter().any(|action| matches!(
+        action.kind,
+        ControlFlowEdgeKind::Resume {
+            kind: ResumeKind::RuntimeCompletion
+        }
+    )));
+    assert!(
+        instruction
+            .actions()
+            .iter()
+            .any(|action| matches!(action.kind, ControlFlowEdgeKind::ExceptionEscape))
+    );
+    for action in instruction.actions() {
+        assert_eq!(action.source, instruction.source);
+        if let Some(target) = action.target {
+            assert_eq!(target.function, facts.source);
+        }
+    }
+
+    let receive_function = named_function(&module, "recv_one", 0);
+    let receive_facts = module
+        .analyze_function(receive_function)
+        .expect("recv_one/0 analyzes");
+    let receive_execution = receive_facts.compiler_execution_ir();
+    let remove_message = find_instruction(&module, &receive_facts, |instruction| {
+        matches!(instruction, Instruction::RemoveMessage)
+    });
+    let remove_message = receive_execution
+        .instruction(remove_message)
+        .expect("remove_message compiler node exists");
+    assert_eq!(
+        remove_message.effects(),
+        &[SemanticEffect {
+            subsite: InstructionSubsite::Instruction,
+            kind: SemanticEffectKind::Mailbox(MailboxEffect::Commit),
+        }]
+    );
+    assert_eq!(remove_message.statepoints().len(), 1);
+    assert_eq!(
+        remove_message.statepoints()[0].reason,
+        StatepointReason::MailboxCommit
+    );
+    assert_eq!(
+        remove_message.statepoints()[0].source,
+        remove_message.source
+    );
+}
+
+#[test]
 fn fused_fun_tail_call_leaves_residual_instructions_unreachable() {
     let module = lower_fixture("fun_call_test");
     let function = named_function(&module, "compose", 2);
@@ -2541,6 +2635,58 @@ fn bs_match_reports_exact_command_subsite_liveness() {
             InstructionSubsite::BsMatchCommand(2),
             InstructionSubsite::BsMatchCommand(3),
         ]
+    );
+}
+
+#[test]
+fn compiler_execution_ir_keeps_command_statepoints_logical() {
+    let module = lower_fixture("bin_match");
+    let function = named_function(&module, "parse_header", 1);
+    let facts = module
+        .analyze_function(function)
+        .expect("parse_header/1 analyzes");
+    let execution = facts.compiler_execution_ir();
+    let bit_match = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::BsMatch { .. })
+    });
+    let instruction = execution
+        .instruction(bit_match)
+        .expect("bs_match compiler node exists");
+
+    let observed: Vec<_> = instruction
+        .statepoints()
+        .iter()
+        .map(|statepoint| {
+            assert_eq!(statepoint.source, instruction.source);
+            assert_eq!(statepoint.reason, StatepointReason::GarbageCollection);
+            (statepoint.subsite, statepoint.live_x_prefix)
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (InstructionSubsite::BsMatchCommand(1), Some(1)),
+            (InstructionSubsite::BsMatchCommand(2), Some(2)),
+            (InstructionSubsite::BsMatchCommand(3), Some(3)),
+        ]
+    );
+    let effects: Vec<_> = instruction
+        .effects()
+        .iter()
+        .filter_map(|effect| {
+            matches!(
+                effect.kind,
+                SemanticEffectKind::Heap(HeapEffect::Ensure { .. })
+            )
+            .then_some(effect.subsite)
+        })
+        .collect();
+    assert_eq!(
+        effects,
+        observed
+            .iter()
+            .map(|(subsite, _)| *subsite)
+            .collect::<Vec<_>>()
     );
 }
 

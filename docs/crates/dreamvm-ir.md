@@ -163,6 +163,37 @@ instructions, standalone deallocations, and contradictory joins remain hard
 errors. A future call-return behavior fact or atomic execution IR can discharge
 this dependency without an MFA special case.
 
+## Compiler execution overlay
+
+`FunctionFacts::compiler_execution_ir` projects the semantic facts into an
+owned `CompilerExecutionIr` for shared AOT/JIT planning. The projection is a
+logical overlay rather than another opcode definition:
+
+- `ExecutionInstruction` points to the authoritative lowered instruction by
+  exact function-generation identity and module-global offset. It retains the
+  instruction's reachability, accesses, definitions, and ordered orthogonal
+  effects without copying its term-bearing operands.
+- `ExecutionAction` projects one reachable CFG outcome, its optional
+  function-local target, and its complete logical register and frame transfer.
+- `ExecutionStatepoint` projects one exact liveness input at an instruction or
+  `bs_match` command subsite. Its optional X-register prefix is an opcode input,
+  not a complete root set.
+
+The overlay keeps dead residual instructions and unresolved source proofs
+explicit. It does not classify effects into replay-safe groups or select term
+storage, root slots, stack maps, spills, synchronization masks, helper calling
+conventions, side-exit records, or a native ABI. Those decisions require the
+later running-state and backend work. The interpreter's `Instruction` match
+remains the semantic authority.
+
+Source identity is necessary but not sufficient for sharing a complete
+overlay. Call actions can retain a `BifRef`, whose index is valid only in the
+VM registry that bound the analyzed `DreamModule`. A compiler owns this
+transient value with that module binding. It must not place the value in a
+process-global or cross-VM cache keyed only by raw BEAM digest and entry label.
+A future cross-VM analysis cache must symbolize or explicitly rebind those
+registry-local fields.
+
 ## Module representation
 
 `DreamModule` owns one module generation. Its data includes:
@@ -399,7 +430,11 @@ representation, not an OTP oracle.
 Focused semantic-fact checks cover recursive calls and branch joins, exact
 frame opening, trimming, and closing in `bif_reduction_cost:reds/1`, try-handler
 restoration, receive message and timeout resumes, fused fun-tail dead residuals,
-and per-command `bs_match` liveness. Constructed malformed functions prove that
+and per-command `bs_match` liveness. Compiler-overlay checks preserve exact
+send and mailbox commit effects and actions in `trace_events`, plus every
+allocating command statepoint in `bin_match`. A constructed registry-binding
+check proves identical raw source identity cannot erase a VM-local `BifRef`.
+Constructed malformed functions prove that
 standalone frame mismatches and contradictory joins remain typed errors. The
 complete real-fixture corpus is analyzed as an executable-opcode census and
 pins the one explicit no-return tail-call proof dependency described above.

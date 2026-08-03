@@ -316,6 +316,22 @@ borrowing access or one consuming split for the assembly driver.
 baseline target, and code-generation policy owned by this backend while
 accepting assembly-owned runtime provenance.
 
+`dreamvm-ir::CompilerExecutionIr` is now the preliminary backend-neutral
+planning overlay intended for eventual sharing between the AOT and JIT paths.
+It retains exact source generation, logical effects, statepoint inputs, and CFG
+actions while referring back to the interpreter-authoritative instruction
+stream. It deliberately carries no Cranelift values, physical roots, stack
+maps, frame layout, helper ABI, or side-exit encoding. It is transient and
+owned with the exact VM-bound module because a call action may retain a
+registry-local `BifRef`; raw source identity alone is not a cross-VM cache key.
+
+This contract slice does not migrate either emitter. The current admission
+scanner and lowering remain the production authority described above. The
+temporary bridge is deleted only after both live and static planning consume
+the overlay with source-attributed parity coverage and no independent effect
+or statepoint inference. The interpreter remains an independent semantic
+oracle throughout that migration.
+
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command
 family has an exhaustive typed encoding too. Each canonical material data
