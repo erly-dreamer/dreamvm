@@ -1,0 +1,120 @@
+//! Print the load-tolerant RA-1 collector and public-root packet.
+
+use dreamvm_term::collector_tournament::{CollectorRootCandidate, collector_packet};
+
+fn main() {
+    for candidate in CollectorRootCandidate::ALL {
+        let packet = collector_packet(candidate);
+        let graph = packet.graph_work;
+        let roots = packet.root_work;
+        let moving = packet.generational_work;
+        let mark = packet.mark_sweep_work;
+        let borrow = packet.borrow_work;
+        let fragment = packet.freeze_fragment_work;
+        let stale = packet.stale_root_work;
+        let memory = packet.memory;
+        let root_checksums = packet.values_after.roots.map(|root| root.checksum);
+        let root_digests = packet.values_after.roots.map(|root| root.ordered_digest);
+        let root_smalls = packet.values_after.roots.map(|root| root.small_values);
+        println!(
+            "candidate={} process_objects={} process_words={} process_fields={} process_refs={} external_objects={} external_words={} external_fields={} external_refs={} literal_generations={} literal_words={} fragment_words={} external_mark_probes={} external_mark_hits={} roots_scanned={} roots_rewritten={} roots_preserved={} minor_collections={} barriers={} remembered_scans={} remembered_rewrites={} forwarding_probes={} forwarding_inserts={} forwarding_hits={} young_objects_copied={} young_words_copied={} promoted_words={} survivor_words={} graph_refs_rewritten={} graph_refs_preserved={} mark_collections={} pages_scanned={} mark_probes={} mark_inserts={} mark_hits={} mark_bits={} mark_bytes={} swept_objects={} reclaimed_words={} holes={} borrow_validations={} borrow_words={} borrow_releases={} borrow_survived={} borrow_stability_checks={} freezes={} thaws={} deferred_collections={} call_fragments={} call_fragment_allocated_words={} call_fragment_integrated_words={} call_fragment_roots={} call_fragments_retired={} direct_process_words={} stale_checks={} stale_accepted={} stale_rejected={} stale_generation={} stale_swept={} word_bytes={} root_slot_bytes={} borrowed_extent_bytes={} root_ticket_bytes={} borrow_authority_bytes={} freeze_token_bytes={} call_fragment_owner_bytes={} live_bytes={} retained_bytes={} process_live_bytes={} process_retained_bytes={} process_free_bytes={} old_page_live_bytes={} old_page_retained_bytes={} young_page_live_bytes={} initial_young_page_retained_bytes={} initial_young_page_free_bytes={} final_young_page_retained_bytes={} final_young_page_free_bytes={} literal_retained_bytes={} fragment_live_bytes={} fragment_retained_bytes={} fragment_slack_bytes={} peak_retained_bytes={} final_retained_bytes={} final_process_retained_bytes={} final_process_free_bytes={} final_holes={} mark_metadata_bytes={} forwarding_metadata_bytes={} transient_call_fragment_bytes={} root_checksums={:?} root_digests={:?} root_smalls={:?} values_equal={} aliases_before={} aliases_after={} conserves={}",
+            candidate.name(),
+            graph.process_objects_traced,
+            graph.process_words_live,
+            graph.process_fields_scanned,
+            graph.process_reference_fields_scanned,
+            graph.external_objects_traced,
+            graph.external_words_traced,
+            graph.external_fields_scanned,
+            graph.external_reference_fields_scanned,
+            graph.literal_generations_traced,
+            graph.literal_words_traced,
+            graph.fragment_words_traced,
+            graph.external_mark_probes,
+            graph.external_mark_hits,
+            roots.slots_scanned,
+            roots.slots_rewritten,
+            roots.slots_preserved,
+            moving.minor_collections,
+            moving.old_to_young_barrier_writes,
+            moving.remembered_entries_scanned,
+            moving.remembered_edges_rewritten,
+            moving.forwarding_probes,
+            moving.forwarding_inserts,
+            moving.forwarding_hits,
+            moving.young_objects_copied,
+            moving.young_words_copied,
+            moving.young_words_promoted,
+            moving.survivor_words,
+            moving.graph_reference_slots_rewritten,
+            moving.graph_reference_slots_preserved,
+            mark.collections,
+            mark.pages_scanned,
+            mark.mark_probes,
+            mark.mark_inserts,
+            mark.mark_hits,
+            mark.mark_bitmap_bits,
+            mark.mark_bitmap_bytes,
+            mark.objects_swept,
+            mark.words_reclaimed,
+            mark.coalesced_holes,
+            borrow.extent_validations,
+            borrow.words_validated,
+            borrow.released_before_collection,
+            borrow.survived_collection,
+            borrow.address_stability_checks,
+            fragment.freeze_scopes,
+            fragment.thaw_events,
+            fragment.collection_requests_deferred,
+            fragment.call_fragments_allocated,
+            fragment.call_fragment_words_allocated,
+            fragment.call_fragment_words_integrated,
+            fragment.call_fragment_roots_installed,
+            fragment.call_fragments_retired,
+            fragment.direct_process_words_allocated,
+            stale.checks,
+            stale.accepted,
+            stale.rejected,
+            stale.generation_rejections,
+            stale.swept_object_rejections,
+            memory.execution_word_bytes,
+            memory.root_slot_bytes,
+            memory.borrowed_extent_bytes,
+            memory.root_ticket_inline_bytes,
+            memory.structural_borrow_inline_bytes,
+            memory.freeze_token_inline_bytes,
+            memory.call_fragment_owner_inline_bytes,
+            memory.initial_live_payload_bytes,
+            memory.initial_retained_storage_bytes,
+            memory.initial_process_live_bytes,
+            memory.initial_process_retained_bytes,
+            memory.initial_process_free_bytes,
+            memory.old_page_live_bytes,
+            memory.old_page_retained_bytes,
+            memory.young_page_live_bytes,
+            memory.initial_young_page_retained_bytes,
+            memory.initial_young_page_free_bytes,
+            memory.final_young_page_retained_bytes,
+            memory.final_young_page_free_bytes,
+            memory.literal_retained_bytes,
+            memory.fragment_live_bytes,
+            memory.fragment_retained_bytes,
+            memory.fragment_slack_bytes,
+            memory.peak_retained_storage_bytes,
+            memory.final_retained_storage_bytes,
+            memory.final_process_retained_bytes,
+            memory.final_process_free_bytes,
+            memory.final_process_holes,
+            memory.mark_metadata_bytes,
+            memory.forwarding_metadata_bytes,
+            memory.transient_call_fragment_bytes,
+            root_checksums,
+            root_digests,
+            root_smalls,
+            packet.values_before == packet.values_after,
+            packet.sharing_before.alias_pairs,
+            packet.sharing_after.alias_pairs,
+            packet.conserves()
+        );
+    }
+}

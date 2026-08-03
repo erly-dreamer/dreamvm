@@ -85,6 +85,17 @@ rewriting contract.
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
 
+### Shadow collector evidence
+
+The term crate's feature-gated
+[collector and public-root tournament](../perf/experiments/term-collector-root-tournament.md)
+compares one generational moving design with two root authorities against
+hybrid and fully safe nonmoving controls. It exercises a required remembered
+old-to-young edge, root rewriting, stable structural borrowing, page holes,
+literal generations, and fragment slack. That kernel is evidence for a future
+collector decision, not an alternate implementation of this crate. It changes
+neither production collection policy nor the `Rootset` contract.
+
 ## Collection and sizing
 
 A minor collection promotes live young data to old space. It escalates to a

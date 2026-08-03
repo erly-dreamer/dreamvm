@@ -252,10 +252,12 @@ retained bytes, and reattachment copies no graph words.
   external edges, preserves exact literal and attachment authority, and keeps
   zero-copy fragment movement. This packet does not select a moving collector.
 
-The next term-side dependency is an integrated collector and public-root
-tournament. It must combine forced collection with multiple live roots,
-interior sharing, more than one literal generation, attached-fragment retained
-slack, and safe structural borrowing. Fragment placement still needs manifest
-release and escaped-subterm retention evidence. Generated-code projection
-through the same context remains separate required evidence before the address
-winner can be selected.
+The integrated
+[collector and public-root tournament](term-collector-root-tournament.md) now
+combines forced collection with multiple live roots, interior sharing, two
+literal generations, attached-fragment retained slack, and safe structural
+borrowing. It retains moving mutable slots, moving freeze plus call fragments,
+nonmoving hybrid storage, and a fully safe nonmoving relative control. Fragment
+manifest release, escaped-subterm retention, repeated promotion cycles, hole
+reuse, and generated-code projection remain required evidence before either an
+address representation or collector can be selected.

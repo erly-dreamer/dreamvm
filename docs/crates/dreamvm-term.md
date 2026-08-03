@@ -328,6 +328,11 @@ contains its audited tagged-pointer kernel.
   one identical process, literal, and attached-fragment graph through tagged
   pointers, owner-relative offsets, and a process-pointer hybrid, including
   relocation, exact literal retirement, and fragment detach and reattachment.
+  The follow-on
+  [collector and public-root packet](../perf/experiments/term-collector-root-tournament.md)
+  forces one generational moving or nonmoving collection over multiple roots,
+  two literal generations, fragment slack, and safe structural borrowing. Both
+  packets remain shadow-only and make no production representation selection.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

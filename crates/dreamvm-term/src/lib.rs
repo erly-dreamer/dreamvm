@@ -57,8 +57,9 @@
 //! - `test-observability` exposes caller-thread physical storage and ownership
 //!   counters for maintainer measurement packets. Normal builds contain no
 //!   observer storage or recording statements.
-//! - `term-address-tournament` exposes a private maintainer shadow kernel for
-//!   address-mode experiments. It does not change the production `Term`.
+//! - `term-address-tournament` exposes private maintainer shadow kernels for
+//!   address-mode and collector/root-authority experiments. It does not change
+//!   the production `Term` or collector.
 //!
 //! # BEAM term ordering
 //!
@@ -92,6 +93,9 @@ mod binary_data;
 mod binary_storage;
 pub mod bit_binary;
 mod cached_atom;
+#[cfg(feature = "term-address-tournament")]
+#[doc(hidden)]
+pub mod collector_tournament;
 // Default slab-backed cons allocator. `safe-cons-box` selects the per-cell
 // `Box` implementation instead.
 #[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
