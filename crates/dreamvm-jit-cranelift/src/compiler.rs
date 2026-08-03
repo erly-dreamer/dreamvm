@@ -49,10 +49,14 @@
 // existing unsafe-jit Send/Sync contract governs whole CompiledFunction moves.
 #![allow(clippy::arc_with_non_send_sync)]
 
+#[cfg(feature = "test-observability")]
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(feature = "unsafe-jit")]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "test-observability")]
+use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(feature = "test-observability")]
 use std::sync::Mutex;
@@ -121,6 +125,8 @@ use dreamvm_interp::{
     DispatchStep, NativeRecursionYieldState, call_function_shared,
     call_function_shared_with_bif_table, call_function_shared_with_epoch_and_bif_table,
 };
+#[cfg(feature = "test-observability")]
+use dreamvm_ir::CompilerExecutionIr;
 use dreamvm_ir::{
     BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole,
     Register, TypeFactKind,
@@ -136,7 +142,10 @@ use crate::code_observation::{CompileBypass, StaticBindingOutcome};
 #[cfg(feature = "test-observability")]
 use crate::code_observation::{
     CompileKind, CompileObservationScope, CompileOutcome, CompilerObservation, CompilerOwner,
-    record_emitted_definition,
+    CurrentNativeLoweringObservation, JitCurrentNativeDefinitionSnapshot,
+    JitCurrentNativeObservationError, JitCurrentNativeObservationPacket, JitNativeFrameField,
+    JitNativePublicationKind, PendingNativePublicationSite, build_current_native_packet,
+    capture_current_native_definition, record_emitted_definition,
 };
 use crate::context::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
@@ -293,6 +302,8 @@ pub struct NativeDiagnosticBatch {
     selected: NativeFunctionIdentity,
     comparison: NativeDiagnosticArtifactKey,
     records: Vec<NativeDiagnosticRecord>,
+    #[cfg(feature = "test-observability")]
+    current_native_definitions: Vec<JitCurrentNativeDefinitionSnapshot>,
 }
 
 impl NativeDiagnosticBatch {
@@ -303,6 +314,8 @@ impl NativeDiagnosticBatch {
             selected,
             comparison: NativeDiagnosticArtifactKey::new(comparison),
             records: Vec::new(),
+            #[cfg(feature = "test-observability")]
+            current_native_definitions: Vec::new(),
         }
     }
 
@@ -326,6 +339,33 @@ impl NativeDiagnosticBatch {
         self.records
     }
 
+    /// Join the selected current-native definitions to validated VM-neutral
+    /// execution facts.
+    ///
+    /// The returned definition counters describe static emitted work. Dynamic
+    /// native entry and outcome counts remain in
+    /// [`dreamvm_native_code::NativeBoundarySnapshot`] and use a separate
+    /// execution denominator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitCurrentNativeObservationError`] when `execution` does not
+    /// bind to `module`, names a different function, or this batch retained no
+    /// selected definition.
+    #[cfg(feature = "test-observability")]
+    pub fn current_native_observation_packet(
+        &self,
+        module: &DreamModule,
+        execution: &CompilerExecutionIr,
+    ) -> Result<JitCurrentNativeObservationPacket, JitCurrentNativeObservationError> {
+        build_current_native_packet(
+            module,
+            execution,
+            self.selected,
+            &self.current_native_definitions,
+        )
+    }
+
     fn wants(
         &self,
         source: dreamvm_ir::BeamSourceIdentity,
@@ -336,8 +376,15 @@ impl NativeDiagnosticBatch {
     }
 
     fn push(&mut self, capture: DiagnosticDefinitionCapture) -> Result<(), JitError> {
-        let record = capture.finish()?;
-        self.push_record(record)
+        #[cfg(feature = "test-observability")]
+        {
+            let (record, current_native) = capture.finish()?;
+            self.push_record(record)?;
+            self.current_native_definitions.push(current_native);
+            return Ok(());
+        }
+        #[cfg(not(feature = "test-observability"))]
+        self.push_record(capture.finish()?)
     }
 
     fn push_record(&mut self, record: NativeDiagnosticRecord) -> Result<(), JitError> {
@@ -530,6 +577,8 @@ struct DiagnosticDefinitionCapture {
     function_names: BTreeMap<u32, NativeFunctionIdentity>,
     lowering: DiagnosticLoweringCapture,
     pending_evidence: Option<PendingCompilerEvidence>,
+    #[cfg(feature = "test-observability")]
+    current_native: Option<JitCurrentNativeDefinitionSnapshot>,
     placement: Option<NativeCodePlacement>,
 }
 
@@ -539,6 +588,8 @@ struct PendingCompilerEvidence {
     vcode: Option<NativeDiagnosticText>,
     machine_code: NativeDiagnosticBytes,
     source_ranges: Vec<NativeMachineSourceRange>,
+    #[cfg_attr(not(feature = "test-observability"), allow(dead_code))]
+    machine_stack_slots: usize,
     frame_to_fp_offset: u32,
     alignment: u32,
     relocations: Vec<NativeDiagnosticRelocation>,
@@ -571,6 +622,8 @@ impl DiagnosticDefinitionCapture {
             function_names,
             lowering: DiagnosticLoweringCapture::new(source_ips),
             pending_evidence: None,
+            #[cfg(feature = "test-observability")]
+            current_native: None,
             placement: None,
         }
     }
@@ -609,11 +662,22 @@ impl DiagnosticDefinitionCapture {
             function_names,
             lowering: DiagnosticLoweringCapture::new(source_ips),
             pending_evidence: None,
+            #[cfg(feature = "test-observability")]
+            current_native: None,
             placement: None,
         })
     }
 
-    fn finish(self) -> Result<NativeDiagnosticRecord, JitError> {
+    fn finish(self) -> Result<FinishedDiagnosticCapture, JitError> {
+        #[cfg(feature = "test-observability")]
+        let current_native = self
+            .current_native
+            .ok_or_else(|| JitError::DiagnosticCapture {
+                message: format!(
+                    "definition {:?} has no current-native work observation",
+                    self.definition.shared()
+                ),
+            })?;
         let pending = self
             .pending_evidence
             .ok_or_else(|| JitError::DiagnosticCapture {
@@ -628,32 +692,39 @@ impl DiagnosticDefinitionCapture {
                 self.definition.shared()
             ),
         })?;
-        Ok(NativeDiagnosticRecord::Definition(
-            NativeDefinitionDiagnostic {
-                definition: self.definition,
-                producer: self.producer,
-                comparison_artifact: Some(self.comparison_artifact),
-                backend: NativeDiagnosticBackend::Cranelift,
-                recipe: self.recipe,
-                symbol: self.symbol,
-                catalog_entry: self.catalog_entry,
-                sources: self.lowering.sources,
-                decisions: self.lowering.decisions,
-                evidence: Box::new(NativeCompilerEvidence {
-                    raw_clif: pending.raw_clif,
-                    canonical_clif: pending.canonical_clif,
-                    vcode: pending.vcode,
-                    machine_code: pending.machine_code,
-                    placement,
-                    source_ranges: pending.source_ranges,
-                    frame_to_fp_offset: pending.frame_to_fp_offset,
-                    alignment: pending.alignment,
-                    relocations: pending.relocations,
-                }),
-            },
-        ))
+        let record = NativeDiagnosticRecord::Definition(NativeDefinitionDiagnostic {
+            definition: self.definition,
+            producer: self.producer,
+            comparison_artifact: Some(self.comparison_artifact),
+            backend: NativeDiagnosticBackend::Cranelift,
+            recipe: self.recipe,
+            symbol: self.symbol,
+            catalog_entry: self.catalog_entry,
+            sources: self.lowering.sources,
+            decisions: self.lowering.decisions,
+            evidence: Box::new(NativeCompilerEvidence {
+                raw_clif: pending.raw_clif,
+                canonical_clif: pending.canonical_clif,
+                vcode: pending.vcode,
+                machine_code: pending.machine_code,
+                placement,
+                source_ranges: pending.source_ranges,
+                frame_to_fp_offset: pending.frame_to_fp_offset,
+                alignment: pending.alignment,
+                relocations: pending.relocations,
+            }),
+        });
+        #[cfg(feature = "test-observability")]
+        return Ok((record, current_native));
+        #[cfg(not(feature = "test-observability"))]
+        Ok(record)
     }
 }
+
+#[cfg(feature = "test-observability")]
+type FinishedDiagnosticCapture = (NativeDiagnosticRecord, JitCurrentNativeDefinitionSnapshot);
+#[cfg(not(feature = "test-observability"))]
+type FinishedDiagnosticCapture = NativeDiagnosticRecord;
 
 fn diagnostic_navigation(module: &DreamModule, func_ir: &FunctionIr) -> Vec<NativeDiagnosticMfa> {
     vec![NativeDiagnosticMfa::new(
@@ -671,6 +742,8 @@ struct DiagnosticLoweringCapture {
     decisions: Vec<NativeSemanticDecision>,
     fact_ids: HashMap<(usize, OperandRole), NativeTypeFactId>,
     next_fact: usize,
+    #[cfg(feature = "test-observability")]
+    current_native: Rc<RefCell<CurrentNativeLoweringObservation>>,
 }
 
 fn live_jit_isa() -> Result<OwnedTargetIsa, cranelift_module::ModuleError> {
@@ -766,6 +839,8 @@ impl DiagnosticLoweringCapture {
             decisions: Vec::new(),
             fact_ids: HashMap::new(),
             next_fact: 0,
+            #[cfg(feature = "test-observability")]
+            current_native: Rc::new(RefCell::new(CurrentNativeLoweringObservation::default())),
         }
     }
 
@@ -6402,6 +6477,7 @@ fn process_label_resume(
 #[allow(clippy::too_many_arguments)]
 fn emit_native_recursion_yield_return(
     builder: &mut FunctionBuilder<'_>,
+    _helper_abi: &HelperCallAbi,
     frame_ptr: cranelift_codegen::ir::Value,
     target_label: i64,
     cont_id: i64,
@@ -6412,6 +6488,23 @@ fn emit_native_recursion_yield_return(
     fcalls: cranelift_codegen::ir::Value,
     cont_len: cranelift_codegen::ir::Value,
 ) {
+    #[cfg(feature = "test-observability")]
+    _helper_abi.record_publication(
+        builder,
+        JitNativePublicationKind::NativeRecursionYield,
+        Some(1),
+        u32::try_from(y_len).ok(),
+        vec![
+            JitNativeFrameField::Fcalls,
+            JitNativeFrameField::ContinuationLen,
+            JitNativeFrameField::NativeResumeLabel,
+            JitNativeFrameField::NativeResumeContinuation,
+            JitNativeFrameField::NativeResumeX0,
+            JitNativeFrameField::NativeResumeY0,
+            JitNativeFrameField::NativeResumeYLen,
+            JitNativeFrameField::NativeResumeIp,
+        ],
+    );
     emit_store_fcalls(builder, frame_ptr, fcalls);
     emit_store_typed_cont_len(builder, frame_ptr, cont_len);
     let label = builder.ins().iconst(I64, target_label);
@@ -6894,6 +6987,14 @@ fn emit_materialize_typed_current_frame(
     y0: Option<cranelift_codegen::ir::Value>,
     y_len: i64,
 ) {
+    #[cfg(feature = "test-observability")]
+    helper_abi.record_publication(
+        builder,
+        JitNativePublicationKind::UnwindMaterialization,
+        Some(1),
+        u32::try_from(y_len).ok(),
+        vec![JitNativeFrameField::YLen],
+    );
     emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, x0, 0);
     if let Some(y0) = y0 {
         emit_materialize_typed_y_frame(builder, helper_abi, frame_ptr, ctx_ptr, zero, y0, y_len);
@@ -7022,6 +7123,10 @@ fn lower_body(
     }
     let helper_abi = HelperCallAbi {
         signature: builder.import_signature(helper_sig(jit_module)),
+        #[cfg(feature = "test-observability")]
+        current_native: diagnostics
+            .as_ref()
+            .map(|capture| Rc::clone(&capture.current_native)),
     };
 
     // Pre-allocate the entry block. Label-target blocks are created per inline
@@ -7757,14 +7862,32 @@ fn define_shared_clif(
     );
     if let Some(capture) = diagnostics {
         let function = raw_function.expect("observed definition retains pre-define CLIF");
-        capture.pending_evidence = Some(capture_compiler_evidence(
+        let pending = capture_compiler_evidence(
             &function,
             context,
             capture.definition.shared().function(),
             &capture.function_names,
             capture.lowering.sources.len(),
             alignment.expect("observed definition retains ISA alignment"),
-        )?);
+        )?;
+        #[cfg(feature = "test-observability")]
+        {
+            capture.current_native = Some(
+                capture_current_native_definition(
+                    &function,
+                    capture.definition.shared().function(),
+                    capture.definition.product(),
+                    &capture.lowering.sources,
+                    &capture.lowering.decisions,
+                    &capture.lowering.current_native.borrow(),
+                    pending.machine_code.value().len(),
+                    pending.machine_stack_slots,
+                    pending.frame_to_fp_offset,
+                )
+                .map_err(|message| JitError::DiagnosticCapture { message })?,
+            );
+        }
+        capture.pending_evidence = Some(pending);
     }
     module_backend.clear_context(context);
     Ok(())
@@ -7788,16 +7911,17 @@ fn capture_compiler_evidence(
         .ok_or_else(|| JitError::DiagnosticCapture {
             message: "Cranelift returned no compiled code after define_function".to_owned(),
         })?;
-    let frame_to_fp_offset = if let Some(frame) = compiled.buffer.frame_layout() {
-        if !frame.stackslots.is_empty() {
-            return Err(JitError::DiagnosticCapture {
-                message: "schema 1 cannot represent machine stack slots".to_owned(),
-            });
-        }
-        frame.frame_to_fp_offset
-    } else {
-        0
-    };
+    let (machine_stack_slots, frame_to_fp_offset) =
+        if let Some(frame) = compiled.buffer.frame_layout() {
+            if !frame.stackslots.is_empty() {
+                return Err(JitError::DiagnosticCapture {
+                    message: "schema 1 cannot represent machine stack slots".to_owned(),
+                });
+            }
+            (frame.stackslots.iter().count(), frame.frame_to_fp_offset)
+        } else {
+            (0, 0)
+        };
 
     let mut canonical = function.clone();
     canonical.name = UserFuncName::User(UserExternalName::new(
@@ -7880,6 +8004,7 @@ fn capture_compiler_evidence(
         vcode: compiled.vcode.clone().map(NativeDiagnosticText::new),
         machine_code: NativeDiagnosticBytes::new(compiled.code_buffer().to_vec()),
         source_ranges,
+        machine_stack_slots,
         frame_to_fp_offset,
         alignment,
         relocations,
@@ -8569,6 +8694,8 @@ fn lower_list_filter_rem_ne_zero(
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
     let helper_abi = HelperCallAbi {
         signature: builder.import_signature(helper_sig(jit_module)),
+        #[cfg(feature = "test-observability")]
+        current_native: None,
     };
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
@@ -13912,6 +14039,7 @@ fn emit_instrs(
         builder.seal_block(do_native);
         emit_native_recursion_yield_return(
             builder,
+            helper_abi,
             frame_ptr,
             pending.target_label,
             pending.cont_id,
@@ -13965,6 +14093,14 @@ fn emit_instrs(
                     builder.ins().return_(&[status]);
                     continue;
                 }
+                #[cfg(feature = "test-observability")]
+                helper_abi.record_publication(
+                    builder,
+                    JitNativePublicationKind::UnwindMaterialization,
+                    u32::try_from(arity).ok(),
+                    Some(0),
+                    Vec::new(),
+                );
                 for (idx, raw) in params.into_iter().take(arity).enumerate() {
                     emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, raw, idx);
                 }
@@ -15214,6 +15350,37 @@ fn process_region_admit(
 /// One imported helper-call signature shared by every call in an emitted body.
 struct HelperCallAbi {
     signature: SigRef,
+    #[cfg(feature = "test-observability")]
+    current_native: Option<Rc<RefCell<CurrentNativeLoweringObservation>>>,
+}
+
+#[cfg(feature = "test-observability")]
+impl HelperCallAbi {
+    fn current_source(builder: &FunctionBuilder<'_>) -> Option<NativeSourceId> {
+        NativeSourceId::from_cranelift_bits(builder.srcloc().bits())
+    }
+
+    fn record_publication(
+        &self,
+        builder: &FunctionBuilder<'_>,
+        kind: JitNativePublicationKind,
+        x_words: Option<u32>,
+        y_words: Option<u32>,
+        frame_fields: Vec<JitNativeFrameField>,
+    ) {
+        let Some(observation) = self.current_native.as_ref() else {
+            return;
+        };
+        observation
+            .borrow_mut()
+            .record_publication(PendingNativePublicationSite {
+                source: Self::current_source(builder),
+                kind,
+                x_words,
+                y_words,
+                frame_fields,
+            });
+    }
 }
 
 /// Call a stable runtime-helper ordinal and return its i64 result.
@@ -15228,6 +15395,70 @@ fn emit_helper_call(
     helper: NativeHelper,
     args: [Value; 5],
 ) -> Value {
+    #[cfg(feature = "test-observability")]
+    if let Some(observation) = abi.current_native.as_ref() {
+        let source = HelperCallAbi::current_source(builder);
+        observation.borrow_mut().record_helper(source, helper);
+        let packed_low =
+            |value| clif_iconst(builder.func, value).map(|packed| (packed & 0xffff_ffff) as u32);
+        let publication = match helper {
+            NativeHelper::SpillFrame => Some(PendingNativePublicationSite {
+                source,
+                kind: JitNativePublicationKind::UnwindMaterialization,
+                x_words: Some(0),
+                y_words: clif_iconst(builder.func, args[3])
+                    .and_then(|words| u32::try_from(words).ok()),
+                frame_fields: vec![
+                    JitNativeFrameField::YLen,
+                    JitNativeFrameField::StackWords,
+                    JitNativeFrameField::UnwindBuffer,
+                ],
+            }),
+            NativeHelper::TypedCurrentSpill => Some(PendingNativePublicationSite {
+                source,
+                kind: JitNativePublicationKind::UnwindMaterialization,
+                x_words: Some(1),
+                y_words: packed_low(args[4]),
+                frame_fields: vec![
+                    JitNativeFrameField::YLen,
+                    JitNativeFrameField::StackWords,
+                    JitNativeFrameField::UnwindBuffer,
+                ],
+            }),
+            NativeHelper::RawTailUnwind => Some(PendingNativePublicationSite {
+                source,
+                kind: JitNativePublicationKind::UnwindMaterialization,
+                x_words: packed_low(args[4]),
+                y_words: Some(0),
+                frame_fields: vec![
+                    JitNativeFrameField::YLen,
+                    JitNativeFrameField::StackWords,
+                    JitNativeFrameField::UnwindBuffer,
+                ],
+            }),
+            NativeHelper::ProcessExitContinue | NativeHelper::ProcessExitWait => {
+                Some(PendingNativePublicationSite {
+                    source,
+                    kind: JitNativePublicationKind::ProcessExit,
+                    x_words: Some(0),
+                    y_words: packed_low(args[2]),
+                    frame_fields: vec![
+                        JitNativeFrameField::ProcessResumeIp,
+                        JitNativeFrameField::ProcessStepTag,
+                        JitNativeFrameField::ProcessTimeoutIp,
+                        JitNativeFrameField::ProcessTimeoutMs,
+                        JitNativeFrameField::YLen,
+                        JitNativeFrameField::StackWords,
+                        JitNativeFrameField::UnwindBuffer,
+                    ],
+                })
+            }
+            _ => None,
+        };
+        if let Some(publication) = publication {
+            observation.borrow_mut().record_publication(publication);
+        }
+    }
     let runtime = builder.ins().load(
         I64,
         MemFlagsData::trusted().with_readonly(),
@@ -15254,6 +15485,24 @@ fn emit_helper_call(
     );
     let call = builder.ins().call_indirect(abi.signature, address, &args);
     builder.inst_results(call)[0]
+}
+
+#[cfg(feature = "test-observability")]
+fn clif_iconst(function: &Function, value: Value) -> Option<u64> {
+    match function.dfg.value_def(value) {
+        cranelift_codegen::ir::ValueDef::Result(inst, _) => match function.dfg.insts[inst] {
+            cranelift_codegen::ir::InstructionData::UnaryImm {
+                opcode: cranelift_codegen::ir::Opcode::Iconst,
+                imm,
+            } => Some(imm.bits() as u64),
+            _ => None,
+        },
+        cranelift_codegen::ir::ValueDef::Union(left, right) => {
+            let left = clif_iconst(function, left)?;
+            (clif_iconst(function, right)? == left).then_some(left)
+        }
+        cranelift_codegen::ir::ValueDef::Param(_, _) => None,
+    }
 }
 
 /// Emit the cross-module `CallExt` hot-swap epoch guard (P1), leaving the builder
@@ -16240,6 +16489,14 @@ fn store_lattice_values(
         .collect();
     values.sort_unstable_by_key(|(index, _)| *index);
     for (i, v) in values {
+        #[cfg(feature = "test-observability")]
+        helper_abi.record_publication(
+            builder,
+            JitNativePublicationKind::LatticeXHomeSynchronization,
+            Some(1),
+            Some(0),
+            Vec::new(),
+        );
         emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, v, i);
     }
 }
@@ -16257,6 +16514,14 @@ fn flush_lattice_x(
     let Some(&v) = lattice.vals.get(&x) else {
         return;
     };
+    #[cfg(feature = "test-observability")]
+    helper_abi.record_publication(
+        builder,
+        JitNativePublicationKind::LatticeXHomeSynchronization,
+        Some(1),
+        Some(0),
+        Vec::new(),
+    );
     emit_store_int(builder, helper_abi, frame_ptr, ctx_ptr, zero, v, x);
 }
 
@@ -19712,9 +19977,9 @@ pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
 
 /// Number of Y-register slots in a JIT scratch Y-stack. `shim_allocate` deopts
 /// rather than growing past this, so it is both the slab length and `y_cap`.
-#[cfg(feature = "unsafe-jit")]
-const JIT_Y_STACK_SLOTS: usize = 256;
-const JIT_CONT_STACK_SLOTS: usize = (JIT_RECURSION_BURST as usize) * 2;
+#[cfg(any(feature = "unsafe-jit", feature = "test-observability"))]
+pub(crate) const JIT_Y_STACK_SLOTS: usize = 256;
+pub(crate) const JIT_CONT_STACK_SLOTS: usize = (JIT_RECURSION_BURST as usize) * 2;
 
 /// A recycled per-entry scratch buffer for [`execute_jit`]: the region-local
 /// Y-stack (`JIT_Y_STACK_SLOTS` slots, all nil at rest) plus the reserved
@@ -20440,6 +20705,8 @@ mod tests {
         let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
         let helper_abi = HelperCallAbi {
             signature: builder.import_signature(helper_sig(&compiler.jit_module)),
+            #[cfg(feature = "test-observability")]
+            current_native: None,
         };
         let block = builder.create_block();
         builder.append_block_params_for_function_params(block);

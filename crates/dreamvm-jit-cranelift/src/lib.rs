@@ -122,7 +122,12 @@ pub use artifact_material::{
 #[cfg(feature = "test-observability")]
 pub use code_observation::{
     JitCodeObservation, JitCodeObservationError, JitCodeObservationSnapshot,
-    JitCompileSourceIdentity, JitCompileSourceSnapshot,
+    JitCompileSourceIdentity, JitCompileSourceSnapshot, JitCurrentNativeDefinitionSnapshot,
+    JitCurrentNativeLayouts, JitCurrentNativeObservationError, JitCurrentNativeObservationPacket,
+    JitCurrentNativeUnavailable, JitNativeFrameField, JitNativeFrameFieldStores,
+    JitNativeGuardSite, JitNativeHelperCallsite, JitNativePublicationKind,
+    JitNativePublicationSite, JitNativeReturnSite, JitNativeReturnStatus,
+    JitNativeSemanticExitSite,
 };
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,

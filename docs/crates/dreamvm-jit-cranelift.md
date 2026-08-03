@@ -565,6 +565,69 @@ The current architecture cannot truthfully expose several requested families:
 - Per-job CPU time has no portable exact current owner. Use hardware counters
   around a fixed work packet rather than substituting scheduler wall time.
 
+Under `test-observability`, the same selected diagnostic compile also retains a
+`JitCurrentNativeObservationPacket`. The caller supplies the
+`CompilerExecutionIr` for that real function. Packet construction first binds
+those VM-neutral facts back to the supplied `DreamModule`, rejects a function
+mismatch, and then keeps the semantic and emitted denominators distinct:
+
+- the execution side retains canonical and reachable instruction counts plus
+  every `ExecutionStatepoint`, including its instruction source, subsite,
+  reason, and authoritative root contract;
+- the definition side counts pre-optimization CLIF blocks and instructions,
+  retains the exact live-JIT or static-artifact product, and counts source
+  attribution, source-resolved emitted or elided semantic guards and exits,
+  typed helper callsites, native and indirect calls, memory operations,
+  reduction-attributed instructions, returns, traps, and direct stores to
+  tracked frame fields;
+- publication sites name lattice X-home synchronization, unwind
+  materialization, typed-recursion yield, or process exit, with exact X and Y
+  word counts when lowering supplied constants and the concrete state fields
+  written by that site; and
+- completed machine-buffer bytes and portable frame, context, target, helper,
+  register-home word, return-word, and status layouts retain exact size and
+  alignment evidence. The packet also reports the fixed X-home words and bytes
+  current code generation requires outside the frame, plus the requested Y and
+  continuation payload of one recycled native-entry scratch owner.
+
+This is an observation of the current home-based native mechanism, not the
+RA-6 target statepoint design. It does not introduce `StatepointDescriptor`,
+`ExecutionState`, `NativeExitRecord`, a storage policy, or a runtime action.
+The ordinary compiler path constructs no packet state. The capture is complete
+only at the stopped diagnostic boundary.
+
+Static callsites are not dynamic executions. Actual native entry, completion,
+deoptimization, and resume counts remain in the separately selected
+`NativeBoundarySnapshot`; the current generic helper ABI has no exact dynamic
+helper-invocation observer. The packet lists that gap explicitly alongside
+post-allocation register assignments, physical spill bytes, stack-map bytes,
+Cranelift arena bytes, and allocator overhead. A zero CLIF or machine stack-slot
+inventory means the diagnostic schema observed no explicit Cranelift IR or
+machine-frame stack slots. It does not claim that backend register allocation
+introduced zero physical spills.
+
+The current X-home requirement is not per-call scratch. A process is lazily
+widened to 1,024 `Term` homes before its first native run and retains that bank.
+The packet exposes its exact byte extent so RA-6 register candidates cannot
+hide process-density cost inside the otherwise small `JitFrame` layout.
+The Y and continuation payloads belong to the thread-local `JitScratch`
+free-list instead: one live or recycled owner requests 256 `Term` homes and
+8,192 continuation words. Nested deopt re-entry may retain more than one
+owner. Requested payload bytes are exact; allocator rounding and spare-capacity
+overhead remain unavailable.
+
+The real `jit_bitmatch:sum32/2` test conserves semantic statepoints, emitted
+instructions, helper callsites, returns, machine bytes, and compiler/code-binding
+lifetime in one capture. `lattice_loop:run/2` separately proves that the packet
+counts the two emitted one-word X-home synchronization sites rather than
+mistaking the four static `StoreInt` helper callsites for dynamic invocations.
+The `subsys_counters:add_loop/2` runtime probe compiles a static packet for the
+same raw-BEAM entry and joins it to one actual native entry and completion. Its
+one emitted `CountersAddCallExt` site remains distinct from focused warmup
+callsite counts and the unavailable generic native-helper execution count.
+The retained fixture values and interpretation live in
+[current-native statepoint observation](../perf/experiments/current-native-statepoint-observation.md).
+
 These compiler APIs return validated owned records. They do not choose output
 paths or write sidecars. A maintainer capture command remains responsible for
 constructing the comparison key from the exact raw module and runtime identity,
@@ -853,6 +916,9 @@ The crate exposes these groups of maintainer-facing API:
   address inventory;
 - `JitCodeObservation` and its stopped-boundary aggregate and exact-source rows
   under `test-observability` for current compilation and ownership work;
+- `JitCurrentNativeObservationPacket` and its source-attributed definition,
+  publication, return, layout, and explicit-unavailability vocabulary under
+  `test-observability` for the current native control; and
 - `CraneliftLeafJit`, `leaf_jit_factory`, and `execute_jit` under `unsafe-jit`
   for runtime wiring and explicit native execution.
 

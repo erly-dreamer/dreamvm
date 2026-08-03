@@ -324,6 +324,12 @@ defines the matched static and live inspection method. The first
 uses it to reject a local compiler specialization and route the remaining cost
 to match-context and term ownership. AOT remains internal and unavailable as a
 supported user workflow.
+The
+[current-native statepoint observation](experiments/current-native-statepoint-observation.md)
+joins VM-neutral semantic statepoints to exact current-emitter work while
+keeping static CLIF callsites, dynamic native entries, and code-lifetime
+ownership in separate denominators. It is the retained current control for the
+RA-6 execution tournaments, not a target frame or statepoint design.
 The [generated AOT multi-VM measurement](aot-multivm-measurement.md) separates
 an exact minimal-runtime tier ladder from observational OTP startup counters.
 It compares cloned and freshly constructed runtime bundles while each VM owns
@@ -388,6 +394,9 @@ The durable implementation queue belongs in
 - [experiments/aot-jit-codegen-comparison.md](experiments/aot-jit-codegen-comparison.md):
   provenance, workflow, first result, and stop conditions for matched offline
   AOT and live-JIT code generation.
+- [experiments/current-native-statepoint-observation.md](experiments/current-native-statepoint-observation.md):
+  semantic statepoints, current emitted work, register publication, dynamic
+  boundary separation, and explicit backend gaps.
 - [experiments/rustler-performance-isolation.md](experiments/rustler-performance-isolation.md):
   source-locked cost and scheduler-ownership audit for the Rustler adapter.
 - [experiments/owner-granted-balancing-tournament.md](experiments/owner-granted-balancing-tournament.md):

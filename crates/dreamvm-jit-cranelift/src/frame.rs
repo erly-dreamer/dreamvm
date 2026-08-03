@@ -22,10 +22,11 @@
 //!
 //! ## Register file model
 //!
-//! BEAM uses up to 1024 X-registers and a variable-depth Y-stack. The JIT
-//! allocates a fixed X-register slab (1024 slots) on the caller's stack and a
-//! growable Y-stack on the Rust heap. Pointers to both slabs are stored in the
-//! frame so shim functions can access them without additional ABI arguments.
+//! BEAM uses up to 1024 X-registers and a variable-depth Y-stack. Before native
+//! entry, the scheduler hook widens the process-owned X bank to the fixed 1024
+//! slots required by current code generation. A reusable thread-local scratch
+//! owner supplies the Y stack. Pointers to both homes are stored in the frame
+//! so shim functions can access them without additional ABI arguments.
 
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, NATIVE_ABI_VERSION};
 use dreamvm_term::Term;
@@ -55,8 +56,9 @@ pub struct JitFrame {
     pub process_ctx: *mut std::ffi::c_void,
     /// Pointer to the X-register slab (`[Term; X_REG_COUNT]`).
     ///
-    /// The slab is allocated on the outer `run_jit` stack frame. Lifetime:
-    /// valid for the duration of the JIT execution.
+    /// The caller supplies its process-owned register bank and keeps it valid
+    /// for the duration of JIT execution. The widened bank remains with the
+    /// process after the native call.
     pub x_regs: *mut Term,
     /// Pointer to the Y-stack backing storage.
     ///
@@ -204,5 +206,5 @@ pub const JITFRAME_PROCESS_STEP_WAIT: u32 = 1;
 pub const JITFRAME_PROCESS_STEP_WAIT_TIMEOUT: u32 = 2;
 
 /// Number of X-register slots in the JIT register file.
-#[cfg(feature = "unsafe-jit")]
+#[cfg(any(feature = "unsafe-jit", feature = "test-observability"))]
 pub const X_REG_COUNT: usize = 1024;

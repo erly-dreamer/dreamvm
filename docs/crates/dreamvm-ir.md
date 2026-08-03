@@ -223,6 +223,14 @@ planning prerequisite, not the runtime `CodeBinding` that will eventually own
 executable text leases, literal ownership, imports, dispatch cells, and code
 epochs.
 
+The feature-gated current Cranelift observation packet consumes this binding
+seam directly. It retains each `ExecutionStatepoint` unchanged, including
+reason, instruction subsite, and root contract, beside source-attributed
+current-emitter evidence. The join does not turn semantic liveness into a
+physical spill, stack map, frame field, or target statepoint descriptor. Those
+backend quantities remain separate or explicitly unavailable until RA-6
+selects and proves a storage strategy.
+
 The VM-neutral overlay source key may key reusable semantic analysis. It must
 never key executable material or recover a VM-local binding. Any executable
 cache must include the explicit runtime code-generation and lifetime authority

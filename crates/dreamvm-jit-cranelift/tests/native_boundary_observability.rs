@@ -2,16 +2,23 @@
 
 #![cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, lower};
+use dreamvm_jit_cranelift::{
+    JitCompiler, JitCurrentNativeUnavailable, JitNativeFrameField, JitNativePublicationKind,
+    JitNativeReturnStatus, NativeDiagnosticBatch, static_artifact_key,
+};
 use dreamvm_loader::parse_beam;
 use dreamvm_native_code::{
-    NativeBoundaryProbe, NativeBoundarySelector, NativeBoundarySnapshot, NativeFunctionIdentity,
-    NativeFunctionRole, NativeSourceLocation, SharedNativeDefinitionIdentity,
+    Fingerprint, NativeBoundaryProbe, NativeBoundarySelector, NativeBoundarySnapshot,
+    NativeDiagnosticProduct, NativeExitKind, NativeFunctionIdentity, NativeFunctionRole,
+    NativeGuardDisposition, NativeGuardKind, NativeHelper, NativeSourceLocation, RuntimeIdentity,
+    SharedNativeDefinitionIdentity,
 };
 use dreamvm_term::{AtomIndex, Term};
 
@@ -29,6 +36,22 @@ fn load_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
     let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
         .expect("parse subsys_counters.beam");
     lower(&repr, &TableLowerer(atoms), bifs).expect("lower subsys_counters.beam")
+}
+
+fn observation_key(module: &DreamModule) -> dreamvm_native_code::PersistentArtifactKey {
+    static_artifact_key(
+        module.metadata.source_identity,
+        RuntimeIdentity {
+            otp_release: "28".to_owned(),
+            runtime_profile: "current-native-runtime-join".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: Fingerprint::new([0xa1; 32]),
+            bif_abi: Fingerprint::new([0xa2; 32]),
+        },
+    )
+    .expect("real fixture admits a persistent comparison key")
 }
 
 fn selected_site(module: &DreamModule) -> (AtomIndex, SharedNativeDefinitionIdentity, u64) {
@@ -140,6 +163,106 @@ fn exact_counters_site_distinguishes_direct_native_completion_from_warmup() {
     let bifs = Arc::new(BifTable::new());
     let module = Arc::new(load_fixture(&atoms, &bifs));
     let (function, definition, callsite) = selected_site(&module);
+    let function_ir = module
+        .functions
+        .iter()
+        .find(|candidate| candidate.name == function && candidate.arity == 2)
+        .expect("selected add_loop/2 function remains present");
+    let execution = module
+        .analyze_function(function_ir)
+        .expect("semantic facts for subsys_counters:add_loop/2")
+        .compiler_execution_ir();
+    let mut diagnostics =
+        NativeDiagnosticBatch::new(definition.function(), &observation_key(&module));
+    let static_packet = {
+        let mut compiler = JitCompiler::new(Arc::clone(&bifs)).expect("diagnostic JIT compiler");
+        let _compiled = compiler
+            .compile_function_with_diagnostics(&module, function.clone(), 2, &mut diagnostics)
+            .expect("observed subsys_counters:add_loop/2 compilation");
+        diagnostics
+            .current_native_observation_packet(&module, &execution)
+            .expect("validated static packet for runtime-selected definition")
+    };
+    assert_eq!(static_packet.identity.source(), definition.source());
+    let [static_definition] = static_packet.definitions.as_slice() else {
+        panic!("selected runtime definition must have one static packet entry");
+    };
+    assert_eq!(static_definition.definition, definition.function());
+    assert_eq!(static_definition.product, NativeDiagnosticProduct::LiveJit);
+    assert_eq!(static_packet.semantic_statepoints.len(), 4);
+    assert_eq!(static_definition.helper_calls.len(), 12);
+    assert_eq!(
+        static_definition
+            .helper_calls
+            .iter()
+            .filter(|helper| {
+                helper.helper == NativeHelper::CountersAddCallExt
+                    && helper.source
+                        == Some(NativeSourceLocation::BeamInstruction { offset: callsite })
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        static_definition
+            .returns
+            .iter()
+            .map(|site| site.status)
+            .collect::<Vec<_>>(),
+        vec![
+            JitNativeReturnStatus::Ok,
+            JitNativeReturnStatus::Unwind,
+            JitNativeReturnStatus::Deopt,
+            JitNativeReturnStatus::Yield,
+        ]
+    );
+    assert_eq!(static_definition.semantic_guards.len(), 1);
+    assert_eq!(
+        (
+            static_definition.semantic_guards[0].kind,
+            static_definition.semantic_guards[0].disposition,
+        ),
+        (
+            NativeGuardKind::SmallInteger,
+            NativeGuardDisposition::Emitted,
+        )
+    );
+    assert_eq!(
+        static_definition
+            .semantic_exits
+            .iter()
+            .map(|exit| exit.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            NativeExitKind::Return,
+            NativeExitKind::Deopt,
+            NativeExitKind::Yield,
+        ]
+    );
+    assert_eq!(static_definition.full_register_publications, 0);
+    assert_eq!(static_definition.partial_publications.len(), 1);
+    let publication = &static_definition.partial_publications[0];
+    assert_eq!(
+        publication.kind,
+        JitNativePublicationKind::UnwindMaterialization
+    );
+    assert_eq!(
+        (publication.x_words, publication.y_words),
+        (Some(0), Some(0))
+    );
+    assert_eq!(
+        publication.frame_fields,
+        vec![
+            JitNativeFrameField::YLen,
+            JitNativeFrameField::StackWords,
+            JitNativeFrameField::UnwindBuffer,
+        ]
+    );
+    assert!(
+        static_packet
+            .unavailable
+            .contains(&JitCurrentNativeUnavailable::DynamicHelperInvocations)
+    );
 
     let exact_route = {
         let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(

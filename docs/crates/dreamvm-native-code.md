@@ -67,7 +67,9 @@ native code.
   and source-location identities, admits one process-wide RAII owner, and
   aggregates route and phase events across scheduler threads. It changes no
   persisted diagnostic encoding, runtime ABI, dispatch decision, or default
-  build path.
+  build path. Its snapshot is a dynamic execution denominator: definition
+  entry attempts, outcomes, and selected runtime phases must not be added to
+  static emitted-callsite counts from a compiler diagnostic.
 - Typed rejection of `BeamSourceIdentity::Synthetic` for persistent artifacts;
   `RawBeamSha256` remains owned by `dreamvm-loader` and is referenced directly.
 - Target representation and a typed support result for the initial baseline
@@ -244,6 +246,10 @@ native code.
   diagnostic work. The first profile consumer must measure actual entry and
   sample counts before adding a derived range-partitioned accelerator; that
   accelerator must not change run, diagnostic, range, or lifetime identity.
+- The exact-site runtime observer can prove actual entry and outcome counts and
+  the phases already represented by its selected probe. It does not wrap the
+  complete helper catalog, so generic dynamic helper invocation counts remain
+  unavailable rather than being inferred from static callsites.
 - Benchmarks: no benchmark is required before the first cache/build consumer.
   That consumer must measure lookup overhead if it moves key construction onto
   a runtime path.
