@@ -71,6 +71,9 @@ pub struct Pool<P: SchedulingPolicy> {
     /// [`pool_key`]). Includes both runnable and waiting tasks. The `run_queue`
     /// holds a subset of these keys (the runnable ones).
     tasks: PidHashMap<Task<P>>,
+    /// Physical wake-membership counters, absent from ordinary builds.
+    #[cfg(feature = "test-observability")]
+    wake_observation: crate::authority_observation::WakeMembershipCounters,
 }
 
 impl<P: SchedulingPolicy> Pool<P> {
@@ -80,6 +83,8 @@ impl<P: SchedulingPolicy> Pool<P> {
             run_queue: PriorityQueue::new(),
             in_queue: PidHashSet::default(),
             tasks: PidHashMap::default(),
+            #[cfg(feature = "test-observability")]
+            wake_observation: crate::authority_observation::WakeMembershipCounters::default(),
         }
     }
 
@@ -216,8 +221,16 @@ impl<P: SchedulingPolicy> Pool<P> {
             // projection belongs at routing and distribution boundaries.
             let resident = task.pid.clone();
             if self.in_queue.insert(key) {
+                #[cfg(feature = "test-observability")]
+                self.wake_observation.record_enqueue();
                 self.run_queue.enqueue(resident, prio);
+            } else {
+                #[cfg(feature = "test-observability")]
+                self.wake_observation.record_coalesce();
             }
+        } else {
+            #[cfg(feature = "test-observability")]
+            self.wake_observation.record_missing_task();
         }
     }
 
@@ -241,14 +254,35 @@ impl<P: SchedulingPolicy> Pool<P> {
     pub fn wake_preflipped(&mut self, pid: Pid, prio: Priority) -> bool {
         let key = pool_key(&pid);
         let Some(task) = self.tasks.get_mut(&key) else {
+            #[cfg(feature = "test-observability")]
+            self.wake_observation.record_missing_task();
             return false;
         };
         task.priority = prio;
         let canonical = task.pid.clone();
         if self.in_queue.insert(key) {
+            #[cfg(feature = "test-observability")]
+            self.wake_observation.record_enqueue();
             self.run_queue.enqueue(canonical, prio);
+        } else {
+            #[cfg(feature = "test-observability")]
+            self.wake_observation.record_coalesce();
         }
         true
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) const fn wake_observation(
+        &self,
+    ) -> crate::authority_observation::WakeMembershipSnapshot {
+        self.wake_observation.snapshot()
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn take_wake_observation(
+        &mut self,
+    ) -> crate::authority_observation::WakeMembershipSnapshot {
+        self.wake_observation.take()
     }
 
     /// Restore a run-queue token after declining a sibling's steal candidate.
@@ -574,6 +608,27 @@ mod tests {
             Some(canonical),
             "the queue must retain the resident VM identity"
         );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn wake_observation_reports_membership_enqueue_coalesce_and_missing_task() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let pid = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+        pool.insert_parked(&pid, task);
+
+        pool.wake(pid.clone());
+        pool.wake(pid);
+        pool.wake(make_pid(2));
+
+        let snapshot = pool.take_wake_observation();
+        assert_eq!(snapshot.attempts, 3);
+        assert_eq!(snapshot.enqueues, 1);
+        assert_eq!(snapshot.coalesces, 1);
+        assert_eq!(snapshot.missing_tasks, 1);
+        assert_eq!(pool.wake_observation(), Default::default());
     }
 
     #[test]

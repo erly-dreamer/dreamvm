@@ -540,6 +540,17 @@ benchmarks. Unsafe alternatives remain subject to ADR 0009.
 The nondefault `test-observability` feature adds plain counters to each
 `ProcessTable`. A runtime owner snapshots or takes them on the table's caller
 thread only after its drive loop stops, then merges stopped sibling snapshots.
+`ProcessAuthoritySnapshot` complements the message counters at two physical
+boundaries. `LocalPidMap` counts every immutable and mutable resident-map probe,
+including both keys in a disjoint mutable lookup, and classifies map hits rather
+than inferring them from a later delivery result. `CrossSchedOutbox` counts each
+payload-free `Wake` value when it is posted to a scheduler inbox. The shared
+`CrossSchedulerActivity` counts generation advances at its own `record`
+authority because both process and host routes use it. The outbox does not
+expose a wake sequence because the current transport has no published or
+observed sequence frontier. Tokio notification permits and pool queue
+membership provide idempotence above this layer.
+
 The local-delivery attempt contract covers `ProcessTable::send`, a terminal
 resident fast-user-send decision, and a resolved local target entering the
 shared routed-send seam. Every such attempt has exactly one outcome:
@@ -593,9 +604,11 @@ than wall-clock inference.
 
 - `fault-inject` enables test hooks used to force narrow race windows. It is not
   a production behavior switch.
-- `test-observability` enables the stopped-table process/message counters used
-  by matched diagnostic runs. It is off by default and erases the counter
-  fields and record operations from ordinary builds.
+- `test-observability` enables the stopped-table process/message and physical
+  authority counters used by matched diagnostic runs. It also forwards the
+  shared migration-override observer from `dreamvm-resources`. It is off by
+  default and erases the counter fields and record operations from ordinary
+  builds.
 - `unsafe-arena` forwards the opt-in arena features used by the GC, mailbox,
   and error layers and permits the corresponding local copy boundary. It is off
   by default and must not change public semantics.

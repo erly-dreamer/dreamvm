@@ -41,6 +41,20 @@ installed home. The multi-scheduler runtime creates the shared tracker. A
 single-scheduler runtime does not install cross-scheduler routing or pay the
 recording cost.
 
+`MigrationOverride` is the shared physical authority for post-migration
+`pid -> home` entries. With `test-observability`, it counts exact directory
+lookups and their hit, miss, and empty fast-path outcomes, valid publications
+and replacements, and valid removal attempts and successful scrubs. The
+observer uses atomics because the directory itself is shared. A runtime owner
+reads or takes it once only after every sibling scheduler stops; per-scheduler
+copies must not be merged. The directory stores no route epoch, so the snapshot
+does not name or infer one. `CrossSchedulerActivity` generations remain
+source-owned quiescence counters, not route versions.
+Under the same feature, `CrossSchedulerActivity` maintains a parallel padded
+diagnostic cell per source and exposes exact advances across both process and
+host routing. Taking the diagnostic snapshot resets only those observer cells;
+the sequentially consistent generations used by quiescence remain monotone.
+
 ## Typed resources
 
 `Resource<T>` wraps a `T: Send + Sync + 'static` in a reference-counted system
@@ -526,8 +540,10 @@ receive a purpose-named store.
 
 - `fault-inject` enables test-only race-window hooks and is off by default.
 - `alias-trace` enables a targeted alias-reply timeline and is off by default.
+- `test-observability` enables stopped-VM migration-override and source-activity
+  operation counters and is off by default.
 
-Both features must compile away from production hot paths when disabled. They
+These features must compile away from production hot paths when disabled. They
 are investigation tools, not behavior switches.
 
 ## Verification

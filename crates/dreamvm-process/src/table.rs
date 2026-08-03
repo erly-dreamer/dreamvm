@@ -1764,6 +1764,8 @@ enum PreparedNifSendRoute {
 #[derive(Default)]
 struct LocalPidMap {
     inner: HashMap<u64, Process, std::hash::BuildHasherDefault<LocalPidHasher>>,
+    #[cfg(feature = "test-observability")]
+    observation: crate::authority_observation::ResidentLookupCounters,
 }
 
 impl LocalPidMap {
@@ -1785,12 +1787,20 @@ impl LocalPidMap {
 
     #[inline]
     fn get_by_key(&self, key: PackedLocalPidKey) -> Option<&Process> {
-        self.inner.get(&key.0)
+        let result = self.inner.get(&key.0);
+        #[cfg(feature = "test-observability")]
+        self.observation.record_read(result.is_some());
+        result
     }
 
     #[inline]
     fn get_mut_by_key(&mut self, key: PackedLocalPidKey) -> Option<&mut Process> {
-        self.inner.get_mut(&key.0)
+        #[cfg(feature = "test-observability")]
+        let observation = &self.observation;
+        let result = self.inner.get_mut(&key.0);
+        #[cfg(feature = "test-observability")]
+        observation.record_writes(usize::from(result.is_some()), 1);
+        result
     }
 
     #[inline]
@@ -1800,7 +1810,12 @@ impl LocalPidMap {
         b: PackedLocalPidKey,
     ) -> [Option<&mut Process>; 2] {
         debug_assert_ne!(a, b, "duplicate PackedLocalPidKey must use get_mut_by_key");
-        self.inner.get_disjoint_mut([&a.0, &b.0])
+        #[cfg(feature = "test-observability")]
+        let observation = &self.observation;
+        let result = self.inner.get_disjoint_mut([&a.0, &b.0]);
+        #[cfg(feature = "test-observability")]
+        observation.record_writes(result.iter().filter(|entry| entry.is_some()).count(), 2);
+        result
     }
 
     fn insert(&mut self, key: PackedLocalPidKey, proc: Process) -> Option<Process> {
@@ -2395,6 +2410,9 @@ pub struct CrossSchedOutbox {
     /// snapshot every cell to detect causal work sent back to a scheduler that
     /// already reached the prior round.
     activity: Option<Arc<CrossSchedulerActivity>>,
+    /// Caller-thread route counters, absent from ordinary builds.
+    #[cfg(feature = "test-observability")]
+    authority_observation: crate::authority_observation::RouteWakeCounters,
 }
 
 impl std::fmt::Debug for CrossSchedOutbox {
@@ -2411,6 +2429,16 @@ impl CrossSchedOutbox {
     fn record_activity(&self) {
         if let Some(activity) = &self.activity {
             activity.record(self.home);
+        }
+    }
+
+    #[inline]
+    fn post_wake(&self, home: usize, target: Pid) {
+        #[cfg(feature = "test-observability")]
+        self.authority_observation.record_wake_post();
+        self.senders[home].send(CrossSchedSignal::Wake { target });
+        if let Some(wake) = &self.wake_home {
+            wake(home);
         }
     }
 }
@@ -2501,6 +2529,52 @@ impl ProcessTable {
     #[cfg(feature = "test-observability")]
     pub fn take_message_observation(&mut self) -> MessageSnapshot {
         self.message_observation.take()
+    }
+
+    /// Snapshot this stopped table's physical lookup and route-authority work.
+    #[cfg(feature = "test-observability")]
+    pub fn authority_observation(&self) -> crate::authority_observation::ProcessAuthoritySnapshot {
+        let mut snapshot = self.processes.observation.snapshot();
+        if let Some(outbox) = &self.cross_sched {
+            snapshot.merge_from(outbox.authority_observation.snapshot());
+        }
+        snapshot
+    }
+
+    /// Take and reset this stopped table's physical authority counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_authority_observation(
+        &mut self,
+    ) -> crate::authority_observation::ProcessAuthoritySnapshot {
+        let mut snapshot = self.processes.observation.take();
+        if let Some(outbox) = &self.cross_sched {
+            snapshot.merge_from(outbox.authority_observation.take());
+        }
+        snapshot
+    }
+
+    /// Snapshot the VM-shared source activity counters after all siblings stop.
+    #[cfg(feature = "test-observability")]
+    pub fn cross_scheduler_activity_observation(
+        &self,
+    ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
+        self.cross_sched
+            .as_ref()?
+            .activity
+            .as_ref()
+            .map(|activity| activity.observation())
+    }
+
+    /// Take shared source activity counters after all siblings stop.
+    #[cfg(feature = "test-observability")]
+    pub fn take_cross_scheduler_activity_observation(
+        &self,
+    ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
+        self.cross_sched
+            .as_ref()?
+            .activity
+            .as_ref()
+            .map(|activity| activity.take_observation())
     }
 
     /// Record one interpreter or JIT selective-receive candidate peek.
@@ -4155,12 +4229,7 @@ impl ProcessTable {
                     .as_ref()
                     .expect("prepared sibling NIF send lost its outbox");
                 outbox.record_activity();
-                outbox.senders[home].send(CrossSchedSignal::Wake {
-                    target: prepared.target,
-                });
-                if let Some(wake) = &outbox.wake_home {
-                    wake(home);
-                }
+                outbox.post_wake(home, prepared.target);
             }
         }
     }
@@ -4684,10 +4753,7 @@ impl ProcessTable {
             #[cfg(not(feature = "test-observability"))]
             let _ = transfer_admitted;
             if let Some(outbox) = &self.cross_sched {
-                outbox.senders[home].send(CrossSchedSignal::Wake { target: target_pid });
-                if let Some(wake) = &outbox.wake_home {
-                    wake(home);
-                }
+                outbox.post_wake(home, target_pid);
             }
             #[cfg(feature = "test-observability")]
             self.message_observation
@@ -4842,10 +4908,7 @@ impl ProcessTable {
                     priority,
                 });
                 if let Some(outbox) = &self.cross_sched {
-                    outbox.senders[home].send(CrossSchedSignal::Wake { target: owner_pid });
-                    if let Some(wake) = &outbox.wake_home {
-                        wake(home);
-                    }
+                    outbox.post_wake(home, owner_pid);
                 }
                 return Some(exact_owner);
             }
@@ -5048,6 +5111,8 @@ impl ProcessTable {
             home_of,
             wake_home: None,
             activity: None,
+            #[cfg(feature = "test-observability")]
+            authority_observation: crate::authority_observation::RouteWakeCounters::default(),
         });
         // Stamp this scheduler's home into every timer ref this wheel mints, so a
         // cross-scheduler `cancel_timer` / `read_timer` (issued after the arming
@@ -5480,10 +5545,7 @@ impl ProcessTable {
     /// a stale-home `Wake` is forwarded one hop by the drain's forward-on-miss
     /// like any process-targeted signal, and can never reorder messages.
     fn post_wake(&self, outbox: &CrossSchedOutbox, home: usize, target: Pid) {
-        outbox.senders[home].send(CrossSchedSignal::Wake { target });
-        if let Some(wake) = &outbox.wake_home {
-            wake(home);
-        }
+        outbox.post_wake(home, target);
     }
 
     /// Fold `pid`'s staged cross-scheduler entries into its `Inbox`, routing each
@@ -11573,6 +11635,24 @@ mod tests {
         assert!(ok);
         let proc = t.get(&pid).unwrap();
         assert_eq!(proc.inbox.message_len(), 1);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn authority_observation_counts_physical_resident_map_probes() {
+        let mut table = table();
+        let pid = table.spawn(SpawnOpts::default());
+        let _ = table.take_authority_observation();
+
+        assert!(table.get(&pid).is_some());
+        assert!(table.get_mut(&pid).is_some());
+
+        let snapshot = table.take_authority_observation();
+        assert_eq!(snapshot.resident_read_lookups(), 1);
+        assert_eq!(snapshot.resident_read_hits(), 1);
+        assert_eq!(snapshot.resident_write_lookups(), 1);
+        assert_eq!(snapshot.resident_write_hits(), 1);
+        assert_eq!(table.authority_observation(), Default::default());
     }
 
     #[test]

@@ -789,15 +789,42 @@ alone is not a diagnosis: candidate declines and token restoration, process
 residency effects, and pull versus push timing remain distinct explanations
 even when a run reports many successful migrations.
 
+`SchedulerAuthoritySnapshot` records physical operations needed for the
+runtime-authority evidence lane:
+
+- stale-home signal forwards and inbound-migration retries are counted where
+  the inbox drain rejects old residency or buffers work pending a handoff;
+- wake drains and stale-home wake forwards are counted on the scheduler inbox,
+  while `Pool` separately reports membership probes that enqueue, coalesce, or
+  find no resident `Task`;
+- every dispatcher return records the resident X-register storage extent and
+  logically live Y-register extent exposed at that schedule boundary; and
+- migration packing records one `Task` and register-bank handoff plus the X and
+  live-Y extents moved with it.
+
+These names are deliberately narrower than the candidate architecture nouns.
+The current runtime has no per-pid route epoch, no published and observed wake
+sequence, and no scheduler-local dirty register bank that is copied into a
+process-owned bank at a statepoint. `Task::interp` owns the register file
+continuously; a schedule boundary exposes that resident state, and migration
+moves the whole `Task`. The counters make those current facts measurable
+without creating shadow protocol state that would change the mechanism under
+evaluation.
+
 A runtime owner stops or joins every scheduler, takes each
 `Scheduler::take_fast_resume_observation` and
 `Scheduler::take_scheduler_work_observation` snapshot, takes the
-`Scheduler::take_running_process_gc_root_observation` snapshot, and merges
-sibling snapshots with the corresponding `merge_from` method. Reading live
-siblings is intentionally unsupported because the counters are plain
-scheduler-owned integers. Caller-thread collection and socket-builder snapshots
-must likewise be taken inside each scheduler thread before it exits; joining
-the thread first cannot recover thread-local state.
+`Scheduler::take_running_process_gc_root_observation`,
+`Scheduler::take_process_authority_observation`, and
+`Scheduler::take_scheduler_authority_observation` snapshots, and merges sibling
+snapshots with the corresponding `merge_from` method. The shared
+`Scheduler::take_cross_scheduler_activity_observation` and
+`Scheduler::take_migration_override_observation` snapshots are taken once after
+all siblings stop and are not merged per scheduler. Reading live siblings is
+intentionally unsupported because most counters are plain scheduler-owned
+integers. Caller-thread collection and socket-builder snapshots must likewise
+be taken inside each scheduler thread before it exits; joining the thread first
+cannot recover thread-local state.
 
 Trap-result ownership counters report certified local adoptions, generic home
 copy operations, and the young-region words allocated by those copies. They
@@ -821,6 +848,10 @@ cargo test -p dreamvm-sched --features test-observability \
   idle_registered_socket_has_its_own_first_decline_reason
 cargo test -p dreamvm-sched --features test-observability \
   work_observation_
+cargo test -p dreamvm-sched --features test-observability \
+  authority_observation
+cargo test -p dreamvm-sched --features test-observability \
+  wake_observation_reports_membership
 cargo test -p dreamvm-sched --features test-observability \
   --test gc_root_observation
 cargo test -p dreamvm-sched --features test-observability \

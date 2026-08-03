@@ -17,6 +17,8 @@ pub mod gc_root_observation;
 #[cfg(feature = "test-observability")]
 pub mod work_observation;
 #[cfg(feature = "test-observability")]
+pub mod authority_observation;
+#[cfg(feature = "test-observability")]
 pub mod trap_result_observation;
 mod environment;
 pub mod fiber;
@@ -842,6 +844,10 @@ pub struct Scheduler {
     #[cfg(feature = "test-observability")]
     work_observation: crate::work_observation::SchedulerWorkCounters,
 
+    /// Scheduler-local physical authority-boundary counters.
+    #[cfg(feature = "test-observability")]
+    authority_observation: crate::authority_observation::SchedulerAuthorityCounters,
+
     /// Scheduler-local trap-result ownership counters.
     #[cfg(feature = "test-observability")]
     trap_result_observation:
@@ -1336,6 +1342,9 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
             #[cfg(feature = "test-observability")]
+            authority_observation:
+                crate::authority_observation::SchedulerAuthorityCounters::default(),
+            #[cfg(feature = "test-observability")]
             trap_result_observation:
                 crate::trap_result_observation::TrapResultOwnershipCounters::default(),
             // No siblings at construction; SchedulerSet installs the steal state
@@ -1512,6 +1521,9 @@ impl Scheduler {
                 crate::gc_root_observation::RunningProcessGcRootCounters::default(),
             #[cfg(feature = "test-observability")]
             work_observation: crate::work_observation::SchedulerWorkCounters::default(),
+            #[cfg(feature = "test-observability")]
+            authority_observation:
+                crate::authority_observation::SchedulerAuthorityCounters::default(),
             #[cfg(feature = "test-observability")]
             trap_result_observation:
                 crate::trap_result_observation::TrapResultOwnershipCounters::default(),
@@ -2530,6 +2542,85 @@ impl Scheduler {
         &mut self,
     ) -> crate::work_observation::SchedulerWorkSnapshot {
         self.work_observation.take()
+    }
+
+    /// Snapshot this stopped scheduler's physical authority-boundary work.
+    ///
+    /// This combines scheduler-owned routing, register-boundary, and migration
+    /// handoff counters with the pool-owned run-queue membership authority.
+    #[cfg(feature = "test-observability")]
+    pub fn scheduler_authority_observation(
+        &self,
+    ) -> crate::authority_observation::SchedulerAuthoritySnapshot {
+        let mut snapshot = self.authority_observation.snapshot();
+        snapshot.merge_wake_membership(self.pool.wake_observation());
+        snapshot
+    }
+
+    /// Take and reset this stopped scheduler's physical authority counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_scheduler_authority_observation(
+        &mut self,
+    ) -> crate::authority_observation::SchedulerAuthoritySnapshot {
+        let mut snapshot = self.authority_observation.take();
+        snapshot.merge_wake_membership(self.pool.take_wake_observation());
+        snapshot
+    }
+
+    /// Snapshot the stopped process table's lookup, activity, and wake posts.
+    #[cfg(feature = "test-observability")]
+    pub fn process_authority_observation(
+        &self,
+    ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
+        self.kernel.table.authority_observation()
+    }
+
+    /// Take and reset the stopped process table's physical authority counters.
+    #[cfg(feature = "test-observability")]
+    pub fn take_process_authority_observation(
+        &mut self,
+    ) -> dreamvm_process::authority_observation::ProcessAuthoritySnapshot {
+        self.kernel.table.take_authority_observation()
+    }
+
+    /// Snapshot shared source activity advances after every sibling stops.
+    ///
+    /// The tracker includes process-table and host-operation routes. Read it
+    /// once at the VM boundary and do not merge one snapshot per scheduler.
+    #[cfg(feature = "test-observability")]
+    pub fn cross_scheduler_activity_observation(
+        &self,
+    ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
+        self.kernel.table.cross_scheduler_activity_observation()
+    }
+
+    /// Take shared source activity advances after every sibling stops.
+    #[cfg(feature = "test-observability")]
+    pub fn take_cross_scheduler_activity_observation(
+        &self,
+    ) -> Option<dreamvm_resources::cross_sched::CrossSchedulerActivitySnapshot> {
+        self.kernel
+            .table
+            .take_cross_scheduler_activity_observation()
+    }
+
+    /// Snapshot the VM-shared migration override after every sibling stops.
+    ///
+    /// The directory is shared, so read this once at the VM boundary. Do not
+    /// merge one snapshot per scheduler.
+    #[cfg(feature = "test-observability")]
+    pub fn migration_override_observation(
+        &self,
+    ) -> dreamvm_resources::cross_sched::MigrationOverrideSnapshot {
+        self.env.migration_override.observation()
+    }
+
+    /// Take and reset the VM-shared override counters after every sibling stops.
+    #[cfg(feature = "test-observability")]
+    pub fn take_migration_override_observation(
+        &self,
+    ) -> dreamvm_resources::cross_sched::MigrationOverrideSnapshot {
+        self.env.migration_override.take_observation()
     }
 
     /// Snapshot this stopped scheduler's trap-result ownership counters.

@@ -1985,6 +1985,9 @@ impl Scheduler {
                     slot_elapsed,
                 )
             };
+            #[cfg(feature = "test-observability")]
+            self.authority_observation
+                .record_schedule_boundary(task.interp.x_regs.len(), task.interp.y_top);
             let post_slot_fcalls = task.interp.fcalls;
             let post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
@@ -5403,6 +5406,32 @@ mod same_process_continuation_tests {
         assert_eq!(
             sched.scheduler_work_observation(),
             crate::work_observation::SchedulerWorkSnapshot::default()
+        );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn authority_observation_exposes_resident_register_extents_at_slot_boundaries() {
+        let mut sched = new_scheduler();
+        let pid = spawn_spinner(&mut sched, "authority_observed_spinner");
+        let expected_x_slots = sched
+            .pool
+            .get_task(&pid)
+            .expect("spawned task")
+            .interp
+            .x_regs
+            .len() as u64;
+
+        assert!(matches!(sched.run_one(), RunResult::Yielded(_)));
+
+        let observed = sched.take_scheduler_authority_observation();
+        assert_eq!(observed.schedule_boundaries(), 1);
+        assert_eq!(observed.boundary_x_register_slots(), expected_x_slots);
+        assert_eq!(observed.boundary_live_y_register_words(), 0);
+        assert_eq!(observed.task_register_bank_handoffs(), 0);
+        assert_eq!(
+            sched.scheduler_authority_observation(),
+            crate::authority_observation::SchedulerAuthoritySnapshot::default()
         );
     }
 

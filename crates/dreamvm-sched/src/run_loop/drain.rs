@@ -548,6 +548,10 @@ impl Scheduler {
         let signals = self.io.sched_inbox_rx.drain();
         for signal in signals {
             #[cfg(feature = "test-observability")]
+            if matches!(&signal, CrossSchedSignal::Wake { .. }) {
+                self.authority_observation.record_wake_drain();
+            }
+            #[cfg(feature = "test-observability")]
             if Self::is_forwardable_cross_sched(&signal) {
                 self.work_observation.record_cross_home_process_signal();
             }
@@ -1109,6 +1113,8 @@ impl Scheduler {
         // A single-scheduler VM has no migration override, so this guard never
         // forwards there.
         if Self::is_forwardable_cross_sched(&signal) {
+            #[cfg(feature = "test-observability")]
+            let is_wake = matches!(&signal, CrossSchedSignal::Wake { .. });
             let target_pid = signal.target();
             if target_pid
                 .local_parts(self.kernel.table.identity_domain())
@@ -1126,6 +1132,9 @@ impl Scheduler {
                 // miss) and the signal is dropped -- OTP's "signal to a dead
                 // process" no-op.
                 if self.kernel.table.try_route_cross_sched(signal) {
+                    #[cfg(feature = "test-observability")]
+                    self.authority_observation
+                        .record_stale_home_forward(is_wake);
                     self.notify_cross_sched_home(&target);
                 }
                 return;
@@ -1145,6 +1154,9 @@ impl Scheduler {
             // so a genuinely-dead pid has no override -> it takes the pure resolver
             // and, if that names us, falls through below to the OTP dead-pid no-op).
             if self.is_inbound_migration_target(&target) {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_inbound_migration_retry();
                 let key = self
                     .local_pid_registry_key(&target)
                     .expect("an inbound migration target belongs to this VM");
@@ -2369,6 +2381,9 @@ impl Scheduler {
             self.kernel.table.install_migrated(process);
             return false;
         };
+        #[cfg(feature = "test-observability")]
+        self.authority_observation
+            .record_task_register_bank_handoff(task.interp.x_regs.len(), task.interp.y_top);
         // The process was on our run queue iff pack_task scrubbed it from there;
         // a migrated process from the run queue is runnable. We resolve runnable
         // from the lifecycle status (Runnable / Running both resume on the thief).

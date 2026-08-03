@@ -131,11 +131,16 @@ pub use spawn_child::{
 /// locked dependency graph merely to read thread-local counters at shutdown.
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 pub mod runtime_observation {
+    pub use crate::authority_observation::SchedulerAuthoritySnapshot;
     pub use crate::gc_root_observation::RunningProcessGcRootSnapshot;
     pub use dreamvm_bif_inet::{
         SocketListConstructionCounts, take_socket_list_construction_counts,
     };
     pub use dreamvm_gc::{GcObservationSnapshot, take_gc_observation};
+    pub use dreamvm_process::authority_observation::ProcessAuthoritySnapshot;
+    pub use dreamvm_resources::cross_sched::{
+        CrossSchedulerActivitySnapshot, MigrationOverrideSnapshot,
+    };
 }
 
 #[cfg(feature = "beam")]

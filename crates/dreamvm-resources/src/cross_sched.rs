@@ -933,6 +933,129 @@ pub struct MigrationOverride {
     /// unmigrated pid)
     /// pays one acquire atomic load, never a lock.
     len: AtomicUsize,
+    /// Shared-directory counters, absent from ordinary builds.
+    #[cfg(feature = "test-observability")]
+    observation: MigrationOverrideCounters,
+}
+
+/// Stopped-VM snapshot of physical migration-override operations.
+///
+/// One directory is shared by every scheduler. Read or take this snapshot only
+/// after every scheduler that can resolve or publish residency has stopped.
+/// This is not a route-epoch observer: the current directory stores only the
+/// latest `pid -> home` value and has no versioned route authority.
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MigrationOverrideSnapshot {
+    lookups: u64,
+    hits: u64,
+    misses: u64,
+    empty_fast_path_misses: u64,
+    publications: u64,
+    replacements: u64,
+    removal_attempts: u64,
+    removals: u64,
+}
+
+#[cfg(feature = "test-observability")]
+impl MigrationOverrideSnapshot {
+    /// Override lookups, including the empty-directory fast path.
+    pub const fn lookups(self) -> u64 {
+        self.lookups
+    }
+    /// Lookups that found a published override.
+    pub const fn hits(self) -> u64 {
+        self.hits
+    }
+    /// Lookups that used no override.
+    pub const fn misses(self) -> u64 {
+        self.misses
+    }
+    /// Misses resolved without taking a shard lock because the map was empty.
+    pub const fn empty_fast_path_misses(self) -> u64 {
+        self.empty_fast_path_misses
+    }
+    /// Valid `pid -> home` publications.
+    pub const fn publications(self) -> u64 {
+        self.publications
+    }
+    /// Publications that replaced an existing home.
+    pub const fn replacements(self) -> u64 {
+        self.replacements
+    }
+    /// Valid removal attempts, including never-migrated pids.
+    pub const fn removal_attempts(self) -> u64 {
+        self.removal_attempts
+    }
+    /// Removal attempts that scrubbed an existing entry.
+    pub const fn removals(self) -> u64 {
+        self.removals
+    }
+}
+
+#[cfg(feature = "test-observability")]
+struct MigrationOverrideCounters {
+    lookups: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    empty_fast_path_misses: AtomicU64,
+    publications: AtomicU64,
+    replacements: AtomicU64,
+    removal_attempts: AtomicU64,
+    removals: AtomicU64,
+}
+
+#[cfg(feature = "test-observability")]
+impl Default for MigrationOverrideCounters {
+    fn default() -> Self {
+        Self {
+            lookups: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            empty_fast_path_misses: AtomicU64::new(0),
+            publications: AtomicU64::new(0),
+            replacements: AtomicU64::new(0),
+            removal_attempts: AtomicU64::new(0),
+            removals: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(feature = "test-observability")]
+impl MigrationOverrideCounters {
+    fn read(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    fn take(counter: &AtomicU64) -> u64 {
+        counter.swap(0, Ordering::Relaxed)
+    }
+
+    fn snapshot(&self) -> MigrationOverrideSnapshot {
+        MigrationOverrideSnapshot {
+            lookups: Self::read(&self.lookups),
+            hits: Self::read(&self.hits),
+            misses: Self::read(&self.misses),
+            empty_fast_path_misses: Self::read(&self.empty_fast_path_misses),
+            publications: Self::read(&self.publications),
+            replacements: Self::read(&self.replacements),
+            removal_attempts: Self::read(&self.removal_attempts),
+            removals: Self::read(&self.removals),
+        }
+    }
+
+    fn take_snapshot(&self) -> MigrationOverrideSnapshot {
+        MigrationOverrideSnapshot {
+            lookups: Self::take(&self.lookups),
+            hits: Self::take(&self.hits),
+            misses: Self::take(&self.misses),
+            empty_fast_path_misses: Self::take(&self.empty_fast_path_misses),
+            publications: Self::take(&self.publications),
+            replacements: Self::take(&self.replacements),
+            removal_attempts: Self::take(&self.removal_attempts),
+            removals: Self::take(&self.removals),
+        }
+    }
 }
 
 impl MigrationOverride {
@@ -947,6 +1070,8 @@ impl MigrationOverride {
             identity_domain,
             shards,
             len: AtomicUsize::new(0),
+            #[cfg(feature = "test-observability")]
+            observation: MigrationOverrideCounters::default(),
         }
     }
 
@@ -967,15 +1092,35 @@ impl MigrationOverride {
     /// never takes a shard read lock.
     #[inline]
     pub fn get(&self, pid: &Pid) -> Option<usize> {
+        #[cfg(feature = "test-observability")]
+        self.observation.lookups.fetch_add(1, Ordering::Relaxed);
         if self.is_empty() {
+            #[cfg(feature = "test-observability")]
+            {
+                self.observation.misses.fetch_add(1, Ordering::Relaxed);
+                self.observation
+                    .empty_fast_path_misses
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
-        let key = LocalMigrationPid::from_pid(pid, &self.identity_domain)?;
+        let Some(key) = LocalMigrationPid::from_pid(pid, &self.identity_domain) else {
+            #[cfg(feature = "test-observability")]
+            self.observation.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         let shard = &self.shards[Self::shard_index(key)];
         let guard = shard
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&key).copied()
+        let result = guard.get(&key).copied();
+        #[cfg(feature = "test-observability")]
+        if result.is_some() {
+            self.observation.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.observation.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Publish `pid -> home` (the victim writes this when it packs the process,
@@ -989,9 +1134,21 @@ impl MigrationOverride {
         let mut guard = shard
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.insert(key, home).is_none() {
+        let replaced = guard.insert(key, home).is_some();
+        if !replaced {
             // A new entry: bump the live count so the fast-path guard sees it.
             self.len.fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(feature = "test-observability")]
+        {
+            self.observation
+                .publications
+                .fetch_add(1, Ordering::Relaxed);
+            if replaced {
+                self.observation
+                    .replacements
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         true
     }
@@ -1003,6 +1160,10 @@ impl MigrationOverride {
         let Some(key) = LocalMigrationPid::from_pid(pid, &self.identity_domain) else {
             return false;
         };
+        #[cfg(feature = "test-observability")]
+        self.observation
+            .removal_attempts
+            .fetch_add(1, Ordering::Relaxed);
         // Fast path: nothing to scrub if no migration has ever registered an
         // entry. Avoids a write lock on every process exit at N=1.
         if self.is_empty() {
@@ -1014,8 +1175,22 @@ impl MigrationOverride {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.remove(&key).is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
+            #[cfg(feature = "test-observability")]
+            self.observation.removals.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Snapshot physical override operations after every scheduler stops.
+    #[cfg(feature = "test-observability")]
+    pub fn observation(&self) -> MigrationOverrideSnapshot {
+        self.observation.snapshot()
+    }
+
+    /// Take and reset physical override operations after every scheduler stops.
+    #[cfg(feature = "test-observability")]
+    pub fn take_observation(&self) -> MigrationOverrideSnapshot {
+        self.observation.take_snapshot()
     }
 }
 
@@ -1040,6 +1215,34 @@ impl std::fmt::Debug for MigrationOverride {
 /// the counter topology, not the fence's ordering contract.
 pub struct CrossSchedulerActivity {
     sources: Box<[PaddedActivityGeneration]>,
+    #[cfg(feature = "test-observability")]
+    observed_advances: Box<[PaddedActivityGeneration]>,
+}
+
+/// Stopped-VM snapshot of source activity-generation advances.
+///
+/// The tracker is shared by process and host routing. Read or take it once
+/// after every scheduler stops; do not merge one copy per scheduler.
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrossSchedulerActivitySnapshot {
+    source_advances: Box<[u64]>,
+}
+
+#[cfg(feature = "test-observability")]
+impl CrossSchedulerActivitySnapshot {
+    /// Advances by source scheduler index.
+    pub fn source_advances(&self) -> &[u64] {
+        &self.source_advances
+    }
+
+    /// Advances across every source scheduler.
+    pub fn total_advances(&self) -> u64 {
+        self.source_advances
+            .iter()
+            .copied()
+            .fold(0, u64::saturating_add)
+    }
 }
 
 // 128-byte spacing is conservative across the 64-byte and 128-byte cache-line
@@ -1062,7 +1265,13 @@ impl CrossSchedulerActivity {
         let sources = (0..schedulers)
             .map(|_| PaddedActivityGeneration(AtomicU64::new(0)))
             .collect();
-        Self { sources }
+        Self {
+            sources,
+            #[cfg(feature = "test-observability")]
+            observed_advances: (0..schedulers)
+                .map(|_| PaddedActivityGeneration(AtomicU64::new(0)))
+                .collect(),
+        }
     }
 
     /// Record one cross-scheduler route initiated by `source_home`.
@@ -1075,6 +1284,10 @@ impl CrossSchedulerActivity {
     #[inline]
     pub fn record(&self, source_home: usize) {
         self.sources[source_home].0.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "test-observability")]
+        self.observed_advances[source_home]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Capture every source generation for a quiescence round.
@@ -1084,6 +1297,33 @@ impl CrossSchedulerActivity {
             .iter()
             .map(|source| source.0.load(Ordering::SeqCst))
             .collect()
+    }
+
+    /// Snapshot exact activity-generation advances after every scheduler stops.
+    #[cfg(feature = "test-observability")]
+    pub fn observation(&self) -> CrossSchedulerActivitySnapshot {
+        CrossSchedulerActivitySnapshot {
+            source_advances: self
+                .observed_advances
+                .iter()
+                .map(|source| source.0.load(Ordering::Relaxed))
+                .collect(),
+        }
+    }
+
+    /// Take and reset observed advances after every scheduler stops.
+    ///
+    /// This resets only diagnostic counters. The generations used by the
+    /// quiescence protocol remain monotone and untouched.
+    #[cfg(feature = "test-observability")]
+    pub fn take_observation(&self) -> CrossSchedulerActivitySnapshot {
+        CrossSchedulerActivitySnapshot {
+            source_advances: self
+                .observed_advances
+                .iter()
+                .map(|source| source.0.swap(0, Ordering::Relaxed))
+                .collect(),
+        }
     }
 }
 
@@ -1190,6 +1430,21 @@ mod tests {
         activity.record(2);
 
         assert_eq!(&*activity.snapshot(), &[1, 0, 2]);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn cross_scheduler_activity_observation_takes_only_diagnostic_counts() {
+        let activity = CrossSchedulerActivity::new(2);
+        activity.record(0);
+        activity.record(1);
+        activity.record(1);
+
+        let observed = activity.take_observation();
+        assert_eq!(observed.source_advances(), &[1, 2]);
+        assert_eq!(observed.total_advances(), 3);
+        assert_eq!(activity.observation().source_advances(), &[0, 0]);
+        assert_eq!(&*activity.snapshot(), &[1, 2]);
     }
 
     #[test]
@@ -1392,6 +1647,31 @@ mod tests {
             "scrubbing the last entry re-arms the fast path"
         );
         assert_eq!(ov.get(&p), None);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn migration_override_observes_physical_operations_and_resets() {
+        let ov = MigrationOverride::new(test_domain().clone());
+        let pid = test_pid(77);
+
+        assert_eq!(ov.get(&pid), None);
+        assert!(ov.set(pid.clone(), 1));
+        assert_eq!(ov.get(&pid), Some(1));
+        assert!(ov.set(pid.clone(), 2));
+        assert!(ov.remove(&pid));
+        assert!(ov.remove(&pid));
+
+        let snapshot = ov.take_observation();
+        assert_eq!(snapshot.lookups(), 2);
+        assert_eq!(snapshot.hits(), 1);
+        assert_eq!(snapshot.misses(), 1);
+        assert_eq!(snapshot.empty_fast_path_misses(), 1);
+        assert_eq!(snapshot.publications(), 2);
+        assert_eq!(snapshot.replacements(), 1);
+        assert_eq!(snapshot.removal_attempts(), 2);
+        assert_eq!(snapshot.removals(), 1);
+        assert_eq!(ov.observation(), MigrationOverrideSnapshot::default());
     }
 
     #[test]
