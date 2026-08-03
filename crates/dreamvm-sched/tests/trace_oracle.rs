@@ -11,7 +11,7 @@
 //! ## Why this is a real-`.beam` oracle, not a mock
 //!
 //! Every scenario's tracee is a committed `.beam` fixture (trace_matchspec,
-//! trace_o2_events, dbg_trace_smoke) compiled from
+//! trace_o2_events, dbg_trace_smoke, trace_self_gc) compiled from
 //! `crates/dreamvm-test-fixtures/sources/` against the pinned OTP. The
 //! interpreter runs the real bytecode; the real trace dispatch fires; we assert
 //! on the actual trace tuples delivered to a tracer process's mailbox. A test
@@ -463,15 +463,14 @@ fn run_seq_trace(entry_fn: &str) -> Vec<String> {
     events
 }
 
-/// Replay the seq-trace process-counter scenario and render its returned state.
-/// The fixture itself performs the sends, receives, inheritance, explicit
-/// serial update, and global reset against real bytecode.
-fn run_seq_trace_serial_state() -> Vec<String> {
-    let (mut sched, module) = build_sched("seq_trace_events");
+/// Run one self-driving fixture and render its returned state as the scenario's
+/// single oracle row.
+fn run_fixture_result(fixture: &str, entry_fn: &str) -> Vec<String> {
+    let (mut sched, module) = build_sched(fixture);
     let run_fn = sched
         .atom_table()
-        .intern("run_serial_state")
-        .expect("intern run_serial_state");
+        .intern(entry_fn)
+        .unwrap_or_else(|_| panic!("intern {entry_fn}"));
     let tracee = sched.spawn(
         module,
         EntryPoint {
@@ -487,16 +486,16 @@ fn run_seq_trace_serial_state() -> Vec<String> {
                 return vec![render(&value)];
             }
             RunResult::Exited(pid, reason, _) if pid == tracee => {
-                panic!("seq-trace state fixture exited: {reason:?}");
+                panic!("{fixture}:{entry_fn}/0 exited: {reason:?}");
             }
             RunResult::Exception(pid, err) if pid == tracee => {
-                panic!("seq-trace state fixture raised: {err:?}");
+                panic!("{fixture}:{entry_fn}/0 raised: {err:?}");
             }
-            RunResult::Drained => panic!("seq-trace state fixture drained before exit"),
+            RunResult::Drained => panic!("{fixture}:{entry_fn}/0 drained before exit"),
             _ => {}
         }
     }
-    panic!("seq-trace state fixture did not exit within the slot budget")
+    panic!("{fixture}:{entry_fn}/0 did not exit within the slot budget")
 }
 
 // ---------------------------------------------------------------------------
@@ -558,9 +557,10 @@ fn replay(name: &str) -> Vec<String> {
         "procs_monotonic_ts" => run_procs(trace_flags::TRACE_TS_MONOTONIC),
         "procs_strict_monotonic_ts" => run_procs(trace_flags::TRACE_TS_STRICT_MONOTONIC),
         "dbg_smoke" => run_dbg_smoke(),
+        "self_gc_delivery" => run_fixture_result("trace_self_gc", "run"),
         "seq_trace_send_recv" => run_seq_trace("run"),
         "seq_trace_term_label" => run_seq_trace("run_term_label"),
-        "seq_trace_serial_state" => run_seq_trace_serial_state(),
+        "seq_trace_serial_state" => run_fixture_result("seq_trace_events", "run_serial_state"),
         other => panic!(
             "trace_oracle.toml has scenario `{other}` with no DREAM replay; \
              add a `replay` arm (and an xtask escript clause) for it"

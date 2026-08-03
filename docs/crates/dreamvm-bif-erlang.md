@@ -157,6 +157,11 @@ OTP's file layout exactly:
   process's clock/last-count together. Component setters materialize a token
   without resetting those counters, while VM-wide reset clears counters and
   tokens already queued on messages.
+  The built-in process tracer follows OTP's `erl_tracer:enabled/3` identity
+  rule: installing a process as its own tracer succeeds and contributes to the
+  `erlang:trace/3` count, but events whose tracer and tracee are that same exact
+  process are discarded. Custom module and port tracers retain their own
+  callback and routing semantics.
   `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
   body, because in OTP the first two funnel through the third. Its two clearing
   paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty

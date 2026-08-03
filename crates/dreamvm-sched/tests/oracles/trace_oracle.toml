@@ -201,6 +201,22 @@ events = [
 ]
 
 # ---------------------------------------------------------------------------
+# self_gc_delivery: the built-in erl_tracer process adapter accepts a process
+# as its own tracer but discards events whose tracer and tracee are identical.
+# A distinct tracer receives the same forced collection's ordered start/end
+# phases. The fixture retains trace/3's enable and disable counts in the result.
+#
+# Fixture: trace_self_gc.beam
+# OTP source: erl_tracer_nif.c::enabled/3 (tracer != tracee gate).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "self_gc_delivery"
+fixture = "trace_self_gc"
+events = [
+    "{1,suppressed,1,1,[start,end],1}",
+]
+
+# ---------------------------------------------------------------------------
 # seq_trace_send_recv -- the seq_trace EVENT surface (distinct from the
 # erlang:trace machinery above). A process with an active token + the
 # send/receive/print flags self-sends `hello`, receives it, and calls

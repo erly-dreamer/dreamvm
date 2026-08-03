@@ -36,6 +36,7 @@
 //! | procs_monotonic_ts          | trace_o2_events    | `[procs, monotonic_timestamp]`               |
 //! | procs_strict_monotonic_ts   | trace_o2_events    | `[procs, strict_monotonic_timestamp]`        |
 //! | dbg_smoke                   | dbg_trace_smoke    | self-driving :dbg flow (return_trace+message) |
+//! | self_gc_delivery            | trace_self_gc      | built-in process tracer self suppression     |
 //!
 //! The scenario list is intentionally EXTENSIBLE: the capture escript is
 //! generated from a data-driven `scenarios()` clause set, and adding a new
@@ -398,6 +399,7 @@ fn trace_fixture_for(name: &str) -> &str {
         n if n.starts_with("call_") => "trace_matchspec",
         n if n.starts_with("procs") => "trace_o2_events",
         "dbg_smoke" => "dbg_trace_smoke",
+        "self_gc_delivery" => "trace_self_gc",
         "seq_trace_send_recv" | "seq_trace_term_label" | "seq_trace_serial_state" => {
             "seq_trace_events"
         }
@@ -434,6 +436,7 @@ scenarios() ->
      {{"procs_monotonic_ts", fun() -> procs_scenario([monotonic_timestamp]) end}},
      {{"procs_strict_monotonic_ts", fun() -> procs_scenario([strict_monotonic_timestamp]) end}},
      {{"dbg_smoke", fun() -> dbg_scenario() end}},
+     {{"self_gc_delivery", fun() -> self_gc_delivery_scenario() end}},
      {{"seq_trace_send_recv", fun() -> seq_trace_scenario(run) end}},
      {{"seq_trace_term_label", fun() -> seq_trace_scenario(run_term_label) end}},
      {{"seq_trace_serial_state", fun() -> seq_trace_serial_state_scenario() end}}
@@ -491,6 +494,10 @@ dbg_scenario() ->
     code:ensure_loaded(dbg_trace_smoke),
     [normalize(M) || M <- dbg_trace_smoke:run()].
 
+self_gc_delivery_scenario() ->
+    code:ensure_loaded(trace_self_gc),
+    [trace_self_gc:run()].
+
 only_procs(Events) ->
     [E || E <- Events,
           lists:member(element(3, E),
@@ -528,7 +535,8 @@ mod tests {
     use super::trace_fixture_for;
 
     #[test]
-    fn sequential_trace_scenarios_share_their_real_fixture() {
+    fn trace_scenarios_map_to_their_real_fixtures() {
+        assert_eq!(trace_fixture_for("self_gc_delivery"), "trace_self_gc");
         assert_eq!(trace_fixture_for("seq_trace_send_recv"), "seq_trace_events");
         assert_eq!(
             trace_fixture_for("seq_trace_term_label"),

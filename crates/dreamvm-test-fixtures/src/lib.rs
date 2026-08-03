@@ -1132,6 +1132,11 @@ static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec
 // and the scheduler `running` in/out events.
 static TRACE_O2_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_o2_events.beam");
 
+// Built-in process-tracer self-delivery semantics: installing self as tracer
+// succeeds but suppresses delivery, while a distinct tracer still receives
+// the forced collection's start/end pair.
+static TRACE_SELF_GC_BEAM: &[u8] = include_bytes!("../fixtures/trace_self_gc.beam");
+
 // set_on_link / set_on_first_link trace-flag inheritance: a SOL/SOL1-traced
 // linker links to two parked targets; each target inherits the linker's procs
 // flag + tracer at link time and emits its own register/unregister procs pair
@@ -2320,6 +2325,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "trace_pattern_count" => TRACE_PATTERN_COUNT_BEAM,
         "trace_matchspec" => TRACE_MATCHSPEC_BEAM,
         "trace_o2_events" => TRACE_O2_EVENTS_BEAM,
+        "trace_self_gc" => TRACE_SELF_GC_BEAM,
         "trace_sol_events" => TRACE_SOL_EVENTS_BEAM,
         "trace_sos_events" => TRACE_SOS_EVENTS_BEAM,
         "trace_spawn_link_events" => TRACE_SPAWN_LINK_EVENTS_BEAM,
@@ -2785,6 +2791,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_matchspec",
         "trace_o2_events",
         "trace_pattern_count",
+        "trace_self_gc",
         "trace_session_smoke",
         "trace_sol_events",
         "trace_sos_events",

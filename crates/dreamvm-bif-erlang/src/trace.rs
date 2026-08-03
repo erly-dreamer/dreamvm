@@ -713,8 +713,10 @@ pub fn has_module_tracers() -> bool {
 /// directly. `tracee` selects the port-tracer association; `tracer` is the
 /// already-resolved process tracer used for the mailbox path.
 ///
-/// OTP: `send_to_tracer_nif_raw` (`erl_trace.c`) dispatches on the tracer kind
-/// -- `is_internal_pid` -> message send, `is_internal_port` -> driver output.
+/// OTP: `send_to_tracer_nif_raw` (`erl_trace.c`) dispatches on the tracer kind:
+/// `is_internal_pid` sends a message and `is_internal_port` writes driver output.
+/// The built-in process tracer first calls `erl_tracer_nif.c::enabled/3`,
+/// which discards an event when its tracer and tracee are the same process.
 fn route_trace_event_with_prepared_nif(
     table: &mut ProcessTable,
     tracee: &DreamPid,
@@ -737,7 +739,17 @@ fn route_trace_event_with_prepared_nif(
     }
     if let Some(port) = port_tracer_for(&tracee_identity) {
         PENDING_IP_TRACE.with(|q| q.borrow_mut().push((port.id(), msg)));
-    } else if prepared_nif_send.is_some_and(|prepared| {
+        return;
+    }
+    // This is the built-in `erl_tracer` process adapter's `enabled/3` rule,
+    // not a trace-installation rejection. `erlang:trace(self(), true, Flags)`
+    // still counts and records the tracee, but process-mailbox delivery cannot
+    // target that same exact resident identity. Custom module and port tracers
+    // have already retained their independent routing above.
+    if tracer == &tracee_identity {
+        return;
+    }
+    if prepared_nif_send.is_some_and(|prepared| {
         tracer.local_parts(table.identity_domain()).is_some()
             && table.stage_prepared_nif_send_trace(prepared, tracer, &msg)
     }) {
@@ -5384,6 +5396,20 @@ mod tests {
         } else {
             panic!("expected tuple");
         }
+    }
+
+    #[test]
+    fn builtin_process_tracer_discards_event_delivery_to_self() {
+        let vm = VmGuard::new();
+        let mut table = vm.process_table();
+        let tracee = table.spawn(SpawnOpts::default());
+
+        emit_gc_event(&mut table, &tracee, &tracee, "gc_minor_start", 128);
+
+        assert!(
+            pop_tracer_msg(&mut table, &tracee).is_none(),
+            "OTP's built-in erl_tracer discards events when tracer equals tracee"
+        );
     }
 
     /// The GC info proplist must contain all 12 OTP-verified keys in the
