@@ -521,6 +521,40 @@ thread_local! {
     static POOL: std::cell::RefCell<Pool> = std::cell::RefCell::new(Pool::new());
 }
 
+/// Physical route used to recycle a cons cell in observer-enabled builds.
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsPoolFreeRoute {
+    /// The freeing thread owns the slab and recycles the cell directly.
+    Local,
+    /// The live allocating thread will drain this cell from its remote queue.
+    RemoteEnqueue,
+    /// The allocating thread exited, but other live cells retain its slab.
+    OrphanAtomicRelease,
+    /// The allocating thread exited and this final cell reclaimed its slab.
+    OrphanFinalReclaim,
+    /// No ownership-registry entry existed, so the cell was leaked fail-safe.
+    UnregisteredLeak,
+}
+
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteFreeRoute {
+    Enqueued,
+    OrphanAtomicRelease,
+    OrphanFinalReclaim,
+    UnregisteredLeak,
+}
+
+#[cfg(feature = "test-observability")]
+pub(crate) type ConsPoolFreeResult = ConsPoolFreeRoute;
+#[cfg(not(feature = "test-observability"))]
+pub(crate) type ConsPoolFreeResult = ();
+#[cfg(feature = "test-observability")]
+type RemoteFreeResult = RemoteFreeRoute;
+#[cfg(not(feature = "test-observability"))]
+type RemoteFreeResult = ();
+
 /// Allocate a cons cell from the calling thread's pool. SAFE facade: the unsafe
 /// slot bookkeeping is internal.
 #[inline]
@@ -540,7 +574,7 @@ pub(crate) fn alloc_cell(head: Term, tail: Term) -> *mut ConsCell {
 /// `cell` came from [`alloc_cell`], its `head`/`tail` have already been moved
 /// out (via `ptr::read`), and it is freed exactly once and never used after.
 #[inline]
-pub(crate) unsafe fn free_cell(cell: *mut ConsCell) {
+pub(crate) unsafe fn free_cell(cell: *mut ConsCell) -> ConsPoolFreeResult {
     // `cell` points at the `cell` field of a `Slot`, the first union field, so
     // the slot pointer shares the address.
     let slot = cell as *mut Slot;
@@ -558,11 +592,28 @@ pub(crate) unsafe fn free_cell(cell: *mut ConsCell) {
             false
         }
     });
-    if !owned_locally {
-        // Rare: a cell allocated on another thread's pool (or a pool whose
-        // thread has already exited). Find its owner and either push onto the
-        // live owner's remote-free stack or, if the owner is gone, reclaim.
-        free_remote(slot);
+    #[cfg(feature = "test-observability")]
+    {
+        if owned_locally {
+            ConsPoolFreeRoute::Local
+        } else {
+            // Rare: a cell allocated on another thread's pool (or a pool whose
+            // thread has already exited). Find its exact physical release route.
+            match free_remote(slot) {
+                RemoteFreeRoute::Enqueued => ConsPoolFreeRoute::RemoteEnqueue,
+                RemoteFreeRoute::OrphanAtomicRelease => ConsPoolFreeRoute::OrphanAtomicRelease,
+                RemoteFreeRoute::OrphanFinalReclaim => ConsPoolFreeRoute::OrphanFinalReclaim,
+                RemoteFreeRoute::UnregisteredLeak => ConsPoolFreeRoute::UnregisteredLeak,
+            }
+        }
+    }
+    #[cfg(not(feature = "test-observability"))]
+    {
+        if !owned_locally {
+            // Preserve the feature-off cold path exactly: find the owner and
+            // enqueue or reclaim without constructing observation state.
+            free_remote(slot);
+        }
     }
 }
 
@@ -582,11 +633,14 @@ pub(crate) unsafe fn free_cell(cell: *mut ConsCell) {
 ///   zero the slab is reclaimed (the registry `Arc` kept its storage alive past
 ///   the allocating thread's death -- C4 section 9).
 #[cold]
-fn free_remote(slot: *mut Slot) {
+fn free_remote(slot: *mut Slot) -> RemoteFreeResult {
     let Some((store, shared)) = registry::owner_of(slot) else {
         // Unreachable for a cell from `alloc_cell` (every slab is registered).
         // Leak the single slot rather than risk a cross-pool double-free.
         debug_assert!(false, "cons slot with no registered owning pool");
+        #[cfg(feature = "test-observability")]
+        return RemoteFreeRoute::UnregisteredLeak;
+        #[cfg(not(feature = "test-observability"))]
         return;
     };
 
@@ -605,6 +659,9 @@ fn free_remote(slot: *mut Slot) {
 
     if owner_alive {
         shared.has_remote.store(true, Ordering::Release);
+        #[cfg(feature = "test-observability")]
+        return RemoteFreeRoute::Enqueued;
+        #[cfg(not(feature = "test-observability"))]
         return;
     }
 
@@ -622,7 +679,15 @@ fn free_remote(slot: *mut Slot) {
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
         registry::reclaim(store.start);
+        #[cfg(feature = "test-observability")]
+        return RemoteFreeRoute::OrphanFinalReclaim;
     }
+    #[cfg(feature = "test-observability")]
+    {
+        RemoteFreeRoute::OrphanAtomicRelease
+    }
+    #[cfg(not(feature = "test-observability"))]
+    {}
 }
 
 /// A process-global registry mapping each retained slab's address range to its

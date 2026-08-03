@@ -114,6 +114,13 @@ claim and cannot weaken the performance controls silently.
 - [ ] Add structural counters for term storage, fragments, resident lookups,
   route epochs, wake sequences, register publication, dynamic native work,
   statepoints, compilation, and code sharing.
+  - [x] Count term outer storage, cons backing, clone and release actions,
+    copy requests and representation modes, graph visits, and detach roots at the
+    physical ownership boundaries in every supported term feature shape.
+  - [ ] Take the term caller-thread snapshots at stopped scheduler boundaries
+    and add them to the assembled runtime packet.
+  - [ ] Add fragment, resident lookup, route epoch, wake sequence, register
+    publication, native, statepoint, compilation, and code-sharing families.
 - [ ] Add the decomposed 10K, 100K, and safe-capacity process-memory harness
   with a pinned-OTP control.
 - [ ] Add data-only BEAM CFG, use, def, effect, liveness-input, and source facts

@@ -54,6 +54,9 @@
 //! - `safe-cons-box` replaces the cons-cell slab allocator with the safe
 //!   per-cell `Box` implementation. If feature unification enables both, this
 //!   safe ownership path takes precedence over `unsafe-arena`.
+//! - `test-observability` exposes caller-thread physical storage and ownership
+//!   counters for maintainer measurement packets. Normal builds contain no
+//!   observer storage or recording statements.
 //!
 //! # BEAM term ordering
 //!
@@ -97,6 +100,8 @@ mod off_heap;
 pub mod portable_hash;
 mod repr_view;
 pub mod resource;
+#[cfg(feature = "test-observability")]
+mod storage_observation;
 #[allow(unsafe_code)]
 mod tagged;
 mod term;
@@ -158,6 +163,11 @@ pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, F
 pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
+#[cfg(feature = "test-observability")]
+pub use storage_observation::{
+    BoxedTermKind, TermCloneAction, TermConsStorage, TermCopyMode, TermCopyRequest, TermDropAction,
+    TermStorageObservationSnapshot, reset_term_storage_observation, take_term_storage_observation,
+};
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term, bigint_to_f64, biguint_to_f64};
 #[doc(hidden)]
 pub use term::{HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData};

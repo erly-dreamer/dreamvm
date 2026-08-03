@@ -8,6 +8,9 @@ description = "Tagged BEAM terms and VM-level identity types for DREAM"
 
 [features]
 default = []
+# Caller-thread counters for term storage, ownership, and graph-copy work.
+# Normal builds contain neither the counter storage nor recording calls.
+test-observability = []
 # Use one safe `Box` allocation per cons cell instead of the default
 # thread-local slab pool. This changes allocation only; term semantics and the
 # public API stay the same. See ADR 0009.

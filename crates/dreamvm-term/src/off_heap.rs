@@ -91,6 +91,8 @@ impl OffHeapTerm {
     /// or process-local boxed payload.
     #[inline]
     pub fn detach(t: &Term) -> OffHeapTerm {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_detach_root(crate::tagged::is_heap_word(t.raw_word()));
         if !crate::tagged::is_heap_word(t.raw_word()) {
             return OffHeapTerm(Term::from_raw_word(t.raw_word()));
         }

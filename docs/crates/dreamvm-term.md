@@ -318,6 +318,9 @@ contains its audited tagged-pointer kernel.
 - `unsafe-arena` enables process-owned cons regions, destination-aware deep
   copying, and the raw collector primitives in `arena_kernel`. The top-level
   `dreamvm` crate enables this feature by default.
+- `test-observability` exposes caller-thread counters for physical storage,
+  ownership, graph-copy, and detach work. Normal builds contain neither the
+  counter storage nor the recording statements.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -326,6 +329,46 @@ The slab pool and arena kernel are separate unsafe mechanisms. The slab pool
 amortizes cons allocation while retaining RAII; the arena feature changes cons
 ownership to the process GC. ADR 0009 governs their measurement and equivalent
 behavior requirements. ADR 0013 governs the always-present tagged-word kernel.
+
+### Focused storage observation
+
+`TermStorageObservationSnapshot` counts boxed outer allocations by payload
+family and separates sole-owner `Box`, process-local `Rc`, and detached `Arc`
+storage. Cons allocations separately identify owned boxes, the thread-local
+pool, process regions, and shared atomic cells. Region counts are recorded at
+the bump primitive, so they include constructor allocation and collector
+evacuation. Clone and drop counters name the physical action, including
+immediate and region no-ops, `Rc` and `Arc` retains or releases, owned cons-box
+release, local pool recycling, remote pool recycling, and independently owned
+structural copies. Consuming an owned projection records the same outer-owner
+release as `Drop` because both perform the same physical release.
+
+Pool release distinguishes direct local recycling, enqueue to a live remote
+owner, atomic orphan release after the owner exits, final orphan release with
+slab reclamation, and the fail-safe unregistered leak invariant. The latter
+must remain zero in every valid run.
+
+Graph-copy counters keep the requested destination (`current`, an explicit
+process region, or off-heap) separate from the effective representation mode.
+The latter distinguishes independently owned storage, the process-arena policy,
+the arena representation's out-of-slot mixed fallback, and shared off-heap
+storage. A process-arena graph can mix region cons cells and local `Rc` boxes,
+and a boxed-only graph can allocate no bump-region cons cells. Per-allocation
+counters remain the exact physical authority. Visit counters then identify cons,
+immediate, and per-family boxed cells traversed by the iterative copier. An
+immediate `copy_into` has its own bypass counter because it never enters a
+destination scope. Detach counters distinguish immediate roots from roots that
+require a graph copy. Every heap detach therefore appears in both
+`heap_detach_roots` and the off-heap graph-copy request and mode buckets;
+those dimensions overlap and must not be summed. The counters deliberately
+describe outer term storage; they do not claim allocator header bytes or infer
+the private allocation cost of nested binary, map, resource, or closure
+backing.
+
+Taking a snapshot resets only the calling thread. Stopped snapshots merge with
+saturating field-wise addition and retain no term value, address, scheduler,
+or VM identity. This makes the observer suitable for load-tolerant physical
+work packets while leaving normal execution structurally unchanged.
 
 Cross-thread slab frees find their owner through an immutable, address-sorted
 registry snapshot. Reads use `ArcSwap` and binary search without a shared lock;

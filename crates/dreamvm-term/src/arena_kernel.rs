@@ -859,6 +859,10 @@ impl Region {
         if let Some(last) = self.slabs.last_mut()
             && let Some(p) = last.bump(head_word, tail_word)
         {
+            #[cfg(feature = "test-observability")]
+            crate::storage_observation::record_cons_allocation(
+                crate::storage_observation::TermConsStorage::ProcessRegion,
+            );
             return p;
         }
         // No slab, or the last one is full: allocate a fresh slab and bump it.
@@ -867,6 +871,10 @@ impl Region {
             .bump(head_word, tail_word)
             .expect("a fresh slab always has room for the first cell");
         self.slabs.push(slab);
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_cons_allocation(
+            crate::storage_observation::TermConsStorage::ProcessRegion,
+        );
         p
     }
 

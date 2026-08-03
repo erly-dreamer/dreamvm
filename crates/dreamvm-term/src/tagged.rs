@@ -528,6 +528,11 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
     // word here; only `OffHeapTerm` certifies that the complete nested graph was
     // allocated with atomic backing before it can cross a thread boundary.
     if ALLOC_ATOMIC.with(|c| c.get()) {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_boxed_allocation(
+            &b,
+            crate::storage_observation::BoxedStorage::SharedArc,
+        );
         let addr = std::sync::Arc::into_raw(std::sync::Arc::new(b)).expose_provenance() as u64;
         debug_assert_eq!(
             addr & (TAG_MASK | BOXED_ATOMIC_FLAG),
@@ -536,6 +541,11 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
         );
         addr | TAG_BOXED | BOXED_ATOMIC_FLAG
     } else {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_boxed_allocation(
+            &b,
+            crate::storage_observation::BoxedStorage::LocalRc,
+        );
         let addr = std::rc::Rc::into_raw(std::rc::Rc::new(b)).expose_provenance() as u64;
         debug_assert_eq!(
             addr & (TAG_MASK | BOXED_ATOMIC_FLAG),
@@ -561,6 +571,11 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
 #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
 #[inline]
 pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_boxed_allocation(
+        &b,
+        crate::storage_observation::BoxedStorage::Owned,
+    );
     let addr = Box::into_raw(Box::new(b)).expose_provenance();
     (addr as u64) | TAG_BOXED
 }
@@ -586,6 +601,10 @@ pub(crate) fn tuple_from_elems(elems: TupleElems) -> Term {
 #[cfg(feature = "safe-cons-box")]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_cons_allocation(
+        crate::storage_observation::TermConsStorage::OwnedBox,
+    );
     let addr = Box::into_raw(Box::new(ConsCell { head, tail })).expose_provenance();
     (addr as u64) | TAG_CONS
 }
@@ -596,6 +615,10 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
 #[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_cons_allocation(
+        crate::storage_observation::TermConsStorage::ThreadLocalPool,
+    );
     let ptr = crate::cons_pool::alloc_cell(head, tail);
     (ptr.expose_provenance() as u64) | TAG_CONS
 }
@@ -622,6 +645,10 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
     let arena = crate::arena::current_arena_ptr();
     if arena.is_null() || arena == crate::arena::copy_into_sentinel() {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_cons_allocation(
+            crate::storage_observation::TermConsStorage::SharedArc,
+        );
         // No process arena in scope: immutable, heap-independent shared storage.
         // `ConsCell` is structurally !Send because its nested `Term`s carry the
         // process-local marker. The raw tagged word erases that type property;
@@ -828,6 +855,12 @@ pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
     // `clone_word` handed out. arc A: dispatch on the atomic flag -- an off-heap /
     // literal box is `Arc`, a process-local box is `Rc`; both share the
     // sole-owner-move / shared-deep-clone shape.
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_drop_action(if boxed_is_atomic(w) {
+        crate::storage_observation::TermDropAction::SharedBoxArcRelease
+    } else {
+        crate::storage_observation::TermDropAction::LocalBoxRcRelease
+    });
     if boxed_is_atomic(w) {
         let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
         match std::sync::Arc::try_unwrap(arc) {
@@ -850,6 +883,10 @@ pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
 #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
 #[inline]
 pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_drop_action(
+        crate::storage_observation::TermDropAction::OwnedBoxRelease,
+    );
     // SAFETY: by the fn contract `w` is a live boxed word consumed once;
     // `Box::from_raw` reclaims the exact allocation `boxed_alloc` produced.
     unsafe { *Box::from_raw(boxed_ptr(w)) }
@@ -871,6 +908,12 @@ unsafe fn boxed_drop(w: u64) {
     // exactly the strong reference this word represents; dropping it decrements and,
     // at zero, frees the `Boxed` (running its own `Drop`, SE-12). arc A: an atomic
     // (`Arc`, off-heap/literal) box vs a non-atomic (`Rc`, process-local) box.
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_drop_action(if boxed_is_atomic(w) {
+        crate::storage_observation::TermDropAction::SharedBoxArcRelease
+    } else {
+        crate::storage_observation::TermDropAction::LocalBoxRcRelease
+    });
     if boxed_is_atomic(w) {
         let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
         drop(arc);
@@ -979,6 +1022,10 @@ pub(crate) fn boxed_strong_count(_w: u64) -> usize {
 #[cfg(feature = "safe-cons-box")]
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
+    #[cfg(feature = "test-observability")]
+    crate::storage_observation::record_drop_action(
+        crate::storage_observation::TermDropAction::OwnedConsBoxRelease,
+    );
     // SAFETY: by the fn contract `w` is a live cons word consumed once;
     // `Box::from_raw` reclaims the exact allocation `cons_alloc` produced.
     let cell = unsafe { *Box::from_raw(cons_ptr(w)) };
@@ -1003,7 +1050,28 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     unsafe {
         let ptr = cons_ptr(w);
         let cell = ptr.read();
+        #[cfg(feature = "test-observability")]
+        let route = crate::cons_pool::free_cell(ptr);
+        #[cfg(not(feature = "test-observability"))]
         crate::cons_pool::free_cell(ptr);
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_drop_action(match route {
+            crate::cons_pool::ConsPoolFreeRoute::Local => {
+                crate::storage_observation::TermDropAction::PoolConsLocalRecycle
+            }
+            crate::cons_pool::ConsPoolFreeRoute::RemoteEnqueue => {
+                crate::storage_observation::TermDropAction::PoolConsRemoteEnqueue
+            }
+            crate::cons_pool::ConsPoolFreeRoute::OrphanAtomicRelease => {
+                crate::storage_observation::TermDropAction::PoolConsOrphanAtomicRelease
+            }
+            crate::cons_pool::ConsPoolFreeRoute::OrphanFinalReclaim => {
+                crate::storage_observation::TermDropAction::PoolConsOrphanFinalReclaim
+            }
+            crate::cons_pool::ConsPoolFreeRoute::UnregisteredLeak => {
+                crate::storage_observation::TermDropAction::PoolConsUnregisteredLeak
+            }
+        });
         (cell.head, cell.tail)
     }
 }
@@ -1020,6 +1088,10 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     if cons_is_shared(w) {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_drop_action(
+            crate::storage_observation::TermDropAction::SharedConsArcRelease,
+        );
         // SAFETY: the shared flag proves `cons_alloc` produced this exact raw
         // `Arc` pointer, and the consumed word owns one strong reference.
         let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(w) as *const ConsCell) };
@@ -1028,6 +1100,10 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
             Err(cell) => (cell.head.clone(), cell.tail.clone()),
         }
     } else {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_drop_action(
+            crate::storage_observation::TermDropAction::RegionConsNoop,
+        );
         // SAFETY: an unflagged word names an arena-owned cell. Borrow it for the
         // two share-safe clones; the region retains the original fields.
         unsafe {
@@ -1090,6 +1166,10 @@ fn queue_drop_child(worklist: &mut DropWorklist, term: Term) {
     if is_heap_word(term.raw_word()) {
         push_drop_term(worklist, term);
     } else {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_drop_action(
+            crate::storage_observation::TermDropAction::ImmediateNoop,
+        );
         // The child was moved out of its parent, but immediates own no payload
         // and need no worklist entry or `Drop` call.
         let _ = term.into_raw_forget();
@@ -1112,6 +1192,10 @@ impl Drop for DropWorkGuard {
 pub(crate) fn drop_word(w: u64) {
     let tag = w & TAG_MASK;
     if tag != TAG_BOXED && tag != TAG_CONS {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_drop_action(
+            crate::storage_observation::TermDropAction::ImmediateNoop,
+        );
         return;
     }
 
@@ -1120,6 +1204,10 @@ pub(crate) fn drop_word(w: u64) {
     // root worklist setup.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     if tag == TAG_CONS && !cons_is_shared(w) {
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_drop_action(
+            crate::storage_observation::TermDropAction::RegionConsNoop,
+        );
         return;
     }
 
@@ -1185,8 +1273,16 @@ fn drop_one_word(w: u64) -> DropStep {
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         TAG_CONS => {
             if !cons_is_shared(w) {
+                #[cfg(feature = "test-observability")]
+                crate::storage_observation::record_drop_action(
+                    crate::storage_observation::TermDropAction::RegionConsNoop,
+                );
                 return DropStep::Done;
             }
+            #[cfg(feature = "test-observability")]
+            crate::storage_observation::record_drop_action(
+                crate::storage_observation::TermDropAction::SharedConsArcRelease,
+            );
             // SAFETY: the shared flag proves this word came from the Arc
             // fallback, and this `Term` owns one strong reference.
             let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(w) as *const ConsCell) };
@@ -1224,8 +1320,14 @@ pub(crate) fn clone_word(w: u64) -> u64 {
     #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
     {
         if !is_heap_word(w) {
+            #[cfg(feature = "test-observability")]
+            crate::storage_observation::record_clone_action(
+                crate::storage_observation::TermCloneAction::ImmediateWordCopy,
+            );
             return w;
         }
+        #[cfg(feature = "test-observability")]
+        crate::storage_observation::record_structural_clone_root();
         copy_tree_word(w)
     }
 
@@ -1234,7 +1336,15 @@ pub(crate) fn clone_word(w: u64) -> u64 {
         // SAFETY: `w` is a live boxed word; `boxed_clone_word` produces another
         // owned reference to the SAME payload word with its Rc/Arc strong count
         // bumped (intra-process sharing, SE-10/9.11.2 #1).
-        TAG_BOXED => unsafe { boxed_clone_word(w) },
+        TAG_BOXED => {
+            #[cfg(feature = "test-observability")]
+            crate::storage_observation::record_clone_action(if boxed_is_atomic(w) {
+                crate::storage_observation::TermCloneAction::SharedBoxArcRetain
+            } else {
+                crate::storage_observation::TermCloneAction::LocalBoxRcRetain
+            });
+            unsafe { boxed_clone_word(w) }
+        }
         // C4 copying-collector flip (C2 component 2, design section 9.3.3): an
         // arena cons is a verbatim word copy because the GC decides its
         // lifetime. A flagged off-heap cons is also a word copy after acquiring
@@ -1242,15 +1352,30 @@ pub(crate) fn clone_word(w: u64) -> u64 {
         // goes through `Term::copy_into`.
         TAG_CONS => {
             if cons_is_shared(w) {
+                #[cfg(feature = "test-observability")]
+                crate::storage_observation::record_clone_action(
+                    crate::storage_observation::TermCloneAction::SharedConsArcRetain,
+                );
                 // SAFETY: the shared flag proves `cons_alloc` produced this
                 // live Arc pointer. The returned word owns the new reference.
                 unsafe {
                     std::sync::Arc::increment_strong_count(cons_ptr(w) as *const ConsCell);
                 }
+            } else {
+                #[cfg(feature = "test-observability")]
+                crate::storage_observation::record_clone_action(
+                    crate::storage_observation::TermCloneAction::RegionConsWordCopy,
+                );
             }
             w
         }
-        _ => w, // immediate: a true word copy
+        _ => {
+            #[cfg(feature = "test-observability")]
+            crate::storage_observation::record_clone_action(
+                crate::storage_observation::TermCloneAction::ImmediateWordCopy,
+            );
+            w
+        } // immediate: a true word copy
     }
 }
 
@@ -1288,6 +1413,8 @@ fn copy_tree_word(root: u64) -> u64 {
                 payload,
                 Boxed::Tuple(_) | Boxed::Map(_) | Boxed::Fun(_) | Boxed::NativeRecord(_)
             ) {
+                #[cfg(feature = "test-observability")]
+                crate::storage_observation::record_copied_word(Tag::Boxed, Some(payload));
                 return boxed_alloc(clone_leaf(payload));
             }
         }
@@ -1302,11 +1429,18 @@ fn copy_tree_word(root: u64) -> u64 {
     while let Some(frame) = work.pop() {
         match frame {
             CopyFrame::Visit(source) => match source & TAG_MASK {
-                TAG_CONS => schedule_compound(source, CopyKind::Cons, 2, &mut work, &mut results),
+                TAG_CONS => {
+                    #[cfg(feature = "test-observability")]
+                    crate::storage_observation::record_copied_word(Tag::Cons, None);
+                    schedule_compound(source, CopyKind::Cons, 2, &mut work, &mut results);
+                }
                 TAG_BOXED => {
                     // SAFETY: every scheduled source word remains owned by the
                     // borrowed root graph for the duration of this copy.
-                    match unsafe { boxed_ref(source) } {
+                    let payload = unsafe { boxed_ref(source) };
+                    #[cfg(feature = "test-observability")]
+                    crate::storage_observation::record_copied_word(Tag::Boxed, Some(payload));
+                    match payload {
                         Boxed::Tuple(elems) => schedule_compound(
                             source,
                             CopyKind::Tuple,
@@ -1338,7 +1472,11 @@ fn copy_tree_word(root: u64) -> u64 {
                         leaf => results.push(Term::from_raw_word(boxed_alloc(clone_leaf(leaf)))),
                     }
                 }
-                _ => results.push(Term::from_raw_word(source)),
+                _ => {
+                    #[cfg(feature = "test-observability")]
+                    crate::storage_observation::record_copied_word(classify(source), None);
+                    results.push(Term::from_raw_word(source));
+                }
             },
             CopyFrame::Resume {
                 source,
@@ -2029,6 +2167,12 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
 /// take is internal; `t` is forgotten so its `Drop` does not double-free.
 pub(crate) fn into_owned(t: Term) -> ReprOwned {
     let w = t.into_raw_forget();
+    #[cfg(feature = "test-observability")]
+    if !is_heap_word(w) {
+        crate::storage_observation::record_drop_action(
+            crate::storage_observation::TermDropAction::ImmediateNoop,
+        );
+    }
     match classify(w) {
         Tag::Small(n) => ReprOwned::Int(n),
         // Immediate atom: no boxed payload to take; clone the canonical

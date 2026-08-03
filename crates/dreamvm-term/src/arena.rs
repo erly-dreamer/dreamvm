@@ -128,10 +128,53 @@ impl Arena<'_> {
     // Only the refcounting flip's `copy_into` consults this (to choose atomic
     // vs non-atomic boxes for cross-thread-shared off-heap copies); gated to
     // that build so the RAII flip doesn't carry it as dead code.
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg(any(
+        feature = "test-observability",
+        all(not(feature = "safe-cons-box"), feature = "unsafe-arena")
+    ))]
     #[inline]
     pub(crate) fn is_off_heap(&self) -> bool {
         self.dest == copy_into_sentinel()
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[inline]
+    fn copy_observation(
+        &self,
+    ) -> (
+        crate::storage_observation::TermCopyRequest,
+        crate::storage_observation::TermCopyMode,
+    ) {
+        use crate::storage_observation::{TermCopyMode, TermCopyRequest};
+
+        let request = if self.dest.is_null() {
+            TermCopyRequest::Current
+        } else if self.is_off_heap() {
+            TermCopyRequest::OffHeap
+        } else {
+            TermCopyRequest::ExplicitProcessRegion
+        };
+
+        #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+        let mode = TermCopyMode::IndependentOwned;
+
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        let mode = if self.is_off_heap() {
+            TermCopyMode::SharedOffHeap
+        } else if !self.dest.is_null() {
+            TermCopyMode::ProcessArena
+        } else {
+            let current = current_arena_ptr();
+            if current.is_null() {
+                TermCopyMode::ArenaFallback
+            } else if current == copy_into_sentinel() {
+                TermCopyMode::SharedOffHeap
+            } else {
+                TermCopyMode::ProcessArena
+            }
+        };
+
+        (request, mode)
     }
 }
 
@@ -954,8 +997,15 @@ impl Term {
         // independent by construction (no heap payload to share), so this is
         // identical to the full path for immediates in both collector modes.
         if !crate::tagged::is_heap_word(self.raw_word()) {
+            #[cfg(feature = "test-observability")]
+            crate::storage_observation::record_immediate_copy_root();
             return Term::from_raw_word(self.raw_word());
         }
+        #[cfg(feature = "test-observability")]
+        let _observation = {
+            let (request, mode) = dest.copy_observation();
+            crate::storage_observation::CopyIntoObservationGuard::enter(request, mode)
+        };
         let _scope = CurrentArena::enter(dest);
         // In the independently-owned representations, Clone structurally copies
         // the complete graph. Behaviour-identical to `self.clone()`.

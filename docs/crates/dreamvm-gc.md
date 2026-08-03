@@ -201,7 +201,8 @@ claim of negligible overhead.
 ### Focused collection observation
 
 The non-default `test-observability` feature exposes caller-thread reset and
-take operations for exact collection counters. Request counts are recorded at
+take operations for exact collection counters and forwards the term crate's
+separate physical-storage observer. Request counts are recorded at
 the public minor, major, and hibernate entries. Pass counts are recorded only
 by the collector cores, after policy has selected the pass, so a minor request
 that escalates reports one minor request, one escalation, and one major/full

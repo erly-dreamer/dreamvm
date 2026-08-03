@@ -13,9 +13,9 @@ default = []
 # Enabling it forwards the matching term representation feature and permits the
 # two audited unsafe boundaries described below. See ADR 0009.
 unsafe-arena = ["dreamvm-term/unsafe-arena"]
-# Caller-thread counters for focused collection measurements. Normal builds
-# contain neither the counter storage nor recording calls.
-test-observability = []
+# Caller-thread counters for focused collection and term-storage measurements.
+# Normal builds contain neither the counter storage nor recording calls.
+test-observability = ["dreamvm-term/test-observability"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

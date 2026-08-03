@@ -3271,8 +3271,12 @@ mod tests {
     #[test]
     fn arena_gc_observation_counts_requests_passes_roots_and_words_exactly() {
         use crate::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
+        use dreamvm_term::{
+            TermConsStorage, reset_term_storage_observation, take_term_storage_observation,
+        };
 
         reset_gc_observation();
+        reset_term_storage_observation();
         let mut heap = ProcessHeap::new();
         heap.set_max_minor_gcs(1);
         let arena = install_for_test(&mut heap);
@@ -3325,6 +3329,12 @@ mod tests {
             }
         );
         assert_eq!(take_gc_observation(), GcObservationSnapshot::default());
+        let term_storage = take_term_storage_observation();
+        assert_eq!(
+            term_storage.cons_allocations[TermConsStorage::ProcessRegion.index()],
+            11,
+            "four constructor cells plus seven GC survivor bumps"
+        );
 
         {
             let mut roots = Rootset::with_capacity(1);
