@@ -235,11 +235,33 @@ The feature-gated RA-6 register-storage tournament consumes the same bound
 overlay unchanged. Its one-pass canonical source replay preserves logical
 uses, definitions, actions, effects, statepoint subsites, and exact root
 contracts while comparing physical storage policies outside this crate. A
-`BackendDataflow` contract remains unavailable and takes a separately counted
-full-logical-extent fallback in the shadow; the tournament does not promote
-that fallback into an IR fact or backend map. See the
+`BackendDataflow` contract takes a separately counted full-logical-extent
+fallback in that shadow; the tournament does not promote that fallback into an
+IR fact or backend map. The later statepoint liveness producer consumes the
+same overlay independently and never treats tournament output as semantic
+evidence. See the
 [running-register storage tournament](../perf/experiments/register-storage-tournament.md)
 for the retained work and density evidence.
+
+The first statepoint liveness producer now resolves whole-instruction
+`BackendDataflow` inputs from this overlay. It runs one bounded backward
+fixed-point over exact term uses and outcome transfers. Logical registers are
+represented by the canonical sparse vocabulary actually named by verified
+facts, ordered X then Y, rather than a bank sized from the greatest encoded
+register index. Instruction-input timing is explicit: the result describes
+values live before definitions and outcome commit, and cannot be reused for an
+internal `bs_match` or `catch_end` subsite.
+
+One semantic fact is intentionally still missing. Semantic analysis internally
+tracks an open frame's removed-slot coordinate, but
+`FrameTransfer::Restore` projects only the restored public frame size. After a
+`trim`, an exception edge can restore older slots whose source-to-target Y
+mapping cannot be recovered from `CompilerExecutionIr`. The statepoint
+liveness producer is the first named consumer of that coordinate and rejects
+every reachable restore transfer rather than rooting all Y registers. Its
+coverage packet counts those rejections so the next semantic extension can be
+prioritized from real functions. The first producer does not extend this IR or
+guess the missing mapping.
 
 The VM-neutral overlay source key may key reusable semantic analysis. It must
 never key executable material or recover a VM-local binding. Any executable

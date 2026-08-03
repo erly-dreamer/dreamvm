@@ -378,12 +378,73 @@ supplied inventory order determine stable descriptor and blocker ordering.
 
 This certificate is deliberately not native admission. It proves no runtime
 allocation, location lifetime, publication ordering, code binding, lowering,
-or machine-code property. Production result construction is intentionally
-impossible: the evidence and result constructors exist only in verifier tests
-until real shared compiler authorities produce liveness, allocation,
-synchronization, action reconstruction, and reduction policy. The module is
-crate-private, so this provisional vocabulary is not part of the published
-API.
+or machine-code property. General result construction remains impossible.
+There is no builder, setter, `Default`, serialization form, or externally
+mintable evidence. The module is crate-private, so this provisional vocabulary
+is not part of the published API.
+
+The first real compiler evidence producer resolves only whole-instruction
+`BackendDataflow` logical roots. It computes canonical X-then-Y live-in sets
+from exact `CompilerExecutionIr` term uses and each reachable outcome's
+definitions, X clobber, frame transfer, and successor. A deterministic
+backward worklist and canonical predecessor order make both roots and work
+counters reproducible. The dense bitset vocabulary contains only registers
+named by verified facts or their exact trim-remap closure; it never allocates
+through the largest `u16` index. All payload and node-times-bitset arithmetic
+is checked before allocation. Producer-owned analysis storage is bounded to
+256 MiB per function and deterministic work to 100 million units. Allocation
+failure and either bound return typed analysis blockers. The verifier's
+independent rejection payload and the borrowed execution overlay are not
+misreported as producer-owned storage.
+
+A work unit is one modeled item visit. The budget charges every instruction,
+action, statepoint, register fact, trim candidate, predecessor, worklist item,
+bitset word, output root, and partial-result packaging visit. It charges both
+trim-closure traversals in every round, live-vocabulary visits even when their
+bits are clear, scratch initialization and row copies, and canonical
+predecessor requeue scans. Binary searches reserve their maximum tree depth.
+Each sort and dedup reserves `n * ceil(log2(n)) + n` units before it runs. The
+limit is checked before each bulk phase and inside data-dependent fixed-point
+loops, so no producer-owned unbounded scan or sort sits outside the model.
+Partial verifier results join produced sites by one checked canonical cursor;
+they never rescan the full site inventory or build a second index.
+
+The producer reports exact structural counters for nodes, actions, sites,
+registers, trim closure, worklist operations, transfers, use and definition
+visits, clobber and frame mappings, bitset operations, changes, roots, and
+empty root sets. Its memory packet separates owner, requested payload, and
+retained-capacity bytes for the vocabulary, live-in matrix, predecessor counts
+and index, worklist, scratch row, site roots, and partial verifier results.
+These are counter-based observations with no wall-time, host-load, or cgroup
+dependency. Analysis rejection retains only the first canonical typed blocker
+and counts omitted blockers, so it has no hidden blocker-vector capacity.
+
+The requested-memory peak is
+`max(trim closure transient peak, retained analysis bytes)`. Fixed retained
+analysis bytes include the observation owner, actual sparse-vocabulary
+capacity, live matrix, both row indexes, predecessor owners and counts,
+pre-dedup predecessor payload reservation, work stack and membership bytes,
+and the scratch row. Site owners and roots, then partial verifier-result owners
+and cloned roots, accumulate on that fixed base. The producer checks each
+concurrent request before allocation and records the final retained and peak
+values separately. Allocator headers and rounding remain explicitly outside
+the requested-payload denominator.
+
+The narrow audit constructor populates only this evidence family. Every other
+compiler field remains absent, and the existing schema verifier must return a
+typed rejection. The audit API can return roots and a rejection packet, but it
+has no certificate, code pointer, artifact manifest, runtime binding, cache or
+publication entry, dispatch selector, or native-admission result. A surprising
+verifier acceptance is itself represented as an audit failure and the
+certificate is dropped.
+
+Statepoint timing is fixed at instruction input, before definitions and outcome
+commit. Internal subsites reject instead of borrowing instruction-wide
+liveness. `Preserve`, `Open`, `Close`, and `Trim` frame transfers are handled
+exactly. A reachable `Restore` rejects because `CompilerExecutionIr` does not
+yet retain the removed-slot coordinate needed to map restored Y registers;
+proof-dependent reachability or transfer facts also reject before the dense
+matrix is allocated.
 
 The first live integration point is
 `JitCompiler::compile_function_with_ext_inner`, after it analyzes and binds the
@@ -391,10 +452,13 @@ selected `FunctionIr`. The matching object integration point is
 `ArtifactModulePlanner::plan_entry`, after the same function analysis and
 before it commits a definition recipe. Both paths must call the same schema
 verifier with evidence from the same producer. Neither call exists yet.
-`BackendDataflow`, compiler-created term liveness, internal-subsite action
-attribution, runtime storage lifetime and binding, synchronization authority,
-reduction policy, and finalized lowering audit remain fail-closed work rather
-than facts inferred by either emitter.
+The producer has no ordinary compiler invocation in this slice. Future live
+and static consumers must invoke this same authority at the named boundaries;
+neither may rederive liveness from emitter diagnostics. Compiler-created term
+liveness, the restore coordinate, internal-subsite action attribution, runtime
+storage lifetime and binding, synchronization authority, reduction policy, and
+finalized lowering audit remain fail-closed work rather than facts inferred by
+either emitter.
 
 Portable literals and select-case vectors are embedded as canonical object
 data, as are pointer-free operand vectors. The current bit-syntax command

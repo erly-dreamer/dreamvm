@@ -1105,6 +1105,17 @@ The verifier requires:
 An unsupported or ambiguous fact rejects the definition. The backend does not
 reconstruct missing BEAM semantics from an opcode name.
 
+The first shared producer now resolves item 7 only at whole-instruction input
+sites. It runs a bounded deterministic backward fixed-point over the exact
+`CompilerExecutionIr` actions and reports sparse X-then-Y roots. It is a shadow
+audit with no live JIT or static AOT invocation. Its narrow partial evidence is
+always passed to the complete verifier with every later compiler evidence
+family absent, so this slice can return only a typed rejection. That boundary
+collects real coverage without creating a second admission path.
+Its work bound covers every producer-owned unbounded scan, search, sort,
+fixed-point iteration, and packaging pass. Its requested-memory peak separates
+transient trim closure from concurrently retained analysis and output storage.
+
 ### Descriptor invariants
 
 For each reachable statepoint and native exit, the verifier proves:
@@ -1395,10 +1406,14 @@ It cannot change descriptor semantics or introduce a second term kernel.
 
 - the migrated term word, compacting heap, and unified root inventory are not
   yet the unconditional production kernel;
-- the static schema precursor has no production liveness, allocation,
+- the static schema precursor has a rejection-only logical-register liveness
+  producer for whole-instruction `BackendDataflow`, but no live or static
+  compiler invocation, compiler-created dynamic-term liveness, allocation,
   synchronization, action-reconstruction, reduction, or interrupt-policy
-  producer, so current `BackendDataflow` and compiler-created dynamic term
-  roots remain unresolved for production;
+  producer;
+- exception restore transfers lack the removed-slot coordinate required to map
+  trimmed Y registers, so the liveness audit counts and rejects every reachable
+  restore until semantic IR carries that exact fact;
 - instruction-wide CFG actions do not yet attribute exact actions to internal
   `bs_match` and `catch_end` subsites;
 - static word extents and resident-slot compatibility do not prove runtime

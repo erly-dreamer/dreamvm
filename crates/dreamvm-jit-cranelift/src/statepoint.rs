@@ -7,13 +7,15 @@
 //! The certificate is not native admission: it proves no runtime allocation,
 //! location lifetime, publication, lowering, binding, or machine-code fact.
 //! Live JIT and static AOT can eventually share this value contract, but no
-//! production producer or consumer exists yet.
+//! compiler path or admission consumer invokes it yet.
 //!
-//! Production result construction is intentionally impossible. Evidence and
-//! result constructors exist only in this module's tests until real compiler
-//! liveness, allocation, synchronization, and policy authorities land. Hash
-//! maps and sets are lookup aids only; source order and supplied inventory
-//! order determine descriptor and blocker ordering.
+//! General result construction is intentionally impossible. One narrow shadow
+//! producer can populate only whole-instruction backend-dataflow roots, then
+//! must return the verifier's rejection while every later evidence family is
+//! absent. All other constructors remain test-only until real compiler
+//! allocation, synchronization, and policy authorities land. Hash maps and
+//! sets are lookup aids only; source order and supplied inventory order
+//! determine descriptor and blocker ordering.
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -26,6 +28,8 @@ use dreamvm_ir::{
     SemanticEffectKind, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
 };
 use thiserror::Error;
+
+mod liveness;
 
 /// Current static statepoint descriptor schema.
 pub const STATEPOINT_SCHEMA_VERSION: StatepointSchemaVersion = StatepointSchemaVersion::V1;
@@ -577,12 +581,21 @@ impl StaticStatepointDescriptor {
     }
 }
 
-/// Exact backend-dataflow register result for one semantic statepoint.
+/// Exact backend-dataflow register result before instruction definitions and
+/// outcome commit at one whole-instruction semantic statepoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompilerDataflowRootResult {
     source: InstructionSource,
     subsite: InstructionSubsite,
+    timing: CompilerDataflowRootTiming,
     roots: Box<[Register]>,
+}
+
+/// Exact semantic phase owned by compiler dataflow roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompilerDataflowRootTiming {
+    /// Immediately before instruction definitions and outcome commit.
+    BeforeInstruction,
 }
 
 #[cfg(test)]
@@ -591,6 +604,7 @@ impl CompilerDataflowRootResult {
         Self {
             source: statepoint.source,
             subsite: statepoint.subsite,
+            timing: CompilerDataflowRootTiming::BeforeInstruction,
             roots: roots.into(),
         }
     }
@@ -782,9 +796,11 @@ impl CompilerExceptionResolution {
 /// "the producer has not supplied this fact." The verifier never fills an
 /// absent inventory with a conservative approximation.
 ///
-/// Private fields plus test-only constructors make this type unconstructible
-/// in production. The eventual producer must be implemented beside the real
-/// shared compiler analyses rather than by exposing general-purpose setters.
+/// Private fields plus the absence of general-purpose constructors keep this
+/// type unconstructible outside its owning analyses. The narrow liveness audit
+/// constructs it beside the real backend-dataflow producer with every other
+/// evidence family absent. Later producers must follow that pattern rather
+/// than exposing builders or setters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatepointCompilerResult {
     statepoint: ExecutionStatepoint,
@@ -1851,7 +1867,9 @@ fn root_values(
                 });
                 Vec::new()
             }
-            Some(dataflow) => dataflow.roots.to_vec(),
+            Some(dataflow) => match dataflow.timing {
+                CompilerDataflowRootTiming::BeforeInstruction => dataflow.roots.to_vec(),
+            },
         },
         StatepointRoots::LiveXPrefix(live) => {
             if result.backend_dataflow.is_some() {

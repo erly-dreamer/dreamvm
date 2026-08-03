@@ -1,9 +1,10 @@
 # Current-native statepoint observation
 
 - **Lever**: Attribute current JIT code shape, semantic statepoints, register
-  publication, and code lifetime before choosing the RA-6 execution design.
-- **Status**: Retained current-control packet.
-- **Scope**: Diagnostic compilation and focused runtime observation only.
+  publication, code lifetime, and the first logical liveness producer.
+- **Status**: Retained current-control and rejection-only producer packet.
+- **Scope**: Diagnostic compilation, focused runtime observation, and shadow
+  compiler liveness only.
 - **Decision**: Keep the packet as the current-mechanism control. Do not treat
   its home-based frame ABI as the target design.
 
@@ -206,6 +207,94 @@ entered by the runtime event. `JitCodeObservation` separately proves ownership
 and reclamation for an observed compiler, without merging that lifetime with
 the runtime denominator.
 
+## First backend-dataflow producer evidence
+
+The current-native packet above remains a control for the old emitter. The
+first real statepoint producer now adds a separate compiler-analysis
+denominator: one exact `CompilerExecutionIr` function. It does not consume
+current-native frame homes, publications, CLIF, machine bytes, or runtime
+events as liveness evidence. The same backend-neutral analysis is intended for
+the future live JIT boundary and static AOT planning boundary, but neither
+compiler path invokes it yet.
+
+The producer computes logical live-in registers for whole-instruction
+`BackendDataflow` requests. Statepoint timing is before instruction definitions
+and outcome commit. The canonical sparse vocabulary contains only registers
+named by verified facts or their exact trim-remap closure, ordered X then Y. A
+deterministic backward worklist applies every outcome's definitions, X
+clobber, frame transfer, and successor. Internal subsites reject rather than
+reuse instruction-wide liveness.
+
+Committed real BEAM fixtures pin the first exact results:
+
+| Fixture function and site | Exact roots |
+| --- | --- |
+| `trace_events:send_msg/2`, send commit | `X0`, `X1`, `Y0` |
+| `trace_events:recv_one/0`, remove-message commit | `X0` |
+| `trace_events:recv_one/0`, timeout commit | empty |
+
+The send result proves both explicit instruction inputs and a Y value live
+through the successful commit. The two mailbox outcomes prove that
+outcome-specific definitions and clobbers distinguish a nonempty live set from
+an exact empty set. `wait_timeout_test:block/0` pins deterministic fixed-point
+requeues around a receive cycle. `bif_reduction_cost:reds/1` covers preserve,
+open, close, and chained trim transfers. The trim-focused unit packet starts
+from only `Y0` and proves closure adds `Y1` and `Y2`, so sparse allocation does
+not depend on incidental allocate definitions.
+
+The analysis reports exact counters for canonical and reachable instructions,
+CFG actions, statepoint sites, register facts and trim closure, worklist pops
+and requeues, transfer evaluations, use and definition visits, X clobbers,
+frame remaps, bitset word operations, live-in changes, emitted roots, and empty
+sets. Producer-owned memory reports the observation owner, sparse vocabulary
+requested and capacity bytes, live-in matrix, row indexes, predecessor counts,
+predecessor owners and payload, worklist, scratch row, output owners and roots,
+and partial verifier result owners and payload. Requested analysis storage is
+checked against a 256 MiB per-function bound before allocation. Deterministic
+analysis work is checked against 100 million units. These are load-tolerant
+counters with no quiet-host, wall-time, or cgroup requirement. The borrowed
+execution overlay, allocator rounding, and the independent verifier rejection
+payload are excluded explicitly.
+
+The work denominator charges modeled visits across all producer-owned scans,
+including both passes of every trim-closure round, preprocessing and output
+construction, live-vocabulary checks for clear and set bits, predecessor
+requeue scans, scratch initialization, row comparison and copying, and partial
+verifier-result packaging. Binary searches reserve their maximum tree depth;
+sort and dedup phases reserve `n * ceil(log2(n)) + n` units before execution.
+The cap is therefore a load-independent complexity bound, not just a count of
+successful fixed-point transfers. Partial-result packaging joins sites with a
+single checked canonical cursor, so that phase is linear without another
+allocation.
+
+Requested peak memory is the maximum of the transient trim-closure peak and
+the retained analysis base plus site-root and partial-result outputs. The base
+includes the observation owner, actual vocabulary capacity, live matrix, row
+indexes, predecessor owners, counts and pre-dedup payload reservation,
+worklist storage, and scratch row. The packet reports current retained and peak
+requested bytes separately; allocator headers and rounding remain excluded.
+
+The output remains rejection-only. A crate-private constructor populates exact
+backend-dataflow evidence and leaves compiler-created term roots, storage,
+materialization, locations, synchronization, reload, actions, effects, policy,
+and exception evidence absent. The complete verifier must therefore reject.
+Tests require `BackendDataflowUnresolved` to disappear at supported sites while
+later typed blockers remain. No certificate, executable address, artifact,
+binding, cache entry, publication, dispatch selection, or admission result can
+leave this audit.
+
+A reachable `FrameTransfer::Restore` is a measured blocker. Semantic analysis
+internally knows the removed-slot coordinate, but `CompilerExecutionIr`
+currently retains only the restored frame size. After `trim`, that is
+insufficient to map restored Y registers exactly. The producer counts restore
+transfers, retains the first canonical typed blocker, counts additional omitted
+blockers, and allocates no dense matrix for the rejected function. The
+`bif_reduction_cost:binary_to_list_catch/1` fixture pins this behavior. The
+single unresolved atomic tail-transfer function in
+`otp/application_controller` similarly proves that unresolved and
+proof-dependent facts fail before allocation rather than receiving a
+conservative root set.
+
 ## Explicit gaps
 
 The packet reports the following as unavailable instead of estimating them:
@@ -238,6 +327,10 @@ The fixed-function tests require:
 Run the focused control with:
 
 ```console
+cargo test -p dreamvm-jit-cranelift --lib \
+  statepoint::liveness::tests
+cargo test -p dreamvm-jit-cranelift --lib --no-default-features \
+  --features term-heap-kernel-migration statepoint::liveness::tests
 cargo test -p dreamvm-jit-cranelift --test code_observation \
   --features test-observability,unsafe-jit
 cargo test -p dreamvm-jit-cranelift --test native_boundary_observability \
