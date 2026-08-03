@@ -262,6 +262,15 @@ using exact shadow-protocol counters and Rust payload sizes. It selects the
 reservation handshake for a bounded proof while leaving production scheduling
 unchanged until record ownership has a concrete run-lease mapping.
 
+The load-tolerant
+[PID-directory and resident-layout tournament](experiments/pid-directory-resident-layout-tournament.md)
+compares current maps with segmented boxed, stable leased, and split indexed
+residency using exact shadow-protocol counters and declared Rust layout bytes.
+It selects segmented stable ingress plus a scheduler-local boxed resident for
+the close/reuse proof while leaving production storage unchanged. Its
+one-GiB population is explicitly a known-layout byte-budget calculation, not a
+safe capacity.
+
 The collection totals include scheduler-owned slot-boundary, hibernate, and
 taskless process passes. Socket-list totals cover the `dreamvm-bif-inet`
 builders reached by passive TCP receive and passive binary `{header, N}` only.
@@ -401,3 +410,6 @@ The durable implementation queue belongs in
   source-locked cost and scheduler-ownership audit for the Rustler adapter.
 - [experiments/owner-granted-balancing-tournament.md](experiments/owner-granted-balancing-tournament.md):
   counter-first RA-3 balancing selection and bounded-proof boundary.
+- [experiments/pid-directory-resident-layout-tournament.md](experiments/pid-directory-resident-layout-tournament.md):
+  counter-first RA-4 PID-directory and resident-layout selection, memory
+  arithmetic, and bounded lifetime proof.

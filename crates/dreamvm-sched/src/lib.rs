@@ -150,6 +150,13 @@ pub mod runtime_observation {
 #[cfg(all(feature = "beam", feature = "balancing-tournament"))]
 pub mod balancing_tournament;
 
+/// Private, counter-first RA-4 PID-directory and resident-layout tournament.
+///
+/// The module is a shadow kernel. It does not install a directory, change PID
+/// generation, or alter process and scheduler residency.
+#[cfg(all(feature = "beam", feature = "pid-layout-tournament"))]
+pub mod pid_layout_tournament;
+
 #[cfg(feature = "beam")]
 include!("beam.rs");
 

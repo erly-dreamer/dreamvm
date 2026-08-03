@@ -147,6 +147,58 @@ arithmetic; scheduler integration tests cover the real records, resources, and
 multi-scheduler drive loop. Those concerns remain separate evidence rather than
 being inferred from this bounded model.
 
+### Shadow PID-directory and resident-layout selection
+
+The current production records and routing protocol above remain authority. A
+shadow-only RA-4 tournament selects a stable ingress plus local boxed-resident
+layout for the next ownership proof. It does not install a directory, change
+PID generation, or alter migration.
+
+The selected candidate allocates 1,024-slot directory segments lazily across
+64 VM-local shards. Each live stable slot carries PID id and serial, directory
+generation, route generation, lifecycle state, and one stable arrival cell.
+The owning scheduler separately holds an exact-generation local entry whose
+`Box` contains the complete 792-byte `Process` and 560-byte `Task`. Ordinary
+same-owner work follows that local entry without touching the stable directory
+or wake line. Migration transfers the box pointer and advances the route
+generation, rather than carrying the 1,352-byte resident extent by value.
+
+The layout decision is not a minimum-byte decision. An inline stable leased
+cell uses fewer declared candidate bytes, but puts shared lease and stable-owner
+access on local send and run paths. A split indexed hot layout adds duplicate
+owners before the process, task, and register-bank split has an accepted
+protocol. The selected layout keeps the complete current resident control and
+wins the fixed local-path and migration work. Its exact current-map bytes are
+only a strict lower bound because map buckets are opaque. Candidate
+one-GiB populations cover known layout bytes only and are not safe-capacity
+claims.
+
+The target state machine is `Vacant -> Active -> Moving -> Active`, with
+`Active` or `Moving` able to enter `Closing -> Dead -> Vacant`. Lookup pins and
+admission reservations keep the old entry and resident alive. An admission
+reservation moves into the queued arrival, so reclamation cannot race a
+payload admitted before close. Reuse advances PID serial and directory
+generation; migration advances route generation. Every counter terminalizes
+before wrap.
+
+`loom_pid_directory_reclamation.rs` uses a stable Loom slot and the real
+Loom-backed cross-scheduler channel. It proves close versus lookup and
+admission, queued-arrival cleanup, reservation retention during movement,
+dead-to-vacant reuse, stale-route rejection, move versus close, and terminal
+directory, route, and serial generation behavior. Production `PidGenerator`
+still wraps its serial and must change before adopting this target protocol.
+
+The local no-shared-line path also depends on an explicit ordering edge. The
+destination must drain all prior source-to-destination control and stable
+ingress that can affect the migrated sender before seating the exact route and
+making that sender runnable. Pointer stability does not make the allocation
+cache-warm or NUMA-local, so production evidence must retain first-destination
+body, queue, and heap touches.
+
+The exact counter packet, Rust layout arithmetic, Loom boundary, and remaining
+production prerequisites are in the
+[PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
+
 ## Eligibility and scheduler-bound state
 
 A process may migrate only when both lifecycle and scheduler checks pass.
@@ -284,6 +336,10 @@ The protocol is covered at several levels:
 - `loom_owner_grant.rs` proves the selected shadow reservation transitions,
   notification independence, close authority, and terminal demand-generation
   exhaustion. It does not claim production record ownership has changed.
+- `loom_pid_directory_reclamation.rs` proves the selected shadow directory's
+  lookup-pin and queued-admission lifetime, stale-route rejection, move-close
+  authority, reuse, and terminal generation behavior. It does not claim
+  production storage or PID generation has changed.
 - `steal_on_idle.rs` checks redistribution, progress, bounded migration, and the
   one-scheduler case.
 - `fairness_redistribution_oracle.rs` uses real `.beam` fixtures for balanced and

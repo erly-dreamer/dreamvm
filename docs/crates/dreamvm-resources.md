@@ -583,6 +583,7 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 - `loom_decoupled_inbox`
 - `loom_current_routing_wake`
 - `loom_owner_grant`
+- `loom_pid_directory_reclamation`
 - `loom_introspect_reply`
 - `loom_migration`
 
@@ -595,6 +596,7 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_i
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_pid_directory_reclamation
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_migration
 ```
@@ -621,6 +623,17 @@ entry into and drain from the channel-owned grant; production migration still
 needs a concrete run-lease or transfer-lease mapping before it can adopt the
 protocol. The exact proof boundary is in the
 [owner-granted balancing tournament](../perf/experiments/owner-granted-balancing-tournament.md).
+
+`loom_pid_directory_reclamation` is the bounded resources-side model for the
+selected shadow-only PID-directory and resident-layout lifetime protocol. It
+uses the real Loom-backed cross-scheduler channel and moves an admission
+reservation into the queued arrival with its payload. It proves that close and
+reuse wait for lookup pins and admitted arrivals, stale routes cannot reserve
+after migration, an admitted arrival stays reserved during movement, a move
+racing close cannot resurrect active authority, and directory, route, and PID
+serial generations refuse to wrap. It does not claim that production storage
+or PID generation has changed. The exact proof and adoption boundary is in the
+[PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
 
 `b6_resource_contention` is a diagnostic Criterion benchmark for live-count,
 downcast, and owner-registry contention. Use measurements to justify structural

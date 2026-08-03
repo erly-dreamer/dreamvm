@@ -16,9 +16,10 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates.
 
-The nondefault `balancing-tournament` feature adds a maintainer-only shadow
-kernel over synthetic current-record ownership. It is not a third runtime
-shape and changes no production scheduling behavior.
+The nondefault `balancing-tournament` and `pid-layout-tournament` features add
+maintainer-only shadow kernels over synthetic current-record ownership. They
+are not additional runtime shapes and change no production scheduling,
+directory, PID, inbox, or migration behavior.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
 tables, host ingress, native hosts, timers, resource-owner capabilities, and
@@ -486,6 +487,50 @@ cargo test -p dreamvm-sched --features balancing-tournament \
   balancing_tournament
 cargo run -q -p dreamvm-sched --features balancing-tournament \
   --example balancing_tournament_packet
+```
+
+### PID-directory and resident-layout shadow packet
+
+The `pid-layout-tournament` feature compares the current independent maps with
+three generation-stamped resident layouts over fixed same-owner send, remote
+send, receive/run, migration, close, PID reuse, stale-route, and sparse
+high-ID work. It reports exact declared directory, shard, resident,
+generation, atomic, lock, cache-line, pointer, movement, stable-owner, queue,
+wake, allocation, reclamation, and post-migration warmup operations.
+
+The proof leader uses a VM-local lazily segmented stable ingress directory and
+one scheduler-local `Box<ResidentBody { Process, Task }>`. Same-owner send and
+run paths use the local entry without touching the stable directory or wake
+line. Migration transfers the owning box pointer and exact route ticket rather
+than carrying the 1,352-byte resident extent by value. It still charges the
+first destination body, queue, and heap touches because pointer stability does
+not imply warm caches or NUMA placement.
+
+The stable leased-cell control has the lowest declared candidate payload, but
+it adds shared lease and stable-owner accesses to local send and run. The
+selection is therefore based on common-path and migration authority work, not
+on byte minimum alone. Current-map bytes remain a strict lower bound because
+map buckets are opaque. Candidate byte-budget populations exclude allocator,
+`Arc`, and local-map control bytes and are not safe-capacity claims.
+
+The shadow state covers `Vacant`, `Active`, `Moving`, `Closing`, and `Dead`,
+with terminal generation exhaustion. Reuse waits for pinned lookup handles and
+admission reservations carried with queued arrivals. The resources-side Loom
+model proves close and reuse lifetime, stale-route rejection, moving-close
+authority, and refusal to wrap directory, route, or PID serial generations.
+Production still uses its current maps and wrapping PID serial generator. The
+complete packet, layout arithmetic, result, and adoption prerequisites are in
+the
+[PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md).
+Run it with:
+
+```console
+cargo test -p dreamvm-sched --features pid-layout-tournament \
+  pid_layout_tournament
+cargo run -q -p dreamvm-sched --features pid-layout-tournament \
+  --example pid_layout_tournament_packet
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
+  --test loom_pid_directory_reclamation
 ```
 
 ## Traps, fibers, timers, and I/O

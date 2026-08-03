@@ -58,6 +58,9 @@ test-observability = [
 # Private RA-3 shadow kernel. It compares balancing protocols over synthetic
 # current-record ownership without changing production routing or scheduling.
 balancing-tournament = ["beam"]
+# Private RA-4 shadow kernel. It compares PID-directory and resident layouts
+# over deterministic logical work without changing production storage.
+pid-layout-tournament = ["beam"]
 # Forwards the arena collector through the scheduler stack. The feature is off
 # by default in this internal crate and enabled by the top-level facade. Without
 # it, the scheduler uses the safe snapshot collector behind the same API. See
@@ -200,6 +203,10 @@ harness = false
 [[example]]
 name = "balancing_tournament_packet"
 required-features = ["balancing-tournament"]
+
+[[example]]
+name = "pid_layout_tournament_packet"
+required-features = ["pid-layout-tournament"]
 
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this
 # crate installs the #25 native-resume probe: an audited handful of
