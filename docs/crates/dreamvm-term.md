@@ -307,6 +307,77 @@ or destination-copies a value before a thread handoff. `OffHeapTerm` certifies
 that VM-internal boundary; the application-facing `OwnedTerm` provides the same
 detached ownership guarantee without exposing raw terms.
 
+## External manifest authority
+
+The doc-hidden `external_manifest` module is the safe owner-agnostic lifetime
+nucleus for payloads named by the selected non-owning external execution word.
+It lives in `dreamvm-term` because binaries, resources, magic payloads,
+literal generations, and future process attachments all need a common lower
+layer. It does not change `Term`, construct an external word, resolve an
+ordinary process word, or own a process heap, collector, mailbox, literal
+registry, or attachment storage policy.
+
+`ExternalManifestVmOwner` establishes one VM-bound protocol domain. A
+move-only `ManifestBuilder<L>` acquires concrete typed carriers and seals them
+into a move-only `ExternalManifest<L>`. Invalid acquisition returns the
+unconsumed carrier. Dropping a partial builder, unwinding through construction,
+retiring a manifest, and closing an attachment table release carriers through
+their ordinary Rust `Drop` implementations. Dropping the VM protocol owner
+terminalizes new admission only. Existing manifest and table owners retain
+their carriers until those owners subsequently retire, close, or drop. The
+protocol has no forced finalization hook, boxed callback, dynamic-dispatch
+release path, or inferred `L: Clone` operation. Cross-VM use is rejected unless
+a concrete adapter explicitly reacquires every destination carrier.
+
+Concrete carrier destructors must not unwind. The existing `Arc`-backed term
+carriers satisfy that invariant. Surrounding fragment construction and
+transfer may unwind safely because every partial batch remains a typed owner;
+a carrier destructor that panics cannot promise completion telemetry and a
+double panic may abort the process.
+
+The manifest protocol is below the higher fragment lifecycle state machine.
+Its `Standalone` and `Attached` locations describe only where carrier
+authority lives. They do not represent or enforce `Unique`, `Shared`, or
+`AttachedShared`. A future fragment owner must keep the attachment table
+private and expose partition operations only while it holds its own
+irreversible unique-state capability. Shared fragments cannot adopt a segment
+or integrate merely because this lower-layer type exists.
+
+One manifest entry is one descriptor edge. If descriptors in two segments
+retain one shared binary or resource allocation, a concrete adapter acquires
+two carriers with the same owner generation and different segment metadata.
+Partitioning one segment drops only that segment's carrier. The shared
+allocation remains alive through the other carrier. Exact-generation literals
+need an adapter in `dreamvm-ir` and `dreamvm-code-server`; storage/root pairing
+and fragment share-state policy belong in `dreamvm-gc` and
+`dreamvm-process`. Those adapters are deliberately not fabricated here.
+
+`ExternalAttachmentTable<L>` aligns with the selected word proof's exact
+global epoch rule. Appending a never-used slot does not change the epoch.
+Replacement, integration partition, segment partition, and vacant-slot reuse
+consume a complete stopped-scan quiescence capability and advance the one
+nonzero global epoch. `u64::MAX` terminalizes replacement without changing the
+slot, and a stale ticket or capability cannot mutate or resolve a newer epoch.
+The table is only the attachment-authority nucleus. A higher `RegionSet`
+equivalent still has to pair each slot with validated storage and prove that
+its root and interior-edge scan is complete.
+
+The production conservation snapshot states, per payload family,
+`acquired = released + outstanding`. Cumulative ownership transitions are
+separate telemetry because one entry can cross seal, attach, and partition
+boundaries. The domain pays a fixed twenty `AtomicU64` fields plus a saturation
+flag, 168 bytes on the supported 64-bit target. Acquisition and release issue
+relaxed atomic updates only on cold manifest lifecycle boundaries. Zero-count
+families and empty transitions issue no update. Saturation makes the aggregate
+snapshot explicitly inconclusive rather than wrapping. Direct process-word
+projection performs no lookup, refcount, dispatch, or counter update. Bounded
+tests keep a separate handle for each payload kind and owner generation,
+proving exact destructor cardinality without adding an unbounded production
+map.
+
+The design and failure evidence are recorded in the
+[external manifest lease authority packet](../perf/experiments/external-manifest-lease-authority.md).
+
 ## Cargo features
 
 `dreamvm-term` has no default Cargo features, but the base representation still

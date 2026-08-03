@@ -88,6 +88,11 @@ The safe, feature-gated
 [term heap word proof](experiments/term-heap-word-proof.md) fixes the exact
 candidate tag, external-owner, header, forwarding, and narrower-pointer bit
 contract without changing production `Term` or runtime paths.
+The follow-on
+[external manifest lease authority packet](experiments/external-manifest-lease-authority.md)
+provides the safe consuming term-layer lifetime nucleus and exact attachment
+epoch behavior while leaving fragment storage, root policy, and production
+`Term` integration to their owning higher layers.
 
 The maintainer-only process-density packet runs the same committed
 `spawn_idle.beam` on DREAM and the mise-pinned OTP runtime. The `dreamvm run`

@@ -97,6 +97,8 @@ mod cached_atom;
 #[cfg(feature = "term-address-tournament")]
 #[doc(hidden)]
 pub mod collector_tournament;
+#[doc(hidden)]
+pub mod external_manifest;
 #[cfg(feature = "term-address-tournament")]
 #[doc(hidden)]
 pub mod fragment_tournament;
