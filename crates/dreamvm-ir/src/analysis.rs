@@ -861,7 +861,6 @@ impl Instruction {
             | Instruction::LoopRec { .. }
             | Instruction::GetMapElements { .. }
             | Instruction::HasMapFields { .. }
-            | Instruction::PutMapAssoc { .. }
             | Instruction::PutMapExact { .. }
             | Instruction::IsMap { .. }
             | Instruction::IsTuple { .. }
@@ -887,7 +886,6 @@ impl Instruction {
             | Instruction::Fsub { .. }
             | Instruction::Fmul { .. }
             | Instruction::Fdiv { .. }
-            | Instruction::Fnegate { .. }
             | Instruction::IsNeExact { .. }
             | Instruction::IsEq { .. }
             | Instruction::IsNe { .. }
@@ -922,6 +920,7 @@ impl Instruction {
             | Instruction::GetHd { .. }
             | Instruction::GetTl { .. }
             | Instruction::GetList { .. }
+            | Instruction::PutMapAssoc { .. }
             | Instruction::Trim { .. }
             | Instruction::UpdateRecord { .. }
             | Instruction::Timeout
@@ -941,6 +940,7 @@ impl Instruction {
             | Instruction::Fconv { .. }
             | Instruction::FmoveToFReg { .. }
             | Instruction::FmoveFromFReg { .. }
+            | Instruction::Fnegate { .. }
             | Instruction::RawRaise
             | Instruction::BuildStacktrace => InstructionFlow::FallThrough,
         }

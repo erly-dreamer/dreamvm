@@ -11,9 +11,9 @@ use erly_symbols::Atom;
 
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, MakeFun3Args, ModuleMetadata,
-    Operand, OperandRole, OperandTypeFacts, RecordDef, RecordFieldDef, Register, project_fact,
-    term_nil,
+    FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, LoweringProvenance,
+    MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFacts, RecordDef,
+    RecordFieldDef, Register, project_fact, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,6 +67,7 @@ pub fn lower(
     let mut label_offsets = LabelOffsets::new();
     let mut functions: Vec<FunctionIr> = Vec::new();
     let mut line_map = LineMap::default();
+    let mut lowering_provenance = LoweringProvenance::default();
     // Compiler-proven operand types from the `Type` chunk. Populated as a pure
     // overlay alongside the instruction stream; the stream itself is unchanged.
     let mut operand_type_facts = OperandTypeFacts::default();
@@ -140,6 +141,18 @@ pub fn lower(
                 &mut instructions,
                 &mut operand_type_facts,
             )?;
+            if matches!(instr.op.name, "call_last" | "call_ext_last") {
+                debug_assert_eq!(instructions.len(), before + 2);
+                debug_assert!(matches!(
+                    instructions[before],
+                    Instruction::Deallocate { .. }
+                ));
+                debug_assert!(matches!(
+                    instructions[before + 1],
+                    Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. }
+                ));
+                lowering_provenance.record_atomic_tail_call(before, before + 1);
+            }
             // Record label_offsets for any Label instructions emitted.
             // In practice a single bytecode instruction never emits more than
             // one Label, but we walk the range defensively.
@@ -336,6 +349,7 @@ pub fn lower(
         metadata,
         line_map,
         operand_type_facts,
+        lowering_provenance,
         function_index: std::sync::OnceLock::new(),
         lambda_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
@@ -1286,8 +1300,7 @@ fn lower_instruction_into(
         //         for externally-exported records.
         // Src  -- nil for fresh creation; X/Y register for update-copy.
         // Dst  -- destination X/Y register for the resulting record.
-        // Live -- number of live X-registers (validated for bytecode shape;
-        //         the current IR does not retain it).
+        // Live -- number of live X-registers at the allocation point.
         // list -- alternating [field_atom, value, ...] pairs in field order.
         //
         // OTP source: `lib/compiler/src/genop.tab` opcode 189;
@@ -1299,8 +1312,7 @@ fn lower_instruction_into(
             let id = lower_operand(op, args, 1, "id", atom_table)?;
             let src = lower_operand(op, args, 2, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
-            // arg 4: U(live) -- validated but not retained by the current IR.
-            let _live = require_u(op, args, 4, "live")?;
+            let live = require_u(op, args, 4, "live")?;
             // arg 5: {list, [field_atom, val, field_atom, val, ...]}
             let raw_list = get_arg(op, args, 5, "updates")?;
             let items = match raw_list {
@@ -1334,6 +1346,7 @@ fn lower_instruction_into(
                 id,
                 src,
                 dst,
+                live,
                 updates,
             });
         }
@@ -1642,12 +1655,13 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 2, "dst")?;
-            let _live = require_u(op, args, 3, "live")?;
+            let live = require_u(op, args, 3, "live")?;
             let pairs = lower_map_pair_list(op, args, 4, atom_table)?;
             out.push(Instruction::PutMapAssoc {
                 fail,
                 src,
                 dst,
+                live,
                 pairs,
             });
         }
@@ -1669,12 +1683,13 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 2, "dst")?;
-            let _live = require_u(op, args, 3, "live")?;
+            let live = require_u(op, args, 3, "live")?;
             let pairs = lower_map_pair_list(op, args, 4, atom_table)?;
             out.push(Instruction::PutMapExact {
                 fail,
                 src,
                 dst,
+                live,
                 pairs,
             });
         }
@@ -4281,6 +4296,7 @@ mod check_label_refs_tests {
                 id: Operand::Register(Register::X(0)),
                 src: Operand::Register(Register::X(2)),
                 dst: Register::X(1),
+                live: 1,
                 updates: Vec::new(),
             },
         ];

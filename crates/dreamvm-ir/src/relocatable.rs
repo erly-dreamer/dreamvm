@@ -14,14 +14,14 @@ use erly_symbols::{Atom, Mfa};
 
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FactBound, FunctionIr, Instruction, Label, LabelOffsets, LineMap, MakeFun3Args, ModuleMetadata,
-    Operand, OperandRole, OperandTypeFact, OperandTypeFacts, RecordDef, RecordFieldDef, Register,
-    TypeFactKind,
+    FactBound, FunctionIr, Instruction, Label, LabelOffsets, LineMap, LoweringProvenance,
+    MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFact, OperandTypeFacts,
+    RecordDef, RecordFieldDef, Register, TypeFactKind,
 };
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 3;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 4;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -894,6 +894,17 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.optional_term(field.default.as_ref())?;
             }
         }
+        self.count(module.lowering_provenance.atomic_tail_calls().len())?;
+        for site in module.lowering_provenance.atomic_tail_calls() {
+            self.u64(u64::try_from(site.deallocate).map_err(|_| {
+                RelocatableCodecError::HostSize("atomic tail-call deallocate offset")
+            })?);
+            self.u64(
+                u64::try_from(site.tail_call).map_err(|_| {
+                    RelocatableCodecError::HostSize("atomic tail-call target offset")
+                })?,
+            );
+        }
         Ok(())
     }
 
@@ -1206,6 +1217,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 id,
                 src,
                 dst,
+                live,
                 updates,
             } => {
                 self.u32(41);
@@ -1213,6 +1225,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 self.operand(id)?;
                 self.operand(src)?;
                 self.register(*dst);
+                self.u32(*live);
                 self.operand_pairs(updates)?;
             }
             Instruction::Swap { a, b } => {
@@ -1291,24 +1304,28 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
                 fail,
                 src,
                 dst,
+                live,
                 pairs,
             } => {
                 self.u32(57);
                 self.label(*fail);
                 self.operand(src)?;
                 self.register(*dst);
+                self.u32(*live);
                 self.operand_pairs(pairs)?;
             }
             Instruction::PutMapExact {
                 fail,
                 src,
                 dst,
+                live,
                 pairs,
             } => {
                 self.u32(58);
                 self.label(*fail);
                 self.operand(src)?;
                 self.register(*dst);
+                self.u32(*live);
                 self.operand_pairs(pairs)?;
             }
             Instruction::IsMap { fail, src } => {
@@ -2405,6 +2422,44 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             });
         }
 
+        let provenance_count = self.bounded_count(
+            "atomic tail-call provenance count",
+            self.limits.max_collection_entries,
+        )?;
+        let mut lowering_provenance = LoweringProvenance::default();
+        let mut prior_deallocate = None;
+        for _ in 0..provenance_count {
+            let deallocate_raw = self.u64()?;
+            let tail_call_raw = self.u64()?;
+            let deallocate = usize::try_from(deallocate_raw).map_err(|_| {
+                RelocatableCodecError::HostSize("atomic tail-call deallocate offset")
+            })?;
+            let tail_call = usize::try_from(tail_call_raw)
+                .map_err(|_| RelocatableCodecError::HostSize("atomic tail-call target offset"))?;
+            if prior_deallocate.is_some_and(|prior| prior >= deallocate) {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "atomic tail-call provenance is not canonical".to_owned(),
+                ));
+            }
+            if tail_call != deallocate.saturating_add(1)
+                || !matches!(
+                    instructions.get(deallocate),
+                    Some(Instruction::Deallocate { .. })
+                )
+                || !matches!(
+                    instructions.get(tail_call),
+                    Some(Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. })
+                )
+            {
+                return Err(RelocatableCodecError::InvalidModule(
+                    "atomic tail-call provenance does not name an adjacent lowered tail call"
+                        .to_owned(),
+                ));
+            }
+            prior_deallocate = Some(deallocate);
+            lowering_provenance.record_atomic_tail_call(deallocate, tail_call);
+        }
+
         let mut label_offsets = LabelOffsets::new();
         let mut seen_labels = HashSet::new();
         for (ip, instruction) in instructions.iter().enumerate() {
@@ -2464,6 +2519,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             },
             line_map,
             operand_type_facts,
+            lowering_provenance,
             function_index: std::sync::OnceLock::new(),
             lambda_index: std::sync::OnceLock::new(),
             select_val_index_slots,
@@ -2699,6 +2755,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 id: self.operand()?,
                 src: self.operand()?,
                 dst: self.register()?,
+                live: self.u32()?,
                 updates: self.operand_pairs()?,
             },
             42 => Instruction::Swap {
@@ -2766,12 +2823,14 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 fail: self.label()?,
                 src: self.operand()?,
                 dst: self.register()?,
+                live: self.u32()?,
                 pairs: self.operand_pairs()?,
             },
             58 => Instruction::PutMapExact {
                 fail: self.label()?,
                 src: self.operand()?,
                 dst: self.register()?,
+                live: self.u32()?,
                 pairs: self.operand_pairs()?,
             },
             59 => Instruction::IsMap {
@@ -3404,6 +3463,7 @@ mod tests {
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
             operand_type_facts: OperandTypeFacts::default(),
+            lowering_provenance: LoweringProvenance::default(),
             function_index: std::sync::OnceLock::new(),
             lambda_index: std::sync::OnceLock::new(),
             select_val_index_slots,

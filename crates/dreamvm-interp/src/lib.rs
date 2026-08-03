@@ -15071,6 +15071,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 src,
                 dst,
                 pairs,
+                ..
             } => self.op_put_map_assoc(fail, src, dst, pairs, module),
 
             Instruction::PutMapExact {
@@ -15078,6 +15079,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 src,
                 dst,
                 pairs,
+                ..
             } => self.op_put_map_exact(fail, src, dst, pairs, module),
 
             Instruction::IsMap { fail, src } => self.op_is_map(fail, src, module),
@@ -44242,6 +44244,7 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::PutMapAssoc {
                 fail: Label::NO_FAIL,
+                live: 1,
                 src: Operand::Register(Register::X(0)),
                 dst: Register::X(0),
                 pairs: vec![(lit!(key.clone()), lit!(new_val.clone()))],
@@ -51891,6 +51894,7 @@ mod tests {
             },
             Instruction::PutRecord {
                 fail: Label::NO_FAIL,
+                live: 1,
                 id: lit!(id_term.clone()),
                 src: lit!(Term::nil()), // creation form (Src=nil)
                 dst: Register::X(0),

@@ -23,6 +23,8 @@ in code order and:
 - detaches literals and chunk terms from any current process arena;
 - builds label, function, export, lambda, source-line, record, and type-fact
   metadata;
+- retains source-opcode provenance when one atomic tail call expands into two
+  executable instructions;
 - rewrites local `nif_start` stubs to registered native BIF intercepts;
 - fuses the tail-position `call_fun` sequences recognized by the OTP loader;
   and
@@ -107,23 +109,71 @@ function. A slice starts at its entry label and ends before the following
 function's complete prologue. Consumers must use these ranges rather than
 rescanning for `FuncInfo` or inferring an end from label numbering.
 
-These are dataflow inputs, not a complete CFG or compiler policy layer. This
-crate does not yet expose effect classification, explicit CFG construction,
-liveness seeds such as call clobbers, or statepoints. Physical root placement,
-term layout, and a native ABI remain outside its ownership. Those decisions
-belong to runtime and compiler consumers that combine these exact facts with
-their own execution contracts.
+`DreamModule::analyze_function` composes these instruction facts into an owned
+`FunctionFacts` value. It contains:
+
+- the canonical module-global instruction range and exact source identity for
+  every instruction in it;
+- reachability plus `NoFrame` or exact `Open { slots }` frame state;
+- active catch or try handler state, including the frame restored on an
+  exception;
+- outcome-specific CFG edges for branches, selects, jumps, calls, tails,
+  returns, exceptions, runtime completion, and receive resumption;
+- exact term and float definitions, caller-saved clobbers, and logical frame
+  transfer on each edge;
+- orthogonal logical heap, frame, handler, mailbox, receive-marker, call,
+  suspension, send-commit, and raise effects; and
+- statepoint liveness inputs, including each allocating subsite within a
+  combined `BsMatch` command list.
+
+Analysis validates structural rules only on reachable instructions. This is
+necessary because length-preserving loader rewrites leave dead residual
+instructions in the canonical range. A reachable join with incompatible frame
+or handler state remains a typed `AnalysisError`; it is never pruned to make an
+invalid shape pass. Function facts still retain use, definition, effect,
+liveness, and source information for unreachable instructions.
+
+`NoFrame` remains distinct from `Open { slots: 0 }`. Returning calls require an
+open frame, tail calls validate their exact closing shape, and receive waits
+preserve either valid state. Static local calls must name a canonical function
+entry with matching arity.
+
+`FrameTransfer` describes logical BEAM state only. It does not choose stack
+layout, root slots, safepoint encoding, term representation, or a native ABI.
+Those physical choices remain compiler responsibilities.
+
+Generic direct BIF effects fail closed. The current registry supplies dispatch
+identity and arity, but not verified purity, trapping, or no-return behavior,
+so semantic facts retain an opaque runtime boundary and the opcode's possible
+failure or raise outcomes. Opcode-constrained `bif0` is the exception: it names
+the infallible `self/0` or `node/0` operations and has ordinary fallthrough with
+no statepoint. Consumers must not infer a stronger contract from another BIF's
+MFA.
+
+One pinned OTP module currently exposes a deliberate proof boundary. The OTP
+validator permits a garbage deallocation operand on an atomic `call_last` or
+`call_ext_last` when call-return analysis proves that the target never returns.
+DREAM currently lowers that atomic opcode to adjacent `Deallocate` and tail-call
+instructions, but its BIF metadata has no call-return behavior fact. Lowering
+therefore retains the exact source pairing. If the encoded size disagrees with
+the known frame, `FunctionFacts` keeps the edge reachable and reports
+`UnresolvedOutcomeProof::AtomicTailCallDeallocation`; only the dependent frame
+transfer and following pre-state are marked proof-dependent. Ordinary adjacent
+instructions, standalone deallocations, and contradictory joins remain hard
+errors. A future call-return behavior fact or atomic execution IR can discharge
+this dependency without an MFA special case.
 
 ## Module representation
 
-`DreamModule` owns one module generation. Its public data includes:
+`DreamModule` owns one module generation. Its data includes:
 
 - the module name and functions in code order;
 - a flat instruction vector and dense `LabelOffsets` table;
 - reflection metadata from `ExpT`, `Attr`, `CInf`, and the module digest;
 - cold source identity copied verbatim from the loader;
 - sparse source locations from the `Line` chunk;
-- trusted compiler-proven operand facts from supported `Type` chunks; and
+- trusted compiler-proven operand facts from supported `Type` chunks;
+- lowering provenance for expanded atomic tail calls; and
 - native-record definitions from the OTP 29 `Recs` chunk.
 
 The flat instruction vector gives the interpreter one module-local program
@@ -175,6 +225,10 @@ while constructing a new module receives a fresh one. Runtime caches use it to
 separate synthetic generations, but it is never serialized or accepted as
 persistent artifact identity. Source identity is artifact provenance, not an
 OTP reflection field, and is semantically separate from the module MD5.
+`DreamModule::generation_identity` projects these existing fields into the
+cache-safe identity used by `FunctionSourceIdentity`: raw modules use their
+exact BEAM digest, while synthetic modules add their process-local generation
+discriminator. No second digest or generation token is created.
 Exports are emitted in function-definition order, matching OTP's runtime
 function table rather than the on-disk `ExpT` order.
 
@@ -195,7 +249,7 @@ source code-server admission and the CLI's deterministic build-time OTP image
 producer. No executable carries the payload yet. These functions are
 intentionally not a public boot-image promise or multi-module envelope.
 
-Schema version 3 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 4 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -204,6 +258,11 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
+Schema 4 retains allocation liveness operands on `put_record`,
+`put_map_assoc`, and `put_map_exact`. It also persists the exact lowered offsets
+paired by an atomic source `call_last` or `call_ext_last`, so decoding cannot
+mistake an arbitrary adjacent `Deallocate` and tail call for one source opcode.
+
 The payload preserves the complete BEAM import table in declaration order as a
 top-level `DreamModule::imports` field. Imports are runtime linkage input, not
 reflection metadata: keeping them outside `ModuleMetadata` lets artifact
@@ -211,7 +270,7 @@ binding reconstruct OTP export-entry visibility even when an import is never
 reached by a lowered instruction. Schema 3 added this field and rejects older
 payloads before atom admission.
 
-The schema-2 `NifStart` rule remains in schema 3: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 4: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA
@@ -241,10 +300,11 @@ atom-admission attempts; an atom-cap failure after binding starts remains a
 real module-load failure rather than an artifact retry.
 
 The payload carries functions, instructions, exports, attributes, compile
-metadata, MD5, line maps, optional trusted type facts, and native-record
-definitions. It deliberately omits packed atom indices, numeric BIF handles,
-source identity, synthetic generation, label offsets, function/export/lambda
-indexes, select caches, call caches, JIT state, native pointers, and epochs.
+metadata, MD5, line maps, optional trusted type facts, native-record
+definitions, and source-opcode lowering provenance. It deliberately omits
+packed atom indices, numeric BIF handles, source identity, synthetic
+generation, label offsets, function/export/lambda indexes, select caches, call
+caches, JIT state, native pointers, and epochs.
 Source identity is supplied by the admitting artifact owner; all safe derived
 tables are rebuilt from decoded content.
 
@@ -336,6 +396,13 @@ fixtures. The loader-to-IR test pins raw source-identity propagation and the
 synthetic default for hand-built modules. The factorial snapshot pins a stable
 internal instruction rendering; it is a regression check for DREAM's
 representation, not an OTP oracle.
+Focused semantic-fact checks cover recursive calls and branch joins, exact
+frame opening, trimming, and closing in `bif_reduction_cost:reds/1`, try-handler
+restoration, receive message and timeout resumes, fused fun-tail dead residuals,
+and per-command `bs_match` liveness. Constructed malformed functions prove that
+standalone frame mismatches and contradictory joins remain typed errors. The
+complete real-fixture corpus is analyzed as an executable-opcode census and
+pins the one explicit no-return tail-call proof dependency described above.
 The relocatable schema corpus constructs and round-trips every current
 instruction, operand, binary command, binary segment, operand role, fact kind,
 and fact-bound shape. Focused corruption tests cover payload, instruction,
@@ -343,6 +410,9 @@ collection, string, and ETF limits; truncation; unknown primary and secondary
 tags; dangling labels; trailing bytes; and missing required BIFs before live
 atom admission. A pinned factorial `.beam` separately proves deterministic
 bytes and rebinding across different packed atom indices.
+An `application_controller` round trip separately proves that atomic tail-call
+lowering provenance survives artifact binding and produces the same unresolved
+outcome fact.
 Behavioral compatibility is checked by executing lowered modules through the
 interpreter's differential suites.
 

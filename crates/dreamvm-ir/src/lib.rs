@@ -63,17 +63,27 @@
 mod analysis;
 mod lower;
 mod relocatable;
+mod semantic;
 mod type_facts;
 
 pub use analysis::{FunctionInstructionRange, InstructionFlow};
 
-pub use dreamvm_loader::BeamSourceIdentity;
+pub use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 pub use lower::lower;
 pub use relocatable::{
     AtomAdmissionPlan, DecodedRelocatableModule, PreparedRelocatableModule,
     RELOCATABLE_IR_SCHEMA_VERSION, RecordingAtomLowerer, RelocatableCodecError,
     RelocatableDecodeLimits, decode_relocatable_module, encode_relocatable_module,
     prepare_relocatable_module,
+};
+pub use semantic::{
+    AnalysisError, CallTarget, ControlFlowEdge, ControlFlowEdgeKind, FloatRegisterClobber,
+    FrameEffect, FrameState, FrameTransfer, FunctionFacts, FunctionSourceIdentity, HandlerEffect,
+    HandlerKind, HandlerState, HeapEffect, HeapValueKind, InstructionFacts, InstructionOffset,
+    InstructionReachability, InstructionSource, InstructionState, InstructionSubsite,
+    LivenessInput, LogicalRegisterTransfer, MailboxEffect, ModuleGenerationIdentity, RaiseEffect,
+    ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
+    StatepointReason, UnresolvedOutcomeProof, XRegisterClobber,
 };
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
@@ -1029,6 +1039,8 @@ pub enum Instruction {
         src: Operand,
         /// Destination register to write the resulting record into.
         dst: Register,
+        /// Number of live X registers at the allocation point.
+        live: u32,
         /// Field updates: alternating `(field_atom, value)` pairs, in
         /// definition order (sorted by atom index).
         updates: Vec<(Operand, Operand)>,
@@ -1229,6 +1241,8 @@ pub enum Instruction {
         src: Operand,
         /// Destination register for the new map.
         dst: Register,
+        /// Number of live X registers at the allocation point.
+        live: u32,
         /// `(key_operand, value_operand)` pairs to insert/update.
         pairs: Vec<(Operand, Operand)>,
     },
@@ -1248,6 +1262,8 @@ pub enum Instruction {
         src: Operand,
         /// Destination register for the new map.
         dst: Register,
+        /// Number of live X registers at the allocation point.
+        live: u32,
         /// `(key_operand, value_operand)` pairs -- all keys must exist in src.
         pairs: Vec<(Operand, Operand)>,
     },
@@ -2533,8 +2549,9 @@ pub enum Instruction {
 impl Instruction {
     /// Visit every concrete label this instruction can transfer to.
     ///
-    /// [`Label::NO_FAIL`] is a raise sentinel rather than a control-flow
-    /// target, so it is not visited.
+    /// [`Label::NO_FAIL`] is not a concrete target. Depending on the opcode it
+    /// denotes an exception outcome or a statically absent failure, so it is
+    /// not visited.
     ///
     /// The match is exhaustive on purpose. A new variant carrying a `Label`
     /// does not compile until it is classified here. Lowering uses the same
@@ -3103,6 +3120,53 @@ impl Default for ModuleMetadata {
 /// map continues to own its canonical atom keys.
 type FunctionIndex = hashbrown::HashMap<(AtomIndex, u32), usize, FxBuildHasher>;
 
+/// Lowering provenance for one atomic BEAM tail-call opcode that DREAM
+/// currently represents as two instructions.
+///
+/// `call_last` and `call_ext_last` carry their deallocation operand on the
+/// call itself. DREAM executes the same operation as an adjacent
+/// `Deallocate` plus `CallOnly` or `CallExtOnly`. Keeping the source pairing
+/// separate from the executable instructions lets semantic analysis
+/// distinguish that intentional split from an arbitrary hand-written pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtomicTailCallLowering {
+    pub(crate) deallocate: usize,
+    pub(crate) tail_call: usize,
+}
+
+/// Source relationships that are lost when one BEAM opcode expands into
+/// multiple executable IR instructions.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LoweringProvenance {
+    atomic_tail_calls: Vec<AtomicTailCallLowering>,
+}
+
+impl LoweringProvenance {
+    pub(crate) fn record_atomic_tail_call(&mut self, deallocate: usize, tail_call: usize) {
+        debug_assert_eq!(tail_call, deallocate + 1);
+        debug_assert!(
+            self.atomic_tail_calls
+                .last()
+                .is_none_or(|prior| prior.deallocate < deallocate)
+        );
+        self.atomic_tail_calls.push(AtomicTailCallLowering {
+            deallocate,
+            tail_call,
+        });
+    }
+
+    pub(crate) fn atomic_tail_call_at(&self, deallocate: usize) -> Option<AtomicTailCallLowering> {
+        self.atomic_tail_calls
+            .binary_search_by_key(&deallocate, |site| site.deallocate)
+            .ok()
+            .map(|index| self.atomic_tail_calls[index])
+    }
+
+    pub(crate) fn atomic_tail_calls(&self) -> &[AtomicTailCallLowering] {
+        &self.atomic_tail_calls
+    }
+}
+
 /// Borrowed `(name, arity)` probe for [`FunctionIndex`].
 ///
 /// Its hash stream deliberately matches Rust's tuple hash stream: canonical
@@ -3173,6 +3237,12 @@ pub struct DreamModule {
     /// The JIT may use trusted facts to omit checks that the compiler already
     /// proved. See [`OperandTypeFacts`].
     pub operand_type_facts: OperandTypeFacts,
+    /// Relationships between source BEAM opcodes and their expanded IR.
+    ///
+    /// This is loader provenance rather than an execution side table. It is
+    /// retained across relocatable encoding so semantic analysis never has to
+    /// guess whether adjacent instructions originated as one atomic opcode.
+    lowering_provenance: LoweringProvenance,
     /// Lazily-built `(name, arity) -> entry_ip` resolution map.
     ///
     /// Cross-module call dispatch (`call_ext`, `call_ext_only`, `apply`,
@@ -3405,6 +3475,7 @@ impl DreamModule {
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
             operand_type_facts: OperandTypeFacts::default(),
+            lowering_provenance: LoweringProvenance::default(),
             function_index: OnceLock::new(),
             lambda_index: OnceLock::new(),
             exported_function_index: OnceLock::new(),

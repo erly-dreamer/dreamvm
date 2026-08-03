@@ -1494,6 +1494,7 @@ fn put_map_assoc_equivalence() {
         "pma_fn",
         Instruction::PutMapAssoc {
             fail: Label(4),
+            live: 1,
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![
@@ -1529,6 +1530,7 @@ fn put_map_exact_equivalence() {
         "pme_fn",
         Instruction::PutMapExact {
             fail: Label(4),
+            live: 1,
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![
@@ -1782,6 +1784,7 @@ fn record_read_and_put_record_both_compile() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
+            live: 0,
             id: lit!(atom_term(&table, "point")),
             src: lit!(Term::nil()),
             dst: Register::X(0),
@@ -1823,6 +1826,7 @@ fn record_read_and_put_record_both_compile() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
+            live: 0,
             id: lit!(atom_term(&table, "point")),
             src: lit!(Term::nil()),
             dst: Register::X(0),
@@ -2424,6 +2428,7 @@ fn s3a_deopt_reruns_whole_region() {
         Instruction::Label { n: 4 },
         Instruction::PutMapAssoc {
             fail: Label(0),
+            live: 1,
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![(lit!(key_new.clone()), lit!(Term::int(99)))],
@@ -2779,6 +2784,7 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
         Instruction::Label { n: 4 },
         Instruction::PutMapAssoc {
             fail: Label(0),
+            live: 1,
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![(lit!(key_new.clone()), lit!(Term::int(99)))],
@@ -3376,6 +3382,7 @@ fn put_record_create_equivalence() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
+            live: 1,
             id: lit!(atom_term(&table, "point")),
             src: lit!(Term::nil()),
             dst: Register::X(1),
@@ -3443,6 +3450,7 @@ fn put_record_create_then_read_back_equivalence() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
+            live: 1,
             id: lit!(atom_term(&table, "point")),
             src: lit!(Term::nil()),
             dst: Register::X(1),
@@ -3502,6 +3510,7 @@ fn put_record_update_equivalence() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
+            live: 2,
             id: lit!(atom_term(&table, "point")),
             src: Operand::Register(Register::X(0)),
             dst: Register::X(2),

@@ -10,8 +10,11 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FReg, FactBound, Instruction, InstructionFlow, IrError, Label,
-    Operand, OperandRole, Register, TypeFactKind, lower,
+    AnalysisError, AtomLowerer, CallTarget, ControlFlowEdgeKind, DreamModule, ExtFunc, FReg,
+    FactBound, FloatRegisterClobber, FrameState, FrameTransfer, HandlerKind, HeapEffect,
+    Instruction, InstructionFlow, InstructionOffset, InstructionReachability, InstructionSubsite,
+    IrError, Label, Operand, OperandRole, Register, ResumeKind, SemanticEffectKind,
+    StatepointReason, TypeFactKind, UnresolvedOutcomeProof, XRegisterClobber, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
@@ -2112,6 +2115,823 @@ fn real_fixture_has_canonical_function_ranges_and_resolved_targets() {
     }
 }
 
+fn lower_fixture(name: &str) -> DreamModule {
+    let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+        .unwrap_or_else(|error| panic!("{name}.beam must parse: {error}"));
+    let table = AtomTable::default();
+    lower(&module, &TableLowerer(&table), &make_bif_table())
+        .unwrap_or_else(|error| panic!("{name}.beam must lower: {error}"))
+}
+
+fn named_function<'a>(
+    module: &'a DreamModule,
+    name: &str,
+    arity: u32,
+) -> &'a dreamvm_ir::FunctionIr {
+    module
+        .functions
+        .iter()
+        .find(|function| function.name.atom().as_str() == name && function.arity == arity)
+        .unwrap_or_else(|| panic!("missing {name}/{arity}"))
+}
+
+fn find_instruction(
+    module: &DreamModule,
+    facts: &dreamvm_ir::FunctionFacts,
+    predicate: impl Fn(&Instruction) -> bool,
+) -> InstructionOffset {
+    let range = facts.instruction_range();
+    (range.start.index()..range.end.index())
+        .map(InstructionOffset::new)
+        .find(|offset| predicate(&module.instructions[offset.index()]))
+        .expect("instruction must be present in the function range")
+}
+
+#[test]
+fn factorial_facts_preserve_branches_calls_and_frame_transfers() {
+    let module = lower_fixture("factorial");
+    let function = named_function(&module, "fact", 1);
+    let facts = module.analyze_function(function).expect("fact/1 analyzes");
+    assert!(facts.unresolved_outcomes().is_empty());
+
+    let test = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::IsEqExact { .. })
+    });
+    let test_edges: Vec<_> = facts
+        .edges()
+        .iter()
+        .filter(|edge| edge.source == test)
+        .collect();
+    assert_eq!(test_edges.len(), 2);
+    assert!(
+        test_edges
+            .iter()
+            .any(|edge| matches!(edge.kind, ControlFlowEdgeKind::FallThrough))
+    );
+    assert!(
+        test_edges
+            .iter()
+            .any(|edge| matches!(edge.kind, ControlFlowEdgeKind::BranchFailure))
+    );
+
+    let allocate = find_instruction(&module, &facts, |instruction| {
+        matches!(
+            instruction,
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 2
+            }
+        )
+    });
+    let allocate_edge = facts
+        .edges()
+        .iter()
+        .find(|edge| edge.source == allocate)
+        .expect("allocate has a successor");
+    assert_eq!(
+        allocate_edge.transfer.frame,
+        FrameTransfer::Open { slots: 1 }
+    );
+    assert_eq!(
+        facts
+            .instruction(allocate_edge.target.expect("local successor"))
+            .and_then(|instruction| instruction.pre_state())
+            .map(|state| state.frame),
+        Some(FrameState::Open { slots: 1 })
+    );
+
+    let call = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::Call { arity: 1, .. })
+    });
+    assert_eq!(
+        facts
+            .instruction(call)
+            .expect("call facts exist")
+            .term_uses(),
+        &[Register::X(0)]
+    );
+    let call_return = facts
+        .edges()
+        .iter()
+        .find(|edge| {
+            edge.source == call && matches!(edge.kind, ControlFlowEdgeKind::CallReturn { .. })
+        })
+        .expect("recursive call has a returning edge");
+    assert!(matches!(
+        &call_return.kind,
+        ControlFlowEdgeKind::CallReturn {
+            target: CallTarget::Local {
+                label: Label(2),
+                arity: 1
+            }
+        }
+    ));
+    assert_eq!(call_return.transfer.term_definitions(), &[Register::X(0)]);
+    assert_eq!(call_return.transfer.x_clobber, XRegisterClobber::From(0));
+    assert_eq!(
+        call_return.transfer.float_clobber,
+        FloatRegisterClobber::All
+    );
+    assert_eq!(call_return.transfer.frame, FrameTransfer::Preserve);
+
+    let deallocate = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::Deallocate { n: 1 })
+    });
+    let deallocate_edge = facts
+        .edges()
+        .iter()
+        .find(|edge| edge.source == deallocate)
+        .expect("deallocate has a successor");
+    assert_eq!(
+        deallocate_edge.transfer.frame,
+        FrameTransfer::Close { slots: 1 }
+    );
+}
+
+#[test]
+fn try_fixture_facts_restore_handler_frame_and_exception_registers() {
+    let module = lower_fixture("try_catch_test");
+    let function = named_function(&module, "safe_divide", 2);
+    let facts = module
+        .analyze_function(function)
+        .expect("safe_divide/2 analyzes");
+
+    let try_install = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::Try { y: 0, .. })
+    });
+    let after_try = facts
+        .edges()
+        .iter()
+        .find(|edge| edge.source == try_install)
+        .and_then(|edge| edge.target)
+        .expect("try install falls through");
+    let installed = facts
+        .instruction(after_try)
+        .and_then(|instruction| instruction.pre_state())
+        .and_then(|state| state.active_handler)
+        .expect("try handler is active");
+    assert_eq!(installed.kind, HandlerKind::Try);
+    assert_eq!(installed.tag, 0);
+    assert_eq!(installed.restore_frame, FrameState::Open { slots: 1 });
+
+    let division = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::GcBif2 { .. })
+    });
+    let exception = facts
+        .edges()
+        .iter()
+        .find(|edge| {
+            edge.source == division
+                && matches!(
+                    edge.kind,
+                    ControlFlowEdgeKind::ExceptionToHandler {
+                        kind: HandlerKind::Try
+                    }
+                )
+        })
+        .expect("division can transfer to the try handler");
+    assert_eq!(
+        exception.transfer.term_definitions(),
+        &[
+            Register::X(0),
+            Register::X(1),
+            Register::X(2),
+            Register::X(3)
+        ]
+    );
+    assert_eq!(
+        exception.transfer.frame,
+        FrameTransfer::Restore(FrameState::Open { slots: 1 })
+    );
+    assert_eq!(exception.target, Some(installed.target));
+}
+
+#[test]
+fn receive_facts_distinguish_message_and_timeout_resume_edges() {
+    let module = lower_fixture("wait_timeout_test");
+    let function = named_function(&module, "block", 0);
+    let facts = module.analyze_function(function).expect("block/0 analyzes");
+    let wait = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::WaitTimeout { .. })
+    });
+    assert_eq!(
+        facts
+            .instruction(wait)
+            .and_then(|instruction| instruction.pre_state())
+            .map(|state| state.frame),
+        Some(FrameState::Open { slots: 0 })
+    );
+    let edges: Vec<_> = facts
+        .edges()
+        .iter()
+        .filter(|edge| edge.source == wait)
+        .collect();
+    assert_eq!(edges.len(), 2);
+    assert!(edges.iter().any(|edge| matches!(
+        edge.kind,
+        ControlFlowEdgeKind::Resume {
+            kind: ResumeKind::Message
+        }
+    )));
+    assert!(edges.iter().any(|edge| matches!(
+        edge.kind,
+        ControlFlowEdgeKind::Resume {
+            kind: ResumeKind::Timeout
+        }
+    )));
+    for edge in edges {
+        assert_eq!(edge.transfer.x_clobber, XRegisterClobber::From(0));
+        assert_eq!(edge.transfer.float_clobber, FloatRegisterClobber::All);
+        assert_eq!(edge.transfer.frame, FrameTransfer::Preserve);
+    }
+    let wait_facts = facts.instruction(wait).expect("wait facts exist");
+    assert!(
+        wait_facts
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect.kind, SemanticEffectKind::Suspend))
+    );
+    assert_eq!(
+        wait_facts.liveness_inputs(),
+        &[dreamvm_ir::LivenessInput {
+            subsite: InstructionSubsite::Instruction,
+            reason: StatepointReason::Suspension,
+            live_x_prefix: None,
+        }]
+    );
+}
+
+#[test]
+fn fused_fun_tail_call_leaves_residual_instructions_unreachable() {
+    let module = lower_fixture("fun_call_test");
+    let function = named_function(&module, "compose", 2);
+    let facts = module
+        .analyze_function(function)
+        .expect("compose/2 analyzes");
+    let tail = find_instruction(&module, &facts, |instruction| {
+        matches!(
+            instruction,
+            Instruction::CallFunLast {
+                arity: 1,
+                dealloc: 0
+            }
+        )
+    });
+    let tail_edge = facts
+        .edges()
+        .iter()
+        .find(|edge| edge.source == tail)
+        .expect("fused fun tail call exits");
+    assert!(matches!(
+        tail_edge.kind,
+        ControlFlowEdgeKind::TailTransfer {
+            target: CallTarget::Fun { arity: 1 }
+        }
+    ));
+    assert_eq!(tail_edge.transfer.frame, FrameTransfer::Close { slots: 0 });
+    for offset in [tail.index() + 1, tail.index() + 2] {
+        assert!(matches!(
+            facts
+                .instruction(InstructionOffset::new(offset))
+                .expect("residual stays in the canonical range")
+                .reachability,
+            InstructionReachability::Unreachable
+        ));
+    }
+}
+
+#[test]
+fn reds_facts_track_trimmed_frames_calls_and_final_deallocation() {
+    let module = lower_fixture("bif_reduction_cost");
+    let function = named_function(&module, "reds", 1);
+    let facts = module.analyze_function(function).expect("reds/1 analyzes");
+    assert!(facts.unresolved_outcomes().is_empty());
+
+    let range = facts.instruction_range();
+    let trims: Vec<_> = (range.start.index()..range.end.index())
+        .map(InstructionOffset::new)
+        .filter(|offset| {
+            matches!(
+                module.instructions[offset.index()],
+                Instruction::Trim { .. }
+            )
+        })
+        .collect();
+    assert_eq!(trims.len(), 2);
+    assert_eq!(
+        facts
+            .instruction(trims[0])
+            .and_then(|instruction| instruction.pre_state())
+            .map(|state| state.frame),
+        Some(FrameState::Open { slots: 3 })
+    );
+    assert_eq!(
+        facts
+            .edges()
+            .iter()
+            .find(|edge| edge.source == trims[0])
+            .expect("first trim falls through")
+            .transfer
+            .frame,
+        FrameTransfer::Trim {
+            words: 1,
+            remaining: 2
+        }
+    );
+    assert_eq!(
+        facts
+            .instruction(trims[1])
+            .and_then(|instruction| instruction.pre_state())
+            .map(|state| state.frame),
+        Some(FrameState::Open { slots: 2 })
+    );
+
+    let fun_call = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::CallFun2 { arity: 0, .. })
+    });
+    let fun_return = facts
+        .edges()
+        .iter()
+        .find(|edge| {
+            edge.source == fun_call
+                && matches!(
+                    edge.kind,
+                    ControlFlowEdgeKind::CallReturn {
+                        target: CallTarget::Fun { arity: 0 }
+                    }
+                )
+        })
+        .expect("fun call returns inside reds/1");
+    assert_eq!(fun_return.transfer.x_clobber, XRegisterClobber::From(0));
+    assert_eq!(fun_return.transfer.frame, FrameTransfer::Preserve);
+
+    let subtract = find_instruction(&module, &facts, |instruction| {
+        matches!(
+            instruction,
+            Instruction::GcBif2 {
+                live: 2,
+                fail: Label::NO_FAIL,
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        facts
+            .instruction(subtract)
+            .expect("subtract facts exist")
+            .liveness_inputs(),
+        &[dreamvm_ir::LivenessInput {
+            subsite: InstructionSubsite::Instruction,
+            reason: StatepointReason::OpaqueRuntime,
+            live_x_prefix: Some(2),
+        }]
+    );
+
+    let deallocate = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::Deallocate { n: 1 })
+    });
+    assert_eq!(
+        facts
+            .instruction(deallocate)
+            .and_then(|instruction| instruction.pre_state())
+            .map(|state| state.frame),
+        Some(FrameState::Open { slots: 1 })
+    );
+}
+
+#[test]
+fn bs_match_reports_exact_command_subsite_liveness() {
+    let module = lower_fixture("bin_match");
+    let function = named_function(&module, "parse_header", 1);
+    let facts = module
+        .analyze_function(function)
+        .expect("parse_header/1 analyzes");
+    let bit_match = find_instruction(&module, &facts, |instruction| {
+        matches!(instruction, Instruction::BsMatch { .. })
+    });
+    let instruction = facts.instruction(bit_match).expect("bs_match facts exist");
+    let observed: Vec<_> = instruction
+        .liveness_inputs()
+        .iter()
+        .map(|input| (input.subsite, input.live_x_prefix))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (InstructionSubsite::BsMatchCommand(1), Some(1)),
+            (InstructionSubsite::BsMatchCommand(2), Some(2)),
+            (InstructionSubsite::BsMatchCommand(3), Some(3)),
+        ]
+    );
+    let heap_subsites: Vec<_> = instruction
+        .effects()
+        .iter()
+        .filter_map(|effect| {
+            matches!(
+                effect.kind,
+                SemanticEffectKind::Heap(HeapEffect::Ensure { .. })
+            )
+            .then_some(effect.subsite)
+        })
+        .collect();
+    assert_eq!(
+        heap_subsites,
+        [
+            InstructionSubsite::BsMatchCommand(1),
+            InstructionSubsite::BsMatchCommand(2),
+            InstructionSubsite::BsMatchCommand(3),
+        ]
+    );
+}
+
+#[test]
+fn module_generation_identity_reuses_raw_digest_and_separates_synthetic_modules() {
+    let raw_a = lower_fixture("factorial");
+    let raw_b = lower_fixture("factorial");
+    assert_eq!(raw_a.generation_identity(), raw_b.generation_identity());
+    assert!(matches!(
+        raw_a.generation_identity().source(),
+        dreamvm_ir::BeamSourceIdentity::RawBeam(_)
+    ));
+    assert_eq!(raw_a.generation_identity().synthetic_generation(), None);
+
+    let synthetic_a = DreamModule::with_defaults(
+        raw_a.name.clone(),
+        Vec::new(),
+        Vec::new(),
+        dreamvm_ir::LabelOffsets::new(),
+    );
+    let synthetic_b = DreamModule::with_defaults(
+        raw_a.name.clone(),
+        Vec::new(),
+        Vec::new(),
+        dreamvm_ir::LabelOffsets::new(),
+    );
+    assert_ne!(
+        synthetic_a.generation_identity(),
+        synthetic_b.generation_identity()
+    );
+    assert!(
+        synthetic_a
+            .generation_identity()
+            .synthetic_generation()
+            .is_some()
+    );
+}
+
+#[test]
+fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 0,
+        },
+        Instruction::Deallocate { n: 2 },
+        Instruction::CallOnly {
+            arity: 0,
+            label: Label(1),
+        },
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    assert!(matches!(
+        module.analyze_function(&module.functions[0]),
+        Err(AnalysisError::WrongFrameSize {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn wait_preserves_a_valid_no_frame_state() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"wait_shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("wait is valid without an artificial frame");
+    let wait = InstructionOffset::new(1);
+    assert_eq!(
+        facts
+            .instruction(wait)
+            .and_then(|instruction| instruction.pre_state())
+            .map(|state| state.frame),
+        Some(FrameState::NoFrame)
+    );
+    let resume = facts
+        .edges()
+        .iter()
+        .find(|edge| edge.source == wait)
+        .expect("wait has a message-resume edge");
+    assert_eq!(resume.target, Some(InstructionOffset::new(0)));
+    assert_eq!(resume.transfer.frame, FrameTransfer::Preserve);
+}
+
+#[test]
+fn static_calls_require_a_canonical_target_with_matching_arity() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"call_shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::CallOnly {
+            arity: 1,
+            label: Label(1),
+        },
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    assert!(matches!(
+        module.analyze_function(&module.functions[0]),
+        Err(AnalysisError::InvalidCallTarget {
+            target: CallTarget::Local {
+                label: Label(1),
+                arity: 1,
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn put_map_assoc_has_only_its_infallible_success_outcome() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"map_shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::PutMapAssoc {
+            fail: Label::NO_FAIL,
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+            live: 1,
+            pairs: Vec::new(),
+        },
+        Instruction::Return,
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("put_map_assoc has no failure outcome");
+    let map = InstructionOffset::new(1);
+    let outcomes: Vec<_> = facts
+        .edges()
+        .iter()
+        .filter(|edge| edge.source == map)
+        .collect();
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(outcomes[0].kind, ControlFlowEdgeKind::FallThrough));
+    assert!(
+        facts
+            .instruction(map)
+            .expect("map facts exist")
+            .effects()
+            .iter()
+            .all(|effect| !matches!(effect.kind, SemanticEffectKind::Raise(_)))
+    );
+}
+
+#[test]
+fn bif0_has_no_opaque_statepoint_or_exception_outcome() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"bif0_shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let erlang = AtomIndex::pack(Atom::from_utf8(b"erlang").unwrap(), 2, 0);
+    let self_name = AtomIndex::pack(Atom::from_utf8(b"self").unwrap(), 3, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Bif0 {
+            dest: ExtFunc::new(erlang, self_name, 0),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("bif0 is an infallible direct operation");
+    let bif = InstructionOffset::new(1);
+    let outcomes: Vec<_> = facts
+        .edges()
+        .iter()
+        .filter(|edge| edge.source == bif)
+        .collect();
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(outcomes[0].kind, ControlFlowEdgeKind::FallThrough));
+    let instruction = facts.instruction(bif).expect("bif0 facts exist");
+    assert!(instruction.liveness_inputs().is_empty());
+    assert!(
+        instruction
+            .effects()
+            .iter()
+            .all(|effect| !matches!(effect.kind, SemanticEffectKind::Raise(_)))
+    );
+}
+
+#[test]
+fn incompatible_reachable_frame_join_is_not_pruned() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"join_shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::IsInteger {
+            fail: Label(3),
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        Instruction::Jump { label: Label(4) },
+        Instruction::Label { n: 3 },
+        Instruction::Jump { label: Label(4) },
+        Instruction::Label { n: 4 },
+        Instruction::Return,
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    labels.insert(Label(3), 4);
+    labels.insert(Label(4), 6);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    assert!(matches!(
+        module.analyze_function(&module.functions[0]),
+        Err(AnalysisError::IncompatibleJoin {
+            target
+        }) if target == InstructionOffset::new(6)
+    ));
+}
+
+#[test]
+fn every_lowered_real_fixture_function_has_semantic_facts() {
+    let mut analyzed_modules = 0usize;
+    let mut analyzed_functions = 0usize;
+    let mut failures = Vec::new();
+    let mut unresolved = Vec::new();
+
+    for &name in dreamvm_test_fixtures::list_fixtures() {
+        let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .unwrap_or_else(|error| panic!("{name}.beam must parse: {error}"));
+        let table = AtomTable::default();
+        let Ok(lowered) = lower(&module, &TableLowerer(&table), &make_bif_table()) else {
+            continue;
+        };
+        analyzed_modules += 1;
+        for function in &lowered.functions {
+            match lowered.analyze_function(function) {
+                Ok(facts) => {
+                    analyzed_functions += 1;
+                    for proof in facts.unresolved_outcomes() {
+                        let UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+                            tail_call_instruction,
+                            ..
+                        } = proof;
+                        let dependent = facts
+                            .instruction(*tail_call_instruction)
+                            .expect("proof names an instruction in the function");
+                        assert!(matches!(
+                            dependent.reachability,
+                            InstructionReachability::ProofDependent { .. }
+                        ));
+                        assert_eq!(dependent.term_uses(), &[Register::X(0)]);
+                        unresolved.push((
+                            name,
+                            function.name.atom().as_str().to_owned(),
+                            function.arity,
+                            proof.clone(),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    let instruction_offset = match &error {
+                        dreamvm_ir::AnalysisError::NonLocalControlTarget {
+                            instruction, ..
+                        }
+                        | dreamvm_ir::AnalysisError::WrongFrameSize { instruction, .. } => {
+                            Some(instruction.index())
+                        }
+                        _ => None,
+                    };
+                    let instruction =
+                        instruction_offset.map(|offset| &lowered.instructions[offset]);
+                    let context = instruction_offset.map(|offset| {
+                        let start = offset.saturating_sub(5);
+                        let end = (offset + 6).min(lowered.instructions.len());
+                        &lowered.instructions[start..end]
+                    });
+                    let function_body = lowered
+                        .function_instruction_range(function)
+                        .map(|range| &lowered.instructions[range]);
+                    failures.push(format!(
+                        "{name}:{} / {}: {error}; instruction={instruction:?}; context={context:?}; body={function_body:?}",
+                        function.name.atom().as_str(),
+                        function.arity
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        analyzed_modules >= 100,
+        "fixture coverage is unexpectedly small"
+    );
+    assert!(
+        analyzed_functions >= 300,
+        "function coverage is unexpectedly small"
+    );
+    assert!(
+        failures.is_empty(),
+        "semantic analysis rejected real lowered functions:\n{}",
+        failures.join("\n")
+    );
+    assert_eq!(unresolved.len(), 1, "unexpected unresolved outcome proofs");
+    let (fixture, function, arity, proof) = &unresolved[0];
+    assert_eq!(*fixture, "otp/application_controller");
+    assert_eq!(function, "-load/2-fun-0-");
+    assert_eq!(*arity, 2);
+    assert!(matches!(
+        proof,
+        UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+            deallocate_slots: 2,
+            open_slots: 0,
+            target: CallTarget::External {
+                module,
+                function,
+                arity: 1,
+            },
+            ..
+        } if module.atom().as_str() == "erlang" && function.atom().as_str() == "throw"
+    ));
+}
+
 #[test]
 fn lower_preserves_an_unused_declared_import() {
     let table = AtomTable::default();
@@ -3719,6 +4539,7 @@ fn put_record_nil_src_lowers_to_put_record_variant() {
         id,
         src,
         dst,
+        live,
         updates,
     } = found
     {
@@ -3728,6 +4549,7 @@ fn put_record_nil_src_lowers_to_put_record_variant() {
         // Src=nil lowers as an atom literal (empty-list / nil term).
         assert!(matches!(src, Operand::Literal(_)));
         assert_eq!(*dst, Register::X(0));
+        assert_eq!(*live, 2);
         // Two field/value pairs.
         assert_eq!(updates.len(), 2);
     }

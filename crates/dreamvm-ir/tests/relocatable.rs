@@ -326,6 +326,7 @@ fn every_instruction_variant() -> Vec<Instruction> {
             id: lit(),
             src: reg(),
             dst: x0,
+            live: 1,
             updates: vec![(lit(), reg())],
         },
         Instruction::Swap { a: x0, b: y0 },
@@ -368,12 +369,14 @@ fn every_instruction_variant() -> Vec<Instruction> {
             fail,
             src: reg(),
             dst: x0,
+            live: 1,
             pairs: vec![(lit(), reg())],
         },
         Instruction::PutMapExact {
             fail,
             src: reg(),
             dst: x0,
+            live: 1,
             pairs: vec![(lit(), reg())],
         },
         Instruction::IsMap { fail, src: reg() },
@@ -696,6 +699,53 @@ fn pinned_beam_roundtrips_deterministically_across_atom_tables() {
     assert_eq!(
         rebound, first,
         "packed atom indices and rebuilt caches are omitted"
+    );
+}
+
+#[test]
+fn relocatable_roundtrip_retains_atomic_tail_call_lowering_provenance() {
+    let source = dreamvm_test_fixtures::fixture_bytes("otp/application_controller");
+    let repr = parse_beam(source).expect("parse pinned application_controller fixture");
+    let source_atoms = AtomTable::default();
+    let source_lowerer = TableLowerer(&source_atoms);
+    let recording = RecordingAtomLowerer::new(&source_lowerer);
+    let bifs = BifTable::new();
+    let module = lower(&repr, &recording, &bifs).expect("lower application_controller fixture");
+    let function = module
+        .functions
+        .iter()
+        .find(|function| function.name.atom().as_str() == "-load/2-fun-0-" && function.arity == 2)
+        .expect("fixture contains the no-return tail-call function");
+    let source_facts = module
+        .analyze_function(function)
+        .expect("source facts analyze");
+    assert_eq!(source_facts.unresolved_outcomes().len(), 1);
+
+    let payload = encode_relocatable_module(&module, &recording.plan(), &bifs)
+        .expect("encode application_controller fixture");
+    let target_atoms = AtomTable::default();
+    let decoded = decode_relocatable_module(
+        &payload,
+        &TableLowerer(&target_atoms),
+        &bifs,
+        repr.source_identity,
+        true,
+        RelocatableDecodeLimits::default(),
+    )
+    .expect("decode application_controller fixture");
+    let rebound_function = decoded
+        .module
+        .functions
+        .iter()
+        .find(|function| function.name.atom().as_str() == "-load/2-fun-0-" && function.arity == 2)
+        .expect("rebound function exists");
+    let rebound_facts = decoded
+        .module
+        .analyze_function(rebound_function)
+        .expect("rebound facts analyze");
+    assert_eq!(
+        rebound_facts.unresolved_outcomes(),
+        source_facts.unresolved_outcomes()
     );
 }
 

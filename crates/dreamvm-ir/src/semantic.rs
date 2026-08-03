@@ -1,0 +1,2837 @@
+//! Owned per-function semantic facts for compiler consumers.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::ops::Range;
+
+use dreamvm_term::{AtomIndex, BifRef, ReprView};
+use thiserror::Error;
+
+use crate::{
+    BeamSourceIdentity, BsMatchCommand, DreamModule, FReg, FunctionIr, Instruction, Label, Operand,
+    Register, SyntheticModuleGeneration,
+};
+
+/// Module-generation identity suitable for process-local compiler caches.
+///
+/// Raw modules are identified by their exact input digest. Synthetic modules
+/// carry the discriminator already stored in [`crate::ModuleMetadata`]. This
+/// type is a projection of those existing fields and creates no new identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModuleGenerationIdentity {
+    source: BeamSourceIdentity,
+    synthetic_generation: Option<SyntheticModuleGeneration>,
+}
+
+impl ModuleGenerationIdentity {
+    /// Exact source identity carried by the module.
+    pub const fn source(self) -> BeamSourceIdentity {
+        self.source
+    }
+
+    /// Process-local discriminator for a synthetic module.
+    pub const fn synthetic_generation(self) -> Option<SyntheticModuleGeneration> {
+        self.synthetic_generation
+    }
+}
+
+/// Stable identity of one function within a module generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FunctionSourceIdentity {
+    /// Owning module generation.
+    pub generation: ModuleGenerationIdentity,
+    /// Canonical function entry label.
+    pub entry: Label,
+}
+
+/// Module-global lowered instruction offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InstructionOffset(usize);
+
+impl InstructionOffset {
+    /// Wrap a module-global instruction index.
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Return the module-global instruction index.
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+impl From<usize> for InstructionOffset {
+    fn from(value: usize) -> Self {
+        Self(value)
+    }
+}
+
+impl From<InstructionOffset> for usize {
+    fn from(value: InstructionOffset) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for InstructionOffset {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Exact source identity of one lowered instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstructionSource {
+    /// Owning function generation.
+    pub function: FunctionSourceIdentity,
+    /// Module-global lowered offset.
+    pub offset: InstructionOffset,
+}
+
+/// Logical stack-frame shape before an instruction executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameState {
+    /// No Y-register frame is open.
+    NoFrame,
+    /// A frame with exactly `slots` addressable Y registers is open.
+    Open {
+        /// Number of logical Y-register slots.
+        slots: u16,
+    },
+}
+
+/// Kind of BEAM exception handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HandlerKind {
+    /// `catch` handler.
+    Catch,
+    /// `try` handler.
+    Try,
+}
+
+/// Nearest active exception handler before an instruction executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HandlerState {
+    /// Handler kind.
+    pub kind: HandlerKind,
+    /// Resolved handler entry offset.
+    pub target: InstructionOffset,
+    /// Current logical Y-register containing the handler tag.
+    pub tag: u16,
+    /// Frame shape restored when an exception reaches this handler.
+    pub restore_frame: FrameState,
+}
+
+/// Reachable structural state before one instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstructionState {
+    /// Current logical frame shape.
+    pub frame: FrameState,
+    /// Nearest active handler, if any.
+    pub active_handler: Option<HandlerState>,
+}
+
+/// Subsite within a lowered instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InstructionSubsite {
+    /// The instruction as a whole.
+    Instruction,
+    /// One command within a combined `bs_match` instruction.
+    BsMatchCommand(u32),
+}
+
+/// Logical reason a compiler must preserve live terms at a statepoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatepointReason {
+    /// The operation may request garbage collection.
+    GarbageCollection,
+    /// A BEAM call crosses a runtime execution boundary.
+    Call,
+    /// A BIF or other unresolved runtime helper is opaque to this IR layer.
+    OpaqueRuntime,
+    /// The process may suspend and later resume.
+    Suspension,
+    /// A mailbox mutation becomes externally observable.
+    MailboxCommit,
+    /// A send becomes externally observable.
+    SendCommit,
+}
+
+/// One exact liveness input at an instruction or command subsite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LivenessInput {
+    /// Instruction-local site at which values must be available.
+    pub subsite: InstructionSubsite,
+    /// Why this site is a compiler statepoint input.
+    pub reason: StatepointReason,
+    /// Exact BEAM X-register live prefix when the opcode carries one.
+    pub live_x_prefix: Option<u32>,
+}
+
+/// Logical heap operation, independent of any selected heap layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeapEffect {
+    /// Ensure capacity and expose the supplied X-register root prefix.
+    Ensure {
+        /// Requested heap words when the opcode states the amount.
+        words: Option<u32>,
+        /// Exact live X-register prefix.
+        live: u32,
+    },
+    /// Consume previously reserved capacity for a logical value.
+    Consume(HeapValueKind),
+}
+
+/// Kind of logical value constructed on the process heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeapValueKind {
+    /// Cons cell.
+    Cons,
+    /// Tuple or tuple-shaped update.
+    Tuple,
+    /// Map.
+    Map,
+    /// OTP native record.
+    NativeRecord,
+    /// Binary or bitstring.
+    Binary,
+    /// Closure.
+    Closure,
+    /// Boxed float.
+    Float,
+    /// Materialized stacktrace.
+    Stacktrace,
+}
+
+/// Logical frame mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameEffect {
+    /// Open a frame, including an explicit zero-slot frame.
+    Open {
+        /// Number of logical Y-register slots.
+        slots: u16,
+    },
+    /// Close an exact frame.
+    Close {
+        /// Number of logical Y-register slots.
+        slots: u16,
+    },
+    /// Drop and renumber Y registers.
+    Trim {
+        /// Number of leading logical slots removed.
+        words: u16,
+        /// Number of logical slots that remain.
+        remaining: u16,
+    },
+}
+
+/// Logical exception-handler mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HandlerEffect {
+    /// Install a handler in a Y register.
+    Install {
+        /// Handler family.
+        kind: HandlerKind,
+        /// Logical Y-register tag.
+        tag: u16,
+    },
+    /// Consume the nearest handler.
+    Consume {
+        /// Handler family.
+        kind: HandlerKind,
+        /// Logical Y-register tag.
+        tag: u16,
+    },
+}
+
+/// Logical mailbox mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MailboxEffect {
+    /// Inspect the message at the current save position.
+    Inspect,
+    /// Advance to the next candidate message.
+    Advance,
+    /// Remove and commit the selected message.
+    Commit,
+    /// Reset receive scanning for a resumed or timed-out receive.
+    Reset,
+}
+
+/// Logical receive-marker mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceiveMarkerEffect {
+    /// Reserve a marker.
+    Reserve,
+    /// Bind a marker to a reference.
+    Bind,
+    /// Clear a marker binding.
+    Clear,
+    /// Use a marker as the receive scan position.
+    Use,
+}
+
+/// Kind of runtime call made by an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeCallKind {
+    /// Static local call.
+    Local,
+    /// Static external call.
+    External,
+    /// Dynamic fun call.
+    Fun,
+    /// Dynamic apply.
+    Apply,
+    /// Direct BIF invocation.
+    Bif,
+    /// Send operator.
+    Send,
+    /// Runtime binary initialization.
+    Binary,
+}
+
+/// Whether an instruction can or must raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RaiseEffect {
+    /// At least one outcome raises.
+    May,
+    /// Every outcome raises.
+    Always,
+}
+
+/// One orthogonal semantic effect kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SemanticEffectKind {
+    /// Heap capacity or construction.
+    Heap(HeapEffect),
+    /// Frame mutation.
+    Frame(FrameEffect),
+    /// Handler-stack mutation.
+    Handler(HandlerEffect),
+    /// Mailbox observation or mutation.
+    Mailbox(MailboxEffect),
+    /// Receive-marker mutation.
+    ReceiveMarker(ReceiveMarkerEffect),
+    /// Runtime call boundary.
+    RuntimeCall(RuntimeCallKind),
+    /// Send becomes externally visible.
+    SendCommit,
+    /// Process suspension.
+    Suspend,
+    /// Exception outcome.
+    Raise(RaiseEffect),
+}
+
+/// One semantic effect at an instruction or command subsite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SemanticEffect {
+    /// Instruction-local site at which the effect occurs.
+    pub subsite: InstructionSubsite,
+    /// Orthogonal logical effect.
+    pub kind: SemanticEffectKind,
+}
+
+/// Callee identity attached to a call edge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CallTarget {
+    /// Module-local label target.
+    Local {
+        /// Canonical callee label.
+        label: Label,
+        /// Number of argument X registers.
+        arity: u32,
+    },
+    /// Non-canonical shared-code tail target within the module.
+    SharedCode {
+        /// Target label outside the current canonical function range.
+        label: Label,
+    },
+    /// External MFA target.
+    External {
+        /// Target module atom.
+        module: AtomIndex,
+        /// Target function atom.
+        function: AtomIndex,
+        /// Target arity.
+        arity: u32,
+    },
+    /// Direct BIF intercept.
+    Bif {
+        /// Process-local BIF dispatch identity.
+        bif: BifRef,
+        /// Number of argument X registers.
+        arity: u32,
+    },
+    /// Dynamic fun target.
+    Fun {
+        /// Number of visible fun arguments.
+        arity: u32,
+    },
+    /// Dynamic apply target.
+    Apply {
+        /// Number of applied arguments.
+        arity: u32,
+    },
+}
+
+/// Outcome fact that the lowered IR cannot currently prove by itself.
+///
+/// These entries are explicit analysis results, not inferred dead code. A
+/// compiler may still consume all independent source, use/definition,
+/// effect, and liveness facts while declining the dependent frame transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UnresolvedOutcomeProof {
+    /// DREAM split one atomic BEAM tail-call opcode into `Deallocate` and a
+    /// tail-call instruction, losing OTP's proof that a no-return target makes
+    /// the encoded deallocation operand irrelevant.
+    AtomicTailCallDeallocation {
+        /// Lowered `Deallocate` offset.
+        deallocate_instruction: InstructionOffset,
+        /// Adjacent lowered tail-call offset.
+        tail_call_instruction: InstructionOffset,
+        /// Deallocation operand carried by the source tail-call opcode.
+        deallocate_slots: u16,
+        /// Known open-frame size before the atomic source opcode.
+        open_slots: u16,
+        /// Exact source call target.
+        target: CallTarget,
+    },
+}
+
+/// Kind of process resumption represented by an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResumeKind {
+    /// A message makes the receive runnable.
+    Message,
+    /// A receive-after timer expires.
+    Timeout,
+    /// An opaque runtime operation completes, possibly after trapping.
+    RuntimeCompletion,
+}
+
+/// Outcome-specific control-flow edge kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ControlFlowEdgeKind {
+    /// Ordinary successful continuation.
+    FallThrough,
+    /// Conditional failure target.
+    BranchFailure,
+    /// `select_val` or `select_tuple_arity` case target.
+    SelectCase {
+        /// Zero-based case-table position.
+        index: u32,
+    },
+    /// Default select target.
+    SelectDefault,
+    /// Unconditional local jump.
+    Jump,
+    /// Returning call completion.
+    CallReturn {
+        /// Callee identity.
+        target: CallTarget,
+    },
+    /// Tail transfer out of this function.
+    TailTransfer {
+        /// Callee or shared-code target identity.
+        target: CallTarget,
+    },
+    /// Function return.
+    Return,
+    /// Exception transfer to the nearest local handler.
+    ExceptionToHandler {
+        /// Handler family receiving the exception.
+        kind: HandlerKind,
+    },
+    /// Exception escapes this function.
+    ExceptionEscape,
+    /// Resume after a scheduling or runtime boundary.
+    Resume {
+        /// Resumption trigger.
+        kind: ResumeKind,
+    },
+}
+
+/// Logical X-register invalidation on an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum XRegisterClobber {
+    /// Preserve all X registers not explicitly defined.
+    Preserve,
+    /// Invalidate every X register with index at least `first`.
+    From(u32),
+}
+
+/// Logical float-register invalidation on an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FloatRegisterClobber {
+    /// Preserve all float registers not explicitly defined.
+    Preserve,
+    /// Invalidate the complete float-register bank.
+    All,
+}
+
+/// Logical frame transfer on an edge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FrameTransfer {
+    /// Preserve the current frame shape.
+    Preserve,
+    /// Open a frame.
+    Open {
+        /// Number of logical Y-register slots.
+        slots: u16,
+    },
+    /// Close an exact frame.
+    Close {
+        /// Number of logical Y-register slots.
+        slots: u16,
+    },
+    /// Drop and renumber Y-register slots.
+    Trim {
+        /// Number of leading logical slots removed.
+        words: u16,
+        /// Number of logical slots that remain.
+        remaining: u16,
+    },
+    /// Restore the frame saved by an exception handler.
+    Restore(FrameState),
+    /// Frame transfer depends on a source-level outcome proof not retained by
+    /// the current executable IR.
+    ProofDependent {
+        /// Exact missing proof and source provenance.
+        proof: UnresolvedOutcomeProof,
+    },
+}
+
+/// Complete logical register and frame transfer for one CFG edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalRegisterTransfer {
+    term_definitions: Box<[Register]>,
+    float_definitions: Box<[FReg]>,
+    /// Incoming X-register invalidation; explicit definitions then establish
+    /// the values listed by [`Self::term_definitions`].
+    pub x_clobber: XRegisterClobber,
+    /// Incoming float-register invalidation; explicit definitions then
+    /// establish the values listed by [`Self::float_definitions`].
+    pub float_clobber: FloatRegisterClobber,
+    /// Frame mutation on this edge.
+    pub frame: FrameTransfer,
+}
+
+impl LogicalRegisterTransfer {
+    /// Exact logical term-register definitions on this outcome.
+    pub fn term_definitions(&self) -> &[Register] {
+        &self.term_definitions
+    }
+
+    /// Exact logical float-register definitions on this outcome.
+    pub fn float_definitions(&self) -> &[FReg] {
+        &self.float_definitions
+    }
+}
+
+/// One outcome-specific edge in a function CFG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlFlowEdge {
+    /// Source instruction.
+    pub source: InstructionOffset,
+    /// Target instruction, or `None` for a function exit.
+    pub target: Option<InstructionOffset>,
+    /// Semantic outcome represented by the edge.
+    pub kind: ControlFlowEdgeKind,
+    /// Logical value and frame transfer on the edge.
+    pub transfer: LogicalRegisterTransfer,
+}
+
+/// Owned semantic facts for one instruction in a canonical function range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionFacts {
+    /// Exact instruction source identity.
+    pub source: InstructionSource,
+    /// Reachability and exact pre-instruction structural state when known.
+    pub reachability: InstructionReachability,
+    term_uses: Box<[Register]>,
+    term_definitions: Box<[Register]>,
+    float_uses: Box<[FReg]>,
+    float_definitions: Box<[FReg]>,
+    effects: Box<[SemanticEffect]>,
+    liveness_inputs: Box<[LivenessInput]>,
+}
+
+impl InstructionFacts {
+    /// Exact logical term-register reads, including implicit call operands.
+    /// Operand order and repeated reads are preserved.
+    pub fn term_uses(&self) -> &[Register] {
+        &self.term_uses
+    }
+
+    /// Exact logical term-register definitions across successful outcomes.
+    /// Definition order and repeated destinations are preserved.
+    pub fn term_definitions(&self) -> &[Register] {
+        &self.term_definitions
+    }
+
+    /// Exact logical float-register reads.
+    /// Operand order and repeated reads are preserved.
+    pub fn float_uses(&self) -> &[FReg] {
+        &self.float_uses
+    }
+
+    /// Exact logical float-register definitions across successful outcomes.
+    /// Definition order and repeated destinations are preserved.
+    pub fn float_definitions(&self) -> &[FReg] {
+        &self.float_definitions
+    }
+
+    /// Orthogonal semantic effects in execution order.
+    pub fn effects(&self) -> &[SemanticEffect] {
+        &self.effects
+    }
+
+    /// Exact statepoint and GC liveness inputs.
+    pub fn liveness_inputs(&self) -> &[LivenessInput] {
+        &self.liveness_inputs
+    }
+
+    /// Whether the instruction is reachable from the function entry.
+    pub const fn is_reachable(&self) -> bool {
+        !matches!(&self.reachability, InstructionReachability::Unreachable)
+    }
+
+    /// Exact pre-instruction state when structural propagation is complete.
+    pub const fn pre_state(&self) -> Option<&InstructionState> {
+        match &self.reachability {
+            InstructionReachability::Reachable(state) => Some(state),
+            InstructionReachability::Unreachable
+            | InstructionReachability::ProofDependent { .. } => None,
+        }
+    }
+}
+
+/// Reachability status of one instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstructionReachability {
+    /// No CFG path from the function entry reaches this instruction.
+    Unreachable,
+    /// Reachable with a complete structural pre-state.
+    Reachable(InstructionState),
+    /// Reachable, but its frame pre-state depends on a missing outcome proof.
+    ProofDependent {
+        /// Exact missing proof and source provenance.
+        proof: UnresolvedOutcomeProof,
+    },
+}
+
+/// Owned CFG and semantic facts for one lowered function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionFacts {
+    /// Exact function-generation identity.
+    pub source: FunctionSourceIdentity,
+    range: Range<InstructionOffset>,
+    instructions: Box<[InstructionFacts]>,
+    edges: Box<[ControlFlowEdge]>,
+    unresolved_outcomes: Box<[UnresolvedOutcomeProof]>,
+}
+
+impl FunctionFacts {
+    /// Canonical half-open module-global instruction range.
+    pub fn instruction_range(&self) -> Range<InstructionOffset> {
+        self.range.clone()
+    }
+
+    /// Facts for every instruction in the canonical range, including dead code.
+    pub fn instructions(&self) -> &[InstructionFacts] {
+        &self.instructions
+    }
+
+    /// All reachable outcome-specific CFG edges, ordered by source offset.
+    pub fn edges(&self) -> &[ControlFlowEdge] {
+        &self.edges
+    }
+
+    /// Source-level outcome proofs required to complete structural analysis.
+    pub fn unresolved_outcomes(&self) -> &[UnresolvedOutcomeProof] {
+        &self.unresolved_outcomes
+    }
+
+    /// Find facts by module-global offset.
+    pub fn instruction(&self, offset: InstructionOffset) -> Option<&InstructionFacts> {
+        let local = offset.index().checked_sub(self.range.start.index())?;
+        self.instructions.get(local)
+    }
+}
+
+/// Structural reason a reachable function cannot be analyzed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AnalysisError {
+    /// Function entry did not have a canonical range.
+    #[error("function entry label {entry:?} has no canonical instruction range")]
+    MissingFunctionRange {
+        /// Unresolved function entry label.
+        entry: Label,
+    },
+    /// A reachable instruction falls beyond the function range.
+    #[error("instruction {instruction} falls through beyond its function range")]
+    MissingFallThrough {
+        /// Last reachable instruction in the range.
+        instruction: InstructionOffset,
+    },
+    /// A control-flow label does not resolve within this function.
+    #[error("instruction {instruction} targets non-local label {label:?}")]
+    NonLocalControlTarget {
+        /// Branching instruction.
+        instruction: InstructionOffset,
+        /// Non-local label operand.
+        label: Label,
+    },
+    /// A static call does not name a canonical function with matching arity.
+    #[error("instruction {instruction} has invalid static call target {target:?}")]
+    InvalidCallTarget {
+        /// Calling instruction.
+        instruction: InstructionOffset,
+        /// Unresolved or arity-incompatible target.
+        target: CallTarget,
+    },
+    /// A Y register is accessed without a compatible open frame.
+    #[error("instruction {instruction} accesses Y({register}) with frame {frame:?}")]
+    InvalidYRegister {
+        /// Instruction using or defining the register.
+        instruction: InstructionOffset,
+        /// Logical Y-register index.
+        register: u16,
+        /// Frame shape at the access.
+        frame: FrameState,
+    },
+    /// An instruction requires no open frame.
+    #[error("instruction {instruction} requires NoFrame, found {actual:?}")]
+    ExpectedNoFrame {
+        /// Instruction requiring `NoFrame`.
+        instruction: InstructionOffset,
+        /// Actual open-frame shape.
+        actual: FrameState,
+    },
+    /// An instruction requires an open frame.
+    #[error("instruction {instruction} requires an open frame, found NoFrame")]
+    ExpectedOpenFrame {
+        /// Instruction requiring an open frame.
+        instruction: InstructionOffset,
+    },
+    /// An exact frame-size operand does not match the current frame.
+    #[error("instruction {instruction} expects {expected} frame slots, found {actual}")]
+    WrongFrameSize {
+        /// Instruction carrying the exact size operand.
+        instruction: InstructionOffset,
+        /// Encoded frame size.
+        expected: u16,
+        /// Actual logical frame size.
+        actual: u16,
+    },
+    /// A trim shape does not consume the complete current frame shape.
+    #[error(
+        "instruction {instruction} trims {words} words with {remaining} remaining from {actual} slots"
+    )]
+    InvalidTrim {
+        /// Offending trim instruction.
+        instruction: InstructionOffset,
+        /// Encoded removed-slot count.
+        words: u16,
+        /// Encoded remaining-slot count.
+        remaining: u16,
+        /// Actual logical frame size.
+        actual: u16,
+    },
+    /// Handler installation or consumption does not match the handler stack.
+    #[error("instruction {instruction} has incompatible {kind:?} handler tag Y({tag})")]
+    HandlerMismatch {
+        /// Offending handler instruction.
+        instruction: InstructionOffset,
+        /// Expected handler family.
+        kind: HandlerKind,
+        /// Encoded logical Y-register tag.
+        tag: u16,
+    },
+    /// A frame exit or tail transfer leaves a local handler active.
+    #[error("instruction {instruction} exits while an exception handler is active")]
+    ActiveHandlerAtExit {
+        /// Offending exit instruction.
+        instruction: InstructionOffset,
+    },
+    /// Incoming structural states disagree at a reachable join.
+    #[error("incompatible frame or handler states join at instruction {target}")]
+    IncompatibleJoin {
+        /// Join target with incompatible incoming states.
+        target: InstructionOffset,
+    },
+    /// Retained source-opcode provenance disagrees with the executable IR.
+    #[error("instruction {instruction} has malformed lowering provenance")]
+    MalformedLoweringProvenance {
+        /// Offending lowered instruction.
+        instruction: InstructionOffset,
+    },
+    /// A numeric offset or subsite cannot be represented by the public facts.
+    #[error("semantic fact index exceeds its supported range")]
+    IndexOverflow,
+}
+
+fn whole_instruction_effect(kind: SemanticEffectKind) -> SemanticEffect {
+    SemanticEffect {
+        subsite: InstructionSubsite::Instruction,
+        kind,
+    }
+}
+
+fn whole_instruction_input(reason: StatepointReason, live_x_prefix: Option<u32>) -> LivenessInput {
+    LivenessInput {
+        subsite: InstructionSubsite::Instruction,
+        reason,
+        live_x_prefix,
+    }
+}
+
+fn visit_raise_for_fail(fail: Label, visit: &mut impl FnMut(SemanticEffect)) {
+    if fail == Label::NO_FAIL {
+        visit(whole_instruction_effect(SemanticEffectKind::Raise(
+            RaiseEffect::May,
+        )));
+    }
+}
+
+impl DreamModule {
+    /// Return the canonical process-local identity of this module generation.
+    pub fn generation_identity(&self) -> ModuleGenerationIdentity {
+        let source = self.metadata.source_identity;
+        let synthetic_generation = match source {
+            BeamSourceIdentity::RawBeam(_) => None,
+            BeamSourceIdentity::Synthetic => Some(self.metadata.synthetic_generation),
+        };
+        ModuleGenerationIdentity {
+            source,
+            synthetic_generation,
+        }
+    }
+}
+
+impl Instruction {
+    /// Visit every orthogonal logical effect of this instruction.
+    ///
+    /// Effects describe BEAM semantics and remain independent of physical term
+    /// storage, root placement, compiler actions, and statepoint layouts.
+    pub fn visit_semantic_effects(&self, visit: &mut impl FnMut(SemanticEffect)) {
+        let mut emit = |kind| visit(whole_instruction_effect(kind));
+        match self {
+            Instruction::Allocate { stack_need, live } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: Some(0),
+                    live: u32::from(*live),
+                }));
+                emit(SemanticEffectKind::Frame(FrameEffect::Open {
+                    slots: *stack_need,
+                }));
+            }
+            Instruction::AllocateHeap {
+                stack_need,
+                heap_need,
+                live,
+            } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: Some(*heap_need),
+                    live: u32::from(*live),
+                }));
+                emit(SemanticEffectKind::Frame(FrameEffect::Open {
+                    slots: *stack_need,
+                }));
+            }
+            Instruction::Deallocate { n } => {
+                emit(SemanticEffectKind::Frame(FrameEffect::Close { slots: *n }));
+            }
+            Instruction::Trim { words, remaining } => {
+                emit(SemanticEffectKind::Frame(FrameEffect::Trim {
+                    words: *words,
+                    remaining: *remaining,
+                }));
+            }
+            Instruction::TestHeap { heap_need, live } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: Some(*heap_need),
+                    live: *live,
+                }));
+            }
+            Instruction::PutList { .. } => emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                HeapValueKind::Cons,
+            ))),
+            Instruction::PutTuple { .. } | Instruction::UpdateRecord { .. } => emit(
+                SemanticEffectKind::Heap(HeapEffect::Consume(HeapValueKind::Tuple)),
+            ),
+            Instruction::MakeFun3(_) => emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                HeapValueKind::Closure,
+            ))),
+            Instruction::FmoveFromFReg { .. } => emit(SemanticEffectKind::Heap(
+                HeapEffect::Consume(HeapValueKind::Float),
+            )),
+            Instruction::BuildStacktrace => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: 1,
+                }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::Stacktrace,
+                )));
+            }
+            Instruction::PutMapAssoc { live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::Map,
+                )));
+            }
+            Instruction::PutMapExact { fail, live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::Map,
+                )));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::PutRecord { fail, live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::NativeRecord,
+                )));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::GcBif1 { fail, live, .. }
+            | Instruction::GcBif2 { fail, live, .. }
+            | Instruction::GcBif3 { fail, live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Bif));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::Bif1 { fail, .. }
+            | Instruction::Bif2 { fail, .. }
+            | Instruction::Bif3 { fail, .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Bif));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::Bif0 { .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Bif));
+            }
+            Instruction::Call { .. } | Instruction::CallOnly { .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Local));
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::External));
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::NifStartBifIntercept { .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Bif));
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::CallFun { .. }
+            | Instruction::CallFun2 { .. }
+            | Instruction::CallFunLast { .. }
+            | Instruction::CallFun2Last { .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Fun));
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::Apply { .. } | Instruction::ApplyLast { .. } => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Apply));
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::Send => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Send));
+                emit(SemanticEffectKind::SendCommit);
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::LoopRec { .. } => {
+                emit(SemanticEffectKind::Mailbox(MailboxEffect::Inspect));
+            }
+            Instruction::LoopRecEnd { .. } => {
+                emit(SemanticEffectKind::Mailbox(MailboxEffect::Advance));
+            }
+            Instruction::RemoveMessage => {
+                emit(SemanticEffectKind::Mailbox(MailboxEffect::Commit));
+            }
+            Instruction::Wait { .. } => {
+                emit(SemanticEffectKind::Mailbox(MailboxEffect::Reset));
+                emit(SemanticEffectKind::Suspend);
+            }
+            Instruction::WaitTimeout { timeout, .. } => {
+                emit(SemanticEffectKind::Mailbox(MailboxEffect::Reset));
+                emit(SemanticEffectKind::Suspend);
+                if timeout_can_raise(timeout) {
+                    emit(SemanticEffectKind::Raise(RaiseEffect::May));
+                }
+            }
+            Instruction::Timeout => {
+                emit(SemanticEffectKind::Mailbox(MailboxEffect::Reset));
+            }
+            Instruction::Catch { y, .. } => {
+                emit(SemanticEffectKind::Handler(HandlerEffect::Install {
+                    kind: HandlerKind::Catch,
+                    tag: *y,
+                }))
+            }
+            Instruction::Try { y, .. } => {
+                emit(SemanticEffectKind::Handler(HandlerEffect::Install {
+                    kind: HandlerKind::Try,
+                    tag: *y,
+                }))
+            }
+            Instruction::CatchEnd { y } => {
+                emit(SemanticEffectKind::Handler(HandlerEffect::Consume {
+                    kind: HandlerKind::Catch,
+                    tag: *y,
+                }))
+            }
+            Instruction::TryCase { y } | Instruction::TryEnd { y } => {
+                emit(SemanticEffectKind::Handler(HandlerEffect::Consume {
+                    kind: HandlerKind::Try,
+                    tag: *y,
+                }))
+            }
+            Instruction::RecvMarkerReserve { .. } => emit(SemanticEffectKind::ReceiveMarker(
+                ReceiveMarkerEffect::Reserve,
+            )),
+            Instruction::RecvMarkerBind { .. } => {
+                emit(SemanticEffectKind::ReceiveMarker(ReceiveMarkerEffect::Bind))
+            }
+            Instruction::RecvMarkerClear { .. } => emit(SemanticEffectKind::ReceiveMarker(
+                ReceiveMarkerEffect::Clear,
+            )),
+            Instruction::RecvMarkerUse { .. } => {
+                emit(SemanticEffectKind::ReceiveMarker(ReceiveMarkerEffect::Use))
+            }
+            Instruction::BsStartMatch4 { fail, live, .. }
+            | Instruction::BsStartMatch3 { fail, live, .. }
+            | Instruction::BsGetInteger2 { fail, live, .. }
+            | Instruction::BsGetFloat2 { fail, live, .. }
+            | Instruction::BsGetBinary2 { fail, live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::BsGetTail { live, .. } | Instruction::BsGetPosition { live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+            }
+            Instruction::BsMatch { fail, commands, .. } => {
+                for (index, command) in commands.iter().enumerate() {
+                    let Some(live) = bs_match_live(command) else {
+                        continue;
+                    };
+                    let Ok(index) = u32::try_from(index) else {
+                        debug_assert!(false, "bs_match command index exceeds u32");
+                        break;
+                    };
+                    visit(SemanticEffect {
+                        subsite: InstructionSubsite::BsMatchCommand(index),
+                        kind: SemanticEffectKind::Heap(HeapEffect::Ensure { words: None, live }),
+                    });
+                }
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::BsCreateBin { fail, live, .. } => {
+                emit(SemanticEffectKind::Heap(HeapEffect::Ensure {
+                    words: None,
+                    live: *live,
+                }));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::Binary,
+                )));
+                visit_raise_for_fail(*fail, visit);
+            }
+            Instruction::BsSkipBits2 { fail, .. }
+            | Instruction::BsTestTail2 { fail, .. }
+            | Instruction::BsMatchString { fail, .. }
+            | Instruction::BsGetUtf8 { fail, .. }
+            | Instruction::BsGetUtf16 { fail, .. }
+            | Instruction::BsGetUtf32 { fail, .. }
+            | Instruction::BsSkipUtf8 { fail, .. }
+            | Instruction::BsSkipUtf16 { fail, .. }
+            | Instruction::BsSkipUtf32 { fail, .. } => visit_raise_for_fail(*fail, visit),
+            Instruction::BsInitWritable => {
+                emit(SemanticEffectKind::RuntimeCall(RuntimeCallKind::Binary));
+                emit(SemanticEffectKind::Heap(HeapEffect::Consume(
+                    HeapValueKind::Binary,
+                )));
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::Fconv { .. } => {
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::Fadd { fail, .. }
+            | Instruction::Fsub { fail, .. }
+            | Instruction::Fmul { fail, .. }
+            | Instruction::Fdiv { fail, .. } => visit_raise_for_fail(*fail, visit),
+            Instruction::RawRaise => {
+                emit(SemanticEffectKind::Raise(RaiseEffect::May));
+            }
+            Instruction::CaseEnd { .. }
+            | Instruction::BadRecord { .. }
+            | Instruction::Raise { .. }
+            | Instruction::Badmatch { .. }
+            | Instruction::TryCaseEnd { .. }
+            | Instruction::IfEnd => {
+                emit(SemanticEffectKind::Raise(RaiseEffect::Always));
+            }
+            Instruction::IsEqExact { fail, .. }
+            | Instruction::IsGe { fail, .. }
+            | Instruction::IsLt { fail, .. }
+            | Instruction::IsInteger { fail, .. }
+            | Instruction::IsAtom { fail, .. }
+            | Instruction::IsTaggedTuple { fail, .. }
+            | Instruction::IsPid { fail, .. }
+            | Instruction::IsList { fail, .. }
+            | Instruction::IsNil { fail, .. }
+            | Instruction::IsAnyNativeRecord { fail, .. }
+            | Instruction::IsNativeRecord { fail, .. }
+            | Instruction::GetRecordElements { fail, .. }
+            | Instruction::IsRecordAccessible { fail, .. }
+            | Instruction::GetRecordField { fail, .. }
+            | Instruction::GetMapElements { fail, .. }
+            | Instruction::HasMapFields { fail, .. }
+            | Instruction::IsMap { fail, .. }
+            | Instruction::IsTuple { fail, .. }
+            | Instruction::IsNonemptyList { fail, .. }
+            | Instruction::TestArity { fail, .. }
+            | Instruction::IsNeExact { fail, .. }
+            | Instruction::IsEq { fail, .. }
+            | Instruction::IsNe { fail, .. }
+            | Instruction::IsFloat { fail, .. }
+            | Instruction::IsNumber { fail, .. }
+            | Instruction::IsReference { fail, .. }
+            | Instruction::IsPort { fail, .. }
+            | Instruction::IsBinary { fail, .. }
+            | Instruction::IsFunction { fail, .. }
+            | Instruction::IsFunction2 { fail, .. }
+            | Instruction::IsBoolean { fail, .. }
+            | Instruction::IsBitstring { fail, .. } => visit_raise_for_fail(*fail, visit),
+            Instruction::FuncInfo { .. }
+            | Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::NifStart
+            | Instruction::OnLoad
+            | Instruction::Move { .. }
+            | Instruction::Return
+            | Instruction::SelectVal { .. }
+            | Instruction::GetTupleElement { .. }
+            | Instruction::Swap { .. }
+            | Instruction::InitYregs { .. }
+            | Instruction::Jump { .. }
+            | Instruction::GetHd { .. }
+            | Instruction::GetTl { .. }
+            | Instruction::GetList { .. }
+            | Instruction::SelectTupleArity { .. }
+            | Instruction::BsSetPosition { .. }
+            | Instruction::FmoveToFReg { .. }
+            | Instruction::Fnegate { .. } => {}
+        }
+    }
+
+    /// Visit every exact GC or statepoint liveness input for this instruction.
+    pub fn visit_liveness_inputs(&self, visit: &mut impl FnMut(LivenessInput)) {
+        match self {
+            Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
+                visit(whole_instruction_input(
+                    StatepointReason::GarbageCollection,
+                    Some(u32::from(*live)),
+                ))
+            }
+            Instruction::TestHeap { live, .. }
+            | Instruction::PutMapAssoc { live, .. }
+            | Instruction::PutMapExact { live, .. }
+            | Instruction::PutRecord { live, .. }
+            | Instruction::BsStartMatch4 { live, .. }
+            | Instruction::BsGetTail { live, .. }
+            | Instruction::BsGetInteger2 { live, .. }
+            | Instruction::BsGetFloat2 { live, .. }
+            | Instruction::BsGetBinary2 { live, .. }
+            | Instruction::BsStartMatch3 { live, .. }
+            | Instruction::BsGetPosition { live, .. }
+            | Instruction::BsCreateBin { live, .. } => visit(whole_instruction_input(
+                StatepointReason::GarbageCollection,
+                Some(*live),
+            )),
+            Instruction::GcBif1 { live, .. }
+            | Instruction::GcBif2 { live, .. }
+            | Instruction::GcBif3 { live, .. } => visit(whole_instruction_input(
+                StatepointReason::OpaqueRuntime,
+                Some(*live),
+            )),
+            Instruction::BsMatch { commands, .. } => {
+                for (index, command) in commands.iter().enumerate() {
+                    let Some(live) = bs_match_live(command) else {
+                        continue;
+                    };
+                    let Ok(index) = u32::try_from(index) else {
+                        debug_assert!(false, "bs_match command index exceeds u32");
+                        break;
+                    };
+                    visit(LivenessInput {
+                        subsite: InstructionSubsite::BsMatchCommand(index),
+                        reason: StatepointReason::GarbageCollection,
+                        live_x_prefix: Some(live),
+                    });
+                }
+            }
+            Instruction::BuildStacktrace => visit(whole_instruction_input(
+                StatepointReason::GarbageCollection,
+                Some(1),
+            )),
+            Instruction::Call { .. }
+            | Instruction::CallOnly { .. }
+            | Instruction::CallExt { .. }
+            | Instruction::CallExtOnly { .. }
+            | Instruction::CallFun { .. }
+            | Instruction::CallFun2 { .. }
+            | Instruction::CallFunLast { .. }
+            | Instruction::CallFun2Last { .. }
+            | Instruction::Apply { .. }
+            | Instruction::ApplyLast { .. }
+            | Instruction::NifStartBifIntercept { .. } => {
+                visit(whole_instruction_input(StatepointReason::Call, None));
+            }
+            Instruction::Bif1 { .. }
+            | Instruction::Bif2 { .. }
+            | Instruction::Bif3 { .. }
+            | Instruction::BsInitWritable
+            | Instruction::RawRaise => visit(whole_instruction_input(
+                StatepointReason::OpaqueRuntime,
+                None,
+            )),
+            Instruction::Wait { .. } | Instruction::WaitTimeout { .. } => {
+                visit(whole_instruction_input(StatepointReason::Suspension, None))
+            }
+            Instruction::RemoveMessage | Instruction::Timeout => visit(whole_instruction_input(
+                StatepointReason::MailboxCommit,
+                None,
+            )),
+            Instruction::Send => visit(whole_instruction_input(StatepointReason::SendCommit, None)),
+            Instruction::FuncInfo { .. }
+            | Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::NifStart
+            | Instruction::OnLoad
+            | Instruction::Move { .. }
+            | Instruction::Bif0 { .. }
+            | Instruction::Deallocate { .. }
+            | Instruction::Return
+            | Instruction::IsEqExact { .. }
+            | Instruction::IsGe { .. }
+            | Instruction::IsLt { .. }
+            | Instruction::IsInteger { .. }
+            | Instruction::IsAtom { .. }
+            | Instruction::SelectVal { .. }
+            | Instruction::PutList { .. }
+            | Instruction::PutTuple { .. }
+            | Instruction::GetTupleElement { .. }
+            | Instruction::IsTaggedTuple { .. }
+            | Instruction::IsPid { .. }
+            | Instruction::IsList { .. }
+            | Instruction::IsNil { .. }
+            | Instruction::IsAnyNativeRecord { .. }
+            | Instruction::IsNativeRecord { .. }
+            | Instruction::GetRecordElements { .. }
+            | Instruction::IsRecordAccessible { .. }
+            | Instruction::GetRecordField { .. }
+            | Instruction::Swap { .. }
+            | Instruction::InitYregs { .. }
+            | Instruction::LoopRec { .. }
+            | Instruction::LoopRecEnd { .. }
+            | Instruction::Jump { .. }
+            | Instruction::CaseEnd { .. }
+            | Instruction::GetHd { .. }
+            | Instruction::GetTl { .. }
+            | Instruction::GetList { .. }
+            | Instruction::GetMapElements { .. }
+            | Instruction::HasMapFields { .. }
+            | Instruction::IsMap { .. }
+            | Instruction::IsTuple { .. }
+            | Instruction::SelectTupleArity { .. }
+            | Instruction::Trim { .. }
+            | Instruction::UpdateRecord { .. }
+            | Instruction::IsNonemptyList { .. }
+            | Instruction::BadRecord { .. }
+            | Instruction::Catch { .. }
+            | Instruction::CatchEnd { .. }
+            | Instruction::Try { .. }
+            | Instruction::TryCase { .. }
+            | Instruction::TryEnd { .. }
+            | Instruction::Raise { .. }
+            | Instruction::MakeFun3(_)
+            | Instruction::TestArity { .. }
+            | Instruction::RecvMarkerReserve { .. }
+            | Instruction::RecvMarkerBind { .. }
+            | Instruction::RecvMarkerClear { .. }
+            | Instruction::RecvMarkerUse { .. }
+            | Instruction::BsSkipBits2 { .. }
+            | Instruction::BsTestTail2 { .. }
+            | Instruction::BsMatchString { .. }
+            | Instruction::BsSetPosition { .. }
+            | Instruction::BsGetUtf8 { .. }
+            | Instruction::BsGetUtf16 { .. }
+            | Instruction::BsGetUtf32 { .. }
+            | Instruction::BsSkipUtf8 { .. }
+            | Instruction::BsSkipUtf16 { .. }
+            | Instruction::BsSkipUtf32 { .. }
+            | Instruction::Fconv { .. }
+            | Instruction::FmoveToFReg { .. }
+            | Instruction::FmoveFromFReg { .. }
+            | Instruction::Fadd { .. }
+            | Instruction::Fsub { .. }
+            | Instruction::Fmul { .. }
+            | Instruction::Fdiv { .. }
+            | Instruction::Fnegate { .. }
+            | Instruction::IsNeExact { .. }
+            | Instruction::IsEq { .. }
+            | Instruction::IsNe { .. }
+            | Instruction::IsFloat { .. }
+            | Instruction::IsNumber { .. }
+            | Instruction::IsReference { .. }
+            | Instruction::IsPort { .. }
+            | Instruction::IsBinary { .. }
+            | Instruction::IsFunction { .. }
+            | Instruction::IsFunction2 { .. }
+            | Instruction::IsBoolean { .. }
+            | Instruction::Badmatch { .. }
+            | Instruction::IsBitstring { .. }
+            | Instruction::TryCaseEnd { .. }
+            | Instruction::IfEnd => {}
+        }
+    }
+}
+
+fn bs_match_live(command: &BsMatchCommand) -> Option<u32> {
+    match command {
+        BsMatchCommand::Integer { live, .. }
+        | BsMatchCommand::Binary { live, .. }
+        | BsMatchCommand::GetTail { live, .. }
+        | BsMatchCommand::Utf8 { live, .. }
+        | BsMatchCommand::Utf16 { live, .. }
+        | BsMatchCommand::Utf32 { live, .. } => Some(*live),
+        BsMatchCommand::EnsureAtLeast { .. }
+        | BsMatchCommand::EnsureExactly { .. }
+        | BsMatchCommand::Eq { .. }
+        | BsMatchCommand::Skip { .. } => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeoutOutcomes {
+    Message,
+    MessageAndTimeout,
+    MessageAndException,
+    MessageTimeoutAndException,
+}
+
+fn timeout_outcomes(timeout: &Operand) -> TimeoutOutcomes {
+    let Operand::Literal(timeout) = timeout else {
+        return TimeoutOutcomes::MessageTimeoutAndException;
+    };
+    match timeout.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "infinity" => TimeoutOutcomes::Message,
+        ReprView::Int(value) if value >= 0 => TimeoutOutcomes::MessageAndTimeout,
+        _ => TimeoutOutcomes::MessageAndException,
+    }
+}
+
+fn timeout_can_raise(timeout: &Operand) -> bool {
+    matches!(
+        timeout_outcomes(timeout),
+        TimeoutOutcomes::MessageAndException | TimeoutOutcomes::MessageTimeoutAndException
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenFrame {
+    slots: u16,
+    removed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalFrameState {
+    NoFrame,
+    Open(OpenFrame),
+}
+
+impl InternalFrameState {
+    fn public(self) -> FrameState {
+        match self {
+            Self::NoFrame => FrameState::NoFrame,
+            Self::Open(frame) => FrameState::Open { slots: frame.slots },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InternalHandler {
+    kind: HandlerKind,
+    target: InstructionOffset,
+    slot_coordinate: u32,
+    restore_frame: OpenFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StructuralState {
+    frame: InternalFrameState,
+    handlers: Vec<InternalHandler>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PropagatedState {
+    Complete(StructuralState),
+    ProofDependent(UnresolvedOutcomeProof),
+}
+
+impl From<StructuralState> for PropagatedState {
+    fn from(state: StructuralState) -> Self {
+        Self::Complete(state)
+    }
+}
+
+impl StructuralState {
+    fn entry() -> Self {
+        Self {
+            frame: InternalFrameState::NoFrame,
+            handlers: Vec::new(),
+        }
+    }
+
+    fn public(&self) -> Result<InstructionState, AnalysisError> {
+        let active_handler = self
+            .handlers
+            .last()
+            .map(|handler| public_handler(*handler, self.frame))
+            .transpose()?;
+        Ok(InstructionState {
+            frame: self.frame.public(),
+            active_handler,
+        })
+    }
+}
+
+fn public_handler(
+    handler: InternalHandler,
+    frame: InternalFrameState,
+) -> Result<HandlerState, AnalysisError> {
+    let InternalFrameState::Open(frame) = frame else {
+        return Err(AnalysisError::IndexOverflow);
+    };
+    let tag = handler
+        .slot_coordinate
+        .checked_sub(frame.removed)
+        .and_then(|tag| u16::try_from(tag).ok())
+        .filter(|tag| *tag < frame.slots)
+        .ok_or(AnalysisError::IndexOverflow)?;
+    Ok(HandlerState {
+        kind: handler.kind,
+        target: handler.target,
+        tag,
+        restore_frame: FrameState::Open {
+            slots: handler.restore_frame.slots,
+        },
+    })
+}
+
+struct Outcome {
+    edge: ControlFlowEdge,
+    target_state: Option<PropagatedState>,
+}
+
+impl DreamModule {
+    /// Analyze one function into an owned, outcome-specific semantic CFG.
+    ///
+    /// Only instructions reachable from the function entry are structurally
+    /// validated. This is required for lowered tail-call fusion, which keeps
+    /// length-preserving dead residual instructions after the fused transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnalysisError`] when the function has no canonical range or
+    /// any reachable control-flow path violates BEAM frame, handler, register,
+    /// target, or join invariants.
+    pub fn analyze_function(&self, function: &FunctionIr) -> Result<FunctionFacts, AnalysisError> {
+        let range = self.function_instruction_range(function).ok_or(
+            AnalysisError::MissingFunctionRange {
+                entry: function.entry,
+            },
+        )?;
+        let source = FunctionSourceIdentity {
+            generation: self.generation_identity(),
+            entry: function.entry,
+        };
+        let mut instructions = Vec::with_capacity(range.len());
+        for offset in range.clone() {
+            let mut term_uses = Vec::new();
+            self.instructions[offset]
+                .visit_term_register_uses(&mut |register| term_uses.push(register));
+            let mut term_definitions = Vec::new();
+            self.instructions[offset]
+                .visit_term_register_defs(&mut |register| term_definitions.push(register));
+            let mut float_uses = Vec::new();
+            self.instructions[offset]
+                .visit_float_register_uses(&mut |register| float_uses.push(register));
+            let mut float_definitions = Vec::new();
+            self.instructions[offset]
+                .visit_float_register_defs(&mut |register| float_definitions.push(register));
+            let mut effects = Vec::new();
+            self.instructions[offset].visit_semantic_effects(&mut |effect| effects.push(effect));
+            let mut liveness_inputs = Vec::new();
+            self.instructions[offset]
+                .visit_liveness_inputs(&mut |input| liveness_inputs.push(input));
+            instructions.push(InstructionFacts {
+                source: InstructionSource {
+                    function: source,
+                    offset: InstructionOffset::new(offset),
+                },
+                reachability: InstructionReachability::Unreachable,
+                term_uses: term_uses.into_boxed_slice(),
+                term_definitions: term_definitions.into_boxed_slice(),
+                float_uses: float_uses.into_boxed_slice(),
+                float_definitions: float_definitions.into_boxed_slice(),
+                effects: effects.into_boxed_slice(),
+                liveness_inputs: liveness_inputs.into_boxed_slice(),
+            });
+        }
+
+        let mut states = vec![None; range.len()];
+        let mut edges_by_source: Vec<Vec<ControlFlowEdge>> =
+            (0..range.len()).map(|_| Vec::new()).collect();
+        let mut queue = VecDeque::new();
+        let Some(entry_state) = states.first_mut() else {
+            return Err(AnalysisError::MissingFunctionRange {
+                entry: function.entry,
+            });
+        };
+        *entry_state = Some(PropagatedState::Complete(StructuralState::entry()));
+        queue.push_back(0usize);
+
+        while let Some(local) = queue.pop_front() {
+            let offset = range.start + local;
+            let state = states
+                .get(local)
+                .and_then(Option::as_ref)
+                .cloned()
+                .ok_or(AnalysisError::IndexOverflow)?;
+            let outcomes = match &state {
+                PropagatedState::Complete(state) => {
+                    instructions[local].reachability =
+                        InstructionReachability::Reachable(state.public()?);
+                    analyze_instruction(self, &range, offset, state)?
+                }
+                PropagatedState::ProofDependent(proof) => {
+                    instructions[local].reachability = InstructionReachability::ProofDependent {
+                        proof: proof.clone(),
+                    };
+                    analyze_proof_dependent_instruction(self, offset, proof)?
+                }
+            };
+            if outcomes.iter().any(|outcome| {
+                matches!(
+                    outcome.edge.kind,
+                    ControlFlowEdgeKind::ExceptionToHandler { .. }
+                        | ControlFlowEdgeKind::ExceptionEscape
+                )
+            }) && !instructions[local]
+                .effects
+                .iter()
+                .any(|effect| matches!(effect.kind, SemanticEffectKind::Raise(_)))
+            {
+                let mut effects = instructions[local].effects.to_vec();
+                effects.push(whole_instruction_effect(SemanticEffectKind::Raise(
+                    RaiseEffect::May,
+                )));
+                instructions[local].effects = effects.into_boxed_slice();
+            }
+            for outcome in outcomes {
+                if let (Some(target), Some(target_state)) =
+                    (outcome.edge.target, outcome.target_state)
+                {
+                    let target_local = target
+                        .index()
+                        .checked_sub(range.start)
+                        .filter(|target| *target < range.len())
+                        .ok_or(AnalysisError::IncompatibleJoin { target })?;
+                    match &states[target_local] {
+                        None => {
+                            states[target_local] = Some(target_state);
+                            queue.push_back(target_local);
+                        }
+                        Some(existing) if *existing == target_state => {}
+                        Some(_) => {
+                            return Err(AnalysisError::IncompatibleJoin { target });
+                        }
+                    }
+                }
+                edges_by_source[local].push(outcome.edge);
+            }
+        }
+
+        let edges = edges_by_source
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let mut unresolved_outcomes = Vec::new();
+        for state in states.into_iter().flatten() {
+            let PropagatedState::ProofDependent(proof) = state else {
+                continue;
+            };
+            if !unresolved_outcomes.contains(&proof) {
+                unresolved_outcomes.push(proof);
+            }
+        }
+        Ok(FunctionFacts {
+            source,
+            range: InstructionOffset::new(range.start)..InstructionOffset::new(range.end),
+            instructions: instructions.into_boxed_slice(),
+            edges,
+            unresolved_outcomes: unresolved_outcomes.into_boxed_slice(),
+        })
+    }
+
+    /// Analyze every function in definition order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`AnalysisError`] encountered in definition order.
+    pub fn analyze_functions(&self) -> Result<Vec<FunctionFacts>, AnalysisError> {
+        self.functions
+            .iter()
+            .map(|function| self.analyze_function(function))
+            .collect()
+    }
+}
+
+fn analyze_instruction(
+    module: &DreamModule,
+    range: &Range<usize>,
+    offset: usize,
+    state: &StructuralState,
+) -> Result<Vec<Outcome>, AnalysisError> {
+    let source = InstructionOffset::new(offset);
+    let instruction = &module.instructions[offset];
+    validate_term_uses(instruction, state.frame, source)?;
+    validate_call_target(module, instruction, source)?;
+    if let Some(outcome) = atomic_tail_call_dependency(module, range, offset, state)? {
+        return Ok(vec![outcome]);
+    }
+    let post_state = structural_transition(module, range, instruction, state, source)?;
+    validate_term_definitions(instruction, post_state.frame, source)?;
+
+    match instruction.flow() {
+        crate::InstructionFlow::FallThrough => {
+            let target = next_offset(range, source)?;
+            let mut outcomes = Vec::with_capacity(2);
+            let kind = if runtime_completion_edge(instruction) {
+                ControlFlowEdgeKind::Resume {
+                    kind: ResumeKind::RuntimeCompletion,
+                }
+            } else {
+                ControlFlowEdgeKind::FallThrough
+            };
+            outcomes.push(Outcome {
+                edge: ControlFlowEdge {
+                    source,
+                    target: Some(target),
+                    kind,
+                    transfer: success_transfer(instruction),
+                },
+                target_state: Some(post_state.into()),
+            });
+            if instruction_may_raise(instruction) {
+                outcomes.push(exception_outcome(instruction, source, state)?);
+            }
+            Ok(outcomes)
+        }
+        crate::InstructionFlow::Branch => {
+            let target = next_offset(range, source)?;
+            let success_kind = if runtime_completion_edge(instruction) {
+                ControlFlowEdgeKind::Resume {
+                    kind: ResumeKind::RuntimeCompletion,
+                }
+            } else {
+                ControlFlowEdgeKind::FallThrough
+            };
+            let mut outcomes = vec![Outcome {
+                edge: ControlFlowEdge {
+                    source,
+                    target: Some(target),
+                    kind: success_kind,
+                    transfer: success_transfer(instruction),
+                },
+                target_state: Some(post_state.into()),
+            }];
+            let fail = branch_fail_label(instruction);
+            if fail == Label::NO_FAIL {
+                outcomes.push(exception_outcome(instruction, source, state)?);
+            } else {
+                outcomes.push(branch_failure_outcome(
+                    module,
+                    range,
+                    instruction,
+                    source,
+                    fail,
+                    state,
+                )?);
+            }
+            Ok(outcomes)
+        }
+        crate::InstructionFlow::Jump => analyze_jump(module, range, instruction, source, state),
+        crate::InstructionFlow::Call => {
+            let target = next_offset(range, source)?;
+            let call_target = call_target(instruction);
+            Ok(vec![
+                Outcome {
+                    edge: ControlFlowEdge {
+                        source,
+                        target: Some(target),
+                        kind: ControlFlowEdgeKind::CallReturn {
+                            target: call_target,
+                        },
+                        transfer: success_transfer(instruction),
+                    },
+                    target_state: Some(post_state.into()),
+                },
+                exception_outcome(instruction, source, state)?,
+            ])
+        }
+        crate::InstructionFlow::TailCall => Ok(vec![Outcome {
+            edge: ControlFlowEdge {
+                source,
+                target: None,
+                kind: ControlFlowEdgeKind::TailTransfer {
+                    target: call_target(instruction),
+                },
+                transfer: success_transfer(instruction),
+            },
+            target_state: None,
+        }]),
+        crate::InstructionFlow::Return => Ok(vec![Outcome {
+            edge: ControlFlowEdge {
+                source,
+                target: None,
+                kind: ControlFlowEdgeKind::Return,
+                transfer: success_transfer(instruction),
+            },
+            target_state: None,
+        }]),
+        crate::InstructionFlow::Raise => Ok(vec![exception_outcome(instruction, source, state)?]),
+        crate::InstructionFlow::Suspend => {
+            analyze_suspend(module, range, instruction, source, state)
+        }
+    }
+}
+
+fn atomic_tail_call_dependency(
+    module: &DreamModule,
+    range: &Range<usize>,
+    offset: usize,
+    state: &StructuralState,
+) -> Result<Option<Outcome>, AnalysisError> {
+    let Some(site) = module.lowering_provenance.atomic_tail_call_at(offset) else {
+        return Ok(None);
+    };
+    let source = InstructionOffset::new(offset);
+    let Instruction::Deallocate { n } = &module.instructions[offset] else {
+        return Err(AnalysisError::MalformedLoweringProvenance {
+            instruction: source,
+        });
+    };
+    let tail_call = site.tail_call;
+    if tail_call != offset.saturating_add(1) || !range.contains(&tail_call) {
+        return Err(AnalysisError::MalformedLoweringProvenance {
+            instruction: source,
+        });
+    }
+    let tail_instruction = &module.instructions[tail_call];
+    if !matches!(
+        tail_instruction,
+        Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. }
+    ) {
+        return Err(AnalysisError::MalformedLoweringProvenance {
+            instruction: source,
+        });
+    }
+    require_no_handlers(state, source)?;
+    let frame = require_open_frame(state.frame, source)?;
+    if frame.slots == *n {
+        return Ok(None);
+    }
+
+    let proof = UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+        deallocate_instruction: source,
+        tail_call_instruction: InstructionOffset::new(tail_call),
+        deallocate_slots: *n,
+        open_slots: frame.slots,
+        target: call_target(tail_instruction),
+    };
+    let mut transfer = success_transfer(&module.instructions[offset]);
+    transfer.frame = FrameTransfer::ProofDependent {
+        proof: proof.clone(),
+    };
+    Ok(Some(Outcome {
+        edge: ControlFlowEdge {
+            source,
+            target: Some(InstructionOffset::new(tail_call)),
+            kind: ControlFlowEdgeKind::FallThrough,
+            transfer,
+        },
+        target_state: Some(PropagatedState::ProofDependent(proof)),
+    }))
+}
+
+fn analyze_proof_dependent_instruction(
+    module: &DreamModule,
+    offset: usize,
+    proof: &UnresolvedOutcomeProof,
+) -> Result<Vec<Outcome>, AnalysisError> {
+    let source = InstructionOffset::new(offset);
+    let UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+        tail_call_instruction,
+        target,
+        ..
+    } = proof;
+    let instruction = &module.instructions[offset];
+    validate_call_target(module, instruction, source)?;
+    if *tail_call_instruction != source
+        || !matches!(
+            instruction,
+            Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. }
+        )
+        || call_target(instruction) != *target
+    {
+        return Err(AnalysisError::MalformedLoweringProvenance {
+            instruction: source,
+        });
+    }
+    let mut transfer = success_transfer(instruction);
+    transfer.frame = FrameTransfer::ProofDependent {
+        proof: proof.clone(),
+    };
+    Ok(vec![Outcome {
+        edge: ControlFlowEdge {
+            source,
+            target: None,
+            kind: ControlFlowEdgeKind::TailTransfer {
+                target: target.clone(),
+            },
+            transfer,
+        },
+        target_state: None,
+    }])
+}
+
+fn branch_failure_outcome(
+    module: &DreamModule,
+    range: &Range<usize>,
+    instruction: &Instruction,
+    source: InstructionOffset,
+    fail: Label,
+    state: &StructuralState,
+) -> Result<Outcome, AnalysisError> {
+    let target =
+        module
+            .label_offsets
+            .get(&fail)
+            .copied()
+            .ok_or(AnalysisError::NonLocalControlTarget {
+                instruction: source,
+                label: fail,
+            })?;
+    if range.contains(&target) {
+        return Ok(Outcome {
+            edge: ControlFlowEdge {
+                source,
+                target: Some(InstructionOffset::new(target)),
+                kind: ControlFlowEdgeKind::BranchFailure,
+                transfer: failure_transfer(instruction),
+            },
+            target_state: Some(state.clone().into()),
+        });
+    }
+    if is_function_clause_prologue(module, range, target) {
+        return exception_outcome_with_clobber(
+            source,
+            state,
+            failure_x_clobber(instruction),
+            FloatRegisterClobber::Preserve,
+        );
+    }
+    Ok(Outcome {
+        edge: ControlFlowEdge {
+            source,
+            target: None,
+            kind: ControlFlowEdgeKind::TailTransfer {
+                target: CallTarget::SharedCode { label: fail },
+            },
+            transfer: failure_transfer(instruction),
+        },
+        target_state: None,
+    })
+}
+
+fn is_function_clause_prologue(module: &DreamModule, range: &Range<usize>, target: usize) -> bool {
+    target < range.start
+        && module.instructions[target..range.start]
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::FuncInfo { .. }))
+        && module.instructions[target..range.start]
+            .iter()
+            .all(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::Label { .. }
+                        | Instruction::Line { .. }
+                        | Instruction::FuncInfo { .. }
+                )
+            })
+}
+
+fn analyze_jump(
+    module: &DreamModule,
+    range: &Range<usize>,
+    instruction: &Instruction,
+    source: InstructionOffset,
+    state: &StructuralState,
+) -> Result<Vec<Outcome>, AnalysisError> {
+    let mut outcomes = Vec::new();
+    match instruction {
+        Instruction::SelectVal { fail, cases, .. } => {
+            for (index, (_, label)) in cases.iter().enumerate() {
+                let index = u32::try_from(index).map_err(|_| AnalysisError::IndexOverflow)?;
+                outcomes.push(jump_outcome(
+                    module,
+                    range,
+                    source,
+                    *label,
+                    ControlFlowEdgeKind::SelectCase { index },
+                    empty_transfer(),
+                    state.clone(),
+                )?);
+            }
+            outcomes.push(jump_outcome(
+                module,
+                range,
+                source,
+                *fail,
+                ControlFlowEdgeKind::SelectDefault,
+                empty_transfer(),
+                state.clone(),
+            )?);
+        }
+        Instruction::SelectTupleArity { fail, cases, .. } => {
+            for (index, (_, label)) in cases.iter().enumerate() {
+                let index = u32::try_from(index).map_err(|_| AnalysisError::IndexOverflow)?;
+                outcomes.push(jump_outcome(
+                    module,
+                    range,
+                    source,
+                    *label,
+                    ControlFlowEdgeKind::SelectCase { index },
+                    empty_transfer(),
+                    state.clone(),
+                )?);
+            }
+            outcomes.push(jump_outcome(
+                module,
+                range,
+                source,
+                *fail,
+                ControlFlowEdgeKind::SelectDefault,
+                empty_transfer(),
+                state.clone(),
+            )?);
+        }
+        Instruction::Jump { label } => outcomes.push(jump_outcome(
+            module,
+            range,
+            source,
+            *label,
+            ControlFlowEdgeKind::Jump,
+            empty_transfer(),
+            state.clone(),
+        )?),
+        Instruction::LoopRecEnd { start } => outcomes.push(local_outcome(
+            module,
+            range,
+            source,
+            *start,
+            ControlFlowEdgeKind::Jump,
+            empty_transfer(),
+            state.clone(),
+        )?),
+        _ => unreachable!("InstructionFlow::Jump must name a jump instruction"),
+    }
+    Ok(outcomes)
+}
+
+fn jump_outcome(
+    module: &DreamModule,
+    range: &Range<usize>,
+    source: InstructionOffset,
+    label: Label,
+    kind: ControlFlowEdgeKind,
+    transfer: LogicalRegisterTransfer,
+    target_state: StructuralState,
+) -> Result<Outcome, AnalysisError> {
+    let target =
+        module
+            .label_offsets
+            .get(&label)
+            .copied()
+            .ok_or(AnalysisError::NonLocalControlTarget {
+                instruction: source,
+                label,
+            })?;
+    if range.contains(&target) {
+        return Ok(Outcome {
+            edge: ControlFlowEdge {
+                source,
+                target: Some(InstructionOffset::new(target)),
+                kind,
+                transfer,
+            },
+            target_state: Some(target_state.into()),
+        });
+    }
+    if is_function_clause_prologue(module, range, target) {
+        return exception_outcome_with_clobber(
+            source,
+            &target_state,
+            transfer.x_clobber,
+            transfer.float_clobber,
+        );
+    }
+    Ok(Outcome {
+        edge: ControlFlowEdge {
+            source,
+            target: None,
+            kind: ControlFlowEdgeKind::TailTransfer {
+                target: CallTarget::SharedCode { label },
+            },
+            transfer,
+        },
+        target_state: None,
+    })
+}
+
+fn analyze_suspend(
+    module: &DreamModule,
+    range: &Range<usize>,
+    instruction: &Instruction,
+    source: InstructionOffset,
+    state: &StructuralState,
+) -> Result<Vec<Outcome>, AnalysisError> {
+    let resume_transfer = LogicalRegisterTransfer {
+        term_definitions: Box::new([]),
+        float_definitions: Box::new([]),
+        x_clobber: XRegisterClobber::From(0),
+        float_clobber: FloatRegisterClobber::All,
+        frame: FrameTransfer::Preserve,
+    };
+    match instruction {
+        Instruction::Wait { start } => Ok(vec![local_outcome(
+            module,
+            range,
+            source,
+            *start,
+            ControlFlowEdgeKind::Resume {
+                kind: ResumeKind::Message,
+            },
+            resume_transfer,
+            state.clone(),
+        )?]),
+        Instruction::WaitTimeout { start, timeout } => {
+            let mut outcomes = vec![local_outcome(
+                module,
+                range,
+                source,
+                *start,
+                ControlFlowEdgeKind::Resume {
+                    kind: ResumeKind::Message,
+                },
+                resume_transfer.clone(),
+                state.clone(),
+            )?];
+            match timeout_outcomes(timeout) {
+                TimeoutOutcomes::Message => {}
+                TimeoutOutcomes::MessageAndTimeout => {
+                    let target = next_offset(range, source)?;
+                    outcomes.push(Outcome {
+                        edge: ControlFlowEdge {
+                            source,
+                            target: Some(target),
+                            kind: ControlFlowEdgeKind::Resume {
+                                kind: ResumeKind::Timeout,
+                            },
+                            transfer: resume_transfer,
+                        },
+                        target_state: Some(state.clone().into()),
+                    });
+                }
+                TimeoutOutcomes::MessageAndException => {
+                    outcomes.push(exception_outcome_with_clobber(
+                        source,
+                        state,
+                        XRegisterClobber::From(0),
+                        FloatRegisterClobber::All,
+                    )?);
+                }
+                TimeoutOutcomes::MessageTimeoutAndException => {
+                    let target = next_offset(range, source)?;
+                    outcomes.push(Outcome {
+                        edge: ControlFlowEdge {
+                            source,
+                            target: Some(target),
+                            kind: ControlFlowEdgeKind::Resume {
+                                kind: ResumeKind::Timeout,
+                            },
+                            transfer: resume_transfer,
+                        },
+                        target_state: Some(state.clone().into()),
+                    });
+                    outcomes.push(exception_outcome_with_clobber(
+                        source,
+                        state,
+                        XRegisterClobber::From(0),
+                        FloatRegisterClobber::All,
+                    )?);
+                }
+            }
+            Ok(outcomes)
+        }
+        _ => unreachable!("InstructionFlow::Suspend must name a wait instruction"),
+    }
+}
+
+fn local_outcome(
+    module: &DreamModule,
+    range: &Range<usize>,
+    source: InstructionOffset,
+    label: Label,
+    kind: ControlFlowEdgeKind,
+    transfer: LogicalRegisterTransfer,
+    target_state: StructuralState,
+) -> Result<Outcome, AnalysisError> {
+    let target = local_label_target(module, range, source, label)?;
+    Ok(Outcome {
+        edge: ControlFlowEdge {
+            source,
+            target: Some(target),
+            kind,
+            transfer,
+        },
+        target_state: Some(target_state.into()),
+    })
+}
+
+fn local_label_target(
+    module: &DreamModule,
+    range: &Range<usize>,
+    source: InstructionOffset,
+    label: Label,
+) -> Result<InstructionOffset, AnalysisError> {
+    let target = module
+        .label_offsets
+        .get(&label)
+        .copied()
+        .filter(|target| range.contains(target))
+        .ok_or(AnalysisError::NonLocalControlTarget {
+            instruction: source,
+            label,
+        })?;
+    Ok(InstructionOffset::new(target))
+}
+
+fn next_offset(
+    range: &Range<usize>,
+    source: InstructionOffset,
+) -> Result<InstructionOffset, AnalysisError> {
+    let target = source
+        .index()
+        .checked_add(1)
+        .filter(|target| *target < range.end)
+        .ok_or(AnalysisError::MissingFallThrough {
+            instruction: source,
+        })?;
+    Ok(InstructionOffset::new(target))
+}
+
+fn structural_transition(
+    module: &DreamModule,
+    range: &Range<usize>,
+    instruction: &Instruction,
+    state: &StructuralState,
+    source: InstructionOffset,
+) -> Result<StructuralState, AnalysisError> {
+    let mut next = state.clone();
+    match instruction {
+        Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
+            require_no_frame(state.frame, source)?;
+            next.frame = InternalFrameState::Open(OpenFrame {
+                slots: *stack_need,
+                removed: 0,
+            });
+        }
+        Instruction::Deallocate { n } => {
+            require_no_handlers(state, source)?;
+            require_exact_frame(state.frame, *n, source)?;
+            next.frame = InternalFrameState::NoFrame;
+        }
+        Instruction::Trim { words, remaining } => {
+            let frame = require_open_frame(state.frame, source)?;
+            let Some(expected) = words.checked_add(*remaining) else {
+                return Err(AnalysisError::InvalidTrim {
+                    instruction: source,
+                    words: *words,
+                    remaining: *remaining,
+                    actual: frame.slots,
+                });
+            };
+            if expected != frame.slots {
+                return Err(AnalysisError::InvalidTrim {
+                    instruction: source,
+                    words: *words,
+                    remaining: *remaining,
+                    actual: frame.slots,
+                });
+            }
+            let removed = frame
+                .removed
+                .checked_add(u32::from(*words))
+                .ok_or(AnalysisError::IndexOverflow)?;
+            let new_frame = OpenFrame {
+                slots: *remaining,
+                removed,
+            };
+            for handler in &state.handlers {
+                if public_handler(*handler, InternalFrameState::Open(new_frame)).is_err() {
+                    return Err(AnalysisError::HandlerMismatch {
+                        instruction: source,
+                        kind: handler.kind,
+                        tag: public_handler(*handler, state.frame)?.tag,
+                    });
+                }
+            }
+            next.frame = InternalFrameState::Open(new_frame);
+        }
+        Instruction::Catch { y, fail } => {
+            install_handler(
+                module,
+                range,
+                &mut next,
+                source,
+                *y,
+                *fail,
+                HandlerKind::Catch,
+            )?;
+        }
+        Instruction::Try { y, fail } => {
+            install_handler(
+                module,
+                range,
+                &mut next,
+                source,
+                *y,
+                *fail,
+                HandlerKind::Try,
+            )?;
+        }
+        Instruction::CatchEnd { y } => {
+            consume_handler(&mut next, source, HandlerKind::Catch, *y)?;
+        }
+        Instruction::TryCase { y } | Instruction::TryEnd { y } => {
+            consume_handler(&mut next, source, HandlerKind::Try, *y)?;
+        }
+        Instruction::Call { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::Apply { .. }
+        | Instruction::Send
+        | Instruction::BsInitWritable
+        | Instruction::RawRaise => {
+            require_open_frame(state.frame, source)?;
+        }
+        Instruction::CallOnly { .. }
+        | Instruction::CallExtOnly { .. }
+        | Instruction::NifStartBifIntercept { .. } => {
+            require_no_handlers(state, source)?;
+            require_no_frame(state.frame, source)?;
+        }
+        Instruction::CallFunLast { dealloc, .. }
+        | Instruction::CallFun2Last { dealloc, .. }
+        | Instruction::ApplyLast { dealloc, .. } => {
+            require_no_handlers(state, source)?;
+            require_exact_frame(state.frame, *dealloc, source)?;
+            next.frame = InternalFrameState::NoFrame;
+        }
+        Instruction::Return => {
+            require_no_handlers(state, source)?;
+            require_no_frame(state.frame, source)?;
+        }
+        _ => {}
+    }
+    Ok(next)
+}
+
+fn install_handler(
+    module: &DreamModule,
+    range: &Range<usize>,
+    state: &mut StructuralState,
+    source: InstructionOffset,
+    tag: u16,
+    fail: Label,
+    kind: HandlerKind,
+) -> Result<(), AnalysisError> {
+    let frame = require_open_frame(state.frame, source)?;
+    if tag >= frame.slots {
+        return Err(AnalysisError::InvalidYRegister {
+            instruction: source,
+            register: tag,
+            frame: state.frame.public(),
+        });
+    }
+    let target = local_label_target(module, range, source, fail)?;
+    let slot_coordinate = frame
+        .removed
+        .checked_add(u32::from(tag))
+        .ok_or(AnalysisError::IndexOverflow)?;
+    state.handlers.push(InternalHandler {
+        kind,
+        target,
+        slot_coordinate,
+        restore_frame: frame,
+    });
+    Ok(())
+}
+
+fn consume_handler(
+    state: &mut StructuralState,
+    source: InstructionOffset,
+    kind: HandlerKind,
+    tag: u16,
+) -> Result<(), AnalysisError> {
+    let Some(handler) = state.handlers.last().copied() else {
+        return Err(AnalysisError::HandlerMismatch {
+            instruction: source,
+            kind,
+            tag,
+        });
+    };
+    let current = public_handler(handler, state.frame)?;
+    if current.kind != kind || current.tag != tag {
+        return Err(AnalysisError::HandlerMismatch {
+            instruction: source,
+            kind,
+            tag,
+        });
+    }
+    state.handlers.pop();
+    Ok(())
+}
+
+fn require_open_frame(
+    frame: InternalFrameState,
+    source: InstructionOffset,
+) -> Result<OpenFrame, AnalysisError> {
+    match frame {
+        InternalFrameState::Open(frame) => Ok(frame),
+        InternalFrameState::NoFrame => Err(AnalysisError::ExpectedOpenFrame {
+            instruction: source,
+        }),
+    }
+}
+
+fn validate_call_target(
+    module: &DreamModule,
+    instruction: &Instruction,
+    source: InstructionOffset,
+) -> Result<(), AnalysisError> {
+    let valid = match instruction {
+        Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => module
+            .functions
+            .iter()
+            .any(|function| function.entry == *label && function.arity == *arity),
+        Instruction::CallExt { arity, dest } | Instruction::CallExtOnly { arity, dest } => {
+            *arity == dest.arity
+        }
+        Instruction::NifStartBifIntercept { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::CallFunLast { .. }
+        | Instruction::CallFun2Last { .. }
+        | Instruction::Apply { .. }
+        | Instruction::ApplyLast { .. } => true,
+        _ => return Ok(()),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(AnalysisError::InvalidCallTarget {
+            instruction: source,
+            target: call_target(instruction),
+        })
+    }
+}
+
+fn require_no_frame(
+    frame: InternalFrameState,
+    source: InstructionOffset,
+) -> Result<(), AnalysisError> {
+    match frame {
+        InternalFrameState::NoFrame => Ok(()),
+        InternalFrameState::Open(_) => Err(AnalysisError::ExpectedNoFrame {
+            instruction: source,
+            actual: frame.public(),
+        }),
+    }
+}
+
+fn require_exact_frame(
+    frame: InternalFrameState,
+    expected: u16,
+    source: InstructionOffset,
+) -> Result<(), AnalysisError> {
+    let actual = require_open_frame(frame, source)?.slots;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(AnalysisError::WrongFrameSize {
+            instruction: source,
+            expected,
+            actual,
+        })
+    }
+}
+
+fn require_no_handlers(
+    state: &StructuralState,
+    source: InstructionOffset,
+) -> Result<(), AnalysisError> {
+    if state.handlers.is_empty() {
+        Ok(())
+    } else {
+        Err(AnalysisError::ActiveHandlerAtExit {
+            instruction: source,
+        })
+    }
+}
+
+fn validate_term_uses(
+    instruction: &Instruction,
+    frame: InternalFrameState,
+    source: InstructionOffset,
+) -> Result<(), AnalysisError> {
+    let mut invalid = None;
+    instruction.visit_term_register_uses(&mut |register| {
+        if invalid.is_none() {
+            invalid = invalid_y(register, frame);
+        }
+    });
+    if let Some(register) = invalid {
+        Err(AnalysisError::InvalidYRegister {
+            instruction: source,
+            register,
+            frame: frame.public(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_term_definitions(
+    instruction: &Instruction,
+    frame: InternalFrameState,
+    source: InstructionOffset,
+) -> Result<(), AnalysisError> {
+    let mut invalid = None;
+    instruction.visit_term_register_defs(&mut |register| {
+        if invalid.is_none() {
+            invalid = invalid_y(register, frame);
+        }
+    });
+    if let Some(register) = invalid {
+        Err(AnalysisError::InvalidYRegister {
+            instruction: source,
+            register,
+            frame: frame.public(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn invalid_y(register: Register, frame: InternalFrameState) -> Option<u16> {
+    let Register::Y(index) = register else {
+        return None;
+    };
+    match frame {
+        InternalFrameState::Open(frame) if index < frame.slots => None,
+        InternalFrameState::NoFrame | InternalFrameState::Open(_) => Some(index),
+    }
+}
+
+fn exception_outcome(
+    instruction: &Instruction,
+    source: InstructionOffset,
+    state: &StructuralState,
+) -> Result<Outcome, AnalysisError> {
+    exception_outcome_with_clobber(
+        source,
+        state,
+        exceptional_x_clobber(instruction),
+        exceptional_float_clobber(instruction),
+    )
+}
+
+fn exception_outcome_with_clobber(
+    source: InstructionOffset,
+    state: &StructuralState,
+    x_clobber: XRegisterClobber,
+    float_clobber: FloatRegisterClobber,
+) -> Result<Outcome, AnalysisError> {
+    let Some(handler) = state.handlers.last().copied() else {
+        return Ok(Outcome {
+            edge: ControlFlowEdge {
+                source,
+                target: None,
+                kind: ControlFlowEdgeKind::ExceptionEscape,
+                transfer: LogicalRegisterTransfer {
+                    term_definitions: Box::new([]),
+                    float_definitions: Box::new([]),
+                    x_clobber,
+                    float_clobber,
+                    frame: FrameTransfer::Preserve,
+                },
+            },
+            target_state: None,
+        });
+    };
+    let mut restored = state.clone();
+    restored.frame = InternalFrameState::Open(handler.restore_frame);
+    for active in &restored.handlers {
+        public_handler(*active, restored.frame)?;
+    }
+    let restore_frame = restored.frame.public();
+    Ok(Outcome {
+        edge: ControlFlowEdge {
+            source,
+            target: Some(handler.target),
+            kind: ControlFlowEdgeKind::ExceptionToHandler { kind: handler.kind },
+            transfer: LogicalRegisterTransfer {
+                term_definitions: vec![
+                    Register::X(0),
+                    Register::X(1),
+                    Register::X(2),
+                    Register::X(3),
+                ]
+                .into_boxed_slice(),
+                float_definitions: Box::new([]),
+                x_clobber,
+                float_clobber,
+                frame: FrameTransfer::Restore(restore_frame),
+            },
+        },
+        target_state: Some(restored.into()),
+    })
+}
+
+fn success_transfer(instruction: &Instruction) -> LogicalRegisterTransfer {
+    let mut term_definitions = Vec::new();
+    instruction.visit_term_register_defs(&mut |register| term_definitions.push(register));
+    let mut float_definitions = Vec::new();
+    instruction.visit_float_register_defs(&mut |register| float_definitions.push(register));
+    LogicalRegisterTransfer {
+        term_definitions: term_definitions.into_boxed_slice(),
+        float_definitions: float_definitions.into_boxed_slice(),
+        x_clobber: success_x_clobber(instruction),
+        float_clobber: success_float_clobber(instruction),
+        frame: success_frame_transfer(instruction),
+    }
+}
+
+fn failure_transfer(instruction: &Instruction) -> LogicalRegisterTransfer {
+    LogicalRegisterTransfer {
+        term_definitions: Box::new([]),
+        float_definitions: Box::new([]),
+        x_clobber: failure_x_clobber(instruction),
+        float_clobber: FloatRegisterClobber::Preserve,
+        frame: FrameTransfer::Preserve,
+    }
+}
+
+fn empty_transfer() -> LogicalRegisterTransfer {
+    LogicalRegisterTransfer {
+        term_definitions: Box::new([]),
+        float_definitions: Box::new([]),
+        x_clobber: XRegisterClobber::Preserve,
+        float_clobber: FloatRegisterClobber::Preserve,
+        frame: FrameTransfer::Preserve,
+    }
+}
+
+fn success_x_clobber(instruction: &Instruction) -> XRegisterClobber {
+    match instruction {
+        Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
+            XRegisterClobber::From(u32::from(*live))
+        }
+        Instruction::TestHeap { live, .. }
+        | Instruction::GcBif1 { live, .. }
+        | Instruction::GcBif2 { live, .. }
+        | Instruction::GcBif3 { live, .. }
+        | Instruction::PutRecord { live, .. }
+        | Instruction::PutMapAssoc { live, .. }
+        | Instruction::PutMapExact { live, .. }
+        | Instruction::BsStartMatch4 { live, .. }
+        | Instruction::BsGetTail { live, .. }
+        | Instruction::BsGetInteger2 { live, .. }
+        | Instruction::BsGetFloat2 { live, .. }
+        | Instruction::BsGetBinary2 { live, .. }
+        | Instruction::BsStartMatch3 { live, .. }
+        | Instruction::BsGetPosition { live, .. }
+        | Instruction::BsCreateBin { live, .. } => XRegisterClobber::From(*live),
+        Instruction::BsMatch { commands, .. } => commands
+            .iter()
+            .filter_map(bs_match_live)
+            .min()
+            .map_or(XRegisterClobber::Preserve, XRegisterClobber::From),
+        Instruction::BuildStacktrace => XRegisterClobber::From(1),
+        Instruction::Call { .. }
+        | Instruction::CallOnly { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallExtOnly { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::CallFunLast { .. }
+        | Instruction::CallFun2Last { .. }
+        | Instruction::Apply { .. }
+        | Instruction::ApplyLast { .. }
+        | Instruction::NifStartBifIntercept { .. }
+        | Instruction::Send
+        | Instruction::BsInitWritable
+        | Instruction::RawRaise => XRegisterClobber::From(0),
+        _ => XRegisterClobber::Preserve,
+    }
+}
+
+fn failure_x_clobber(instruction: &Instruction) -> XRegisterClobber {
+    match instruction {
+        Instruction::GcBif1 { live, .. }
+        | Instruction::GcBif2 { live, .. }
+        | Instruction::GcBif3 { live, .. }
+        | Instruction::BsCreateBin { live, .. } => XRegisterClobber::From(*live),
+        _ => XRegisterClobber::Preserve,
+    }
+}
+
+fn success_float_clobber(instruction: &Instruction) -> FloatRegisterClobber {
+    match instruction {
+        Instruction::Call { .. }
+        | Instruction::CallOnly { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallExtOnly { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::CallFunLast { .. }
+        | Instruction::CallFun2Last { .. }
+        | Instruction::Apply { .. }
+        | Instruction::ApplyLast { .. }
+        | Instruction::NifStartBifIntercept { .. }
+        | Instruction::Send
+        | Instruction::BsInitWritable
+        | Instruction::RawRaise => FloatRegisterClobber::All,
+        _ => FloatRegisterClobber::Preserve,
+    }
+}
+
+fn exceptional_x_clobber(instruction: &Instruction) -> XRegisterClobber {
+    match instruction {
+        Instruction::Call { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::Apply { .. }
+        | Instruction::Send
+        | Instruction::BsInitWritable
+        | Instruction::RawRaise => XRegisterClobber::From(0),
+        Instruction::GcBif1 { live, .. }
+        | Instruction::GcBif2 { live, .. }
+        | Instruction::GcBif3 { live, .. }
+        | Instruction::BsCreateBin { live, .. } => XRegisterClobber::From(*live),
+        _ => XRegisterClobber::Preserve,
+    }
+}
+
+fn exceptional_float_clobber(instruction: &Instruction) -> FloatRegisterClobber {
+    match instruction {
+        Instruction::Call { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::Apply { .. }
+        | Instruction::Send
+        | Instruction::BsInitWritable
+        | Instruction::RawRaise => FloatRegisterClobber::All,
+        _ => FloatRegisterClobber::Preserve,
+    }
+}
+
+fn success_frame_transfer(instruction: &Instruction) -> FrameTransfer {
+    match instruction {
+        Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
+            FrameTransfer::Open { slots: *stack_need }
+        }
+        Instruction::Deallocate { n } => FrameTransfer::Close { slots: *n },
+        Instruction::Trim { words, remaining } => FrameTransfer::Trim {
+            words: *words,
+            remaining: *remaining,
+        },
+        Instruction::CallFunLast { dealloc, .. }
+        | Instruction::CallFun2Last { dealloc, .. }
+        | Instruction::ApplyLast { dealloc, .. } => FrameTransfer::Close { slots: *dealloc },
+        _ => FrameTransfer::Preserve,
+    }
+}
+
+fn runtime_completion_edge(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::GcBif1 { .. }
+            | Instruction::GcBif2 { .. }
+            | Instruction::GcBif3 { .. }
+            | Instruction::Bif1 { .. }
+            | Instruction::Bif2 { .. }
+            | Instruction::Bif3 { .. }
+            | Instruction::Send
+            | Instruction::BsInitWritable
+            | Instruction::RawRaise
+    )
+}
+
+fn instruction_may_raise(instruction: &Instruction) -> bool {
+    match instruction {
+        Instruction::Call { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::Apply { .. }
+        | Instruction::Send
+        | Instruction::BsInitWritable
+        | Instruction::Fconv { .. }
+        | Instruction::RawRaise => true,
+        Instruction::WaitTimeout { timeout, .. } => timeout_can_raise(timeout),
+        _ => false,
+    }
+}
+
+fn branch_fail_label(instruction: &Instruction) -> Label {
+    match instruction {
+        Instruction::IsEqExact { fail, .. }
+        | Instruction::IsGe { fail, .. }
+        | Instruction::IsLt { fail, .. }
+        | Instruction::IsInteger { fail, .. }
+        | Instruction::IsAtom { fail, .. }
+        | Instruction::GcBif2 { fail, .. }
+        | Instruction::GcBif1 { fail, .. }
+        | Instruction::GcBif3 { fail, .. }
+        | Instruction::Bif2 { fail, .. }
+        | Instruction::Bif1 { fail, .. }
+        | Instruction::Bif3 { fail, .. }
+        | Instruction::IsTaggedTuple { fail, .. }
+        | Instruction::IsPid { fail, .. }
+        | Instruction::IsList { fail, .. }
+        | Instruction::IsNil { fail, .. }
+        | Instruction::IsAnyNativeRecord { fail, .. }
+        | Instruction::IsNativeRecord { fail, .. }
+        | Instruction::GetRecordElements { fail, .. }
+        | Instruction::IsRecordAccessible { fail, .. }
+        | Instruction::GetRecordField { fail, .. }
+        | Instruction::PutRecord { fail, .. }
+        | Instruction::LoopRec { fail, .. }
+        | Instruction::GetMapElements { fail, .. }
+        | Instruction::HasMapFields { fail, .. }
+        | Instruction::PutMapAssoc { fail, .. }
+        | Instruction::PutMapExact { fail, .. }
+        | Instruction::IsMap { fail, .. }
+        | Instruction::IsTuple { fail, .. }
+        | Instruction::IsNonemptyList { fail, .. }
+        | Instruction::TestArity { fail, .. }
+        | Instruction::BsStartMatch4 { fail, .. }
+        | Instruction::BsMatch { fail, .. }
+        | Instruction::BsSkipBits2 { fail, .. }
+        | Instruction::BsTestTail2 { fail, .. }
+        | Instruction::BsMatchString { fail, .. }
+        | Instruction::BsGetInteger2 { fail, .. }
+        | Instruction::BsGetFloat2 { fail, .. }
+        | Instruction::BsGetBinary2 { fail, .. }
+        | Instruction::BsStartMatch3 { fail, .. }
+        | Instruction::BsCreateBin { fail, .. }
+        | Instruction::BsGetUtf8 { fail, .. }
+        | Instruction::BsGetUtf16 { fail, .. }
+        | Instruction::BsGetUtf32 { fail, .. }
+        | Instruction::BsSkipUtf8 { fail, .. }
+        | Instruction::BsSkipUtf16 { fail, .. }
+        | Instruction::BsSkipUtf32 { fail, .. }
+        | Instruction::Fadd { fail, .. }
+        | Instruction::Fsub { fail, .. }
+        | Instruction::Fmul { fail, .. }
+        | Instruction::Fdiv { fail, .. }
+        | Instruction::Fnegate { fail, .. }
+        | Instruction::IsNeExact { fail, .. }
+        | Instruction::IsEq { fail, .. }
+        | Instruction::IsNe { fail, .. }
+        | Instruction::IsFloat { fail, .. }
+        | Instruction::IsNumber { fail, .. }
+        | Instruction::IsReference { fail, .. }
+        | Instruction::IsPort { fail, .. }
+        | Instruction::IsBinary { fail, .. }
+        | Instruction::IsFunction { fail, .. }
+        | Instruction::IsFunction2 { fail, .. }
+        | Instruction::IsBoolean { fail, .. }
+        | Instruction::IsBitstring { fail, .. } => *fail,
+        _ => unreachable!("InstructionFlow::Branch must carry one failure label"),
+    }
+}
+
+fn call_target(instruction: &Instruction) -> CallTarget {
+    match instruction {
+        Instruction::Call { arity, label } | Instruction::CallOnly { arity, label } => {
+            CallTarget::Local {
+                label: *label,
+                arity: *arity,
+            }
+        }
+        Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
+            CallTarget::External {
+                module: dest.module.clone(),
+                function: dest.function.clone(),
+                arity: dest.arity,
+            }
+        }
+        Instruction::NifStartBifIntercept { bif, arity } => CallTarget::Bif {
+            bif: *bif,
+            arity: *arity,
+        },
+        Instruction::CallFun { arity }
+        | Instruction::CallFun2 { arity, .. }
+        | Instruction::CallFunLast { arity, .. }
+        | Instruction::CallFun2Last { arity, .. } => CallTarget::Fun { arity: *arity },
+        Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => {
+            CallTarget::Apply { arity: *arity }
+        }
+        _ => unreachable!("call flow must name a call target"),
+    }
+}
