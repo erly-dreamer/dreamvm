@@ -1114,7 +1114,8 @@ family absent, so this slice can return only a typed rejection. That boundary
 collects real coverage without creating a second admission path.
 Its work bound covers every producer-owned unbounded scan, search, sort,
 fixed-point iteration, and packaging pass. Its requested-memory peak separates
-transient trim closure from concurrently retained analysis and output storage.
+transient frame-mapping closure from concurrently retained analysis and output
+storage.
 
 ### Descriptor invariants
 
@@ -1411,9 +1412,6 @@ It cannot change descriptor semantics or introduce a second term kernel.
   compiler invocation, compiler-created dynamic-term liveness, allocation,
   synchronization, action-reconstruction, reduction, or interrupt-policy
   producer;
-- exception restore transfers lack the removed-slot coordinate required to map
-  trimmed Y registers, so the liveness audit counts and rejects every reachable
-  restore until semantic IR carries that exact fact;
 - instruction-wide CFG actions do not yet attribute exact actions to internal
   `bs_match` and `catch_end` subsites;
 - static word extents and resident-slot compatibility do not prove runtime

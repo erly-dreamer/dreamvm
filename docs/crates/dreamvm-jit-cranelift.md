@@ -389,19 +389,19 @@ from exact `CompilerExecutionIr` term uses and each reachable outcome's
 definitions, X clobber, frame transfer, and successor. A deterministic
 backward worklist and canonical predecessor order make both roots and work
 counters reproducible. The dense bitset vocabulary contains only registers
-named by verified facts or their exact trim-remap closure; it never allocates
-through the largest `u16` index. All payload and node-times-bitset arithmetic
-is checked before allocation. Producer-owned analysis storage is bounded to
+named by verified facts or their exact frame-mapping closure; it never
+allocates through the largest `u16` index. All payload and node-times-bitset
+arithmetic is checked before allocation. Producer-owned analysis storage is bounded to
 256 MiB per function and deterministic work to 100 million units. Allocation
 failure and either bound return typed analysis blockers. The verifier's
 independent rejection payload and the borrowed execution overlay are not
 misreported as producer-owned storage.
 
 A work unit is one modeled item visit. The budget charges every instruction,
-action, statepoint, register fact, trim candidate, predecessor, worklist item,
-bitset word, output root, and partial-result packaging visit. It charges both
-trim-closure traversals in every round, live-vocabulary visits even when their
-bits are clear, scratch initialization and row copies, and canonical
+action, statepoint, register fact, frame-mapping candidate, predecessor,
+worklist item, bitset word, output root, and partial-result packaging visit. It charges both
+frame-mapping closure traversals in every round, live-vocabulary visits even
+when their bits are clear, scratch initialization and row copies, and canonical
 predecessor requeue scans. Binary searches reserve their maximum tree depth.
 Each sort and dedup reserves `n * ceil(log2(n)) + n` units before it runs. The
 limit is checked before each bulk phase and inside data-dependent fixed-point
@@ -410,9 +410,9 @@ Partial verifier results join produced sites by one checked canonical cursor;
 they never rescan the full site inventory or build a second index.
 
 The producer reports exact structural counters for nodes, actions, sites,
-registers, trim closure, worklist operations, transfers, use and definition
-visits, clobber and frame mappings, bitset operations, changes, roots, and
-empty root sets. Its memory packet separates owner, requested payload, and
+registers, frame-mapping closure, worklist operations, transfers, use and
+definition visits, clobber and frame mappings, bitset operations, changes,
+roots, and empty root sets. Its memory packet separates owner, requested payload, and
 retained-capacity bytes for the vocabulary, live-in matrix, predecessor counts
 and index, worklist, scratch row, site roots, and partial verifier results.
 These are counter-based observations with no wall-time, host-load, or cgroup
@@ -420,8 +420,8 @@ dependency. Analysis rejection retains only the first canonical typed blocker
 and counts omitted blockers, so it has no hidden blocker-vector capacity.
 
 The requested-memory peak is
-`max(trim closure transient peak, retained analysis bytes)`. Fixed retained
-analysis bytes include the observation owner, actual sparse-vocabulary
+`max(frame-mapping closure transient peak, retained analysis bytes)`. Fixed
+retained analysis bytes include the observation owner, actual sparse-vocabulary
 capacity, live matrix, both row indexes, predecessor owners and counts,
 pre-dedup predecessor payload reservation, work stack and membership bytes,
 and the scratch row. Site owners and roots, then partial verifier-result owners
@@ -440,10 +440,12 @@ certificate is dropped.
 
 Statepoint timing is fixed at instruction input, before definitions and outcome
 commit. Internal subsites reject instead of borrowing instruction-wide
-liveness. `Preserve`, `Open`, `Close`, and `Trim` frame transfers are handled
-exactly. A reachable `Restore` rejects because `CompilerExecutionIr` does not
-yet retain the removed-slot coordinate needed to map restored Y registers;
-proof-dependent reachability or transfer facts also reject before the dense
+liveness. `Preserve`, `Open`, `Close`, `Trim`, and `Restore` frame transfers are
+handled exactly. Restore closure adds only successful target-to-source Y
+mappings. A live leading restored slot that was trimmed from the source, or an
+index outside the restored frame, returns distinct typed invalid-coordinate
+evidence rather than disappearing or causing all Y registers to become roots.
+Proof-dependent reachability or transfer facts still reject before the dense
 matrix is allocated.
 
 The first live integration point is
@@ -455,7 +457,7 @@ verifier with evidence from the same producer. Neither call exists yet.
 The producer has no ordinary compiler invocation in this slice. Future live
 and static consumers must invoke this same authority at the named boundaries;
 neither may rederive liveness from emitter diagnostics. Compiler-created term
-liveness, the restore coordinate, internal-subsite action attribution, runtime
+liveness, internal-subsite action attribution, runtime
 storage lifetime and binding, synchronization authority, reduction policy, and
 finalized lowering audit remain fail-closed work rather than facts inferred by
 either emitter.

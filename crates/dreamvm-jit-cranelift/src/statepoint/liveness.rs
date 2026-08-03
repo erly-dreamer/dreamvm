@@ -9,7 +9,7 @@
 use std::mem::size_of;
 
 use dreamvm_ir::{
-    CompilerExecutionIr, ExecutionStatepoint, FrameState, FrameTransfer, InstructionOffset,
+    CompilerExecutionIr, ExecutionStatepoint, FrameRestore, FrameTransfer, InstructionOffset,
     InstructionReachability, InstructionSource, InstructionSubsite, Register, StatepointRoots,
     UnresolvedOutcomeProof, XRegisterClobber,
 };
@@ -55,11 +55,11 @@ pub(super) struct BackendDataflowObservation {
     pub register_vocabulary_entries: usize,
     /// Logical-register fact entries scanned before deduplication.
     pub register_fact_entries: usize,
-    /// Registers added by closing the vocabulary under exact trim mappings.
+    /// Registers added by closing the vocabulary under exact frame mappings.
     pub vocabulary_closure_entries: usize,
-    /// Deterministic trim-closure scans.
+    /// Deterministic frame-mapping closure scans.
     pub vocabulary_closure_visits: usize,
-    /// Trim-closure rounds that added at least one register.
+    /// Frame-mapping closure rounds that added at least one register.
     pub vocabulary_closure_rounds: usize,
     /// Worklist node pops.
     pub worklist_pops: usize,
@@ -93,7 +93,7 @@ pub(super) struct BackendDataflowObservation {
     pub close_transfers: usize,
     /// Trim frame transfers observed.
     pub trim_transfers: usize,
-    /// Restore transfers blocked on the missing removed-slot coordinate.
+    /// Restore transfers observed with an exact source relation.
     pub restore_transfers: usize,
     /// Proof-dependent frame transfers rejected.
     pub proof_dependent_transfers: usize,
@@ -265,13 +265,6 @@ pub(super) enum BackendDataflowAnalysisBlocker {
         /// Non-reachable target offset.
         target: InstructionOffset,
     },
-    /// Exception restoration lost the removed-slot coordinate needed to map Y.
-    RestoreCoordinateUnavailable {
-        /// Source offset of the action being transferred.
-        source: InstructionOffset,
-        /// Restored public frame shape retained by semantic IR.
-        restored: FrameState,
-    },
     /// An action transfer itself depends on an unresolved proof.
     ProofDependentTransfer {
         /// Source offset of the action being transferred.
@@ -366,6 +359,22 @@ pub(super) enum InvalidFrameTransfer {
         /// Logical slots remaining after the trim.
         remaining: u16,
     },
+    /// A target Y register cannot cross an exception-frame restoration.
+    Restore {
+        /// Exact source and restored frame relation.
+        mapping: FrameRestore,
+        /// Why the target coordinate cannot be mapped.
+        reason: InvalidRestoreCoordinate,
+    },
+}
+
+/// Exact reason a target Y coordinate cannot cross a restore transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InvalidRestoreCoordinate {
+    /// The target names a leading restored slot removed before the edge.
+    AbsentFromSource,
+    /// The target is outside the restored target frame.
+    OutsideRestoredFrame,
 }
 
 /// Rejection-only outcome of the shadow backend-dataflow audit.
@@ -665,16 +674,10 @@ fn analyze_backend_dataflow(
                         return counter_overflow(observation, "trim transfers");
                     }
                 }
-                FrameTransfer::Restore(restored) => {
+                FrameTransfer::Restore(_) => {
                     if increment(&mut observation.restore_transfers).is_err() {
                         return counter_overflow(observation, "restore transfers");
                     }
-                    blockers.push(|| {
-                        BackendDataflowAnalysisBlocker::RestoreCoordinateUnavailable {
-                            source: action.source.offset,
-                            restored: *restored,
-                        }
-                    });
                 }
                 FrameTransfer::ProofDependent { proof } => {
                     if increment(&mut observation.proof_dependent_transfers).is_err() {
@@ -736,7 +739,7 @@ fn analyze_backend_dataflow(
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     registers.sort_by_key(|register| register_key(*register));
     registers.dedup();
-    close_vocabulary_under_trim(execution, &mut registers, observation)
+    close_vocabulary_under_frame_mappings(execution, &mut registers, observation)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     observation.register_vocabulary_entries = registers.len();
     observation.register_vocabulary_requested_bytes =
@@ -1327,7 +1330,7 @@ fn require_all_sites_consumed(
     Ok(())
 }
 
-fn close_vocabulary_under_trim(
+fn close_vocabulary_under_frame_mappings(
     execution: &CompilerExecutionIr,
     registers: &mut Vec<Register>,
     observation: &mut BackendDataflowObservation,
@@ -1342,9 +1345,12 @@ fn close_vocabulary_under_trim(
             .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
         {
             for action in node.actions() {
-                let FrameTransfer::Trim { remaining, .. } = &action.transfer.frame else {
+                if !matches!(
+                    &action.transfer.frame,
+                    FrameTransfer::Trim { .. } | FrameTransfer::Restore(_)
+                ) {
                     continue;
-                };
+                }
                 for register in registers.iter() {
                     spend_work(observation, 1)?;
                     observation.vocabulary_closure_visits = observation
@@ -1353,10 +1359,15 @@ fn close_vocabulary_under_trim(
                         .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
                             quantity: "vocabulary closure visits",
                         })?;
-                    if matches!(register, Register::Y(index) if index < remaining) {
+                    let Register::Y(index) = register else {
+                        continue;
+                    };
+                    if closure_source_y(action.source.offset, *index, &action.transfer.frame)?
+                        .is_some()
+                    {
                         candidate_count = candidate_count.checked_add(1).ok_or(
                             BackendDataflowAnalysisBlocker::CounterOverflow {
-                                quantity: "trim vocabulary candidates",
+                                quantity: "frame vocabulary candidates",
                             },
                         )?;
                     }
@@ -1367,20 +1378,20 @@ fn close_vocabulary_under_trim(
         let current_bytes =
             checked_bytes::<Register>(registers.capacity(), "register vocabulary capacity")?;
         let candidate_bytes =
-            checked_bytes::<Register>(candidate_count, "trim vocabulary candidates")?;
+            checked_bytes::<Register>(candidate_count, "frame vocabulary candidates")?;
         let candidate_peak = observation
             .observation_owner_bytes
             .checked_add(current_bytes)
             .and_then(|bytes| bytes.checked_add(candidate_bytes))
             .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
-                region: "trim vocabulary candidates",
+                region: "frame vocabulary candidates",
             })?;
         observation.vocabulary_closure_peak_requested_bytes = observation
             .vocabulary_closure_peak_requested_bytes
             .max(candidate_peak);
         observation.total_requested_bytes = observation.total_requested_bytes.max(candidate_peak);
         check_memory_limit(candidate_peak)?;
-        let mut candidates = reserved_vec::<Register>(candidate_count, "trim vocabulary closure")?;
+        let mut candidates = reserved_vec::<Register>(candidate_count, "frame vocabulary closure")?;
         spend_work(observation, observation.canonical_instructions)?;
         spend_work(observation, observation.cfg_actions)?;
         for node in execution
@@ -1389,9 +1400,12 @@ fn close_vocabulary_under_trim(
             .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
         {
             for action in node.actions() {
-                let FrameTransfer::Trim { words, remaining } = &action.transfer.frame else {
+                if !matches!(
+                    &action.transfer.frame,
+                    FrameTransfer::Trim { .. } | FrameTransfer::Restore(_)
+                ) {
                     continue;
-                };
+                }
                 for &register in registers.iter() {
                     spend_work(observation, 1)?;
                     observation.vocabulary_closure_visits = observation
@@ -1403,20 +1417,11 @@ fn close_vocabulary_under_trim(
                     let Register::Y(index) = register else {
                         continue;
                     };
-                    if index >= *remaining {
-                        continue;
+                    if let Some(source_index) =
+                        closure_source_y(action.source.offset, index, &action.transfer.frame)?
+                    {
+                        candidates.push(Register::Y(source_index));
                     }
-                    let source_index = index.checked_add(*words).ok_or(
-                        BackendDataflowAnalysisBlocker::InvalidFrameRegister {
-                            source: action.source.offset,
-                            register,
-                            transfer: InvalidFrameTransfer::Trim {
-                                words: *words,
-                                remaining: *remaining,
-                            },
-                        },
-                    )?;
-                    candidates.push(Register::Y(source_index));
                 }
             }
         }
@@ -1432,11 +1437,11 @@ fn close_vocabulary_under_trim(
 
         let next_len = registers.len().checked_add(candidates.len()).ok_or(
             BackendDataflowAnalysisBlocker::CounterOverflow {
-                quantity: "trim-closed register vocabulary",
+                quantity: "frame-closed register vocabulary",
             },
         )?;
-        let next_bytes = checked_bytes::<Register>(next_len, "trim-closed vocabulary")?;
-        let peak = trim_extension_peak_requested_bytes(
+        let next_bytes = checked_bytes::<Register>(next_len, "frame-closed vocabulary")?;
+        let peak = frame_extension_peak_requested_bytes(
             observation.observation_owner_bytes,
             registers.capacity(),
             candidates.capacity(),
@@ -1451,7 +1456,7 @@ fn close_vocabulary_under_trim(
         let requested_bytes = next_bytes;
         registers.try_reserve_exact(candidates.len()).map_err(|_| {
             BackendDataflowAnalysisBlocker::AllocationUnavailable {
-                region: "trim-closed vocabulary",
+                region: "frame-closed vocabulary",
                 requested_bytes,
             }
         })?;
@@ -1477,7 +1482,33 @@ fn close_vocabulary_under_trim(
     }
 }
 
-fn trim_extension_peak_requested_bytes(
+fn closure_source_y(
+    source: InstructionOffset,
+    target: u16,
+    transfer: &FrameTransfer,
+) -> Result<Option<u16>, BackendDataflowAnalysisBlocker> {
+    match transfer {
+        FrameTransfer::Trim { words, remaining } if target < *remaining => target
+            .checked_add(*words)
+            .map(Some)
+            .ok_or(BackendDataflowAnalysisBlocker::InvalidFrameRegister {
+                source,
+                register: Register::Y(target),
+                transfer: InvalidFrameTransfer::Trim {
+                    words: *words,
+                    remaining: *remaining,
+                },
+            }),
+        FrameTransfer::Restore(mapping) => Ok(mapping.source_y(target)),
+        FrameTransfer::Preserve
+        | FrameTransfer::Open { .. }
+        | FrameTransfer::Close { .. }
+        | FrameTransfer::Trim { .. }
+        | FrameTransfer::ProofDependent { .. } => Ok(None),
+    }
+}
+
+fn frame_extension_peak_requested_bytes(
     observation_owner_bytes: usize,
     current_capacity: usize,
     candidate_capacity: usize,
@@ -1486,9 +1517,9 @@ fn trim_extension_peak_requested_bytes(
     let current_bytes =
         checked_bytes::<Register>(current_capacity, "register vocabulary capacity")?;
     let candidate_bytes =
-        checked_bytes::<Register>(candidate_capacity, "trim vocabulary candidates")?;
+        checked_bytes::<Register>(candidate_capacity, "frame vocabulary candidates")?;
     let next_allocation_bytes = if next_len > current_capacity {
-        checked_bytes::<Register>(next_len, "trim-closed vocabulary")?
+        checked_bytes::<Register>(next_len, "frame-closed vocabulary")?
     } else {
         0
     };
@@ -1503,7 +1534,7 @@ fn trim_extension_peak_requested_bytes(
         total
             .checked_add(bytes)
             .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
-                region: "trim vocabulary closure",
+                region: "frame vocabulary closure",
             })
     })
 }
@@ -1610,12 +1641,22 @@ fn transfer_register(
                         },
                     })
                 }
-                FrameTransfer::Restore(restored) => Err(
-                    BackendDataflowAnalysisBlocker::RestoreCoordinateUnavailable {
+                FrameTransfer::Restore(mapping) => mapping
+                    .source_y(index)
+                    .map(Register::Y)
+                    .map(Some)
+                    .ok_or_else(|| BackendDataflowAnalysisBlocker::InvalidFrameRegister {
                         source: source.offset,
-                        restored: *restored,
-                    },
-                ),
+                        register,
+                        transfer: InvalidFrameTransfer::Restore {
+                            mapping: *mapping,
+                            reason: if index >= mapping.restored_slots() {
+                                InvalidRestoreCoordinate::OutsideRestoredFrame
+                            } else {
+                                InvalidRestoreCoordinate::AbsentFromSource
+                            },
+                        },
+                    }),
                 FrameTransfer::ProofDependent { proof } => {
                     Err(BackendDataflowAnalysisBlocker::ProofDependentTransfer {
                         source: source.offset,
@@ -1831,10 +1872,12 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
-        AtomLowerer, DreamModule, FrameTransfer, InstructionSubsite, StatepointReason, lower,
+        AtomLowerer, DreamModule, FrameTransfer, FunctionIr, Instruction, InstructionSubsite,
+        Label, LabelOffsets, StatepointReason, lower,
     };
     use dreamvm_loader::parse_beam;
     use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
 
     use super::super::StatepointSchemaBlocker;
     use super::*;
@@ -1869,6 +1912,65 @@ mod tests {
             .analyze_function(function)
             .expect("fixture function analyzes")
             .compiler_execution_ir()
+    }
+
+    fn nested_restore_execution() -> CompilerExecutionIr {
+        let name = AtomIndex::pack(Atom::from_utf8(b"restore_shape").unwrap(), 0, 0);
+        let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Allocate {
+                stack_need: 5,
+                live: 0,
+            },
+            Instruction::Try {
+                y: 4,
+                fail: Label(3),
+            },
+            Instruction::Trim {
+                words: 1,
+                remaining: 4,
+            },
+            Instruction::Try {
+                y: 2,
+                fail: Label(2),
+            },
+            Instruction::Trim {
+                words: 1,
+                remaining: 3,
+            },
+            Instruction::Trim {
+                words: 1,
+                remaining: 2,
+            },
+            Instruction::Badmatch {
+                src: dreamvm_ir::Operand::Register(Register::X(0)),
+            },
+            Instruction::Label { n: 2 },
+            Instruction::TryCase { y: 2 },
+            Instruction::Badmatch {
+                src: dreamvm_ir::Operand::Register(Register::X(0)),
+            },
+            Instruction::Label { n: 3 },
+            Instruction::TryCase { y: 4 },
+            Instruction::Deallocate { n: 5 },
+            Instruction::Return,
+        ];
+        let mut labels = LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        labels.insert(Label(2), 8);
+        labels.insert(Label(3), 11);
+        let module = DreamModule::with_defaults(
+            name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            labels,
+        );
+        execution_for(&module, "run", 0)
     }
 
     fn incomplete_schema(audit: &BackendDataflowAuditRejection) -> &StatepointSchemaRejection {
@@ -1994,20 +2096,16 @@ mod tests {
     }
 
     #[test]
-    fn restore_without_removed_slot_coordinate_fails_closed_and_is_counted() {
+    fn real_restore_maps_exact_roots_and_reaches_the_closed_schema() {
         let execution = fixture_execution("bif_reduction_cost", "binary_to_list_catch", 1);
         let audit = audit_backend_dataflow(&execution);
+        incomplete_schema(&audit);
+        let site = site_with_reason(&audit, StatepointReason::Call);
 
-        let BackendDataflowAuditFailure::Analysis(rejection) = audit.failure() else {
-            panic!("restore must block the first liveness producer");
-        };
-        assert!(matches!(
-            rejection.primary(),
-            BackendDataflowAnalysisBlocker::RestoreCoordinateUnavailable { .. }
-        ));
+        assert_eq!(site.roots(), &[Register::X(0)]);
         assert!(audit.observation().restore_transfers > 0);
         assert!(audit.observation().backend_dataflow_sites > 0);
-        assert!(audit.sites().is_empty());
+        assert!(!audit.sites().is_empty());
     }
 
     #[test]
@@ -2094,16 +2192,17 @@ mod tests {
     }
 
     #[test]
-    fn trim_extension_peak_counts_only_a_real_reallocation_request() {
+    fn frame_extension_peak_counts_only_a_real_reallocation_request() {
         let owner_bytes = 512;
         let register_bytes = size_of::<Register>();
 
         assert_eq!(
-            trim_extension_peak_requested_bytes(owner_bytes, 8, 2, 6).expect("spare-capacity peak"),
+            frame_extension_peak_requested_bytes(owner_bytes, 8, 2, 6)
+                .expect("spare-capacity peak"),
             owner_bytes + (8 + 2) * register_bytes
         );
         assert_eq!(
-            trim_extension_peak_requested_bytes(owner_bytes, 8, 2, 11).expect("reallocation peak"),
+            frame_extension_peak_requested_bytes(owner_bytes, 8, 2, 11).expect("reallocation peak"),
             owner_bytes + (8 + 2 + 11) * register_bytes
         );
     }
@@ -2134,7 +2233,7 @@ mod tests {
         let mut registers = vec![Register::Y(0)];
         let mut observation = BackendDataflowObservation::new(&execution);
 
-        close_vocabulary_under_trim(&execution, &mut registers, &mut observation)
+        close_vocabulary_under_frame_mappings(&execution, &mut registers, &mut observation)
             .expect("checked trim closure");
 
         assert_eq!(
@@ -2199,7 +2298,7 @@ mod tests {
                 Err(BackendDataflowAnalysisBlocker::InvalidFrameRegister { .. })
             ));
         }
-        assert!(matches!(
+        assert_eq!(
             transfer_register(
                 restore.0,
                 Register::Y(0),
@@ -2207,7 +2306,98 @@ mod tests {
                 XRegisterClobber::Preserve,
                 &mut observation,
             ),
-            Err(BackendDataflowAnalysisBlocker::RestoreCoordinateUnavailable { .. })
+            Ok(Some(Register::Y(0)))
+        );
+        assert!(matches!(
+            transfer_register(
+                restore.0,
+                Register::Y(1),
+                &FrameTransfer::Restore(restore.1),
+                XRegisterClobber::Preserve,
+                &mut observation,
+            ),
+            Err(BackendDataflowAnalysisBlocker::InvalidFrameRegister {
+                transfer: InvalidFrameTransfer::Restore {
+                    reason: InvalidRestoreCoordinate::OutsideRestoredFrame,
+                    ..
+                },
+                ..
+            })
         ));
+    }
+
+    #[test]
+    fn trimmed_nested_restore_maps_overlap_and_rejects_both_invalid_regions() {
+        let execution = nested_restore_execution();
+        let (source, mapping) = execution
+            .actions()
+            .find_map(|action| match &action.transfer.frame {
+                FrameTransfer::Restore(mapping)
+                    if mapping.source_slots() == 2 && mapping.restored_slots() == 4 =>
+                {
+                    Some((action.source, *mapping))
+                }
+                _ => None,
+            })
+            .expect("inner trimmed restore");
+        let mut observation = BackendDataflowObservation::new(&execution);
+
+        assert_eq!(
+            transfer_register(
+                source,
+                Register::Y(2),
+                &FrameTransfer::Restore(mapping),
+                XRegisterClobber::Preserve,
+                &mut observation,
+            ),
+            Ok(Some(Register::Y(0)))
+        );
+        assert_eq!(
+            transfer_register(
+                source,
+                Register::Y(3),
+                &FrameTransfer::Restore(mapping),
+                XRegisterClobber::Preserve,
+                &mut observation,
+            ),
+            Ok(Some(Register::Y(1)))
+        );
+        assert!(matches!(
+            transfer_register(
+                source,
+                Register::Y(1),
+                &FrameTransfer::Restore(mapping),
+                XRegisterClobber::Preserve,
+                &mut observation,
+            ),
+            Err(BackendDataflowAnalysisBlocker::InvalidFrameRegister {
+                transfer: InvalidFrameTransfer::Restore {
+                    reason: InvalidRestoreCoordinate::AbsentFromSource,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            transfer_register(
+                source,
+                Register::Y(4),
+                &FrameTransfer::Restore(mapping),
+                XRegisterClobber::Preserve,
+                &mut observation,
+            ),
+            Err(BackendDataflowAnalysisBlocker::InvalidFrameRegister {
+                transfer: InvalidFrameTransfer::Restore {
+                    reason: InvalidRestoreCoordinate::OutsideRestoredFrame,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        let mut registers = vec![Register::Y(3)];
+        close_vocabulary_under_frame_mappings(&execution, &mut registers, &mut observation)
+            .expect("restore closure maps only valid overlap");
+        assert!(registers.contains(&Register::Y(1)));
     }
 }

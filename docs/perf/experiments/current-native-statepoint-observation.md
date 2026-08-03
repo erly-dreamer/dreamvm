@@ -220,10 +220,10 @@ compiler path invokes it yet.
 The producer computes logical live-in registers for whole-instruction
 `BackendDataflow` requests. Statepoint timing is before instruction definitions
 and outcome commit. The canonical sparse vocabulary contains only registers
-named by verified facts or their exact trim-remap closure, ordered X then Y. A
-deterministic backward worklist applies every outcome's definitions, X
-clobber, frame transfer, and successor. Internal subsites reject rather than
-reuse instruction-wide liveness.
+named by verified facts or their exact trim and restore mapping closure,
+ordered X then Y. A deterministic backward worklist applies every outcome's
+definitions, X clobber, frame transfer, and successor. Internal subsites reject
+rather than reuse instruction-wide liveness.
 
 Committed real BEAM fixtures pin the first exact results:
 
@@ -232,6 +232,7 @@ Committed real BEAM fixtures pin the first exact results:
 | `trace_events:send_msg/2`, send commit | `X0`, `X1`, `Y0` |
 | `trace_events:recv_one/0`, remove-message commit | `X0` |
 | `trace_events:recv_one/0`, timeout commit | empty |
+| `bif_reduction_cost:binary_to_list_catch/1`, call | `X0` |
 
 The send result proves both explicit instruction inputs and a Y value live
 through the successful commit. The two mailbox outcomes prove that
@@ -243,10 +244,10 @@ from only `Y0` and proves closure adds `Y1` and `Y2`, so sparse allocation does
 not depend on incidental allocate definitions.
 
 The analysis reports exact counters for canonical and reachable instructions,
-CFG actions, statepoint sites, register facts and trim closure, worklist pops
-and requeues, transfer evaluations, use and definition visits, X clobbers,
-frame remaps, bitset word operations, live-in changes, emitted roots, and empty
-sets. Producer-owned memory reports the observation owner, sparse vocabulary
+CFG actions, statepoint sites, register facts and frame-mapping closure,
+worklist pops and requeues, transfer evaluations, use and definition visits, X
+clobbers, frame remaps, bitset word operations, live-in changes, emitted roots,
+and empty sets. Producer-owned memory reports the observation owner, sparse vocabulary
 requested and capacity bytes, live-in matrix, row indexes, predecessor counts,
 predecessor owners and payload, worklist, scratch row, output owners and roots,
 and partial verifier result owners and payload. Requested analysis storage is
@@ -257,19 +258,19 @@ execution overlay, allocator rounding, and the independent verifier rejection
 payload are excluded explicitly.
 
 The work denominator charges modeled visits across all producer-owned scans,
-including both passes of every trim-closure round, preprocessing and output
-construction, live-vocabulary checks for clear and set bits, predecessor
-requeue scans, scratch initialization, row comparison and copying, and partial
-verifier-result packaging. Binary searches reserve their maximum tree depth;
+including both passes of every frame-mapping closure round, preprocessing and
+output construction, live-vocabulary checks for clear and set bits,
+predecessor requeue scans, scratch initialization, row comparison and copying,
+and partial verifier-result packaging. Binary searches reserve their maximum tree depth;
 sort and dedup phases reserve `n * ceil(log2(n)) + n` units before execution.
 The cap is therefore a load-independent complexity bound, not just a count of
 successful fixed-point transfers. Partial-result packaging joins sites with a
 single checked canonical cursor, so that phase is linear without another
 allocation.
 
-Requested peak memory is the maximum of the transient trim-closure peak and
-the retained analysis base plus site-root and partial-result outputs. The base
-includes the observation owner, actual vocabulary capacity, live matrix, row
+Requested peak memory is the maximum of the transient frame-mapping closure
+peak and the retained analysis base plus site-root and partial-result outputs.
+The base includes the observation owner, actual vocabulary capacity, live matrix, row
 indexes, predecessor owners, counts and pre-dedup payload reservation,
 worklist storage, and scratch row. The packet reports current retained and peak
 requested bytes separately; allocator headers and rounding remain excluded.
@@ -283,14 +284,17 @@ later typed blockers remain. No certificate, executable address, artifact,
 binding, cache entry, publication, dispatch selection, or admission result can
 leave this audit.
 
-A reachable `FrameTransfer::Restore` is a measured blocker. Semantic analysis
-internally knows the removed-slot coordinate, but `CompilerExecutionIr`
-currently retains only the restored frame size. After `trim`, that is
-insufficient to map restored Y registers exactly. The producer counts restore
-transfers, retains the first canonical typed blocker, counts additional omitted
-blockers, and allocates no dense matrix for the rejected function. The
-`bif_reduction_cost:binary_to_list_catch/1` fixture pins this behavior. The
-single unresolved atomic tail-transfer function in
+`FrameTransfer::Restore` now carries the analyzer-owned relation between its
+source and restored logical frame sizes. The producer maps a target `Y(t)` to
+source `Y(t - d)`, where `d` is the number of slots trimmed since handler
+installation, and closes the sparse vocabulary only through successful
+mappings. Constructed nested-handler coverage pins a two-slot restore after a
+trim chain, nonzero coordinate origins, mapping boundaries, and distinct typed
+rejections for a removed leading slot and an index outside the restored frame.
+The real `bif_reduction_cost:binary_to_list_catch/1` restore has `d = 0`, emits
+exactly `X0` at its call statepoint, and reaches the ordinary incomplete-schema
+rejection. It never receives a conservative all-Y root set. The single
+unresolved atomic tail-transfer function in
 `otp/application_controller` similarly proves that unresolved and
 proof-dependent facts fail before allocation rather than receiving a
 conservative root set.

@@ -252,16 +252,22 @@ register index. Instruction-input timing is explicit: the result describes
 values live before definitions and outcome commit, and cannot be reused for an
 internal `bs_match` or `catch_end` subsite.
 
-One semantic fact is intentionally still missing. Semantic analysis internally
-tracks an open frame's removed-slot coordinate, but
-`FrameTransfer::Restore` projects only the restored public frame size. After a
-`trim`, an exception edge can restore older slots whose source-to-target Y
-mapping cannot be recovered from `CompilerExecutionIr`. The statepoint
-liveness producer is the first named consumer of that coordinate and rejects
-every reachable restore transfer rather than rooting all Y registers. Its
-coverage packet counts those rejections so the next semantic extension can be
-prioritized from real functions. The first producer does not extend this IR or
-guess the missing mapping.
+Exception edges retain an exact, analyzer-owned `FrameRestore` relation. Its
+private fields make the relation non-forgeable outside semantic analysis;
+consumers can read the source and restored logical sizes and map one target Y
+coordinate back to its source coordinate. For source size `S`, restored size
+`T`, and `d = T - S`, target `Y(t)` maps to source `Y(t - d)` exactly when
+`d <= t < T`. The leading `d` target slots were removed before the exception
+edge and have no source-side logical register. An index at least `T` is outside
+the restored frame.
+
+The analyzer derives this relation from its internal `(slots, removed)` frame
+coordinates. It checks `source_removed >= restored_removed`, equal physical
+extent on both sides, and all narrowing before constructing the public fact.
+This composes arbitrary trim chains and handlers installed after an earlier
+trim. `CompilerExecutionIr` clones the typed relation with its complete action,
+so source identity and restore mapping remain a lossless projection rather
+than an opcode inference.
 
 The VM-neutral overlay source key may key reusable semantic analysis. It must
 never key executable material or recover a VM-local binding. Any executable

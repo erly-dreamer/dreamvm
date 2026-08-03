@@ -476,6 +476,54 @@ pub enum FloatRegisterClobber {
     All,
 }
 
+/// Exact Y-register relation across exception-frame restoration.
+///
+/// Semantic analysis is the sole constructor. The relation records the
+/// logical frame immediately before the exception edge and the larger frame
+/// restored at its handler target. If `d = restored_slots - source_slots`, a
+/// target-side `Y(t)` maps to source-side `Y(t - d)` exactly when
+/// `d <= t < restored_slots`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameRestore {
+    source_slots: u16,
+    restored_slots: u16,
+}
+
+impl FrameRestore {
+    fn new(source_slots: u16, restored_slots: u16) -> Option<Self> {
+        (source_slots <= restored_slots).then_some(Self {
+            source_slots,
+            restored_slots,
+        })
+    }
+
+    /// Number of logical Y registers immediately before the exception edge.
+    pub const fn source_slots(self) -> u16 {
+        self.source_slots
+    }
+
+    /// Number of logical Y registers after restoration at the handler target.
+    pub const fn restored_slots(self) -> u16 {
+        self.restored_slots
+    }
+
+    /// Leading restored slots absent from the pre-edge source frame.
+    pub const fn trimmed_slots(self) -> u16 {
+        self.restored_slots - self.source_slots
+    }
+
+    /// Map one target-side Y-register index back to its exact source index.
+    ///
+    /// Returns `None` for a leading slot removed by trimming or an index
+    /// outside the restored target frame.
+    pub const fn source_y(self, target: u16) -> Option<u16> {
+        if target >= self.restored_slots {
+            return None;
+        }
+        target.checked_sub(self.trimmed_slots())
+    }
+}
+
 /// Logical frame transfer on an edge.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FrameTransfer {
@@ -499,7 +547,7 @@ pub enum FrameTransfer {
         remaining: u16,
     },
     /// Restore the frame saved by an exception handler.
-    Restore(FrameState),
+    Restore(FrameRestore),
     /// Frame transfer depends on a source-level outcome proof not retained by
     /// the current executable IR.
     ProofDependent {
@@ -2591,12 +2639,13 @@ fn exception_outcome_with_clobber(
             target_state: None,
         });
     };
+    let source_frame = require_open_frame(state.frame, source)?;
+    let restore = frame_restore(source_frame, handler.restore_frame)?;
     let mut restored = state.clone();
     restored.frame = InternalFrameState::Open(handler.restore_frame);
     for active in &restored.handlers {
         public_handler(*active, restored.frame)?;
     }
-    let restore_frame = restored.frame.public();
     Ok(Outcome {
         edge: ControlFlowEdge {
             source,
@@ -2613,11 +2662,33 @@ fn exception_outcome_with_clobber(
                 float_definitions: Box::new([]),
                 x_clobber,
                 float_clobber,
-                frame: FrameTransfer::Restore(restore_frame),
+                frame: FrameTransfer::Restore(restore),
             },
         },
         target_state: Some(restored.into()),
     })
+}
+
+fn frame_restore(source: OpenFrame, restored: OpenFrame) -> Result<FrameRestore, AnalysisError> {
+    let source_extent = source
+        .removed
+        .checked_add(u32::from(source.slots))
+        .ok_or(AnalysisError::IndexOverflow)?;
+    let restored_extent = restored
+        .removed
+        .checked_add(u32::from(restored.slots))
+        .ok_or(AnalysisError::IndexOverflow)?;
+    let trimmed_slots = source
+        .removed
+        .checked_sub(restored.removed)
+        .and_then(|slots| u16::try_from(slots).ok())
+        .ok_or(AnalysisError::IndexOverflow)?;
+    if source_extent != restored_extent
+        || restored.slots.checked_sub(trimmed_slots) != Some(source.slots)
+    {
+        return Err(AnalysisError::IndexOverflow);
+    }
+    FrameRestore::new(source.slots, restored.slots).ok_or(AnalysisError::IndexOverflow)
 }
 
 fn success_transfer(instruction: &Instruction) -> LogicalRegisterTransfer {
@@ -2928,5 +2999,97 @@ fn call_target(instruction: &Instruction, containing_function: &Mfa) -> CallTarg
             CallTarget::Apply { arity: *arity }
         }
         _ => unreachable!("call flow must name a call target"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_restore_maps_arbitrary_valid_boundaries() {
+        for restored_slots in 0..=u16::MAX {
+            for source_slots in [0, restored_slots / 2, restored_slots] {
+                let mapping = FrameRestore::new(source_slots, restored_slots)
+                    .expect("ordered frame sizes form a restore mapping");
+                let trimmed_slots = restored_slots - source_slots;
+
+                assert_eq!(mapping.source_slots(), source_slots);
+                assert_eq!(mapping.restored_slots(), restored_slots);
+                assert_eq!(mapping.trimmed_slots(), trimmed_slots);
+                assert_eq!(
+                    mapping.source_y(trimmed_slots),
+                    (source_slots > 0).then_some(0)
+                );
+                assert_eq!(mapping.source_y(restored_slots), None);
+                if trimmed_slots > 0 {
+                    assert_eq!(mapping.source_y(trimmed_slots - 1), None);
+                }
+                if source_slots > 0 {
+                    assert_eq!(mapping.source_y(restored_slots - 1), Some(source_slots - 1));
+                }
+            }
+        }
+        assert!(FrameRestore::new(1, 0).is_none());
+    }
+
+    #[test]
+    fn frame_restore_requires_matching_internal_coordinates() {
+        let mapping = frame_restore(
+            OpenFrame {
+                slots: 2,
+                removed: 13,
+            },
+            OpenFrame {
+                slots: 5,
+                removed: 10,
+            },
+        )
+        .expect("matching nonzero frame origins map exactly");
+        assert_eq!(mapping.source_slots(), 2);
+        assert_eq!(mapping.restored_slots(), 5);
+        assert_eq!(mapping.source_y(2), None);
+        assert_eq!(mapping.source_y(3), Some(0));
+        assert_eq!(mapping.source_y(4), Some(1));
+
+        assert!(
+            frame_restore(
+                OpenFrame {
+                    slots: 3,
+                    removed: 13,
+                },
+                OpenFrame {
+                    slots: 5,
+                    removed: 10,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            frame_restore(
+                OpenFrame {
+                    slots: 5,
+                    removed: 10,
+                },
+                OpenFrame {
+                    slots: 2,
+                    removed: 13,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            frame_restore(
+                OpenFrame {
+                    slots: 1,
+                    removed: u32::MAX,
+                },
+                OpenFrame {
+                    slots: 1,
+                    removed: u32::MAX,
+                },
+            )
+            .is_err()
+        );
     }
 }

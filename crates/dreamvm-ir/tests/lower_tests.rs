@@ -2301,10 +2301,13 @@ fn try_fixture_facts_restore_handler_frame_and_exception_registers() {
             Register::X(3)
         ]
     );
-    assert_eq!(
-        exception.transfer.frame,
-        FrameTransfer::Restore(FrameState::Open { slots: 1 })
-    );
+    let FrameTransfer::Restore(restore) = &exception.transfer.frame else {
+        panic!("try exception must restore its handler frame");
+    };
+    assert_eq!(restore.source_slots(), 1);
+    assert_eq!(restore.restored_slots(), 1);
+    assert_eq!(restore.trimmed_slots(), 0);
+    assert_eq!(restore.source_y(0), Some(0));
     assert_eq!(exception.target, Some(installed.target));
 
     let try_case = find_instruction(&module, &facts, |instruction| {
@@ -2324,6 +2327,114 @@ fn try_fixture_facts_restore_handler_frame_and_exception_registers() {
         try_case_success.transfer.x_clobber,
         XRegisterClobber::From(3)
     );
+}
+
+#[test]
+fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
+    let name = AtomIndex::pack(Atom::from_utf8(b"restore_shape").unwrap(), 0, 0);
+    let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Allocate {
+            stack_need: 5,
+            live: 0,
+        },
+        Instruction::Try {
+            y: 4,
+            fail: Label(3),
+        },
+        Instruction::Trim {
+            words: 1,
+            remaining: 4,
+        },
+        Instruction::Try {
+            y: 2,
+            fail: Label(2),
+        },
+        Instruction::Trim {
+            words: 1,
+            remaining: 3,
+        },
+        Instruction::Trim {
+            words: 1,
+            remaining: 2,
+        },
+        Instruction::Badmatch {
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::Label { n: 2 },
+        Instruction::TryCase { y: 2 },
+        Instruction::Badmatch {
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::Label { n: 3 },
+        Instruction::TryCase { y: 4 },
+        Instruction::Deallocate { n: 5 },
+        Instruction::Return,
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    labels.insert(Label(2), 8);
+    labels.insert(Label(3), 11);
+    let module = DreamModule::with_defaults(
+        name,
+        vec![dreamvm_ir::FunctionIr {
+            name: function_name,
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    let facts = module
+        .analyze_function(&module.functions[0])
+        .expect("nested trimmed handlers analyze");
+    let restores = facts
+        .edges()
+        .iter()
+        .filter_map(|edge| match &edge.transfer.frame {
+            FrameTransfer::Restore(mapping) => Some((edge.source, edge.target, *mapping)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(restores.len(), 2);
+
+    let inner = restores
+        .iter()
+        .find(|(source, _, _)| source.index() == 7)
+        .expect("inner exception restore");
+    assert_eq!(inner.1, Some(InstructionOffset::new(8)));
+    assert_eq!(inner.2.source_slots(), 2);
+    assert_eq!(inner.2.restored_slots(), 4);
+    assert_eq!(inner.2.trimmed_slots(), 2);
+    assert_eq!(inner.2.source_y(1), None);
+    assert_eq!(inner.2.source_y(2), Some(0));
+    assert_eq!(inner.2.source_y(3), Some(1));
+    assert_eq!(inner.2.source_y(4), None);
+
+    let outer = restores
+        .iter()
+        .find(|(source, _, _)| source.index() == 10)
+        .expect("outer exception restore");
+    assert_eq!(outer.1, Some(InstructionOffset::new(11)));
+    assert_eq!(outer.2.source_slots(), 4);
+    assert_eq!(outer.2.restored_slots(), 5);
+    assert_eq!(outer.2.trimmed_slots(), 1);
+
+    let execution = facts.compiler_execution_ir();
+    for (source, target, mapping) in restores {
+        let action = execution
+            .instruction(source)
+            .expect("projected source instruction")
+            .actions()
+            .iter()
+            .find(|action| matches!(&action.transfer.frame, FrameTransfer::Restore(_)))
+            .expect("projected restore action");
+        assert_eq!(action.source.function, facts.source);
+        assert_eq!(action.source.offset, source);
+        assert_eq!(action.target.map(|target| target.offset), target);
+        assert_eq!(action.transfer.frame, FrameTransfer::Restore(mapping));
+    }
 }
 
 #[test]

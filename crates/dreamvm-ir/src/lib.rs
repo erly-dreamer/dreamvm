@@ -87,12 +87,13 @@ pub use relocatable::{
 };
 pub use semantic::{
     AnalysisError, CallTarget, ControlFlowEdge, ControlFlowEdgeKind, FloatRegisterClobber,
-    FrameEffect, FrameState, FrameTransfer, FunctionFacts, FunctionSourceIdentity, HandlerEffect,
-    HandlerKind, HandlerState, HeapEffect, HeapValueKind, InstructionFacts, InstructionOffset,
-    InstructionReachability, InstructionSource, InstructionState, InstructionSubsite,
-    LivenessInput, LogicalRegisterTransfer, MailboxEffect, ModuleSemanticIdentity, RaiseEffect,
-    ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
-    StatepointReason, StatepointRoots, UnresolvedOutcomeProof, XRegisterClobber,
+    FrameEffect, FrameRestore, FrameState, FrameTransfer, FunctionFacts, FunctionSourceIdentity,
+    HandlerEffect, HandlerKind, HandlerState, HeapEffect, HeapValueKind, InstructionFacts,
+    InstructionOffset, InstructionReachability, InstructionSource, InstructionState,
+    InstructionSubsite, LivenessInput, LogicalRegisterTransfer, MailboxEffect,
+    ModuleSemanticIdentity, RaiseEffect, ReceiveMarkerEffect, ResumeKind, RuntimeCallKind,
+    SemanticEffect, SemanticEffectKind, StatepointReason, StatepointRoots, UnresolvedOutcomeProof,
+    XRegisterClobber,
 };
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
