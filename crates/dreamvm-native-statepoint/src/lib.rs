@@ -3973,7 +3973,7 @@ mod tests {
     }
 
     #[test]
-    fn real_sparse_subsites_fail_closed_without_y_initialization_proof() {
+    fn real_sparse_subsites_publish_safe_facts_and_require_compiler_results() {
         let (_module, execution) = fixture_execution("try_catch_test", "catch_throw", 1);
         let sparse = execution
             .statepoints()
@@ -3994,25 +3994,33 @@ mod tests {
             let node = execution
                 .instruction(statepoint.source.offset)
                 .expect("sparse statepoint source belongs to execution IR");
-            assert!(node.statepoint_facts(statepoint).is_none());
-            assert!(execution.unresolved_outcomes().iter().any(|proof| matches!(
-                proof,
-                UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
-                    instruction,
-                    subsite,
-                    gap: dreamvm_ir::InternalSiteProofGap::WholeFrameYInitializationUnavailable,
-                } if *instruction == statepoint.source.offset && *subsite == statepoint.subsite
-            )));
+            let facts = node
+                .statepoint_facts(statepoint)
+                .expect("collector-safe catch_end subsite facts");
+            assert_eq!(facts.site(), statepoint.site());
+            assert_eq!(facts.actions().len(), 1);
+            assert_eq!(facts.actions()[0].source, statepoint.site());
+            assert!(
+                !execution.unresolved_outcomes().iter().any(|proof| matches!(
+                    proof,
+                    UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                        instruction,
+                        subsite,
+                        gap: dreamvm_ir::InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+                    } if *instruction == statepoint.source.offset && *subsite == statepoint.subsite
+                ))
+            );
         }
 
         let rejection = expect_rejection(&execution, &[]);
-        assert!(rejection_has(&rejection, |blocker| matches!(
-            blocker,
-            StatepointSchemaBlocker::UnresolvedOutcome {
-                proof: UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable { .. }
-            }
-        )));
-        assert!(rejection_has(&rejection, |blocker| matches!(
+        for statepoint in &sparse {
+            assert!(rejection_has(&rejection, |blocker| matches!(
+                blocker,
+                StatepointSchemaBlocker::MissingStatepointResult { statepoint: missing }
+                    if missing == statepoint
+            )));
+        }
+        assert!(!rejection_has(&rejection, |blocker| matches!(
             blocker,
             StatepointSchemaBlocker::StatepointSiteFactsUnavailable { statepoint }
                 if matches!(
@@ -4020,6 +4028,16 @@ mod tests {
                     InstructionSubsite::CatchEndStacktrace
                         | InstructionSubsite::CatchEndExitTuple
                 )
+        )));
+        assert!(!rejection_has(&rejection, |blocker| matches!(
+            blocker,
+            StatepointSchemaBlocker::UnresolvedOutcome {
+                proof: UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
+                    subsite: InstructionSubsite::CatchEndStacktrace
+                        | InstructionSubsite::CatchEndExitTuple,
+                    ..
+                }
+            }
         )));
     }
 

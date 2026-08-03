@@ -29,8 +29,10 @@ artifact, binds no VM generation, and executes no process.
 - Exact internal-site structural state and actions only when semantic IR proves
   every prerequisite. Current `bs_match` sites lack match-context type,
   whole-frame Y initialization, and, where applicable, tail-unit or live-X
-  initialization authority. Both conditional `catch_end` sites lack
-  whole-frame Y-initialization authority.
+  initialization authority. Collector safety publishes both conditional
+  `catch_end` sites for an exception-capable path only when every restored Y
+  slot is safe. A normal-only path publishes neither site, while an unknown Y
+  slot retains a typed unresolved proof.
 - The bounded deterministic backend-dataflow liveness producer for exact
   whole-instruction logical-register roots.
 - Exact structural counters and requested-memory evidence for the schema and
@@ -77,8 +79,10 @@ artifact, binds no VM generation, and executes no process.
   tail unit from that context type, and nonzero live prefixes need
   `verify_live/2`'s initialized-X proof. Their logical statepoints, roots, and
   effects remain visible without actions or certificates.
-- Both `catch_end` construction sites retain sparse roots and effects but no
-  exact site facts or certificate until whole-frame Y initialization is proven.
+- `catch_end` construction sites retain sparse roots and effects. Exact site
+  facts exist for a collector-safe exception path, but an unknown restored Y
+  slot withholds both facts. Even proven sites cannot certify until the compiler
+  supplies every later evidence inventory.
 - Runtime binding and publication wait for the scheduler-local bank, exact
   activation spill, unified root inventory, and code-lifetime protocols.
 
@@ -152,9 +156,12 @@ this field as a complete compiler peak. Unavailable overhead is not fabricated.
   transfers, exact source identity, and lossless execution-IR binding.
 - Real `bin_match` proves that command-local roots remain visible while missing
   context type, whole-frame Y initialization, and initialized-X provenance
-  withhold actions and reject certification. Real `try_catch_test` fixtures
-  prove sparse `catch_end` roots and typed whole-frame Y-initialization blockers;
-  separate exact instruction sites prove handler reconstruction recipes.
+  withhold actions and reject certification. Real `try_catch_test:catch_throw/1`
+  proves sparse `catch_end` roots and exact collector-safe subsite facts; a
+  constructed exception path pins the typed unknown-Y blocker, and empty
+  compiler evidence still rejects the proven real sites precisely as missing
+  statepoint results. Separate exact instruction sites prove handler
+  reconstruction recipes.
 - Constructed command lists prove every positive ensure unit is accepted by the
   command replay, fixed extraction subtracts encoded `Size`, and invalid ensure
   units, equality widths, insufficient budgets, variable binary size, get-tail

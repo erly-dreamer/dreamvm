@@ -828,9 +828,9 @@ mod tests {
                 .is_none()
         );
 
-        // Production analysis intentionally withholds this internal site until
-        // Y-initialization authority exists. Inject a test-only semantic fact
-        // to keep the exact action-source join itself covered.
+        // Production analysis exposes no conditional catch_end site here because
+        // nothing can raise between catch and catch_end. Inject a test-only semantic
+        // fact to keep the exact action-source join itself covered.
         let site = statepoint.site();
         let InstructionReachability::Reachable(pre_state) = &execution.instructions[3].reachability
         else {

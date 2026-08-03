@@ -609,10 +609,12 @@ representation, not an OTP oracle.
 Focused semantic-fact checks cover recursive calls and branch joins, exact
 frame opening, trimming, and closing in `bif_reduction_cost:reds/1`, try-handler
 restoration and `try_case` X-register invalidation in
-`try_catch_test:safe_divide/2`, conditional sparse `catch_end` roots and typed
-whole-frame Y-initialization blockers in `try_catch_test:catch_throw/1`, receive
-message and timeout resumes, fused fun-tail dead residuals, and per-command
-`bs_match` liveness with actions withheld for exact outer prerequisite gaps.
+`try_catch_test:safe_divide/2`, conditional sparse `catch_end` roots and exact
+collector-safe subsite facts in `try_catch_test:catch_throw/1`, receive message
+and timeout resumes, fused fun-tail dead residuals, and per-command `bs_match`
+liveness with actions withheld for exact outer prerequisite gaps. A constructed
+exception path with one uninitialized restored Y slot pins the typed
+whole-frame Y-initialization blocker.
 Constructed command lists pin OTP's encoded-size replay, positive ensure-unit
 boundaries, context and Y-initialization blockers, invalid suffix poisoning,
 and the typed folded UTF outcome.

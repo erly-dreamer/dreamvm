@@ -1439,8 +1439,9 @@ It cannot change descriptor semantics or introduce a second term kernel.
 - every allocating `bs_match` command lacks independent match-context type and
   whole-frame Y-initialization proof, `get_tail` lacks the concrete context tail
   unit, and nonzero-live commands additionally lack initialized-X-prefix proof;
-- both conditional `catch_end` sites lack independent whole-frame
-  Y-initialization proof and therefore remain typed unresolved outcomes;
+- `catch_end` site publication depends on collector safety: an exception path
+  with any unknown restored Y slot remains typed unresolved, while a proven-safe
+  path retains both sites but still lacks the later compiler evidence above;
 - static word extents and resident-slot compatibility do not prove runtime
   allocation, base alignment, lifetime, binding-relative literal ownership,
   or publication ordering;

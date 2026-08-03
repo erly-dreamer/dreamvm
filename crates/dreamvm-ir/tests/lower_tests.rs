@@ -2439,7 +2439,7 @@ fn nested_handlers_retain_exact_trimmed_restore_mappings_in_execution_ir() {
 }
 
 #[test]
-fn catch_end_fixture_reports_conditional_sparse_statepoints() {
+fn catch_end_fixture_reports_collector_safe_conditional_sparse_statepoints() {
     let module = lower_fixture("try_catch_test");
     let function = named_function(&module, "catch_throw", 1);
     let facts = module
@@ -2507,12 +2507,33 @@ fn catch_end_fixture_reports_conditional_sparse_statepoints() {
         .copied()
         .expect("catch_end is reachable");
     assert!(instruction_pre_state.active_handler.is_some());
-    assert!(catch_end_facts.internal_subsites().is_empty());
-    for subsite in [
+    let expected_subsites = [
         InstructionSubsite::CatchEndStacktrace,
         InstructionSubsite::CatchEndExitTuple,
-    ] {
-        assert!(facts.unresolved_outcomes().iter().any(|proof| matches!(
+    ];
+    assert_eq!(
+        catch_end_facts.internal_subsites().len(),
+        expected_subsites.len()
+    );
+    for (site, subsite) in catch_end_facts
+        .internal_subsites()
+        .iter()
+        .zip(expected_subsites)
+    {
+        assert_eq!(site.site().offset(), catch_end);
+        assert_eq!(site.site().subsite(), subsite);
+        assert_eq!(site.pre_state(), instruction_pre_state);
+        assert_eq!(site.actions().len(), 1);
+        assert_eq!(site.actions()[0].source, site.site());
+        assert_eq!(
+            site.actions()[0].target.map(|target| target.offset()),
+            Some(InstructionOffset::new(catch_end.index() + 1))
+        );
+        assert!(matches!(
+            site.actions()[0].kind,
+            ControlFlowEdgeKind::FallThrough
+        ));
+        assert!(!facts.unresolved_outcomes().iter().any(|proof| matches!(
             proof,
             UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
                 instruction,
@@ -2530,8 +2551,8 @@ fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Allocate {
-            stack_need: 2,
-            live: 0,
+            stack_need: 3,
+            live: 2,
         },
         Instruction::Catch {
             y: 0,
@@ -2541,24 +2562,23 @@ fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
             y: 1,
             fail: Label(3),
         },
-        Instruction::CatchEnd { y: 1 },
-        Instruction::CatchEnd { y: 0 },
-        Instruction::Deallocate { n: 2 },
-        Instruction::Return,
-        Instruction::Label { n: 2 },
-        Instruction::Return,
+        Instruction::Send,
         Instruction::Label { n: 3 },
+        Instruction::CatchEnd { y: 1 },
+        Instruction::Label { n: 2 },
+        Instruction::CatchEnd { y: 0 },
+        Instruction::Deallocate { n: 3 },
         Instruction::Return,
     ];
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);
-    labels.insert(Label(2), 8);
-    labels.insert(Label(3), 10);
+    labels.insert(Label(2), 7);
+    labels.insert(Label(3), 5);
     let module = DreamModule::with_defaults(
         name,
         vec![dreamvm_ir::FunctionIr {
             name: function_name,
-            arity: 0,
+            arity: 2,
             entry: Label(1),
         }],
         instructions,
@@ -2567,8 +2587,9 @@ fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
     let facts = module
         .analyze_function(&module.functions[0])
         .expect("nested catches analyze");
+    let inner_offset = InstructionOffset::new(6);
     let inner = facts
-        .instruction(InstructionOffset::new(4))
+        .instruction(inner_offset)
         .expect("inner catch_end facts");
     let instruction_handler = inner
         .pre_state()
@@ -2587,7 +2608,7 @@ fn nested_catch_end_subsites_stay_unavailable_without_y_initialization_facts() {
                 instruction,
                 subsite: actual,
                 gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
-            } if *instruction == InstructionOffset::new(4) && *actual == subsite
+            } if *instruction == inner_offset && *actual == subsite
         )));
     }
 }
@@ -4228,7 +4249,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
     let mut failures = Vec::new();
     let mut unresolved_tail_calls = Vec::new();
     let mut unresolved_bs_match = Vec::new();
-    let mut unresolved_internal_sites = Vec::new();
+    let mut proven_catch_end_sites = 0usize;
 
     for &name in dreamvm_test_fixtures::list_fixtures() {
         let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -4242,6 +4263,18 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
             match lowered.analyze_function(function) {
                 Ok(facts) => {
                     analyzed_functions += 1;
+                    proven_catch_end_sites += facts
+                        .instructions()
+                        .iter()
+                        .flat_map(|instruction| instruction.internal_subsites())
+                        .filter(|site| {
+                            matches!(
+                                site.site().subsite(),
+                                InstructionSubsite::CatchEndStacktrace
+                                    | InstructionSubsite::CatchEndExitTuple
+                            )
+                        })
+                        .count();
                     for proof in facts.unresolved_outcomes() {
                         let tail_call_instruction = match proof {
                             UnresolvedOutcomeProof::AtomicTailCallDeallocation {
@@ -4270,15 +4303,7 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
                             UnresolvedOutcomeProof::InternalSitePrerequisiteUnavailable {
                                 gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
                                 ..
-                            } => {
-                                unresolved_internal_sites.push((
-                                    name,
-                                    function.name.atom().as_str().to_owned(),
-                                    function.arity,
-                                    proof.clone(),
-                                ));
-                                continue;
-                            }
+                            } => continue,
                             UnresolvedOutcomeProof::UnprovenBsMatchCommand { .. } => {
                                 panic!(
                                     "pinned OTP fixture has a malformed bs_match command: {proof:?}"
@@ -4354,8 +4379,8 @@ fn every_lowered_real_fixture_function_has_semantic_facts() {
         "fixture coverage must exercise fail-closed bs_match prerequisites"
     );
     assert!(
-        !unresolved_internal_sites.is_empty(),
-        "fixture coverage must exercise fail-closed catch_end prerequisites"
+        proven_catch_end_sites >= 2,
+        "fixture coverage must exercise proven-safe catch_end subsites"
     );
     assert_eq!(
         unresolved_tail_calls.len(),
