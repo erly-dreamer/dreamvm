@@ -321,9 +321,10 @@ contains its audited tagged-pointer kernel.
 - `test-observability` exposes caller-thread counters for physical storage,
   ownership, graph-copy, and detach work. Normal builds contain neither the
   counter storage nor the recording statements.
-- `term-address-tournament` exposes a maintainer-only shadow kernel for the
-  RA-1 execution-word address tournament. It does not change `Term`, ordinary
-  allocation, collection, or projection. The
+- `term-address-tournament` exposes maintainer-only shadow kernels for the
+  RA-1 execution-word address tournaments and the RA-2 fragment tournament.
+  It does not change `Term`, ordinary allocation, mailboxes, collection, or
+  projection. The
   [maintained packet](../perf/experiments/term-address-tournament.md) compares
   one identical process, literal, and attached-fragment graph through tagged
   pointers, owner-relative offsets, and a process-pointer hybrid, including
@@ -331,8 +332,14 @@ contains its audited tagged-pointer kernel.
   The follow-on
   [collector and public-root packet](../perf/experiments/term-collector-root-tournament.md)
   forces one generational moving or nonmoving collection over multiple roots,
-  two literal generations, fragment slack, and safe structural borrowing. Both
-  packets remain shadow-only and make no production representation selection.
+  two literal generations, fragment slack, and safe structural borrowing. The
+  [fragment ownership packet](../perf/experiments/term-fragment-tournament.md)
+  compares exact, chunked, and seal-time-swizzled construction with inline,
+  attached, shared, adopted, directly constructed, cross-VM-copied, and
+  collector-integrated delivery. It proves VM-bound owner transitions,
+  exactly-once binary/resource/literal manifest release, and bounded escaped
+  subterm retention. All packets remain shadow-only and make no production
+  representation selection.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -396,7 +403,10 @@ manifest, or attached, integrated, and retired ownership states. An
 storage can own the same graph as a raw `Term`. The observer therefore does not
 publish invented transition or exactly-once manifest-release counters. The
 [detached graph observation note](../perf/experiments/detached-graph-observation.md)
-records this boundary and the RA-2 instrumentation prerequisite.
+records this boundary and the RA-2 instrumentation prerequisite. The
+[shadow RA-2 packet](../perf/experiments/term-fragment-tournament.md) now proves
+candidate fragment counters and lifecycles in a separate safe kernel; those
+counters remain absent from production until a real owner exists.
 
 Taking a snapshot resets only the calling thread. Stopped snapshots merge with
 saturating field-wise addition and retain no term value, address, scheduler,

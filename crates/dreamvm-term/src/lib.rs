@@ -58,8 +58,9 @@
 //!   counters for maintainer measurement packets. Normal builds contain no
 //!   observer storage or recording statements.
 //! - `term-address-tournament` exposes private maintainer shadow kernels for
-//!   address-mode and collector/root-authority experiments. It does not change
-//!   the production `Term` or collector.
+//!   address-mode, collector/root-authority, and fragment-ownership
+//!   experiments. It does not change the production `Term`, mailbox, or
+//!   collector.
 //!
 //! # BEAM term ordering
 //!
@@ -96,6 +97,9 @@ mod cached_atom;
 #[cfg(feature = "term-address-tournament")]
 #[doc(hidden)]
 pub mod collector_tournament;
+#[cfg(feature = "term-address-tournament")]
+#[doc(hidden)]
+pub mod fragment_tournament;
 // Default slab-backed cons allocator. `safe-cons-box` selects the per-cell
 // `Box` implementation instead.
 #[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]

@@ -11,8 +11,9 @@ default = []
 # Caller-thread counters for term storage, ownership, and graph-copy work.
 # Normal builds contain neither the counter storage nor recording calls.
 test-observability = []
-# Private RA-1 shadow kernels for comparing execution-word address modes and
-# collector/root authority. These never change production `Term` or GC.
+# Private RA-1 and RA-2 shadow kernels for comparing execution-word address,
+# collector/root authority, and message-fragment ownership. These never change
+# production `Term`, mailboxes, or GC.
 term-address-tournament = []
 # Use one safe `Box` allocation per cons cell instead of the default
 # thread-local slab pool. This changes allocation only; term semantics and the
@@ -106,6 +107,10 @@ required-features = ["term-address-tournament"]
 
 [[example]]
 name = "term_collector_packet"
+required-features = ["term-address-tournament"]
+
+[[example]]
+name = "term_fragment_packet"
 required-features = ["term-address-tournament"]
 
 # The crate keeps `unsafe` denied except in its audited representation and

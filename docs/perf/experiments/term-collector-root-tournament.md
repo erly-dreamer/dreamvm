@@ -337,14 +337,17 @@ No candidate wins every axis:
   cold or diagnostic backend. This packet does not overturn its prior hot
   access deficit.
 
-The next collector packet must close the evidence this bounded graph leaves
-open:
+The follow-on
+[fragment ownership and retained-slack packet](term-fragment-tournament.md)
+now closes the bounded manifest-release and escaped-subterm case. The next
+collector packet must close the remaining evidence this graph leaves open:
 
 - repeat minor collections through a real age and promotion threshold;
 - vary old-to-young mutation rate and remembered-set density;
 - allocate after sweep and prove hole reuse rather than only hole discovery;
 - vary live density and hole distribution across several pages;
-- measure escaped fragment subterms, release manifests, and compaction policy;
+- carry the fragment packet's adoption and exact-integration policy into a
+  production-shaped collector once fragment ownership exists;
 - give call fragments nested references and more than one escaped root;
 - compile-fail public borrow scopes that attempt to suspend, escape, mutate,
   or collect through the wrong authority;

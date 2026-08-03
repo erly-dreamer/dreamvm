@@ -153,6 +153,19 @@ Direct fragment construction is allowed only for a consuming builder or fresh
 unpublished data with proven non-aliasing and no sender observation. An ordinary
 BEAM send whose sender retains the value copies its graph once into a fragment.
 
+The safe shadow
+[fragment ownership tournament](../perf/experiments/term-fragment-tournament.md)
+now exercises this lifecycle without changing production storage. It retains
+exact flat construction for known-size graphs, chunked relative construction
+for self-contained segment adoption, and seal-time swizzling only as an
+unknown-size compacting control. Its slack-heavy escape distinguishes whole
+owner retention, a 16-word adopted segment with nine live words, and exact
+nine-word collector integration. VM-bound tickets reject cross-VM attachment;
+an explicit boundary copy creates destination ownership while preserving
+external provenance. Every live and dead binary, resource, and literal
+manifest entry has one final release owner. Production remains blocked on a
+real fragment header, mailbox attachment, collector policy, and lease APIs.
+
 ## PID directory and arrival lifecycle
 
 A PID names one generational VM-local directory entry. Directory lookup
