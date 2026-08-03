@@ -123,7 +123,7 @@ pub(crate) fn detach_dist_spawn_links(
             outcome: match entry.outcome {
                 dreamvm_process::DistSpawnLinkOutcome::Bind => DetachedDistSpawnLinkOutcome::Bind,
                 dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
-                    DetachedDistSpawnLinkOutcome::Exit(dreamvm_term::OffHeapTerm::detach(&reason))
+                    DetachedDistSpawnLinkOutcome::Exit(reason)
                 }
             },
         })
@@ -1389,9 +1389,7 @@ async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Sc
                         DetachedDistSpawnLinkOutcome::Bind
                     }
                     dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
-                        DetachedDistSpawnLinkOutcome::Exit(dreamvm_term::OffHeapTerm::detach(
-                            &reason,
-                        ))
+                        DetachedDistSpawnLinkOutcome::Exit(reason)
                     }
                 },
             },

@@ -447,6 +447,12 @@ operation enters the table-global queue. The node driver can therefore claim a
 pending send after the sender collects without retaining a word into the
 sender's movable heap.
 
+A delayed distributed-spawn link outcome follows the same ownership rule. Its
+exit reason is an `OffHeapTerm`, because an abandoned request or a requester
+exit can leave the action queued after the producing process heap collects or
+disappears. The node driver consumes that existing detached owner directly; it
+does not defer the detach until the queue is drained.
+
 Sequential-trace serial state follows OTP's split representation. The
 process-local clock and last-count live in the lazy cold-state cluster and move
 with the process during scheduler migration; `SeqTraceToken` carries only the

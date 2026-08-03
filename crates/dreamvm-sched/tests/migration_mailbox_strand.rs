@@ -1057,7 +1057,8 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
     assert_eq!(links.len(), 1);
     assert!(matches!(
         &links[0].outcome,
-        dreamvm_process::DistSpawnLinkOutcome::Exit(reason) if reason == &shutdown
+        dreamvm_process::DistSpawnLinkOutcome::Exit(reason)
+            if reason.as_term() == &shutdown
     ));
     let demonitors = &scheds[VICTIM].process_table().pending_dist_demonitors;
     assert_eq!(demonitors.len(), 1);

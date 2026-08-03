@@ -984,7 +984,7 @@ impl PeerConnection {
                                         self.send_spawn_link_exit(
                                             &entry.requester,
                                             &entry.child,
-                                            &reason,
+                                            reason.as_term(),
                                         )
                                         .await?;
                                     }

@@ -1425,7 +1425,11 @@ pub enum DistSpawnLinkOutcome {
     Bind,
     /// Reject the confirmed link with an ordinary link exit carrying this
     /// reason (`abandoned`, or the requester's actual process-exit reason).
-    Exit(Term),
+    ///
+    /// The daemon can claim this record after the requester's process heap has
+    /// collected or disappeared. The reason therefore owns an independent
+    /// graph rather than borrowing the heap that produced it.
+    Exit(dreamvm_term::OffHeapTerm),
 }
 
 /// Connection work produced by an initiator-side distributed-spawn reply.
@@ -1472,7 +1476,8 @@ pub struct DistSpawnReplyOutcome {
 }
 
 impl PendingDistSpawnLink {
-    /// This transport intent contains identities only and has no term roots.
+    /// This transport intent contains identities and a detached exit reason,
+    /// so it has no process-GC roots.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
             peer_node: _peer_node,
@@ -1481,10 +1486,10 @@ impl PendingDistSpawnLink {
             outcome,
         } = self;
         match outcome {
-            DistSpawnLinkOutcome::Bind => None,
-            DistSpawnLinkOutcome::Exit(reason) => Some(reason),
+            DistSpawnLinkOutcome::Bind => {}
+            DistSpawnLinkOutcome::Exit(_reason) => {}
         }
-        .into_iter()
+        std::iter::empty()
     }
 }
 
@@ -3714,12 +3719,13 @@ impl ProcessTable {
                 && cleanup.link
             {
                 let reason = if cleanup.abandoned {
-                    Term::atom(ErlAtom::from_utf8(b"abandoned").expect("abandoned is a valid atom"))
+                    dreamvm_term::OffHeapTerm::detach(&Term::atom(
+                        ErlAtom::from_utf8(b"abandoned").expect("abandoned is a valid atom"),
+                    ))
                 } else {
                     cleanup
                         .exit_reason
                         .expect("requester-exit cleanup carries its exit reason")
-                        .into_term()
                 };
                 outcome
                     .actions
@@ -10950,6 +10956,34 @@ mod tests {
             .expect("trace token retained")
             .label
             .debug_assert_off_heap("pending distribution send trace label");
+    }
+
+    /// A late distributed-spawn reply can retain the requester's exit reason
+    /// after that requester and its process heap are gone. The queued link
+    /// action therefore owns a detached graph rather than a GC root borrowed
+    /// from the dead requester.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn pending_dist_spawn_link_exit_reason_outlives_its_source_heap() {
+        let reason = {
+            let mut source_heap = dreamvm_gc::ProcessHeap::new();
+            let installed = unsafe { source_heap.install_arena() };
+            let source = Term::cons(Term::int(17), Term::nil());
+            assert!(source.first_arena_resident().is_some());
+
+            let reason = dreamvm_term::OffHeapTerm::detach(&source);
+            drop(installed);
+            drop(source_heap);
+            reason
+        };
+
+        reason.debug_assert_off_heap("pending distributed-spawn link exit reason");
+        assert_eq!(
+            reason.as_term(),
+            &Term::cons(Term::int(17), Term::nil()),
+            "detaching preserves the exact BEAM reason after source teardown"
+        );
     }
 
     /// A contained panic that unwound while holding the node-global name or
@@ -18304,6 +18338,7 @@ mod tests {
         let exit_reason = Term::int(1002);
         let linkexit_reason = Term::int(1003);
         let spawn_args = Term::int(1004);
+        let spawn_link_reason = Term::cons(Term::int(1005), Term::nil());
         let domain = t.identity_domain().clone();
         let local = |id| domain.mint_pid(id, 0).expect("valid local pid");
         let remote = |id| Pid::external(ErlPid::new(Atom::known("n@h"), id, 0, 1));
@@ -18338,12 +18373,23 @@ mod tests {
                 .expect("valid local spawn-request ref"),
             options: off(opts_atoms(&["monitor"])),
         });
+        t.pending_dist_spawn_links.push(PendingDistSpawnLink {
+            peer_node: NodeName::parse("n@h").unwrap(),
+            requester: local(8),
+            child: remote(9),
+            outcome: DistSpawnLinkOutcome::Exit(off(spawn_link_reason.clone())),
+        });
 
         assert!(t.pending_dist_term_roots_mut().next().is_none());
         assert_eq!(t.pending_dist_sends[0].msg, msg);
         assert_eq!(t.pending_dist_exits[0].reason, exit_reason);
         assert_eq!(t.pending_dist_link_exits[0].reason, linkexit_reason);
         assert_eq!(t.pending_dist_spawn_requests[0].args, spawn_args);
+        assert!(matches!(
+            &t.pending_dist_spawn_links[0].outcome,
+            DistSpawnLinkOutcome::Exit(reason)
+                if reason.as_term() == &spawn_link_reason
+        ));
 
         let p = t.spawn(SpawnOpts::default());
         let (proc, roots) = t.get_mut_with_pending_dist_roots(&p);

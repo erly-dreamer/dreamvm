@@ -1204,7 +1204,9 @@ mod tests {
                 peer_node: peer.clone(),
                 requester,
                 child,
-                outcome: DistSpawnLinkOutcome::Exit(Term::atom(Atom::known("abandoned"))),
+                outcome: DistSpawnLinkOutcome::Exit(OffHeapTerm::detach(&Term::atom(Atom::known(
+                    "abandoned",
+                )))),
             });
         scheduler.apply_dist_events(vec![DistEvent::MonitorP {
             peer_node: peer,
