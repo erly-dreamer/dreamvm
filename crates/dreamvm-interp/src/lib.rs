@@ -17763,7 +17763,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP's `badarg`.
             return None;
         };
-        let module_name = name_idx.atom().clone();
+        let module = name_idx.clone();
+        let module_name = module.atom().clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
         let Some(server_arc) = ctx.code_server.clone() else {
             return None; // no code server wired -> legacy path
@@ -17824,7 +17825,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let poll_cells: Vec<IntrospectReply> = replies.iter().map(|(_, r)| r.clone()).collect();
         if let Some(proc) = ctx.table.get_mut(&self_erl) {
             proc.rare_mut().pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
-                module: module_term,
+                module,
                 is_hard,
                 return_shape,
                 had_old: true,
@@ -17907,21 +17908,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // resume `x_regs[0]` holds the trap future's placeholder result (`ok`),
         // not the original `soft_purge(Mod)` argument. `scan.module` was captured
         // at fan-out time.
-        let module_name = match scan.module.view() {
-            ReprView::Atom(a) => Some(a.atom().clone()),
-            _ => None,
-        };
-        let name = match &module_name {
-            Some(name) => name.clone(),
-            None => {
-                // No resolvable name: nothing to remove; safe answer.
-                return Ok(if scan.is_hard {
-                    Self::hard_purge_result(scan.return_shape, scan.had_old, false)
-                } else {
-                    atom("true")
-                });
-            }
-        };
+        let name = scan.module.atom().clone();
 
         // A hard purge re-enters this finisher after each bounded kill batch.
         // CPC verdicts were consumed only on the first entry; subsequent entries
@@ -17930,12 +17917,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return self.advance_hard_purge_completion(scan, server_arc, name);
         }
 
-        let old_arc = match (&server_arc, &module_name) {
-            (Some(server), Some(name)) => {
+        let old_arc = match &server_arc {
+            Some(server) => {
                 let guard = server.lock().expect("code server lock poisoned");
-                guard.entry(name).and_then(|e| e.old.clone())
+                guard.entry(&name).and_then(|e| e.old.clone())
             }
-            _ => None,
+            None => None,
         };
 
         // Does the CALLING process itself hold a live old frame? (OTP includes

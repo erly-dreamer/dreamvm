@@ -567,9 +567,13 @@ pub struct PendingSystemCodeCheck {
 /// independent purger process.
 #[derive(Debug)]
 pub struct PendingPurgeScan {
-    /// The module being purged (name atom). Re-read on resume to drive the
-    /// code-server mutation / kills.
-    pub module: dreamvm_term::Term,
+    /// The module being purged. Re-read on resume to drive the code-server
+    /// mutation and kills.
+    ///
+    /// This is canonical atom identity rather than an atom-shaped `Term`.
+    /// Purge state cannot retain a process-heap pointer in this slot, so the
+    /// scheduler's GC inventory can omit it by type.
+    pub module: AtomIndex,
     /// `true` for a hard `purge` (kills processes with live old frames); `false`
     /// for a `soft_purge` (refuses if any live old frame exists).
     pub is_hard: bool,
