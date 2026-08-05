@@ -556,6 +556,15 @@ impl<'input> Decoder<'input, '_, '_, '_> {
             tag::LARGE_TUPLE_EXT => {
                 let arity = usize::try_from(self.read_u32().map_err(EtfError::Decode)?)
                     .map_err(|_| EtfError::Decode(DecodeError::Truncated))?;
+                // OTP `ERTS_MAX_TUPLE_SIZE` = (1 << 24) - 1. Since OTP
+                // 29.0.5 (`c5210b42a9`) oversized arities are rejected.
+                const MAX_TUPLE_ARITY: u32 = (1 << 24) - 1;
+                if arity as u32 > MAX_TUPLE_ARITY {
+                    return Err(EtfError::Decode(DecodeError::TupleArityTooLarge {
+                        declared: arity as u32,
+                        cap: MAX_TUPLE_ARITY,
+                    }));
+                }
                 if arity == 0 {
                     Term::tuple(Vec::new())
                 } else {
@@ -1123,22 +1132,16 @@ impl<'input> Decoder<'input, '_, '_, '_> {
     fn decode_bit_binary(&mut self) -> Result<Term, DecodeError> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
         let bits = self.read_u8()?;
-        // OTP rule: bits in 1..=8 for non-empty payloads; 0 only when len == 0.
-        let valid = if len == 0 {
-            bits == 0
-        } else {
-            (1..=8).contains(&bits)
-        };
-        if !valid {
+        // Since OTP 29.0.5 (`dc1bf9344c`) a zero-byte `BIT_BINARY_EXT` is
+        // rejected; the empty bitstring is always encoded as `BINARY_EXT`
+        // (tag 109). Trailing-bits must be 1..=8 (8 accepted for backwards
+        // compat).
+        if len == 0 || !(1..=8).contains(&bits) {
             return Err(DecodeError::InvalidBitCount(bits));
         }
         let bytes = self.read_bytes(len)?;
-        // etf_to_dream: bit_len = (len-1)*8 + bits, or 0 for the empty buffer.
-        let bit_len = if len == 0 {
-            0
-        } else {
-            (len as u64 - 1) * 8 + u64::from(bits)
-        };
+        // etf_to_dream: bit_len = (len-1)*8 + bits.
+        let bit_len = (len as u64 - 1) * 8 + u64::from(bits);
         Ok(Term::bitstring(Arc::from(bytes), 0, bit_len))
     }
 
