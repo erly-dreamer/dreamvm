@@ -634,17 +634,18 @@ flake means the isolation is incomplete.
   the `ReprView::Atom` arm from `path_bytes`. Guard with both directions --
   `prim_file:read_file(foo)` must become `{error, badarg}` and
   `file:read_file(foo)` must keep reading the file named `"foo"`.
-- Make an unrecognised `oracle_tag` fail the oracle tests instead of skipping.
-  The per-crate oracle runners dispatch each committed row by tag and fall
-  through to `continue` when no arm matches, so a row whose tag is misspelled
-  or whose arm was renamed never runs while the file still reads as covered.
-  Confirmed in the `dreamvm-bif-maps`, `dreamvm-code-server`, and
-  `dreamvm-persistent-term` runners; sweep the rest. The row is still
-  regenerated from OTP, so the generator's drift check stays green -- what
-  silently disappears is the assertion against DREAM, which is the half ADR
-  0008 exists for. Fix: assert the dispatched count equals the committed row
-  count minus each runner's documented skip carve-out, and fail on an unknown
-  tag rather than ignoring it.
+- Assert each oracle runner dispatches every committed row, so a misspelled
+  or renamed `oracle_tag` cannot hide. The fail-fast half is already in place:
+  every tag-dispatch runner (`dreamvm-bif-maps`, `dreamvm-code-server`,
+  `dreamvm-persistent-term`, `dreamvm-process`, `dreamvm-port`,
+  `dreamvm-bif-erlang/tests/{counters_,}oracle.rs`, and the application probe's
+  exact tag-set match) now panics on an unrecognized tag/name or dispatches by
+  `function`/`arity`, which cannot silently skip. The remaining slice is the
+  dispatched-count assertion: a handful of runners (e.g. `dreamvm-code-server`,
+  `dreamvm-bif-erlang`) track a `dispatched` counter but only log it, and the
+  rest do not track one. Asserting `dispatched == entries.len() - documented
+  skips` per runner closes the last hole, an entry that ships with no
+  `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
 ## v0.9 and pre-1.0 work
 
