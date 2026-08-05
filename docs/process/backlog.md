@@ -363,9 +363,8 @@ first, and then rebuild DREAM against the result.
   `erly-persistent-term-tokio`, `erly-global-tokio`, `erly-anchor-tokio`,
   `erly-net-kernel-tokio`, `erly-crashdump`, and
   `erly-code-host-core`. The code-host and crashdump tail may move to v0.9.
-- Fix erly's `erly-io-lib` intra-doc links before its next documentation
-  preflight. Treat `erly-etf` as the leading 1.0 candidate and clean DREAM's
-  thin wrappers first. Finish the `erly-sys` ADR 0008 oracle. Consume
+- Treat `erly-etf` as the leading 1.0 candidate and clean DREAM's thin
+  wrappers first. Finish the `erly-sys` ADR 0008 oracle. Consume
   `erly-code-blocking` and `erly-port-info-blocking` codecs when erly ships
   them rather than duplicating them.
 - Do not use `erly-*-blocking` in DREAM's Tokio runtime. Keep BEAM
@@ -585,9 +584,6 @@ flake means the isolation is incomplete.
 - Store `trace:system/3` monitor settings per trace session. The session-taking
   monitor BIFs now validate live handles, but their settings still share the
   VM's legacy monitor store.
-- Keep `just gate`'s SDK-consumer and lint steps from mutating example
-  `Cargo.lock` files in the worktree; agents currently have to restore the
-  churn by hand to keep commits clean.
 - Continue moving CLI tests to `tests/support` when touching them; do not run a
   risky bulk rewrite. Replace its raw `PathBuf` temp-directory helper with a
   self-cleaning guard and migrate callers.
@@ -1036,14 +1032,6 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   somewhere a checkout cannot reach (a `CARGO_TARGET_DIR` the slot's
   environment exports, or an untracked config path cargo also reads)
   rather than as an unchanged-marked edit to a tracked file.
-
-- **`# Errors` and `# Panics` are a workspace sweep, not scattered
-  gaps.** `clippy::missing_errors_doc` and `missing_panics_doc` are not
-  in `[workspace.lints.clippy]`. Enabling them reports roughly 460
-  missing `# Errors` and 290 missing `# Panics` workspace-wide (74 of
-  the former in the distribution-and-node crates alone). Same shape as
-  the double-hyphen rule: do it as one scheduled sweep with the lints
-  turned on at the end so it cannot regress, not opportunistically.
 
 - **`binary_to_term`'s decoder pays a malloc/free per small tuple.**
   `decode.rs`'s tuple build frame accumulates children into a `Vec`
