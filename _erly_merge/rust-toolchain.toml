@@ -1,10 +1,16 @@
 # Pinned Rust toolchain for erly.
 #
 # The workspace MSRV (in root Cargo.toml's [workspace.package],
-# currently 1.88 per ADR 0033) is the lower bound; this file pins the
-# exact toolchain version the project was developed + tested against,
-# so a fresh checkout uses the same rustc + clippy as the developer
-# who shipped the most recent commit.
+# currently 1.88 per ADR 0033) is the lower bound for *consumers* of the
+# published crates; erly's own code does not use features beyond it.
+# This file pins the exact toolchain used to develop and test the
+# workspace, which sits above the MSRV because of dev-only dependencies:
+#
+#   - erly-gleam-cache's differential oracle (the `gleam-core` git
+#     dev-dependency, currently v1.18.1) uses `if let` match guards,
+#     which were stabilized in Rust 1.95.0 (they are experimental on
+#     1.94.x). Compiling the differential test therefore requires
+#     rustc >= 1.95.0, so the dev toolchain floor is 1.95.0.
 #
 # This pin MUST match the `rust` entry in `mise.toml` (mise's env
 # export sets RUSTUP_TOOLCHAIN, which overrides this file -- so if the
@@ -18,6 +24,6 @@
 # fallout it surfaces -- and moves together with `mise.toml`.
 
 [toolchain]
-channel = "1.94.0"
+channel = "1.95.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

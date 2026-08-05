@@ -836,16 +836,14 @@ impl<M> PgHost<M> {
             SubstrateEvent::Cast { msg } => {
                 self.handle_peer_message(substrate, &msg)?;
             }
-            SubstrateEvent::MonitorDown { ref_, .. } => {
-                if !self.on_subscription_monitor_down(substrate, &ref_) {
+            SubstrateEvent::MonitorDown { ref_, .. }
+                if !self.on_subscription_monitor_down(substrate, &ref_) => {
                     self.on_member_monitor_down(substrate, ref_)?;
                 }
-            }
-            SubstrateEvent::NodeUp(node) => {
-                if self.enabled && node.as_str() != self.self_pid.node().as_str() {
+            SubstrateEvent::NodeUp(node)
+                if self.enabled && node.as_str() != self.self_pid.node().as_str() => {
                     self.send_discover_to_node(substrate, &node)?;
                 }
-            }
             SubstrateEvent::NodeDown { node, .. } => {
                 self.handle_peer_disconnected(substrate, &node)?;
             }

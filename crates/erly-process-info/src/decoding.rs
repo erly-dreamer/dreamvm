@@ -279,15 +279,14 @@ pub(crate) fn apply_proplist_entry(
         "registered_name" => {
             info.registered_name = decode_registered_name(&value, call)?;
         }
-        "current_function" => {
+        "current_function"
             // OTP returns `undefined` when `rp->current == NULL`
             // (`erl_bif_info.c:2348-2383`). The field is `Option<Mfa>`;
             // `undefined` maps to `None`. `erlang.erl:8395-8396`:
             // `{current_function, {Module, Function, Arity} | undefined}`.
-            if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") {
+            if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") => {
                 info.current_function = Some(decode_mfa(&value, &Item::CurrentFunction, call)?);
             }
-        }
         "initial_call" => {
             info.initial_call = Some(decode_mfa(&value, &Item::InitialCall, call)?);
         }
@@ -387,18 +386,17 @@ pub(crate) fn apply_proplist_entry(
         "max_heap_size" => {
             info.max_heap_size = Some(decode_max_heap_size(&value, call)?);
         }
-        "current_location" => {
+        "current_location"
             // `ERTS_PI_IX_CURRENT_LOCATION` calls the same C function as
             // `current_function` with `full_info=1` (`erl_bif_info.c:1640-1643`).
             // The `undefined` sentinel applies identically.
-            if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") {
+            if !matches!(&value, Term::Atom(a) if a.as_str() == "undefined") => {
                 info.current_location = Some(decode_mfa_with_location(
                     &value,
                     &Item::CurrentLocation,
                     call,
                 )?);
             }
-        }
         "current_stacktrace" => {
             let frames = expect_list(&value, Item::CurrentStacktrace, call)?;
             let mut v = Vec::with_capacity(frames.len());

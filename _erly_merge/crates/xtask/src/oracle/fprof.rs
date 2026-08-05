@@ -420,11 +420,11 @@ fn parse_mfa_timings(s: &str) -> Result<Vec<(String, u64, i64, i64)>, String> {
         let acc = kvs
             .get("acc")
             .copied()
-            .ok_or_else(|| format!("missing acc in {entry:?}"))? as i64;
+            .ok_or_else(|| format!("missing acc in {entry:?}"))?;
         let own = kvs
             .get("own")
             .copied()
-            .ok_or_else(|| format!("missing own in {entry:?}"))? as i64;
+            .ok_or_else(|| format!("missing own in {entry:?}"))?;
         out.push((mfa_str, cnt, acc, own));
     }
     Ok(out)
