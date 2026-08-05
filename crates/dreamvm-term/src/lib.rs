@@ -72,10 +72,10 @@
 //! `PartialOrd` / `Ord` on `Term` implement BEAM's total ordering:
 //!
 //! ```text
-//! number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
+//! number < atom < ref < fun < port < pid < tuple < record < map < nil < list < binary
 //! ```
 //!
-//! Resources rank with refs. See `term::term_rank` for the full mapping.
+//! Resources rank with refs.
 
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "unsafe-arena"))]
 compile_error!(

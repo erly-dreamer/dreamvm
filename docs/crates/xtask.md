@@ -64,6 +64,12 @@ Layer + integrity gates (wired into `just gate`):
   the committed `[provenance].otp_version` matches the `mise.toml` pin,
   every `[[scenarios]]` block names an existing fixture `.beam`, and no
   `events` block is empty. Mirrors `check-fixture-provenance`.
+- `surface-inventory`: render and verify
+  `docs/rust-interop/16-surface-inventory.md` and fail if a first-party
+  verb or SDK module is untiered or the page drifted. `--write`
+  regenerates the page. Wired into `just gate`.
+- `check-process-exit-callers`: reject scheduler process-removal call
+  sites that bypass owner revocation. Wired into `just gate`.
 
 External example gates (wired into preflight and exposed as `just` recipes):
 
@@ -81,6 +87,8 @@ External example gates (wired into preflight and exposed as `just` recipes):
   between runs while the host `PATH` is empty. The Gleam check runs two
   equivalent source and `priv` revisions with only the assembled executable's
   BEAM tool entries on `PATH`.
+- `check-ported-nif`: compare a Rustler NIF with its DREAM-native port under
+  stock BEAM.
 
 Oracle generation + verification (ADR 0008):
 
@@ -103,9 +111,11 @@ Oracle generation + verification (ADR 0008):
     `gen-gc-oracle`, `gen-maps-oracle`, `gen-persistent-term-oracle`,
     `gen-code-server-oracle`, `gen-ets-oracle`, `gen-pg-oracle`,
     `gen-application-oracle`, `gen-logger-oracle`,
-    `gen-distribution-oracle`, `gen-zlib-oracle`, `gen-jiffy-oracle`
-    (conditionally live; builds jiffy from source, skips gracefully when
-    the build env is absent; reads its input set from the committed TOML).
+    `gen-distribution-oracle`, `gen-zlib-oracle`, `gen-zstd-oracle`
+    (the `zstd:*` NIF oracle: frames, parameters, dict ids), and
+    `gen-jiffy-oracle` (conditionally live; builds jiffy from source, skips
+    gracefully when the build env is absent; reads its input set from the
+    committed TOML).
   - `gen-messaging-oracle` captures the actual OTP mailbox messages used by
     the `dreamvm-messaging` differential as one ETF transcript. Its `--verify`
     mode compares a stable protocol projection because runtime pids, refs,

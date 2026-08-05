@@ -382,7 +382,7 @@ pub enum DistEvent {
         /// scheduler drain can populate that key. `None` maps to OTP's
         /// `am_undefined` (the emulator uses `~0` mapped to `undefined` when no
         /// connection id is available), which keeps the test producers and
-        /// host-runtime synthetic events honest.
+        /// host-runtime synthetic events consistent.
         connection_id: Option<u64>,
         /// Whether the peer connected as a HIDDEN node (did not negotiate
         /// `DFLAG_PUBLISHED`). Drives the `monitor_nodes` per-subscription

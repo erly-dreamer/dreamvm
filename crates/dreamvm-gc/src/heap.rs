@@ -64,7 +64,7 @@ pub const BIN_VH_MIN_SIZE: usize = 46422;
 /// check). This gives 137 entries on 64-bit OTP 29.
 const HEAP_SIZE_MAX_WORDS: usize = (1u64 << 53) as usize / 8;
 
-/// Number of entries in [`HEAP_SIZES`] on a 64-bit target.
+/// Number of entries in `HEAP_SIZES` on a 64-bit target.
 ///
 /// OTP computes `num_heap_sizes` at startup by filling `heap_sizes[]` until
 /// the next 20%-growth entry would exceed `max_heap_size`
@@ -81,7 +81,7 @@ const NUM_HEAP_SIZES: usize = 137;
 /// - `s[0] = 12`, `s[1] = 38` (seeds).
 /// - indices 2..=22: Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`).
 /// - indices 23..: 20% growth, stopping when the next entry would exceed
-///   [`HEAP_SIZE_MAX_WORDS`] (identical to OTP's break condition).
+///   `HEAP_SIZE_MAX_WORDS` (identical to OTP's break condition).
 ///
 /// The interpreter's `process_info(heap_size)` / `total_heap_size` results
 /// are read straight off these sizes, so the sequence must match C BEAM
@@ -1200,7 +1200,7 @@ fn next_heap_size(size: usize, offset: usize) -> usize {
 ///
 /// When one slot allocates a live set larger than the current limit by more
 /// than one table step (e.g. `lists:seq(1, 100000)` building 100k cells before
-/// the slot yields), a single [`grow`] step undershoots: the limit would have
+/// the slot yields), a single `grow` step undershoots: the limit would have
 /// to be grown once per table entry to clear the live set. OTP instead sizes
 /// the post-GC heap directly to `next_heap_size(MAX(size_before, need), 0)`
 /// (the minor and `adjust_after_fullsweep` fullsweep sizing), snapping to the

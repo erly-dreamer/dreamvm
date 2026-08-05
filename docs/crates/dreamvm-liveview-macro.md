@@ -8,7 +8,7 @@ Proc-macros for `dreamvm-liveview` (see that crate's scope doc and
 ## Scope
 
 - `heex!(AssignsType, "template")`: compiles an inline HEEx-subset template
-  into a `&'static Template<AssignsType>` at Rust build time — the
+  into a `&'static Template<AssignsType>` at Rust build time, the
   `Phoenix.LiveView.Engine` split (N+1 statics, N dynamic slots), a
   FNV-1a-64 fingerprint over the length-framed statics, the single-root
   bit, and per-slot assign dependency sets. `{@field}` rewrites to

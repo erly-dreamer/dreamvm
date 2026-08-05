@@ -5,7 +5,7 @@
 //! This is an internal contract crate: it names the vocabulary those components
 //! exchange and does not compile, link, or invoke any code itself.
 //!
-//! ## Quick start
+//! # Quick start
 //!
 //! The target and ABI vocabulary is usable now without a codegen backend.
 //! Classifying a target and negotiating a layout need no runtime:
@@ -32,7 +32,7 @@
 //! assert!(provided.check(requirement).is_ok());
 //! ```
 //!
-//! ## Background
+//! # Background
 //!
 //! When DREAM compiles a BEAM function to native code, the result re-enters the
 //! runtime through a fixed two-argument entry and a table of typed helpers
@@ -43,7 +43,7 @@
 //! version and layout of each at the boundary. This crate owns that contract;
 //! the lowering, object emission, and execution live in the consumer crates.
 //!
-//! ## Main entry points
+//! # Main entry points
 //!
 //! - [`AbiHeader`] and [`AbiRequirement`] negotiate a concrete native layout
 //!   against a consumer's minimum version, kind, and size.
@@ -75,7 +75,7 @@
 //! - [`StaticArtifactRegistration`] is an inert description of statically linked
 //!   text; it installs no registry and calls no entry.
 //!
-//! ## Related crates
+//! # Related crates
 //!
 //! - [`dreamvm_loader`] owns the raw BEAM source identity
 //!   ([`dreamvm_loader::BeamSourceIdentity`] and [`dreamvm_loader::RawBeamSha256`])
@@ -85,7 +85,7 @@
 //! - `dreamvm-interp` is the interpreter peer that shares the deoptimization
 //!   and continuation protocol versions recorded in [`ArtifactSchemaVersions`].
 //!
-//! ## Runtime stance
+//! # Runtime stance
 //!
 //! Synchronous, with filesystem I/O confined to the explicitly constructed
 //! [`NativeDiagnosticDirectory`]. Normal builds perform no async work, global

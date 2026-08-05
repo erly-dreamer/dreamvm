@@ -328,7 +328,7 @@ mod on {
     /// Unlike [`record_deactivate`] / [`record_down`] (which append to an in-flight
     /// ref's timeline ONLY, and so are invisible once a consume prunes the entry),
     /// this writes a standalone `# <tag> <ref> ...` line straight to the sink,
-    /// tagged with the canonical [`fmt_ref`] so the orphaned ref can be
+    /// tagged with the canonical `fmt_ref` so the orphaned ref can be
     /// cross-referenced across the WHOLE run -- including events that happen AFTER
     /// the timeline entry was consumed/pruned. This reveals whether the owner's
     /// gen:call demonitored

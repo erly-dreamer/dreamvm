@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-/// The dynamics list one render produces — `Rendered.dynamic.(track?)`'s
+/// The dynamics list one render produces: `Rendered.dynamic.(track?)`'s
 /// return value. `None` encodes as BEAM `nil` (unchanged slot).
 pub type Dynamics = Vec<Option<String>>;
 

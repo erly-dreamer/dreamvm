@@ -182,8 +182,11 @@ Synchronous `#[bif]`s with `wants_env = true`
   returns `nil` for a slot whose referenced fields are unchanged when
   `Track` is `true`.
 - `handle_event(ViewKey, Event, Payload, Assigns)` →
-  `{noreply | {reply, Map}, ChangedAssigns}`.
-- `handle_info(ViewKey, Msg, Assigns)` → `{noreply, ChangedAssigns}`.
+  `{nil | ReplyMap, NewAssigns}` (`nil` means no-reply; a reply is always a
+  map).
+- `handle_info(ViewKey, Msg, Assigns)` → `NewAssigns` (the caller's own
+  assigns term is returned unchanged for a message outside the view's `Info`
+  protocol).
 
 Callback bodies run on the channel process's scheduler slot, matching where
 Elixir LiveView callbacks run. Panics contain as `error:rust_panic` and
@@ -241,9 +244,9 @@ The macro mirrors `Phoenix.LiveView.Engine`'s output shape:
 ### Typed assigns and events
 
 ```rust
-#[derive(Assigns)]              // encode/decode <-> assigns map,
-struct CounterAssigns {         // per-field change detection,
-    count: i64,                 // __changed__ field-set decoding
+#[derive(Encode, Decode)]        // encode/decode <-> assigns map,
+struct CounterAssigns {          // per-field change detection,
+    count: i64,                  // __changed__ field-set decoding
 }
 
 #[derive(LiveEvent)]            // "inc" -> Inc; payload fields decoded
@@ -261,11 +264,11 @@ impl LiveView for Counter {
     type Info = Tick;
 
     fn mount(_p: Params, _s: Session, ctx: &mut ViewCtx<'_>)
-        -> MountResult<CounterAssigns> { ... }
+        -> Result<CounterAssigns, ViewError> { ... }
     fn handle_event(ev: CounterEvent, a: &mut CounterAssigns,
-        ctx: &mut ViewCtx<'_>) -> EventResult { ... }
+        ctx: &mut ViewCtx<'_>) -> Result<EventOutcome, ViewError> { ... }
     fn handle_info(t: Tick, a: &mut CounterAssigns,
-        ctx: &mut ViewCtx<'_>) -> InfoResult { ... }
+        ctx: &mut ViewCtx<'_>) -> Result<(), ViewError> { ... }
     fn template() -> &'static Template<CounterAssigns> {
         heex! { CounterAssigns,
             r#"<div>
@@ -297,7 +300,7 @@ Elixir framework" work, LiveView or not.
 | HEEx `~H` sigil (EEx engine at Elixir compile time) | `heex!` proc-macro at Rust compile time | Same artifact (static/dynamic split + fingerprint), same compile-time placement, host language's checker does the assign validation. |
 | Protocol (`Phoenix.HTML.Safe`) | Trait (`ToHtml`), escape-by-default, `Raw` newtype opt-out | Protocol dispatch on term type becomes trait dispatch on Rust type. |
 | Event name string + params map | Enum with derive (`LiveEvent`); variant per event name, fields decoded from params | Pattern-matched callback heads (`handle_event("inc", _, socket)`) become match arms; the decode failure is one typed place instead of a `FunctionClauseError`. |
-| Keyword opts (`{:ok, socket, temporary_assigns: [...]}`) | Typed result builder (`MountResult::ok(a).temporary(...)`) | Open keyword lists become closed builders; unknown options are unrepresentable. |
+| Keyword opts (`{:ok, socket, temporary_assigns: [...]}`) | `Result<Assigns, ViewError>` returned from `mount` | The plain `{:ok, socket}` return is `Ok(assigns)`; `temporary_assigns` is not yet surfaced. |
 | Funs in returned terms (`Rendered.dynamic`) | Cannot exist natively; a DREAM-shipped companion `.beam` mints the closure that re-enters Rust | The one place BEAM code is irreplaceable. Generalized as layer 3 of [native-module-export.md](native-module-export.md). |
 | `send(self(), msg)` / `Process.send_after` for server push | `ViewCtx` over `EnvOps` (`send_after` to the channel process) | The callback context object is the capability surface; no global process dictionary equivalents. |
 | Behaviour-callback state threading (socket in/out) | `&mut Assigns` + returned status enum | Mutation-in-place plus an explicit status is clearer in Rust than rebuilding a socket value; the term-level socket never crosses into Rust. |

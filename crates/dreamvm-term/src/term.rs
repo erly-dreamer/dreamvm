@@ -12,7 +12,7 @@
 //! BEAM imposes a total order across all term types:
 //!
 //! ```text
-//! number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
+//! number < atom < ref < fun < port < pid < tuple < record < map < nil < list < binary
 //! ```
 //!
 //! This ordering is implemented on `PartialOrd` / `Ord`. The integer rank of
@@ -5100,10 +5100,11 @@ mod display_tests {
 /// | 4    | port           |
 /// | 5    | pid            |
 /// | 6    | tuple          |
-/// | 7    | map            |
-/// | 8    | nil            |
-/// | 9    | list (cons)    |
-/// | 10   | binary         |
+/// | 7    | native record  |
+/// | 8    | map            |
+/// | 9    | nil            |
+/// | 10   | list (cons)    |
+/// | 11   | binary         |
 fn term_rank(repr: &ReprView<'_>) -> u8 {
     match repr {
         ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_) => 0,
@@ -8036,7 +8037,7 @@ mod tests {
     /// Atom rank sits between numbers (rank 0) and references (rank 2).
     ///
     /// OTP term ordering: number < atom < reference < fun < port < pid <
-    /// tuple < map/nil/list < binary/bitstring.
+    /// tuple < record < map/nil/list < binary/bitstring.
     #[test]
     fn cmp_atom_rank_between_number_and_ref() {
         let atom = Term::atom("ok".parse().expect("valid atom"));

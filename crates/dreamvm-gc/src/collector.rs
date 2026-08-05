@@ -1,7 +1,7 @@
 //! Cheney evacuation and reclamation for the `unsafe-arena` collector.
 //!
 //! [`Region`], [`Slab`](dreamvm_term::arena_kernel::Slab),
-//! [`ConsPtr`](dreamvm_term::arena_kernel::ConsPtr), and
+//! [`ConsPtr`], and bump allocation live in `dreamvm_term::arena_kernel` so
 //! bump allocation live in `dreamvm_term::arena_kernel` so term construction
 //! remains below the GC layer. This module owns collection over those regions.
 //!
@@ -19,7 +19,7 @@
 //! ```
 //!
 //! 1. **Evacuate roots.** For each root slot holding a cons pointer into
-//!    from-space, [`evacuate`] it (copy to to-space, leave a forwarding mark in
+//!    from-space, `evacuate` it (copy to to-space, leave a forwarding mark in
 //!    from-space) and rewrite the slot with the re-tagged to-space word.
 //! 2. **Scan to-space.** While `scan < alloc`: read the cell at `scan`; for its
 //!    `head` and `tail` words, evacuate-and-rewrite the same way; advance
@@ -149,7 +149,7 @@ fn evacuate(from: ConsPtr, to_space: &mut Region) -> ConsPtr {
 /// Per-thread reusable GC scan scratch: the `visited` set and the two work-
 /// stack `Vec`s the Cheney scan needs. Held thread-local and cleared (not
 /// freed) between collections so a GC does not allocate + drop three fresh
-/// containers every cycle. The buffers are moved into the [`Scan`] for the
+/// containers every cycle. The buffers are moved into the `Scan` for the
 /// duration of a collection and returned (cleared) afterwards; re-entrancy is
 /// benign -- an inner GC takes empty defaults and restores its own on return,
 /// and the `RefCell` borrow is released before the collection body runs.
@@ -180,7 +180,7 @@ struct Scan<F> {
     /// terminates (they carry no forwarding mark, having not moved).
     visited: HashSet<usize>,
     /// Boxes discovered but whose interiors have not yet been walked. Drained by
-    /// [`drain_pending_boxes`]; this is the explicit stack that replaces the
+    /// `drain_pending`; this is the explicit stack that replaces the
     /// recursion through nested boxes.
     pending_boxes: Vec<u64>,
     /// Non-from-space cons cells (old-generation, on a minor GC) discovered but
@@ -408,7 +408,7 @@ pub(crate) fn cheney_collect_regions<'a>(
 }
 
 /// Generational Cheney scan with a from-space predicate, into an empty
-/// `to_space` (scan cursor starts at 0). [`cheney_collect_with_start`] seeds
+/// `to_space` (scan cursor starts at 0). `cheney_collect_with_start` seeds
 /// the cursor for a non-empty to-space (a minor GC promoting into old).
 #[cfg(test)]
 fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
@@ -419,7 +419,7 @@ fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
     cheney_collect_with_start(roots, from, to_space, 0)
 }
 
-/// As [`cheney_collect_with`], but the to-space scan cursor starts at
+/// As `cheney_collect_with`, but the to-space scan cursor starts at
 /// `scan_start` -- the pre-existing extent of `to_space`, so a MINOR GC that
 /// promotes survivors into a NON-EMPTY old region does not re-scan the
 /// already-promoted cells (which would re-evacuate their children and corrupt

@@ -108,7 +108,7 @@ impl KernelMask {
     pub const SIGNALS: KernelMask = KernelMask(0b001);
     /// Node topology armed (`Env::monitor_nodes`).
     pub const NODES: KernelMask = KernelMask(0b010);
-    /// pg group membership armed (`Env::pg_monitor`).
+    /// pg group membership armed (`Fiber::pg_monitor`).
     pub const PG: KernelMask = KernelMask(0b100);
 
     /// Whether every bit of `other` is set in `self`.

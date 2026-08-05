@@ -25,7 +25,10 @@ behaviour callbacks through. Design and the verified phoenix_live_view
   incoming BEAM term.
 - The view registry (inventory, `register_live_view!`) and the
   `dreamvm_liveview` BIF module: `template/1`, `mount/3`,
-  `render_dynamics/3`, `handle_event/4`, `handle_info/3`. `template/1` hands
+  `render_dynamics/3`, `handle_event/4`, `handle_info/3`, and
+  `adapter_beam/0` (returns the compiled `DreamVM.LiveView.Adapter` `.beam`
+  so an application can load it at boot without carrying the fixture on
+  disk). `template/1` hands
   back the `heex!` statics as the `&'static [&'static str]` they already are.
   `handle_info/3` decodes the message before the assigns and returns the
   caller's own assigns term unchanged for a message outside the view's `Info`
@@ -68,8 +71,9 @@ day"). Proc-macros live in `dreamvm-liveview-macro` (layer-exempt).
 tracked/untracked dynamics, event decode, and the erased registry path
 driven with the exact assigns-term shapes the adapter passes (including
 `__changed__` as a map, as `nil`, and absent). End-to-end acceptance (a
-mounted view over the LiveView WebSocket against real Phoenix) belongs to
-the Tokenboard-style acceptance tier once the demo example lands.
+mounted view over the LiveView WebSocket against real Phoenix) is exercised
+by `crates/dreamvm-acceptance/tests/tokenboard_rust_liveview.rs` and the
+Tokenboard demo in `examples/tokenboard`.
 `tests/html_allocations.rs` holds plain and escape-heavy text slots to one
 allocation with no reallocations, and verifies that byte-scanned escaping
 preserves UTF-8 runs exactly.

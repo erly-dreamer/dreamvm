@@ -551,7 +551,7 @@ Rust `Eq`, `Hash`, and `Ord` on `Term` use exact BEAM value semantics. The total
 term order is:
 
 ```text
-number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
+number < atom < ref < fun < port < pid < tuple < record < map < nil < list < binary
 ```
 
 Resources occupy the reference rank as a DREAM extension. Exact equality keeps

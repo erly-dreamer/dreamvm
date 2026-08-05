@@ -107,10 +107,11 @@ impl Entry {
 /// The cloneable producer end of a [`DecoupledInbox`]. Every sender (every other
 /// scheduler) holds a clone; pushing never touches the inner consumer deque.
 ///
-/// This is the `Arc<InboxProducer>` handle the ADR's sharded `pid -> producer`
-/// directory would hand out -- stable across migration, reached without `&mut`
-/// on the owning scheduler. Here we model the handle directly; the directory
-/// (a `MigrationOverride` mirror) is out of scope for the risk-retirement.
+/// This is the cloneable handle a sharded `pid -> producer` directory hands out
+/// so a producer survives process migration and can be reached without `&mut`
+/// on the owning scheduler (the directory design is ADR 0022). Here we model the
+/// handle directly; the directory itself (a `MigrationOverride` mirror) is out
+/// of scope for the risk-retirement.
 #[derive(Clone)]
 pub struct Producer {
     outer: Arc<Mutex<Vec<Entry>>>,
@@ -191,7 +192,7 @@ impl DecoupledInbox {
     /// scan, routing direct kills to the high-priority lane and every other
     /// entry to the arrival-ordered deque tail.
     ///
-    /// This is the load-bearing addition. Two properties make it safe:
+    /// This is the core addition. Two properties make it safe:
     ///
     /// 1. It is the ONLY bridge between the shared outer buffer and the private
     ///    inner deque. The lock is held only for the `mem::take`; routing then

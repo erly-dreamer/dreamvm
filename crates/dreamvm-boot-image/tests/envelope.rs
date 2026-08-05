@@ -219,10 +219,10 @@ fn canonical_permutations_match_golden_and_lookup_is_bounded() {
     assert_eq!(
         digest,
         [
-            125, 21, 10, 135, 184, 1, 109, 150, 166, 137, 84, 53, 244, 104, 24, 136, 116, 30, 183,
-            35, 173, 26, 216, 113, 148, 182, 103, 75, 24, 30, 179, 127,
+            73, 213, 59, 235, 57, 171, 59, 167, 181, 236, 50, 255, 78, 207, 175, 37, 209, 92, 137,
+            41, 28, 129, 188, 19, 70, 194, 82, 159, 64, 87, 133, 201,
         ],
-        "schema-v1 canonical bytes changed"
+        "schema-v2 canonical bytes changed"
     );
 
     let otp = source(SourceRole::OtpRuntime, "/otp", 0x11);

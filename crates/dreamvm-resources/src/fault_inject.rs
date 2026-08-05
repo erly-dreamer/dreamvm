@@ -11,7 +11,7 @@
 //! # Zero-cost when off
 //!
 //! Every production call site is `fault_inject::point(Point::X)`. When no test has
-//! armed anything, [`ARMED`] is `false` and `point` is a single relaxed atomic
+//! armed anything, `ARMED` is `false` and `point` is a single relaxed atomic
 //! load and a predictable-not-taken branch, with no measurable cost on the hot
 //! path. Only a test (which calls [`arm`]) ever flips `ARMED`, and only the
 //! arming test thread and its siblings observe delays. Nothing here is reachable
@@ -29,7 +29,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Scheduler seams where a real-thread race can hide. The `usize` discriminant
-/// indexes [`INTENSITY`].
+/// indexes `INTENSITY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Point {
@@ -106,7 +106,7 @@ pub fn disarm_all() {
 }
 
 /// Arm / disarm the negative-control migration-wake swallow (see
-/// [`SWALLOW_MIGRATION_WAKES`]). Test-only.
+/// `SWALLOW_MIGRATION_WAKES`). Test-only.
 pub fn set_swallow_migration_wakes(on: bool) {
     SWALLOW_MIGRATION_WAKES.store(on, Ordering::Relaxed);
 }

@@ -10,6 +10,10 @@
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
 //!   consumers, and
 //!   native SDK lints).
+//! - `check-preflight-prerequisites` -- run only the strict, read-only
+//!   environment check (pinned tools, offline Hex fixtures, nextest, PTY
+//!   support) that `preflight` applies after preparing dependencies. Useful
+//!   after setting up or changing a machine.
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
 //! - `boot-aot-inventory` -- turn one exact successful JSON load transcript,
@@ -19,6 +23,8 @@
 //!   static and live Cranelift producers and persist their strict diagnostics.
 //! - `inspect-native-code` -- render one exact native diagnostic definition
 //!   and disassemble its captured x86_64 GNU/Linux machine bytes.
+//! - `check-supervised-counter` -- assemble and test the Elixir supervision
+//!   example.
 //! - `check-erlang-interop` -- assemble the checked Erlang-and-Rust example,
 //!   run the resulting executable without source files or language tools, and
 //!   compile two development revisions through its embedded runtime.
@@ -55,6 +61,10 @@
 //!   through the pinned OTP, rewrite the deterministic subset of the committed
 //!   process-lifecycle oracle from OTP's actual output, and read the
 //!   non-deterministic subset through verbatim.
+//! - `gen-messaging-oracle` -- capture the OTP mailbox messages the
+//!   `dreamvm-messaging` differential uses as one ETF transcript. `--verify`
+//!   compares a stable protocol projection because runtime pids, refs, node
+//!   names, and connection ids are intentionally opaque.
 //! - `gen-gc-oracle`      -- FULL regenerator for the gc_stress oracle: drive
 //!   each of the 4 entries' `otp_expr` (inlined gc_stress recurrence) through
 //!   the pinned OTP and rewrite the committed gc_stress_oracle.toml. The
@@ -160,6 +170,8 @@
 //!   pinned pipeline and byte-compare them with the committed `.beam` files.
 //!   Read-only and intentionally opt-in because a full run starts hundreds of
 //!   compiler processes.
+//! - `verify-otp-fixtures` -- byte-compare each committed `otp/<mod>.beam`
+//!   against the pinned OTP install's copy (OTP-pin drift check).
 //! - `check-fixture-provenance` -- for every `.beam` in the fixture directories,
 //!   assert a provenance entry exists and the `.erl` source SHA-256 matches the
 //!   recorded hash. Beam-centric complement to `verify-fixtures` (which is
@@ -197,6 +209,11 @@
 //!   `INTERCEPTS` table, and `dreamvm-native`'s re-export tree) and, without
 //!   `--write`, fails if the committed page has drifted or if any first-party
 //!   verb / SDK module ships untiered.
+//! - `bif-gap-sweep`     -- enumerate BIF MFAs called by OTP modules on disk
+//!   that DREAM does not yet implement and are not autoloadable, grouped by
+//!   called module. Developer report (plain stdout), not a gate.
+//! - `check-process-exit-callers` -- reject scheduler process-removal call
+//!   sites that bypass owner revocation. Wired into `just gate`.
 //! - `prune-worktrees`      -- remove stale `.claude/worktrees/agent-*`
 //!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via

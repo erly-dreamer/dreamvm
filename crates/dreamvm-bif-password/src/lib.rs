@@ -93,3 +93,5 @@ impl std::fmt::Display for PasswordError {
         }
     }
 }
+
+impl std::error::Error for PasswordError {}

@@ -91,8 +91,9 @@
 //! - [`register_live_view!`]: registers a view under its `NAME`.
 //! - [`html`]: escape-by-default rendering ([`html::ToHtml`], [`html::Raw`],
 //!   [`html::render_slot`]).
-//! - [`bifs`]: the `dreamvm_liveview` dispatch module, and the adapter
-//!   artifacts [`ADAPTER_EX`], [`ADAPTER_BEAM`], [`ADAPTER_MODULE`].
+//! - [`bifs`]: the `dreamvm_liveview` dispatch module. The adapter artifacts
+//!   [`ADAPTER_EX`], [`ADAPTER_BEAM`], and [`ADAPTER_MODULE`] live at the crate
+//!   root, not in `bifs`.
 //!
 //! ## Related crates
 //!

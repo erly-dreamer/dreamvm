@@ -99,8 +99,10 @@
 //!
 //! - `fault-inject`: test-only race-window hooks, off by default.
 //! - `alias-trace`: targeted alias-reply timeline capture, off by default.
+//! - `test-observability`: stopped-VM migration-override and source-activity
+//!   operation counters, off by default.
 //!
-//! Both compile away from production hot paths when disabled.
+//! All three compile away from production hot paths when disabled.
 
 pub mod alias_trace;
 pub mod async_bif;

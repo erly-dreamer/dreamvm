@@ -129,7 +129,7 @@ are not reported.
 
 ## What coverage gaps mean
 
-Coverage gaps keep the report honest:
+Coverage gaps keep the report accurate:
 
 - `static-inventory-only` means linked declarations are not a runtime test.
 - `manual-resource-registration` means a load callback may register more
