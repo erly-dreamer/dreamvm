@@ -516,6 +516,16 @@ impl<'a, 'b> Decoder<'a, 'b> {
             tag::LARGE_TUPLE_EXT => {
                 let arity =
                     usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+                // OTP `ERTS_MAX_TUPLE_SIZE` = `MAX_ARITYVAL` = (1 << 24) - 1.
+                // Since OTP 29.0.5 (`c5210b42a9`) the decoder rejects oversized
+                // arities. SMALL_TUPLE_EXT's 1-byte arity cannot exceed this.
+                const MAX_TUPLE_ARITY: u32 = (1 << 24) - 1;
+                if arity as u32 > MAX_TUPLE_ARITY {
+                    return Err(DecodeError::TupleArityTooLarge {
+                        declared: arity as u32,
+                        cap: MAX_TUPLE_ARITY,
+                    });
+                }
                 self.decode_tuple(arity)
             }
 
@@ -533,14 +543,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
             tag::BIT_BINARY_EXT => {
                 let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
                 let bits = self.read_u8()?;
-                // OTP rule: bits must be 1..=8 for non-empty payloads; 0 is
-                // valid only when len == 0 (empty bitstring <<>>).
-                let valid = if len == 0 {
-                    bits == 0
-                } else {
-                    (1..=8).contains(&bits)
-                };
-                if !valid {
+                // Since OTP 29.0.5 (`dc1bf9344c`) a zero-byte
+                // `BIT_BINARY_EXT` is rejected; the empty bitstring is
+                // always encoded as `BINARY_EXT` (tag 109). Trailing-bits
+                // must be 1..=8 (8 is accepted for backwards compat).
+                if len == 0 || !(1..=8).contains(&bits) {
                     return Err(DecodeError::InvalidBitCount(bits));
                 }
                 let bytes = self.read_bytes_owned(len)?;

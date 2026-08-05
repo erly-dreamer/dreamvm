@@ -516,8 +516,13 @@ fn roundtrip_empty_list_equals_nil() {
 
 #[test]
 fn roundtrip_empty_bitstring() {
-    // BitBinary with empty bytes and bits_in_last_byte=0 is a valid empty
-    // bitstring (<<>>). Encode -> decode must produce an identical value.
+    // An empty bitstring (`<<>>`) is wire-identical to an empty binary:
+    // OTP encodes both as BINARY_EXT (tag 109) and, since OTP 29.0.5,
+    // rejects a zero-byte BIT_BINARY_EXT on decode. So an in-memory
+    // `BitBinary(empty)` encodes as BINARY_EXT and decodes back as a
+    // plain empty `Binary` -- the two are the same BEAM value.
     let term = Term::BitBinary(BitBinary::new(vec![], 0).unwrap());
-    assert_roundtrip(&term);
+    let encoded = encode_with_prefix(&term);
+    let decoded = decode_with_prefix(&encoded).expect("decode empty bitstring");
+    assert_eq!(decoded, Term::Binary(vec![]));
 }

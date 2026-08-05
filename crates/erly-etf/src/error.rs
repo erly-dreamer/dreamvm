@@ -41,9 +41,12 @@ pub enum DecodeError {
     /// A `NEWER_REFERENCE_EXT` payload declared more than 5 ID words
     /// (the OTP-26 cap under `DFLAG_V4_NC`).
     RefTooManyIds,
-    /// `BIT_BINARY_EXT` carried a trailing-bits count outside the
-    /// valid range. Valid values are 1..=8 for non-empty bitstrings
-    /// and 0 only when the byte count is also 0 (empty bitstring).
+    /// `BIT_BINARY_EXT` carried a zero-length payload or a trailing-bits
+    /// count outside 1..=8. Since OTP 29.0.5 (`dc1bf9344c`,
+    /// `erts/emulator/beam/external.c`) a zero-byte `BIT_BINARY_EXT` is
+    /// rejected; the empty bitstring is always encoded as `BINARY_EXT`
+    /// (tag 109). Trailing-bits must be 1..=8 (8 is accepted for
+    /// backwards compat even though canonical encoding uses `BINARY_EXT`).
     InvalidBitCount(u8),
     /// `decode_with_prefix` decoded a term but bytes remained in
     /// the input. The standalone `term_to_binary/1` form has a
@@ -124,6 +127,18 @@ pub enum DecodeError {
         /// The cap OTP enforces: `BIG_ARITY_MAX * sizeof(ErtsDigit)`.
         cap: usize,
     },
+    /// A `SMALL_TUPLE_EXT` or `LARGE_TUPLE_EXT` declared an arity greater
+    /// than OTP's `ERTS_MAX_TUPLE_SIZE` = `MAX_ARITYVAL` = `(1 << 24) - 1`
+    /// = 16777215. This is the hard limit the BEAM tuple header (24-bit
+    /// arityval) imposes. Since OTP 29.0.5 (`c5210b42a9`) the decoder
+    /// rejects oversized arities instead of corrupting the heap pointer
+    /// through a `Uint`/`Sint` mismatch.
+    TupleArityTooLarge {
+        /// The declared tuple arity from the wire.
+        declared: u32,
+        /// The cap OTP enforces: `(1 << 24) - 1`.
+        cap: u32,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -199,6 +214,12 @@ impl fmt::Display for DecodeError {
                 write!(
                     f,
                     "LARGE_BIG_EXT declared {declared}-byte digit array exceeds OTP cap of {cap} bytes"
+                )
+            }
+            Self::TupleArityTooLarge { declared, cap } => {
+                write!(
+                    f,
+                    "tuple arity {declared} exceeds OTP ERTS_MAX_TUPLE_SIZE cap of {cap}"
                 )
             }
         }

@@ -420,10 +420,20 @@ impl Encoder<'_> {
                 self.push_bytes(bytes);
             }
             Term::BitBinary(bb) => {
-                self.push_u8(TAG_BIT_BINARY_EXT);
-                self.push_u32_be(bb.bytes().len() as u32);
-                self.push_u8(bb.bits_in_last_byte());
-                self.push_bytes(bb.bytes());
+                // An empty bitstring (`<<>>`) is wire-identical to an empty
+                // binary: OTP encodes both as BINARY_EXT (tag 109) and, since
+                // OTP 29.0.5, rejects a zero-byte BIT_BINARY_EXT on decode.
+                // Sub-byte-aligned bitstrings (>= 1 byte) still use
+                // BIT_BINARY_EXT.
+                if bb.bytes().is_empty() {
+                    self.push_u8(TAG_BINARY_EXT);
+                    self.push_u32_be(0);
+                } else {
+                    self.push_u8(TAG_BIT_BINARY_EXT);
+                    self.push_u32_be(bb.bytes().len() as u32);
+                    self.push_u8(bb.bits_in_last_byte());
+                    self.push_bytes(bb.bytes());
+                }
             }
             Term::Pid(pid) => {
                 self.push_u8(TAG_NEW_PID_EXT);

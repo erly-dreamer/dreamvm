@@ -1667,19 +1667,30 @@ fn compressed_declared_size_smaller_than_inflated_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// BIT_BINARY_EXT empty bitstring (bits==0, len==0 is valid)
+// BIT_BINARY_EXT zero-length payload (rejected since OTP 29.0.5)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bit_binary_empty_bitstring() {
-    // OTP allows bits==0 when len==0 (empty bitstring <<>>).
+fn bit_binary_zero_length_rejected() {
+    // Since OTP 29.0.5 (`dc1bf9344c`) a zero-byte BIT_BINARY_EXT is
+    // rejected; the empty bitstring is always encoded as BINARY_EXT
+    // (tag 109). The canonical rejection fixture is
+    // `<<131,77,0,0,0,0,0>>` (tag 77, len=0, bits=0).
     let mut v = vec![77];
     v.extend_from_slice(&0u32.to_be_bytes()); // len = 0
-    v.push(0); // bits_in_last_byte = 0 (valid for empty)
-    let expected = BitBinary::new(vec![], 0).unwrap();
+    v.push(0); // bits_in_last_byte = 0
     assert_eq!(
-        decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::BitBinary(expected)
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidBitCount(0),
+    );
+
+    // A zero-byte payload is rejected regardless of the bits field.
+    let mut v = vec![77];
+    v.extend_from_slice(&0u32.to_be_bytes()); // len = 0
+    v.push(5); // bits_in_last_byte = 5
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidBitCount(5),
     );
 }
 
@@ -1849,13 +1860,35 @@ fn bit_binary_new_rejects_nonzero_bits_for_empty_buffer() {
 #[test]
 fn bit_binary_ext_rejects_nonzero_bits_for_empty_payload() {
     // Decoder: BIT_BINARY_EXT with len=0 and bits=1 must be rejected.
-    // bits=0 with len=0 is the valid empty-bitstring encoding.
+    // Since OTP 29.0.5 any zero-byte BIT_BINARY_EXT is rejected
+    // regardless of the bits field (see `bit_binary_zero_length_rejected`).
     let mut v = vec![77]; // BIT_BINARY_EXT
     v.extend_from_slice(&0u32.to_be_bytes()); // len = 0
     v.push(1); // bits_in_last_byte = 1 (invalid for empty)
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap_err(),
         DecodeError::InvalidBitCount(1),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LARGE_TUPLE_EXT arity cap (rejected since OTP 29.0.5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn large_tuple_ext_arity_over_cap_rejected() {
+    // OTP `ERTS_MAX_TUPLE_SIZE` = (1 << 24) - 1 = 16777215. Since OTP
+    // 29.0.5 (`c5210b42a9`) an arity above this is rejected. Tag 105
+    // (LARGE_TUPLE_EXT) + 4-byte big-endian arity 16777216 (0x01000000).
+    const CAP: u32 = (1 << 24) - 1;
+    let mut v = vec![105]; // LARGE_TUPLE_EXT
+    v.extend_from_slice(&(CAP + 1).to_be_bytes()); // arity one over the cap
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::TupleArityTooLarge {
+            declared: CAP + 1,
+            cap: CAP,
+        },
     );
 }
 
