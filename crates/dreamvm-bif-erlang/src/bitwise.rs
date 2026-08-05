@@ -22,7 +22,7 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 use num_traits::ToPrimitive;
 
-use crate::numeric::as_bigint;
+use crate::numeric::{MAX_BIGNUM_BITS, as_bigint};
 
 /// A defensive cap on left-shift counts. OTP raises `system_limit` once the
 /// resulting bignum would exceed `BIG_ARITY_MAX` words. We approximate by
@@ -68,12 +68,22 @@ pub fn bif_bor(a: Term, b: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `erlang:bxor/2` -- bitwise XOR.
+///
+/// Raises `error:system_limit` when the result exceeds the maximum bignum
+/// (e.g. `max_integer bxor -1` = `-(max_integer+1)`). Fixed in OTP 29.0.5
+/// (`6f14f3bc50`); previously OTP returned the internal `[]` sentinel.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 2)]
 pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
         (ReprView::Int(x), ReprView::Int(y)) => Ok(Term::from(x ^ y)),
         _ => match (as_bigint(&a), as_bigint(&b)) {
-            (Some(ai), Some(bi)) => Ok(Term::bigint_or_int(ai ^ bi)),
+            (Some(ai), Some(bi)) => {
+                let result = ai ^ bi;
+                if result.bits() > MAX_BIGNUM_BITS {
+                    return Err(Exception::system_limit_no_interner());
+                }
+                Ok(Term::bigint_or_int(result))
+            }
             _ => Err(Exception::badarith_no_interner()),
         },
     }
@@ -84,11 +94,21 @@ pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `erlang:bnot/1` -- bitwise complement.
+///
+/// Raises `error:system_limit` when the result exceeds the maximum bignum
+/// (e.g. `bnot max_integer` = `-(max_integer+1)`), matching OTP's long-
+/// standing behaviour (`big_SUITE` `system_limit/1`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 2)]
 pub fn bif_bnot(a: Term) -> Result<Term, Exception> {
     match a.view() {
         ReprView::Int(x) => Ok(Term::from(!x)),
-        ReprView::BigInt(n) => Ok(Term::bigint_or_int(!(*n).clone())),
+        ReprView::BigInt(n) => {
+            let result = !(*n).clone();
+            if result.bits() > MAX_BIGNUM_BITS {
+                return Err(Exception::system_limit_no_interner());
+            }
+            Ok(Term::bigint_or_int(result))
+        }
         _ => Err(Exception::badarith_no_interner()),
     }
 }
@@ -306,5 +326,46 @@ mod tests {
             bif_bsr_inner(bigint(1_i128 << 80), int(0)).unwrap(),
             bigint(1_i128 << 80)
         );
+    }
+
+    // OTP's `erlang:system_info(max_integer)` is `2^MAX_BIGNUM_BITS - 1` on
+    // 64-bit BEAM. `max_integer bxor -1` = `-(max_integer+1)` overflows the
+    // bignum capacity and must raise `system_limit`; `-max_integer bxor -1`
+    // = `max_integer-1` is representable. (Fixed in OTP 29.0.5, `6f14f3bc50`.)
+    fn max_integer() -> NumBigInt {
+        (NumBigInt::from(1i32) << MAX_BIGNUM_BITS) - 1u32
+    }
+
+    #[test]
+    fn bxor_overflowing_max_is_system_limit() {
+        let max = Term::bigint(max_integer());
+        let err = bif_bxor_inner(max, int(-1)).unwrap_err();
+        assert_eq!(reason_atom(&err), Some("system_limit"));
+    }
+
+    #[test]
+    fn bxor_of_negative_max_minus_one_is_representable() {
+        // -Max bxor -1 == Max-1 (representable; must NOT raise).
+        let max = max_integer();
+        let neg_max = Term::bigint(-max.clone());
+        let result = bif_bxor_inner(neg_max, int(-1)).unwrap();
+        assert_eq!(crate::numeric::as_bigint(&result).unwrap(), max - 1u32);
+    }
+
+    #[test]
+    fn bnot_max_is_system_limit() {
+        // bnot Max == -(Max+1) -> overflow.
+        let max = Term::bigint(max_integer());
+        let err = bif_bnot_inner(max).unwrap_err();
+        assert_eq!(reason_atom(&err), Some("system_limit"));
+    }
+
+    #[test]
+    fn bnot_negative_max_is_max_minus_one() {
+        // bnot(-Max) == Max-1 (representable).
+        let max = max_integer();
+        let neg_max = Term::bigint(-max.clone());
+        let result = bif_bnot_inner(neg_max).unwrap();
+        assert_eq!(crate::numeric::as_bigint(&result).unwrap(), max - 1u32);
     }
 }
