@@ -617,15 +617,6 @@ flake means the isolation is incomplete.
   in one process. That difference is worth remembering generally -- a
   shared-mutable-state bug in a test binary is invisible to the nextest path
   that preflight uses.
-- Correct two scope-doc claims that describe superseded behaviour. Both were
-  found while triaging an audit round and neither was filed by the auditors.
-  `dreamvm-persistent-term.md` still describes the table as
-  `RwLock<HashMap<Term, Term>>` with clone-on-read; the code uses `OffHeapTerm`
-  with detach-on-put and copy-on-get specifically so a putting process's GC
-  cannot reclaim a stored cell, and the doc as written invites the exact
-  regression the type exists to prevent. `dreamvm-port.md` says port monitor
-  sets are unrepresented, but `monitored_by` is built from the real monitor set
-  and only `monitors` is still empty.
 - Normalise atom filenames in the `file:*` delegating intercept, then stop
   accepting bare atoms as `prim_file` paths. OTP's `prim_file` refuses an atom
   filename outright (`erts/emulator/beam/erl_unicode.c:2641-2646`, "Prim file
@@ -1144,15 +1135,6 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   post-compile chunk rewrite. Both fixtures also sit outside
   `fixture_locations`, so nothing detects them drifting from their `.ex`
   sources -- fix that in the same change or the next drift is silent too.
-- `mix hex.audit` reports bandit 1.11.1 in `plug_bandit`'s lock as
-  HIGH-severity vulnerable (EEF-CVE-2026-65623: quadratic CPU blow-up
-  reassembling fragmented WebSocket frames). Bump the lock.
-- `embedded-child-tools::mix_can_reenter_the_embedding_binary_without_host_tools`
-  is load-marginal by construction: a fixed 5s eval deadline around work
-  that decompresses a 41.9 MB OTP archive and a 6.9 MB Elixir archive
-  twice, in a debug binary. It fails under heavy parallel load and passes
-  otherwise. Either raise the deadline to something the work can meet on a
-  loaded machine or stop timing decompression inside the assertion.
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update
   `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
   `process_info`, `statistics`, `port_info`, and `system_info` keys.

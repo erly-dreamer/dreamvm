@@ -26,6 +26,14 @@ run() ->
 
 type CommandResult = (String, i64, String);
 
+// Each `run/0` eval re-enters this binary as the `mix` and `rebar3` child
+// commands, and each re-entry re-binds the embedded ERTS+Elixir runtime
+// (~49 MB of archives) before answering. A debug build under parallel load
+// spends most of that on the re-bind, so this is sized several times the
+// observed cost rather than near it: a hung child still trips it, but a busy
+// host does not.
+const CHILD_EVAL_DEADLINE: Duration = Duration::from_secs(30);
+
 fn basename() -> Option<String> {
     std::env::args()
         .next()
@@ -63,19 +71,13 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(second_module.as_str(), "child_tool_probe");
 
     let (first_mix, first_rebar): (CommandResult, CommandResult) =
-        first.node().eval_blocking(
-            "child_tool_probe",
-            "run",
-            &[] as &[u8],
-            Duration::from_secs(5),
-        )?;
-    let (second_mix, second_rebar): (CommandResult, CommandResult) =
-        second.node().eval_blocking(
-            "child_tool_probe",
-            "run",
-            &[] as &[u8],
-            Duration::from_secs(5),
-        )?;
+        first.node().eval_blocking("child_tool_probe", "run", &[] as &[u8], CHILD_EVAL_DEADLINE)?;
+    let (second_mix, second_rebar): (CommandResult, CommandResult) = second.node().eval_blocking(
+        "child_tool_probe",
+        "run",
+        &[] as &[u8],
+        CHILD_EVAL_DEADLINE,
+    )?;
 
     for (mix, rebar) in [(&first_mix, &first_rebar), (&second_mix, &second_rebar)] {
         assert_eq!(mix.1, 0, "mix failed: {}", mix.2);
