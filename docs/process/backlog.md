@@ -1114,16 +1114,19 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   evaluate the new `module_definition: :interpreted` compiler option for
   fixture compiles and the assembly producer (faster high-core builds,
   weaker stacktraces, anonymous-fun arity cap 20).
-- Committed `.beam` fixtures embed the absolute path of the machine that
-  compiled them. `Elixir.DreamVM.LiveView.Adapter.beam` carries a
-  `slot-2` path under this machine's home; `Elixir.DreamVM.Test.Clock.beam`
-  carries one under `/home/devuser`, a different user's home directory,
-  shipped inside the DREAM binary via `include_bytes!`. `@compile
-  :deterministic` clears `CInf` only; Elixir still writes the path into
-  `Dbgi` and `Docs`, so a fix needs a canonical build path or a
-  post-compile chunk rewrite. Both fixtures also sit outside
+- The two committed Elixir `.beam` fixtures
+  (`Elixir.DreamVM.LiveView.Adapter.beam`,
+  `Elixir.DreamVM.Test.Clock.beam`) no longer embed builder-specific
+  absolute paths: `cargo xtask normalize-fixture-paths` rewrites the
+  `Dbgi` / `Docs` / `CInf` source path to the in-tree relative path via
+  erly-beam-format's modify-and-rewrite surface (module_md5 unchanged),
+  and both fixtures are clean in-tree. Run it after every `elixirc`
+  regeneration. Remaining half: both fixtures sit outside
   `fixture_locations`, so nothing detects them drifting from their `.ex`
-  sources -- fix that in the same change or the next drift is silent too.
+  sources. That drift detection is coupled to the deferred `.ex`-fixture
+  provenance lane (the provenance mechanism covers `.erl` / `.S` only
+  today); until it lands, regenerating these fixtures is a manual,
+  unchecked step.
 - On every OTP bump, run `cargo xtask bif-gap-sweep`, update
   `INTERP_DISPATCH_BIFS` if intercepts changed, and recheck
   `process_info`, `statistics`, `port_info`, and `system_info` keys.
