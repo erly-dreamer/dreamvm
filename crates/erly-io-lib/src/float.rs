@@ -174,7 +174,7 @@ fn render_scientific(out: &mut String, digits: &[u8], olength: i32, scientific_e
     write!(out, "{scientific_exponent}").expect("String writes are infallible");
 }
 
-/// Split Rust `{:e}` output "<int>[.<frac>]e<exp>" into the joined
+/// Split Rust `{:e}` output `"<int>[.<frac>]e<exp>"` into the joined
 /// significant digits and the scientific exponent.
 fn split_scientific(s: &str) -> (String, i32) {
     // `{:e}` always carries an `e` for a finite f64; EtfFloat guarantees the
