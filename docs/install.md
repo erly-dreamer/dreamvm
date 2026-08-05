@@ -1,25 +1,29 @@
 # Installing DREAM
 
-DREAM is currently distributed as source. The crates are not published to
-crates.io and there are no supported prebuilt release archives yet.
+After building DREAM from source, you will have a single executable that can
+run Erlang and Elixir applications, host Rust services alongside them, and
+provide `erl`, `elixir`, `iex`, `mix`, and other familiar BEAM tool commands.
+DREAM is currently source-only; there are no published crates or prebuilt
+binaries yet.
 
 ## Build requirements
 
 A source checkout needs:
 
 - the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
-  Rust 1.94);
-- the DREAM repository and its sibling erly checkout at `../erly/`;
+  Rust 1.95.0);
+- the DREAM repository and its sibling
+  [erly](https://github.com/dreamvm/erly) checkout at `../erly/` (erly provides
+  the foundational BEAM primitives that DREAM builds on);
 - `mise` for the Erlang and Elixir versions pinned in `mise.toml`;
 - a C toolchain and the normal native build dependencies used by Cargo crates.
 
 The pinned Gleam toolchain is needed for Gleam examples and Gleam application
 producers, not for the default DREAM binary.
 
-The default CLI build packages the pinned OTP and Elixir module trees into the
-binary. OTP and Elixir are therefore build-time requirements. The resulting
-binary does not need a system OTP or Elixir installation to run the embedded
-modules.
+The default CLI build includes the Erlang and Elixir standard libraries in the
+binary. Erlang/OTP and Elixir are therefore needed at build time. The resulting
+binary runs without a separate Erlang or Elixir installation.
 
 ## Build from source
 
@@ -203,6 +207,20 @@ Validate configuration without starting a node:
 ```console
 dreamvm daemon --config dream.toml --check
 ```
+
+## What to do next
+
+With `dreamvm` on your path, try one of these:
+
+- Run the native counter example to see a typed Rust service in action:
+  `cargo run --manifest-path examples/native-counter/Cargo.toml`
+- Create a new project: `dreamvm new --native my-service` for pure Rust,
+  or `dreamvm new --elixir my-app` for a mixed Rust and Elixir application.
+- Read the [guides](guides/README.md) to learn how to build with DREAM,
+  starting from your background ([Rust](rust-interop/11-coming-from-rust.md)
+  or [Erlang/Elixir](rust-interop/12-coming-from-erlang.md)).
+- Browse the [example directory](../README.md#choose-an-example) for more
+  runnable starting points.
 
 ## What is not available yet
 

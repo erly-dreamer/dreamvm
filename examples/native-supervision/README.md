@@ -1,5 +1,15 @@
 # Native supervision
 
+**Why this matters.** Supervision is the pattern that makes Erlang systems
+famous for reliability: instead of trying to handle every possible error inside
+your code, you let a failing process crash and have a supervisor automatically
+restart it. The supervisor enforces rules—how many restarts are allowed in a
+time window (restart intensity), how long a child gets to shut down gracefully,
+and whether to restart on normal exit or only on failure. This means your
+application recovers from transient bugs, resource exhaustion, and unexpected
+states without human intervention, while bounding the damage if something is
+truly broken. This example shows those guarantees working in pure Rust.
+
 This example runs a supervised Rust worker in an embedded DREAM VM. The first
 worker is added to a running Rust-authored supervisor, handles one request, and
 exits with a failure reason. The supervisor starts a replacement, and the next

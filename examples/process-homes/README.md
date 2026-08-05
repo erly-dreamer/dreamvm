@@ -1,5 +1,15 @@
 # Process homes
 
+**Why this matters.** Not all work fits the same execution model. Async tasks
+are great for I/O-heavy work but can't run code that truly blocks without
+stalling the runtime. OS threads handle blocking calls safely but are expensive
+to create in large numbers. BEAM-style fibers (scheduled by the VM) let
+thousands of lightweight processes cooperate on a small thread pool, but they
+assume short computation slices. DREAM gives each process a *home*—Async,
+Thread, or Fiber—so you pick the right tradeoff per workload while all three
+share the same pids, mailboxes, links, and supervision. This example runs
+one job through all three homes to show how they interact.
+
 This example runs one small job through DREAM's three receive-loop process
 homes:
 

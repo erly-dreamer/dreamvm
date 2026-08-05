@@ -138,10 +138,10 @@ DREAM-native lets Rust code state which runtime powers it needs instead of
 receiving one general compatibility context.
 
 - **Temporary access and ownership are visible in the signature.** A Rust
-  borrow is temporary access checked by the compiler. Borrowed `&str`,
-  `&[u8]`, and `TermRef<'_>` are confined to one synchronous call. `String`,
-  `Bytes`, and `OwnedTerm` make an ownership crossing explicit. Dirty functions
-  accept only owned arguments. The codec derives preserve Rust types and report
+  borrow is temporary access checked by the compiler. Borrowed `&str`, `&[u8]`,
+  and `TermRef<'_>` are confined to one synchronous call. `String`, `Bytes`,
+  and `OwnedTerm` make an ownership crossing explicit. Dirty functions accept
+  only owned arguments. The codec derives preserve Rust types and report
   conversion failures with a path into the input.
 - **Operations carry their VM or process identity.** DREAM calls such a checked
   authority a capability. A native function asks for `&mut dyn EnvOps` only
@@ -165,9 +165,9 @@ receiving one general compatibility context.
 - **Work can grow into a real BEAM process.** A BEAM process is a lightweight
   isolated task with its own mailbox. DREAM's async, thread, and fiber process
   homes supply a pid, mailbox, lifecycle, and explicit VM-scoped context. Typed
-  services add request/reply contracts and backpressure; supervision supplies
-  a restart boundary. These are different runtime shapes, not features a
-  normal native call gains by waiting longer.
+  services add request/reply contracts and backpressure; supervision supplies a
+  restart boundary. These are different runtime shapes, not features a normal
+  native call gains by waiting longer.
 - **The dependency surface matches the runtime.** `dreamvm-native` is the
   supported application facade. New DREAM-only code does not need a Rustler API
   compatibility layer, its temporary call storage, or upstream compatibility
@@ -244,9 +244,10 @@ or its dependencies.
 ### What neither path contains
 
 Both doors run trusted Rust and its Cargo dependency graph inside the VM's OS
-process. Supported unwind boundaries turn ordinary Rust panics into BEAM-visible
-failure. They cannot contain `abort`, undefined behavior, an unsafe or FFI
-fault, memory corruption, or a dependency that terminates the process.
+process. Supported unwind boundaries turn ordinary Rust panics into
+BEAM-visible failure. They cannot contain `abort`, undefined behavior, an
+unsafe or FFI fault, memory corruption, or a dependency that terminates the
+process.
 
 VM-scoped handles prevent accidental cross-VM operations; they are not tenant
 or crash isolation. Put native code in a separately managed OS process when a
@@ -255,9 +256,10 @@ boundary.
 
 ## Compare the remaining contracts
 
-On DREAM, supported `#[rustler::nif]` functions are adapted onto the same linked
-`#[bif]` registration and dispatch substrate used by DREAM-native functions.
-The interfaces below support the portability decision; they do not change it.
+On DREAM, supported `#[rustler::nif]` functions are adapted onto the same
+linked `#[bif]` registration and dispatch substrate used by DREAM-native
+functions. The interfaces below support the portability decision; they do not
+change it.
 
 | Concern | Rustler compatibility | DREAM-native |
 | --- | --- | --- |
@@ -294,15 +296,15 @@ can matter for large compound values. Once admitted, unchanged Rustler work
 runs to completion even if its caller exits. DREAM-native dirty work can
 cooperate with cancellation instead.
 
-Resource access validates the VM and exact module generation, then uses a
-typed shared lease; it does not perform a global registry lookup on every field
+Resource access validates the VM and exact module generation, then uses a typed
+shared lease; it does not perform a global registry lookup on every field
 access. Module load and reload use short locked state transitions while
 registration and the user callback run outside the code-server lock. Those are
 cold lifecycle costs, although the callback itself runs on its caller's
 scheduler and must remain bounded.
 
-No fixed Rustler-versus-native multiplier is meaningful for every function.
-For a small scalar body, boundary work may dominate. For a large codec or
+No fixed Rustler-versus-native multiplier is meaningful for every function. For
+a small scalar body, boundary work may dominate. For a large codec or
 algorithm, conversion, allocation, and body work can matter more. For dirty
 calls, concurrency and ownership handoff matter too. Compare the same compiled
 BEAM caller and payload corpus in the two assembled executables, keep
@@ -311,16 +313,16 @@ control loop. Maintainers can follow the repository's
 [Rustler performance-isolation audit](../perf/experiments/rustler-performance-isolation.md)
 for the component benchmarks and quiet-host method.
 
-Dirty functions also keep their scheduling behavior when BEAM code passes
-them as callbacks to `lists`, `maps`, or ETS higher-order functions. DREAM
-recognizes the dirty registration before invoking the callback, runs it
-through the ordinary scheduler handoff exactly once, and resumes the
-surrounding higher-order operation after completion. A Normal Rustler callback
-still runs on the caller's scheduler, but its process-aware registration enters
-through the loaded BEAM wrapper and the bytecode callback path. Resolved static
+Dirty functions also keep their scheduling behavior when BEAM code passes them
+as callbacks to `lists`, `maps`, or ETS higher-order functions. DREAM
+recognizes the dirty registration before invoking the callback, runs it through
+the ordinary scheduler handoff exactly once, and resumes the surrounding
+higher-order operation after completion. A Normal Rustler callback still runs
+on the caller's scheduler, but its process-aware registration enters through
+the loaded BEAM wrapper and the bytecode callback path. Resolved static
 DREAM-native callbacks also use a staged scheduler turn, even when they return
-synchronously; the uniform rule safely carries trapping, yielding, mailbox,
-and nested higher-order outcomes without a separate eligibility list.
+synchronously; the uniform rule safely carries trapping, yielding, mailbox, and
+nested higher-order outcomes without a separate eligibility list.
 
 For detailed contracts, continue to:
 
@@ -348,9 +350,9 @@ On DREAM, both doors share these runtime foundations:
 
 Rustler names such as `Env<'call>`, `Term<'call>`, `ResourceArc<T>`,
 `NifResult`, `rustler::init!`, `consume_timeslice`, and
-`thread::is_scheduler_thread` are compatibility adapters. Use them when
-Rustler source portability is the goal. They do not unlock the rest of
-DREAM's SDK, and their presence does not imply C NIF ABI support.
+`thread::is_scheduler_thread` are compatibility adapters. Use them when Rustler
+source portability is the goal. They do not unlock the rest of DREAM's SDK, and
+their presence does not imply C NIF ABI support.
 
 DREAM-native names such as `EnvOps`, `CancelToken`, `OwnedTerm`, `Resource<T>`,
 `Vm`, `Node`, and the native process homes expose DREAM's own ownership and
@@ -366,8 +368,8 @@ for a new direct DREAM-native module.
 ## Avoid the common wrong turns
 
 - Do not start new DREAM-only code on the compatibility shim solely because
-  `#[rustler::nif]` is familiar. The shim is for a concrete standard
-  Erlang/OTP source portability requirement.
+  `#[rustler::nif]` is familiar. The shim is for a concrete standard Erlang/OTP
+  source portability requirement.
 - Do not port an existing Rustler crate before checking the supported subset.
   Comparing its observable results with standard Erlang/OTP is valuable.
 - Do not block in a normal BIF or NIF. Reduction accounting is not preemption,
@@ -378,9 +380,9 @@ for a new direct DREAM-native module.
 - Do not move borrowed binaries, strings, terms, iterators, or resource borrows
   across a call, trap, or thread boundary. Decode or detach an owned value.
 - Do not treat a resource as a serializable Rust object. A native Rust
-  `Resource<T>` handle may be shared in-process, but its opaque BEAM term cannot
-  cross ETF or distribution. Rustler `ResourceArc<T>` additionally retains its
-  VM and module-generation provenance.
+  `Resource<T>` handle may be shared in-process, but its opaque BEAM term
+  cannot cross ETF or distribution. Rustler `ResourceArc<T>` additionally
+  retains its VM and module-generation provenance.
 - Do not assume a successful `load_nif/2` call means DREAM loaded a shared
   library. The shim activated code already linked into this executable.
 - Do not build a shim design around `OwnedEnv`, arbitrary-thread send, raw C
@@ -397,7 +399,8 @@ crates. Never import `dreamvm_native::__private`; it exists so re-exported
 macros can generate code using one facade dependency. Do not construct a
 concrete call environment, invoke generated dispatch shims, manipulate raw
 tagged words, or use internal mailbox-await and trap plumbing. The public
-facade, `EnvOps`, dirty scheduling, and process homes are the supported choices.
+facade, `EnvOps`, dirty scheduling, and process homes are the supported
+choices.
 
 ## Migrate from Rustler to DREAM-native
 
@@ -443,9 +446,9 @@ real requirement.
    changing the Rust boundary.
 2. Keep pure Rust computation in ordinary functions. Adapt only the boundary
    parameters and return types to Rustler `Encoder` and `Decoder` values.
-3. Replace `#[bif]` with `#[rustler::nif]` and add the ordinary Rustler
-   `init!` declaration and BEAM wrapper. Set `rustler_shim = true` only in the
-   DREAM assembly manifest.
+3. Replace `#[bif]` with `#[rustler::nif]` and add the ordinary Rustler `init!`
+   declaration and BEAM wrapper. Set `rustler_shim = true` only in the DREAM
+   assembly manifest.
 4. Replace DREAM codecs and resources with Rustler types that are in the
    current supported subset. Check the resource and Serde guides before
    assuming a derive or callback is available on both runtimes.
@@ -453,10 +456,10 @@ real requirement.
    DREAM-only capabilities from the portable boundary. A native process does
    not become a NIF by changing an attribute; redesign its state and lifecycle
    explicitly.
-6. Decide how work cooperates with each scheduler. Rustler
-   `consume_timeslice` is an explicit body request, not a translation of
-   DREAM's cost expression. An unchanged dirty Rustler body cannot keep
-   DREAM-native cancellation semantics.
+6. Decide how work cooperates with each scheduler. Rustler `consume_timeslice`
+   is an explicit body request, not a translation of DREAM's cost expression.
+   An unchanged dirty Rustler body cannot keep DREAM-native cancellation
+   semantics.
 7. Build and run the real Rustler library on the pinned stock runtime, then run
    the same source through DREAM's shim. Keep both legs in continuous testing.
 
@@ -479,9 +482,9 @@ universal winner.
 
 For deployment, add the selected crate to `[native].crates` in
 `dream.build.toml`. A Rustler entry adds `rustler_shim = true`; a DREAM-native
-entry does not. After assembly, run
-`my-app inspect rustler-compatibility` to see the manifest choice, NIFs,
-resources, caveats, and permanent boundaries in that exact executable; the
+entry does not. After assembly, run `my-app inspect rustler-compatibility` to
+see the manifest choice, NIFs, resources, caveats, and permanent boundaries in
+that exact executable; the
 [report reference](../reference/rustler-compatibility-report.md) explains the
 output. The
 [assembly guide](../rust-interop/07-assembly.md#link-native-rust-crates)

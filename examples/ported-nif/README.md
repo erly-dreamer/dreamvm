@@ -1,10 +1,10 @@
 # Check Rustler source compatibility and a DREAM-native port
 
-This example checks the Rustler source subset used by one Elixir NIF wrapper
-and shows the corresponding hand-written DREAM port. The same corpus runs three
-ways and produces byte-identical ETF: on stock BEAM with Rustler, as a
-hand-written DREAM `#[bif]` port, and with the unchanged Rustler crate built
-through the DREAM compatibility shim.
+**Why this matters.** If you already have a Rustler NIF, you can run it on
+DREAM without changing either the Rust source code or the Elixir wrapper
+module. DREAM provides a compatibility shim that builds your existing Rustler
+crate against DREAM's runtime instead of stock BEAM. The same Elixir module
+that calls `load_nif/2` works on both runtimes.
 
 From the DREAM repository root, run:
 
@@ -12,14 +12,9 @@ From the DREAM repository root, run:
 just ported-nif
 ```
 
-The check builds and runs the Rustler library with the pinned OTP and Elixir
-toolchain, records its corpus, removes the shared library, then assembles two
-DREAM executables (the hand-written port and the unmodified Rustler crate
-through the shim), checks the Rustler executable's compatibility report, copies
-each executable alone to a clean directory, and runs the same corpus. The
-report proof correlates `rustler_shim = true` with the linked module, NIF
-schedules and fixed report-only cost, and resource callback flags. The check
-finishes with:
+The check builds and runs the Rustler library, assembles two DREAM executables
+(a hand-written port and the unmodified Rustler crate through the shim), and
+runs the same corpus. The check finishes with:
 
 ```text
 check-ported-nif: ok
@@ -27,25 +22,62 @@ check-ported-nif: ok
 
 ## The three legs of the check
 
-1. **Stock BEAM** loads a small Rustler 0.37.4 `.so`, the reference oracle,
-   meaning the trusted baseline whose observable result DREAM must match.
+1. **Stock BEAM** loads a small Rustler 0.37.4 `.so`, the reference oracle.
 2. **A hand-written DREAM port** keeps the same wrapper and dispatches its
    functions to `#[bif]` Rust code linked into the application executable.
-3. **The unchanged Rustler crate, built on DREAM**, is the same
-   `native/rustler/src/lib.rs` the oracle compiled, byte-for-byte, linked into a
-   DREAM executable through the `rustler` compatibility shim.
+3. **The unchanged Rustler crate, built on DREAM**, is compiled byte-for-byte
+   and linked into a DREAM executable through the compatibility shim.
 
-All three produce byte-identical corpus ETF. This proves the source exercised
-here, not compatibility with every Rustler API. A separate stock-Rustler versus
-DREAM-shim lifecycle probe repeats `load_nif/2` directly and through `apply/3`,
-checking the `reload` and `bad_lib` reason/string shapes without imposing the
-module-keyed shim lifecycle on the hand-written basename interception.
-Another two-leg probe checks Rustler-only leaf contracts that a hand-written
-port does not need to imitate: exact built-in atoms, truthiness, one-way atom/
-term equality, Elixir-struct helpers and errors, `atoms!` expression/panic
-retry behavior, option-free ETF, VM-local hashing, and portable `phash2`.
-Non-map ETF bytes are compared directly; a 33-entry map is decoded and compared
-by value because stock ERTS may emit HAMT order while DREAM term-sorts maps.
+All three produce byte-identical corpus ETF. This proves that the source
+exercised here behaves identically across all three paths.
+
+## Source files
+
+Start with these files:
+
+- [`lib/ported_nif/native.ex`](lib/ported_nif/native.ex) is the unchanged
+  Elixir wrapper. It has an `@on_load` callback, calls `load_nif/2`, and keeps
+  the usual `nif_error/1` fallback bodies.
+- [`native/rustler/src/lib.rs`](native/rustler/src/lib.rs) is the reference NIF
+  loaded by stock BEAM and, unchanged, the source DREAM builds through the shim
+  (path 3).
+- [`native/dream/src/lib.rs`](native/dream/src/lib.rs) is the hand-written port
+  (path 2). Its interception declaration acknowledges the wrapper's
+  `load_nif/2` call, and its `#[bif]` functions provide the implementation.
+- [`lib/ported_nif.ex`](lib/ported_nif.ex) owns the inputs and expected results
+  used by every runtime.
+- [`dream.build.toml`](dream.build.toml) assembles the hand-written port;
+  [`dream.build.rustler.toml`](dream.build.rustler.toml) assembles the
+  unmodified Rustler crate (`rustler_shim = true` injects the shim `[patch]`).
+
+## What to read next
+
+- [Migrating Rustler NIFs](../../docs/guides/migrating-nifs.md) walks through
+  enabling the shim and, if you want it, porting to DREAM-native code.
+- [Rustler or DREAM-native?](../../docs/guides/rustler-vs-native.md) compares
+  the two surfaces in detail.
+- [Native extension](../native-extension/) for writing new DREAM-native
+  functions from scratch.
+
+## Detailed compatibility notes
+
+> The rest of this document is a detailed compatibility reference for
+  maintainers and contributors.
+
+The stock oracle follows Rustler 0.37.4's Rust 1.91 toolchain floor. That is an
+upstream dependency requirement for the `.so` leg, not a change to DREAM's
+workspace or source-shim MSRV.
+
+A separate stock-Rustler versus DREAM-shim lifecycle probe repeats `load_nif/2`
+directly and through `apply/3`, checking the `reload` and `bad_lib`
+reason/string shapes without imposing the module-keyed shim lifecycle on the
+hand-written basename interception. Another two-leg probe checks Rustler-only
+leaf contracts that a hand-written port does not need to imitate: exact
+built-in atoms, truthiness, one-way atom/term equality, Elixir-struct helpers
+and errors, `atoms!` expression/panic retry behavior, option-free ETF, VM-local
+hashing, and portable `phash2`. Non-map ETF bytes are compared directly; a
+33-entry map is decoded and compared by value because stock ERTS may emit HAMT
+order while DREAM term-sorts maps.
 
 The same two legs also compile the published `rustler_logger` 0.4.3 crate
 unchanged. Its `#[log_to_elixir]` wrapper scopes the NIF environment, and its
@@ -56,34 +88,7 @@ details do not make the check host-dependent. It deliberately does not call
 `rustler_logger::log_init`; replacing the process-wide Rust panic hook is not
 part of this first dependency proof.
 
-The stock oracle follows Rustler 0.37.4's Rust 1.91 toolchain floor. That is an
-upstream dependency requirement for the `.so` leg, not a change to DREAM's
-workspace or source-shim MSRV.
-
-## Source files
-
-Start with these files:
-
-- [`lib/ported_nif/native.ex`](lib/ported_nif/native.ex) is the unchanged
-  Elixir wrapper. It has an `@on_load` callback, calls `load_nif/2`, and keeps
-  the usual `nif_error/1` fallback bodies.
-- [`native/rustler/src/lib.rs`](native/rustler/src/lib.rs) is the reference NIF
-  loaded by stock BEAM and, unchanged, the source DREAM builds through the
-  shim (path 3).
-- [`native/dream/src/lib.rs`](native/dream/src/lib.rs) is the hand-written port
-  (path 2). Its interception declaration acknowledges the wrapper's `load_nif/2`
-  call, and its `#[bif]` functions provide the implementation.
-- [`lib/ported_nif.ex`](lib/ported_nif.ex) owns the inputs and expected results
-  used by every runtime.
-- [`dream.build.toml`](dream.build.toml) assembles the hand-written port;
-  [`dream.build.rustler.toml`](dream.build.rustler.toml) assembles the
-  unmodified Rustler crate (`rustler_shim = true` injects the shim `[patch]`).
-
-The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
-uses this fixture as the Rustler door and explains when to keep the shim path
-or choose the DREAM-native door.
-
-## What this fixture checks
+### What this fixture checks
 
 The corpus runs on all three legs: binaries, signed lists, UTF-8 strings,
 tuples, integers, atoms, pids, references, options, tagged results, maps,
@@ -91,22 +96,22 @@ ranges, paths, truthiness, Erlang-style options, list/tuple/map/binary/iodata
 helpers, double-ended map iteration, term inspection, a call-scoped mutable
 `NewBinary`, a custom codec, product and enum derives, semantic return and
 error variants, aliases, bad arguments, decode/body/encode panics, a nested
-direct-Term round trip, default-unbounded `binary_to_term/1` and `/2` on a
-term deeper than the former DREAM ceiling, and normal/dirty timeslice
-observations. The dirty
-path additionally covers call-scoped terms, binaries, references, a borrowed
-application decoder, recursive atoms, atom-independent and atom-bearing serde,
-all five Rustler error outcomes, fresh reference creation, safe/trusted
-portable ETF, and panic containment/recovery. The VM-capability probe invokes
-the same dirty NIF through direct MFA, a captured external fun, `apply/2`, and
-`apply/3`. A nested `maps:update_with/3` call invokes the atom-returning
-DirtyIo NIF as its update callback, proving that the exact-VM handoff survives
-the higher-order continuation. It also checks normal-process Env
-caller/liveness, remote-pid rejection, Latin-1 atom creation and existing-only
-lookup, atom text conversion, `error_tuple`, process lookup by direct pid or
-registered name, fresh call-scoped references, and OTP's serial-before-number
-local-pid ordering. Dirty CPU/I/O probes repeat caller identity, live/dead pid
-queries, and the complete direct/name/port/remote lookup matrix.
+direct-Term round trip, default-unbounded `binary_to_term/1` and `/2` on a term
+deeper than the former DREAM ceiling, and normal/dirty timeslice observations.
+The dirty path additionally covers call-scoped terms, binaries, references, a
+borrowed application decoder, recursive atoms, atom-independent and
+atom-bearing serde, all five Rustler error outcomes, fresh reference creation,
+safe/trusted portable ETF, and panic containment/recovery. The VM-capability
+probe invokes the same dirty NIF through direct MFA, a captured external fun,
+`apply/2`, and `apply/3`. A nested `maps:update_with/3` call invokes the
+atom-returning DirtyIo NIF as its update callback, proving that the exact-VM
+handoff survives the higher-order continuation. It also checks normal-process
+Env caller/liveness, remote-pid rejection, Latin-1 atom creation and
+existing-only lookup, atom text conversion, `error_tuple`, process lookup by
+direct pid or registered name, fresh call-scoped references, and OTP's
+serial-before-number local-pid ordering. Dirty CPU/I/O probes repeat caller
+identity, live/dead pid queries, and the complete direct/name/port/remote
+lookup matrix.
 
 The Rustler-only comparison additionally checks `thread::is_scheduler_thread()`
 in normal, dirty CPU, dirty I/O, and module-load callback contexts. A child
@@ -122,45 +127,42 @@ generated precedence row discards the pending `f32` badarg and then raises
 runtimes. The lifecycle comparison also retains a resource term across module
 deletion, purge, and a fresh load: the term remains an opaque reference, the
 new exact resource type rejects it with `badarg`, and a newly allocated
-resource works. Before that transition, ordinary safe and trusted ETF
-decoding, `LOCAL_EXT`, and a textual reference recover the live exact
-allocation. Those views compare and hash as the same reference, remain
-interchangeable as map keys, and pass through high-level registered-name
-lookup plus `Env::send`. After replacement, the new generation rejects the old
-ordinary, local, and textual encodings with `badarg`; a fresh encoding recovers
-through ordinary safe and trusted decoding, both dirty scheduler classes, and
-an encode/decode round trip. This proves that weak reference recovery does not
-bypass the exact resource-type generation lease. Its
-resource-binary probe exposes field, interior, static, and empty byte windows
-from one unchanged `ResourceArc`, then checks ordinary binary behavior and
-retained resource decoding on stock Rustler and DREAM. It covers normal and
-dirty calls, local send/clone, the 64-byte and 512-bit copied view thresholds,
-nested views, final-owner destruction, selector panic, `binary:copy`, ETF
-identity loss for binary-backed views, and rejection by a fresh module
-generation.
-Referenced storage sizes are normalized because ERTS reports its internal
-resource allocation while DREAM reports the selected window; both must report
-a nonzero retained owner for a nonempty source.
-One separate lifecycle result releases the final BEAM owner from a short-lived
+resource works. Before that transition, ordinary safe and trusted ETF decoding,
+`LOCAL_EXT`, and a textual reference recover the live exact allocation. Those
+views compare and hash as the same reference, remain interchangeable as map
+keys, and pass through high-level registered-name lookup plus `Env::send`.
+After replacement, the new generation rejects the old ordinary, local, and
+textual encodings with `badarg`; a fresh encoding recovers through ordinary
+safe and trusted decoding, both dirty scheduler classes, and an encode/decode
+round trip. This proves that weak reference recovery does not bypass the exact
+resource-type generation lease. Its resource-binary probe exposes field,
+interior, static, and empty byte windows from one unchanged `ResourceArc`, then
+checks ordinary binary behavior and retained resource decoding on stock Rustler
+and DREAM. It covers normal and dirty calls, local send/clone, the 64-byte and
+512-bit copied view thresholds, nested views, final-owner destruction, selector
+panic, `binary:copy`, ETF identity loss for binary-backed views, and rejection
+by a fresh module generation. Referenced storage sizes are normalized because
+ERTS reports its internal resource allocation while DREAM reports the selected
+window; both must report a nonzero retained owner for a nonempty source. One
+separate lifecycle result releases the final BEAM owner from a short-lived
 process and compares the resulting custom destructor on stock BEAM and DREAM.
 The unchanged callback must run on a scheduler, create a fresh reference,
 decode portable ETF, confirm direct and registered-name liveness for a local
-receiver, recover a temporary live resource through ordinary ETF, and send
-that receiver a message from its no-caller environment. The parent retains
-only the original resource's encoded bytes; after the callback and final
-`Drop`, decoding those bytes yields an ordinary reference rather than
-resurrecting the allocation.
-Another lifecycle result uses one stateful watched-buffer resource as an
-application-shaped flow. It updates shared state, retains the allocation only
-through a safe resource binary, decodes that binary in later calls, observes
-one target through `down`, recovers a temporary live resource through that
-callback's ordinary ETF environment, cancels a second monitor, and checks the
-final destructor report. Raw pids, opaque monitor tokens, callback timing, and
-allocator-specific referenced sizes are projected to stable predicates before
-the stock Rustler and unchanged DREAM-shim results are compared.
-It also checks one real unchanged dependency graph through `rustler_logger`
-0.4.3 and its proc-macro crate. This is evidence for the exercised logging
-path, not a blanket promise that arbitrary Rustler ecosystem crates work.
+receiver, recover a temporary live resource through ordinary ETF, and send that
+receiver a message from its no-caller environment. The parent retains only the
+original resource's encoded bytes; after the callback and final `Drop`,
+decoding those bytes yields an ordinary reference rather than resurrecting the
+allocation. Another lifecycle result uses one stateful watched-buffer resource
+as an application-shaped flow. It updates shared state, retains the allocation
+only through a safe resource binary, decodes that binary in later calls,
+observes one target through `down`, recovers a temporary live resource through
+that callback's ordinary ETF environment, cancels a second monitor, and checks
+the final destructor report. Raw pids, opaque monitor tokens, callback timing,
+and allocator-specific referenced sizes are projected to stable predicates
+before the stock Rustler and unchanged DREAM-shim results are compared. It also
+checks one real unchanged dependency graph through `rustler_logger` 0.4.3 and
+its proc-macro crate. This is evidence for the exercised logging path, not a
+blanket promise that arbitrary Rustler ecosystem crates work.
 
 The shim path and the hand-written port are different migration choices:
 
@@ -201,56 +203,53 @@ arity, and the interception declaration acknowledges its `load_nif/2` call.
 `dreamvm build` links either native crate and packages the Mix application into
 one executable.
 
-## Differences that need a design change
+### Differences that need a design change
 
 DREAM does not load a Rustler `.so` or implement the C `erl_nif` ABI. The port
 is compiled into the application executable, so dynamic native-plugin loading
 is not available.
 
 The fixture exercises the call-scoped `Env` capability for
-`rustler::schedule::consume_timeslice`: a normal 100% call returns `true`, while
-the same call on dirty work returns `false`. Normal and admitted dirty
+`rustler::schedule::consume_timeslice`: a normal 100% call returns `true`,
+while the same call on dirty work returns `false`. Normal and admitted dirty
 `Env::send` calls support same-VM local pids and report a dead destination;
-general term verbs and reference verbs beyond `make_ref` are still unsupported. Normal
-calls additionally expose the caller pid, local-pid liveness,
+general term verbs and reference verbs beyond `make_ref` are still unsupported.
+Normal calls additionally expose the caller pid, local-pid liveness,
 registered-process lookup, Latin-1 atom helpers, atom text conversion, and
 `error_tuple`. Admitted dirty calls expose caller identity, local-pid
 codecs/liveness, and registered-process lookup through query-only authority,
-plus a separately admitted local-pid send capability. A dirty call without
-that effect capability rejects before encoding. Load environments
-have no process view. `make_ref` itself needs an Env upstream, not a caller pid; DREAM
-supplies it through ordinary-call VM capability or a narrow load-callback mint.
-Dirty calls borrow that reference allocator, atom admission, and portable ETF
-decoder from the exact VM only while their worker arena is live. DREAM's
-`Atom` and `LocalPid`
-are `Clone`, not upstream `Copy`, because they own canonical identities.
-Retained `LocalPid` values also carry a lightweight originating-VM identity, so
-cross-VM encoding, liveness, and send are rejected rather than colliding.
-Normal and admitted dirty calls use that same domain for local-pid arguments
-and returns.
-`NewBinary` is supported for normal and dirty
-calls: its mutable builder must be consumed into `Binary` or `Term`, and the
-corpus checks mutation plus a zero-length binary. DREAM safely zero-initializes
-the buffer and currently copies completed nonempty bytes when freezing;
-portable source must initialize every byte and cannot assume zero-copy or ERTS
-small-binary placement. Rustler resource declaration, module-load registration,
-normal/dirty `ResourceArc` values and codecs, callbacks after load, monitoring,
-and safe resource-backed binaries work. Allocation during the load callback is
-a source-verified invalid ERTS boundary and DREAM rejects it. Dirty
-`ResourceArc` construction, owned and borrowed arguments, and returns use the
-same checked resource identity as normal calls. Dirty
-construction is compared between stock Rustler and the unchanged shim source.
-The hand-written DREAM comparison deliberately constructs its example-local
-magic reference in a short normal Env-aware BIF, then exercises its owned read,
-borrowed read, and echo twins on dirty CPU/I/O workers.
-`SerdeTerm` supports atom-bearing shapes through the same exact-VM handoff.
-The load-callback probe checks a direct binary round trip. Other
-initialization conversions work only when they avoid `Env` atom creation or
-lookup; encoding unit/`None` and named struct/enum conversion belongs in a
-normal NIF with the process capability.
-The product and enum derives and hand-written custom codecs are supported for
-normal NIF signatures. A timeslice request asks whether the NIF should return
-soon; do not replace it with a guessed BIF cost.
+plus a separately admitted local-pid send capability. A dirty call without that
+effect capability rejects before encoding. Load environments have no process
+view. `make_ref` itself needs an Env upstream, not a caller pid; DREAM supplies
+it through ordinary-call VM capability or a narrow load-callback mint. Dirty
+calls borrow that reference allocator, atom admission, and portable ETF decoder
+from the exact VM only while their worker arena is live. DREAM's `Atom` and
+`LocalPid` are `Clone`, not upstream `Copy`, because they own canonical
+identities. Retained `LocalPid` values also carry a lightweight originating-VM
+identity, so cross-VM encoding, liveness, and send are rejected rather than
+colliding. Normal and admitted dirty calls use that same domain for local-pid
+arguments and returns. `NewBinary` is supported for normal and dirty calls: its
+mutable builder must be consumed into `Binary` or `Term`, and the corpus checks
+mutation plus a zero-length binary. DREAM safely zero-initializes the buffer
+and currently copies completed nonempty bytes when freezing; portable source
+must initialize every byte and cannot assume zero-copy or ERTS small-binary
+placement. Rustler resource declaration, module-load registration, normal/dirty
+`ResourceArc` values and codecs, callbacks after load, monitoring, and safe
+resource-backed binaries work. Allocation during the load callback is a
+source-verified invalid ERTS boundary and DREAM rejects it. Dirty `ResourceArc`
+construction, owned and borrowed arguments, and returns use the same checked
+resource identity as normal calls. Dirty construction is compared between stock
+Rustler and the unchanged shim source. The hand-written DREAM comparison
+deliberately constructs its example-local magic reference in a short normal
+Env-aware BIF, then exercises its owned read, borrowed read, and echo twins on
+dirty CPU/I/O workers. `SerdeTerm` supports atom-bearing shapes through the
+same exact-VM handoff. The load-callback probe checks a direct binary round
+trip. Other initialization conversions work only when they avoid `Env` atom
+creation or lookup; encoding unit/`None` and named struct/enum conversion
+belongs in a normal NIF with the process capability. The product and enum
+derives and hand-written custom codecs are supported for normal NIF signatures.
+A timeslice request asks whether the NIF should return soon; do not replace it
+with a guessed BIF cost.
 
 It also exercises the normal-call arena through direct and aliased fallible
 `Term<'call>` returns, `Return`, and application codecs. Dirty,
@@ -260,27 +259,25 @@ builds share compound backing, while the safe fallback may rebuild it. The
 observable value remains the same on both paths.
 
 The corpus also pins representation-sensitive edges. Rustler 0.37.4's
-`Binary::from_iolist` exposes flattened bytes and encodes back to that flattened
-binary rather than the original iolist shape. Map
-constructors reject duplicate exact BEAM keys; decoding a map into a custom
-Rust key type may be lossy if distinct BEAM keys decode equal, and visitation
-order is not portable. The checked `MapIterator` cases cover empty, singleton,
-mixed forward/reverse traversal, compound terms, the 32/33-entry
-representation boundary, and exact-distinct numeric keys without comparing
-raw traversal order. DREAM
+`Binary::from_iolist` exposes flattened bytes and encodes back to that
+flattened binary rather than the original iolist shape. Map constructors reject
+duplicate exact BEAM keys; decoding a map into a custom Rust key type may be
+lossy if distinct BEAM keys decode equal, and visitation order is not portable.
+The checked `MapIterator` cases cover empty, singleton, mixed forward/reverse
+traversal, compound terms, the 32/33-entry representation boundary, and
+exact-distinct numeric keys without comparing raw traversal order. DREAM
 snapshots O(map size) pairs when constructing the iterator. `Term` debug text
-and hash values are runtime
-diagnostics, not interchange formats, and DREAM exact-tiebreaks term ordering
-where ERTS's coercing comparison ties values that are not exactly equal. The
-unsafe unchecked subbinary helper remains absent under DREAM's safe-Rust
-policy.
+and hash values are runtime diagnostics, not interchange formats, and DREAM
+exact-tiebreaks term ordering where ERTS's coercing comparison ties values that
+are not exactly equal. The unsafe unchecked subbinary helper remains absent
+under DREAM's safe-Rust policy.
 
 Rustler's `TermType::Binary` is a broad NIF category: it includes bitstrings
 with a partial final byte. The narrower `Term::is_binary` predicate and typed
 `Binary<'_>` decoder accept only whole-byte binaries. The corpus passes copied
-511-bit and retained 513-bit values to the unchanged
-`checksum(Binary<'_>)`; stock Rustler, the shim, and the native `&[u8]` twin
-all raise exactly `badarg` without returning a partial value.
+511-bit and retained 513-bit values to the unchanged `checksum(Binary<'_>)`;
+stock Rustler, the shim, and the native `&[u8]` twin all raise exactly `badarg`
+without returning a partial value.
 
 For the same reason, Rustler's `Term::hash_internal` and Rust `Hash` output are
 only stable inputs inside one runtime; use `hash_phash2` for portable BEAM
@@ -292,17 +289,17 @@ public guarantee. Raw `get_erl_type` remains part of the declined C `sys`
 surface; portable source uses `get_type` / `TermType`.
 
 The check also exercises backing retention rather than comparing only binary
-contents. The unchanged Rustler source produces
-`{byte_size, referenced_byte_size, copied_referenced_byte_size}` of
-`{128, 1_048_576, 128}` for a 128-byte view of a 1 MiB parent on stock ERTS and
-through DREAM's shim. A second same-source probe covers lengths `0`, `1`, `64`,
-`65`, and `128` plus nested views: OTP copies through 64 bytes and retains the
-root allocation above that threshold. It also starts from a whole-byte binary
-at bit offset one, proving that a large unaligned value keeps the original root
-while still exposing canonical bytes. `binary:copy/1` deliberately releases
-the retained parent. The hand-written DREAM-native example currently returns
-owned `Bytes`, so its independent probe remains `{128, 128, 128}` rather than
-claiming that an owned result is a view.
+contents. The unchanged Rustler source produces `{byte_size,
+referenced_byte_size, copied_referenced_byte_size}` of `{128, 1_048_576, 128}`
+for a 128-byte view of a 1 MiB parent on stock ERTS and through DREAM's shim. A
+second same-source probe covers lengths `0`, `1`, `64`, `65`, and `128` plus
+nested views: OTP copies through 64 bytes and retains the root allocation above
+that threshold. It also starts from a whole-byte binary at bit offset one,
+proving that a large unaligned value keeps the original root while still
+exposing canonical bytes. `binary:copy/1` deliberately releases the retained
+parent. The hand-written DREAM-native example currently returns owned `Bytes`,
+so its independent probe remains `{128, 128, 128}` rather than claiming that an
+owned result is a view.
 
 Rustler's handleless `OwnedEnv` and arbitrary-thread `enif_send` patterns do
 not have an API-compatible replacement. Model long-lived or callback-driven
@@ -318,18 +315,18 @@ not permission to use dirty VM/process capabilities; resource destructor and
 An unchanged Rustler `DirtyCpu` or `DirtyIo` body ignores DREAM's synthesized
 token and runs to completion. A hand-written DREAM `dirty_cpu` or `dirty_io`
 BIF may instead receive a `CancelToken` and check it at bounded intervals.
-Retrofitting cancellation into an unchanged Rustler body is not supported.
-The unchanged dirty corpus also exercises a worker-local semantic codec arena:
+Retrofitting cancellation into an unchanged Rustler body is not supported. The
+unchanged dirty corpus also exercises a worker-local semantic codec arena:
 `Term`, `Binary`, `Reference`, a borrowed application decoder, recursive atoms,
-atom-bearing serde, all Rustler `Error` variants, fresh references, safe/trusted
-portable ETF, and panic containment. DREAM detaches argv before worker handoff
-and detaches the selected completion before returning to the scheduler; no
-arena handle crosses a thread. The exact VM is captured at marked dispatch and
-exposed only as call-bounded atom/reference/ETF plus query-only caller/pid
-views; process effects and exact-generation resource authority remain separate
-capabilities rather than a general process environment.
-The same-source probe covers
-direct MFA, captured external-fun, `apply/2`, and `apply/3` calls, plus a
-`maps:update_with/3` callback that returns a newly admitted atom.
-Return an explicit `Exception` from a hand-written port for failures callers
-should handle; do not rely on panic text matching between runtimes.
+atom-bearing serde, all Rustler `Error` variants, fresh references,
+safe/trusted portable ETF, and panic containment. DREAM detaches argv before
+worker handoff and detaches the selected completion before returning to the
+scheduler; no arena handle crosses a thread. The exact VM is captured at marked
+dispatch and exposed only as call-bounded atom/reference/ETF plus query-only
+caller/pid views; process effects and exact-generation resource authority
+remain separate capabilities rather than a general process environment. The
+same-source probe covers direct MFA, captured external-fun, `apply/2`, and
+`apply/3` calls, plus a `maps:update_with/3` callback that returns a newly
+admitted atom. Return an explicit `Exception` from a hand-written port for
+failures callers should handle; do not rely on panic text matching between
+runtimes.

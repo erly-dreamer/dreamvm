@@ -64,3 +64,8 @@ responsible for watching files and requesting reloads.
 The native crate names only the public `dreamvm-native` package. While DREAM's
 crates remain unpublished, `dreamvm build` resolves that exact package version
 from the source bundle carried by the distribution CLI.
+
+## What to read next
+
+- [Erlang interop](../erlang-interop/) for the rebar3 equivalent
+- [Gleam interop](../gleam-interop/) for the Gleam equivalent

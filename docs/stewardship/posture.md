@@ -3,9 +3,9 @@
 ## What DREAM is
 
 DREAM is a BEAM-compatible virtual machine implemented in Rust on erly
-primitives. It loads `.beam` files, participates in Erlang distribution, and
-lets native Rust processes use BEAM process semantics. It is a new
-implementation, not a port of the C BEAM.
+primitives. It runs Erlang and Elixir applications, participates in
+Erlang distribution, and lets native Rust processes use BEAM process
+semantics. It is a new implementation, not a port of the C BEAM.
 
 Compatibility is the default. Pure BEAM code should observe OTP behavior.
 DREAM-specific features such as native Rust processes, typed Rust protocols,

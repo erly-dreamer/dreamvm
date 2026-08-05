@@ -1,5 +1,10 @@
 # Write a BEAM-callable Rust extension
 
+**Why this matters.** You can write short Rust functions that Erlang and Elixir
+code can call directly—like native library functions but running inside DREAM
+instead of through a NIF. Unlike traditional NIFs, these functions run with
+full crash isolation and can access application configuration at runtime.
+
 This example exposes three short Rust functions as the BEAM module
 `native_extension`. BEAM code creates an opaque counter resource, passes it
 between calls, and observes the same Rust state each time. The amount added by
@@ -23,9 +28,11 @@ small Erlang caller in
 [`src/native_extension_demo.erl`](src/native_extension_demo.erl) shows the
 terms seen on the other side.
 
-The [native-functions guide](../../docs/rust-interop/19-native-functions.md)
-places this DREAM-native path beside the Rustler compatibility path and
-explains reductions, ownership, and scheduling choices.
+The [native functions guide](../../docs/guides/native-functions.md) walks
+through `#[bif]`, resources, and application configuration in order.
+[Rustler or DREAM-native?](../../docs/guides/rustler-vs-native.md) places this
+path beside the Rustler compatibility path and explains reductions, ownership,
+and scheduling choices.
 
 ## Run it
 
@@ -64,3 +71,9 @@ directory, and verify the result:
 ```console
 cargo xtask check-native-extension
 ```
+
+## What to read next
+
+- [Ported NIF](../ported-nif/) if you're migrating an existing Rustler NIF
+- [Native counter](../native-counter/) for full typed services instead of
+  individual functions

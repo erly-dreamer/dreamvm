@@ -1,0 +1,161 @@
+# Supervision: let it crash, in Rust
+
+A supervisor is a process whose only job is starting other processes and
+deciding what to do when they die. It is the piece that turns "this process
+crashed" from an outage into a restart, and DREAM gives native Rust processes
+the same one Erlang has — no BEAM code required.
+
+This guide builds a supervisor with one worker, crashes the worker on purpose,
+and watches a replacement take over. The runnable version is the
+[native-supervision example](../../examples/native-supervision/).
+
+## Start a supervisor
+
+Supervisor types live in `dreamvm_native::process` rather than the prelude:
+
+```rust
+use dreamvm_native::prelude::*;
+use dreamvm_native::process::{Child, RestartType, Shutdown, SupervisorSpec};
+
+let vm = Vm::start_blocking(VmConfig::new())?;
+let node = vm.node().clone();
+
+let supervisor = node.spawn_supervisor_blocking(
+    SupervisorSpec::new()
+        .named(atom("job_supervisor"))
+        .intensity(3, Duration::from_secs(60)),
+)?;
+```
+
+`intensity(3, 60s)` is the restart budget: more than three restarts inside
+sixty seconds and the supervisor gives up and terminates itself.
+
+That limit is the point, not a safety valve. Restarting works because it clears
+transient bad state; a process that keeps dying is not suffering from transient
+bad state, and retrying forever would hide a real failure behind an infinite
+loop. Exceeding the intensity escalates the problem to whoever supervises the
+supervisor.
+
+## Define a child
+
+A child specification pairs an identifier with a factory closure. The
+supervisor calls the factory to start the child and calls it again for every
+restart, which is how a restarted process gets clean state.
+
+```rust
+let worker = Child::process(atom("job_worker"), move || {
+    ProcessSpec::async_task(move |mut ctx| async move {
+        ctx.ready();
+
+        loop {
+            match ctx.recv::<Run>().await {
+                Some(Delivery::Call { msg, from }) => {
+                    let _ = ctx.reply(from, Completed { value: msg.value * 2 });
+
+                    // Crash on purpose, to watch the restart.
+                    return Err(ExitReason::stop(atom("simulated_failure")));
+                }
+                Some(_) => {}
+                None => return Ok(()),
+            }
+        }
+    })
+    .registered(atom("job_worker"))
+    .init_timeout(Duration::from_secs(1))
+})
+.restart(RestartType::Transient)
+.shutdown(Shutdown::Timeout(Duration::from_secs(5)));
+```
+
+The pieces:
+
+- **`Child::process`** — a worker child. The atom is the child's identifier
+  within the supervisor, used later to terminate or delete it.
+- **`.registered(...)`** — registers the process under a name so callers can
+  reach it without holding a pid.
+- **`.init_timeout(...)`** — how long the child has to call `ctx.ready()`. A
+  process that hangs during startup fails the spawn instead of looking healthy.
+- **`RestartType::Transient`** — restart on abnormal exit, leave it dead after
+  a normal one. `Permanent` always restarts; `Temporary` never does. These are
+  the OTP restart types with OTP semantics.
+- **`Shutdown::Timeout(...)`** — how long the child gets to clean up when the
+  supervisor stops it, before it is killed.
+
+## Start it and call it
+
+```rust
+let first_worker = supervisor.start_child_blocking(worker)?;
+```
+
+The process starts, registers `job_worker`, and is ready. Callers reach it by
+name:
+
+```rust
+let first = node.call_blocking(
+    atom("job_worker"),
+    Run { value: 21 },
+    Duration::from_secs(2),
+)?;
+```
+
+## Survive the crash
+
+The factory above returns `Err(ExitReason::stop(...))` right after answering
+its first call, so the worker dies as soon as it has done one unit of work.
+
+Because the child is `Transient` and the exit was abnormal, the supervisor
+calls the factory again. The replacement process gets a new pid, fresh state,
+and the same registered name.
+
+```rust
+// Resolves to the replacement automatically.
+let after_restart = node.call_blocking(
+    atom("job_worker"),
+    Run { value: 11 },
+    Duration::from_secs(2),
+)?;
+```
+
+Nothing changes at the call site. This is the payoff of registering a name:
+because the node resolves the name per call, the caller never learns that the
+process it talked to a moment ago no longer exists.
+
+## Manage children at runtime
+
+Children can be stopped and removed by their identifier:
+
+```rust
+// Stop the process, keep its specification for a later restart.
+supervisor.terminate_child_blocking(atom("job_worker"))?;
+
+// Drop the specification entirely.
+supervisor.delete_child_blocking(atom("job_worker"))?;
+```
+
+## Shut down
+
+```rust
+let shutdown = vm.stop_blocking();
+assert!(matches!(shutdown, ShutdownOutcome::Drained));
+```
+
+Stopping the VM stops supervisors, which stop their children in reverse start
+order according to each child's `Shutdown` policy. `Drained` confirms every
+process exited on its own rather than being abandoned at a deadline.
+
+## Supervision from BEAM code
+
+A Rust service linked into a DREAM executable can equally be started from an
+ordinary Erlang or Elixir supervision tree — it is a `gen_server` from the BEAM
+side, so it goes in a child spec like any other. See
+[Elixir with Rust](elixir-with-rust.md) and
+[Erlang with Rust](erlang-with-rust.md).
+
+## What to read next
+
+- [Errors and process lifecycle](errors-and-lifecycle.md) — the exit reasons
+  restart policies react to.
+- [Native supervision example](../../examples/native-supervision/) — this guide
+  as a checked program.
+- [Supervised counter example](../../examples/supervised-counter/) — the same
+  idea driven from Elixir.

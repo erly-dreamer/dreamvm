@@ -1,25 +1,82 @@
 # Guides
 
-Choose the outcome you want. Most of DREAM's worked paths live as runnable
-examples in [`examples/`](../../examples/) and as task pages in the
-[Rust and BEAM interop guide](../rust-interop/README.md). The indexes below
-route to the right page for each outcome, then add the concepts and options
-needed to adapt it.
+These pages walk through building with DREAM, from a first Rust service to a
+deployed mixed-language application. Each one is task-shaped: it names an
+outcome, shows the smallest code that reaches it, and links to a runnable
+example you can check out and run.
+
+If you are still deciding whether DREAM fits your problem, read
+[Why DREAM](../why-dream.md) first. If you want the ideas rather than the
+steps, the [concepts index](../concepts/README.md) explains the process model,
+the codec, and the interop choices. Unfamiliar terms are defined in the
+[glossary](../glossary.md).
+
+## Start here
+
+- [Your first DREAM service](getting-started.md): define a typed protocol,
+  implement a gen server in Rust, start the VM, and call it. Start here if you
+  have not written DREAM code before.
+- [The `dreamvm` CLI](dreamvm-cli.md): create, build, run, and diagnose
+  projects, and use DREAM as a drop-in `erl`, `mix`, or `iex`.
+- [Install DREAM](../install.md) and read the
+  [known limitations](../known-limitations.md) before you invest much.
+- [Troubleshooting](troubleshooting.md) when a build, an assembly, or a first
+  run does not work.
 
 ## Cross the Rust and BEAM boundary
 
-New to DREAM? Start here. These two pages explain how the boundary works in
-each direction, at the level you need before choosing an API.
+These pages explain how the boundary works in each direction, at the level you
+need before choosing an API. Most applications use both directions, and the two
+share the same terms, pids, and processes.
 
-- [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir,
-  or Gleam functions from Rust and get typed values back.
+- [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir, or
+  Gleam functions from Rust and get typed values back.
 - [Call Rust from BEAM code](calling-rust-from-beam.md): expose Rust as an
   ordinary module function or an ordinary process.
+- [Typed imports](imports.md): declare stable, checked Rust signatures for the
+  BEAM functions you call often.
+- [Native functions](native-functions.md): write short BEAM-callable Rust
+  functions with `#[bif]`, opaque resources, and scheduler budgeting.
 
-Most applications do both, and the two directions share the same terms, pids,
-and processes.
+## Build processes and protocols
 
-## Test across the boundary
+- [Messages and terms](messages-and-terms.md): map Rust structs and enums onto
+  BEAM maps, tuples, and atoms with `Encode` and `Decode`.
+- [Messaging](messaging.md): calls, casts, plain sends, replies, and how a
+  typed receive handles messages that do not match your protocol.
+- [Process homes](process-homes.md): choose between async, thread, and fiber
+  processes, and understand what each one may and may not block.
+- [Environment and suspension](env-and-suspend.md): reach VM services from a
+  handler, and move long or blocking work off the scheduler.
+- [Errors and process lifecycle](errors-and-lifecycle.md): panics, exit
+  reasons, links, monitors, trapped exits, and graceful shutdown.
+- [Supervision](supervision.md): restart policies, child specs, registered
+  names, and dynamic children for native Rust processes.
+
+## Add Rust to a BEAM project
+
+- [Elixir with Rust](elixir-with-rust.md): supervise a typed Rust service from
+  a Mix application and call it with `GenServer.call/2`.
+- [Erlang with Rust](erlang-with-rust.md): the same shape from a rebar3
+  application, using `gen_server:call/3`.
+- [Gleam with Rust](gleam-with-rust.md): share ordinary tagged BEAM messages
+  between Gleam and a Rust service.
+- [Phoenix and LiveView](phoenix-liveview.md): run a clustered Phoenix
+  application, optionally with LiveViews implemented in Rust.
+- [Migrating Rustler NIFs](migrating-nifs.md): run an existing Rustler crate on
+  DREAM through the compatibility shim, and when to port it natively.
+- [Rustler or DREAM-native?](rustler-vs-native.md): the detailed comparison
+  behind that choice. DREAM-native is the default; the shim is for source that
+  must also build on standard Erlang/OTP.
+
+## Add BEAM to a Rust project
+
+- [Embedding DREAM](embedding.md): keep your `main()`, your CLI, and your Tokio
+  runtime, and run the VM inside your application.
+- [Application assembly](assembly.md): describe a mixed application in
+  `dream.build.toml` and assemble it into one standalone executable.
+
+## Test
 
 - [Test from Rust](testing-from-rust.md): Rust `#[test]` functions that run
   real BEAM code, control time, and stand up a hermetic in-process cluster with
@@ -27,63 +84,38 @@ and processes.
 - [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
   and Common Test suites against Rust services, plus comparing DREAM with
   standard Erlang/OTP.
+- [Acceptance testing](acceptance-testing.md): full-stack tests that build a
+  real executable and drive it from outside.
 
-## Start from Rust
+## Ship and operate
 
-- [Run a typed Rust service](../../examples/native-counter/) if you want a
-  Rust value to participate in DREAM's process model.
-- [Supervise native Rust processes](../../examples/native-supervision/) without
-  loading a BEAM application.
-- [Embed DREAM in a Tokio application](../../examples/tokio-host/) when Rust
-  owns the executable and async runtime.
-- [Embed a BEAM application](../../examples/embedded-rules/) or
-  [an Elixir application](../../examples/embedded-elixir/) in a Rust binary.
-- [Choose a Rust process home](../../examples/process-homes/) when deciding
-  which VM and scheduler own a native process.
-- [Call Erlang and Elixir functions](../../examples/calling-beam/) from a Rust
-  program through typed imports and dynamic eval.
-- Read [Coming from Rust](../rust-interop/11-coming-from-rust.md) for the BEAM
-  vocabulary behind these examples.
+- [Deployment](deployment.md): run a long-lived node, package a Mix release,
+  and check installation health.
+- [Distributed clusters](distributed-clusters.md): node names, cookies, EPMD,
+  and the clustered registries `pg` and `global`.
+- [Observability](observability.md): logging, process inspection, service
+  state, crashdumps, and health probes.
+- [Performance and scheduling](performance.md): reductions, process-home
+  tradeoffs, message shape, and how to benchmark honestly.
+- [Troubleshooting](troubleshooting.md): build, assembly, and first-run
+  failures.
 
-## Start from Erlang, Elixir, or Gleam
+Each of these hands off to a longer operator reference —
+[deployment](../deploy-guide.md), [Mix releases](../mix-release-guide.md),
+[observability](../operator-observability.md),
+[VM tuning](../vm-tuning-guide.md), [profiling](../profilers-guide.md), and the
+[diagnostic runbook](../diagnostic-runbook.md). The
+[reference index](../reference/README.md) lists them all.
 
-- [Add Rust to a rebar3 application](../../examples/erlang-interop/).
-- [Supervise a Rust service from Elixir](../../examples/supervised-counter/).
-- [Add Rust to a Gleam application](../../examples/gleam-interop/).
-- [Test Erlang and Rust together](../../examples/interop-testing/), then
-  [Test from Erlang, Elixir, or Gleam](testing-from-beam.md) for a BEAM-side
-  suite.
-- Read [Coming from Erlang or Elixir](../rust-interop/12-coming-from-erlang.md)
-  for the Rust ownership and API vocabulary used by DREAM.
+## Worked examples
 
-## Write BEAM-callable Rust
-
-- Start with [Call Rust from BEAM code](calling-rust-from-beam.md) if you have
-  not written native Rust for DREAM before; it explains the function-versus-
-  process choice and how Rust reaches the running system.
-- [Choose Rustler or DREAM-native](rustler-vs-native.md) before writing a native
-  function. DREAM-native is the default; use the shim when the same Rust source
-  must also run on standard Erlang/OTP.
-- [Choose a native-function authoring path](../rust-interop/19-native-functions.md)
-  for DREAM-native Rust or an existing Rustler crate.
-- [Write a DREAM-native extension](../../examples/native-extension/) when you
-  control the Rust source and want DREAM's native API.
-- [Check Rustler source compatibility](../../examples/ported-nif/) when you need
-  one supported Rust source tree to build for both Erlang/OTP and DREAM.
-- Use the [Rust interop cookbook](../rust-interop/cookbook.md) for focused
-  process, messaging, and embedding recipes.
-
-## Assemble and operate an application
-
-- [Install DREAM](../install.md) and check the
-  [known limitations](../known-limitations.md).
-- [Embed DREAM](../rust-interop/14-embedding.md) or create a
-  [Mix release](../mix-release-guide.md).
-- Follow the [deployment guide](../deploy-guide.md), then use the
-  [diagnostic runbook](../diagnostic-runbook.md) and
-  [observability guide](../operator-observability.md) in operation.
+Every example under [`examples/`](../../examples/) is a buildable project with
+an automated test for the behavior it teaches. The guides above link to the
+relevant one; the [project README](../../README.md) has a table that routes by
+outcome.
 
 For exact commands and configuration fields, continue to the
-[reference index](../reference/README.md). For explanations of the process
-model and interoperability choices, continue to the
-[concepts index](../concepts/README.md).
+[reference index](../reference/README.md). Each guide above has a matching
+contract page under [`rust-interop/`](../rust-interop/README.md) that specifies
+errors and edge cases in full; the [concepts index](../concepts/README.md)
+pairs them up.

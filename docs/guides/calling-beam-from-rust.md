@@ -2,8 +2,8 @@
 
 Rust code running on DREAM can call any Erlang, Elixir, or Gleam function that
 the VM has loaded, get a typed Rust value back, and handle failure without
-crashing. This guide covers that direction. For the opposite one (exposing
-Rust so BEAM code can call it), read
+crashing. This guide covers that direction. For the opposite one (exposing Rust
+so BEAM code can call it), read
 [Call Rust from BEAM code](calling-rust-from-beam.md). Real applications
 usually do both, and the two directions use the same terms, pids, and
 processes.
@@ -28,8 +28,7 @@ That runs `lists:seq(1, 5)` and decodes the BEAM list into a `Vec<i64>`. The
 arguments go the other way through the same conversion: Rust values are encoded
 into BEAM terms for you.
 
-Three things in that line are worth naming, because they are the vocabulary the
-rest of this guide uses.
+Three things in that line make up the vocabulary the rest of this guide uses.
 
 **A module is just an atom.** Erlang and Gleam modules use their lowercase
 name, like `"lists"` or `"my_app_worker"`. Elixir modules carry the `Elixir.`
@@ -37,9 +36,8 @@ prefix the Elixir compiler gives them, so `IO` is `"Elixir.IO"` and
 `MyApp.Pricing` is `"Elixir.MyApp.Pricing"`. There is no separate registry of
 callable functions; if BEAM code could call it, so can you.
 
-**A timeout is required, not optional.** Every call form takes a `Duration`.
-This is deliberate: you are calling code that can block, loop, or wait for a
-message, and DREAM will not let you write a call that can hang forever.
+**A timeout is required.** Every call form takes a `Duration`, because the code
+you are calling can block, loop, or wait for a message.
 
 **The result is a `Result`.** The error type describes the *call*, not your
 application's idea of failure. A function that returns `{:error, :not_found}`
@@ -110,10 +108,9 @@ can be validated at boot and after a code reload.
 
 Use a declared import when the target and its types are stable. Use
 `Node::eval` when the target is decided at runtime, or when writing a
-declaration would just restate a single call site. Both forms use ordinary
-BEAM dispatch semantics: a VM-provided built-in such as
-`erlang:atom_to_list/1` can be the direct target and takes precedence over the
-stub body in `erlang.beam`.
+declaration would just restate a single call site. Both forms use ordinary BEAM
+dispatch semantics: a VM-provided built-in such as `erlang:atom_to_list/1` can
+be the direct target and takes precedence over the stub body in `erlang.beam`.
 
 ## Pick the form that matches where your code runs
 
@@ -135,8 +132,8 @@ fiber rather than the scheduler thread it is running on.
 Getting this wrong is caught rather than silently slow. Calling a `_blocking`
 form from inside a DREAM scheduler or fiber panics instead of deadlocking the
 VM, and calling it on a current-thread Tokio runtime panics too. From a
-multi-thread Tokio task it works but stalls that task, so prefer the async
-form there.
+multi-thread Tokio task it works but stalls that task, so prefer the async form
+there.
 
 If your target is dynamic but reused, parse it once:
 
@@ -182,7 +179,7 @@ match orders::boom_blocking(node, "invalid order".to_owned(), CALL_TIMEOUT) {
 }
 ```
 
-The ones worth knowing up front:
+The common variants:
 
 | Variant | What happened |
 | --- | --- |
@@ -191,9 +188,9 @@ The ones worth knowing up front:
 | `Undef` / `InvalidModuleName` | The target does not exist, or the name cannot be a BEAM atom. |
 | `Decode` | The call succeeded but the returned term is not the Rust type you asked for. |
 
-`EvalError` (for `eval`) and `ImportError` (for declared imports) cover the same
-ground with slightly different variants. Both keep the BEAM reason intact, so
-you can decode a structured error term instead of parsing a message.
+`EvalError` (for `eval`) and `ImportError` (for declared imports) cover the
+same ground with slightly different variants. Both keep the BEAM reason intact,
+so you can decode a structured error term instead of parsing a message.
 
 ## Where to go next
 

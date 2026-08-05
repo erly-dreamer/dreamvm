@@ -1,5 +1,10 @@
 # Erlang and Rust in one executable
 
+**Why this matters.** You can add Rust services to an existing rebar3/Erlang
+project and ship everything as a single binary. Your Erlang supervision trees
+own the Rust service lifecycle, and callers use the standard `gen_server`
+protocol.
+
 This example is for Erlang developers adding a Rust service to a rebar3
 project. The Erlang module starts a typed Rust counter, then calls it through
 the ordinary `gen_server` protocol. Both sides use the same tagged tuples.
@@ -77,3 +82,8 @@ subprocesses. The checked workflow also runs with an otherwise empty `PATH`, so
 it cannot borrow a system Erlang installation. Project plugins or hooks that
 invoke unrelated programs such as Git or a native compiler still need those
 programs on the development host.
+
+## What to read next
+
+- [Supervised counter](../supervised-counter/) for the Mix/Elixir equivalent
+- [Gleam interop](../gleam-interop/) for the Gleam equivalent

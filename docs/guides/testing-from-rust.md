@@ -76,7 +76,8 @@ isn't one.
 `load_erl` compiles Erlang source *inside* DREAM: it calls `erl_scan`,
 `erl_parse`, and `compile:forms/2` in the VM rather than shelling out to
 `erlc`. `eval_erl` and `eval_ex` evaluate short expressions the same way. The
-[interop testing example](../../examples/interop-testing/) is this test, runnable.
+[interop testing example](../../examples/interop-testing/) is this test,
+runnable.
 
 ## Know when to use inline source and when to use a fixture
 
@@ -198,11 +199,11 @@ wrapper.
 
 ## Where to go next
 
-- [Interop testing example](../../examples/interop-testing/): the live
-  protocol test, the committed-fixture path, and typed setup failures.
+- [Interop testing example](../../examples/interop-testing/): the live protocol
+  test, the committed-fixture path, and typed setup failures.
 - [`dreamvm-test` scope document](../crates/dreamvm-test.md): the complete
   helper inventory and current limits.
-- [Acceptance and compatibility testing](../rust-interop/09-acceptance.md):
-  how DREAM tests itself against C BEAM, and the oracle workflow.
+- [Acceptance and compatibility testing](../rust-interop/09-acceptance.md): how
+  DREAM tests itself against C BEAM, and the oracle workflow.
 - [Test across the boundary from Erlang, Elixir, or Gleam](testing-from-beam.md):
   the same boundary from a BEAM-side suite.

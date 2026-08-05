@@ -8,6 +8,26 @@ suite. Every entry below names the test, example, or compatibility row that
 proves it. Where a commonly claimed capability has only partial runnable
 proof, that is stated; nothing here is aspirational.
 
+## Highlights
+
+Before the full inventory, here's what DREAM can do today in plain terms:
+
+- **Run a full Phoenix LiveView app in a distributed cluster.** Three DREAM
+  nodes boot over mutual-TLS, serve LiveView pages, and broadcast PubSub and
+  Presence updates across nodes—the same stack production Elixir apps use.
+- **Boot a standard Mix release unmodified.** A `mix release` built for OTP
+  29.0.5 boots on DREAM using its own generated start scripts, with no
+  changes to the release.
+- **Run Rust services inside Erlang/Elixir supervision trees.** A typed Rust
+  service can be supervised by an Elixir supervisor, crash, and restart with
+  a fresh pid—just like an Erlang process would.
+- **Use Rust processes without any BEAM engine at all.** The `native-processes`
+  feature gives you pids, mailboxes, links, monitors, and supervision as a
+  pure Rust dependency, without needing Erlang or Elixir at all.
+- **Interop across Rust, Erlang, Elixir, and Gleam in one binary.** Each
+  language combination has a tested example that builds a single executable
+  and verifies cross-language calls.
+
 All acceptance tests named below run under `just acceptance`, which rejects a
 `SKIP` or `PENDING` result. Compatibility claims are pinned to OTP 29.0.5
 through `mise.toml`.

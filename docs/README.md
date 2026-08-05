@@ -1,23 +1,54 @@
 # DREAM documentation
 
-Start with the [project README](../README.md) for an overview and a runnable
-example. From here, choose the kind of help you need:
+New to DREAM? Read [Why DREAM](why-dream.md) for what the project is and who it
+helps, then [your first DREAM service](guides/getting-started.md) to build
+something. The [project README](../README.md) has a runnable example you can
+try in under a minute.
 
-- [Guides](guides/README.md) walk through complete Rust-first, BEAM-first,
-  native-extension, assembly, and operations tasks.
-- [Concepts](concepts/README.md) build the process, ownership, messaging, and
-  native-code mental models behind those tasks.
-- [Reference](reference/README.md) gives exact commands, configuration,
-  compatibility, support, and operational contracts.
-- [What works end-to-end today](what-works.md) lists the verified scenarios
-  (Phoenix LiveView cluster, Mix release, Rust and BEAM interop) and the test
-  or example that proves each.
+If a term is unfamiliar, the [glossary](glossary.md) defines the Rust, BEAM,
+and DREAM-specific vocabulary these pages share.
 
-The [Rust and BEAM interoperability guide](rust-interop/README.md) is the
-full public path for mixed-language applications. Its
-[Rust-first](rust-interop/11-coming-from-rust.md) and
-[BEAM-first](rust-interop/12-coming-from-erlang.md) entry points explain the
-vocabulary each audience is least likely to know.
+## How this tree is organised
+
+Four layers, by the question you are asking:
+
+| Layer | Answers | Where |
+| --- | --- | --- |
+| **Guides** | "How do I do X?" | [`guides/`](guides/README.md) |
+| **Concepts** | "Why does it work this way?" | [`concepts/`](concepts/README.md) |
+| **Reference** | "What exactly does this do?" | [`reference/`](reference/README.md) |
+| **Internals** | "How is it built, and why was it decided?" | design, decisions, crates, stewardship |
+
+The first three are written for people using DREAM. The fourth is written for
+people changing it. A user should never need an internal plan or a crate scope
+document to complete a supported workflow.
+
+## Start here
+
+- [Guides](guides/README.md) — the learning path, from a first Rust service
+  through cross-language calls, testing, assembly, and deployment. Both
+  Rust-first and BEAM-first routes.
+- [Concepts](concepts/README.md) — why it works this way: the
+  [process model](concepts/process-model.md),
+  [ownership and lifetime](concepts/ownership-and-lifetime.md),
+  [where the two type systems meet](concepts/type-systems.md),
+  [scheduling and fairness](concepts/scheduling.md),
+  [what BEAM compatibility means](concepts/beam-compatibility.md), and
+  [trust and isolation boundaries](concepts/trust-and-isolation.md).
+- [Reference](reference/README.md) — commands, configuration, compatibility,
+  and operational contracts.
+- [Glossary](glossary.md) — the shared vocabulary.
+
+## Before you rely on it
+
+- [What works end-to-end today](what-works.md) — verified scenarios, each with
+  the test or example that proves it.
+- [Known limitations](known-limitations.md) — user-visible gaps and what is not
+  supported.
+- [OTP parity gaps](otp-parity-gaps.md) — every known behavioral difference
+  from the pinned OTP release.
+- [Troubleshooting](guides/troubleshooting.md) — build, assembly, and first-run
+  problems.
 
 ## Contribute and understand the implementation
 
@@ -40,6 +71,11 @@ The rest of the tree is written primarily for maintainers and contributors:
 - [Upstream issues](upstream-issues.md) and
   [ecosystem footguns](upstream-footguns.md)
 
-Public guides may offer these pages as optional deeper reading. A user should
-not need the internal plan or a crate scope document to complete a supported
-workflow.
+## Adding a page
+
+Put it in the layer that matches the question it answers, and link it from that
+layer's index — an unlinked page is an invisible one. A page that teaches a
+workflow is a guide even if it is long; a page that lists fields or flags is
+reference even if it is short. When a guide and a reference cover the same
+ground, the guide should hand off to the reference by name rather than trying
+to be complete.

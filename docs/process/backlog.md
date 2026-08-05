@@ -1128,6 +1128,37 @@ The remaining items share the current `DistEvent::SpawnRequest` /
 
 ## Recurring maintenance and research
 
+- Dissolve `docs/rust-interop/` into the public four-layer split (`guides/`,
+  `concepts/`, `reference/`, internals). The directory is an artifact of the
+  interop buildout arc rather than an intended structure, so the end state is
+  no `rust-interop/` at all.
+
+  The work is editorial, not `git mv`: each numbered page carries one
+  subsystem end to end, fusing all three layers. `04-messaging.md` runs from
+  "Define a request once" (guide) through "Understand `Delivery<T>`" (concept)
+  to "Choose the right destination type" and "Trap OS signals" (reference).
+  Splitting those layers is what produces the concept pages; twelve pages pair
+  1:1 with an existing guide, and `concepts/README.md` documents each pairing
+  as the working arrangement until then.
+
+  Destinations: `11-coming-from-rust` and `12-coming-from-erlang` are
+  tutorials, so they belong in `guides/`; `cookbook.md` likewise. `13-lints`
+  is reference. `16-surface-inventory`, `17-contract-review-2026-07`,
+  `18-rustler-shim-roadmap`, and `known-issues.md` are maintainer records and
+  move to internals.
+
+  Code touchpoints, small and mechanical: the `surface_inventory.rs` xtask
+  hard-codes `docs/rust-interop/16-surface-inventory.md` as a constant, and
+  `crates/dreamvm-cli/src/lint_cmd/catalog.rs` prints `docs/rust-interop/{doc}`
+  to users at runtime. Roughly 150 further in-tree references are prose links
+  in ADRs, design docs, and crate rustdoc. Land the moves and the reference
+  updates together so no window has a dangling path.
+- `examples/interop-testing/fixtures/factorial-oracle.toml` still records
+  `otp_version = "29.0.1"`; it was not regenerated when the pin moved to
+  29.0.5. The values are patch-stable so no test is wrong, but the provenance
+  no longer matches the pin, and `cargo xtask check-version-stamps` does not
+  cover example oracles. Regenerate it and decide whether example oracles
+  belong in the stamp check.
 - Re-baseline the compiler-throughput rows now that Elixir is 1.20.2. The
   release completes type inference of all constructs including
   cross-dependency inference, so the EEx-200 and Plug.Debugger rows measure

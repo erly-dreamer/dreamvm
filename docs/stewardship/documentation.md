@@ -1,14 +1,14 @@
 # Documentation
 
-DREAM documentation should help a reader do something useful before asking
-them to understand how the VM is built. Public documentation starts with an
-outcome, teaches the vocabulary needed for that outcome, and adds detail in
-layers. Internal documentation records the design evidence and project state
-that maintainers need.
+DREAM documentation should welcome a new reader, help them understand why
+the project exists, and then help them do something useful. A reader who
+arrives knowing nothing about the BEAM should leave the entry points
+understanding what DREAM offers and whether it matters to them. A reader
+who has already decided to build should find a clear path to a working
+result.
 
-This page is the writing standard for READMEs, guides, examples, rustdoc, and
-maintainer documentation. It also defines the documentation work expected in
-every implementation change.
+Internal documentation records the design evidence and project state that
+maintainers need.
 
 ## Readers
 
@@ -32,42 +32,69 @@ goal. Bridge the other audience's missing vocabulary where it first matters.
 The top-level README and the documentation indexes may address all audiences
 because their job is routing.
 
+## Welcoming the reader
+
+The README and overview documents are the project's front door. Their job is
+to help someone who just arrived understand what DREAM is, why it exists, and
+what makes it worth their time. That means explaining the ideas, not just the
+API.
+
+A Rust developer who has never used Erlang needs to understand why the BEAM
+process model is interesting before a code example will mean much. An Elixir
+developer needs to understand what native Rust processes add beyond what NIFs
+or ports already provide. Conceptual framing, analogies to familiar tools,
+and clear statements of what makes this project different are how entry-point
+documents do their job. They are not filler.
+
+Entry-point documents (the README, Why DREAM, and documentation indexes)
+should lead with the ideas: what this is, who it helps, and why it matters.
+Code examples in these documents support the narrative. Guides and reference
+pages can lead with outcomes and examples because the reader has already
+decided to build.
+
 ## The documentation ladder
 
-A public page should climb only as high as its subject requires:
+Most public pages benefit from building up in layers. The exact order depends
+on the page's role, but the layers themselves are:
 
-1. **Outcome.** Say what the reader can accomplish and when this path is the
-   right one.
-2. **Smallest useful example.** Show a runnable command or a compiling snippet,
-   followed by the result the reader should observe.
-3. **Vocabulary bridge.** Explain unfamiliar BEAM ideas in Rust terms, or Rust
-   ideas in BEAM terms, close to the example that needs them.
-4. **Mental model and choices.** Explain the important objects, ownership, and
-   which API or workflow fits which job.
-5. **Contracts and limits.** Cover errors, cancellation, scheduling,
-   compatibility, performance characteristics, platform constraints, and
-   unsupported cases that affect use.
-6. **Optional internals.** Link to architecture or design material for readers
-   who want to go deeper. Label the link as implementation detail; do not make
-   internal reading a prerequisite for using the feature.
+- **Outcome.** What the reader can accomplish and when this path is the
+  right one.
+- **Smallest useful example.** A runnable command or compiling snippet,
+  followed by the result the reader should observe.
+- **Vocabulary bridge.** Explain unfamiliar BEAM ideas in Rust terms, or Rust
+  ideas in BEAM terms, close to the example that needs them.
+- **Mental model.** The important objects, ownership, and which API or
+  workflow fits which job.
+- **Contracts and limits.** Errors, cancellation, scheduling, compatibility,
+  performance characteristics, and unsupported cases.
+- **Optional internals.** Links to architecture or design material for readers
+  who want to go deeper. Label these as implementation detail; do not make
+  internal reading a prerequisite for using the feature.
 
-Do not open with crate layers, an ADR, a milestone, or the history of a design
-decision. Those facts may be essential internally, but they do not give a new
+In guides and reference pages, leading with the outcome and example often
+works well. In entry-point documents, leading with the mental model and
+motivation often works better, because the reader needs context before the
+example makes sense.
+
+Avoid opening any public page with crate layers, ADRs, milestones, or design
+history. Those facts may be essential internally, but they do not give a new
 reader a foothold.
 
 ## Public information architecture
 
 Public documentation has complementary surfaces:
 
-- The top-level `README.md` explains what DREAM is, demonstrates one useful
-  path, and routes readers by goal.
+- The top-level `README.md` explains what DREAM is, who it helps, demonstrates
+  one useful path, and routes readers by goal.
 - `docs/guides/` contains task-oriented tutorials and how-to guides. A guide
   helps a reader complete a workflow.
 - `docs/concepts/` builds mental models that apply across workflows.
 - `docs/reference/` collects precise, current contracts such as commands,
   configuration, compatibility, and supported limits.
-- Example READMEs are runnable end-to-end stories. Prefer an example that is
-  checked by the repository over a long untested snippet in prose.
+- Example READMEs are runnable end-to-end stories. An example should explain
+  *why* the demonstrated capability is interesting, not just *how* to run it.
+  Prefer an example that is checked by the repository over a long untested
+  snippet in prose.
 - Crate and item rustdoc teaches the public Rust API at the point of use.
 
 The task and concept material in `docs/rust-interop/` remains public. Its
@@ -145,23 +172,81 @@ side.
 
 ## Voice
 
-Write in short, concrete sentences. Start with what happens, not with an
-assessment of the design. Be friendly without hype.
+Write in short, concrete sentences. Start with what happens. Be friendly
+without hype, confident about what works, and straightforward about current
+limits.
 
-Remove these common smells from public prose:
+State limitations plainly and offer the next useful action. Let tests,
+differential evidence, and measurements carry important claims.
+
+### Say what a thing is
+
+Define by what something *is* and does, not by what it is not. "A process is
+scheduled by the VM rather than the OS" beats "a process is not an OS
+process"; "Rust services are compiled and linked in" beats "Rust is not
+interpreted."
+
+A negation earns its place when it states a real constraint the reader will
+hit (`Resources cannot cross distribution`), corrects a genuine
+false-friend collision between the two ecosystems, or names an error
+condition. It does not earn its place as a way to pre-empt a misreading.
+
+### Explain an idea once
+
+The first page where an idea appears carries the explanation. Every later
+page states the fact and links back. Four guides independently arguing why
+calls take an explicit timeout is four places to update and four chances to
+drift.
+
+When you find yourself re-deriving a rationale you know is written down
+elsewhere, link instead. If no page owns it yet, put it in the one a reader
+meets first.
+
+### Do not argue with the reader
+
+Explain the behavior, then stop. Prose that defends a design against an
+objection nobody raised makes the design sound doubtful and teaches the
+reader to look for a problem.
+
+In particular, do not explain a misreading. Fixing the wording that invited
+it is the whole fix; a paragraph about how someone *might* misread the
+sentence plants the misreading for every reader who did not have it.
+
+- Trim: "The `Duration` is not optional, and that is deliberate. An API with
+  no timeout would make waiting forever the default."
+- Keep: "Every call takes a `Duration`. The callee may have crashed, be
+  saturated, or live on a node that has gone away."
+
+### Get to the sentence
+
+Openers that announce a point delay it. Cut "Three details are worth
+naming", "One caveat worth internalising", "The catch is that", "It is worth
+noting that", and "The important thing here". The list or the sentence that
+follows is the content, and it is stronger without the throat-clearing.
+
+The same goes for closers that restate the paragraph above them in a more
+satisfied tone: "That is the honest boundary", "That is the trade that keeps
+it available", "That is exactly the point".
+
+### Common smells
+
+Remove these from public prose:
 
 - several paragraphs restating the purpose before showing the API;
 - review, audit, milestone, lane, or roadmap narration;
 - ADR numbers used as a substitute for explaining behavior;
-- filler such as *powerful*, *keystone*, *load-bearing*, *faithful*, *honest*,
-  or *production-grade*;
+- filler such as *powerful*, *keystone*, *load-bearing*, *faithful*,
+  *honest*, *clear-eyed*, or *production-grade*;
+- "that is deliberate" and its relatives, used to justify rather than
+  describe;
 - long defenses against objections the reader has not raised;
 - promises about work that is not usable yet; and
 - links to internal scope documents as the only explanation of a public
   contract.
 
-State limitations plainly and offer the next useful action. Let tests,
-differential evidence, and measurements carry important claims.
+These are patterns, not banned strings. The question for each is whether
+cutting it loses information the reader needed. If the sentence survives the
+cut with its meaning intact, it was decoration.
 
 ## Writing style
 
@@ -232,7 +317,10 @@ only discover the new behavior from tests, source, or the internal plan.
 
 Before merging public documentation, ask:
 
-- Can a new reader tell what they can do from the first paragraph?
+- Can a new reader tell what the project is and why it exists from the first
+  few paragraphs of an entry-point document?
+- Does the page give a reader who has never used Erlang enough context to
+  understand why DREAM's approach is interesting?
 - Is there a smallest useful, checked example or a direct link to one?
 - Does the page explain the first unfamiliar Rust or BEAM concept it uses?
 - Are API choices, errors, scheduling, ownership, and limitations clear at the
@@ -242,6 +330,15 @@ Before merging public documentation, ask:
 - Would the page still make sense to someone who has never read the internal
   docs tree?
 - Are deeper internals optional and clearly labeled?
+
+On the prose itself:
+
+- Is every idea explained once, with later mentions stating the fact and
+  linking back?
+- Does any paragraph defend a choice against an objection the reader has not
+  raised, or explain a way the text might be misread?
+- Do the definitions say what things are rather than what they are not?
+- Can any sentence be cut without losing information the reader needed?
 
 Maintainer documents may use project-internal vocabulary and status because
 their purpose is accountability and design continuity. The boundary is the

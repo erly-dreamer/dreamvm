@@ -1,0 +1,179 @@
+# Observability
+
+A native Rust process is an ordinary BEAM process from the outside, which means
+the tools you already use — `process_info/2`, `sys:get_state/1`, crashdumps —
+work on it. DREAM adds a few things on top for the parts that are genuinely
+new: Rust-owned state, resource handles, and the `tracing` ecosystem.
+
+This guide covers logging, inspecting processes from both sides, exposing
+service state, reading crashdumps, and health probes.
+
+## Logging and tracing
+
+DREAM bridges Erlang's `logger` and Rust's `tracing`. A `tracing::info!` in a
+Rust service and a `logger:info/1` in Erlang share one output destination and
+one set of filtering thresholds, so a request that crosses the boundary does
+not cross a logging boundary too.
+
+In development, logs go to stderr:
+
+```console
+DREAM_LOG_LEVEL=debug dreamvm daemon --config dream.toml
+```
+
+In production, configure structured logs with rotation in `dream.toml`:
+
+```toml
+[logging]
+level = "info"
+format = "json"
+file = "/var/log/dream/api.log"
+max_no_bytes = 104857600
+max_no_files = 5
+```
+
+To debug one component without raising the level everywhere, `DREAM_LOG` takes
+per-target filters:
+
+```console
+DREAM_LOG='dreamvm_sched=debug,my_app=trace' dreamvm daemon
+```
+
+`DREAM_LOG` takes precedence over `RUST_LOG` and affects host events only. Your
+own embedded Rust application keeps control of its own `tracing` subscriber
+rather than having DREAM reconfigure it underneath you.
+
+## Inspecting processes from BEAM code
+
+Native processes answer `process_info/2` like any other:
+
+```erlang
+process_info(NativePid, [status, message_queue_len, memory]).
+```
+
+`memory` covers VM-managed storage such as the mailbox. A native process
+holding a large `Vec` looks small here, so instrument the Rust side for
+Rust-side allocation.
+
+For a snapshot of every native process, `dreamvm:native_info/0` paginates:
+
+```erlang
+{Page, Continuation} = dreamvm:native_info().
+```
+
+`dreamvm:native_info/1` takes a pid and returns a map with the native process
+type, its process home, and resource usage. It returns `undefined` for a pid
+that is not a native process, which is how you tell the two kinds apart.
+
+## Inspecting processes from Rust
+
+Host control logic and tests can query without dropping into Erlang:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let Some(summary) = process.summary().await? else {
+    // The process has already exited.
+    return Ok(());
+};
+println!("mailbox depth: {}", summary.message_queue_len);
+```
+
+The `Option` is the interesting part: a process that has exited is a normal
+answer, not an error. Mailbox depth is the number to watch, because a queue
+growing without bound is the usual first symptom of a consumer that cannot keep
+up.
+
+## Exposing service state
+
+`sys:get_state/1` is how BEAM operators inspect a `gen_server`. A native
+service opts into the same treatment by implementing `Inspect`, with the option
+to redact fields that should not appear in an operator's terminal:
+
+```rust
+use dreamvm_native::prelude::*;
+use dreamvm_native::codec::Inspect;
+
+#[derive(Inspect)]
+struct CounterState {
+    count: u64,
+    #[inspect(redact)]
+    api_key: String,
+}
+
+impl TypedGenServer for Counter {
+    // ... type Calls, Cast, Info ...
+
+    fn inspect_state(&self) -> Option<&dyn Inspect> {
+        Some(&self.state)
+    }
+}
+```
+
+Queried from Erlang, the state comes back as a map:
+
+```erlang
+#{count := Count, api_key := '$redacted'} = dreamvm_native:get_state(CounterPid).
+```
+
+`dreamvm_native:get_state/1` uses the same `{system, From, get_state}` protocol
+`sys:get_state/1` does.
+
+Exposure is opt-in per service, and `#[inspect(redact)]` keeps individual
+fields out of an operator's terminal.
+
+## Crashdumps
+
+DREAM writes a diagnostic crashdump on an uncaught panic, or on request:
+
+```console
+kill -USR1 "$DREAM_PID"
+```
+
+Dumps are written both in OTP-compatible text and as structured CBOR. The CBOR
+form is queryable, which makes "what was stuck?" a question you can answer
+directly:
+
+```console
+dreamvm crashdump erl_crash.dump.cbor \
+  | jq '.processes[] | select(.message_queue_len > 100)'
+```
+
+The [diagnostic runbook](../diagnostic-runbook.md) has more investigation
+recipes.
+
+## Health probes and resource counts
+
+`dreamvm daemon --healthz-addr HOST:PORT` serves `/healthz` and `/readyz` for
+orchestrators such as Kubernetes.
+
+To watch for leaked Rust resources, `dreamvm:resource_info/0` reports live
+allocation counts per registered resource type:
+
+```erlang
+#{socket_handle := LiveCount} = dreamvm:resource_info().
+```
+
+A count that only grows is a handle that BEAM code is retaining, or a resource
+that is never being dropped.
+
+VM memory statistics are available from Rust:
+
+```rust
+let memory = node.memory_stats().await?;
+println!("total VM heap words: {}", memory.total_heap_words);
+```
+
+DREAM does not currently expose a Prometheus `/metrics` endpoint. Use the
+standard BEAM telemetry libraries for application metrics; they work here as
+they do on OTP.
+
+## What to read next
+
+- [Operator observability reference](../operator-observability.md) — the full
+  logging surface, the recent-event buffer, crashdump detail, external probes,
+  and current limits.
+- [Diagnostic runbook](../diagnostic-runbook.md) — symptom-first triage for a
+  live problem.
+- [Deployment](deployment.md) — configuration and health checking in context.
+- [Performance and scheduling](performance.md) — what the numbers above mean.

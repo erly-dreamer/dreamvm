@@ -13,8 +13,8 @@ functions that drive BEAM code, clusters, and virtual time, read
 ## Assemble, then test
 
 A BEAM-side test needs the Rust to be present, and Rust reaches the VM by being
-compiled into the executable. So the shape is: assemble the application-specific
-executable, then run your suite.
+compiled into the executable. So the shape is: assemble the
+application-specific executable, then run your suite.
 
 ```console
 dreamvm build --manifest dream.build.toml --output build/bin/dreamvm
@@ -166,8 +166,8 @@ have no BEAM-facing counterpart yet; they are Rust-side APIs today.
 
 ## Where to go next
 
-- [Supervised counter example](../../examples/supervised-counter/): the
-  ExUnit crash-and-restart suite.
+- [Supervised counter example](../../examples/supervised-counter/): the ExUnit
+  crash-and-restart suite.
 - [Ported NIF example](../../examples/ported-nif/): one suite, three runtimes,
   byte-identical results.
 - [Test across the boundary from Rust](testing-from-rust.md): clusters, fault

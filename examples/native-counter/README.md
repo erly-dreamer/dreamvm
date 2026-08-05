@@ -1,5 +1,14 @@
 # Native counter
 
+**Why this matters.** In a typical Rust application, if you want a long-lived
+stateful service you wire together a Tokio task, an `mpsc` channel, and some
+shutdown logic. That works for one service—but it doesn't give you crash
+isolation (one panic takes down everything sharing its thread), stable
+addressing (senders hold a channel, not a name), or automatic restart on
+failure. BEAM's process model solves all three with lightweight, isolated
+processes that a supervisor can restart. This example shows that model running
+in pure Rust, with no Erlang installation required.
+
 This example runs a typed Rust service inside an embedded DREAM VM. It covers:
 
 - defining a request and its reply type;

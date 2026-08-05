@@ -1,16 +1,58 @@
 # DREAM
 
-DREAM is a Rust implementation of a BEAM-compatible virtual machine. It loads
-`.beam` files, speaks Erlang distribution, and runs Rust services as ordinary
-BEAM processes with pids, mailboxes, links, monitors, and supervision.
-
-DREAM is not a new language and it is not a port of the C BEAM. Existing Erlang
-and Elixir code continues to use BEAM protocols. Rust code joins the same
-process model through the `dreamvm-native` SDK.
+DREAM stands for Daniel's Rusty Erlang Abstract Machine: a BEAM virtual machine
+written in Rust. It runs Erlang and Elixir applications, and lets Rust services
+join them as first-class BEAM processes with pids, mailboxes, links, monitors,
+and supervision. It can also run standalone, giving pure Rust applications the
+same process model without needing Erlang at all.
 
 The project is pre-1.0 and currently built from source. The supported reference
 toolchain is pinned in `mise.toml`; BEAM-compatible behavior is tested against
-OTP 29.0.1.
+OTP 29.0.5.
+
+## Why this matters
+
+The BEAM process model gives every unit of work a lightweight, isolated process
+with its own mailbox. When a process crashes, only that process dies, and its
+supervisor restarts it with clean state. Recovery is a property of how the
+system is structured rather than something each piece of code implements, which
+is why BEAM systems tend to survive failures nobody planned for. DREAM brings
+that model to Rust.
+
+If you are a Rust developer familiar with Tokio, think of DREAM as a runtime
+that gives every task a stable identity (pid), a dedicated message queue
+(mailbox), and a policy for what happens when it fails (supervisor). Tokio
+tasks share memory, so a panic in one can leave shared state inconsistent for
+the rest; DREAM processes share nothing, which is what makes restarting one a
+complete repair.
+
+### What makes this different
+
+Existing approaches to combining Rust and BEAM — NIFs, ports, sidecars — all
+keep Rust outside the process model, so it cannot be supervised, linked, or
+addressed by pid. DREAM puts Rust code inside it.
+
+|                      | NIF       | Port      | Sidecar   | DREAM    |
+|----------------------|-----------|-----------|-----------|----------|
+| Has a pid            | No (host) | No        | No        | Yes      |
+| Own mailbox          | No        | Binary    | No        | Yes      |
+| Links and monitors   | No        | Exit only | No        | Yes      |
+| Supervisor restarts  | No        | Yes       | External  | Yes      |
+| Crash isolation      | None      | OS proc   | Network   | Process  |
+| Call overhead        | ~0        | Pipe      | Network   | Message  |
+| Distribution         | No        | No        | Manual    | Built-in |
+
+### Who is this for?
+
+- Rust developers who want lightweight supervised processes, actor-style
+  messaging, and crash isolation.
+- Elixir and Erlang teams who want to move work to Rust without giving up
+  supervision, distribution, and hot code reloading.
+- Mixed teams building applications where some components belong in Rust and
+  others in Elixir or Erlang.
+
+[Why DREAM](docs/why-dream.md) explains the design in more depth, including
+when another approach is simpler.
 
 ## Run a typed Rust service
 
@@ -47,9 +89,9 @@ shutdown: Drained
 ```
 
 The example has one production dependency, `dreamvm-native`, with only the
-`native-processes` feature enabled. It leaves out the BEAM bytecode engine and
-does not require Erlang or Elixir at runtime. `just gate` checks both the
-program and its dependency graph.
+`native-processes` feature enabled. It gives you the full process model (pids,
+mailboxes, supervision, and all three process homes) without needing Erlang or
+Elixir at all. `just gate` checks both the program and its dependency graph.
 
 After [building and installing `dreamvm`](docs/install.md), create a new native
 project with the same capability:
@@ -61,7 +103,8 @@ cargo test
 ```
 
 The generated project carries the exact SDK sources bundled with the `dreamvm`
-executable while DREAM's crates remain unpublished.
+executable, so it still builds after being copied away from your checkout,
+while DREAM's crates remain unpublished.
 
 For a new application that keeps Erlang, Elixir, or Gleam beside its Rust code,
 choose that language explicitly:
@@ -75,19 +118,22 @@ dreamvm new --gleam my-gleam-app
 These starters include the language project, a typed Rust service, and the
 `dream.build.toml` used to assemble them into one executable.
 
-Applications that only need DREAM's Rust process model can leave the BEAM
-engine out of the executable:
+Applications that only need DREAM's Rust process model can run without Erlang
+or Elixir entirely:
 
 ```toml
 [dependencies]
 dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 ```
 
-This keeps pids, mailboxes, links, monitors, supervision, and the async,
-thread, and fiber process homes. It leaves out bytecode execution, BIFs, ETS,
-ports, distribution, code loading, and runtime bundles. The ordinary
-`dreamvm-native = "..."` declaration enables the complete BEAM-capable runtime.
-DREAM's crates are currently source-only, so the path points into a checkout.
+This gives you pids, mailboxes, links, monitors, supervision, and the async,
+thread, and fiber process homes in a pure Rust dependency. To also run Erlang,
+Elixir, or Gleam code, use the default feature set instead. DREAM's crates are
+currently source-only, so the path points into a checkout.
+
+To see how Rust processes map onto the runtime, work through the
+[process homes guide](docs/guides/process-homes.md) or run the
+[process-homes example](examples/process-homes/).
 
 ## Choose an example
 
@@ -96,7 +142,7 @@ teaches.
 
 | If you want to... | Start with | What it shows |
 | --- | --- | --- |
-| Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failed async worker is replaced behind the same registered name, with no BEAM runtime payload. |
+| Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failed async worker is replaced behind the same registered name, in pure Rust with no Erlang required. |
 | Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows the host runtime. |
 | Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol across the three native process styles. |
 | Call Erlang or Elixir functions from Rust | [Calling BEAM](examples/calling-beam/) | Typed imports and dynamic eval, the same call from three process homes, and what each failure looks like in Rust. |
@@ -114,15 +160,15 @@ Erlang, Elixir, or Gleam supervision trees. BEAM callers use the normal
 `gen_server` protocol; DREAM does not add a separate bridge protocol.
 
 `dreamvm build` assembles mixed-language applications into standalone
-executables. The generated Cargo project includes DREAM's currently
-unpublished sources, so it can be copied away from the original checkout and
-built there. See the [assembly guide](docs/rust-interop/07-assembly.md) and
+executables. The generated Cargo project includes DREAM's currently unpublished
+sources, so it can be copied away from the original checkout and built there.
+See the [assembly guide](docs/guides/assembly.md) and
 [installation requirements](docs/install.md).
 
-## Run BEAM code
+## Run Erlang and Elixir
 
-A default source build embeds the pinned OTP and Elixir module trees. Build it
-and run the committed factorial fixture:
+A default source build includes the Erlang and Elixir standard libraries. Build
+it and run the committed factorial fixture:
 
 ```console
 mise install
@@ -138,15 +184,20 @@ Expected output:
 2432902008176640000
 ```
 
-The build currently expects the erly repository at `../erly/`. `mise install`
-provides the toolchains needed to build the embedded OTP and Elixir archives.
-The resulting default binary carries those archives and does not need a system
-OTP installation to run them.
+The build currently expects the [erly](https://github.com/dreamvm/erly)
+repository checked out at `../erly/`. `mise install` provides the toolchains
+needed to build the included Erlang and Elixir standard libraries. The
+resulting binary does not need a separate Erlang or Elixir installation to run
+them.
 
 The CLI also provides `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`,
-`elixir`, `elixirc`, `iex`, and `mix` compatibility entry points. See the
+`elixir`, `elixirc`, `iex`, and `mix` compatibility entry points, so an
+existing Mix or rebar3 workflow runs on DREAM without being rewritten. See the
 [installation guide](docs/install.md) before placing them on `PATH`; DREAM does
 not currently publish crates or prebuilt release archives.
+
+The [BEAM compatibility matrix](docs/beam-compat-matrix.md) records what is
+supported, module by module.
 
 ## Rust and BEAM together
 
@@ -157,15 +208,14 @@ The Rust SDK is designed around a few rules:
   sending without implementation-specific wrappers.
 - Runtime capabilities are explicit through `Node`, `Fiber`, and native call
   contexts.
-- Blocking, suspension, cancellation, and shutdown behavior should be visible
-  in the API contract.
+- Blocking, suspension, cancellation, and shutdown behavior are visible in the
+  API contract.
 - External projects depend on the `dreamvm-native` facade rather than DREAM's
   internal crates.
 
-Start with the [Rust interop guide](docs/rust-interop/README.md). The
+Start with [your first DREAM service](docs/guides/getting-started.md). The
 [guides index](docs/guides/README.md) routes Rust-first and BEAM-first
-workflows, including checked examples for native services, embedding, and
-mixed-language applications.
+workflows, from the process model through testing, assembly, and deployment.
 
 ## Current status
 
@@ -185,7 +235,10 @@ are documented additive extensions.
 
 ## Documentation
 
+The [Guides](docs/guides/README.md) are the primary learning path.
+
 - [Documentation index](docs/README.md)
+- [Guides](docs/guides/README.md)
 - [Why DREAM](docs/why-dream.md)
 - [Installation](docs/install.md)
 - [Known limitations](docs/known-limitations.md)
@@ -196,8 +249,8 @@ are documented additive extensions.
 ## Contributing
 
 Read [AGENTS.md](AGENTS.md) and the
-[repository orientation](docs/process/bootstrap.md) before changing the VM.
-The canonical checks are:
+[repository orientation](docs/process/bootstrap.md) before changing the VM. The
+canonical checks are:
 
 ```console
 just gate
@@ -205,10 +258,10 @@ just preflight
 ```
 
 `just gate` is required before each commit. `just preflight` prepares and
-verifies its release prerequisites, then runs the full workspace build,
-nextest suite, doctests, Rust SDK consumer modes, launcher differential, and
-integrity checks. A fresh checkout needs one toolchain setup command before
-the first preflight:
+verifies its release prerequisites, then runs the full workspace build, nextest
+suite, doctests, Rust SDK consumer modes, launcher differential, and integrity
+checks. A fresh checkout needs one toolchain setup command before the first
+preflight:
 
 ```console
 mise install

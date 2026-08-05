@@ -1,0 +1,79 @@
+# Scheduling and fairness
+
+The BEAM runs millions of processes on a handful of OS threads and still
+answers a request that arrived a moment ago. That is not a consequence of
+processes being cheap. It is a consequence of the VM being able to take a
+thread back.
+
+## Preemption without cooperation
+
+Most concurrency runtimes are cooperative: a task runs until it yields, and a
+task that never yields owns its thread until it finishes. Under load, one
+expensive operation delays everything sharing that thread, and the delay lands
+on whoever was unlucky.
+
+The BEAM charges each process *reductions* for the work it performs and
+suspends it when the budget runs out. Nothing in the process asked to yield;
+the VM took the thread back. Latency therefore stays bounded by the budget
+rather than by the worst-behaved piece of code in the system.
+
+This is the property that makes the rest of the model usable. Isolation stops a
+failure from spreading, and preemption stops a *slow* process from spreading
+either.
+
+## Native code is the exception
+
+Reduction accounting works because the VM executes the bytecode and can count
+it. Natively compiled Rust is opaque: DREAM cannot know that a function is
+about to spend a second in a loop.
+
+So native code declares its own cost, and fairness there depends on the author
+rather than the VM:
+
+- A `#[bif]` is charged 1 reduction by default, and declares more when its work
+  scales with an argument.
+- A BIF that only knows its cost at runtime can charge explicitly.
+- Work that cannot be bounded should leave the scheduler entirely.
+
+The asymmetry matters more than the mechanics. In BEAM code fairness is free;
+in native code you are responsible for it, and the guarantee stops at the
+boundary of what you declared.
+
+## Three homes because Rust suspends three ways
+
+The BEAM has one execution model, so an Erlang process needs no choice about
+where it runs. Rust arrives with three, and pretending otherwise would mean
+picking one and making the other two awkward.
+
+- **Async** code suspends with `.await`, on an executor that is not the VM's.
+- **Blocking** code suspends by occupying a thread, which is fine if the thread
+  is its own.
+- **Sequential** code suspends by waiting on a message, which reads naturally
+  and needs a stack to resume onto.
+
+Each process home matches one of these, and choosing correctly is mostly a
+matter of matching the home to how your code already waits. A fiber gives you a
+sequential *style*, not permission to block; a thread process makes blocking
+safe by giving it somewhere private to happen.
+
+The dirty schedulers serve the same purpose for BIFs: a separate pool where
+work that would monopolize a normal scheduler thread can take as long as it
+needs.
+
+## Why blocking is expensive here specifically
+
+Blocking a thread in a thread-per-request server delays one request. Blocking a
+scheduler thread delays every process assigned to it, none of which is related
+to the work being done.
+
+The cost is therefore paid by the wrong party, and it shows up as tail latency
+somewhere unconnected to the code that caused it. The symptom appears far from
+the cause, which is what makes it a hazard rather than a performance note.
+
+## Related
+
+- [Process homes](../guides/process-homes.md) covers the choice in practice.
+- [Environment and suspension](../guides/env-and-suspend.md) lists what counts
+  as a yield point in each home.
+- [Performance and scheduling](../guides/performance.md) covers measurement and
+  message-shape costs.

@@ -1,0 +1,125 @@
+# Embedding DREAM in a Rust application
+
+Most descriptions of BEAM interoperability assume the BEAM is in charge and
+your code is a guest. Embedding inverts that: your Rust binary owns `main()`,
+its CLI, its configuration, and its Tokio runtime, and DREAM runs inside it as
+a library.
+
+Use this when you have a Rust application that wants supervised processes,
+crash isolation, or access to the Erlang and Elixir ecosystems, and rewriting
+it as a BEAM release is not the trade you want to make.
+
+The runnable version is the [tokio-host example](../../examples/tokio-host/).
+
+## Native-only or full BEAM
+
+Two Cargo feature configurations, and the choice is about dependencies, not
+capability tiers:
+
+- **Native-only** — the process model alone: pids, mailboxes, links, monitors,
+  supervision, and all three process homes, with no BEAM engine. A pure Rust
+  dependency for applications that never load Erlang or Elixir code.
+- **Full BEAM** (the default) — adds the engine, so the same application can
+  load and run Erlang, Elixir, and Gleam.
+
+```toml
+# Native-only. DREAM is not published to crates.io yet, so this is a path
+# dependency into a checkout.
+[dependencies]
+dreamvm-native = { path = "../path/to/dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+```
+
+Leave the default features on for the full BEAM build.
+
+## Lend your Tokio runtime
+
+DREAM does not need OS threads of its own if you already run Tokio. Hand it the
+current runtime handle and it borrows it:
+
+```rust
+use std::time::Duration;
+use dreamvm_native::prelude::*;
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let vm = Vm::start(
+        VmConfig::new().tokio_handle(tokio::runtime::Handle::current())
+    ).await?;
+    // ...
+}
+```
+
+Borrowing means what it says: your application keeps ownership, and stopping
+the VM does not stop your runtime. Async DREAM processes become tasks on the
+runtime you already have, rather than a second thread pool competing with it.
+
+Omit `tokio_handle` and the VM builds and owns its own runtime, which is the
+right choice when the host is not already async.
+
+## Give the VM BEAM code
+
+In a full-BEAM build, `VmConfig::new()` starts with an empty code path — the VM
+has no opinion about where your modules live. Point it at the libraries you
+need and name any application it should start:
+
+```rust
+let config = VmConfig::new()
+    .tokio_handle(tokio::runtime::Handle::current())
+    .library_dirs([otp_root.join("lib"), elixir_root.join("lib")])
+    .start_application("elixir");
+```
+
+Native-only applications skip this entirely.
+
+## Async and blocking APIs
+
+Every operation has both forms. Inside a Tokio task, use the async ones:
+
+```rust
+let svc = vm.node()
+    .spawn_service(ServiceSpec::typed(|| Multiplier))
+    .await?;
+
+let product = svc
+    .call(Multiply { value: 6, by: 7 }, Duration::from_secs(1))
+    .await?;
+```
+
+Outside async context — a dedicated thread, or a plain synchronous `main` — use
+`Vm::start_blocking`, `spawn_service_blocking`, and `call_blocking`. The
+`_blocking` variants are not a lesser API; they are the correct one when there
+is no executor to yield to. Calling them from inside an async task is the
+mistake to avoid, because it stalls that executor thread.
+
+## Shutdown
+
+```rust
+let shutdown = vm.stop().await?;
+
+if shutdown != ShutdownOutcome::Drained {
+    return Err("DREAM stopped without a clean drain".into());
+}
+```
+
+`stop().await` (or `stop_blocking()`) drains the VM: supervisors stop their
+children, and the VM waits for processes to finish. `Drained` is the only
+outcome meaning everything exited on its own — see
+[Errors and process lifecycle](errors-and-lifecycle.md) for the others.
+
+When `stop` returns, a borrowed Tokio runtime is still running. Your
+application continues, or shuts down on its own schedule. That is the whole
+point of embedding: DREAM's lifetime is a span inside your program, not the
+other way around.
+
+## What to read next
+
+- [Ownership and lifetime](../concepts/ownership-and-lifetime.md) — who owns
+  the VM, and what stopping versus dropping commits.
+- [Application assembly](assembly.md) — packaging a mixed application into one
+  executable.
+- [Process homes](process-homes.md) — which processes land on the borrowed
+  runtime.
+- [Tokio host example](../../examples/tokio-host/) — this guide as a checked
+  program.
+- [Embedded Elixir example](../../examples/embedded-elixir/) — an Elixir
+  application inside a Rust host, on owned and borrowed runtimes.

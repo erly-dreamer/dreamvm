@@ -1,10 +1,13 @@
 # Gleam and Rust in one executable
 
-This example is for Gleam developers who want a Rust service behind an
-ordinary BEAM protocol. Gleam starts a typed Rust counter with
-`dreamvm:spawn_native/3`, then calls it twice with `gen_server:call/2`. Both
-halves use the same tagged tuples, so there is no project-specific bridge
-layer.
+**Why this matters.** You can add Rust services to a Gleam application and have
+them communicate through ordinary BEAM messages. The Rust service gets a pid
+and participates in supervision just like a Gleam or Erlang process.
+
+This example is for Gleam developers who want a Rust service behind an ordinary
+BEAM protocol. Gleam starts a typed Rust counter with `dreamvm:spawn_native/3`,
+then calls it twice with `gen_server:call/2`. Both halves use the same tagged
+tuples, so there is no project-specific bridge layer.
 
 The project keeps the boundary small:
 
@@ -75,11 +78,10 @@ The first run prints:
 {<<"source-baseline">>,<<"resource-baseline\n">>}
 ```
 
-Edit the string in `development_snapshot` or
-`priv/overlay-marker.txt`, then repeat the export and run commands. Gleam
-rebuilds `build/erlang-shipment`, and `-pa` makes that application take
-precedence over the immutable copy in the executable. Remove `-pa` to run the
-bundled release snapshot again.
+Edit the string in `development_snapshot` or `priv/overlay-marker.txt`, then
+repeat the export and run commands. Gleam rebuilds `build/erlang-shipment`, and
+`-pa` makes that application take precedence over the immutable copy in the
+executable. Remove `-pa` to run the bundled release snapshot again.
 
 The checked workflow gives Gleam an otherwise empty `PATH`, so its Erlang
 compiler subprocesses cannot borrow host `erl`, `erlc`, or `escript`. The Gleam
@@ -89,3 +91,8 @@ disable network access. A dependency-bearing project may still need registry
 credentials and network access on its first build. If a project invokes Git, a
 native compiler, or another program, add that program's directory after
 `$DREAM_TOOLS` on `PATH` deliberately.
+
+## What to read next
+
+- [Supervised counter](../supervised-counter/) for the Elixir equivalent
+- [Erlang interop](../erlang-interop/) for the Erlang/rebar3 equivalent

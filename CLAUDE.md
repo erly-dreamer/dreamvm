@@ -2,10 +2,12 @@
 
 ## What this project is
 
-DREAM (Daniel's Rusty Erlang Abstract Machine) is a Rust implementation of a
-BEAM-compatible VM built on erly primitives. It loads `.beam` files, speaks
-Erlang distribution, and lets Rust services participate in the BEAM process
-model. It is a ground-up implementation, not a port of the C BEAM.
+DREAM (Daniel's Rusty Erlang Abstract Machine) is a BEAM virtual machine
+written in Rust on erly primitives. It runs Erlang and Elixir applications and
+lets Rust services join them as first-class BEAM processes. It participates in
+Erlang distribution and can also run standalone, giving pure Rust applications
+the BEAM process model without needing Erlang at all. It is a ground-up
+implementation, not a port of the C BEAM.
 
 v0.7.0 is the latest tagged internal milestone. The current v0.8 work focuses
 on Rust and BEAM interoperability: a coherent public Rust SDK, runtime

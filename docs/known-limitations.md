@@ -1,16 +1,19 @@
 # Known limitations
 
-This page lists current user-visible limits, not completed work or old milestone
-history. Compatibility statements use the OTP version pinned in `mise.toml`.
+DREAM is pre-1.0. This page lists the current user-visible gaps and
+incompatibilities. For what DREAM can do today, including Phoenix LiveView,
+distributed clusters, and mixed Rust/BEAM applications, see
+[What works end-to-end](what-works.md).
 
-DREAM is pre-1.0. APIs and packaging may change before the stability gate; see
-[versioning and stability](decisions/0007-versioning-and-stability.md).
+Compatibility statements below use the OTP version pinned in `mise.toml`
+(currently OTP 29.0.5). APIs and packaging may change before the stability
+gate; see [versioning and stability](decisions/0007-versioning-and-stability.md).
 
 ## Availability
 
 - DREAM is built from source. Crates are not published to crates.io and there
   are no supported prebuilt archives.
-- The source workspace expects erly at `../erly/` and uses `mise.toml` for the
+- The source workspace expects [erly](https://github.com/dreamvm/erly) at `../erly/` and uses `mise.toml` for the
   tested Rust, Erlang, Elixir, and Gleam toolchains.
 
 See [Installing DREAM](install.md) for the current supported path.

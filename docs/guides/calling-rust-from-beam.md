@@ -3,8 +3,8 @@
 Erlang, Elixir, and Gleam code running on DREAM can call Rust without a bridge
 layer, a port, or a NIF `.so`. The Rust appears as an ordinary module function
 or an ordinary process, and callers use the syntax they already use. This guide
-covers that direction. For the opposite one (Rust calling into BEAM code),
-read [Call BEAM code from Rust](calling-beam-from-rust.md).
+covers that direction. For the opposite one (Rust calling into BEAM code), read
+[Call BEAM code from Rust](calling-beam-from-rust.md).
 
 ## First decide: a function, or a process?
 
@@ -189,8 +189,8 @@ fn checksum(binary: &[u8]) -> u64 { … }
 In-process Rust is not a sandbox. Native code shares the VM's address space, so
 a panic or a memory error in Rust is a problem for the whole VM in a way that a
 crashing Erlang process is not. DREAM's typed boundary removes whole categories
-of mistake (you are not hand-decoding terms or managing term lifetimes), but
-it cannot contain arbitrary unsafe behavior. Work that must not be able to take
+of mistake (you are not hand-decoding terms or managing term lifetimes), but it
+cannot contain arbitrary unsafe behavior. Work that must not be able to take
 down the VM belongs in a separate OS process.
 
 ## If you already have a Rustler NIF
@@ -206,8 +206,8 @@ against both.
 
 ## Where to go next
 
-- [Native extension example](../../examples/native-extension/): functions,
-  Rust state, and live configuration.
+- [Native extension example](../../examples/native-extension/): functions, Rust
+  state, and live configuration.
 - [Writing native functions](../rust-interop/19-native-functions.md): the
   complete reference for both authoring doors, scheduling, and limits.
 - [Choose where native Rust runs](../rust-interop/01-tiers.md): picking a

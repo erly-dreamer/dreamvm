@@ -1,5 +1,10 @@
 # Testing Erlang and Rust together
 
+**Why this matters.** You can test Erlang and Rust code together in a single
+process, without needing a separate Erlang installation or test runner. Write
+your Erlang test code inline or use precompiled fixtures, and verify
+cross-language behavior in ordinary Rust tests.
+
 This example tests an Erlang module and its Rust service in one running DREAM
 VM. `checkout_guard.erl` makes an ordinary `gen_server:call/2`; the registered
 process is a typed Rust service. The test compiles the small Erlang module in
@@ -7,8 +12,8 @@ memory, loads it, and checks the decisions returned through the real protocol.
 
 The second test shows the durable-fixture path. It loads DREAM's committed
 `factorial.beam` fixture and replays results captured from OTP 29.0.1. Use that
-shape for larger modules and compatibility tests where the reference bytes
-must not be produced by the VM under test.
+shape for larger modules and compatibility tests where the reference bytes must
+not be produced by the VM under test.
 
 The third test removes every OTP discovery path and matches
 `TestVmError::NoOtpRoot`. Setup failures are typed, so a test can distinguish a
@@ -36,8 +41,8 @@ test result: ok. 3 passed; 0 failed
 
 `LiveVm::with_otp()` first checks `DREAM_OTP_ROOT`, then asks the `erl` on
 `PATH` for its OTP root. It uses the compiler modules from that tree inside
-DREAM; it does not invoke `erlc`. The committed factorial test uses
-`Vm::new()` and needs no installed OTP at runtime.
+DREAM; it does not invoke `erlc`. The committed factorial test uses `Vm::new()`
+and needs no installed OTP at runtime.
 
 Choose `LiveVm` when registered processes or mailbox state must survive across
 several operations. Choose `Vm` for self-contained module calls; every call
@@ -50,3 +55,7 @@ package versions once releases are available.
 
 Start with [`tests/interop.rs`](tests/interop.rs). The source comments explain
 when to use inline Erlang and when to keep a compiled fixture and oracle.
+
+## What to read next
+
+- [Calling BEAM](../calling-beam/) for the call patterns being tested

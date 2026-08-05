@@ -1,0 +1,116 @@
+# Distributed clusters
+
+Distribution lets several VM instances — nodes — behave as one system.
+Processes send messages across node boundaries with the same syntax they use
+locally, and nodes can monitor each other for failure.
+
+DREAM speaks the Erlang distribution protocol, so a DREAM node clusters with
+other DREAM nodes and the ordinary distributed libraries (`pg`, `global`,
+`mnesia`) work on top of it.
+
+## Location transparency, and its limits
+
+The reason distribution is worth the trouble is that `send`, `cast`, and `call`
+do not change shape when the target is on another node. Code written against a
+local process usually works unchanged against a remote one.
+
+The part that is not transparent is failure. A local call fails when the callee
+crashes; a remote call additionally fails when the network partitions, when the
+remote node dies, or when it is merely slow. This is why every DREAM call takes
+an explicit timeout — across a network, "wait until it answers" is not a
+policy.
+
+## Starting a node
+
+A node needs a name and a cookie:
+
+```console
+# Node 1
+dreamvm daemon --name n1@127.0.0.1 --cookie mycluster
+
+# Node 2
+dreamvm daemon --name n2@127.0.0.1 --cookie mycluster
+```
+
+`--name` is the fully-qualified `name@host`. `--cookie` is the shared secret
+authenticating the distribution handshake; nodes with different cookies cannot
+connect. Without `--cookie`, DREAM uses `~/.erlang.cookie`, creating it if
+absent.
+
+The cookie is authentication, not authorization. A node that connects is a peer
+with full access, so distribution belongs on a trusted network or behind mutual
+TLS — not exposed to the internet with a strong cookie and nothing else.
+
+## Discovery and EPMD
+
+Nodes find each other's ports through EPMD, the Erlang Port Mapper Daemon. By
+default DREAM runs in `auto` mode: it uses an existing EPMD if one is reachable
+and starts an embedded one otherwise, so a single-host cluster needs no setup.
+Use `--epmd-mode embedded` or `external` when your environment requires a
+specific arrangement.
+
+Connections are established lazily, when one node first tries to reach another
+— by sending to a remote process, or explicitly with `net_adm:ping/1`.
+
+## Process groups with `pg`
+
+`pg` maintains named groups of processes across the cluster. A join on one node
+propagates to the others, which makes it the usual foundation for pub/sub and
+for work distribution across available workers.
+
+```erlang
+%% Join the calling process to a group.
+pg:join(my_workers, self()).
+
+%% Every member, cluster-wide.
+Pids = pg:get_members(my_workers).
+```
+
+`pg` is eventually consistent: during a partition each side sees its own
+members, and the views merge on reconnect. Treat a member list as a recent
+snapshot.
+
+## Global names with `global`
+
+`global` registers a name to exactly one process across the whole cluster.
+
+```erlang
+%% Register a cluster-wide singleton.
+global:register_name(my_singleton, self()).
+
+%% Send to it by name from any node.
+global:send(my_singleton, {hello, cluster}).
+```
+
+`global` chooses consistency where `pg` chooses availability: it takes locks to
+keep a name unique, and if two partitions each register the same name, it
+resolves the conflict when they reconnect — which means one of those processes
+loses. Design for that outcome rather than assuming it cannot happen.
+
+## Verified cluster behaviour
+
+The acceptance suite exercises clustered scenarios:
+
+- **Phoenix LiveView across nodes** — three DREAM nodes forming a mutual-TLS
+  cluster, serving LiveView with PubSub and Presence.
+- **Node loss** — a node killed with `SIGKILL`, with survivors staying up and
+  continuing to serve.
+- **Rolling reloads** — native code rolled out across the cluster while
+  sessions stay active.
+- **Distributed storage** — `global` names and `mnesia` converging after
+  partitions and node churn.
+
+[What works end-to-end today](../what-works.md) names the test behind each.
+
+## What to read next
+
+- [Trust and isolation boundaries](../concepts/trust-and-isolation.md) — what
+  the cookie does and does not protect.
+- [Deployment](deployment.md) — running the nodes you are clustering, and the
+  [deployment reference](../deploy-guide.md) for `systemd` and Kubernetes.
+- [Diagnostic runbook](../diagnostic-runbook.md) — when a node will not join,
+  or cross-node messages do not arrive.
+- [Phoenix and LiveView](phoenix-liveview.md) — the fullest clustered example.
+- [Observability](observability.md) — watching a cluster in production.
+- [Test from Rust](testing-from-rust.md) — a hermetic in-process cluster with
+  deterministic node failure and network faults.
