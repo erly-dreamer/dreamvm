@@ -44,7 +44,10 @@ behaviour callbacks through. Design and the verified phoenix_live_view
   sources/dreamvm_liveview_adapter.ex` with no Hex dependencies, and the
   fixture stays decoupled from the pinned phoenix_live_view version
   (undefined-remote warnings at compile are expected). Commit the fixture
-  with `git add -f`.
+  with `git add -f`. `elixirc` bakes the absolute source path into the
+  `Dbgi`/`Docs`/`CInf` chunks, so after recompiling run
+  `cargo xtask normalize-fixture-paths` to rewrite those to the in-tree
+  relative path (preserves `module_md5`; idempotent).
 
 ## Boundaries
 

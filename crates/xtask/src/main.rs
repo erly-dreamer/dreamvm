@@ -181,6 +181,11 @@
 //!   OTP toolchain not required. It accepts new pre-compiled fixtures and
 //!   recipe-generated fixtures, but refuses changed, previously recorded
 //!   Erlang sources because a hash-only refresh cannot prove the bytecode.
+//! - `normalize-fixture-paths` -- strip machine/slot-specific absolute source
+//!   paths from committed Elixir `.beam` fixtures by rewriting the `Dbgi`,
+//!   `Docs`, `CInf`, and `Attr` chunks to carry the in-tree relative source
+//!   path. Run after `elixirc`; `module_md5` is preserved (those chunks are
+//!   outside `beam_lib:md5_chunks/0`). Idempotent.
 //! - `check-bif-duplicates` -- walk the inventory-collected BIFs and the
 //!   static `PROCESS_BIF_REGISTRY`, assert each `(module, name, arity)` triple
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
@@ -244,6 +249,7 @@ mod fixtures;
 mod inspect_native_code;
 mod install;
 mod mfa_set;
+mod normalize_fixture_paths;
 mod oracle;
 mod preflight;
 mod prune_worktrees;
@@ -288,6 +294,12 @@ fn main() {
         Some("check-fixture-provenance") => exit_on_err(fixtures::cmd_check_fixture_provenance()),
         Some("refresh-fixture-provenance") => {
             exit_on_err(fixtures::cmd_refresh_fixture_provenance())
+        }
+        Some("normalize-fixture-paths") => {
+            let remaining: Vec<String> = args.collect();
+            exit_on_err(normalize_fixture_paths::cmd_normalize_fixture_paths(
+                &remaining,
+            ))
         }
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
         Some("gen-counters-oracle") => exit_on_err(oracle::gen_counters_oracle()),
@@ -495,6 +507,10 @@ fn usage() {
     eprintln!(
         "  refresh-fixture-provenance  record new precompiled/recipe fixture hashes without \
          recompiling; refuses changed Erlang sources"
+    );
+    eprintln!(
+        "  normalize-fixture-paths  rewrite Elixir .beam fixture Dbgi/Docs/CInf/Attr to carry \
+         the relative source path; run after elixirc; idempotent"
     );
     eprintln!(
         "  install              produce the OTP-compatible DREAM install tree under \

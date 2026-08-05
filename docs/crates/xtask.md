@@ -171,6 +171,12 @@ Fixture management:
   recipe-generated assembly/escript fixtures without OTP. It refuses to
   update a changed, previously recorded `.erl` source because a hash-only
   refresh cannot prove that its `.beam` was rebuilt.
+- `normalize-fixture-paths`: rewrite committed Elixir `.beam` fixtures so
+  the `Dbgi`, `Docs`, `CInf`, and `Attr` chunks carry the in-tree relative
+  source path instead of the absolute host/slot path `elixirc` bakes in.
+  `module_md5` is preserved (none of those chunks are in
+  `beam_lib:md5_chunks/0`). Elixir fixtures must be run through this after
+  `elixirc`; idempotent.
 
 Reporting + lifecycle:
 
@@ -384,7 +390,13 @@ never part of any shipped crate's compiled output.
   producers, validate their match contract, and persist their canonical
   records.
 - `erly-beam-format`: parse OTP `.beam` ImpT/ExpT chunks in
-  `bif-gap-sweep`.
+  `bif-gap-sweep`; parse, chunk-rewrite, and re-emit `.beam` fixtures in
+  `normalize-fixture-paths`.
+- `erly-etf`: decode and re-encode the `Dbgi`/`Docs`/`CInf`/`Attr` ETF
+  payloads (handling the compressed `Dbgi`/`Docs` wrapper) in
+  `normalize-fixture-paths`.
+- `flate2`: re-compress `Dbgi`/`Docs` chunk payloads after rewriting paths
+  in `normalize-fixture-paths`.
 - `sha2` / `digest`: source-file hashing for fixture provenance.
 - `zip`: inspect ordered runtime and application archives for exact published
   BEAM entries in the offline boot AOT inventory.
