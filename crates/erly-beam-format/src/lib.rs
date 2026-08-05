@@ -101,7 +101,9 @@ pub use erly_symbols::{Atom, AtomError};
 
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineFile, LineTable, Local};
 pub use error::{BeamError, EncodeError};
-pub use iff::{AtomEncoding, ChunkId, ParsedBeam, RawChunk, module_md5_from_chunks};
+pub use iff::{
+    AtomEncoding, Chunk, ChunkId, ParsedBeam, RawChunk, encode_chunks, module_md5_from_chunks,
+};
 
 /// Return `true` if `bytes` looks like a BEAM IFF container.
 ///

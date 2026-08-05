@@ -188,6 +188,30 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   file that OTP itself emits. Round-trip property: `parse(bytes).
   encode()? == bytes` for fixtures whose original emitter zeroed
   the pads (every modern OTP/Elixir/Gleam toolchain does).
+- **Modify-and-rewrite (raw chunk substitution).** The verbatim encode
+  path re-emits a parsed BEAM unchanged. The modify-and-rewrite companion
+  lets a caller substitute one or more chunk payloads before re-emit, so
+  a metadata-only rewrite (for example normalizing an absolute build
+  path baked into an Elixir fixture's `Dbgi` / `Docs` ETF payload) does
+  not require a full structural re-encoder.
+  - `pub struct Chunk { pub id: ChunkId, pub data: Vec<u8> }` -- the
+    owned write-side chunk. `RawChunk` borrows straight out of parsed
+    input (zero-copy fast path); `Chunk` owns its bytes so a caller can
+    edit a payload.
+  - `ParsedBeam::to_chunks(&self) -> Vec<Chunk>` -- copy every chunk
+    into owned storage, detaching the input borrow. Mutation is ordinary
+    `Vec<Chunk>` ops (find-and-replace `.data`, `retain`, `push`); there
+    is no builder API, because `Vec<Chunk>` is already a good one.
+  - `pub fn encode_chunks(chunks: &[Chunk]) -> Result<Vec<u8>,
+    EncodeError>` -- re-emit from owned chunks. Shares the per-chunk
+    writer and the OTP-mandatory chunk gate with `ParsedBeam::encode`
+    over a private accessor trait, so the two paths cannot drift.
+  The caller decodes and re-encodes ETF-bearing chunks (`Attr`, `CInf`,
+  `Dbgi`, `Docs`, `LitT`) through `erly-etf`; this crate splices the new
+  raw bytes. `Attr`, `CInf`, `Dbgi`, and `Docs` are outside
+  `beam_lib:md5_chunks/0`, so substituting any of them preserves
+  `module_md5`: a metadata-only rewrite does not change module identity.
+  Modified files are not expected to byte-match the original.
 - **Errors.** `BeamError` covers truncation, bad magic, bad form
   size, non-ASCII chunk id, chunk size exceeding form size, atom
   table missing or structurally malformed (`AtomTableMalformed`),
@@ -269,13 +293,16 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   parsed) and inverting that form on encode. Engineering reason:
   this is a well-scoped but non-trivial change (six per-chunk
   encoders plus the wire-form preservation layer), not yet
-  budgeted. The current verbatim-bytes path satisfies all
-  existing round-trip tests and is the safer baseline. Modified
-  files are not expected to byte-match the original; the
-  verbatim path handles the unmodified round-trip, and a
-  canonical-form re-encoder (not wire-form-preserving) would
-  serve the modify-and-rewrite path without the preservation
-  burden.
+  budgeted. The current verbatim-bytes path satisfies all existing
+  round-trip tests and is the safer baseline. The modify-and-rewrite
+  primitive that lands now (raw chunk substitution via `Chunk` /
+  `to_chunks` / `encode_chunks`) lets a caller splice new payload bytes
+  without a structural encoder: a caller that re-encodes an ETF-bearing
+  chunk through `erly-etf` already gets modify-and-rewrite. A
+  canonical-form structural re-encoder (rebuilding `AtU8`, `ExpT`,
+  `LitT`, etc. from their decoded structs) remains deferred as the
+  layer above raw substitution; no current caller needs to rebuild a
+  chunk from its decoded form rather than from bytes it produced itself.
 
 ### Speculative ergonomics (ship when a caller anchors the shape)
 
@@ -284,14 +311,15 @@ domain-completeness gaps. Per `scope-and-completeness.md`, "no
 caller yet" is a valid reason to wait for speculative ergonomics:
 the functional surface is complete without them.
 
-- **Mutating builder API ("build a BEAM from scratch").** The
-  encode path (`ParsedBeam::encode`) re-emits valid BEAM bytes
-  from a parsed value, serving the read-and-round-trip contract.
-  A from-scratch builder is additive convenience for code-
-  generation tools; its shape is unanchored until a caller
-  surfaces a concrete authoring workload. Pre-1.0, shape is the
-  cheapest thing to change, so a wrong guess costs a rename later
-  and waiting costs nothing.
+- **From-scratch builder ("build a BEAM from scratch").**
+  Modify-and-rewrite is now anchored (DREAM normalizes absolute paths
+  baked into Elixir fixture `Dbgi` / `Docs` chunks via `to_chunks` /
+  `encode_chunks`); that path mutates raw payloads on a parsed value and
+  needs no builder. A from-scratch authoring builder remains additive
+  convenience for code-generation tools, unanchored until a caller
+  surfaces a concrete authoring workload. Pre-1.0, shape is the cheapest
+  thing to change; `Vec<Chunk>` already covers modify-and-rewrite, so
+  waiting costs nothing.
 - **Structural decoder for `Docs` (EEP 48).** The raw `Term`
   exposed by `documentation()` is the complete EEP 48 surface:
   callers can walk the `docs_v1` record (anno, beam_language,
@@ -329,6 +357,13 @@ the functional surface is complete without them.
   pad-byte non-canonicalities, which the property tests assert do
   not appear in our committed fixtures). `EncodeError` covers the
   unreachable-in-practice 4 GiB overflow case without panicking.
+- Modify-and-rewrite surface: `Chunk { id, data: Vec<u8> }`,
+  `ParsedBeam::to_chunks`, and `encode_chunks(&[Chunk])`, sharing the
+  per-chunk writer and the mandatory-chunk gate with `ParsedBeam::encode`
+  over a private accessor trait. Zero-substitution round-trips identically
+  to `encode()`; substituting a chunk payload re-parses with the new bytes
+  and leaves every other chunk verbatim; substituting an MD5-insignificant
+  chunk (`Dbgi`/`Docs`/`CInf`/`Attr`) preserves `module_md5`.
 - Differential oracle (per ADR 0008) at
   `crates/erly-beam-format/tests/fixtures/beam_oracle.toml`,
   generated by `cargo xtask gen-beam-format-oracle` driving
@@ -423,6 +458,12 @@ the functional surface is complete without them.
   not a freshly-generated arbitrary-BEAM property; arbitrary
   BEAM generation is open-ended and not justified by a current
   caller.
+- **Modify-and-rewrite tests** (`tests/rewrite.rs`): zero-substitution
+  round-trip against `encode()`; payload substitution re-parses with the
+  new bytes and every other chunk unchanged; substituting
+  `Dbgi`/`Docs`/`CInf`/`Attr` preserves `module_md5`; and the owned encode
+  path enforces the OTP-mandatory chunk gate. Fixtured on
+  `elixir_simple.beam`.
 - **Differential oracle (ADR 0008).**
   `crates/erly-beam-format/tests/fixtures/beam_oracle.toml`
   pinned by `cargo xtask gen-beam-format-oracle`. Inputs are

@@ -96,6 +96,51 @@ pub struct RawChunk<'a> {
     pub data: &'a [u8],
 }
 
+/// An owned BEAM chunk: the write-side companion to [`RawChunk`].
+///
+/// `RawChunk` borrows its payload straight out of parsed input (zero-copy
+/// fast path). `Chunk` owns its bytes, so a caller can substitute a payload
+/// before re-emit: parse, call [`ParsedBeam::to_chunks`], edit the bytes of
+/// the chunk(s) you want to change (decode and re-encode an ETF-bearing chunk
+/// through `erly-etf`, for example), then [`encode_chunks`].
+///
+/// Substituting the payload of `Dbgi`, `Docs`, `CInf`, or `Attr` does not
+/// change a module's `module_md5`: none of those ids are in the MD5
+/// significant-chunk set (`beam_lib:md5_chunks/0`), so a metadata-only
+/// rewrite preserves module identity. See [`module_md5_from_chunks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    /// 4-byte ASCII chunk identifier.
+    pub id: ChunkId,
+    /// Owned chunk payload bytes (without the trailing 4-byte alignment pad).
+    pub data: Vec<u8>,
+}
+
+/// Private accessor shared by the borrowed ([`RawChunk`]) and owned
+/// ([`Chunk`]) chunk types so the encode path has one implementation.
+trait BeamChunk {
+    fn id(&self) -> ChunkId;
+    fn data(&self) -> &[u8];
+}
+
+impl<'a> BeamChunk for RawChunk<'a> {
+    fn id(&self) -> ChunkId {
+        self.id
+    }
+    fn data(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl BeamChunk for Chunk {
+    fn id(&self) -> ChunkId {
+        self.id
+    }
+    fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 impl<'a> ParsedBeam<'a> {
     /// Parse a BEAM IFF form from raw bytes.
     ///
@@ -379,70 +424,25 @@ impl<'a> ParsedBeam<'a> {
     /// fixture whose original emitter zeroed the pad bytes (every
     /// modern OTP/Elixir/Gleam toolchain does).
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        // pad_len(n): number of zero bytes needed to align n to 4 bytes.
-        fn pad_len(n: usize) -> usize {
-            (4 - n % 4) % 4
-        }
+        encode_inner(&self.chunks)
+    }
 
-        // Validate mandatory chunks before allocating anything. OTP
-        // `beam_lib:mandatory_chunks/0` (`lib/stdlib/src/beam_lib.erl:1391-1392`)
-        // names these four; a BEAM missing any of them is rejected on load.
-        for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
-            if !self.chunks.iter().any(|c| &c.id == required) {
-                return Err(EncodeError::MandatoryChunkMissing { id: *required });
-            }
-        }
-
-        // Validate each chunk's payload fits in a u32 before doing any
-        // allocation; surface the first overflow with the chunk id.
-        for chunk in &self.chunks {
-            if chunk.data.len() > u32::MAX as usize {
-                return Err(EncodeError::ChunkSizeOverflow {
-                    id: chunk.id,
-                    size: chunk.data.len(),
-                });
-            }
-        }
-
-        // form_size = 4 (b"BEAM" tag) + sum of all chunk wire bytes.
-        // Use checked_add so a pathological aggregate is caught rather
-        // than wrapping silently. The two `checked_add` overflow paths
-        // saturate `size` at `usize::MAX` because the true total is by
-        // construction not representable in `usize` (the actual figure
-        // would require a wider type). The third path (`u32::try_from`)
-        // reports the real `usize` total.
-        let chunks_total = self
-            .chunks
+    /// Copy every chunk into owned storage, detaching the input borrow.
+    ///
+    /// Entry point for modify-and-rewrite: take `to_chunks`, edit the
+    /// [`Chunk`] payloads you want to change (the caller decodes and
+    /// re-encodes ETF-bearing chunks through `erly-etf`), then
+    /// [`encode_chunks`]. The decoded atom table is not carried: chunk
+    /// substitution works on raw payloads, and a caller that decodes an
+    /// ETF-bearing chunk re-encodes it independently.
+    pub fn to_chunks(&self) -> Vec<Chunk> {
+        self.chunks
             .iter()
-            .map(|c| 8 + c.data.len() + pad_len(c.data.len()))
-            .try_fold(0usize, |acc, n| acc.checked_add(n))
-            .ok_or(EncodeError::FormSizeOverflow { size: usize::MAX })?;
-        let form_size = 4usize
-            .checked_add(chunks_total)
-            .ok_or(EncodeError::FormSizeOverflow { size: usize::MAX })?;
-
-        let form_size_u32 = u32::try_from(form_size)
-            .map_err(|_| EncodeError::FormSizeOverflow { size: form_size })?;
-        let total_size = 8 + form_size;
-        let mut out = Vec::with_capacity(total_size);
-
-        // IFF header.
-        out.extend_from_slice(b"FOR1");
-        out.extend_from_slice(&form_size_u32.to_be_bytes());
-        out.extend_from_slice(b"BEAM");
-
-        // Chunks, in original order.
-        for chunk in &self.chunks {
-            // Safety: validated above that all chunk sizes fit in u32.
-            let chunk_size_u32 = chunk.data.len() as u32;
-            out.extend_from_slice(&chunk.id);
-            out.extend_from_slice(&chunk_size_u32.to_be_bytes());
-            out.extend_from_slice(chunk.data);
-            let pad = pad_len(chunk.data.len());
-            out.extend(std::iter::repeat_n(0u8, pad));
-        }
-
-        Ok(out)
+            .map(|c| Chunk {
+                id: c.id,
+                data: c.data.to_vec(),
+            })
+            .collect()
     }
 
     /// Compute the module's MD5 identity, matching `beam_lib:md5/1` and
@@ -495,6 +495,96 @@ fn chunk_data_end(
             size,
             actual: available,
         })
+}
+
+/// Re-emit a BEAM IFF form from owned chunks.
+///
+/// The modify-and-rewrite companion to [`ParsedBeam::encode`]: take a parsed
+/// BEAM with [`ParsedBeam::to_chunks`], edit chunk payloads in place (the
+/// caller decodes and re-encodes ETF-bearing chunks through `erly-etf`), then
+/// re-emit with this function. Unchanged chunks round-trip verbatim.
+///
+/// The same OTP-mandatory chunk gate (`Code`, `ExpT`, `ImpT`, `StrT`) and the
+/// same 4 GiB overflow checks apply as [`ParsedBeam::encode`]; they surface as
+/// the same [`EncodeError`] variants. Modified files are not expected to
+/// byte-match the original.
+pub fn encode_chunks(chunks: &[Chunk]) -> Result<Vec<u8>, EncodeError> {
+    encode_inner(chunks)
+}
+
+/// Encode implementation shared by the borrowed ([`ParsedBeam::encode`]) and
+/// owned ([`encode_chunks`]) paths. `BeamChunk` is private: it exists to give
+/// the two chunk types one encode implementation, not to extend the public
+/// surface.
+fn encode_inner<C: BeamChunk>(chunks: &[C]) -> Result<Vec<u8>, EncodeError> {
+    // pad_len(n): number of zero bytes needed to align n to 4 bytes.
+    fn pad_len(n: usize) -> usize {
+        (4 - n % 4) % 4
+    }
+
+    // Validate mandatory chunks before allocating anything. OTP
+    // `beam_lib:mandatory_chunks/0` (`lib/stdlib/src/beam_lib.erl:1391-1392`)
+    // names these four; a BEAM missing any of them is rejected on load.
+    for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
+        if !chunks.iter().any(|c| c.id() == *required) {
+            return Err(EncodeError::MandatoryChunkMissing { id: *required });
+        }
+    }
+
+    // Validate each chunk's payload fits in a u32 before doing any
+    // allocation; surface the first overflow with the chunk id.
+    for chunk in chunks {
+        let data = chunk.data();
+        if data.len() > u32::MAX as usize {
+            return Err(EncodeError::ChunkSizeOverflow {
+                id: chunk.id(),
+                size: data.len(),
+            });
+        }
+    }
+
+    // form_size = 4 (b"BEAM" tag) + sum of all chunk wire bytes.
+    // Use checked_add so a pathological aggregate is caught rather
+    // than wrapping silently. The two `checked_add` overflow paths
+    // saturate `size` at `usize::MAX` because the true total is by
+    // construction not representable in `usize` (the actual figure
+    // would require a wider type). The third path (`u32::try_from`)
+    // reports the real `usize` total.
+    let chunks_total = chunks
+        .iter()
+        .map(|c| {
+            let data = c.data();
+            8 + data.len() + pad_len(data.len())
+        })
+        .try_fold(0usize, |acc, n| acc.checked_add(n))
+        .ok_or(EncodeError::FormSizeOverflow { size: usize::MAX })?;
+    let form_size = 4usize
+        .checked_add(chunks_total)
+        .ok_or(EncodeError::FormSizeOverflow { size: usize::MAX })?;
+
+    let form_size_u32 =
+        u32::try_from(form_size).map_err(|_| EncodeError::FormSizeOverflow { size: form_size })?;
+    let total_size = 8 + form_size;
+    let mut out = Vec::with_capacity(total_size);
+
+    // IFF header.
+    out.extend_from_slice(b"FOR1");
+    out.extend_from_slice(&form_size_u32.to_be_bytes());
+    out.extend_from_slice(b"BEAM");
+
+    // Chunks, in original order.
+    for chunk in chunks {
+        let data = chunk.data();
+        // Safety: validated above that all chunk sizes fit in u32.
+        let chunk_size_u32 = data.len() as u32;
+        out.extend_from_slice(&chunk.id());
+        out.extend_from_slice(&chunk_size_u32.to_be_bytes());
+        out.extend_from_slice(data);
+        let pad = pad_len(data.len());
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    Ok(out)
 }
 
 /// Compute the module MD5 per `beam_lib:md5/1` from a slice of raw chunks.
