@@ -817,11 +817,11 @@ impl Coverage {
     }
 
     fn json(self) -> Value {
-        let basis_points = if self.source_entries == 0 {
-            0
-        } else {
-            self.admitted_entries.saturating_mul(10_000) / self.source_entries
-        };
+        let basis_points = self
+            .admitted_entries
+            .saturating_mul(10_000)
+            .checked_div(self.source_entries)
+            .unwrap_or(0);
         json!({
             "coverage_ceiling": {
                 "source_entries": self.source_entries,

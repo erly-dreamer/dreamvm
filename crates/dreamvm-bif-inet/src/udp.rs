@@ -2446,7 +2446,7 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                         level,
                         optname,
                         val,
-                    } => {
+                    }
                         if crate::raw_sockopt::raw_setsockopt(
                             &*inner.sock_handle,
                             level,
@@ -2454,10 +2454,9 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                             &val,
                         )
                         .is_err()
-                        {
+                        => {
                             return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                         }
-                    }
                     _ => {}
                 }
                 // `{mode, binary | list}` (and the bare `binary` / `list`

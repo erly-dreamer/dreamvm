@@ -3012,7 +3012,7 @@ impl ReplaceSegments {
         // dropping empty prefixes -- OTP only emits an `Untouched` element
         // when `MPos > Pos` (a non-empty span).
         let mut elems: Vec<Vec<u8>> = Vec::new();
-        for (prefix, repl) in self.prefixes.into_iter().zip(self.replacements.into_iter()) {
+        for (prefix, repl) in self.prefixes.into_iter().zip(self.replacements) {
             if !prefix.is_empty() {
                 elems.push(prefix);
             }

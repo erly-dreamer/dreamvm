@@ -359,7 +359,7 @@ impl Encoder<'_> {
             }
             ReprView::HamtMap(hamt) => {
                 let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
-                pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                pairs.sort_by_key(|(ak, _)| *ak);
                 self.push_u8(TAG_MAP_EXT);
                 self.push_u32_be(wire_u32(pairs.len(), "map arity")?);
                 pending.push(EncodeFrame::SortedHamtPairs { pairs, index: 0 });

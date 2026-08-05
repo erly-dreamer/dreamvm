@@ -8061,7 +8061,7 @@ mod tests {
         // Listen on loopback so a "localhost" connect lands on it.
         let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
         let lref = rref_term(&listen);
-        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as i64;
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port"));
 
         // Accept on a background OS thread that drives the listener's inner
         // handle via the shared runtime's `block_on` (the proven round-trip

@@ -170,11 +170,10 @@ fn system_profile_runnable_procs_drops_self_messages() {
         match sched.run_one() {
             RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
             RunResult::Exception(pid, err) if pid == worker => panic!("worker raised: {err:?}"),
-            RunResult::Drained => {
-                if worker_exited {
+            RunResult::Drained
+                if worker_exited => {
                     break;
                 }
-            }
             _ => {}
         }
     }

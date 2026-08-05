@@ -431,7 +431,7 @@ impl Encoder {
                     self.write_empty_object(indent);
                 } else {
                     let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
-                    pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                    pairs.sort_by_key(|(ak, _)| *ak);
                     self.out.push(b'{');
                     let mut first = true;
                     for (k, v) in pairs {

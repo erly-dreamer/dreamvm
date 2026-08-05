@@ -209,7 +209,7 @@ fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(dreamvm_term::Pid, Atom)>, 
             Some((process.pid.clone(), ty))
         })
         .collect();
-    natives.sort_by(|a, b| a.0.to_erly().cmp(&b.0.to_erly()));
+    natives.sort_by_key(|a| a.0.to_erly());
     (natives, visited)
 }
 

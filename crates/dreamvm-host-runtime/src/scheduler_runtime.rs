@@ -1031,9 +1031,15 @@ impl SchedulerRuntime {
         for notify in &self.sibling_notifies {
             notify.notify_one();
         }
-        self.sibling_threads
-            .drain(..)
-            .fold(false, |panicked, thread| thread.join().is_err() || panicked)
+        // Join every sibling thread (do not short-circuit on the first
+        // panic; leaving a thread unjoined would orphan it).
+        let mut panicked = false;
+        for thread in self.sibling_threads.drain(..) {
+            if thread.join().is_err() {
+                panicked = true;
+            }
+        }
+        panicked
     }
 
     fn release_runtime(&mut self) {

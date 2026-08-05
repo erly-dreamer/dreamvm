@@ -355,14 +355,11 @@ fn proc_lib_crash_report_surfaces_real_reason() {
 fn is_badarg_from_logger_ets(err: &dreamvm_interp::InterpError) -> bool {
     use dreamvm_interp::InterpError;
     match err {
-        InterpError::Exception(exc) => {
-            if exc.class == dreamvm_error::Class::Error {
+        InterpError::Exception(exc)
+            if exc.class == dreamvm_error::Class::Error => {
                 let reason_str = format!("{:?}", exc.value);
                 reason_str.contains("badarg") && !reason_str.contains("test_init_crash_reason")
-            } else {
-                false
             }
-        }
         _ => false,
     }
 }

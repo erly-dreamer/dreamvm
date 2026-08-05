@@ -181,11 +181,10 @@ fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
                 exit_val = Some(val);
                 break;
             }
-            RunResult::Yielded(p) | RunResult::Exited(p, _, _) if p == sibling => {
-                if parked && exit_val.is_none() {
+            RunResult::Yielded(p) | RunResult::Exited(p, _, _) if p == sibling
+                && parked && exit_val.is_none() => {
                     sibling_slots_during_park += 1;
                 }
-            }
             RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
             _ => {}
         }

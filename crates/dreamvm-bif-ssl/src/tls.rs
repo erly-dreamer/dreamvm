@@ -3140,11 +3140,7 @@ fn read_stat_counter(c: &SocketCounters, name: &str) -> u64 {
         "recv_max" => c.recv_max.load(Relaxed),
         "recv_avg" => {
             let cnt = c.recv_cnt.load(Relaxed);
-            if cnt == 0 {
-                0
-            } else {
-                c.recv_oct.load(Relaxed) / cnt
-            }
+            c.recv_oct.load(Relaxed).checked_div(cnt).unwrap_or(0)
         }
         "recv_dvi" => 0,
         "send_oct" => c.send_oct.load(Relaxed),
@@ -3152,11 +3148,7 @@ fn read_stat_counter(c: &SocketCounters, name: &str) -> u64 {
         "send_max" => c.send_max.load(Relaxed),
         "send_avg" => {
             let cnt = c.send_cnt.load(Relaxed);
-            if cnt == 0 {
-                0
-            } else {
-                c.send_oct.load(Relaxed) / cnt
-            }
+            c.send_oct.load(Relaxed).checked_div(cnt).unwrap_or(0)
         }
         "send_pend" => 0,
         _ => 0,

@@ -9229,11 +9229,10 @@ fn fused_tail_cycle_admitted(module: &DreamModule, members: &[SccMember]) -> boo
         let mut saw_member_tail = false;
         for instr in &module.instructions[s..e] {
             match instr {
-                Instruction::Label { n } => {
-                    if !seen_labels.insert(*n) {
+                Instruction::Label { n }
+                    if !seen_labels.insert(*n) => {
                         return false;
                     }
-                }
                 Instruction::Call { .. } => return false,
                 Instruction::CallOnly { label, arity } => {
                     if label_arities.get(&label.0).copied() != Some(*arity) {
@@ -10637,14 +10636,14 @@ fn emit_instrs(
                 }
             }
 
-            Instruction::FuncInfo { .. } => {
+            Instruction::FuncInfo { .. }
                 // Reaching FuncInfo at runtime = no clause matched. Leaf mode
                 // returns DEOPT (re-run raises function_clause); recursion mode
                 // UNWINDS at this ip (the reconstructed interp run raises the
                 // function_clause with the faithful recursive stacktrace). A
                 // FuncInfo never actually appears in a head slice (the slice ends
                 // before the next prologue), so this is defensive either way.
-                if !block_terminated {
+                if !block_terminated => {
                     if rec.is_some() || process_mode {
                         builder.ins().jump(deopt_block, &[]);
                     } else {
@@ -10653,10 +10652,9 @@ fn emit_instrs(
                     }
                     block_terminated = true;
                 }
-            }
 
-            Instruction::Return => {
-                if !block_terminated {
+            Instruction::Return
+                if !block_terminated => {
                     if let Some(return_block) = fused_return_block {
                         if typed_hot_state {
                             let raw = lattice.vals.get(&0).copied().unwrap_or_else(|| {
@@ -10709,7 +10707,6 @@ fn emit_instrs(
                     }
                     block_terminated = true;
                 }
-            }
 
             Instruction::Move { src, dst } => {
                 if block_terminated {

@@ -649,20 +649,12 @@ impl StatsSnapshot {
     /// `recv_avg` = `recv_oct / recv_cnt` (integer division, 0 when no receives),
     /// matching OTP's running-average rounding closely enough for the snapshot.
     pub(crate) fn recv_avg(&self) -> u64 {
-        if self.recv_cnt == 0 {
-            0
-        } else {
-            self.recv_oct / self.recv_cnt
-        }
+        self.recv_oct.checked_div(self.recv_cnt).unwrap_or(0)
     }
 
     /// `send_avg` = `send_oct / send_cnt` (integer division, 0 when no sends).
     pub(crate) fn send_avg(&self) -> u64 {
-        if self.send_cnt == 0 {
-            0
-        } else {
-            self.send_oct / self.send_cnt
-        }
+        self.send_oct.checked_div(self.send_cnt).unwrap_or(0)
     }
 }
 

@@ -142,7 +142,7 @@ pub fn render_report(report: &Term) -> String {
             .join(", "),
         ReprView::HamtMap(hamt) => {
             let mut pairs: Vec<_> = hamt.iter().collect();
-            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            pairs.sort_by_key(|(ak, _)| *ak);
             pairs
                 .iter()
                 .map(|(k, v)| format!("{k}: {v}"))
@@ -275,7 +275,7 @@ pub fn flatten_meta(meta: &Term) -> Vec<(String, String)> {
             .collect(),
         ReprView::HamtMap(hamt) => {
             let mut pairs: Vec<_> = hamt.iter().collect();
-            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            pairs.sort_by_key(|(ak, _)| *ak);
             pairs
                 .iter()
                 .map(|(k, v)| (render_chardata(k), render_meta_value(v)))

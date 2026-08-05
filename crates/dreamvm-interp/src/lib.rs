@@ -9736,11 +9736,10 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // dests up front exactly as the `!` operator's site does -- the
         // known-issues register's env.send silent-Ok divergence.
         match to.view() {
-            ReprView::Atom(name_idx) => {
-                if ctx.table.whereis_name(name_idx).is_none() {
+            ReprView::Atom(name_idx)
+                if ctx.table.whereis_name(name_idx).is_none() => {
                     return Err(Exception::badarg_no_interner());
                 }
-            }
             ReprView::Tuple(fields) if fields.len() == 2 => {
                 if let (ReprView::Atom(name_idx), ReprView::Atom(node_idx)) =
                     (fields[0].view(), fields[1].view())

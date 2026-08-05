@@ -167,12 +167,11 @@ pub fn verify_node_name_pin(cert: &CertificateDer<'_>, node: &NodeName) -> Resul
     if let Ok(Some(san_ext)) = x509.tbs_certificate.subject_alternative_name() {
         for gn in &san_ext.value.general_names {
             match gn {
-                GeneralName::DNSName(dns) => {
-                    if dns.eq_ignore_ascii_case(host) {
+                GeneralName::DNSName(dns)
+                    if dns.eq_ignore_ascii_case(host) => {
                         tracing::trace!(host, san = dns, "CN/SAN pin: SAN DNS match");
                         return Ok(());
                     }
-                }
                 GeneralName::IPAddress(bytes) => {
                     // Parse the raw bytes to a textual IP and compare. The node
                     // host might be "127.0.0.1" or "::1" etc.

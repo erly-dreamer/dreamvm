@@ -996,7 +996,7 @@ fn start_compound(term: &Term, policy: DreamToEtfPolicy) -> Result<DreamToEtfSte
             // The HAMT has no canonical iterator order, so this is the one
             // source-side width allocation retained by the converter.
             let mut pairs: Vec<(&Term, &Term)> = map.iter().collect();
-            pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+            pairs.sort_by_key(|(left, _)| *left);
             let capacity = pairs.len();
             scan_map_key(
                 DreamMapPairs::Hamt(pairs),

@@ -2956,7 +2956,7 @@ impl Scheduler {
                     .fanout_process_list_query(SubstrateQuery::ProcessKillerList { reply })
                 {
                     let mut entries = self.render_break_process_entries();
-                    entries.sort_by(|a, b| b.pid.id().cmp(&a.pid.id()));
+                    entries.sort_by_key(|e| std::cmp::Reverse(e.pid.id()));
                     let _ = reply.send(entries);
                 }
             }

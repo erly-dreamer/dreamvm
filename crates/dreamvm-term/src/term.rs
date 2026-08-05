@@ -3368,7 +3368,7 @@ fn display_term_iterative(root: &Term, f: &mut std::fmt::Formatter<'_>) -> std::
                 }
                 ReprView::HamtMap(map) => {
                     let mut pairs: Vec<(&Term, &Term)> = map.iter().collect();
-                    pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                    pairs.sort_by_key(|(left, _)| *left);
                     f.write_str("#{")?;
                     if pairs.is_empty() {
                         f.write_str("}")?;
@@ -6034,7 +6034,7 @@ mod deep_comparison_tests {
             ReprView::HamtMap(map) => {
                 7u8.hash(state);
                 let mut pairs: Vec<_> = map.iter().collect();
-                pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                pairs.sort_by_key(|(left, _)| *left);
                 pairs.hash(state);
             }
             ReprView::Cons(head, tail) => {

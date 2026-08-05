@@ -784,10 +784,7 @@ mod tests {
         }
 
         let mut list_result = run(int(0), map.clone(), Term::nil()).unwrap();
-        loop {
-            let ReprView::Cons(path, rest) = list_result.view() else {
-                break;
-            };
+        while let ReprView::Cons(path, rest) = list_result.view() {
             let ReprView::Cons(continued_map, acc) = rest.view() else {
                 break;
             };

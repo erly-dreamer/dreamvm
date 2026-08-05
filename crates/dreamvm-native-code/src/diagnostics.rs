@@ -1246,11 +1246,10 @@ fn validate_definition(record: &NativeDefinitionDiagnostic) -> Result<(), Native
                 }
                 available_fact_count += 1;
             }
-            NativeSemanticDecision::TypeFactConsumed { fact_id, .. } => {
-                if fact_id.index() >= available_fact_count {
+            NativeSemanticDecision::TypeFactConsumed { fact_id, .. }
+                if fact_id.index() >= available_fact_count => {
                     return Err(noncanonical("consumed type fact reference"));
                 }
-            }
             _ => {}
         }
     }

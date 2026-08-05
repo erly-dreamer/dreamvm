@@ -523,7 +523,7 @@ impl ProcessListQueryAggregation {
             }
             ProcessListQueryReply::KillerList(reply) => {
                 // `break.c::process_killer` walks the process table high-to-low.
-                state.entries.sort_by(|a, b| b.pid.id().cmp(&a.pid.id()));
+                state.entries.sort_by_key(|e| std::cmp::Reverse(e.pid.id()));
                 let entries = std::mem::take(&mut state.entries);
                 let _ = reply.send(entries);
             }

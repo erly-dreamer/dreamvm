@@ -3692,7 +3692,7 @@ fn build_multi_module(
     let mut instrs: Vec<Instruction> = Vec::new();
     let mut offsets = dreamvm_ir::LabelOffsets::new();
     let mut func_irs: Vec<FunctionIr> = Vec::new();
-    for (i, ((_, arity), body)) in funcs.iter().zip(bodies_v.into_iter()).enumerate() {
+    for (i, ((_, arity), body)) in funcs.iter().zip(bodies_v).enumerate() {
         let info_l = Label((2 * i + 1) as u32);
         let entry_l = entry(i);
         offsets.insert(info_l, instrs.len());
