@@ -40,7 +40,7 @@ use super::shared::{run_command, xtask_dir};
 /// statement in `docs/crates/erly-gleam-cache.md`. Keep it in step with
 /// the `gleam` entry in `mise.toml` and the `gleam-core` dev-dependency
 /// tag in `crates/erly-gleam-cache/Cargo.toml`.
-const GLEAM_VERSION: &str = "1.16.0";
+const GLEAM_VERSION: &str = "1.18.1";
 
 /// The `gleam_stdlib` release the inline-function fixture is taken from.
 const STDLIB_VERSION: &str = "1.0.3";

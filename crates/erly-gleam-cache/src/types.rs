@@ -424,7 +424,7 @@ pub enum VariableSyntax {
     /// A label shorthand, e.g. `Wibble(wobble:)`.
     LabelShorthand(String),
     /// The variable a `use` assignment introduces.
-    AssignmentPattern,
+    AssignmentPattern(SrcSpan),
     /// A generated name with no user-visible spelling.
     Generated,
 }
@@ -528,10 +528,16 @@ pub struct References {
     pub value_references: BTreeMap<(String, String), Vec<Reference>>,
     /// Reference sites for types, keyed by `(module, name)`.
     pub type_references: BTreeMap<(String, String), Vec<Reference>>,
+    /// Reference sites for module names (renaming / go-to-definition).
+    pub module_references: BTreeMap<String, Vec<ModuleNameReference>>,
+    /// Reference sites for record labels.
+    pub label_references: BTreeMap<RecordLabel, Vec<LabelReference>>,
+    /// Definition sites for record labels.
+    pub label_definitions: BTreeMap<RecordLabel, Vec<LabelDefinition>>,
 }
 
 /// A single reference site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reference {
     /// Where the reference appears.
     pub location: SrcSpan,
@@ -540,18 +546,87 @@ pub struct Reference {
 }
 
 /// How a name is referenced at a site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReferenceKind {
-    /// `module.name`.
-    Qualified,
+    /// `module.name`. Carries the alias used and the span of the qualifier.
+    Qualified {
+        /// The module alias as written.
+        module_alias: String,
+        /// Span of the module qualifier.
+        module_location: SrcSpan,
+    },
     /// `name`, imported unqualified.
     Unqualified,
-    /// The name in an `import` statement.
-    Import,
+    /// The name in an `import` statement; carries the name's span.
+    Import(SrcSpan),
     /// The declaration itself.
     Definition,
     /// An `as` alias.
     Alias,
+}
+
+/// A module-name reference site (go-to-definition / rename / find-references).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleNameReference {
+    /// `module.name` select.
+    ModuleSelect(SrcSpan),
+    /// `module.name` select through an alias.
+    AliasedModuleSelect(SrcSpan),
+    /// The module name in an `import` statement.
+    Import {
+        /// Span of the module name in the import.
+        module_location: SrcSpan,
+        /// End offset of the import statement.
+        import_end: u32,
+    },
+    /// An aliased `import module as alias` statement.
+    AliasedImport {
+        /// Span of the module name in the import.
+        module_location: SrcSpan,
+        /// Span of the alias.
+        alias_location: SrcSpan,
+        /// The alias as written.
+        alias: String,
+    },
+}
+
+/// A record-label reference site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelReference {
+    /// Where the reference appears.
+    pub location: SrcSpan,
+    /// Whether the label was longhand or shorthand.
+    pub syntax: LabelSyntax,
+}
+
+/// Whether a label reference was longhand (`field:`) or shorthand (`.field`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabelSyntax {
+    /// `field: value`.
+    Longhand,
+    /// `.field` shorthand.
+    Shorthand,
+}
+
+/// A record-label definition site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelDefinition {
+    /// Where the definition appears.
+    pub location: SrcSpan,
+    /// The variant that defines the label.
+    pub variant: String,
+}
+
+/// A record label identity. Used as the key for label references and
+/// definitions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RecordLabel {
+    /// The module the type this label belongs to is defined in.
+    pub type_module: String,
+    /// The name of the type this label belongs to.
+    pub type_name: String,
+    /// The label name.
+    pub label: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -614,9 +689,8 @@ pub enum Inferred<T> {
 
 /// A constant expression, as stored for a module constant's value.
 ///
-/// Mirrors Gleam's `Constant<Arc<Type>, EcoString>` -- the fully-typed
-/// instantiation used in a module interface, where `type_` is a [`Type`] and
-/// `tag` is a record-constructor name.
+/// Mirrors Gleam's `Constant<Arc<Type>>` (the fully-typed instantiation used
+/// in a module interface, where `type_` is a [`Type`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Constant {
     /// An integer literal.
@@ -668,14 +742,14 @@ pub enum Constant {
     Record {
         /// Span of the expression.
         location: SrcSpan,
+        /// Byte offset where the arguments list begins (for error reporting).
+        arguments_start_position: u32,
         /// Qualifying module and the span of the qualifier, when qualified.
         module: Option<(String, SrcSpan)>,
         /// Constructor name as written.
         name: String,
-        /// Constructor arguments.
-        arguments: Vec<CallArg<Constant>>,
-        /// Resolved constructor name.
-        tag: String,
+        /// Constructor arguments, or `None` when called with no arguments.
+        arguments: Option<Vec<CallArg<Constant>>>,
         /// The record's type.
         type_: Type,
         /// Label mapping, once resolved.
@@ -697,8 +771,6 @@ pub enum Constant {
         record: RecordBeingUpdated,
         /// The fields being replaced.
         arguments: Vec<RecordUpdateArg>,
-        /// Resolved constructor name.
-        tag: String,
         /// The record's type.
         type_: Type,
         /// Label mapping, once resolved.
@@ -742,6 +814,15 @@ pub enum Constant {
         type_: Type,
         /// What made it invalid, when known.
         extra_information: Option<InvalidExpression>,
+    },
+    /// A `todo` in constant position. Added in Gleam 1.17.
+    Todo {
+        /// Span of the expression.
+        location: SrcSpan,
+        /// The type inferred for the todo.
+        type_: Type,
+        /// The diagnostic message, when one was supplied.
+        message: Option<Box<Constant>>,
     },
 }
 
@@ -1063,6 +1144,8 @@ pub enum FeatureKind {
     ConstantRecordUpdate,
     /// An expression in a bit-array segment size.
     ExpressionInSegmentSize,
+    /// A constant list with a `..rest` tail spread.
+    ConstantListWithTail,
 }
 
 /// Why a `let assert` pattern can never match.
@@ -1117,10 +1200,29 @@ pub struct BitArraySegmentTruncation {
     pub segment_bits: i64,
 }
 
-/// A warning the compiler emitted while analysing the module.
-///
-/// Gleam stores these in the cache so an incremental build that skips
-/// recompiling a module still reports its warnings.
+/// Pretty-printer naming context, mirroring
+/// `gleam_core::type_::printer::Names`. It rides onto the wire via
+/// `Warning::Todo.names`. Gleam stores the maps in `im::HashMap` and
+/// `bimap::BiMap`, but under `bincode::config::legacy()` both serialize as a
+/// length-prefixed sequence of `(key, value)` entries, which is identical to
+/// `BTreeMap`; this crate models them with `BTreeMap` to stay on std + serde.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Names {
+    /// Locally-defined or unqualified-imported types: `(module, type) -> alias`.
+    pub local_types: BTreeMap<(String, String), String>,
+    /// Imported modules: `module -> (alias, span)`.
+    pub imported_modules: BTreeMap<String, (String, SrcSpan)>,
+    /// Type-variable ids to display names.
+    pub type_variables: BTreeMap<u64, String>,
+    /// Locally-defined or unqualified-imported value constructors.
+    pub local_value_constructors: BTreeMap<(String, String), String>,
+    /// Re-export aliases: `(module, name) -> (reexport_module, reexport_name)`.
+    pub reexport_aliases: BTreeMap<(String, String), (String, String)>,
+}
+
+/// A warning the analyser recorded for a module. Gleam stores these in the
+/// cache so an incremental build that skips recompiling a module still
+/// reports its warnings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Warning {
     /// A `todo` remains in the code.
@@ -1131,6 +1233,8 @@ pub enum Warning {
         location: SrcSpan,
         /// The type the `todo` stands in for.
         type_: Type,
+        /// Pretty-printer naming context used to render the type.
+        names: Names,
     },
     /// A `Result` was discarded without being handled.
     ImplicitlyDiscardedResult {
@@ -1156,6 +1260,8 @@ pub enum Warning {
     AllFieldsRecordUpdate {
         /// Span of the expression.
         location: SrcSpan,
+        /// Span of the record being updated.
+        record_location: SrcSpan,
     },
     /// A declared or imported type is never used.
     UnusedType {
@@ -1285,13 +1391,6 @@ pub enum Warning {
         /// Span of the declaration.
         location: SrcSpan,
     },
-    /// An `@internal` type leaked into a public signature.
-    InternalTypeLeak {
-        /// Span of the signature.
-        location: SrcSpan,
-        /// The leaked type.
-        leaked: Type,
-    },
     /// `let assert` on a pattern that always matches.
     RedundantAssertAssignment {
         /// Span of the assignment.
@@ -1389,5 +1488,10 @@ pub enum Warning {
         location: SrcSpan,
         /// The size involved.
         size: BigInt,
+    },
+    /// `a |> b(c)` where `b(c)` returns a function (deprecated pipe shape).
+    PipeIntoCallWhichReturnsFunction {
+        /// Span of the call.
+        location: SrcSpan,
     },
 }

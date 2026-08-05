@@ -44,10 +44,12 @@
 //!
 //! ## Supported Gleam versions
 //!
-//! **Gleam 1.16.0 and later, within the 1.16 series.** Gleam dropped Cap'n
-//! Proto for `bincode` + `serde` in 1.16.0 ("Switch from cap'n'proto to
-//! serde"), so caches from 1.15 and earlier are a different format and this
-//! crate rejects them.
+//! **Gleam 1.18.1 and later, within the 1.16+ bincode series.** Gleam
+//! dropped Cap'n Proto for `bincode` + `serde` in 1.16.0 ("Switch from
+//! cap'n'proto to serde"), so caches from 1.15 and earlier are a different
+//! format and this crate rejects them. The `ModuleInterface` schema
+//! reshaped in 1.17 (constant records) and 1.18 (reference-tracking
+//! fields, variant singletons); this crate mirrors the 1.18 shape.
 //!
 //! There is no compatibility window to maintain across that boundary: the
 //! Gleam build directory is stamped with the compiler version and deleted

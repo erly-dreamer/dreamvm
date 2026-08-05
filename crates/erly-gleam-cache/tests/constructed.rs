@@ -49,8 +49,8 @@ use erly_gleam_cache::types::{
     BitArraySegmentTruncation, CallArg, Character, ComparisonOutcome, Constant, Deprecation,
     EmptyListCheckKind, Endianness, FeatureKind, FieldMap, FloatValue, Implementations,
     ImplicitCallArgOrigin, ImpossibleBitArraySegmentPattern, Inferred, IntOperator,
-    InvalidExpression, Layer, LineNumbers, LiteralCollectionKind, ModuleInterface, Opaque, Origin,
-    PanicPosition, Publicity, Purity, RecordAccessor, RecordBeingUpdated, RecordUpdateArg,
+    InvalidExpression, Layer, LineNumbers, LiteralCollectionKind, ModuleInterface, Names, Opaque,
+    Origin, PanicPosition, Publicity, Purity, RecordAccessor, RecordBeingUpdated, RecordUpdateArg,
     Reference, ReferenceKind, References, SrcSpan, TodoKind, TodoOrPanic, Type,
     TypeAliasConstructor, TypeConstructor, TypeValueConstructor, TypeValueConstructorField,
     TypeVar, TypeVariantConstructors, UnreachablePatternReason, ValueConstructor,
@@ -208,7 +208,7 @@ fn every_variable_origin() -> Vec<VariableOrigin> {
     let syntaxes = [
         VariableSyntax::Variable("name".into()),
         VariableSyntax::LabelShorthand("label".into()),
-        VariableSyntax::AssignmentPattern,
+        VariableSyntax::AssignmentPattern(span(0, 0)),
         VariableSyntax::Generated,
     ];
     let declarations = [
@@ -332,10 +332,10 @@ fn every_constant() -> Constant {
             },
             Constant::Record {
                 location: at,
+                arguments_start_position: 0,
                 module: Some(("other".into(), at)),
                 name: "Circle".into(),
-                arguments: call_args(int_constant()),
-                tag: "Circle".into(),
+                arguments: Some(call_args(int_constant())),
                 type_: named_type("Shape"),
                 field_map: Inferred::Known(field_map()),
                 record_constructor: Some(Box::new(value_constructor(record_variant()))),
@@ -354,7 +354,6 @@ fn every_constant() -> Constant {
                     location: at,
                     value: int_constant(),
                 }],
-                tag: "Circle".into(),
                 type_: named_type("Shape"),
                 field_map: Inferred::Unknown,
             },
@@ -517,6 +516,7 @@ fn every_warning() -> Vec<Warning> {
             kind: TodoKind::Keyword,
             location: at,
             type_: named_type("Int"),
+            names: Names::default(),
         },
         Warning::Todo {
             kind: TodoKind::EmptyFunction {
@@ -524,22 +524,28 @@ fn every_warning() -> Vec<Warning> {
             },
             location: at,
             type_: named_type("Int"),
+            names: Names::default(),
         },
         Warning::Todo {
             kind: TodoKind::IncompleteUse,
             location: at,
             type_: named_type("Int"),
+            names: Names::default(),
         },
         Warning::Todo {
             kind: TodoKind::EmptyBlock,
             location: at,
             type_: named_type("Int"),
+            names: Names::default(),
         },
         Warning::ImplicitlyDiscardedResult { location: at },
         Warning::UnusedLiteral { location: at },
         Warning::UnusedValue { location: at },
         Warning::NoFieldsRecordUpdate { location: at },
-        Warning::AllFieldsRecordUpdate { location: at },
+        Warning::AllFieldsRecordUpdate {
+            location: at,
+            record_location: at,
+        },
         Warning::UnusedType {
             location: at,
             imported: true,
@@ -626,10 +632,7 @@ fn every_warning() -> Vec<Warning> {
         },
         Warning::CaseMatchOnLiteralValue { location: at },
         Warning::OpaqueExternalType { location: at },
-        Warning::InternalTypeLeak {
-            location: at,
-            leaked: named_type("Secret"),
-        },
+        Warning::PipeIntoCallWhichReturnsFunction { location: at },
         Warning::RedundantAssertAssignment { location: at },
         Warning::AssertAssignmentOnImpossiblePattern {
             location: at,
@@ -976,6 +979,7 @@ fn every_runtime_check() -> Vec<RuntimeCheck> {
         },
         RuntimeCheck::Variant {
             match_: VariantMatch::ExplicitlyMatchedOn {
+                used_name: "Ok".into(),
                 name: "Ok".into(),
                 module: Some("gleam".into()),
             },
@@ -985,6 +989,7 @@ fn every_runtime_check() -> Vec<RuntimeCheck> {
         },
         RuntimeCheck::Variant {
             match_: VariantMatch::ExplicitlyMatchedOn {
+                used_name: "Error".into(),
                 name: "Error".into(),
                 module: None,
             },
@@ -1320,9 +1325,12 @@ fn everything() -> ModuleInterface {
     module.warnings = every_warning();
 
     let kinds = [
-        ReferenceKind::Qualified,
+        ReferenceKind::Qualified {
+            module_alias: "other".into(),
+            module_location: span(25, 30),
+        },
         ReferenceKind::Unqualified,
-        ReferenceKind::Import,
+        ReferenceKind::Import(span(25, 26)),
         ReferenceKind::Definition,
         ReferenceKind::Alias,
     ];
@@ -1346,6 +1354,9 @@ fn everything() -> ModuleInterface {
         type_references: [(("other".to_string(), "Thing".to_string()), references)]
             .into_iter()
             .collect(),
+        module_references: Default::default(),
+        label_references: Default::default(),
+        label_definitions: Default::default(),
     };
 
     module

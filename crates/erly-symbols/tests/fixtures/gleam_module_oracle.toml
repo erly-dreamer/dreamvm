@@ -4,7 +4,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   mise exec -- cargo xtask gen-gleam-module-oracle
 #
-# gleam 1.16.0
+# gleam 1.18.1
 # Inputs:  crates/xtask/oracles/gleam-module/inputs.toml
 #
 # Each entry is read back out of what the Gleam compiler wrote for a

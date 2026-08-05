@@ -71,7 +71,7 @@ const GLEAM_MODULE_ORACLE_REL: &str = "../erly-symbols/tests/fixtures/gleam_modu
 
 /// The Gleam release the oracle is generated with. Keep in step with the
 /// `gleam` entry in `mise.toml`; a bump means regenerating this fixture.
-const GLEAM_VERSION: &str = "1.16.0";
+const GLEAM_VERSION: &str = "1.18.1";
 
 /// Name of the throwaway project, and of its aggregator module. Chosen so
 /// it cannot collide with a curated input.
@@ -289,7 +289,7 @@ fn write_project(project_dir: &Path, inputs: &[GleamModuleInput]) -> Result<(), 
 /// attribute text.
 ///
 /// Modules Gleam synthesises for itself (`gleam@@compile`, `<pkg>@@main`)
-/// carry no `FILEPATH` define and are skipped.
+/// carry no `-file(...)` annotation and are skipped.
 type ArtefactIndex = Vec<(String, (String, String))>;
 
 fn index_artefacts_by_source(artefacts: &Path) -> Result<ArtefactIndex, String> {
@@ -410,11 +410,16 @@ fn contains_exported_name(haystack: &[u8], needle: &[u8]) -> bool {
         })
 }
 
-/// The source path out of `-define(FILEPATH, "src/a/b.gleam").`
+/// The source path out of the first `-file("src/a/b.gleam", Line).`
+/// attribute. Gleam 1.18 replaced the older `-define(FILEPATH, "...").`
+/// header with OTP 27 `-file(...)` annotations emitted before each
+/// function; the first one names the module's own source file.
 fn filepath_define(erl: &str) -> Option<&str> {
-    erl.lines()
-        .find_map(|line| line.strip_prefix("-define(FILEPATH, \""))
-        .and_then(|rest| rest.strip_suffix("\")."))
+    erl.lines().find_map(|line| {
+        let rest = line.strip_prefix("-file(\"")?;
+        let end = rest.find('"')?;
+        Some(&rest[..end])
+    })
 }
 
 /// The module text out of `-module(a@b).` -- verbatim, so a quoted
@@ -513,9 +518,11 @@ mod tests {
 
     #[test]
     fn extracts_module_attr_and_filepath() {
+        // Gleam 1.18+ emits a `-file("path", Line).` attribute per function
+        // instead of the older `-define(FILEPATH, "path").` header.
         let erl = "-module(alpha@beta).\n\
                    -compile([no_auto_import]).\n\
-                   -define(FILEPATH, \"src/alpha/beta.gleam\").\n";
+                   -file(\"src/alpha/beta.gleam\", 1).\n";
         assert_eq!(module_attr(erl), Some("alpha@beta"));
         assert_eq!(filepath_define(erl), Some("src/alpha/beta.gleam"));
     }

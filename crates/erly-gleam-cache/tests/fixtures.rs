@@ -243,8 +243,11 @@ fn decodes_constants_of_every_shape() {
         other => panic!("a_bit_array: {other:?}"),
     }
     match literal("a_record") {
-        Constant::Record { tag, arguments, .. } => {
-            assert_eq!(tag, "Circle");
+        Constant::Record {
+            name, arguments, ..
+        } => {
+            assert_eq!(name, "Circle");
+            let arguments = arguments.expect("record has arguments");
             assert_eq!(arguments.len(), 1);
             assert_eq!(arguments[0].label.as_deref(), Some("radius"));
         }

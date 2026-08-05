@@ -92,6 +92,13 @@ pub enum BoundValue {
         /// The read to perform.
         read_action: ReadAction,
     },
+    /// `let a = subject.slice(N)` -- a prefix slice of a string.
+    StringSlice {
+        /// The string being sliced.
+        subject: Variable,
+        /// The known prefix.
+        prefix: String,
+    },
 }
 
 /// A runtime test on a value.
@@ -158,6 +165,8 @@ pub enum RuntimeCheck {
 pub enum VariantMatch {
     /// The pattern names the constructor.
     ExplicitlyMatchedOn {
+        /// The locally used name, including any alias.
+        used_name: String,
         /// Constructor name.
         name: String,
         /// Qualifying module, when qualified.

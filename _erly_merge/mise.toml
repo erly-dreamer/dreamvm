@@ -49,7 +49,7 @@ rebar = "3.25.1"
 # updating `GLEAM_VERSION` in `crates/xtask/src/oracle/gleam_module.rs`
 # alongside the sibling constant in `oracle/gleam_cache.rs`; the
 # regenerated fixture diff is what would show a changed rule.
-gleam = "1.16.0"
+gleam = "1.18.1"
 
 # Rust-side task runner. `just gate` (fast pre-commit) and
 # `just preflight` (full local CI sweep) are the canonical
