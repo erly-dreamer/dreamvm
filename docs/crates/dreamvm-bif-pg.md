@@ -231,7 +231,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - **v0.5 oracle coverage and correctness pass: two former DREAM-vs-OTP divergences FIXED.** The
   oracle pins the `join/3` argument-validation error reasons, the `leave/3`
   `ok | not_joined` shape, and the `demonitor/2` always-`ok` shape (live against
-  OTP 29.0.1). Two genuine divergences surfaced during oracle coverage and were
+  OTP 29.0.5). Two genuine divergences surfaced during oracle coverage and were
   fixed in a correctness pass; the
   `host_bif_dispatch.rs` reason-checking tests are now active guards (no longer
   `#[ignore]`d):
@@ -245,7 +245,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
     non-local pid via the node identity), a non-pid list element through
     `PgBifError::NotLocal(elem)` (`ensure_local/1`, `pg.erl` lines 657-668). The
     string-match on `.contains("local")` the earlier review flagged is gone.
-  - `demonitor/2` always returns `ok` in OTP 29.0.1: `data_publisher:
+  - `demonitor/2` always returns `ok` in OTP 29.0.5: `data_publisher:
     unsubscribe/2` is idempotent and `flush/1` always returns `ok` (`pg.erl`
     lines 350-352, 672-678). The OTP-28 `ok | false` shape no longer applies.
 - **Deferred (deliberate scope boundary):** the dist-acceptor-wire oracle and any
@@ -288,7 +288,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
   that observed the exit itself; it reaps the pid from every group in every scope
   (one `PgHost::leave` per occurrence, so the per-occurrence `leave`
   notifications and the merged-overlay broadcast match OTP exactly (verified
-  against OTP 29.0.1: a pid joined N times fires N `leave` notifications on
+  against OTP 29.0.5: a pid joined N times fires N `leave` notifications on
   death)). Covered by `dreamvm-host-runtime`'s `dead_member_*` and
   `duplicate_join_is_observed_with_multiplicity` tests. The remaining open wire
   is the scheduler driving `member_down` from a member process's exit: the
@@ -325,7 +325,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
 - `-type group() :: term().`: `lib/kernel/src/pg.erl` line 167. Neither
   `join/3` nor the read BIFs guard the group argument, so every term is a legal
-  group name. Verified on the pinned OTP 29.0.1: `pg:join(s, fun() -> ok end,
+  group name. Verified on the pinned OTP 29.0.5: `pg:join(s, fun() -> ok end,
   self())` followed by `pg:get_members(s, F)` returns the member, and
   `pg:which_groups(s)` lists the fun.
 - `pg:join/3` local-only semantics (`ensure_local` + `data_publisher:update`):

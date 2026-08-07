@@ -60,10 +60,10 @@ and SM4 block, stream, and AEAD modes. The default and `c-openssl` builds
 advertise the same hash and cipher sets, so the optional backend does not add
 metadata-only capabilities. A generated real-BEAM differential enumerates the
 advertised lists on each runtime and compares every sorted `{Algorithm, Map}`
-row to OTP 29.0.1.
+row to OTP 29.0.5.
 
 The generic `aes_ofb` length-alias is the one cipher surface here that *exceeds*
-the pinned OTP: OTP 29.0.1 provides only the keyed `aes_{128,192,256}_ofb` forms
+the pinned OTP: OTP 29.0.5 provides only the keyed `aes_{128,192,256}_ofb` forms
 and rejects `aes_ofb` at its provider lookup. It is a DREAM extension gated
 behind the `dream_extensions` capability (ADR 0037): a default VM omits it from
 `supports(ciphers)` and rejects it from `crypto_one_time` / `crypto_init` with

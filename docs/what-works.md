@@ -3,13 +3,13 @@
 DREAM today boots OTP and Elixir applications, runs the Phoenix LiveView,
 PubSub, and Presence stack over a TLS-distributed cluster, boots an assembled
 Mix release, runs Rust services inside ordinary Erlang, Elixir, and Gleam
-supervision trees, and matches the pinned OTP 29.0.1 on a broad differential
+supervision trees, and matches the pinned OTP 29.0.5 on a broad differential
 suite. Every entry below names the test, example, or compatibility row that
 proves it. Where a commonly claimed capability has only partial runnable
 proof, that is stated; nothing here is aspirational.
 
 All acceptance tests named below run under `just acceptance`, which rejects a
-`SKIP` or `PENDING` result. Compatibility claims are pinned to OTP 29.0.1
+`SKIP` or `PENDING` result. Compatibility claims are pinned to OTP 29.0.5
 through `mise.toml`.
 
 ## Verified end-to-end scenarios
@@ -119,7 +119,7 @@ through `mise.toml`.
   factorial:fact/1 20` prints `2432902008176640000`, as shown in the project
   README.
 
-- **OTP 29.0.1 differential parity.**
+- **OTP 29.0.5 differential parity.**
   Proof: the `dream_*_diff` suite in `crates/dreamvm-cli/tests/` compares DREAM
   against the pinned C BEAM, including `dream_inets_httpc_diff`,
   `dream_dets_advanced_diff`, `dream_common_test_suite_diff`, `dream_eunit_*`,

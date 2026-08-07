@@ -76,6 +76,7 @@ gate: _guard-cargo-target _agent-pool-cache-test
     cargo test -p rustler --test nif_ui
     cargo test -p rustler --features serde
     cargo xtask check-layers
+    cargo xtask check-version-stamps
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-process-exit-callers

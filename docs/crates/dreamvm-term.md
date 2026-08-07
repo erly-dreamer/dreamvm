@@ -692,7 +692,7 @@ counter bits 18 through 31 plus OTP's thread/marker fields, and word two holds
 the high 32 bits. Scheduler-owned timers use word one's low 16-bit thread
 field; magic and Rustler resource references use OTP's word-one magic marker.
 All forms preserve the full counter and the ordinary three-word encoded length.
-Pinned OTP 29.0.1's 64-bit source cycles only at mathematical exhaustion;
+Pinned OTP 29.0.5's 64-bit source cycles only at mathematical exhaustion;
 DREAM deliberately refuses that final reuse because retained terms and weak
 magic-resource recovery require an identity never to alias a prior allocation.
 ADR 0040's Internal wrapper now stamps every locally materialized reference

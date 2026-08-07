@@ -1,7 +1,7 @@
 # OTP version bump procedure
 
 DREAM pins its BEAM reference toolchain in `mise.toml` (currently
-OTP 29.0.1 / Elixir 1.20.2-otp-29 / Gleam 1.16.0).  "Bumping
+OTP 29.0.5 / Elixir 1.20.3-otp-29 / Gleam 1.18.1).  "Bumping
 OTP" means moving that pin to a new release and regenerating every
 artefact that was produced against the old version.  This document
 describes the full procedure, the risk surface, and how to revert
@@ -10,7 +10,29 @@ cleanly.
 The discipline is mandated by `docs/stewardship/ecosystem-citizenship.md`
 ("No silent OTP-version drift") and `docs/decisions/0008-differential-testing.md`
 ("Bumping the pinned OTP version means regenerating every oracle and
-reviewing every diff.  This is expensive; it is the right expensive.").
+reviewing every diff.  This is expensive; it is the right expensive."),
+and structured by `docs/decisions/0039-version-stamp-and-peer-matrix.md`
+(the version-stamp and two-tier validation architecture).
+
+## Automated workflow (ADR 0039)
+
+Most of the manual steps below are now orchestrated by two xtask
+commands, introduced with ADR 0039:
+
+1. `cargo xtask regen-canonical` regenerates every fixture and oracle
+   against the pinned toolchain in dependency order, then runs
+   `check-version-stamps`. One command replaces the per-artifact manual
+   regeneration described in sections 2-5 below.
+2. `cargo xtask check-version-stamps` (also in the default preflight)
+   asserts that `mise.toml`, the `PINNED_OTP/ERTS_VERSION` constants,
+   and every oracle `otp_version` stamp agree with the pin, so anything
+   the regenerator missed fails the gate rather than shipping as silent
+   drift.
+
+The manual steps below remain the reference for what regen-canonical
+automates, for diagnosing a regen-canonical failure, and for the edge
+cases (messaging transcript, r4 RELEASES, trybuild snapshots) that need
+individual attention.
 
 
 ## Scope

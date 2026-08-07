@@ -1,7 +1,7 @@
 # OTP parity gaps and deferrals
 
 This is the authoritative register of every known way DREAM's behaviour differs
-from pinned OTP 29.0.1: what diverges, why, and how each live gap is tracked.
+from pinned OTP 29.0.5: what diverges, why, and how each live gap is tracked.
 The per-module coverage snapshot lives in
 [`beam-compat-matrix.md`](beam-compat-matrix.md).
 
@@ -10,10 +10,10 @@ documented here as additive, intentional, or out-of-domain. Completed or
 rejected findings leave the live register; durable proof belongs in the
 compatibility matrix and the relevant crate's current-capability documentation.
 
-OTP pin: **29.0.1**.
+OTP pin: **29.0.5**.
 
 > **One intentional deviation.** `ssl:update_keys/2` on a TLS 1.2 socket: OTP
-> 29.0.1 crashes the caller (no version guard; a gen_statem exit) even though
+> 29.0.5 crashes the caller (no version guard; a gen_statem exit) even though
 > the BIF is documented TLS-1.3-only. DREAM returns a clean
 > `{error, not_supported}` and keeps the connection usable, favouring
 > resilience over bug-for-bug replication of an upstream crash. The deviation
@@ -69,7 +69,7 @@ flagged inside a row is tracked in `backlog.md`.
 |---|---|---|---|
 | Unix-domain datagram, raw, and seqpacket sockets | `dreamvm-bif-inet` | Classic local streams and modern local streams work, including modern sendfile. Classic `gen_udp {local,Path}` and modern local datagrams remain absent; modern raw and seqpacket socket types are also unimplemented where the pinned host supports them. | The datagram half needs a shared local/inet peer representation through active delivery, connected state, endpoint queries, and ancillary/message APIs. Keep raw and seqpacket capability host-relative rather than assuming every kernel exposes them. |
 | Remaining modern-socket operations and options | `dreamvm-bif-inet` | Stream `recvmsg`/`sendmsg`, `sendmmsg`, `sendv`, ioctl, opening an existing descriptor, IPv4 receive-ancillary controls, timeouts, and several IPv6 protocol toggles are absent. A valid `netns` open option is accepted without moving namespaces. Classic `high_watermark`/`low_watermark` lack the driver's busy-port backpressure semantics. | Supported options are applied to live descriptors and inherited by accepted sockets; that audited inheritance is parity, not a gap. `buffer` is observably accurate and `delay_send` is performance-only. Implement or reject the remaining correctness-bearing options truthfully. |
-| SCTP / `gen_sctp` | `dreamvm-bif-inet` | The pinned OTP 29.0.1 host is SCTP-enabled: capability queries return true and `socket:open(inet,seqpacket,sctp)` succeeds. DREAM advertises false and rejects the type/protocol. | This is a real host-relative parity gap, not a truthful capability match. Implement modern SCTP plus `gen_sctp`; make differentials snapshot the pinned reference build rather than assuming an SCTP-disabled OTP. |
+| SCTP / `gen_sctp` | `dreamvm-bif-inet` | The pinned OTP 29.0.5 host is SCTP-enabled: capability queries return true and `socket:open(inet,seqpacket,sctp)` succeeds. DREAM advertises false and rejects the type/protocol. | This is a real host-relative parity gap, not a truthful capability match. Implement modern SCTP plus `gen_sctp`; make differentials snapshot the pinned reference build rather than assuming an SCTP-disabled OTP. |
 | Generated-release tool residuals | `dreamvm-cli` | Unmodified generated scripts for exact-version `include_erts: false` Mix releases now run through DREAM, including detached `daemon`/`daemon_iex`; installed `run_erl`/`to_erl` cover that directory-based protocol. Remaining compatibility is a bundled-ERTS script overlay, `run_erl`'s foreground and explicit custom-pipe forms, a real `heart` watchdog, and the full standalone `erl_call` interface. | Native `--release-root` remains the direct path for releases that bundle C ERTS. Keep the residuals separate: script selection/overlay, PTY helper grammar, watchdog lifecycle, and remote-call CLI are distinct owners. |
 | `global:trans` distributed application takeover | `dreamvm-node` / global host work | Real OTP distributed-application failover needs cross-node transaction serialization that DREAM does not provide. | Major coordination substrate, not a trivial wrapper and not deferred until a consumer appears. Close with a partition/heal takeover differential. |
 | Port-monitor death edges | `dreamvm-port` / process monitor integration | Port DOWN currently loses an owner-process crash reason, reporting `normal`, and `demonitor(Ref,[flush])` does not scavenge a DOWN already queued in the port table's pending-delivery buffer. | Thread the owner death reason through port teardown and make flush cover both the mailbox and pending DOWN source without racing a later death. |
@@ -160,7 +160,7 @@ deviation is documented in code, differential-locked to pin it, and reported
 upstream. Recorded here rather than decided silently: it touches the BEAM-compat
 non-negotiable.
 
-- `ssl:update_keys/2` on a TLS1.2 socket. OTP 29.0.1 crashes the caller (no
+- `ssl:update_keys/2` on a TLS1.2 socket. OTP 29.0.5 crashes the caller (no
   version guard; gen_statem exit) despite `update_keys/2` being documented
   "TLS-1.3 Only". DREAM returns a clean `{error, not_supported}` and keeps the
   connection usable, favouring resilience over bug-for-bug replication of an

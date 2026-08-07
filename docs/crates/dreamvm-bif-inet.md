@@ -393,7 +393,7 @@ claims that the behavior is permanently out of scope.
 
 - `socket:info/0` has OTP's map and counter shapes, the host I/O-vector limit,
   and exact per-VM counts for DREAM's supported domains, types, and protocols.
-  Pinned OTP 29.0.1 mistakenly accounts AF_LOCAL descriptors under
+  Pinned OTP 29.0.5 mistakenly accounts AF_LOCAL descriptors under
   `num_dinet6` while leaving `num_dlocal` unchanged; DREAM preserves that
   observable placement and records the upstream issue rather than silently
   correcting it.

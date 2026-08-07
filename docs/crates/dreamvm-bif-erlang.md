@@ -284,7 +284,7 @@ Argument validation runs before the payload is touched, so an out-of-range
 `binary:longest_common_suffix/1` validate a proper non-empty list and retain
 the binary terms themselves. They compare borrowed bytes without copying each
 payload into a temporary vector. The process-owned continuation exposes every
-retained binary as a GC root and follows OTP 29.0.1
+retained binary as a GC root and follows OTP 29.0.5
 `COMMON_LOOP_FACTOR`: comparisons use 64-byte cache-line strides, charge ten
 matched bit-work units per reduction, and trap after a stride crosses the
 40,000-unit scheduler budget. Resumption retains the exact binary index,

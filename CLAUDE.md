@@ -255,7 +255,7 @@ expensive mistakes.
 The justfile recipes are the canonical entry points:
 
 ```bash
-just gate        # fmt-check + clippy + check-layers -- run before every commit
+just gate        # fmt-check + clippy + check-layers + check-version-stamps -- run before every commit
 just preflight   # full local CI sweep -- run before push or when in doubt
 ```
 
@@ -275,6 +275,7 @@ cargo test -p dreamvm-cli --test integration \
 cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff \
   iex_ctrlc_raises_break_menu_and_a_halts -- --ignored --exact
 cargo xtask check-layers
+cargo xtask check-version-stamps
 ```
 
 The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, Gleam,

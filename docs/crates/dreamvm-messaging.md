@@ -146,7 +146,7 @@ destination conversion, reply wire shapes, and kernel-event gating. The
 `tests/tribunal.rs` trybuild suite checks the `Request` derive and the owned
 delivery guarantees at compile time.
 
-`tests/oracle.rs` reads a committed ETF transcript captured from OTP 29.0.1.
+`tests/oracle.rs` reads a committed ETF transcript captured from OTP 29.0.5.
 It passes the messages emitted by `gen:call`, `gen:send_request`,
 `gen_server:multi_call/4`, `pg:monitor/1`, and `net_kernel:monitor_nodes/2`
 directly to the classifier. The test checks reply routing and tag preservation,
