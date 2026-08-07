@@ -91,7 +91,7 @@ Current default rows:
 - OTP 26.2.5.21, legacy peer-support floor.
 - OTP 27.3.4.12.
 - OTP 28.5.
-- OTP 29.0.1 (`mise.toml` pin).
+- OTP 29.0.5 (`mise.toml` pin).
 
 A crate that supports the default range supports OTP 26
 through the mise pin (currently OTP 29). A crate that needs

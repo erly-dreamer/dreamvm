@@ -209,7 +209,7 @@ preserves the owned reason term verbatim so callers can distinguish
 `nodedown` from `{'EXIT', system_limit}` and other crash shapes.
 
 `SyncFailed` preserves the `Reason` from `{error, Reason}` returned
-by `sync/0,1`. OTP 29.0.1 documents the only `sync/0` reason as
+by `sync/0,1`. OTP 29.0.5 documents the only `sync/0` reason as
 `{"global_groups definition error", Error}`; the decoder does not
 freeze that nested term into a Rust enum.
 

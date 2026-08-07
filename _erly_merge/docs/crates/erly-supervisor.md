@@ -491,7 +491,7 @@ cannot fail.
   map-spec passthrough).
 - Differential oracle (ADR 0008 + ADR 0017): committed. 14
   scenarios in `tests/fixtures/supervisor_oracle.toml`, generated
-  by `cargo xtask gen-supervisor-oracle` against OTP 29.0.1.
+  by `cargo xtask gen-supervisor-oracle` against OTP 29.0.5.
   Covers all eight BIF decoders across their decoder branches:
   `which_children` (empty, worker running, terminated/undefined
   state, supervisor type), `count_children` (empty, one worker,

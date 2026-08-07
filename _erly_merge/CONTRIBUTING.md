@@ -22,7 +22,7 @@ sets `RUSTUP_TOOLCHAIN` (which overrides `rust-toolchain.toml`). Treat
     rustup show       # verify the active toolchain
 
 The MSRV is 1.88 (per ADR 0033, amended for let-chain support); the
-pinned dev/CI compiler is 1.94.0, matching DREAM.
+pinned dev/CI compiler is 1.95.0, matching DREAM.
 
 Then register the repo's merge drivers, once per clone:
 

@@ -33,6 +33,7 @@ gate:
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask check-layers
+    cargo xtask check-version-stamps
     cargo xtask check-conflict-markers
 
 # Full local CI sweep: fmt-check, build, clippy, test, check-layers.

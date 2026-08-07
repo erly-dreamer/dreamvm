@@ -10,7 +10,7 @@ the deferral, and the file(s) to revisit.
 
 ## How this is used
 
-The `mise.toml` pin (`erlang = "29.0.1"` at the time of writing)
+The `mise.toml` pin (`erlang = "29.0.5"` at the time of writing)
 is the canonical OTP reference for ordinary development,
 fixtures, oracles, and `just preflight`. The supported peer range
 is the exact `[[erlang]]` rows in top-level `otp-matrix.toml`,
@@ -18,6 +18,14 @@ checked by `just preflight-matrix`. Deferrals scattered across
 scope docs, false-positives, and code comments accumulate between
 bumps; without a central index they're forgotten when the pin
 moves and each new audit round re-files them.
+
+ADR 0039 (`docs/decisions/0039-version-stamp-and-peer-matrix.md`)
+and `docs/design/version-stamp-and-matrix.md` describe the
+version-stamp architecture: `otp-matrix.toml [canonical]` is the
+single source of truth, `cargo xtask regen-canonical` orchestrates
+the full fixture + oracle regeneration in one command, and
+`cargo xtask check-version-stamps` (in the default preflight)
+catches any stale version reference.
 
 When the canonical pin, top-level peer matrix, or a crate's
 declared `Peer-OTP` range moves:

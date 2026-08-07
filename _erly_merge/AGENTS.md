@@ -308,8 +308,13 @@ expensive mistakes.
     oracle corpora still compile and regenerate byte-identically
     against the pinned OTP.
 
-  `check-otp-matrix` exists too but is not a preflight stage; it
-  belongs to `preflight-matrix`, the peer-OTP sweep.
+  `check-version-stamps` is a default preflight stage: it asserts
+  `mise.toml` matches `otp-matrix.toml [canonical]` and that every
+  oracle `otp_version` stamp agrees with the pin (ADR 0039). The
+  full `check-otp-matrix` (which additionally verifies each peer
+  OTP install boots) belongs to `preflight-matrix`, the peer-OTP
+  sweep. `cargo xtask regen-canonical` orchestrates a complete
+  fixture + oracle regeneration in one command for a toolchain bump.
 
   Read `crates/xtask/src/main.rs` for the authoritative list
   rather than this one; it is where the stages are declared, and

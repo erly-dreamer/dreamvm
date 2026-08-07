@@ -13,7 +13,7 @@ decoder extracts that reason into `BadRpc`)
 The sans-io codec for the VM-wide introspection BIFs:
 
 - `erlang:system_info/1` -- closed `SystemInfoKey` enum
-  covering the pinned OTP 29.0.1 key set.
+  covering the pinned OTP 29.0.5 key set.
 - `erlang:system_flag/2` -- mutating flag-set with typed
   `SystemFlag` request and `SystemFlagPrevious` response.
 - `erlang:statistics/1` -- closed `StatisticsKey` enum;
@@ -174,7 +174,7 @@ pub fn apply_system_info_value(
     `Blocked`, `BlockedNormal`, `Disabled`.
   - `BuildKind` -- `opt`, `debug`, `gcov`, `valgrind`,
     `asan`, `gprof`, `lcnt`, or `frmptr`. The `asan` arm
-    follows the OTP C runtime; OTP 29.0.1's Erlang type spec
+    follows the OTP C runtime; OTP 29.0.5's Erlang type spec
     omits the atom even though an AddressSanitizer build emits it.
   - `OsType` -- the `{OsFamily, OsName}` result from
     `system_info(os_type)`. `OsFamily` is `Unix` or `Win32`;

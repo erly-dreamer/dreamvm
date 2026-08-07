@@ -31,7 +31,7 @@ a remote BEAM node. The sans-io shape lets the same encoders and
 decoders appear in offline / replayed contexts without pulling in the
 blocking-I/O stack.
 
-Reference: pinned OTP 29.0.1 `kernel/src/file.erl:201-227`,
+Reference: pinned OTP 29.0.5 `kernel/src/file.erl:201-227`,
 `481-623`, `655-1017`, `1120-1235`, `2604-2673`, and
 `kernel/include/file.hrl`.
 
@@ -357,7 +357,7 @@ spell something they were given (enforced by
 - [x] `parse_read_file_reply` decodes `{ok, Binary}`, enforces
   `max_bytes` cap, and decodes `{error, atom}` to typed `PosixError`.
 - [x] `tests/oracle.rs` and `tests/fixtures/file_oracle.toml` pin read,
-  directory, metadata-option, mutation, and link replies to OTP 29.0.1;
+  directory, metadata-option, mutation, and link replies to OTP 29.0.5;
   regenerate with `cargo xtask gen-file-oracle`.
 - [x] `parse_list_dir_reply` decodes charlist filenames to `Vec<String>`
   and typed posix errors.
