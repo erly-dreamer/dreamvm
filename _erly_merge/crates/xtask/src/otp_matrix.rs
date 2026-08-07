@@ -110,7 +110,10 @@ fn validate_oracle_provenance(matrix: &OtpMatrix) -> Result<(), String> {
             let Some(value) = extract_otp_version(line) else {
                 continue;
             };
-            if value != matrix.canonical.erlang {
+            // The stamp is usually the bare version, but some oracles record a
+            // descriptive provenance string that embeds it. The drift signal is
+            // the canonical version being absent, so match by substring.
+            if !value.contains(&matrix.canonical.erlang) {
                 mismatches.push((
                     path.join(format!(":{lineno}")),
                     format!("otp_version = \"{value}\""),
