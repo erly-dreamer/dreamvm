@@ -1,13 +1,23 @@
-# OTP matrix for release-time peer compatibility checks.
+# The BEAM toolchain version manifest (see ADR 0039 and
+# docs/design/version-stamp-and-matrix.md).
 #
-# `mise.toml` remains the active canonical toolchain pin for ordinary
-# development and oracle regeneration. This file names the supported peer
-# Erlang versions used by release matrix checks and generated peer artifacts.
+# `[canonical]` is the single source of truth for the toolchain erly and
+# dreamvm are developed and tested against. `mise.toml` mirrors it (mise
+# needs a readable `[tools]` table), and `cargo xtask check-version-stamps`
+# enforces that mise.toml, the oracle `otp_version` stamps, and the
+# dreamvm-interp `PINNED_*` constants all agree with it -- bumping a
+# canonical version here is the one edit a toolchain bump needs.
+#
+# The `[[erlang]]` / `[[elixir]]` peer rows name the additional versions
+# the (deferred) matrix tier will validate via live differential. They
+# intentionally track the latest patch release per supported major, not
+# necessarily the canonical pin.
 
 [canonical]
 # Must match `mise.toml` exactly.
 erlang = "29.0.5"
 elixir = "1.20.3-otp-29"
+gleam = "1.18.1"
 
 # Release-readiness peer rows. These intentionally track the latest patch
 # release for each supported OTP major, not necessarily the canonical pin.

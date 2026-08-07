@@ -23,6 +23,7 @@ pub(crate) struct OtpMatrix {
 pub(crate) struct Canonical {
     pub(crate) erlang: String,
     pub(crate) elixir: String,
+    pub(crate) gleam: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -312,6 +313,7 @@ fn validate_canonical_against_mise(matrix: &OtpMatrix) -> Result<(), String> {
     struct MiseTools {
         erlang: String,
         elixir: String,
+        gleam: String,
     }
 
     let path = workspace_root().join(MISE_TOML_REL);
@@ -329,6 +331,12 @@ fn validate_canonical_against_mise(matrix: &OtpMatrix) -> Result<(), String> {
         return Err(format!(
             "otp-matrix.toml canonical Elixir {} does not match mise.toml elixir {}",
             matrix.canonical.elixir, mise.tools.elixir
+        ));
+    }
+    if mise.tools.gleam != matrix.canonical.gleam {
+        return Err(format!(
+            "otp-matrix.toml canonical Gleam {} does not match mise.toml gleam {}",
+            matrix.canonical.gleam, mise.tools.gleam
         ));
     }
 
