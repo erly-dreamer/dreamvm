@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(float_g(-0.0, 1), "-0.0e+0");
     }
 
-    /// The direct recursive port of OTP 29.0.1 `float_man/3`, retained
+    /// The direct recursive port of OTP 29.0.5 `float_man/3`, retained
     /// only as an exhaustive small-input equivalence oracle.
     fn float_man_i_recursive_reference(ds: &[u8], i: i32, dc: i32) -> (Vec<u8>, bool) {
         if i == 0 {

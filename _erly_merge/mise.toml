@@ -25,11 +25,11 @@
 [tools]
 # Canonical BEAM reference. The version this erly build is
 # differentially tested against. See ADR 0008.
-erlang = "29.0.1"
+erlang = "29.0.5"
 
 # Elixir release compiled for the pinned OTP. The version string's
 # `-otp-NN` suffix must match the major OTP above.
-elixir = "1.20.2-otp-29"
+elixir = "1.20.3-otp-29"
 
 # Erlang project producer. Used to regenerate the rebar3 project
 # fixtures under `erly-project-probe` / `erly-project-lock` (see

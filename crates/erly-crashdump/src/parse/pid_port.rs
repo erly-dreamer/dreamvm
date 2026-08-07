@@ -146,12 +146,11 @@ impl<'a> Iterator for LinkEntries<'a> {
             match byte {
                 b'{' | b'<' | b'[' => depth += 1,
                 b'}' | b'>' | b']' => depth -= 1,
-                b',' if depth == 0
-                    && bytes.get(index + 1) == Some(&b' ') => {
-                        let entry = &self.remaining[..index];
-                        self.remaining = &self.remaining[index + 2..];
-                        return Some(entry);
-                    }
+                b',' if depth == 0 && bytes.get(index + 1) == Some(&b' ') => {
+                    let entry = &self.remaining[..index];
+                    self.remaining = &self.remaining[index + 2..];
+                    return Some(entry);
+                }
                 _ => {}
             }
         }

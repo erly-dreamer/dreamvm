@@ -5,7 +5,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-port-info-oracle
 #
-# OTP (mise-pinned canonical): 29.0.1
+# OTP (mise-pinned canonical): 29.0.5
 # Probe:   crates/xtask/oracles/port-info/probe.erl
 # Inputs:  crates/xtask/oracles/port-info/inputs.toml
 #

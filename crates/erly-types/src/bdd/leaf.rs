@@ -1307,12 +1307,25 @@ fn check_list_kind(
 
     for n in &line.negative {
         match n {
-            AtomKind::Cons(nh, nt) if !conses.is_empty()
-                && is_subtype_with_assumptions(ctx, head_acc, *nh, assumptions, current_module)
-                    && is_subtype_with_assumptions(ctx, tail_acc, *nt, assumptions, current_module)
-                => {
-                    return true;
-                }
+            AtomKind::Cons(nh, nt)
+                if !conses.is_empty()
+                    && is_subtype_with_assumptions(
+                        ctx,
+                        head_acc,
+                        *nh,
+                        assumptions,
+                        current_module,
+                    )
+                    && is_subtype_with_assumptions(
+                        ctx,
+                        tail_acc,
+                        *nt,
+                        assumptions,
+                        current_module,
+                    ) =>
+            {
+                return true;
+            }
             AtomKind::ProperList(ne) => {
                 if conses.is_empty() && !proper_lists.is_empty() {
                     let mut e_acc = proper_lists[0];

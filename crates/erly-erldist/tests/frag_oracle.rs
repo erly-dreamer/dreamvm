@@ -22,7 +22,7 @@
 //! OTP's sender-side cache was populated, so the atom-cache header inside the
 //! `DIST_FRAG_HEADER` resolves against the same table state.
 //!
-//! Capture provenance: OTP 29.0.1 (`mise.toml`-pinned), single TCP
+//! Capture provenance: OTP 29.0.5 (`mise.toml`-pinned), single TCP
 //! connection, acceptor-side handshake mirroring
 //! `crates/xtask/oracles/erldist/probe.erl`. Byte-stable across regenerations
 //! (fixed acceptor challenge + creation; the payload is a deterministic

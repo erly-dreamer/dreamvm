@@ -324,8 +324,8 @@ pub fn selected_elixir_version() -> Option<String> {
 /// Construct a command for an OTP tool, honoring [`OTP_VERSION_ENV`].
 ///
 /// With no matrix version selected, this preserves the historical PATH
-/// lookup. With `ERLY_OTP_VERSION=29.0.1`, `otp_command("erl")`
-/// produces `mise exec erlang@29.0.1 -- erl`.
+/// lookup. With `ERLY_OTP_VERSION=29.0.5`, `otp_command("erl")`
+/// produces `mise exec erlang@29.0.5 -- erl`.
 pub fn otp_command(program: &str) -> Command {
     let selected = selected_otp_version();
     otp_command_for(selected.as_deref(), program)

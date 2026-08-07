@@ -16,7 +16,7 @@
 //! a distinct process that `!`s its `{io_reply, ...}` back to the caller.
 //!
 //! Reference: `kernel/src/file_io_server.erl` (the device gen_server),
-//! `kernel/src/file_server.erl:100-105` (the `{open, ...}` clause), OTP 29.0.1.
+//! `kernel/src/file_server.erl:100-105` (the `{open, ...}` clause), OTP 29.0.5.
 
 use std::path::PathBuf;
 

@@ -1,6 +1,6 @@
 //! Differential tests for `term_to_binary/2`'s `{minor_version, V}`.
 //!
-//! The golden bytes are captured from OTP 29.0.1 (the `mise.toml`-
+//! The golden bytes are captured from OTP 29.0.5 (the `mise.toml`-
 //! pinned reference) via, e.g.:
 //!
 //! ```text

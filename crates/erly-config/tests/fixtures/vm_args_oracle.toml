@@ -4,7 +4,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-vm-args-oracle
 #
-# OTP (mise-pinned canonical): 29.0.1
+# OTP (mise-pinned canonical): 29.0.5
 # Probe:   crates/xtask/oracles/vm-args/probe.erl
 # Inputs:  crates/xtask/oracles/vm-args/inputs.toml
 #

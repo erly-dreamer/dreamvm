@@ -6,8 +6,8 @@
 
 [canonical]
 # Must match `mise.toml` exactly.
-erlang = "29.0.1"
-elixir = "1.20.2-otp-29"
+erlang = "29.0.5"
+elixir = "1.20.3-otp-29"
 
 # Release-readiness peer rows. These intentionally track the latest patch
 # release for each supported OTP major, not necessarily the canonical pin.
@@ -25,7 +25,7 @@ version = "28.5"
 
 [[erlang]]
 major = 29
-version = "29.0.1"
+version = "29.0.5"
 
 # Elixir form-patch canaries. These deliberately cover Elixir minor-version
 # drift without multiplying the whole OTP live-test matrix.
@@ -42,5 +42,5 @@ erlang = "28.5"
 elixir = "1.19.5-otp-28"
 
 [[elixir]]
-erlang = "29.0.1"
-elixir = "1.20.2-otp-29"
+erlang = "29.0.5"
+elixir = "1.20.3-otp-29"

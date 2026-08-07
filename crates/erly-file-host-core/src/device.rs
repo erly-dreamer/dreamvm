@@ -669,7 +669,7 @@ impl FileIoDevice {
     /// (lines 243-267): `position(Handle, At, Buf)` then `get_chars(Sz, ...)`,
     /// wrapping a `list`/`binary` reply in `{ok, Reply}` and passing `eof`
     /// through unchanged. The seek leaves the cursor moved (verified vs OTP
-    /// 29.0.1: `pread(3,4)` leaves `cur` at 7) and honours the device encoding
+    /// 29.0.5: `pread(3,4)` leaves `cur` at 7) and honours the device encoding
     /// (`Sz` *characters*, not bytes, so a unicode-mode `pread(0,3)` over
     /// `<<"ab",195,169,"cd">>` returns `[97,98,233]` and advances 4 bytes).
     fn pread(&mut self, at: &Term, sz: &Term) -> (Term, bool) {
@@ -698,7 +698,7 @@ impl FileIoDevice {
     ///
     /// Reference: `file_io_server.erl` `file_request({pwrite,At,Data})`
     /// (lines 269-281): `position(Handle, At, Buf)` then `put_chars(Data, ...)`.
-    /// The cursor is left after the written bytes (verified vs OTP 29.0.1:
+    /// The cursor is left after the written bytes (verified vs OTP 29.0.5:
     /// `pwrite(2,<<"XY">>)` leaves `cur` at 4); writing past EOF extends the
     /// file with a hole.
     fn pwrite(&mut self, at: &Term, data: &Term) -> (Term, bool) {
@@ -1774,7 +1774,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // pread / pwrite file_requests (vs OTP 29.0.1)
+    // pread / pwrite file_requests (vs OTP 29.0.5)
     // -----------------------------------------------------------------------
 
     /// Open a binary read-write device over a fresh temp file, then seed it with

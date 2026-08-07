@@ -1,7 +1,7 @@
 //! `RELEASES` registry reader / writer tests.
 //!
 //! The spine is `tests/fixtures/RELEASES`, a real registry file produced by
-//! OTP 29.0.1 (the `mise.toml` pin) using `release_handler`'s exact
+//! OTP 29.0.5 (the `mise.toml` pin) using `release_handler`'s exact
 //! `do_write_release/3` `io:format` spec. See `tests/fixtures/README.md` and
 //! `tests/fixtures/gen_releases.escript`.
 //!
