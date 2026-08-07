@@ -1,0 +1,99 @@
+//! `check-version-stamps` -- the version-consistency gate (ADR 0039,
+//! dreamvm mirror of erly's `check-version-stamps`).
+//!
+//! Asserts that every committed oracle / provenance TOML's `otp_version`
+//! stamp agrees with the `mise.toml`-pinned Erlang version. This is the
+//! structural-DRY check that turns silent version drift (the cause of the
+//! 29.0.1 -> 29.0.5 r4 RELEASES "divergence" and the large manual sweep)
+//! into a preflight failure: bump the pin, regenerate, and this lists
+//! exactly which stamps are stale. The `PINNED_OTP/ERTS_VERSION` constants
+//! in `dreamvm-interp` are covered separately by the `pinned_version_drift`
+//! test, which cross-checks them against the discovered OTP install.
+
+use std::fs;
+use std::path::Path;
+
+use crate::oracle::{read_pinned_otp_version, workspace_root};
+
+pub fn check() -> Result<(), String> {
+    let root = workspace_root()?;
+    let pinned = read_pinned_otp_version(&root)?;
+    let mut mismatches: Vec<(std::path::PathBuf, String)> = Vec::new();
+    walk_test_tomls(&root.join("crates"), &mut |path| {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        for (lineno, line) in text.lines().enumerate() {
+            if let Some(value) = extract_otp_version(line) {
+                // The stamp is usually the bare version ("29.0.5"), but some
+                // oracles record a descriptive provenance string that embeds
+                // it ("jiffy 2.0.1 (SHA ...), driven under OTP 29.0.5"). The
+                // drift signal is the pinned version being *absent*, so match
+                // by substring.
+                if !value.contains(&*pinned) {
+                    mismatches.push((
+                        path.join(format!(":{lineno}")),
+                        format!("otp_version = \"{value}\""),
+                    ));
+                }
+                // An oracle records exactly one otp_version stamp; stop after it.
+                break;
+            }
+        }
+    });
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        let mut report = format!(
+            "oracle/provenance otp_version stamps disagree with the mise.toml \
+             pinned Erlang {pinned} (bump them, or run `cargo xtask \
+             regen-canonical`):\n",
+        );
+        for (path, found) in &mismatches {
+            report.push_str(&format!("  {} {found}\n", path.display()));
+        }
+        Err(report)
+    }
+}
+
+/// Extract the recorded OTP version from one line, whether it is the
+/// structured TOML field (`otp_version = "29.0.5"`, dreamvm's oracle
+/// convention) or the provenance comment (`# OTP ... 29.0.5`). Returns the
+/// version so it can be compared to the pin.
+fn extract_otp_version(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    // Field form: `otp_version = "29.0.5"` (dreamvm's oracle convention).
+    if let Some(rest) = trimmed
+        .strip_prefix("otp_version")
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('='))
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('"'))
+    {
+        return rest.split('"').next().map(str::to_string);
+    }
+    // Comment form: `# OTP (mise-pinned canonical): 29.0.5` and close
+    // variants -- the trailing version token after the last colon.
+    let version = trimmed.strip_prefix("# OTP")?.rsplit(':').next()?.trim();
+    (!version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .then(|| version.to_string())
+}
+
+fn walk_test_tomls(dir: &Path, cb: &mut dyn FnMut(&Path)) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_test_tomls(&path, cb);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let looks_like_test_data = path
+                .components()
+                .any(|c| matches!(c.as_os_str().to_str(), Some("tests") | Some("fixtures")));
+            if looks_like_test_data && name.ends_with(".toml") {
+                cb(&path);
+            }
+        }
+    }
+}

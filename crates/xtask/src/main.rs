@@ -254,6 +254,7 @@ mod oracle;
 mod preflight;
 mod prune_worktrees;
 mod surface_inventory;
+mod version_stamps;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -292,6 +293,7 @@ fn main() {
         }
         Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
         Some("check-fixture-provenance") => exit_on_err(fixtures::cmd_check_fixture_provenance()),
+        Some("check-version-stamps") => exit_on_err(version_stamps::check()),
         Some("refresh-fixture-provenance") => {
             exit_on_err(fixtures::cmd_refresh_fixture_provenance())
         }
@@ -802,6 +804,11 @@ fn cmd_preflight() -> Result<(), String> {
         // green preflight could mask a failing BIF-duplicate, shim-caller,
         // compat-matrix, or fixture-provenance check.
         ("xtask check-layers", &["xtask", "check-layers"], None),
+        (
+            "xtask check-version-stamps",
+            &["xtask", "check-version-stamps"],
+            None,
+        ),
         (
             "xtask check-bif-duplicates",
             &["xtask", "check-bif-duplicates"],
