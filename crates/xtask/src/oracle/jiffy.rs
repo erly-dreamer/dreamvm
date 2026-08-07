@@ -312,13 +312,15 @@ fn drive_entries(
     fmt_dir: &Path,
     parsed: &JiffyFile,
 ) -> Result<std::collections::HashMap<usize, String>, String> {
-    // Force latin1 stdout so `~s` writes raw bytes verbatim. With the default
-    // unicode encoding the IO layer transcodes high bytes (treating them as
-    // latin1 code points and re-encoding to UTF-8), which double-encodes
-    // non-ASCII JSON output (e.g. `<<"café"/utf8>>` -> `"cafÃ©"`) and is
-    // locale/host-dependent. latin1 keeps the capture byte-stable across
-    // hosts and OTP builds; the generator reads the bytes back as UTF-8.
-    let mut prog = String::from("io:setopts(standard_io, [{encoding, latin1}]), ");
+    // Capture with `~ts` (not `~s`): `~s` treats a binary as latin1 chardata,
+    // so on the default unicode device it transcodes high bytes (treating them
+    // as latin1 code points and re-encoding to UTF-8), which double-encodes
+    // non-ASCII JSON output (e.g. `<<"café"/utf8>>` -> `"cafÃ©"`) depending on
+    // host locale. `~ts` treats the binary as UTF-8 and writes its bytes
+    // verbatim, so the capture is host- and locale-independent. (For an
+    // arbitrary non-UTF-8 binary, a `~w` byte-list would be the escape hatch;
+    // jiffy output is JSON text, so `~ts` covers every entry.)
+    let mut prog = String::new();
     for (idx, e) in parsed.entries.iter().enumerate() {
         if e.curated() {
             continue;
@@ -331,8 +333,9 @@ fn drive_entries(
             )
         })?;
         // encode exprs evaluate to a JSON binary; decode exprs to a flat fmt/1
-        // string. ~s prints both. The leading index keys the capture.
-        prog.push_str(&format!("io:format(\"{idx}|~s~n\", [{expr}]), "));
+        // string. ~ts prints both verbatim (see the note above on why ~ts, not
+        // ~s). The leading index keys the capture.
+        prog.push_str(&format!("io:format(\"{idx}|~ts~n\", [{expr}]), "));
     }
     prog.push_str("halt(0).");
 
