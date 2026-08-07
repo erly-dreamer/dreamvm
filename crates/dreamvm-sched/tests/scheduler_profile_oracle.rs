@@ -186,10 +186,9 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
         match sched.run_one() {
             RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
             RunResult::Exception(pid, err) if pid == worker => panic!("worker raised: {err:?}"),
-            RunResult::Drained
-                if worker_exited => {
-                    break;
-                }
+            RunResult::Drained if worker_exited => {
+                break;
+            }
             _ => {}
         }
     }

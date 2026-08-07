@@ -1,6 +1,6 @@
 //! Probe: OTP's `ftp` client (RFC 959, passive mode) drives a full control +
 //! PASV-data file transfer end-to-end on DREAM, against an in-VM minimal FTP
-//! responder, over `gen_tcp` -- byte-identical to OTP 29.0.1.
+//! responder, over `gen_tcp` -- byte-identical to OTP 29.0.5.
 //!
 //! ## What this proves
 //!
@@ -26,12 +26,12 @@
 //! exercising the data socket's send/recv loop in both directions.
 //!
 //! The driver collapses every client-visible result into a single
-//! `~p`-rendered binary and the test asserts it equals the OTP 29.0.1 reference
+//! `~p`-rendered binary and the test asserts it equals the OTP 29.0.5 reference
 //! (captured by running the identical driver under `mise exec -- erl`). A match
 //! proves DREAM's `gen_tcp` carries a real two-connection file-transfer
 //! protocol end-to-end, client-and-server, byte-for-byte like C BEAM.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/ftp/src/ftp.erl:311` -- `open/2`.
 //! - `lib/ftp/src/ftp.erl:326` -- `user/3`.
@@ -194,7 +194,7 @@ recv_all(Sock, Acc) ->
     end.
 "#;
 
-// OTP 29.0.1 reference: the `~p` rendering of `ftp_xfer_probe:run/0`. Captured
+// OTP 29.0.5 reference: the `~p` rendering of `ftp_xfer_probe:run/0`. Captured
 // by running the identical driver under `mise exec -- erl` (see module
 // docstring). user/type/send_bin return `ok`; recv_bin round-trips
 // byte-for-byte (`{recv,ok,true}`); pwd returns `{ok,"/"}`.
@@ -306,7 +306,7 @@ fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Resu
 }
 
 /// `ftp` drives a full passive-mode control + PASV-data file transfer over
-/// `gen_tcp` end-to-end, byte-identical to OTP 29.0.1.
+/// `gen_tcp` end-to-end, byte-identical to OTP 29.0.5.
 #[test]
 fn ftp_passive_transfer_over_gen_tcp_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -373,6 +373,6 @@ fn ftp_passive_transfer_over_gen_tcp_byte_identical_to_otp() {
 
     assert_eq!(
         rendered, REFERENCE,
-        "ftp passive-mode transfer over gen_tcp diverged from OTP 29.0.1"
+        "ftp passive-mode transfer over gen_tcp diverged from OTP 29.0.5"
     );
 }

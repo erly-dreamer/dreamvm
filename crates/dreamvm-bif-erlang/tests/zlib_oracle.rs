@@ -201,7 +201,7 @@ fn zlib_oracle_file_loads_cleanly() {
         !oracle.entries.is_empty(),
         "oracle must contain at least one entry"
     );
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
     eprintln!(
         "zlib_oracle_file_loads_cleanly: {} entries, OTP {}",
         oracle.entries.len(),

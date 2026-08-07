@@ -1,8 +1,8 @@
-//! OTP 29.0.1 vectors for X448 key generation and agreement.
+//! OTP 29.0.5 vectors for X448 key generation and agreement.
 //!
 //! X448 is a safe-Rust default (the `x448` crate), so this differential runs on
 //! the DEFAULT build -- no `c-openssl` feature gate. The committed vectors are
-//! OTP 29.0.1 output (fixed private keys `0..56` and `56..112`); DREAM must
+//! OTP 29.0.5 output (fixed private keys `0..56` and `56..112`); DREAM must
 //! reproduce the same public keys and shared secret byte-for-byte.
 
 use dreamvm_bif_crypto::BifTable;
@@ -122,7 +122,7 @@ fn fixed_private_keys_match_otp_and_derive_the_same_secret() {
 }
 
 /// X448 is a safe-Rust default, so `crypto:supports(curves)` must advertise it
-/// on the default build -- not only under `c-openssl`. OTP 29.0.1 lists `x448`
+/// on the default build -- not only under `c-openssl`. OTP 29.0.5 lists `x448`
 /// in `crypto:supports(curves)`, and DREAM now backs it on every build.
 #[test]
 fn supports_curves_lists_x448_on_default_build() {

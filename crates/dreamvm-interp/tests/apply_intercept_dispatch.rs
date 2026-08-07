@@ -14,7 +14,7 @@
 //! all route through apply, so these were live BEAM-compat divergences.
 //!
 //! Each pair calls the SAME MFA directly and via apply and asserts equality;
-//! the values are pinned to the OTP 29.0.1 oracle captured live (`erlc` +
+//! the values are pinned to the OTP 29.0.5 oracle captured live (`erlc` +
 //! `erl -noshell`, recorded in the fixture source header).
 
 use dreamvm_term::Term;
@@ -50,7 +50,7 @@ fn list_3_2_1() -> Term {
 
 #[test]
 fn maps_iterator_fun_order_apply_matches_direct() {
-    // OTP 29.0.1: both visit keys descending -> [3, 2, 1].
+    // OTP 29.0.5: both visit keys descending -> [3, 2, 1].
     let direct = run("direct_iter");
     let via_apply = run("apply_iter");
     assert_eq!(
@@ -69,7 +69,7 @@ fn maps_iterator_fun_order_apply_matches_direct() {
 
 #[test]
 fn code_soft_purge_apply_matches_direct() {
-    // OTP 29.0.1: a never-loaded module has no old generation -> `true`.
+    // OTP 29.0.5: a never-loaded module has no old generation -> `true`.
     // Pre-consolidation `apply(code, soft_purge, [Mod])` fell through to
     // undef/autoload instead of reaching `try_intercept_code`.
     let direct = run("direct_softpurge");
@@ -88,7 +88,7 @@ fn code_soft_purge_apply_matches_direct() {
 
 #[test]
 fn code_purge_apply_matches_direct() {
-    // OTP 29.0.1: brutal purge with no process holding old code -> `false`.
+    // OTP 29.0.5: brutal purge with no process holding old code -> `false`.
     let direct = run("direct_purge");
     let via_apply = run("apply_purge");
     assert_eq!(
@@ -109,7 +109,7 @@ fn hibernate_apply_matches_direct() {
     // A successful hibernate discards the stack and re-enters via apply(M,F,A)
     // on the next message -- not observable as a synchronous return. A malformed
     // call (`A` not a proper arg list) raises `badarg` synchronously, which IS.
-    // OTP 29.0.1: both the direct and apply forms raise `badarg` (-> the atom
+    // OTP 29.0.5: both the direct and apply forms raise `badarg` (-> the atom
     // `badarg` after the fixture's catch). Pre-consolidation the apply form
     // raised `undef` -- hibernate is not a registered BIF and the apply chain
     // never reached `try_intercept_hibernate` (the first arm of the shared

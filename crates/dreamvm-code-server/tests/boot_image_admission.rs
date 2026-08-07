@@ -24,7 +24,7 @@ use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
 const ENTRY: &str = "lib/test-1/ebin/factorial.beam";
-const OTP_RELEASE: &str = "29.0.1";
+const OTP_RELEASE: &str = "29.0.5";
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).unwrap()

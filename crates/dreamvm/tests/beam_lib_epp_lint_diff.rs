@@ -1,4 +1,4 @@
-//! Differential sweep: `beam_lib`, `epp`, and `erl_lint` vs OTP 29.0.1.
+//! Differential sweep: `beam_lib`, `epp`, and `erl_lint` vs OTP 29.0.5.
 //!
 //! ## Surfaces covered
 //!
@@ -30,7 +30,7 @@
 //!
 //! ## OTP reference
 //!
-//! All expected shapes verified against OTP 29.0.1 (`stdlib-8.0`).
+//! All expected shapes verified against OTP 29.0.5 (`stdlib-8.0`).
 //!
 //! ## Skip condition
 //!
@@ -293,7 +293,7 @@ fn load_and_spawn_with_args(sched: &mut Scheduler, beam_bytes: &[u8], args: Vec<
 /// (sorted alphabetically). `beam_lib:version/1` returns `{ok, {Mod, Vsn}}`
 /// where `Vsn` is a list. `beam_lib:md5/1` returns `{ok, {Mod, <<16 bytes>>}}`.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl`.
+/// OTP 29.0.5 source: `lib/stdlib/src/beam_lib.erl`.
 #[test]
 fn beam_lib_info_version_md5() {
     let Some((erlc, ebins)) = otp_tools() else {
@@ -397,7 +397,7 @@ fn beam_lib_info_version_md5() {
 /// `beam_lib:build_module/1` round-trips the chunk list to a binary that
 /// produces the same chunk set when passed back to `all_chunks/1`.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl`.
+/// OTP 29.0.5 source: `lib/stdlib/src/beam_lib.erl`.
 #[test]
 fn beam_lib_all_chunks_and_build_module_round_trip() {
     let Some((erlc, ebins)) = otp_tools() else {
@@ -472,7 +472,7 @@ fn beam_lib_all_chunks_and_build_module_round_trip() {
 /// requested chunk. `beam_lib:chunks/3` with `[allow_missing_chunks]` returns
 /// only the present chunks without erroring.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl` chunks/2 (~line 338),
+/// OTP 29.0.5 source: `lib/stdlib/src/beam_lib.erl` chunks/2 (~line 338),
 /// chunks/3 (~line 351).
 #[test]
 fn beam_lib_chunks_multi_and_chunks3_allow_missing() {
@@ -562,7 +562,7 @@ fn beam_lib_chunks_multi_and_chunks3_allow_missing() {
 /// on stripped vs non-stripped returns `{error, ...}`.
 /// `beam_lib:format_error/1` returns iodata for known error keys.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl`.
+/// OTP 29.0.5 source: `lib/stdlib/src/beam_lib.erl`.
 #[test]
 fn beam_lib_strip_cmp_format_error() {
     let Some((erlc, ebins)) = otp_tools() else {
@@ -688,7 +688,7 @@ fn beam_lib_strip_cmp_format_error() {
 /// (`-ifdef`/`-ifndef`/`-else`/`-endif`). Returns abstract forms that
 /// `erl_lint:module/1` accepts without warnings.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/epp.erl`.
+/// OTP 29.0.5 source: `lib/stdlib/src/epp.erl`.
 #[test]
 fn epp_parse_file_macro_expansion() {
     let Some((erlc, ebins)) = otp_tools() else {
@@ -825,7 +825,7 @@ fn epp_parse_file_macro_expansion() {
 /// `{unused_var, V}` key for unused variables, and `{error, Errors, []}` for
 /// unbound variables and undefined function calls.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/erl_lint.erl`.
+/// OTP 29.0.5 source: `lib/stdlib/src/erl_lint.erl`.
 #[test]
 fn erl_lint_clean_warn_error_shapes() {
     let Some((erlc, ebins)) = otp_tools() else {

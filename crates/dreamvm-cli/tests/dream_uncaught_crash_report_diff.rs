@@ -39,7 +39,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -110,7 +110,7 @@ fn has_crash_report_for(out: &str, reason_marker: &str) -> bool {
 fn dream_plain_spawn_error_emits_crash_report_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_plain_spawn_error_emits_crash_report_like_otp requires mise OTP 29.0.1"
+            "skip: dream_plain_spawn_error_emits_crash_report_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -191,7 +191,7 @@ fn dream_plain_spawn_error_emits_crash_report_like_otp() {
 fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_uncaught_throw_propagates_as_nocatch_like_otp requires mise OTP 29.0.1"
+            "skip: dream_uncaught_throw_propagates_as_nocatch_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -245,7 +245,7 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
             "RES:exit=nocatch:linkboom".to_string(),
             "RES:down=nocatch:monboom".to_string(),
         ],
-        "OTP 29.0.1 oracle drifted: uncaught throw must propagate as \
+        "OTP 29.0.5 oracle drifted: uncaught throw must propagate as \
          error:{{nocatch, V}}\nOTP output:\n{otp}"
     );
     assert_eq!(

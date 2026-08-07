@@ -3,12 +3,12 @@
 //! `des_ede3_cfb`, Blowfish (`blowfish_{cbc,ecb,cfb64,ofb64}`), `rc2_cbc`, and
 //! the SM4 family (`sm4_{cbc,ecb,cfb,ofb,ctr}`).
 //!
-//! Every ciphertext vector was captured from OTP 29.0.1 (the `mise.toml`-pinned
+//! Every ciphertext vector was captured from OTP 29.0.5 (the `mise.toml`-pinned
 //! reference) via `escript` calling `crypto:crypto_one_time/{4,5}`. Byte-exact
 //! matching is required. The plaintext / key / IV are fixed constants; the
 //! decrypt direction is round-tripped back to the plaintext.
 //!
-//! Semantics pinned here (all probed live against OTP 29.0.1):
+//! Semantics pinned here (all probed live against OTP 29.0.5):
 //! - CBC/ECB run whole blocks only; a partial trailing block is dropped, so an
 //!   unaligned input yields the block-aligned prefix (`<<>>` for a sub-block
 //!   input) rather than an error -- OTP's no-padding EVP behaviour.
@@ -95,7 +95,7 @@ fn one_time(table: &BifTable, cipher: &str, key: &[u8], iv: &[u8], data: &[u8], 
     }
 }
 
-/// OTP-29.0.1 vectors: (cipher, key_hex, iv_hex, plaintext_hex, ciphertext_hex).
+/// OTP-29.0.5 vectors: (cipher, key_hex, iv_hex, plaintext_hex, ciphertext_hex).
 /// `rc2_cbc_k5` uses the `rc2_cbc` cipher with a 5-byte key to pin the
 /// effective-key-bits behaviour distinctly from the 16-byte key.
 const VECTORS: &[(&str, &str, &str, &str, &str)] = &[
@@ -228,7 +228,7 @@ fn legacy_ciphers_encrypt_match_otp_29() {
         assert_eq!(
             hex(&got),
             hex(&expected),
-            "{label}: encrypt ciphertext must byte-match OTP 29.0.1"
+            "{label}: encrypt ciphertext must byte-match OTP 29.0.5"
         );
     }
 }
@@ -275,7 +275,7 @@ fn rc2_effective_key_bits_depend_on_key_length() {
 fn cbc_unaligned_input_yields_block_aligned_prefix() {
     // OTP's crypto_one_time runs OpenSSL EVP with padding disabled: a sub-block
     // tail is dropped, so a partial-only input returns <<>> and a 1.5-block
-    // input returns the first full block. Probed live against OTP 29.0.1
+    // input returns the first full block. Probed live against OTP 29.0.5
     // (des_cbc, aes and every block cipher share this).
     let table = BifTable::new();
     let key = from_hex("0123456789abcdef");

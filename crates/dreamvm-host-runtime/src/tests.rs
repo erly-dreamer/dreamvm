@@ -687,7 +687,7 @@ fn dropped_monitor_completion_is_cleaned_up_without_leaking_notifications() {
 /// one occurrence, leaving the pid still a member. This is OTP's
 /// `pg:get_members` multiplicity contract: two `pg:join(S, G, P)` calls make
 /// `get_members(S, G) =:= [P, P]`, and one `pg:leave(S, G, P)` leaves `[P]`
-/// (verified against OTP 29.0.1).
+/// (verified against OTP 29.0.5).
 #[test]
 fn duplicate_join_is_observed_with_multiplicity() {
     let rt = runtime();
@@ -785,7 +785,7 @@ fn dead_member_is_removed_from_all_its_groups() {
 /// notification for each group a dead member leaves -- the death must fire the
 /// same membership-change notification an explicit `pg:leave` would, so
 /// Phoenix.Tracker observers learn the member is gone. OTP fires one `leave`
-/// per group the pid was in (verified against OTP 29.0.1: a pid in two groups
+/// per group the pid was in (verified against OTP 29.0.5: a pid in two groups
 /// produces two `leave` notifications on death).
 #[test]
 fn dead_member_fires_leave_notifications_to_subscribers() {

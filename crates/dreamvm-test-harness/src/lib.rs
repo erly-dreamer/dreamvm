@@ -1420,7 +1420,7 @@ fn make_atom_term(name: &str) -> Result<Term, ParseError> {
 ///
 /// A `<<"...">>` string segment is a sequence of default-sized (8-bit) binary
 /// segments, so each character contributes its low byte. Verified on the pinned
-/// OTP 29.0.1: `<<"é">>` is `<<233>>` and `<<"\377">>` is `<<255>>`. The source
+/// OTP 29.0.5: `<<"é">>` is `<<233>>` and `<<"\377">>` is `<<255>>`. The source
 /// file's `utf8` encoding decides how bytes become characters; it does not make
 /// the segment itself UTF-8, which is what `<<"é"/utf8>>` (`<<195,169>>`) asks
 /// for.
@@ -1666,7 +1666,7 @@ mod tests {
     fn oracle_file_deserializes_from_inline_toml() {
         let toml_str = r#"
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-factorial-oracle"
 
@@ -1687,7 +1687,7 @@ expected_value = "2432902008176640000"
 "#;
         let oracle: OracleFile = toml::from_str(toml_str).expect("oracle TOML must parse cleanly");
 
-        assert_eq!(oracle.provenance.otp_version, "29.0.1");
+        assert_eq!(oracle.provenance.otp_version, "29.0.5");
         assert_eq!(oracle.provenance.generated_at, "2026-05-26T00:00:00Z");
         assert_eq!(
             oracle.provenance.xtask_command,
@@ -1711,7 +1711,7 @@ expected_value = "2432902008176640000"
     fn oracle_entry_with_exception_field_deserializes() {
         let toml_str = r#"
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-test-oracle"
 
@@ -1836,7 +1836,7 @@ expected_exception = "error"
         // `expected_reason` is optional so class-only captures remain valid.
         let toml_str = r#"
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-test-oracle"
 
@@ -2263,7 +2263,7 @@ expected_exception = "error"
     fn parse_term_notation_string_segment_is_one_byte_per_character() {
         // A `<<"...">>` string segment is a sequence of default-sized (8-bit)
         // segments, so each character contributes its low byte. Compiled and
-        // run on the pinned OTP 29.0.1: `<<"é">>` prints as `<<233>>`. The
+        // run on the pinned OTP 29.0.5: `<<"é">>` prints as `<<233>>`. The
         // source file's utf8 encoding decides how bytes become characters; it
         // does not make the segment itself UTF-8, which is what `<<"é"/utf8>>`
         // (`<<195,169>>`) asks for.
@@ -2274,7 +2274,7 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_string_segment_rejects_wide_character() {
         // OTP truncates to the low byte here (`<<"a\x{263A}b">>` is
-        // `<<97,58,98>>` on 29.0.1). Reading a smiley as a colon in an oracle
+        // `<<97,58,98>>` on 29.0.5). Reading a smiley as a colon in an oracle
         // value is a silent substitution, so the harness errors instead.
         let err = parse_term_notation("<<\"a\u{263A}b\">>").unwrap_err();
         assert!(
@@ -2321,14 +2321,14 @@ expected_exception = "error"
 
     #[test]
     fn parse_term_notation_binary_string_segment_handles_escaped_quote() {
-        // OTP 29.0.1: io:format("~p", [<<"a\"b">>]) prints <<"a\"b">>.
+        // OTP 29.0.5: io:format("~p", [<<"a\"b">>]) prints <<"a\"b">>.
         let result = parse_term_notation("<<\"a\\\"b\">>").unwrap();
         assert_eq!(result, Term::binary(b"a\"b".to_vec()));
     }
 
     #[test]
     fn parse_term_notation_binary_string_segment_handles_escaped_backslash() {
-        // OTP 29.0.1: io:format("~p", [<<"a\\b">>]) prints <<"a\\b">>.
+        // OTP 29.0.5: io:format("~p", [<<"a\\b">>]) prints <<"a\\b">>.
         let result = parse_term_notation("<<\"a\\\\b\">>").unwrap();
         assert_eq!(result, Term::binary(b"a\\b".to_vec()));
     }
@@ -2347,7 +2347,7 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_binary_string_segment_handles_numeric_escapes() {
         // erl_scan:scan_escape/2: one to three octal digits, \xHH, \x{H...}.
-        // Verified on OTP 29.0.1: <<"\101\x41\x{41}">> is <<65,65,65>>.
+        // Verified on OTP 29.0.5: <<"\101\x41\x{41}">> is <<65,65,65>>.
         let result = parse_term_notation("<<\"\\101\\x41\\x{41}\">>").unwrap();
         assert_eq!(result, Term::binary(vec![65u8, 65, 65]));
     }
@@ -2362,7 +2362,7 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_unknown_escape_yields_the_character() {
         // erl_scan:escape_char/1 falls through to the character itself, so
-        // <<"\z">> is <<"z">> on OTP 29.0.1.
+        // <<"\z">> is <<"z">> on OTP 29.0.5.
         let result = parse_term_notation("<<\"\\z\">>").unwrap();
         assert_eq!(result, Term::binary(b"z".to_vec()));
     }

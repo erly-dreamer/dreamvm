@@ -1,6 +1,6 @@
 //! Byte-level differential for the DNS message codec (`inet_dns:encode/1` +
 //! `inet_dns:decode/1`) and the `inet_res` resolver query path, DREAM vs OTP
-//! 29.0.1.
+//! 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -414,7 +414,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> Vec<String> {
 }
 
 /// The DNS message codec (`inet_dns:encode/1` + `decode/1`) must be byte- and
-/// shape-identical on DREAM and OTP 29.0.1 across the full RR-type battery, name
+/// shape-identical on DREAM and OTP 29.0.5 across the full RR-type battery, name
 /// compression (incl. pointer-to-pointer and a self-referential loop), the EDNS0
 /// OPT pseudo-record, the mDNS class bit, and malformed inputs.
 #[test]
@@ -431,7 +431,7 @@ fn dns_codec_matches_otp() {
     assert_eq!(
         otp.len(),
         39,
-        "sanity: OTP 29.0.1 DNS codec baseline label count changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 DNS codec baseline label count changed:\n{otp:#?}"
     );
     // A couple of load-bearing exact values, so a wholesale rename of the probe
     // cannot silently weaken the test.
@@ -443,7 +443,7 @@ fn dns_codec_matches_otp() {
 
     assert_eq!(
         dream, otp,
-        "DREAM DNS codec diverged from OTP 29.0.1 (inet_dns:encode/1 + decode/1)"
+        "DREAM DNS codec diverged from OTP 29.0.5 (inet_dns:encode/1 + decode/1)"
     );
 }
 
@@ -468,12 +468,12 @@ fn resolver_query_path_matches_otp() {
             "lookup_refused=[]",
             "live_resolve={ok,{anlist,[{a,{93,184,216,34}}]}}",
         ],
-        "sanity: OTP 29.0.1 inet_res baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 inet_res baseline changed:\n{otp:#?}"
     );
 
     assert_eq!(
         dream, otp,
-        "DREAM inet_res resolver query path diverged from OTP 29.0.1 \
+        "DREAM inet_res resolver query path diverged from OTP 29.0.5 \
          (the gen_udp:open(-1, _) bind sentinel must open an ephemeral socket, \
          not raise badarg)"
     );

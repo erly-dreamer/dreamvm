@@ -1,5 +1,5 @@
 //! Differential sweep of mnesia DEEP operations (single-node, real disc schema)
-//! vs OTP 29.0.1.
+//! vs OTP 29.0.5.
 //!
 //! This is the companion to `dream_mnesia_advanced_diff` -- where that sweep
 //! covered transactions, dirty ops, select/index, and table management over a
@@ -15,7 +15,7 @@
 //! never into `mnesia.beam`. The driver creates a disc schema with
 //! `mnesia:create_schema/1`, builds `disc_copies` + `disc_only_copies` tables,
 //! and asserts DREAM's printed result for each probe is byte-identical to OTP
-//! 29.0.1's `escript` on the same driver.
+//! 29.0.5's `escript` on the same driver.
 //!
 //! ## Surface covered
 //!
@@ -92,7 +92,7 @@ use support::{TempDir, TempFile, executable_tempfile, tempdir};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -451,7 +451,7 @@ fn run_driver(
 
 /// Every deep mnesia operation in the driver produces a byte-identical result
 /// on DREAM (`dreamvm escript` -- real `mnesia.beam` over DREAM's ETS + dets +
-/// disc_log + file BIFs) and OTP 29.0.1 (`escript`). OTP runs live as a sanity
+/// disc_log + file BIFs) and OTP 29.0.5 (`escript`). OTP runs live as a sanity
 /// gate; a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// The `restored_dc` / `restored_doc` probes are the backup -> mutate -> restore
@@ -463,12 +463,12 @@ fn run_driver(
 #[test]
 fn dream_mnesia_deep_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_mnesia_deep_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_mnesia_deep_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_script("mnesia-deep", DRIVER);
 
-    // Sanity gate: OTP 29.0.1 must run the whole driver and emit a non-trivial
+    // Sanity gate: OTP 29.0.5 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
     let otp_dir = fresh_mnesia_dir("deep-otp");
     let (otp_lines, _) = run_driver(
@@ -480,7 +480,7 @@ fn dream_mnesia_deep_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 50,
-        "sanity: OTP 29.0.1 mnesia-deep driver emitted too few lines ({}); the driver \
+        "sanity: OTP 29.0.5 mnesia-deep driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -512,7 +512,7 @@ fn dream_mnesia_deep_matches_otp() {
 #[test]
 fn dream_mnesia_disc_persistence_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_mnesia_disc_persistence_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_mnesia_disc_persistence_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let phase1 = write_script("mnesia-persist1", PERSIST_PHASE1);

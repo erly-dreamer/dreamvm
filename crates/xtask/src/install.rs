@@ -22,7 +22,7 @@
 //!   releases/
 //!     start_erl.data   -- "<erts_vsn> <dream_vsn>\n" (read by erlexec -start_erl)
 //!     <vsn>/
-//!       OTP_VERSION    -- pinned OTP version string, e.g. "29.0.1\n"
+//!       OTP_VERSION    -- pinned OTP version string, e.g. "29.0.5\n"
 //!   lib/               -- placeholder for future .ez / app libraries
 //! ```
 //!
@@ -46,7 +46,7 @@
 //!
 //! `mix`, `kerl`, `mise`, and `asdf` read `$OTP_ROOT/releases/<major>/OTP_VERSION`
 //! to discover the OTP version.  The file contains the full OTP version string
-//! (e.g. `29.0.1`) followed by a single newline -- no other content.  DREAM
+//! (e.g. `29.0.5`) followed by a single newline -- no other content.  DREAM
 //! writes the pinned OTP version from `mise.toml` so ecosystem tools see DREAM
 //! as compatible with that OTP release.
 //!
@@ -275,7 +275,7 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
 
     // 5. releases/<vsn>/OTP_VERSION -- read by mix, kerl, mise, and asdf to
     //    discover the OTP version.  Content: the pinned OTP version string
-    //    followed by a single newline (e.g. "29.0.1\n"), matching the format
+    //    followed by a single newline (e.g. "29.0.5\n"), matching the format
     //    written by OTP's own build system.
     let otp_version_file = releases_vsn_dir.join("OTP_VERSION");
     let otp_version_content = format!("{otp_vsn}\n");
@@ -665,18 +665,18 @@ mod tests {
 
     /// The pinned OTP version from a realistic mise.toml snippet round-trips
     /// correctly.  The version string is taken verbatim from the project
-    /// `mise.toml` (OTP 29.0.1 as of the current pin).
+    /// `mise.toml` (OTP 29.0.5 as of the current pin).
     #[test]
     fn parse_mise_otp_version_returns_pinned_version() {
         let toml = r#"
 [tools]
-erlang = "29.0.1"
+erlang = "29.0.5"
 elixir = "1.20.2-otp-29"
 gleam = "1.16.0"
 "#;
         assert_eq!(
             parse_mise_otp_version(toml),
-            Some("29.0.1".to_string()),
+            Some("29.0.5".to_string()),
             "must extract the erlang version from [tools]"
         );
     }
@@ -695,7 +695,7 @@ gleam = "1.16.0"
     /// When there is no `[tools]` section the function returns `None`.
     #[test]
     fn parse_mise_otp_version_missing_tools_section_returns_none() {
-        let toml = "erlang = \"29.0.1\"\n";
+        let toml = "erlang = \"29.0.5\"\n";
         assert_eq!(
             parse_mise_otp_version(toml),
             None,
@@ -717,7 +717,7 @@ gleam = "1.16.0"
     /// An `erlang` key in a later section after `[tools]` is not matched.
     #[test]
     fn parse_mise_otp_version_erlang_in_later_section_is_ignored() {
-        let toml = "[tools]\n[other]\nerlang = \"29.0.1\"\n";
+        let toml = "[tools]\n[other]\nerlang = \"29.0.5\"\n";
         assert_eq!(
             parse_mise_otp_version(toml),
             None,
@@ -762,9 +762,9 @@ gleam = "1.16.0"
     /// `~/.local/share/mise/installs/erlang/*/releases/*/OTP_VERSION`).
     #[test]
     fn otp_version_file_content_is_version_plus_newline() {
-        let otp_vsn = "29.0.1";
+        let otp_vsn = "29.0.5";
         let content = format!("{otp_vsn}\n");
-        assert_eq!(content, "29.0.1\n");
+        assert_eq!(content, "29.0.5\n");
         assert!(
             content.ends_with('\n'),
             "OTP_VERSION must end with a newline"
@@ -786,14 +786,14 @@ gleam = "1.16.0"
     /// space to separate the two tokens.
     #[test]
     fn start_erl_data_content_matches_otp_format() {
-        let erts_vsn = "17.0.1";
+        let erts_vsn = "17.0.5";
         let dream_vsn = "9.8.7";
         let content = format!("{erts_vsn} {dream_vsn}\n");
-        assert_eq!(content, "17.0.1 9.8.7\n");
+        assert_eq!(content, "17.0.5 9.8.7\n");
         let mut parts = content.split_whitespace();
         assert_eq!(
             parts.next(),
-            Some("17.0.1"),
+            Some("17.0.5"),
             "first token must be the ERTS version"
         );
         assert_eq!(

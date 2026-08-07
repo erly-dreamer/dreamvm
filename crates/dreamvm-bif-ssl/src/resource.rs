@@ -107,7 +107,7 @@ pub(crate) struct TlsSessionInfo {
     /// server-side `connection_info/1` carries `{sni_hostname, SNIHostname}`,
     /// while the client side echoes the option as `{server_name_indication,
     /// SNI}` instead (and omits `sni_hostname` entirely). Verified against an
-    /// OTP 29.0.1 loopback probe.
+    /// OTP 29.0.5 loopback probe.
     pub(crate) is_client: bool,
 }
 

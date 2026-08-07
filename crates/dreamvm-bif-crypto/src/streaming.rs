@@ -364,7 +364,7 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 ///
 /// # Errors
 ///
-/// Raises `error:badarg` for unknown algorithms (OTP 29.0.1 parity).
+/// Raises `error:badarg` for unknown algorithms (OTP 29.0.5 parity).
 /// Raises `error:badarg` if Algorithm is not an atom.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
 pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
@@ -377,8 +377,8 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
             }
             // `sha1` is NOT an OTP digest atom -- OTP raises error:badarg
             // "Bad digest type" (`lib/crypto/c_src/hash.c:175`; probed live
-            // against OTP 29.0.1). Reject the former DREAM alias with badarg
-            // (the unknown-atom fallback also raises badarg, per OTP 29.0.1).
+            // against OTP 29.0.5). Reject the former DREAM alias with badarg
+            // (the unknown-atom fallback also raises badarg, per OTP 29.0.5).
             "sha1" => Err(Exception::error(Term::atom(atom_badarg().clone()))),
             "sha224" => {
                 let arc = HashStateResource::new_fixed(HashStateInner::Sha224(Sha224::new()));
@@ -464,7 +464,7 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
                 let arc = HashStateResource::new_xof(XofStateInner::Shake256(Shake256::default()));
                 Ok(Term::resource(arc.into_resource_ref()))
             }
-            // Unknown algorithm atom: badarg, matching OTP 29.0.1.
+            // Unknown algorithm atom: badarg, matching OTP 29.0.5.
             // OTP: `crypto:hash_init(unknown_algo)` raises
             // `error:{badarg,{"hash.c",175},"Bad digest type"}` (probed live).
             // OTP source: `lib/crypto/c_src/hash.c:175`, get_digest_type() fail.

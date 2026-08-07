@@ -3519,7 +3519,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Length-prefixed framing decoders (item 2). The expected frame bytes are
-    // captured from OTP 29.0.1 `gen_tcp:recv` (the differential oracle); see
+    // captured from OTP 29.0.5 `gen_tcp:recv` (the differential oracle); see
     // the probe escript in the PR notes. Each decoder must return the WHOLE
     // frame the equivalent passive `recv` returns, byte-for-byte.
     // -----------------------------------------------------------------------

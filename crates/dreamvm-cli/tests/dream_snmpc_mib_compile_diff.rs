@@ -17,7 +17,7 @@
 //! `priv/mibs` `.bin` search path), reads the emitted `.bin`, and prints its
 //! size + SHA-256. DREAM and OTP must print the same line.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/snmp/src/compile/snmpc.erl` -- `compile/2`.
 //! - `lib/snmp/mibs/SNMP-FRAMEWORK-MIB.mib` -- the MIB under compile.
@@ -34,7 +34,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -127,7 +127,7 @@ fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
 fn dream_snmpc_compiles_framework_mib_byte_identical_to_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_snmpc_compiles_framework_mib_byte_identical_to_otp requires mise OTP 29.0.1"
+            "skip: dream_snmpc_compiles_framework_mib_byte_identical_to_otp requires mise OTP 29.0.5"
         );
         return;
     };

@@ -8,7 +8,7 @@
 //! the profiler process. The scheduler (`dreamvm-sched`) calls these emit
 //! helpers at the process- and scheduler-activity transition points.
 //!
-//! ## Message shapes (OTP, pinned to 29.0.1)
+//! ## Message shapes (OTP, pinned to 29.0.5)
 //!
 //! `runnable_procs` (`profile_runnable_proc`, `TUPLE5`):
 //!

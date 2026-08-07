@@ -1,4 +1,4 @@
-//! Live `dialyzer:run/1` type-analysis sweep vs OTP 29.0.1.
+//! Live `dialyzer:run/1` type-analysis sweep vs OTP 29.0.5.
 //!
 //! dialyzer is the type checker every serious Erlang/Elixir project runs. It
 //! has no Rust BIFs: it runs as real `dialyzer` bytecode on DREAM. This battery
@@ -49,7 +49,7 @@
 //!
 //! ## Findings
 //!
-//! Clean sweep. DREAM's live dialyzer is byte-identical to OTP 29.0.1:
+//! Clean sweep. DREAM's live dialyzer is byte-identical to OTP 29.0.5:
 //!   - the `plt_build` write path produces a PLT with the same file count
 //!     (`plt_info`), and (verified out of band) byte-identical PLT bytes;
 //!   - the `succ_typings` analysis finds the SAME warning set -- the same tags
@@ -68,7 +68,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -233,7 +233,7 @@ fn run_driver(
 /// then a `succ_typings` analysis over modules with one deliberate discrepancy
 /// per category -- produces an identical warning *set* on DREAM (running the
 /// real `dialyzer` bytecode over DREAM's `beam_lib` / abstract-code /
-/// `erl_types` / `digraph` / ETS stack) and OTP 29.0.1.
+/// `erl_types` / `digraph` / ETS stack) and OTP 29.0.5.
 ///
 /// This is the regression lock for: the live PLT build (abstract-code
 /// extraction + type inference + PLT write), `dialyzer:plt_info/1`, and the
@@ -250,7 +250,7 @@ fn run_driver(
 #[test]
 fn dream_dialyzer_live_analysis_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_dialyzer_live_analysis_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_dialyzer_live_analysis_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let scratch = tempfile::tempdir().expect("create dialyzer tempdir");
@@ -258,16 +258,16 @@ fn dream_dialyzer_live_analysis_matches_otp() {
 
     let driver = compile_probes(&otp_root, dir);
 
-    // Sanity gate: OTP 29.0.1 must build the PLT and find every discrepancy.
+    // Sanity gate: OTP 29.0.5 must build the PLT and find every discrepancy.
     let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &driver, dir, &otp_root);
     assert!(
         otp_lines.contains(&"plt_files|2".to_string()),
-        "sanity: OTP 29.0.1 plt_build did not write a 2-module PLT -- output:\n{}",
+        "sanity: OTP 29.0.5 plt_build did not write a 2-module PLT -- output:\n{}",
         otp_lines.join("\n")
     );
     assert!(
         otp_lines.contains(&"total|6".to_string()),
-        "sanity: OTP 29.0.1 succ_typings found an unexpected warning count (the \
+        "sanity: OTP 29.0.5 succ_typings found an unexpected warning count (the \
          oracle baseline shifted) -- output:\n{}",
         otp_lines.join("\n")
     );
@@ -278,7 +278,7 @@ fn dream_dialyzer_live_analysis_matches_otp() {
     assert_eq!(
         dream_lines,
         otp_lines,
-        "DREAM live dialyzer analysis diverged from OTP 29.0.1 (a divergence \
+        "DREAM live dialyzer analysis diverged from OTP 29.0.5 (a divergence \
          routes into the DREAM loader / beam_lib / abstract-code / erl_types / \
          digraph / ETS layer, never the dialyzer .beam)\n\
          OTP:\n{}\nDREAM:\n{}",

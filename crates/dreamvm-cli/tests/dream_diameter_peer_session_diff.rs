@@ -30,7 +30,7 @@
 //! correlation (including the per-request timeout timer + the transport
 //! keepalive monitor), and the user `diameter_app` callback `apply` dispatch --
 //! all as OTP bytecode on the DREAM VM. Each transcript line is diffed
-//! byte-for-byte against OTP 29.0.1.
+//! byte-for-byte against OTP 29.0.5.
 //!
 //! ## The hibernate-monitor bug this pins down
 //!
@@ -48,7 +48,7 @@
 //! reads `{ok,'ACA',...}` exactly as C BEAM. This test is the failing-first
 //! guard for that fix.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/diameter/src/base/diameter.erl` -- `start_service`/`add_transport`/
 //!   `call`/`remove_transport`/`stop_service`.
@@ -69,7 +69,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -321,7 +321,7 @@ fn normalize(stdout: &str) -> String {
 #[test]
 fn dream_diameter_peer_session_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_diameter_peer_session_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_diameter_peer_session_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let Some(diameter_dir) = diameter_app_dir(&otp_root) else {

@@ -4,14 +4,14 @@
 //! # What this covers
 //!
 //! A single real `.beam` fixture (`monitor_link_signal_battery`) compiled from
-//! `.erl` against the `mise.toml`-pinned OTP (29.0.1) exercises the
+//! `.erl` against the `mise.toml`-pinned OTP (29.0.5) exercises the
 //! DREAM-owned signal surface and self-checks every observation against the
 //! value OTP produces, returning `pass` only on a full match. Each leg encodes
-//! an OTP-29.0.1-captured expectation; a mismatch crashes the fixture with a
+//! an OTP-29.0.5-captured expectation; a mismatch crashes the fixture with a
 //! descriptive `{Tag, Got}` reason, so a divergence surfaces as a named
 //! `RunResult::Exception` rather than a silent wrong answer.
 //!
-//! Legs (every expected value verified live against OTP 29.0.1):
+//! Legs (every expected value verified live against OTP 29.0.5):
 //!
 //! - `{'DOWN', Ref, process, Pid, Reason}` with the 4th element a PID for a
 //!   pid-target monitor, and the exact reason term for `normal` / a crash
@@ -80,7 +80,7 @@ const BATTERY_SRC: &str = include_str!("fixtures_src/monitor_link_signal_battery
 
 fn run_fixture_entry(function: &str, expected: &str) {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir(function);
@@ -143,7 +143,7 @@ fn run_fixture_entry(function: &str, expected: &str) {
     match value.view() {
         ReprView::Atom(a) if a.atom().as_str() == expected => {}
         other => panic!(
-            "fixture entry {function} must return `{expected}` (matching OTP 29.0.1); got {other:?}"
+            "fixture entry {function} must return `{expected}` (matching OTP 29.0.5); got {other:?}"
         ),
     }
 

@@ -1,4 +1,4 @@
-//! COMPOSED gen_server / sys / proc_lib stress probe (vs OTP 29.0.1).
+//! COMPOSED gen_server / sys / proc_lib stress probe (vs OTP 29.0.5).
 //!
 //! ## What this proves
 //!
@@ -41,7 +41,7 @@
 //! ## Differential oracle (ADR 0008)
 //!
 //! The identical driver (`gss_composed_driver:run/0`) returns `pass` on the
-//! pinned C BEAM (OTP 29.0.1) only when every leg matches OTP's observed
+//! pinned C BEAM (OTP 29.0.5) only when every leg matches OTP's observed
 //! behaviour; any divergence crashes the driver with a descriptive
 //! `{Leg, Got}` reason captured here as an abnormal exit / exception. DREAM
 //! matching `pass` is the differential pass. (Two expected values in the driver
@@ -115,7 +115,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 }
 
 /// COMPOSED gen_server / sys / proc_lib stress: every interleaved leg matches
-/// OTP 29.0.1, so the driver returns the atom `pass`.
+/// OTP 29.0.5, so the driver returns the atom `pass`.
 #[test]
 fn gss_composed_gen_server_sys_proc_lib_stress() {
     let Ok(otp) = OtpInstallation::discover() else {
@@ -191,7 +191,7 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
             panic!(
                 "gss_composed_stress_probe: the driver did not return cleanly.\n\
              The driver crashes with a descriptive {{Leg, Got}} reason on ANY \
-             divergence from OTP 29.0.1: a wrong callback order, a dropped or \
+             divergence from OTP 29.0.5: a wrong callback order, a dropped or \
              mis-routed reply, a premature/missing monitor DOWN around \
              hibernation, a mis-sequenced crash/restart, a wrong sys:get_status \
              shape, or a format_status override that did not fire.\n\
@@ -205,7 +205,7 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
     match value.view() {
         ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
         other => panic!(
-            "driver must return `pass` (every composed leg matched OTP 29.0.1); \
+            "driver must return `pass` (every composed leg matched OTP 29.0.5); \
              got {other:?}"
         ),
     }

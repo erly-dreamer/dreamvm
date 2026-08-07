@@ -2,7 +2,7 @@
 //!
 //! ## What is verified
 //!
-//! 1. **`logger_olp.beam` IR-lowering** -- the OTP 29.0.1 `logger_olp.beam` (a
+//! 1. **`logger_olp.beam` IR-lowering** -- the OTP 29.0.5 `logger_olp.beam` (a
 //!    `gen_server` implementing the kernel overload-protection loop) can be
 //!    loaded into DREAM's IR without a lowering error. This pins DREAM's IR
 //!    coverage against the exact opcode set `logger_olp` uses.
@@ -36,7 +36,7 @@
 //! IR-loadability check (item 1) -- the building blocks `logger_olp` /
 //! `logger_std_h` rely on. The full default-handler lifecycle (boot kernel,
 //! `logger:add_handlers(kernel)` installs the native `logger_std_h`, emit an
-//! event, observe it render) is asserted differentially against OTP 29.0.1 by
+//! event, observe it render) is asserted differentially against OTP 29.0.5 by
 //! the CLI-level test
 //! `crates/dreamvm-cli/tests/dream_default_logger_handler_diff.rs`, which boots
 //! the real `dreamvm daemon --start kernel` and compares
@@ -65,7 +65,7 @@ fn logger_olp_beam_loads_cleanly() {
     // the gen_server lifecycle test even runs.
     let mut h = Harness::new();
     h.load_fixture("otp/logger_olp")
-        .expect("otp/logger_olp.beam (OTP 29.0.1) must lower into DREAM's IR cleanly");
+        .expect("otp/logger_olp.beam (OTP 29.0.5) must lower into DREAM's IR cleanly");
 }
 
 // ---------------------------------------------------------------------------

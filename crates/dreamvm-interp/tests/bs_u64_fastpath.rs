@@ -2,7 +2,7 @@
 //!
 //! `bs_u64_fastpath.beam` (compiled from
 //! `crates/dreamvm-test-fixtures/sources/bs_u64_fastpath.erl` against the OTP
-//! 29.0.1 toolchain pinned in `mise.toml`, per ADR 0008) sweeps
+//! 29.0.5 toolchain pinned in `mise.toml`, per ADR 0008) sweeps
 //! `bs_get_integer2` / `bs_put_integer` across every field width from 1 to 64
 //! bits -- sub-byte, byte multiples, the odd non-byte widths that straddle
 //! byte boundaries, and the 63/64-bit fixnum-vs-bignum edge -- signed and
@@ -15,7 +15,7 @@
 //! (`dreamvm-term` `match_context::get_integer_u64` /
 //! `binary_builder::push_u64_*`) instead of the arbitrary-precision BigInt
 //! accumulator. This test drives that path through the interpreter and pins
-//! the result against the deep list live OTP 29.0.1 returns for the same
+//! the result against the deep list live OTP 29.0.5 returns for the same
 //! fixture. The existing `bin_match` / `bin_construct` oracle fixtures only
 //! reach 16-bit widths; this covers the wider fields (24/32/48/56/63/64) and
 //! the unsigned-64 boundary where the field value exceeds `i64` and must box
@@ -45,7 +45,7 @@ fn assert_returns(h: &Harness, func: &str, expected: &str) {
         .unwrap_or_else(|e| panic!("expected term for {func} failed to parse: {e}"));
     assert_eq!(
         got, want,
-        "{func}: DREAM diverged from OTP 29.0.1 on the u64 bit-field sweep"
+        "{func}: DREAM diverged from OTP 29.0.5 on the u64 bit-field sweep"
     );
 }
 

@@ -295,7 +295,7 @@ pub(crate) fn dispatch_code_loading_bif(
             // loaded in OTP from a STRIPPED image baked into the emulator at
             // build time: `get_module_info(Mod, attributes)` and
             // `(Mod, compile)` are `[]`, but `exports` / `module` are real
-            // (verified OTP 29.0.1). DREAM either dispatches these natively with
+            // (verified OTP 29.0.5). DREAM either dispatches these natively with
             // no `DreamModule` at all (`erlang`) or has a real `DreamModule` in
             // the dispatch table (`init`, loaded from disk during boot) whose
             // on-disk `.beam` still carries the attribute / compile chunks.
@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn crypto_nif_load_path_is_classified_already_loaded() {
         // The exact basename `crypto:on_load/0` passes (priv_dir/lib/crypto).
-        let crypto_path = "/opt/erlang/29.0.1/lib/crypto-5.6/priv/lib/crypto";
+        let crypto_path = "/opt/erlang/29.0.5/lib/crypto-5.6/priv/lib/crypto";
         assert_eq!(nif_basename(crypto_path), "crypto");
         assert_eq!(
             by_basename(nif_basename(crypto_path)).map(|e| e.fake_load),

@@ -1,4 +1,4 @@
-//! Live `xref` cross-reference analysis sweep vs OTP 29.0.1.
+//! Live `xref` cross-reference analysis sweep vs OTP 29.0.5.
 //!
 //! `xref` (the cross-reference tool from `tools`) backs `dialyzer`, every
 //! project's dependency analysis, and `rebar3 xref`. It has no Rust BIFs: it
@@ -31,7 +31,7 @@
 //!
 //! ## Findings
 //!
-//! Clean sweep. DREAM's xref is byte-identical to OTP 29.0.1 across the whole
+//! Clean sweep. DREAM's xref is byte-identical to OTP 29.0.5 across the whole
 //! surface:
 //!
 //!   - call-graph extraction from `debug_info` is exact -- the same edges, the
@@ -63,7 +63,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -312,7 +312,7 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
 /// The whole live xref battery -- call-graph extraction, every predefined and
 /// graph-mode analysis, and the query language -- produces byte-identical results
 /// on DREAM (running the real `tools` bytecode over DREAM's `beam_lib` /
-/// abstract-code / `digraph` / ETS stack) and OTP 29.0.1. OTP runs live as a
+/// abstract-code / `digraph` / ETS stack) and OTP 29.0.5. OTP runs live as a
 /// sanity gate; a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// This is the regression lock for: `xref:add_module` / `add_directory` call-
@@ -325,7 +325,7 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
 #[test]
 fn dream_xref_live_analysis_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_xref_live_analysis_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_xref_live_analysis_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let scratch = tempfile::tempdir().expect("create xref tempdir");
@@ -334,12 +334,12 @@ fn dream_xref_live_analysis_matches_otp() {
     otp_compile_all(&otp_root, dir);
     let runner = write_runner(dir);
 
-    // Sanity gate: OTP 29.0.1 must run the whole battery and emit a non-trivial
+    // Sanity gate: OTP 29.0.5 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
     assert!(
         otp_lines.len() >= 40,
-        "sanity: OTP 29.0.1 xref battery emitted too few lines ({}); the driver \
+        "sanity: OTP 29.0.5 xref battery emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -349,7 +349,7 @@ fn dream_xref_live_analysis_matches_otp() {
     let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM xref result diverged from OTP 29.0.1 (a divergence routes into the \
+        "DREAM xref result diverged from OTP 29.0.5 (a divergence routes into the \
          DREAM loader / beam_lib / abstract-code / digraph / ETS layer, never the \
          tools .beam)"
     );

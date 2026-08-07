@@ -1,4 +1,4 @@
-//! OTP 29.0.1 vectors for RSA X9.31 signatures.
+//! OTP 29.0.5 vectors for RSA X9.31 signatures.
 
 #![cfg(feature = "c-openssl")]
 

@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn socket_errnos_keep_their_own_atom() {
-        // Probed on OTP 29.0.1: inet_drv.c routes sendfile failures through
+        // Probed on OTP 29.0.5: inet_drv.c routes sendfile failures through
         // erl_errno_id, so a reset connection surfaces as `econnreset`, not a
         // generic `eio`.
         for (errno, want) in [

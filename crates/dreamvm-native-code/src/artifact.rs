@@ -760,7 +760,7 @@ mod tests {
             },
             codegen: CodegenPolicy::initial_static_object(),
             runtime: RuntimeIdentity {
-                otp_release: "29.0.1".to_owned(),
+                otp_release: "29.0.5".to_owned(),
                 runtime_profile: "full".to_owned(),
                 runtime_archives,
                 features,
@@ -804,7 +804,7 @@ mod tests {
         );
         assert_eq!(
             forward.digest().to_string(),
-            "d6b51d0f5969d90d15b6f44b3153822ae2cdd8e3f16d7ac9edf860ee5d968796"
+            "dfed2022a9d4abe3a31903fab206fbb2be2fe96f13d7eddb694f481e213e0dd1"
         );
     }
 

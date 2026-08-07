@@ -17,7 +17,7 @@
 //! # Provenance
 //!
 //! The expected values were probed directly against the mise.toml-pinned
-//! OTP (29.0.1). The generator (transcribe + re-run to regenerate):
+//! OTP (29.0.5). The generator (transcribe + re-run to regenerate):
 //!
 //! ```erlang
 //! -module(re_oracle_gen).
@@ -224,7 +224,7 @@ fn load_oracle() -> ReOracleFile {
 fn re_oracle_file_loads_cleanly() {
     let oracle = load_oracle();
     assert!(!oracle.entries.is_empty(), "oracle must have entries");
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
 }
 
 #[test]

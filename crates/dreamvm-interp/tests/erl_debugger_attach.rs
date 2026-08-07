@@ -8,7 +8,7 @@
 //! `erts_internal:notify_breakpoint_hit/3`, and the debugger resumes it by
 //! firing the `Resume()` closure. The worker then completes.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `erl +D -noshell`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `erl +D -noshell`):
 //!   erl_debugger_attach_test:run/0 ->
 //!     {true, {erl_debugger_attach_test, target, 1}, 42, suspended, completed}
 //!
@@ -50,6 +50,6 @@ fn debugger_attach_hit_suspend_resume() {
         result, expected,
         "debugger must observe the {{breakpoint, Pid, {{M,F,A}}, Line, Resume}} \
          event, the worker must suspend until Resume() fires, then complete \
-         (differential vs OTP 29.0.1 +D)"
+         (differential vs OTP 29.0.5 +D)"
     );
 }

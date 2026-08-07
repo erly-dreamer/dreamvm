@@ -1182,7 +1182,7 @@ fn tab2file_write(
     // (the dump header is the `ets:info(Tab)` proplist, whose `name` is the
     // creation-name even for an unnamed table). `file2tab` restores it as the
     // creation-name of an unnamed table when `named_table` is absent. Verified
-    // live against OTP 29.0.1.
+    // live against OTP 29.0.5.
     let name_atom = match meta.name.as_ref().map(dreamvm_term::Term::view) {
         Some(ReprView::Atom(idx)) => idx.atom().clone(),
         _ => undefined_atom(),
@@ -3150,11 +3150,11 @@ mod tests {
     }
 
     /// `file2tab/1` with a real OTP-generated `.ets` fixture (disk_log halt-log
-    /// format produced by C BEAM OTP 29.0.1) reconstructs the table with the
+    /// format produced by C BEAM OTP 29.0.5) reconstructs the table with the
     /// correct objects and metadata.
     ///
     /// Fixture: `tests/fixtures/dream_test_table.ets`
-    /// Generated on OTP 29.0.1 via:
+    /// Generated on OTP 29.0.5 via:
     ///   T = ets:new(dream_test_table, [set, public, {keypos, 1}])
     ///   ets:insert(T, {a, 1, hello})
     ///   ets:insert(T, {b, 2, world})
@@ -3462,7 +3462,7 @@ mod tests {
     /// Byte-differential (ADR 0008): the object items DREAM writes are
     /// byte-identical to the object items in the committed OTP fixture.
     ///
-    /// The fixture `dream_test_table.ets` was produced by C BEAM OTP 29.0.1.
+    /// The fixture `dream_test_table.ets` was produced by C BEAM OTP 29.0.5.
     /// We decode its disk_log items via `erly_disk_log::parse_segment`, drop
     /// the header (item 0) and the `$end_of_table` trailer, and compare each
     /// object item's raw ETF payload against DREAM's `encode_with_prefix` of
@@ -3675,7 +3675,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // ets:info/2 -- unknown key raises badarg (not undefined)
     //
-    // OTP 29.0.1: `ets:info(T, no_such_key)` raises `error:badarg` when the
+    // OTP 29.0.5: `ets:info(T, no_such_key)` raises `error:badarg` when the
     // table exists but the key is not a valid info key. Previously DREAM was
     // returning `undefined` for both "no such key" (should be badarg) and
     // "no such table" (should be undefined). These are distinct cases:
@@ -3684,7 +3684,7 @@ mod tests {
     //
     // OTP source: `erl_db.c::ets_info_2` -- the BIF switches on a table of
     // known atoms (`am_type`, `am_size`, `am_id`, ...). Any atom not in that
-    // table falls through to BIF_ERROR(BADARG). Verified on OTP 29.0.1:
+    // table falls through to BIF_ERROR(BADARG). Verified on OTP 29.0.5:
     //   T = ets:new(t,[]), catch ets:info(T, no_such_key)  -> {'EXIT',{badarg,...}}
     // -----------------------------------------------------------------------
 
@@ -3733,7 +3733,7 @@ mod tests {
     //
     // OTP source: `erl_db.c::ets_info_2` `am_id` case: `RETVAL(tb->common.id)`
     // where `tb->common.id` is the magic-ref tid (the same atom/ref the BIF
-    // returned to the caller). Verified on OTP 29.0.1:
+    // returned to the caller). Verified on OTP 29.0.5:
     //   T = ets:new(t,[]), true = is_reference(ets:info(T, id)), T =:= ets:info(T, id).
     // -----------------------------------------------------------------------
 

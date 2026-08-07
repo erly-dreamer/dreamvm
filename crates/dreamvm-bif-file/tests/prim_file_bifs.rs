@@ -546,7 +546,7 @@ fn prim_file_list_dir_missing_is_enoent() {
 //
 // OTP `prim_file.erl:610` `list_dir_all/1` -> `list_dir_1(Name, false)`
 // (SkipInvalid=false). On the supported UTF-8 target it returns the same
-// `{ok, [Charlist]}` shape as `list_dir/1` -- probed against OTP 29.0.1:
+// `{ok, [Charlist]}` shape as `list_dir/1` -- probed against OTP 29.0.5:
 //   prim_file:list_dir("/tmp/d") =:= prim_file:list_dir_all("/tmp/d") -> true
 // for UTF-8-named entries.
 // ---------------------------------------------------------------------------
@@ -799,7 +799,7 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
 //   }
 //
 // (`erts/emulator/beam/erl_unicode.c:2641-2646`, OTP-29.0.) Probed on OTP
-// 29.0.1: `prim_file:read_file(foo)` and `prim_file:read_file_info(foo)` are
+// 29.0.5: `prim_file:read_file(foo)` and `prim_file:read_file_info(foo)` are
 // both `{error, badarg}`, where DREAM reads (or stats) the file named "foo".
 //
 // DREAM knowingly diverges here, because the interpreter delegates
@@ -819,7 +819,7 @@ fn prim_file_treats_empty_list_as_an_empty_path_not_an_atom() {
     // stat then fails with `enoent`. Whichever way the atom case is resolved,
     // `ReprView::Nil` must stay accepted.
     //
-    // Verified against OTP 29.0.1:
+    // Verified against OTP 29.0.5:
     //   prim_file:read_file([])      -> {error,enoent}
     //   prim_file:read_file_info([]) -> {error,enoent}
     for (function, arity) in [("read_file", 1), ("read_file_info", 1)] {
@@ -859,7 +859,7 @@ fn prim_file_rejects_an_atom_inside_a_filename_list() {
     // yielding badarg. DREAM already agrees here, and must keep agreeing: the
     // bare-atom divergence above must not be "generalised" into accepting `[foo]`.
     //
-    // Verified against OTP 29.0.1: prim_file:read_file([foo]) -> {error,badarg}
+    // Verified against OTP 29.0.5: prim_file:read_file([foo]) -> {error,badarg}
     let bif = lookup("prim_file", "read_file", 1);
     let reply = expect_term((bif.func)(&[list([atom_term("foo")])]));
 
@@ -911,7 +911,7 @@ fn erl_prim_loader_read_file_collapses_a_malformed_path_to_bare_error() {
     // `check_file_result(_, _, {error, _}) -> error`
     // (`erl_prim_loader.erl:470-471`) collapses it to the bare atom.
     //
-    // Verified against OTP 29.0.1:
+    // Verified against OTP 29.0.5:
     //   erl_prim_loader:read_file([a,b]) -> error
     //
     // `[a,b]` is deliberate: it is a proper list, which is the argument shape
@@ -941,7 +941,7 @@ fn erl_prim_loader_read_file_collapses_a_malformed_path_to_bare_error() {
 // a missing path with a bogus time option returns `{error, enoent}` (the stat
 // fires and fails before `adjust_times` runs), not `{error, badarg}`.
 //
-// Verified against OTP 29.0.1:
+// Verified against OTP 29.0.5:
 //   erl -eval 'R = prim_file:read_file_info("/etc/hostname", [{time, bogus}]),
 //              io:format("~w~n", [R]), halt().'
 //   -> {error,badarg}
@@ -989,7 +989,7 @@ fn prim_file_read_file_info_2_bogus_time_on_missing_file_is_enoent() {
     //     catch
     //       error:_ -> {error, badarg}
     //
-    // Verified against OTP 29.0.1:
+    // Verified against OTP 29.0.5:
     //   prim_file:read_file_info("/no/such", [{time, bogus}]) -> {error,enoent}
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("nope.txt");
@@ -1065,7 +1065,7 @@ fn prim_file_read_link_info_2_bogus_time_on_missing_file_is_enoent() {
 // `time` fell through to the "any other head" arm and silently defaulted to
 // `local` -- returning `{ok, #file_info{}}` where OTP returns an error.
 //
-// Verified against OTP 29.0.1:
+// Verified against OTP 29.0.5:
 //   prim_file:read_file_info("/etc/hostname", [time]) -> {error,badarg}
 //   prim_file:read_file_info("/no/such/path", [time]) -> {error,enoent}
 // ---------------------------------------------------------------------------
@@ -1130,7 +1130,7 @@ fn prim_file_read_handle_info_2_bare_time_atom_is_badarg() {
     // `read_handle_info/2` -> `read_handle_info_1(Fd, proplist_get_value(time,
     // Opts, local))` (`prim_file.erl:669-670`), then the same `adjust_times`.
     //
-    // Verified against OTP 29.0.1 on an open read handle:
+    // Verified against OTP 29.0.5 on an open read handle:
     //   prim_file:read_handle_info(Fd, [time]) -> {error,badarg}
     let dir = TempDir::new().unwrap();
     let path = write_fixture(&dir, "bare_time_handle.txt", b"x");
@@ -1157,7 +1157,7 @@ fn prim_file_write_file_info_3_bare_time_atom_is_badarg_before_the_path() {
     // filesystem call (`prim_file.erl:698-712`), so a bogus time type wins over
     // a missing path -- the opposite ordering from the read side.
     //
-    // Verified against OTP 29.0.1:
+    // Verified against OTP 29.0.5:
     //   prim_file:write_file_info("/no/such/path", FI, [time]) -> {error,badarg}
     //   prim_file:write_file_info("/no/such/path", FI, [])      -> {error,enoent}
     let dir = TempDir::new().unwrap();
@@ -1192,7 +1192,7 @@ fn prim_file_write_file_info_3_bare_time_atom_is_badarg_before_the_path() {
 //
 // Each test stages a real on-disk condition and asserts the BIF returns the
 // OTP wire shape. Differential oracle: the expected values were verified
-// against OTP 29.0.1 (`erl -eval "prim_file:..." -s erlang halt`).
+// against OTP 29.0.5 (`erl -eval "prim_file:..." -s erlang halt`).
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -1737,7 +1737,7 @@ fn prim_file_del_dir_nonempty_is_eexist() {
 
     // OTP `efile_del_dir` remaps the raw `rmdir(2)` ENOTEMPTY to EEXIST:
     // `file:del_dir/1` over a non-empty directory returns `{error, eexist}`,
-    // never `enotempty` (verified vs OTP 29.0.1; `unix_prim_file.c:efile_del_dir`
+    // never `enotempty` (verified vs OTP 29.0.5; `unix_prim_file.c:efile_del_dir`
     // `if(saved_errno == ENOTEMPTY) saved_errno = EEXIST;`).
     assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
 }
@@ -1853,7 +1853,7 @@ fn prim_file_make_link_creates_hard_link() {
 //   `directory` is set;
 // - `sync` adds `O_SYNC`.
 //
-// Probed on OTP 29.0.1 (Linux):
+// Probed on OTP 29.0.5 (Linux):
 //   prim_file:open(File, [read, directory])         -> {error,enotdir}
 //   prim_file:open(Dir,  [read, directory])         -> {ok, Fd}
 //   prim_file:open(Dir,  [read, skip_type_check])   -> {ok, Fd}
@@ -2139,7 +2139,7 @@ fn prim_file_write_to_closed_handle_is_einval() {
 // prim_file:read_line/1
 // ---------------------------------------------------------------------------
 //
-// OTP contract (probed against OTP 29.0.1 via `prim_file:read_line/1`):
+// OTP contract (probed against OTP 29.0.5 via `prim_file:read_line/1`):
 //   - Returns `{ok, Binary}` including the trailing `\n`.
 //   - Returns `{ok, Binary}` without `\n` when at EOF before a newline.
 //   - Returns `eof` immediately when at end of file.
@@ -2149,7 +2149,7 @@ fn prim_file_write_to_closed_handle_is_einval() {
 
 #[test]
 fn prim_file_read_line_single_line_with_newline() {
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   {ok,F}=prim_file:open(File,[read,raw,binary]),
     //   prim_file:read_line(F) -> {ok, <<"hello\n">>}
     let dir = TempDir::new().unwrap();
@@ -2178,7 +2178,7 @@ fn prim_file_read_line_single_line_with_newline() {
 #[test]
 fn prim_file_read_line_multiple_lines_in_order() {
     // Two lines; second read_line returns the second line; third returns eof.
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   R1={ok,<<"line1\n">>}, R2={ok,<<"line2\n">>}, R3=eof
     let dir = TempDir::new().unwrap();
     let path = write_fixture(&dir, "two_lines.txt", b"line1\nline2\n");
@@ -2216,7 +2216,7 @@ fn prim_file_read_line_multiple_lines_in_order() {
 
 #[test]
 fn prim_file_read_line_eof_on_empty_file() {
-    // OTP 29.0.1 probe: prim_file:read_line on /dev/null -> eof
+    // OTP 29.0.5 probe: prim_file:read_line on /dev/null -> eof
     let dir = TempDir::new().unwrap();
     let path = write_fixture(&dir, "empty.txt", b"");
 
@@ -2242,7 +2242,7 @@ fn prim_file_read_line_eof_on_empty_file() {
 
 #[test]
 fn prim_file_read_line_no_trailing_newline_returns_partial() {
-    // OTP 29.0.1 probe: file with no trailing newline -> {ok, <<"hello">>} then eof.
+    // OTP 29.0.5 probe: file with no trailing newline -> {ok, <<"hello">>} then eof.
     let dir = TempDir::new().unwrap();
     let path = write_fixture(&dir, "no_newline.txt", b"hello");
 
@@ -2271,7 +2271,7 @@ fn prim_file_read_line_no_trailing_newline_returns_partial() {
 
 #[test]
 fn prim_file_read_line_crlf_normalized_to_lf() {
-    // OTP 29.0.1 probe: CRLF -> {ok, <<"line1\n">>} (CR stripped).
+    // OTP 29.0.5 probe: CRLF -> {ok, <<"line1\n">>} (CR stripped).
     // Reference: `prim_file.erl:239` `read_line_1/4` CRLF branch:
     //   `<<Line:CRIndex/binary, "\r\n">> -> {ok, <<Line/binary, "\n">>}`.
     let dir = TempDir::new().unwrap();
@@ -2307,7 +2307,7 @@ fn prim_file_read_line_crlf_normalized_to_lf() {
 // prim_file:read_handle_info/1,2
 // ---------------------------------------------------------------------------
 //
-// OTP contract (probed against OTP 29.0.1):
+// OTP contract (probed against OTP 29.0.5):
 //   prim_file:read_handle_info(Fd) -> {ok, #file_info{}} -- same shape as
 //   read_file_info/1 (local time by default).
 //   prim_file:read_handle_info(Fd, [{time, posix}]) -> {ok, #file_info{}} with
@@ -2317,7 +2317,7 @@ fn prim_file_read_line_crlf_normalized_to_lf() {
 
 #[test]
 fn prim_file_read_handle_info_1_matches_read_file_info_1() {
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   {ok,F}=prim_file:open(File,[read,raw]),
     //   {ok,HInfo}=prim_file:read_handle_info(F),
     //   {ok,PInfo}=prim_file:read_file_info(File),
@@ -2361,7 +2361,7 @@ fn prim_file_read_handle_info_1_matches_read_file_info_1() {
 
 #[test]
 fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   prim_file:read_handle_info(F, [{time,posix}]) -> {ok, {file_info,...}}
     //   with integer mtime/atime/ctime fields.
     let dir = TempDir::new().unwrap();
@@ -2411,7 +2411,7 @@ fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
 
 #[test]
 fn prim_file_read_handle_info_2_bogus_time_on_open_fd_is_badarg() {
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   prim_file:read_handle_info(F, [{time, bogus}]) -> {error, badarg}
     // Reference: `prim_file.erl:672-681` -- stat succeeds, adjust_times/2
     //   raises function_clause on unknown TimeType -> catch error:_ -> {error, badarg}.
@@ -2544,7 +2544,7 @@ fn prim_file_read_handle_info_2_non_list_opts_precede_malformed_fd() {
 // prim_file:altname/1
 // ---------------------------------------------------------------------------
 //
-// OTP contract (probed against OTP 29.0.1):
+// OTP contract (probed against OTP 29.0.5):
 //   prim_file:altname(Path) -> {error, enotsup}
 // This is the Windows 8.3 short name; on Linux it is always enotsup.
 // Reference: `erts/preloaded/src/prim_file.erl:842` `altname/1` ->
@@ -2552,21 +2552,21 @@ fn prim_file_read_handle_info_2_non_list_opts_precede_malformed_fd() {
 
 #[test]
 fn prim_file_altname_returns_enotsup_on_linux() {
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   prim_file:altname("/etc/hostname") -> {error, enotsup}
     let bif = lookup("prim_file", "altname", 1);
     let reply = expect_term((bif.func)(&[binary_term(b"/etc/hostname")]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("enotsup")]),
-        "prim_file:altname/1 must return {{error, enotsup}} on Linux (OTP 29.0.1 probed)"
+        "prim_file:altname/1 must return {{error, enotsup}} on Linux (OTP 29.0.5 probed)"
     );
 }
 
 #[test]
 fn prim_file_altname_on_nonexistent_path_still_enotsup() {
     // Linux altname NIF returns enotsup unconditionally (does not stat the path).
-    // OTP 29.0.1: prim_file:altname("/no/such/path") -> {error, enotsup}
+    // OTP 29.0.5: prim_file:altname("/no/such/path") -> {error, enotsup}
     let bif = lookup("prim_file", "altname", 1);
     let reply = expect_term((bif.func)(&[binary_term(b"/no/such/path")]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotsup")]));
@@ -2603,7 +2603,7 @@ fn prim_file_open_append_mode_appends() {
 // Both of C BEAM's filename encoders reject a name containing a zero byte: the
 // charlist walk bails on a zero code point (`erl_unicode.c:2313-2316`) and the
 // binary path scans the bytes (`erl_unicode.c:2667-2668`). Probed on OTP
-// 29.0.1:
+// 29.0.5:
 //
 //   prim_file:read_file(<<"foo\0bar">>)    -> {error, badarg}
 //   prim_file:read_file("foo\0bar")        -> {error, badarg}
@@ -2666,7 +2666,7 @@ fn prim_file_open_rejects_an_embedded_nul_byte() {
 // `prim_file`'s handle operations reach the descriptor through `get_fd_data/1`,
 // whose only clause heads on `#file_descriptor{}`. `function_clause` is not
 // caught by the surrounding `catch error:badarg`, so it reaches the caller.
-// Probed on OTP 29.0.1, every one of these raises `error:function_clause`:
+// Probed on OTP 29.0.5, every one of these raises `error:function_clause`:
 //
 //   prim_file:read(foo, 10) / position(foo, bof) / truncate(foo) / close(foo)
 //   prim_file:read_line(foo) / sync(foo) / datasync(foo) / advise(foo,0,0,normal)

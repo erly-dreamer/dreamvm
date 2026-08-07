@@ -17,7 +17,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -290,7 +290,7 @@ fn write_battery(dir: &Path) -> PathBuf {
 #[test]
 fn dream_xmerl_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_xmerl_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_xmerl_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let scratch = tempfile::tempdir().expect("create xmerl tempdir");
@@ -302,7 +302,7 @@ fn dream_xmerl_matches_otp() {
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 75,
-        "OTP 29.0.1 xmerl battery emitted too few lines ({}):\n{}",
+        "OTP 29.0.5 xmerl battery emitted too few lines ({}):\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -310,6 +310,6 @@ fn dream_xmerl_matches_otp() {
     let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM xmerl results differ from OTP 29.0.1"
+        "DREAM xmerl results differ from OTP 29.0.5"
     );
 }

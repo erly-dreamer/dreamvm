@@ -741,7 +741,7 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_map.c` `erts_internal_term_type_1`.
 ///
-/// **Return value by input (pinned against OTP 29.0.1):**
+/// **Return value by input (pinned against OTP 29.0.5):**
 ///
 /// | BEAM type       | Atom returned       |
 /// |-----------------|---------------------|
@@ -1151,7 +1151,7 @@ pub fn bif_erts_internal_no_aux_work_threads() -> Result<Term, Exception> {
 /// `erts/preloaded/src/dist_util.erl:179` (the record definition and usage).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_dflags", arity = 0, cost = 1)]
 pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
-    // Computed from dist.h OTP 29.0.1:
+    // Computed from dist.h OTP 29.0.5:
     //
     // DFLAG_DIST_MANDATORY_25 = (EXTENDED_REFERENCES | FUN_TAGS |
     //   EXTENDED_PIDS_PORTS | UTF8_ATOMS | NEW_FUN_TAGS | BIG_CREATION |
@@ -2087,7 +2087,7 @@ pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
 /// call it unconditionally on certain code paths); returning `ok` is the
 /// correct noop that leaves the process on the normal scheduler.
 ///
-/// OTP source: this BIF is not present in OTP 29.0.1 `erts_internal.erl`
+/// OTP source: this BIF is not present in OTP 29.0.5 `erts_internal.erl`
 /// (it does not exist upstream); DREAM registers it as a compat stub so that
 /// any OTP-generated code that references it does not raise `undef`.
 /// `erts_debug:dirty_io/2` (a separate BIF in `bif.tab`) is the OTP analog
@@ -2900,7 +2900,7 @@ mod tests {
 
     // ---- unsigned-atomics range + read semantics (OTP `erl_bif_atomics.c`) ----
     //
-    // Differential basis (OTP 29.0.1, `mise exec -- escript`):
+    // Differential basis (OTP 29.0.5, `mise exec -- escript`):
     //   U = atomics:new(1, [{signed,false}]),
     //   atomics:put(U,1,16#FFFFFFFFFFFFFFFF), atomics:get(U,1) => 18446744073709551615
     //   atomics:put(U,1,-1)  => badarg
@@ -3166,7 +3166,7 @@ mod tests {
         assert_eq!(r, atom_named("flatmap"));
     }
 
-    /// OTP 29.0.1: `erts_internal:term_type(42) -> fixnum`, not `badarg`.
+    /// OTP 29.0.5: `erts_internal:term_type(42) -> fixnum`, not `badarg`.
     #[test]
     fn term_type_integer_returns_fixnum_not_badarg() {
         let r = bif_erts_internal_term_type_inner(int(1)).unwrap();

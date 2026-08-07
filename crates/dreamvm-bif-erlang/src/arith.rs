@@ -576,7 +576,7 @@ mod tests {
         // 9223372036854775807.0 parses to the f64 2^63 (i64::MAX is not
         // representable as f64; nearest is 2^63). round/trunc/ceil/floor must
         // promote to the bignum 9223372036854775808, NOT saturate to i64::MAX.
-        // OTP 29.0.1: round(9223372036854775807.0) -> 9223372036854775808.
+        // OTP 29.0.5: round(9223372036854775807.0) -> 9223372036854775808.
         let two_pow_63 = Term::from(9_223_372_036_854_775_808.0_f64);
         let expected = "9223372036854775808";
         for f in [

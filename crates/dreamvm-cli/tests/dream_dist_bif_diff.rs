@@ -59,7 +59,7 @@ use support::{TempFile, executable_tempfile};
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -202,7 +202,7 @@ fn probe_lines(stdout: &str) -> String {
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dist_bif_matches_otp_non_distributed() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_dist_bif_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_dist_bif_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe_escript();

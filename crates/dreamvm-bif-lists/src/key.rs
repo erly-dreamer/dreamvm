@@ -37,7 +37,7 @@ use crate::construction::{false_term, value_atom_term, vec_to_list};
 ///
 /// An invalid `N` (not a positive integer) or a non-list `List` raises
 /// `function_clause` (the pure-Erlang head guard and inner recursion match no
-/// clause), not `badarg` (verified against OTP 29.0.1).
+/// clause), not `badarg` (verified against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "keydelete", arity = 3, cost = 3)]
 pub fn bif_keydelete_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
@@ -161,7 +161,7 @@ pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result
 ///
 /// An invalid `N` or a non-list `List` raises `function_clause` (the
 /// pure-Erlang head guard fails, or the inner recursion matches no clause),
-/// not `badarg` (verified against OTP 29.0.1).
+/// not `badarg` (verified against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "keytake", arity = 3, cost = 3)]
 pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
@@ -212,7 +212,7 @@ pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
 /// `[H|...]` recursion clause. A non-list or improper tail raises
 /// `function_clause`, since the callers are pure-Erlang functions whose inner
 /// recursion (`keydelete3`/`keyreplace3`/`keytake/4`) matches no clause on a
-/// non-cons/non-nil spine. Verified against OTP 29.0.1.
+/// non-cons/non-nil spine. Verified against OTP 29.0.5.
 fn scan_first_key_match(key: &Term, n_int: usize, list: &Term) -> Result<Option<usize>, Exception> {
     let mut pos = 0;
     let mut cur: &Term = list;
@@ -268,7 +268,7 @@ fn split_at_owned(list: Term, mp: usize) -> Result<(Vec<Term>, Term), Exception>
 /// Returns `Err(function_clause)` on failure: the callers (`keydelete/3`,
 /// `keyreplace/4`, `keystore/4`, `keytake/3`) are pure-Erlang functions
 /// whose head guards `when is_integer(N), N > 0` produce `function_clause`
-/// (not `badarg`) when the guard fails. OTP 29.0.1 verified.
+/// (not `badarg`) when the guard fails. OTP 29.0.5 verified.
 ///
 /// A *positive bignum* satisfies `is_integer(N), N > 0`, so it enters the
 /// clause rather than failing the guard. The inner recursion's
@@ -279,7 +279,7 @@ fn split_at_owned(list: Term, mp: usize) -> Result<(Vec<Term>, Term), Exception>
 /// arity ceiling; `usize::MAX` models "wider than any tuple" exactly, and the
 /// `v.len() >= n_int` test at each call site short-circuits before the index.
 ///
-/// Probed on the pinned OTP 29.0.1 with `N = 1 bsl 70`:
+/// Probed on the pinned OTP 29.0.5 with `N = 1 bsl 70`:
 /// `lists:keydelete(a, N, [{a,1}])` is `[{a,1}]`,
 /// `lists:keyreplace(a, N, [{a,1}], {b,2})` is `[{a,1}]`,
 /// `lists:keystore(a, N, [{a,1}], {b,2})` is `[{a,1},{b,2}]`,

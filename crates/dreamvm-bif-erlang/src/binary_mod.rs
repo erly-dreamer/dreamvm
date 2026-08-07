@@ -544,7 +544,7 @@ pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
 /// }
 /// ```
 ///
-/// `source_size` there is in BITS. Probed on the pinned OTP 29.0.1:
+/// `source_size` there is in BITS. Probed on the pinned OTP 29.0.5:
 /// `binary:copy(<<0,1>>, 1 bsl 62)` is `system_limit`,
 /// `binary:copy(<<0,1>>, 1 bsl 70)` is `badarg` (past `Uint`),
 /// `binary:copy(<<>>, 99)` and `binary:copy(<<0>>, 0)` are both `<<>>`.
@@ -606,7 +606,7 @@ pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
 // Pure Erlang over `binary_to_list/3` (a BIF) -- DREAM implements it natively
 // to keep the whole `binary:` surface off the autoload path.
 //
-// Semantics (verified against OTP 29.0.1):
+// Semantics (verified against OTP 29.0.5):
 //   bin_to_list(Subject, {Pos, Len})    -> bin_to_list(Subject, Pos, Len).
 //   bin_to_list(Subject, Pos, 0)        -> [] when 0 =< Pos =< byte_size.
 //   bin_to_list(Subject, Pos, Len<0)    -> bin_to_list(Subject, Pos+Len, -Len).
@@ -705,7 +705,7 @@ fn bin_to_list_range(subject: &Term, pos: i64, len: i64) -> Result<Term, Excepti
 // `decode_hex/1` (~line 1073). Pure Erlang in OTP; DREAM implements them
 // natively to keep the `binary:` surface off the autoload path.
 //
-// Semantics (verified against OTP 29.0.1):
+// Semantics (verified against OTP 29.0.5):
 //   encode_hex(Bin)              -> encode_hex(Bin, uppercase) (DEFAULT is
 //                                   uppercase: `encode_hex(<<"foo">>)` ==
 //                                   <<"666F6F">>).
@@ -1652,7 +1652,7 @@ pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
 // `start_longest_common` with `DIRECTION_SUFFIX` finds the longest common
 // suffix of all binaries in the list.
 //
-// Semantics (verified against OTP 29.0.1, not the earlier mistaken note):
+// Semantics (verified against OTP 29.0.5, not the earlier mistaken note):
 // - Input must be a proper list of binaries (non-binary element -> badarg).
 // - Empty list `[]` is BADARG (matches `longest_common_prefix([])`). Both
 //   raise `badarg`; neither returns 0. (Probed: both `binary:longest_common_
@@ -1855,7 +1855,7 @@ mod tests {
     /// at position 1 and is longer than `"ab"`, so it wins. After consuming it
     /// the next search position is 4; neither pattern matches again.
     ///
-    /// Probed against OTP 29.0.1:
+    /// Probed against OTP 29.0.5:
     /// `binary:matches(<<"xabcy">>, [<<"ab">>, <<"abc">>])` -> `[{1,3}]`.
     /// (A `LeftmostFirst` automaton would instead return `[{1,2}]` -- the
     /// earliest-declared pattern -- which is the divergence this regression
@@ -1985,7 +1985,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // binary:replace/4 with {insert_replaced, Pos | [Pos]}
     //
-    // Expected values captured from OTP 29.0.1 (`mise exec -- erl`). See
+    // Expected values captured from OTP 29.0.5 (`mise exec -- erl`). See
     // `lib/stdlib/src/binary.erl` `replace/4` -- the `Y when is_integer(Y)`
     // (single split) and `Li when is_list(Li)` (`splitat` + `lists:join`) arms.
     // -----------------------------------------------------------------------
@@ -2519,7 +2519,7 @@ mod tests {
 
     /// Empty list is badarg (matches `longest_common_prefix([])`).
     ///
-    /// Probed against OTP 29.0.1: `binary:longest_common_suffix([])` raises
+    /// Probed against OTP 29.0.5: `binary:longest_common_suffix([])` raises
     /// `** exception error: bad argument`. The earlier "returns 0" note was
     /// wrong; this regression pins the corrected behaviour.
     #[test]
@@ -2626,7 +2626,7 @@ mod tests {
     //
     // `do_binary_copy` reads N with `term_to_Uint` (so up to 2^64-1; wider is
     // badarg) and rejects a result whose BIT length would reach ERTS_UINT_MAX
-    // with system_limit. Probed on the pinned OTP 29.0.1:
+    // with system_limit. Probed on the pinned OTP 29.0.5:
     //   binary:copy(<<0,1>>, 1 bsl 62) -> system_limit
     //   binary:copy(<<0,1>>, 1 bsl 70) -> badarg
     //   binary:copy(<<>>,    99)       -> <<>>

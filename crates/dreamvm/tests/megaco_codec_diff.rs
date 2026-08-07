@@ -1,5 +1,5 @@
 //! Probe: `megaco`'s message codec encodes byte-identically on DREAM vs C BEAM
-//! (OTP 29.0.1) across all three production encoders -- pretty text, compact
+//! (OTP 29.0.5) across all three production encoders -- pretty text, compact
 //! text, and BER/ASN.1 -- end-to-end through the real megaco encoder `.beam`s.
 //!
 //! ## What this proves
@@ -19,7 +19,7 @@
 //! The probe builds one `#'MegacoMessage'{}` -- the canonical
 //! ServiceChange(restart, "901 - Cold Boot") "cold boot" transaction a media
 //! gateway sends on startup -- and runs each encoder *on DREAM*, asserting the
-//! bytes are byte-for-byte equal to OTP 29.0.1. Each `run/1` also decodes its
+//! bytes are byte-for-byte equal to OTP 29.0.5. Each `run/1` also decodes its
 //! own output back through the matching decoder and asserts the decode
 //! reproduces the original message record (a `=` match in the driver that
 //! crashes on mismatch), so the decode path is covered too.
@@ -28,7 +28,7 @@
 //! grammar emitters, the BER encoder covers the asn1-over-H.248 binary path,
 //! and the embedded round-trips cover the text + BER decoders.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/megaco/src/text/megaco_pretty_text_encoder.erl`,
 //!   `megaco_compact_text_encoder.erl`,
@@ -80,7 +80,7 @@ run(compact) -> encode(megaco_compact_text_encoder, message());
 run(ber)     -> encode(megaco_ber_encoder, message()).
 "#;
 
-// OTP 29.0.1 reference bytes (lowercase hex). Generated with the identical
+// OTP 29.0.5 reference bytes (lowercase hex). Generated with the identical
 // driver under `mise exec -- escript` (see module docstring).
 const REFERENCE: &[(&str, &str)] = &[
     (
@@ -98,7 +98,7 @@ const REFERENCE: &[(&str, &str)] = &[
 ];
 
 /// The canonical megaco ServiceChange "cold boot" message encodes
-/// byte-identically to OTP 29.0.1 through the pretty-text, compact-text, and
+/// byte-identically to OTP 29.0.5 through the pretty-text, compact-text, and
 /// BER encoders running on DREAM (and decodes back to the same record).
 #[test]
 fn megaco_servicechange_encodes_byte_identical_to_otp() {

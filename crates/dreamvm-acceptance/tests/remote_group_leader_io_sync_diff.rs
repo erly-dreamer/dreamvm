@@ -337,7 +337,7 @@ fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
     );
 
     println!(
-        "remote group-leader io:format: 2/2 probes match C BEAM (OTP 29.0.1) -- \
+        "remote group-leader io:format: 2/2 probes match C BEAM (OTP 29.0.5) -- \
          err (device error raised) + order (blocked on the remote reply)."
     );
 }

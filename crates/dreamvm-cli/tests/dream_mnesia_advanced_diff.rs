@@ -1,5 +1,5 @@
 //! Differential sweep of mnesia ADVANCED operations (single-node, RAM schema)
-//! vs OTP 29.0.1.
+//! vs OTP 29.0.5.
 //!
 //! mnesia runs as real OTP stdlib bytecode on DREAM, layered over DREAM's own
 //! ETS registry + the term/select/match-spec machinery. Any divergence in the
@@ -8,7 +8,7 @@
 //! `dreamvm escript` (the real bytecode path: `mnesia:start()` over RAM schema,
 //! its supervisor tree, transactions, dirty ops, indexes, select/match-spec,
 //! qlc) and asserts DREAM's printed result for each probe is byte-identical to
-//! OTP 29.0.1's `escript` on the same driver.
+//! OTP 29.0.5's `escript` on the same driver.
 //!
 //! ## Surface covered
 //!
@@ -54,7 +54,7 @@ use support::{TempFile, executable_tempfile};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -368,7 +368,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 
 /// Every advanced mnesia operation in the driver produces a byte-identical
 /// result on DREAM (`dreamvm escript` -- real `mnesia.beam` over DREAM's ETS +
-/// select/match-spec machinery) and OTP 29.0.1 (`escript`). OTP runs live as a
+/// select/match-spec machinery) and OTP 29.0.5 (`escript`). OTP runs live as a
 /// sanity gate; a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// This is the regression lock for the `ets:delete/1` write-access fix (the
@@ -378,17 +378,17 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 fn dream_mnesia_advanced_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_mnesia_advanced_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_mnesia_advanced_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_driver();
 
-    // Sanity gate: OTP 29.0.1 must run the whole driver and emit a non-trivial
+    // Sanity gate: OTP 29.0.5 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
     let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 40,
-        "sanity: OTP 29.0.1 mnesia driver emitted too few lines ({}); the driver \
+        "sanity: OTP 29.0.5 mnesia driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -398,7 +398,7 @@ fn dream_mnesia_advanced_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM mnesia advanced-op result diverged from OTP 29.0.1 \
+        "DREAM mnesia advanced-op result diverged from OTP 29.0.5 \
          (a divergence routes into the DREAM ETS / BIF / interp layer, never mnesia.beam)"
     );
 }

@@ -539,7 +539,7 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
         ReprOwned::BigInt(n) => {
             // `thing_to_list(X) when is_integer(X)` holds for bignums too, so a
             // boxed integer takes the same `integer_to_list/1` path as a small
-            // one. Probed on the pinned OTP 29.0.1:
+            // one. Probed on the pinned OTP 29.0.5:
             // `lists:concat([1 bsl 62])` is `"4611686018427387904"`.
             let s = n.to_str_radix(10);
             for byte in s.bytes() {
@@ -584,7 +584,7 @@ fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
 /// # Errors
 ///
 /// A non-list top-level argument fails OTP's `is_list(List)` guard and raises
-/// `function_clause`, not `badarg` (verified against OTP 29.0.1).
+/// `function_clause`, not `badarg` (verified against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 1, cost = 3)]
 pub fn bif_flatten_1(list: Term) -> Result<Term, Exception> {
     let mut result = Vec::new();
@@ -605,7 +605,7 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     // Validate that the top-level input is a list (Nil or Cons).
     // OTP: `flatten(List) when is_list(List)` is the only clause -- a non-list
     // top-level argument fails the guard and raises `function_clause`, not
-    // `badarg`. Verified against OTP 29.0.1: `lists:flatten(foo)`.
+    // `badarg`. Verified against OTP 29.0.5: `lists:flatten(foo)`.
     match list.view() {
         ReprView::Nil | ReprView::Cons(_, _) => {}
         _ => return Err(Exception::function_clause_no_interner()),
@@ -636,7 +636,7 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
                 // contained an improper-list tail. OTP's `do_flatten` reaches
                 // such a value with no matching clause (`[H|T]` / `[]`), which
                 // raises `function_clause`, not `badarg`. Verified against OTP
-                // 29.0.1: `lists:flatten([1,[2|3]])` and `lists:flatten([a|b])`.
+                // 29.0.5: `lists:flatten([1,[2|3]])` and `lists:flatten([a|b])`.
                 return Err(Exception::function_clause_no_interner());
             }
         }
@@ -743,7 +743,7 @@ pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
 /// `N = 0` returns the list unchanged. There is no `badarg` clause: `N < 0`, a
 /// non-integer `N`, `N > length`, a non-list, or an improper tail all fail to
 /// match a clause (or the recursion lands on `[]`) and raise `function_clause`
-/// (verified against OTP 29.0.1).
+/// (verified against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "nthtail", arity = 2, cost = 3)]
 pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
@@ -1435,7 +1435,7 @@ pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
 ///
 /// OTP's only clause guards `is_integer(N), N >= 0`; `N < 0` or a non-integer
 /// `N` fails the guard with no `badarg` fall-through and raises
-/// `function_clause` (verified against OTP 29.0.1).
+/// `function_clause` (verified against OTP 29.0.5).
 ///
 /// A non-negative *bignum* `N` passes that guard -- `is_integer/1` is true for
 /// bignums -- so `function_clause` would be a false report that the guard

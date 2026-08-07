@@ -458,7 +458,7 @@ mod tests {
         // OTP forwards a negative absolute offset to `lseek(fd, N, SEEK_SET)`,
         // which returns EINVAL -> `{error, einval}`; it is NOT a `badarg` at the
         // Erlang layer (`prim_file.erl:325` -> `seek_nif/3` ->
-        // `unix_prim_file.c:508` `efile_seek`). Probed on OTP 29.0.1:
+        // `unix_prim_file.c:508` `efile_seek`). Probed on OTP 29.0.5:
         // `file:position(Fd, {bof, -1})` -> `{error, einval}`.
         let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
@@ -496,7 +496,7 @@ mod tests {
         // malformed Location returns the VALUE `{error, badarg}`, it does NOT
         // raise. Raising would crash the calling file_io_server gen_server, so
         // `file:position(Fd, {bogus,0})` would surface `{error, terminated}`
-        // and the handle would be dead. Probed on OTP 29.0.1:
+        // and the handle would be dead. Probed on OTP 29.0.5:
         // `file:position(Fd, {bogus,0})` -> `{error, badarg}` and the handle
         // still works afterward.
         let _guard = rt().enter();
@@ -533,7 +533,7 @@ mod tests {
     fn position_large_bignum_offset_is_accepted() {
         // ADR 0013: an offset beyond the i61 immediate range is a boxed bignum
         // (ReprView::BigInt), not ReprView::Int. OTP accepts a large integer
-        // offset -- probed on OTP 29.0.1, `file:position(Fd, 1 bsl 61)` returns
+        // offset -- probed on OTP 29.0.5, `file:position(Fd, 1 bsl 61)` returns
         // `{ok, 2305843009213693952}`. Pre-fix `parse_location` matched only
         // ReprView::Int and wrongly badarg'd. A sparse lseek to 2^61 succeeds
         // without allocating storage.

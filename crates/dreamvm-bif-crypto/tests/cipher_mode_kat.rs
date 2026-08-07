@@ -1,13 +1,13 @@
 //! Known-answer differential tests for the v0.6 cipher-mode sweep.
 //!
-//! Every vector here was captured from OTP 29.0.1 (the `mise.toml`-pinned
+//! Every vector here was captured from OTP 29.0.5 (the `mise.toml`-pinned
 //! reference) via `escript` calling `crypto:*`. Byte-exact matching is
 //! required: a wrong ciphertext or tag byte is a security-critical divergence.
 //!
 //! ## Coverage
 //!
 //! - `aes_{128,192,256}_cfb8`: CFB8 (1-byte segment) encrypt + decrypt
-//!   round-trip. KAT from NIST SP 800-38A F.3 + OTP 29.0.1 capture.
+//!   round-trip. KAT from NIST SP 800-38A F.3 + OTP 29.0.5 capture.
 //! - `aes_{128,192,256}_cfb128`: CFB128 (full-block) encrypt + decrypt.
 //! - `aes_{128,192,256}_ofb`: Output Feedback Mode encrypt + decrypt.
 //! - `aes_{128,192,256}_ccm`: CCM AEAD (encrypt + tag, bad-tag rejection,
@@ -111,9 +111,9 @@ const PT: &[u8] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// AES-CFB8 -- NIST SP 800-38A F.3 + OTP 29.0.1 capture
+// AES-CFB8 -- NIST SP 800-38A F.3 + OTP 29.0.5 capture
 //
-// OTP 29.0.1 capture (escript):
+// OTP 29.0.5 capture (escript):
 //   aes_128_cfb8 = 3b79424c9c0dd436bace9e0ed4586a4f32b9ded50ae3ba69d472e88267fb5052
 //   aes_192_cfb8 = cda2521ef0a905ca44cd057cbf0d47a0678a7bcfb6aeaa3047b38936021f48bb
 //   aes_256_cfb8 = dc1f1a8520a64db55fcc8ac554844e889700adc6e10c63cf2d8cd2d8ce668f3e
@@ -158,7 +158,7 @@ fn cfb8_encrypt_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&ct)),
             expected,
-            "{cipher} ciphertext must match OTP 29.0.1"
+            "{cipher} ciphertext must match OTP 29.0.5"
         );
     }
 }
@@ -188,9 +188,9 @@ fn cfb8_decrypt_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// AES-CFB128 -- NIST SP 800-38A F.3 + OTP 29.0.1 capture
+// AES-CFB128 -- NIST SP 800-38A F.3 + OTP 29.0.5 capture
 //
-// OTP 29.0.1 capture:
+// OTP 29.0.5 capture:
 //   aes_128_cfb128 = 3b3fd92eb72dad20333449f8e83cfb4ac8a64537a0b3a93fcde3cdad9f1ce58b
 //   aes_192_cfb128 = cdc80d6fddf18cab34c25909c99a417467ce7f7f81173621961a2b70171d3d7a
 //   aes_256_cfb128 = dc7e84bfda79164b7ecd8486985d386039ffed143b28b1c832113c6331e5407b
@@ -235,7 +235,7 @@ fn cfb128_encrypt_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&ct)),
             expected,
-            "{cipher} ciphertext must match OTP 29.0.1"
+            "{cipher} ciphertext must match OTP 29.0.5"
         );
     }
 }
@@ -265,9 +265,9 @@ fn cfb128_decrypt_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// AES-OFB -- NIST SP 800-38A F.4 + OTP 29.0.1 capture
+// AES-OFB -- NIST SP 800-38A F.4 + OTP 29.0.5 capture
 //
-// OTP 29.0.1 capture:
+// OTP 29.0.5 capture:
 //   aes_128_ofb = 3b3fd92eb72dad20333449f8e83cfb4a7789508d16918f03f53c52dac54ed825
 //   aes_192_ofb = cdc80d6fddf18cab34c25909c99a4174fcc28b8d4c63837c09e81700c1100401
 //   aes_256_ofb = dc7e84bfda79164b7ecd8486985d38604febdc6740d20b3ac88f6ad82a4fb08d
@@ -291,7 +291,7 @@ fn ofb_vectors() -> Vec<(&'static str, &'static [u8], &'static str)> {
             "dc7e84bfda79164b7ecd8486985d38604febdc6740d20b3ac88f6ad82a4fb08d",
         ),
         // The generic `aes_ofb` length-alias is a DREAM extension (ADR 0037);
-        // OTP 29.0.1 has no such provider. A default VM rejects it, so its KAT
+        // OTP 29.0.5 has no such provider. A default VM rejects it, so its KAT
         // (and the default-VM rejection differential) live in
         // tests/aes_ofb_dream_extension.rs, not here. The keyed forms above are
         // OTP-supported and stay unconditional.
@@ -311,7 +311,7 @@ fn ofb_encrypt_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&ct)),
             expected,
-            "{cipher} ciphertext must match OTP 29.0.1"
+            "{cipher} ciphertext must match OTP 29.0.5"
         );
     }
 }
@@ -401,9 +401,9 @@ fn cfb128_streaming_equals_one_shot() {
 }
 
 // ---------------------------------------------------------------------------
-// AES-CCM -- AEAD, KAT from OTP 29.0.1
+// AES-CCM -- AEAD, KAT from OTP 29.0.5
 //
-// OTP 29.0.1 capture (escript):
+// OTP 29.0.5 capture (escript):
 //   Key = NIST K128, IV = first 12 bytes (00010203...0b), AAD = <<"header">>
 //   PT = <<"Hello, CCM World!!">>, tag_len = 16
 //
@@ -449,12 +449,12 @@ fn aes_128_ccm_encrypt_matches_otp() {
     assert_eq!(
         hex(&term_bytes(&parts[0])),
         "9909e4178c5294311a4029dc04858c0467a4",
-        "aes_128_ccm ciphertext must match OTP 29.0.1"
+        "aes_128_ccm ciphertext must match OTP 29.0.5"
     );
     assert_eq!(
         hex(&term_bytes(&parts[1])),
         "886a5bcdd283218d2c6d2496c473b9d1",
-        "aes_128_ccm tag must match OTP 29.0.1"
+        "aes_128_ccm tag must match OTP 29.0.5"
     );
 }
 
@@ -517,7 +517,7 @@ fn aes_128_ccm_bad_tag_returns_error_atom() {
 #[test]
 fn aes_128_ccm_8byte_tag_matches_otp() {
     let table = BifTable::new();
-    // OTP 29.0.1 capture: tag_len=8 produces tag = 95f11dd25ea1dd8b (same CT).
+    // OTP 29.0.5 capture: tag_len=8 produces tag = 95f11dd25ea1dd8b (same CT).
     let res = call(
         &table,
         "crypto_one_time_aead",
@@ -540,12 +540,12 @@ fn aes_128_ccm_8byte_tag_matches_otp() {
     assert_eq!(
         hex(&term_bytes(&parts[0])),
         "9909e4178c5294311a4029dc04858c0467a4",
-        "aes_128_ccm 8-byte tag: ciphertext must match OTP 29.0.1"
+        "aes_128_ccm 8-byte tag: ciphertext must match OTP 29.0.5"
     );
     assert_eq!(
         hex(&term_bytes(&parts[1])),
         "95f11dd25ea1dd8b",
-        "aes_128_ccm 8-byte tag must match OTP 29.0.1"
+        "aes_128_ccm 8-byte tag must match OTP 29.0.5"
     );
 }
 
@@ -643,7 +643,7 @@ fn aes_256_ccm_encrypt_decrypt_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// cipher_info/1 KAT -- byte-exact map shapes vs OTP 29.0.1
+// cipher_info/1 KAT -- byte-exact map shapes vs OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 /// Look up a key in a map term and return the value, panicking on miss.
@@ -682,7 +682,7 @@ fn cipher_info_matrix_matches_otp() {
     let table = BifTable::new();
 
     // Each entry: (cipher_atom, type_nid_or_none, mode, prop_aead, key_len, iv_len, block_size)
-    // Captured from OTP 29.0.1.  None => type field returned as atom `undefined`.
+    // Captured from OTP 29.0.5.  None => type field returned as atom `undefined`.
     type CipherRow = (&'static str, Option<i64>, &'static str, bool, i64, i64, i64);
     let cases: &[CipherRow] = &[
         // CBC
@@ -775,7 +775,7 @@ fn cipher_info_non_atom_is_badarg() {
 }
 
 // ---------------------------------------------------------------------------
-// hash_info/1 KAT -- byte-exact vs OTP 29.0.1
+// hash_info/1 KAT -- byte-exact vs OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -786,7 +786,7 @@ fn hash_info_matrix_matches_otp() {
         .expect("hash_info/1 must be registered");
 
     // (hash_atom, size_bytes, type_nid, block_size_bytes)
-    // Captured from OTP 29.0.1.
+    // Captured from OTP 29.0.5.
     let cases: &[(&str, i64, i64, i64)] = &[
         ("sha", 20, 64, 64),
         ("sha224", 28, 675, 64),
@@ -859,9 +859,9 @@ fn hash_info_unknown_is_badarg() {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// AES-GCM non-12-byte IV: BEAM-compat parity with OTP 29.0.1.
+// AES-GCM non-12-byte IV: BEAM-compat parity with OTP 29.0.5.
 //
-// OTP 29.0.1 supports arbitrary-length GCM IVs (via EVP_CTRL_GCM_SET_IVLEN +
+// OTP 29.0.5 supports arbitrary-length GCM IVs (via EVP_CTRL_GCM_SET_IVLEN +
 // GHASH-based J0 derivation, NIST SP 800-38D Section 7.1).  DREAM now
 // implements the same algorithm using the `aes` block cipher + `ghash` crate,
 // achieving byte-exact parity.  The full OTP-differential KAT suite lives in
@@ -955,11 +955,11 @@ fn supports_ciphers_includes_new_modes() {
         );
     }
 
-    // The generic `aes_ofb` alias is a DREAM extension (ADR 0037): OTP 29.0.1
+    // The generic `aes_ofb` alias is a DREAM extension (ADR 0037): OTP 29.0.5
     // omits it, so a default VM must too. Membership under the extension is
     // proven in tests/aes_ofb_dream_extension.rs.
     assert!(
         !names.contains(&"aes_ofb".to_string()),
-        "default VM must omit the aes_ofb extension from supports(ciphers), matching OTP 29.0.1"
+        "default VM must omit the aes_ofb extension from supports(ciphers), matching OTP 29.0.5"
     );
 }

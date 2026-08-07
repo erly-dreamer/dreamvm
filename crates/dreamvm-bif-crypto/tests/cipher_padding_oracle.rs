@@ -1,4 +1,4 @@
-//! OTP 29.0.1 differentials for block-cipher padding and finalization.
+//! OTP 29.0.5 differentials for block-cipher padding and finalization.
 //!
 //! The expected bytes and error tuples come from the `crypto_init`,
 //! `crypto_update`, and `crypto_final` paths in OTP's

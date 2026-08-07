@@ -142,7 +142,7 @@ fn httpc_surface_matches_c_beam() {
         panic!(
             "httpc_surface_matches_c_beam: a request diverged from C BEAM.\n\
              The fixture asserts every httpc result against the exact value OTP \
-             29.0.1 produces; the first mismatch crashed run/0.\n\
+             29.0.5 produces; the first mismatch crashed run/0.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace; the fixture \
              source (crates/dreamvm-test-fixtures/sources/httpc_surface.erl) names \

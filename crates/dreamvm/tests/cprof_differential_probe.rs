@@ -3,7 +3,7 @@
 //!
 //! ## What cprof exercises
 //!
-//! `cprof` (lib/tools/src/cprof.erl, OTP 29.0.1) is the call-count profiler.
+//! `cprof` (lib/tools/src/cprof.erl, OTP 29.0.5) is the call-count profiler.
 //! It is the simplest of the three OTP trace-based profilers -- pure call
 //! counting, no timing -- and leans on exactly three primitives:
 //!
@@ -26,13 +26,13 @@
 //!
 //! The driver is the committed `cprof_driver.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/cprof_driver.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1. It loads the *real* OTP `cprof.beam` from the
+//! `mise.toml`-pinned OTP 29.0.5. It loads the *real* OTP `cprof.beam` from the
 //! pinned install's `tools` ebin and runs it on the DREAM interpreter. The
 //! analysis structure DREAM produces must match the C BEAM oracle exactly --
 //! call counts are deterministic (cprof counts every dispatch), so the SHAPE
 //! and the COUNTS are both asserted, not normalised.
 //!
-//! ## Oracle (C BEAM, OTP 29.0.1)
+//! ## Oracle (C BEAM, OTP 29.0.5)
 //!
 //! ```text
 //! $ escript cprof_driver_oracle.escript
@@ -249,7 +249,7 @@ fn cprof_analyse_call_counts_match_otp() {
         })
         .into_term();
 
-    // Expected C BEAM oracle (OTP 29.0.1):
+    // Expected C BEAM oracle (OTP 29.0.5):
     //   {cprof_driver, 41, [{{cprof_driver,go,1},21},{{cprof_driver,helper,1},20}]}
     let top = tuple_to_vec(&analysis)
         .unwrap_or_else(|| panic!("analyse/1 must return a 3-tuple; got {analysis:?}"));

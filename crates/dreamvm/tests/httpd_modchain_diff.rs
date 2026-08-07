@@ -3,7 +3,7 @@
 //! The companion to `httpd_serve_diff.rs` (static file serving). Where that test
 //! proves `mod_get`/`mod_head`/`mod_dir`, this one drives the FULL mod chain
 //! through one booted `httpd` instance and diffs every response byte-for-byte
-//! against C BEAM (OTP 29.0.1):
+//! against C BEAM (OTP 29.0.5):
 //!
 //! | Scenario          | Mod under test       | Contract                          |
 //! |-------------------|----------------------|-----------------------------------|

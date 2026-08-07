@@ -25,7 +25,7 @@
 //! These are the load-bearing BEAM-compat facts a release-management tool
 //! (relx, the OTP `release_handler` itself, a custom upgrade orchestrator)
 //! observes when it queries the running node. The shapes were captured from the
-//! pinned C BEAM (OTP 29.0.1) via the same seeded `RELEASES` file; this probe
+//! pinned C BEAM (OTP 29.0.5) via the same seeded `RELEASES` file; this probe
 //! runs OTP's `release_handler.beam` on DREAM and asserts the identical shapes.
 //!
 //! ## Method

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.join("bin/erl").exists().then_some(root)
 }
 
@@ -190,7 +190,7 @@ fn assert_master_relay_result(direction: &str, child: std::process::Output, mast
 #[test]
 fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -278,7 +278,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
 #[test]
 fn erl_master_rejects_a_custom_beam_epmd_module_before_boot() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let vm_args = std::env::temp_dir().join(format!(

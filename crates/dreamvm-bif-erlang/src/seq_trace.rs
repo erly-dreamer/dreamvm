@@ -117,7 +117,7 @@ fn bif_seq_trace_2(
     // `seq_trace:set_token/1` (the `set_token([])` save-and-restore idiom; the
     // tuple form decomposes into per-field `set_token2` calls in Erlang).
     //
-    // OTP probe (29.0.1): `erlang:seq_trace(sequential_trace_token, 7)` ->
+    // OTP probe (29.0.5): `erlang:seq_trace(sequential_trace_token, 7)` ->
     // badarg; `set_token([])` after `set_token(label,17)`/`receive`/`print`
     // returns `{6,17,0,self(),0}` and leaves the token cleared.
     if comp_str == "sequential_trace_token" {
@@ -714,7 +714,7 @@ mod tests {
     /// `seq_trace_info/1` with NO token: OTP's `have_no_seqtrace` branch
     /// answers `{What, false}` for the flag components (including `spawn`, which
     /// is ONLY valid on this path), `[]` for `label` / `serial`, and badarg for
-    /// anything else. Proved against OTP 29.0.1.
+    /// anything else. Proved against OTP 29.0.5.
     #[test]
     fn seq_trace_info_no_token_matches_otp() {
         let (mut table, pid) = setup();
@@ -832,7 +832,7 @@ mod tests {
     /// `seq_trace/2` materializes a default token before reading the prior
     /// value, so a SET on a process with no token returns the DEFAULT prior --
     /// label `0`, flags `false`, serial `{0,0}` -- never `[]`. Proved against
-    /// OTP 29.0.1 (`set_token(label, 99)` -> `0`, `set_token(send, true)` ->
+    /// OTP 29.0.5 (`set_token(label, 99)` -> `0`, `set_token(send, true)` ->
     /// `false`, `set_token(serial, {3,9})` -> `{0,0}`).
     #[test]
     fn seq_trace_set_no_token_returns_default_prior_not_nil() {
@@ -881,7 +881,7 @@ mod tests {
 
     /// A badarg `seq_trace/2` (malformed `serial`, non-bool flag, unknown
     /// component) must NOT leave a fresh token on the process -- OTP validates
-    /// the value before `new_seq_trace_token`. Proved against OTP 29.0.1:
+    /// the value before `new_seq_trace_token`. Proved against OTP 29.0.5:
     /// `set_token(serial, notuple)` -> badarg, then `seq_trace_info(serial)` is
     /// still `[]`.
     #[test]
@@ -912,7 +912,7 @@ mod tests {
     /// The label is an arbitrary term (OTP 21+), not just an integer. A tuple /
     /// atom label round-trips through `seq_trace/2` + `seq_trace_info/1` intact,
     /// and rides the emitted event as the `Label` slot. Proved against OTP
-    /// 29.0.1 (`set_token(label, {complex,...})` -> `get_token(label)` returns
+    /// 29.0.5 (`set_token(label, {complex,...})` -> `get_token(label)` returns
     /// it verbatim; events carry `{seq_trace, {my,label}, ...}`).
     #[test]
     fn seq_trace_label_is_any_term() {
@@ -965,7 +965,7 @@ mod tests {
 
     /// `seq_trace_print/2`'s Label arg is any term, compared with `=:=`, and is
     /// NOT type-checked: `have_no_seqtrace` is the first gate so a non-integer
-    /// label never badargs (OTP `seq_trace_print_2`). Proved against OTP 29.0.1
+    /// label never badargs (OTP `seq_trace_print_2`). Proved against OTP 29.0.5
     /// (`print({a,b}, msg)` with label `{a,b}` -> fires; `print(99, ...)` with
     /// label `{a,b}` -> false, not badarg).
     #[test]

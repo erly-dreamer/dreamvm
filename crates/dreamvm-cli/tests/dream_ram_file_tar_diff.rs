@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -115,7 +115,7 @@ fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
 #[test]
 fn ram_file_read_path_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: ram_file_read_path_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: ram_file_read_path_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -140,7 +140,7 @@ fn ram_file_read_path_matches_otp() {
 fn ram_file_raw_signed_positional_offsets_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: ram_file_raw_signed_positional_offsets_match_otp requires mise OTP 29.0.1"
+            "skip: ram_file_raw_signed_positional_offsets_match_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -173,7 +173,7 @@ fn ram_file_raw_signed_positional_offsets_match_otp() {
 fn ram_file_public_signed_positional_offsets_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: ram_file_public_signed_positional_offsets_match_otp requires mise OTP 29.0.1"
+            "skip: ram_file_public_signed_positional_offsets_match_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -203,7 +203,7 @@ fn ram_file_public_signed_positional_offsets_match_otp() {
 #[test]
 fn ram_file_write_path_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: ram_file_write_path_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: ram_file_write_path_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -233,7 +233,7 @@ fn ram_file_write_path_matches_otp() {
 #[test]
 fn erl_tar_extract_from_binary_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: erl_tar_extract_from_binary_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: erl_tar_extract_from_binary_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();

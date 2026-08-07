@@ -1,4 +1,4 @@
-//! `dreamvm escript` SFTP end-to-end differential: DREAM vs C BEAM (OTP 29.0.1).
+//! `dreamvm escript` SFTP end-to-end differential: DREAM vs C BEAM (OTP 29.0.5).
 //!
 //! This is the standing gate for the SSH *channel* + the SFTP *protocol*
 //! (`ssh_xfer`'s `SSH_FXP_*` messages) + the `file` ops underneath, all working
@@ -49,7 +49,7 @@
 //! `rename`/`delete`/`del_dir`, the error cases (missing file/dir, non-empty
 //! dir removal), and a 256 KiB multi-packet transfer.
 //!
-//! OTP source authority (OTP 29.0.1 / ssh-6.0):
+//! OTP source authority (OTP 29.0.5 / ssh-6.0):
 //! `lib/ssh/src/ssh_sftp.erl` (`start_channel/1,2`, `write_file/3`,
 //! `read_file/2`, `open/3`, `read/3`, `write/3`, `pread/4`, `pwrite/4`,
 //! `position/3`, `close/2`, `list_dir/2`, `opendir/2`, `readdir/2`,
@@ -69,7 +69,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -290,13 +290,13 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, 
 /// The differential gate: the full SFTP surface (channel + protocol + file)
 /// must produce identical results under DREAM and under C BEAM.
 ///
-/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.1 is not
+/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.5 is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_sftp_matches_otp_end_to_end() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_sftp_matches_otp_end_to_end requires mise OTP 29.0.1 (run `mise install`)"
+            "skip: dream_sftp_matches_otp_end_to_end requires mise OTP 29.0.5 (run `mise install`)"
         );
         return;
     };

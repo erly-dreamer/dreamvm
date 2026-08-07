@@ -78,7 +78,7 @@ pub fn bif_mac_4(
         "hmac" => bif_mac_hmac(hash_algo, key, data),
         "cmac" => bif_mac_cmac(hash_algo, key, data),
         "poly1305" => bif_mac_poly1305(key, data),
-        // Unknown mac type: badarg, matching OTP 29.0.1.
+        // Unknown mac type: badarg, matching OTP 29.0.5.
         // OTP: `crypto:mac(unknown_type, sha256, K, D)` raises
         // `error:{badarg,{"mac.c",251},"Unknown mac algorithm"}` (probed live).
         // OTP source: `lib/crypto/c_src/mac.c:251`, get_mac_type_no_fips() fail.
@@ -104,7 +104,7 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
             "sha" => hmac_ring_sha1(key_bytes, data_bytes),
             // `sha1` is NOT an OTP HMAC hash type -- OTP raises error:badarg
             // "Bad digest algorithm for HMAC" (`lib/crypto/c_src/mac.c:281`;
-            // probed live against OTP 29.0.1). Reject the former DREAM alias
+            // probed live against OTP 29.0.5). Reject the former DREAM alias
             // with badarg (the unknown-atom fallback below raises notsup, which
             // would itself diverge from OTP).
             "sha1" => {
@@ -211,7 +211,7 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
                 mac.finalize().into_bytes().to_vec()
             }
             // BLAKE2b-512 / BLAKE2s-256. OTP 22+ accepts blake2b/blake2s as
-            // HMAC hash sub-types (probed live against OTP 29.0.1). DREAM
+            // HMAC hash sub-types (probed live against OTP 29.0.5). DREAM
             // advertises both in crypto:supports(hashs), so they MUST work as
             // HMAC sub-types -- an earlier version raised notsup here, a
             // claimed-but-broken divergence (a `supports`-gated caller would
@@ -227,7 +227,7 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
             "blake2b" => hmac_rfc2104::<Blake2b512>(key_bytes, data_bytes, 128),
             "blake2s" => hmac_rfc2104::<Blake2s256>(key_bytes, data_bytes, 64),
             // SHAKE128/256 are XOF algorithms and are not valid HMAC hash types.
-            // OTP 29.0.1: `crypto:mac(hmac, shake128, K, D)` raises
+            // OTP 29.0.5: `crypto:mac(hmac, shake128, K, D)` raises
             // `error:{error,{"mac.c",405},"Couldn't get mac"}` -- an OpenSSL
             // error propagated through the NIF. DREAM raises badarg (the
             // standard class for "invalid algorithm argument"), which is closer
@@ -235,7 +235,7 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
             "shake128" | "shake256" => {
                 return Err(Exception::error(Term::atom(atom_badarg().clone())));
             }
-            // Unknown HMAC hash algorithm: badarg, matching OTP 29.0.1.
+            // Unknown HMAC hash algorithm: badarg, matching OTP 29.0.5.
             // OTP: `crypto:mac(hmac, unknown_algo, K, D)` raises
             // `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
             // OTP source: `lib/crypto/c_src/mac.c:281`, get_mac_type_no_fips() fail.
@@ -287,7 +287,7 @@ fn hmac_ring_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
 ///
 /// with `ipad = 0x36 * B`, `opad = 0x5c * B`. For blake2b `B = 128`, for
 /// blake2s `B = 64` (the EVP block sizes OpenSSL uses, which OTP's HMAC-BLAKE2
-/// matches). Cross-checked byte-for-byte against OTP 29.0.1 in
+/// matches). Cross-checked byte-for-byte against OTP 29.0.5 in
 /// `tests/mac_oracle.rs`.
 fn hmac_rfc2104<D: digest::Digest>(key: &[u8], data: &[u8], block_size: usize) -> Vec<u8> {
     // Step 1: derive the block-sized key K'.
@@ -366,7 +366,7 @@ fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception
                 _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
             }
         }
-        // Unknown CMAC cipher sub-type: badarg, matching OTP 29.0.1.
+        // Unknown CMAC cipher sub-type: badarg, matching OTP 29.0.5.
         // OTP: `crypto:mac(cmac, sha256, K, D)` raises
         // `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
         // DREAM raises the bare atom `badarg` (the common OTP error convention);

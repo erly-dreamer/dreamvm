@@ -160,7 +160,7 @@ fn unlink_ack_protocol_passes() {
 /// over the now-severed link is discarded; the caller lives and `P2` lives.
 ///
 /// This is the differential half: the SAME `.beam` fixture returns `pass` on
-/// OTP 29.0.1 (the `mise.toml` pin) and must return `pass` on DREAM. It pins
+/// OTP 29.0.5 (the `mise.toml` pin) and must return `pass` on DREAM. It pins
 /// the user-observable outcome.
 ///
 /// The DETERMINISTIC failing-test-first proof of the underlying fix lives in
@@ -406,7 +406,7 @@ fn max_heap_size_monitor_down_reason_is_killed() {
 /// (`erl_gc.c:616-625`), so the victim blows past its `max_heap_size` and is
 /// killed with reason `killed` (`erl_gc.c:1174-1177`).
 ///
-/// Differentially verified against OTP 29.0.1 (the same victim/flood shape):
+/// Differentially verified against OTP 29.0.5 (the same victim/flood shape):
 /// the on-heap victim is killed (`killed`), the off-heap sibling survives. With
 /// the OLD `mailbox.len()` undercount the victim would have survived in DREAM
 /// -- a silent divergence from C BEAM. This fixture pins the fix: DREAM now

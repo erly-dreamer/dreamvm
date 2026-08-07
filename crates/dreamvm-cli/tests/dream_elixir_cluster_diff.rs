@@ -16,7 +16,7 @@
 //! combination through the Elixir CLI, which is what Phoenix clustering actually
 //! rides.
 //!
-//! Self-skips (green) when the mise-pinned OTP 29.0.1 is absent, or when the
+//! Self-skips (green) when the mise-pinned OTP 29.0.5 is absent, or when the
 //! environment cannot form loopback distribution (the target node never
 //! registers in epmd -- a sandboxed-loopback box). A formed cluster with a wrong
 //! result FAILS.
@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 /// The `mise`-pinned OTP install root DREAM boots against. `None` when absent.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -72,7 +72,7 @@ fn epmd_has(otp_root: &Path, node_short: &str, budget: Duration) -> bool {
 #[test]
 fn two_dream_elixir_nodes_form_a_cluster() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 

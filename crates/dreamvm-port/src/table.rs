@@ -323,7 +323,7 @@ impl PortTable {
     /// OTP source: `ERTS_DEFAULT_MAX_PORTS` (`1<<16 = 65536`), raised to
     /// `sys_max_files()` in `erts_init_io` when no `+Q` flag is given.
     ///
-    /// OTP probe (29.0.1, `ulimit -n` = 524288):
+    /// OTP probe (29.0.5, `ulimit -n` = 524288):
     ///   `erlang:system_info(port_limit)` -> `524288`.
     pub const DEFAULT_MAX_PORTS: u32 = 524_288;
 

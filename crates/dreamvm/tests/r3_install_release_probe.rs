@@ -39,7 +39,7 @@
 //! ## Differential oracle (ADR 0008)
 //!
 //! The identical driver (`r3_install_release_driver:run/2`) over the identical
-//! committed relup, run on the pinned C BEAM (OTP 29.0.1), returns
+//! committed relup, run on the pinned C BEAM (OTP 29.0.5), returns
 //! `{pass, {2, v1}, {2, v2, {"1", {extra, r3}}}, {ok, []}}`:
 //!
 //! - PreState `{2, v1}`     -- the v1 server, count 2, v1 tag.

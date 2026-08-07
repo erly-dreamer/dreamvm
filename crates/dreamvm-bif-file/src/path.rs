@@ -19,7 +19,7 @@
 //! }
 //! ```
 //!
-//! (`erts/emulator/beam/erl_unicode.c:2641-2646`; probed on OTP 29.0.1,
+//! (`erts/emulator/beam/erl_unicode.c:2641-2646`; probed on OTP 29.0.5,
 //! `prim_file:read_file(foo)` -> `{error, badarg}`.) Atom filenames belong to
 //! the `file` module instead: `file.erl`'s `file_name_1/2` normalises an atom
 //! through `atom_to_list/1` before the name reaches `prim_file`
@@ -99,7 +99,7 @@ pub(crate) fn extract_path(arg: &Term) -> Result<PathBuf, Exception> {
 /// A name whose bytes contain a NUL is rejected too. C BEAM checks for it in
 /// both encoders: the charlist walk bails out on a zero code point
 /// (`erl_unicode.c:2313-2316`) and the binary path scans the bytes
-/// (`erl_unicode.c:2667-2668`), both landing on `BADARG`. Probed on OTP 29.0.1,
+/// (`erl_unicode.c:2667-2668`), both landing on `BADARG`. Probed on OTP 29.0.5,
 /// `prim_file:read_file(<<"foo\0bar">>)`, `prim_file:read_file("foo\0bar")`,
 /// `prim_file:list_dir("foo\0bar")` and `file:read_file_info("foo\0bar")` all
 /// answer `{error, badarg}`, and `prim_file:internal_name2native("foo\0bar")`

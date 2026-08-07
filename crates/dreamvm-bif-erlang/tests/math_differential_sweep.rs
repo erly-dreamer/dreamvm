@@ -1,8 +1,8 @@
 //! Differential sweep of the `math:` module BIFs plus the `erlang`
-//! float/arith edge BIFs against OTP 29.0.1.
+//! float/arith edge BIFs against OTP 29.0.5.
 //!
 //! Every expected value in this file was produced by an `escript` oracle
-//! run under the `mise.toml`-pinned OTP (29.0.1), captured as the
+//! run under the `mise.toml`-pinned OTP (29.0.5), captured as the
 //! bit-exact IEEE-754 encoding (`<<F/float>>` -> u64) so the assertions
 //! catch ULP differences, not just `==`. Domain-error cases record the
 //! exact exception class OTP raises (`badarith` for math-domain errors,
@@ -373,7 +373,7 @@ fn math_erfc_deep_tail_within_one_ulp_of_otp() {
             got.to_bits(),
         );
     }
-    // OTP 29.0.1 / glibc reference bits.
+    // OTP 29.0.5 / glibc reference bits.
     assert_within_1_ulp(
         as_float(&m1("erfc", float(3.0)).unwrap()),
         0x3EF729DF6503422A,
@@ -627,7 +627,7 @@ fn binary_to_float_grammar() {
 //
 // OTP source: `erts/emulator/beam/erl_bif_op.c` `slt_2`/`sgt_2` call
 // `erts_cmp(a, b, /*exact=*/0, /*eq_only=*/0)`; exact=0 means arithmetic
-// comparison, not total-order comparison. Verified live on OTP 29.0.1:
+// comparison, not total-order comparison. Verified live on OTP 29.0.5:
 //   `1 < 1.0` -> false, `1 > 1.0` -> false, `1 =< 1.0` -> true.
 // ===========================================================================
 
@@ -641,7 +641,7 @@ fn false_term_cmp() -> Term {
 
 #[test]
 fn int_float_equal_value_arithmetic_comparison() {
-    // OTP 29.0.1: 1 < 1.0 -> false, 1 > 1.0 -> false, 1 =< 1.0 -> true, 1 >= 1.0 -> true.
+    // OTP 29.0.5: 1 < 1.0 -> false, 1 > 1.0 -> false, 1 =< 1.0 -> true, 1 >= 1.0 -> true.
     // Arithmetic comparison treats equal-value int and float as equal, not ordered.
     let one_int = int(1);
     let one_float = float(1.0);

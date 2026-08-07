@@ -18,7 +18,7 @@
 //! `curve25519-sha256` (mlkem pruned because DREAM's `crypto:supports(kems)`
 //! returned `[]`). That is stale. ML-KEM-768 (FIPS 203) has since landed in
 //! `dreamvm-bif-crypto` (`crypto:supports(kems)` now returns
-//! `[mlkem512, mlkem768, mlkem1024]`, byte-identical to OTP 29.0.1), so DREAM's
+//! `[mlkem512, mlkem768, mlkem1024]`, byte-identical to OTP 29.0.5), so DREAM's
 //! ssh client now advertises `mlkem768x25519-sha256` as its TOP kex preference
 //! -- exactly as OTP does. The OTP daemon also prefers it, so the negotiated kex
 //! against a foreign OTP `ssh:daemon` is `mlkem768x25519-sha256` (post-quantum
@@ -93,7 +93,7 @@
 //!    is deterministic; the reader-starvation cliff did not reproduce under
 //!    deliberate 40-way core saturation.
 //!
-//! OTP ssh source authority (OTP 29.0.1 / ssh-6.0): `lib/ssh/src/ssh.erl`
+//! OTP ssh source authority (OTP 29.0.5 / ssh-6.0): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_connection.erl`
 //! (`session_channel/2`, `exec/4`), `lib/ssh/src/ssh_connection_handler.erl`
 //! (the `gen_statem` handshake + state timeouts).
@@ -109,7 +109,7 @@ use std::process::{Child, Command};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -306,7 +306,7 @@ fn write_client_probe() -> (TempDir, PathBuf) {
 fn baseline_otp_client_matches() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: baseline_otp_client_matches requires mise OTP 29.0.1 (run `mise install`)"
+            "skip: baseline_otp_client_matches requires mise OTP 29.0.5 (run `mise install`)"
         );
         return;
     };
@@ -338,7 +338,7 @@ main(_) ->
 /// Deterministic negotiation-progress gate: DREAM's ssh client must advertise
 /// the post-quantum hybrid `mlkem768x25519-sha256` as its TOP kex preference,
 /// backed by `crypto:supports(kems)` carrying `mlkem768`. This is the algorithm
-/// an OTP 29.0.1 `ssh:daemon` negotiates against DREAM's client (verified on the
+/// an OTP 29.0.5 `ssh:daemon` negotiates against DREAM's client (verified on the
 /// wire: a landed handshake reports `{kex,'mlkem768x25519-sha256'}` from
 /// `ssh:connection_info/2`, byte-identical to the OTP baseline client). Pinning
 /// the OFFER is fully deterministic -- it has no dependence on the socket-
@@ -348,12 +348,12 @@ main(_) ->
 /// KEXINIT/negotiation hypothesis is closed: there is no negotiation or crypto
 /// gap, only the single-scheduler reader-starvation cliff).
 ///
-/// Self-skips cleanly when the mise-pinned OTP 29.0.1 is absent.
+/// Self-skips cleanly when the mise-pinned OTP 29.0.5 is absent.
 #[test]
 fn dream_ssh_client_offers_pq_hybrid_kex() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_ssh_client_offers_pq_hybrid_kex requires mise OTP 29.0.1 \
+            "skip: dream_ssh_client_offers_pq_hybrid_kex requires mise OTP 29.0.5 \
              (run `mise install`)"
         );
         return;
@@ -417,7 +417,7 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
 /// deterministic framing defect. #150 budget-gates the reader so a mode switch
 /// re-frames the raw remainder, matching the inet driver's lazy `tcp_deliver`.
 ///
-/// Verified against a FOREIGN OTP 29.0.1 `ssh:daemon` (foreign-peer ssh-client
+/// Verified against a FOREIGN OTP 29.0.5 `ssh:daemon` (foreign-peer ssh-client
 /// lane, 2026-07-05): the full PQ-hybrid kex, password auth, session channel and
 /// exec round-trip complete deterministically -- 19/19 fresh-daemon runs (3 idle,
 /// 6 under 40-way CPU saturation on 32 cores, 10 under 24-way load), ZERO
@@ -427,13 +427,13 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
 /// residual did NOT reproduce even under deliberate core saturation; the earlier
 /// non-determinism was the #150 framing bug, not a scheduler-I/O cliff.
 ///
-/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.1 is not
+/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.5 is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_ssh_client_handshakes_against_otp_daemon() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_ssh_client_handshakes_against_otp_daemon requires mise OTP 29.0.1 \
+            "skip: dream_ssh_client_handshakes_against_otp_daemon requires mise OTP 29.0.5 \
              (run `mise install`)"
         );
         return;

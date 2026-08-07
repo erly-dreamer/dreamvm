@@ -1,6 +1,6 @@
 //! Behavioural tests for the v0.5 B4 time + unique_integer BIFs.
 //!
-//! - `convert_time_unit/3`: exact values pinned to OTP 29.0.1 (the rounding is
+//! - `convert_time_unit/3`: exact values pinned to OTP 29.0.5 (the rounding is
 //!   deterministic, so we assert exact equality). Includes the bignum cases --
 //!   OTP returns the exact integer, bignum-promoting on overflow and accepting a
 //!   bignum `Time`; DREAM must do the same rather than clamp to i64 (a silent
@@ -18,7 +18,7 @@
 //!   word boundary (refs are gen_server call tags / monitor refs, so a
 //!   duplicate would be a correctness bug).
 //!
-//! OTP 29.0.1 reference values (captured live):
+//! OTP 29.0.5 reference values (captured live):
 //!   convert_time_unit(1, second, millisecond)      -> 1000
 //!   convert_time_unit(1500, millisecond, second)   -> 1
 //!   convert_time_unit(-1500, millisecond, second)  -> -2   (floor, not trunc)
@@ -83,7 +83,7 @@ fn as_int(t: &Term) -> i64 {
 #[test]
 fn convert_time_unit_matches_otp_pinned_values() {
     let t = BifTable::new();
-    // Each row is pinned live against the mise.toml OTP (29.0.1). The negative
+    // Each row is pinned live against the mise.toml OTP (29.0.5). The negative
     // rows straddling the 1e9-ns/second boundary are the floor-vs-truncate
     // discriminators (Erlang `div` floors toward -inf for negative Time).
     let cases: &[(i64, &str, &str, i64)] = &[
@@ -225,7 +225,7 @@ fn convert_time_unit_returns_bignum_when_result_overflows_i64() {
     // OTP `convert_time_unit/3` is exact integer arithmetic: when the result
     // does not fit a machine word it returns a bignum. DREAM must do the same,
     // NOT silently clamp to i64::MAX (a silent BEAM-compat divergence -- the
-    // result would be a wrong, smaller integer). Values pinned to OTP 29.0.1:
+    // result would be a wrong, smaller integer). Values pinned to OTP 29.0.5:
     //   convert_time_unit(9000000000000000000, second, nanosecond)
     //     => 9000000000000000000000000000
     //   convert_time_unit(-9000000000000000000, second, nanosecond)
@@ -267,7 +267,7 @@ fn convert_time_unit_returns_bignum_when_result_overflows_i64() {
 fn convert_time_unit_accepts_bignum_time_argument() {
     // OTP accepts a `Time` larger than i64 (it is just an integer) and returns
     // the exact bignum result. DREAM must not badarg on it. Pinned to OTP
-    // 29.0.1: convert_time_unit(10000000000000000000, second, nanosecond)
+    // 29.0.5: convert_time_unit(10000000000000000000, second, nanosecond)
     //   => 10000000000000000000000000000.
     let t = BifTable::new();
     let big_time = Term::from(
@@ -291,7 +291,7 @@ fn convert_time_unit_accepts_bignum_time_argument() {
 #[test]
 fn convert_time_unit_bignum_floors_negative_downscale() {
     // Negative downscale must still floor toward negative infinity even when the
-    // intermediate product is a bignum. Pinned to OTP 29.0.1:
+    // intermediate product is a bignum. Pinned to OTP 29.0.5:
     //   convert_time_unit(-10000000000000000001, native, second) => -10000000001
     // (-1.0000000000000000001e19 ns floors to -10000000001 s, NOT -10000000000).
     let t = BifTable::new();
@@ -596,7 +596,7 @@ fn unique_integer_rejects_bad_modifiers() {
 
 // ---------------------------------------------------------------------------
 // universaltime_to_posixtime/1 + localtime_to_universaltime/1,2 range
-// validation -- pinned to OTP 29.0.1 `erl_time_sup.c` `univ_to_seconds`
+// validation -- pinned to OTP 29.0.5 `erl_time_sup.c` `univ_to_seconds`
 // (year >= 1600) and `local_to_univ` (year >= BASEYEAR 1902). Both reject
 // any day past the real last-day-of-month (leap-aware), unlike a naive
 // `day in 1..31` check. Captured live against the mise.toml-pinned OTP.
@@ -730,7 +730,7 @@ fn localtime_to_universaltime_2_forces_dst_hint() {
     // This invariant is timezone-agnostic: it holds for whatever zone the test
     // process runs in (chrono::Local reads the host TZ). We assert the
     // relationship, not absolute values, so the test is not flaky across CI
-    // timezones. Verified against OTP 29.0.1 in Europe/Berlin, America/New_York
+    // timezones. Verified against OTP 29.0.5 in Europe/Berlin, America/New_York
     // (delta 3600s, true earlier than false) and UTC (delta 0).
     let t = BifTable::new();
     let wall = datetime(2023, 6, 15, 12, 0, 0);

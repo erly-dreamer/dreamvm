@@ -1631,7 +1631,7 @@ mod tests {
     /// `message_term` builds the active-mode UDP 5-tuple
     /// `{udp, Socket, {A,B,C,D}, Port, Data}` with `Data` shaped by the live
     /// `{mode, _}` flag: a binary in binary mode, a charlist in list mode --
-    /// byte-identical to the passive `recv` payload. OTP 29.0.1 differential:
+    /// byte-identical to the passive `recv` payload. OTP 29.0.5 differential:
     /// `{udp, S, {127,0,0,1}, P, <<"hi">>}` (binary) /
     /// `{udp, S, {127,0,0,1}, P, "hi"}` (list).
     #[test]

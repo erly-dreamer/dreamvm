@@ -6,7 +6,7 @@
 //!
 //! ## Method
 //!
-//! Each probe runs as an escript on OTP 29.0.1 (the oracle) and on DREAM.
+//! Each probe runs as an escript on OTP 29.0.5 (the oracle) and on DREAM.
 //! The probes emit `KEY=VALUE` lines that are compared structurally. Values
 //! that are host-specific (load averages, byte counts, per-CPU percentages)
 //! are checked for TYPE and PLAUSIBILITY only; exact values are not compared.
@@ -23,7 +23,7 @@
 //!   and asserts the triple arity + that Total and Allocated are plausible;
 //!   Worst is not compared across OTP/DREAM.
 //!
-//! OTP citation: OTP 29.0.1.
+//! OTP citation: OTP 29.0.5.
 
 mod support;
 
@@ -39,7 +39,7 @@ use support::{TempFile, executable_tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -340,14 +340,14 @@ collect_procs_info(Acc) ->
     end.
 "#;
 
-/// DREAM's observer_backend data surface matches OTP 29.0.1 on all structural
+/// DREAM's observer_backend data surface matches OTP 29.0.5 on all structural
 /// predicates: sys_info key set + types, get_table_list entry shape, procs_info
 /// chunk delivery, etop_collect record layout (#etop_info + #etop_proc_info),
 /// and fetch_stats message shape.
 #[test]
 fn dream_observer_backend_deep_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: observer_backend deep sweep requires mise OTP 29.0.1");
+        eprintln!("skip: observer_backend deep sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("obs-deep", OBSERVER_BACKEND_DEEP_PROBE);
@@ -615,7 +615,7 @@ main(_) ->
 "#;
 
 /// DREAM's os_mon application + memsup/disksup/cpu_sup data surface matches
-/// OTP 29.0.1 on all structural predicates when os_mon is started.
+/// OTP 29.0.5 on all structural predicates when os_mon is started.
 ///
 /// The one known documented deviation -- `memsup:get_memory_data/0` Worst
 /// field -- is NOT compared: OTP returns `{WorstPid, Bytes}` from a live
@@ -624,7 +624,7 @@ main(_) ->
 #[test]
 fn dream_os_mon_application_and_apis_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: os_mon application sweep requires mise OTP 29.0.1");
+        eprintln!("skip: os_mon application sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("os-mon-app", OS_MON_APPLICATION_PROBE);
@@ -713,7 +713,7 @@ fn dream_os_mon_application_and_apis_match_otp() {
 #[test]
 fn dream_etop_text_columns_and_sort_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: etop sort test requires mise OTP 29.0.1");
+        eprintln!("skip: etop sort test requires mise OTP 29.0.5");
         return;
     };
 

@@ -1,7 +1,7 @@
 //! Differential test: `public_key:pem_decode/1` cipher-info shape for PKCS#8
 //! PBES2-encrypted entries.
 //!
-//! OTP 29.0.1 returns the cipher-info tuple as:
+//! OTP 29.0.5 returns the cipher-info tuple as:
 //!
 //!   `{CipherName, #'PBES2-params'{}}`
 //!
@@ -29,7 +29,7 @@
 //! `tests/fixtures/pubkey_sweep/pkcs8_enc_aes256_sha256.pem`: RSA 2048-bit key
 //! encrypted with PBES2 AES-256-CBC + PBKDF2-HMAC-SHA256, generated with
 //! `openssl genrsa 2048 | openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf
-//! hmacWithSHA256 -passout pass:testpassword`. Verified against OTP 29.0.1.
+//! hmacWithSHA256 -passout pass:testpassword`. Verified against OTP 29.0.5.
 //!
 //! `tests/fixtures/pubkey_sweep/pkcs8_enc_aes128_sha1.pem`: AES-128-CBC with
 //! PBKDF2-HMAC-SHA256 (openssl 3.x default even without explicit `-v2prf`
@@ -168,7 +168,7 @@ fn single_entry(list_term: Term, ctx: &str) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// OTP 29.0.1-verified OID arcs
+// OTP 29.0.5-verified OID arcs
 // ---------------------------------------------------------------------------
 
 // id-PBKDF2 = 1.2.840.113549.1.5.12
@@ -186,7 +186,7 @@ const DER_NULL: &[u8] = &[0x05, 0x00];
 // ---------------------------------------------------------------------------
 // Core assertion: validate the PBES2-params record shape.
 //
-// OTP 29.0.1 probe (from `public_key:pem_decode/1`) yields:
+// OTP 29.0.5 probe (from `public_key:pem_decode/1`) yields:
 //
 //   {'PBES2-params',
 //     {'PBES2-params_keyDerivationFunc', {1,2,840,113549,1,5,12},
@@ -208,7 +208,7 @@ struct Pbes2Shape<'a> {
 }
 
 /// Assert the full PBES2-params record shape produced by DREAM's `pem_decode/1`
-/// matches OTP 29.0.1.
+/// matches OTP 29.0.5.
 fn assert_pbes2_params(pbes2_term: Term, shape: &Pbes2Shape<'_>) {
     // Top: {'PBES2-params', KdfFunc, EncScheme}
     let pbes2 = assert_tuple(pbes2_term, 3, "'PBES2-params' record must be a 3-tuple");
@@ -316,9 +316,9 @@ fn assert_pbes2_params(pbes2_term: Term, shape: &Pbes2Shape<'_>) {
 // ---------------------------------------------------------------------------
 
 /// `pem_decode/1` on a PBES2-encrypted PKCS#8 entry must return the cipher-info
-/// as `{CipherName_charlist, #'PBES2-params'{}}`, matching OTP 29.0.1.
+/// as `{CipherName_charlist, #'PBES2-params'{}}`, matching OTP 29.0.5.
 ///
-/// Verified against OTP 29.0.1:
+/// Verified against OTP 29.0.5:
 ///   `public_key:pem_decode(PemBin)` ->
 ///   `[{'PrivateKeyInfo', <<EncData>>, {"AES-256-CBC", #'PBES2-params'{...}}}]`
 ///
@@ -374,7 +374,7 @@ fn pem_decode_pbes2_cipher_info_matches_otp_aes256_sha256() {
 
 /// Same check for an AES-128-CBC / HMAC-SHA256 PBES2 entry.
 ///
-/// Verified against OTP 29.0.1: cipher_info is `{"AES-128-CBC", #'PBES2-params'{...}}`.
+/// Verified against OTP 29.0.5: cipher_info is `{"AES-128-CBC", #'PBES2-params'{...}}`.
 #[test]
 fn pem_decode_pbes2_cipher_info_matches_otp_aes128_sha256() {
     let fixture = std::fs::read(

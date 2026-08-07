@@ -55,7 +55,7 @@ const REDUCTIONS_PER_ASSOCIATION: u32 = 4;
 /// helper `is_map_iter/1`. The `{K, V, Iter}` clause is **not** a bare arity
 /// check -- `is_map_iter({_, _, Iter}) -> is_map_iter(Iter)` recurses into the
 /// continuation and only `none` or a `[Path | Map]` that `map_next/3` accepts
-/// terminates it as `true`. Probed on the pinned OTP 29.0.1:
+/// terminates it as `true`. Probed on the pinned OTP 29.0.5:
 /// `erts_internal:mc_iterator({1, 2, bad})` is `[]`, and
 /// `erts_internal:mc_iterator({1, 2, [99 | #{a => 1}]})` is `[]`, while
 /// `{1, 2, none}` and `{1, 2, [0 | #{a => 1}]}` come back unchanged.
@@ -144,7 +144,7 @@ fn is_map_iter(term: &Term) -> bool {
 /// That is the only clause, and its head matches *any* cons -- the map-ness of
 /// the tail is decided by `map_next/3`, which raises `error:badarg`. A non-cons
 /// argument matches no clause and raises `error:function_clause`. Probed on the
-/// pinned OTP 29.0.1: `erts_internal:mc_refill(42)` and
+/// pinned OTP 29.0.5: `erts_internal:mc_refill(42)` and
 /// `erts_internal:mc_refill(#{})` are both `error:function_clause`;
 /// `erts_internal:mc_refill([0 | notamap])` is `error:badarg`.
 #[bif(
@@ -879,7 +879,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // mc_refill/1 and mc_iterator/1 clause shapes
     //
-    // Expected values probed against the pinned OTP 29.0.1 (see the doc
+    // Expected values probed against the pinned OTP 29.0.5 (see the doc
     // comments on `bif_mc_refill` / `bif_mc_iterator` for the exact probes).
     // -----------------------------------------------------------------------
 

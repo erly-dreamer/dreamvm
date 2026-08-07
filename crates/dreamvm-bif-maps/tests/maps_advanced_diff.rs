@@ -1,10 +1,10 @@
-//! Differential battery for advanced `maps:*` functions vs OTP 29.0.1.
+//! Differential battery for advanced `maps:*` functions vs OTP 29.0.5.
 //!
 //! This is an end-to-end fixture test: it loads the OTP `maps.beam` (preloaded
 //! by the harness) plus the `maps_advanced_diff` fixture and runs
 //! `maps_advanced_diff:run/0`, which exercises the advanced maps surface and
 //! returns a proplist of `{Tag, Result}` pairs. Each tag's result is compared
-//! against the value OTP 29.0.1 produces for the identical expression (captured
+//! against the value OTP 29.0.5 produces for the identical expression (captured
 //! by driving the same `run/0` through `mise exec erlang -- escript`).
 //!
 //! Why a fixture and not unit tests: `groups_from_list/2,3`, `intersect/2`,
@@ -31,7 +31,7 @@
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::{Harness, parse_term_notation};
 
-/// The expected `{Tag, ExpectedTermNotation}` pairs, captured from OTP 29.0.1
+/// The expected `{Tag, ExpectedTermNotation}` pairs, captured from OTP 29.0.5
 /// by driving `maps_advanced_diff:run/0` through the pinned escript.
 ///
 /// Each `ExpectedTermNotation` is parsed via `parse_term_notation`, so the
@@ -111,7 +111,7 @@ fn run_battery() -> Vec<(String, Term)> {
     out
 }
 
-/// Every advanced-maps probe matches OTP 29.0.1's output for the identical
+/// Every advanced-maps probe matches OTP 29.0.5's output for the identical
 /// expression. A mismatch is a real BEAM-compat divergence.
 #[test]
 fn maps_advanced_diff_matches_otp_29() {
@@ -143,7 +143,7 @@ fn maps_advanced_diff_matches_otp_29() {
         });
         assert_eq!(
             *got, expected,
-            "probe {tag:?}: DREAM diverged from OTP 29.0.1\n  expected: {expected_str}\n  got:      {got:?}",
+            "probe {tag:?}: DREAM diverged from OTP 29.0.5\n  expected: {expected_str}\n  got:      {got:?}",
         );
     }
 

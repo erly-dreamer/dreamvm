@@ -553,7 +553,7 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
         );
     }
 
-    // Compare major version: pinned may be "29.0.1" or "29"; erl reports "29".
+    // Compare major version: pinned may be "29.0.5" or "29"; erl reports "29".
     let pinned_major = pinned_version.split('.').next().unwrap_or(&pinned_version);
 
     if active_release == pinned_major {
@@ -798,10 +798,10 @@ mod tests {
         // Write a minimal mise.toml to a temp file and verify parsing.
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         writeln!(tmp, "[tools]").unwrap();
-        writeln!(tmp, "erlang = \"29.0.1\"").unwrap();
+        writeln!(tmp, "erlang = \"29.0.5\"").unwrap();
         writeln!(tmp, "elixir = \"1.17.0\"").unwrap();
         let version = read_mise_erlang_version(tmp.path()).unwrap();
-        assert_eq!(version, "29.0.1");
+        assert_eq!(version, "29.0.5");
     }
 
     #[test]

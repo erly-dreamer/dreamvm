@@ -1,5 +1,5 @@
 //! Differential test of `io_lib:format` term-pretty-printing line-wrapping vs
-//! OTP 29.0.1 -- the multi-line `~p`/`~P`/`~W` cases the sweep battery
+//! OTP 29.0.5 -- the multi-line `~p`/`~P`/`~W` cases the sweep battery
 //! (`dream_io_lib_format_sweep_diff.rs`) cannot carry because its result lines
 //! are single-line `Idx|Body` records.
 //!
@@ -17,7 +17,7 @@
 //! flowing *through* a wrapped term -- a pinned known-divergence, see
 //! `docs/process/backlog.md`).
 //!
-//! ## Surface covered (all confirmed byte-identical, OTP 29.0.1, 2026-06-21)
+//! ## Surface covered (all confirmed byte-identical, OTP 29.0.5, 2026-06-21)
 //!
 //! Wide tuples (50 elements) forcing a break; deeply-nested tuples (30 deep);
 //! `~P`/`~W` depth truncation on wide + deep terms; realistic stacktrace terms;
@@ -50,7 +50,7 @@ fn dream_bin() -> PathBuf {
 }
 
 /// One case: a format string and an Erlang term literal for the args list. The
-/// expected output is taken live from OTP 29.0.1 as the oracle; DREAM must match
+/// expected output is taken live from OTP 29.0.5 as the oracle; DREAM must match
 /// it byte-for-byte. (We do not pin the multi-line strings as constants -- the
 /// live OTP run is the authority and keeps the test robust to whitespace.)
 struct Case {
@@ -159,7 +159,7 @@ fn run(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<
 /// The `io_lib_pretty` line-wrapping + depth-truncation algorithm renders
 /// byte-for-byte identically on DREAM (`dreamvm escript`, the real bytecode +
 /// erly format-engine path running OTP's own `io_lib_pretty.beam`) and OTP
-/// 29.0.1 (`escript`) across wide tuples, deep nesting, `~P`/`~W` depth limits,
+/// 29.0.5 (`escript`) across wide tuples, deep nesting, `~P`/`~W` depth limits,
 /// stacktrace terms, and column-shifted breaks. This locks in the
 /// crash-report-body pretty-printer against regression.
 #[test]
@@ -194,7 +194,7 @@ fn dream_io_lib_pretty_wrap_matches_otp() {
         assert_eq!(di, oi, "case index mismatch (DREAM {di} vs OTP {oi})");
         assert_eq!(
             db, ob,
-            "case {di} ({} / {}): DREAM pretty-print wrapping diverged from OTP 29.0.1\n\
+            "case {di} ({} / {}): DREAM pretty-print wrapping diverged from OTP 29.0.5\n\
              DREAM:\n{db}\n--- OTP:\n{ob}",
             CASES[*di].fmt, CASES[*di].args
         );

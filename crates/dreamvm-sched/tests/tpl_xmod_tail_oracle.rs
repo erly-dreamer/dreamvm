@@ -12,7 +12,7 @@
 //! as the local `op_call_only` gap. OTP (per `erts_generic_breakpoint`) fires
 //! the breakpoint regardless of the call shape.
 //!
-//! Differential captured live from OTP 29.0.1 by running the committed
+//! Differential captured live from OTP 29.0.5 by running the committed
 //! `tpl_xmod_driver` + `tpl_xmod_callee` fixtures under `escript`:
 //!   run/0    -> 3 `call` events
 //!   run_rt/0 -> 3 `call` + 3 `return_from` (interleaved)
@@ -171,14 +171,14 @@ fn assert_return_from(t: &Term, expected_tag: &str) {
 }
 
 /// `dbg:tpl(M,F,[])` on a function reached via a CROSS-MODULE TAIL call must
-/// deliver the three `call` events OTP 29.0.1 delivers.
+/// deliver the three `call` events OTP 29.0.5 delivers.
 #[test]
 fn tpl_xmod_tail_emits_call_events() {
     let msgs = run_entry("run");
     assert_eq!(
         msgs.len(),
         3,
-        "expected 3 call events for 3 cross-module tail calls (OTP 29.0.1); got {msgs:?}"
+        "expected 3 call events for 3 cross-module tail calls (OTP 29.0.5); got {msgs:?}"
     );
     assert_call(&msgs[0], 5);
     assert_call(&msgs[1], 0);
@@ -186,14 +186,14 @@ fn tpl_xmod_tail_emits_call_events() {
 }
 
 /// `[{return_trace}]` on a function reached via a CROSS-MODULE TAIL call must
-/// deliver the interleaved `call` + `return_from` sequence OTP 29.0.1 delivers.
+/// deliver the interleaved `call` + `return_from` sequence OTP 29.0.5 delivers.
 #[test]
 fn tpl_xmod_tail_return_trace_matches_otp_29() {
     let msgs = run_entry("run_rt");
     assert_eq!(
         msgs.len(),
         6,
-        "expected 3 call + 3 return_from interleaved (OTP 29.0.1); got {msgs:?}"
+        "expected 3 call + 3 return_from interleaved (OTP 29.0.5); got {msgs:?}"
     );
     assert_call(&msgs[0], 5);
     assert_return_from(&msgs[1], "positive");

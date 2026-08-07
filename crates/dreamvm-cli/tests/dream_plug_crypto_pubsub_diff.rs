@@ -1,5 +1,5 @@
 //! Differential sweep of the crypto-backed web primitives on DREAM vs the
-//! pinned OTP 29.0.1 + Elixir 1.20.2: `Plug.Crypto` (sign/verify,
+//! pinned OTP 29.0.5 + Elixir 1.20.2: `Plug.Crypto` (sign/verify,
 //! encrypt/decrypt, `MessageVerifier`, `MessageEncryptor`, `KeyGenerator`
 //! PBKDF2, `secure_compare`, `non_executable_binary_to_term`), `Phoenix.Token`,
 //! and single-node `Phoenix.PubSub` delivery.

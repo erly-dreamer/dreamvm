@@ -10,7 +10,7 @@
 //! - `+W i`                            -> `info`
 //! - `+W e`                            -> `error`
 //!
-//! Verified on OTP 29.0.1 (this box):
+//! Verified on OTP 29.0.5 (this box):
 //!   `erl +W e -noshell -eval 'io:format("~p~n",[error_logger:warning_map()])'`
 //!   -> `error`.
 //!

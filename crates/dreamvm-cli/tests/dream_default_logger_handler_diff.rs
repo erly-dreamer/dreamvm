@@ -1,5 +1,5 @@
 //! Differential test (ADR 0008): DREAM boots OTP's native `default`
-//! `logger_std_h` handler, byte-faithfully to OTP 29.0.1.
+//! `logger_std_h` handler, byte-faithfully to OTP 29.0.5.
 //!
 //! ## Background -- the restored default handler
 //!
@@ -22,7 +22,7 @@
 //! ## What this proves
 //!
 //! Boot a fresh node on DREAM (`dreamvm daemon --start kernel`) and on the
-//! mise-pinned OTP 29.0.1 `erl`, with NO user `sys.config`, then capture and
+//! mise-pinned OTP 29.0.5 `erl`, with NO user `sys.config`, then capture and
 //! diff the load-bearing logger observables:
 //!
 //! 1. `logger:get_handler_ids/0` -- `default` is a member on BOTH. DREAM
@@ -49,7 +49,7 @@
 //!
 //! ## Skipped when the pinned toolchain is absent
 //!
-//! `mise install` provisions OTP 29.0.1; when it is absent the test prints a
+//! `mise install` provisions OTP 29.0.5; when it is absent the test prints a
 //! skip notice and returns cleanly so CI without `mise install` does not fail.
 
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ use std::process::Command;
 /// The `mise`-pinned OTP install root, or `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -122,7 +122,7 @@ fn dream_default_logger_handler_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_default_logger_handler_matches_otp requires mise-pinned \
-             OTP 29.0.1 (run `mise install` to provision it)"
+             OTP 29.0.5 (run `mise install` to provision it)"
         );
         return;
     };

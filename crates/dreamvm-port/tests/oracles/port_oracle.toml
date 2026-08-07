@@ -1,6 +1,6 @@
 # Differential oracle for dreamvm-port.
 #
-# Manually curated against OTP 29.0.1.  Full automated differential testing is
+# Manually curated against OTP 29.0.5.  Full automated differential testing is
 # constrained for port BIFs: OS-process behaviour is environment-dependent
 # (the child's stdout, exit status, and timing are not reproducible without
 # a hermetic test environment).
@@ -13,7 +13,7 @@
 # exit-status propagation) defers to v0.4 when a hermetic test harness with
 # scripted child programs can be committed to the fixtures directory.
 #
-# HOW EACH ENTRY WAS VERIFIED (OTP 29.0.1, nonode@nohost):
+# HOW EACH ENTRY WAS VERIFIED (OTP 29.0.5, nonode@nohost):
 #
 #   open_port message shape:
 #     1> P = open_port({spawn_executable, "/bin/echo"}, [{args, ["hi"]}]).
@@ -38,14 +38,14 @@
 # is v0.4 scope (the G1 gen_server acceptance chunk will land the runner).
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-06-05T00:00:00Z"
 xtask_command = "manual -- see header"
 
 # ---------------------------------------------------------------------------
 # Port data message shape
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   P = open_port({spawn_executable, "/bin/echo"}, [{args, ["hi"]}]).
 #   receive {P, {data, _}} -> data_shape_ok end.  %% -> data_shape_ok
 #
@@ -74,7 +74,7 @@ expected_value = "data"
 # ---------------------------------------------------------------------------
 # Port closed message shape
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   P = open_port({spawn_executable, "/bin/cat"}, []).
 #   port_close(P).
 #   receive {P, closed} -> closed_shape_ok end.  %% -> closed_shape_ok
@@ -97,7 +97,7 @@ expected_value = "closed"
 # ---------------------------------------------------------------------------
 # port_info/1 connected key
 #
-# Verified against OTP 29.0.1 (nonode@nohost):
+# Verified against OTP 29.0.5 (nonode@nohost):
 #   P = open_port({spawn_executable, "/bin/cat"}, []).
 #   Info = erlang:port_info(P).
 #   {connected, Pid} = lists:keyfind(connected, 1, Info).
@@ -121,7 +121,7 @@ expected_value = "true"
 # ---------------------------------------------------------------------------
 # {spawn, Cmd} shell-mode
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   P = open_port({spawn, "echo shelltest"}, []).
 #   receive {P, {data, B}} -> B end.   %% -> <<"shelltest\n">>
 #

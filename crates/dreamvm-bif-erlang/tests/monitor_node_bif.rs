@@ -6,7 +6,7 @@
 //!
 //! OTP semantics (per `erts/emulator/beam/dist.c::monitor_node`, line 6481,
 //! and `erts/preloaded/src/erlang.erl::dmonitor_node/3`, line 12546),
-//! differentially verified against OTP 29.0.1:
+//! differentially verified against OTP 29.0.5:
 //!
 //! - On a **non-distributed** node (`is_alive() == false`), monitoring a
 //!   *remote* atom raises `error:notalive` -- `erts_dsig_prepare`'s NOT_ALIVE

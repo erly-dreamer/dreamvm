@@ -1,5 +1,5 @@
 //! Probe: `snmp`'s SNMP message + PDU codec round-trips byte-identically on
-//! DREAM vs C BEAM (OTP 29.0.1), exercising `snmp_pdus` (BER over the SNMP
+//! DREAM vs C BEAM (OTP 29.0.5), exercising `snmp_pdus` (BER over the SNMP
 //! protocol grammar) end-to-end through the real `snmp_pdus.beam`.
 //!
 //! ## What this proves
@@ -15,7 +15,7 @@
 //! The probe builds the same `#message{}` / `#pdu{}` / `#scopedPdu{}` /
 //! `#usmSecurityParameters{}` records the SNMP stack builds, runs the encoder
 //! *on DREAM* through the real `snmp_pdus.beam`, and asserts the bytes are
-//! byte-for-byte equal to OTP 29.0.1. Covered:
+//! byte-for-byte equal to OTP 29.0.5. Covered:
 //!
 //! - v1 `get-request` message (community framing).
 //! - v2c `get-bulk-request` message (the bulk-specific non-repeaters /
@@ -30,7 +30,7 @@
 //! decode reproduces the original record (`=:=` in the driver), so the decode
 //! path is covered too.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/snmp/src/misc/snmp_pdus.erl` -- `enc_message/1`, `dec_message/1`,
 //!   `enc_scoped_pdu/1`, `dec_scoped_pdu_data/1`,
@@ -130,7 +130,7 @@ run(v3_usm) ->
     list_to_binary(Enc).
 "#;
 
-// OTP 29.0.1 reference bytes (lowercase hex). Generated with the identical
+// OTP 29.0.5 reference bytes (lowercase hex). Generated with the identical
 // driver under `mise exec -- escript` (see module docstring).
 const REFERENCE: &[(&str, &str)] = &[
     (
@@ -156,7 +156,7 @@ const REFERENCE: &[(&str, &str)] = &[
 ];
 
 /// Every probed SNMP message / scoped-PDU / USM record encodes
-/// byte-identically to OTP 29.0.1 through the real `snmp_pdus` codec running on
+/// byte-identically to OTP 29.0.5 through the real `snmp_pdus` codec running on
 /// DREAM (and decodes back to the same record).
 #[test]
 fn snmp_pdus_codec_byte_identical_to_otp() {

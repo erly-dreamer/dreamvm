@@ -30,10 +30,10 @@
 //! specialise it into a direct `call_last`.
 //!
 //! The fixture is committed pre-compiled against the `mise.toml`-pinned OTP
-//! (29.0.1) and lives inside the interp test crate -- it is NOT a shared
+//! (29.0.5) and lives inside the interp test crate -- it is NOT a shared
 //! `dreamvm-test-fixtures` entry and is untouched by `cargo xtask gen-fixtures`.
 //!
-//! OTP 29.0.1 oracle (verified live): `result()` -> `clean`.
+//! OTP 29.0.5 oracle (verified live): `result()` -> `clean`.
 
 use dreamvm::{Term, Vm};
 
@@ -44,7 +44,7 @@ fn atom(name: &str) -> Term {
 }
 
 /// A polymorphic fun call in tail position leaves no caller frame in the live
-/// stacktrace (the `i_call_fun_last` fusion), matching the OTP 29.0.1 oracle.
+/// stacktrace (the `i_call_fun_last` fusion), matching the OTP 29.0.5 oracle.
 #[test]
 fn tail_fun_call_leaves_no_caller_frame() {
     let mut vm = Vm::new();
@@ -58,7 +58,7 @@ fn tail_fun_call_leaves_no_caller_frame() {
         atom("clean"),
         "a fun call in tail position (`call_fun | deallocate | return`) must be \
          fused into i_call_fun_last and leave no `drive/2` caller frame in the \
-         live stacktrace (OTP 29.0.1 oracle = clean); got `leaked` means the \
+         live stacktrace (OTP 29.0.5 oracle = clean); got `leaked` means the \
          non-tail CallFun pushed a stale ReturnFrame"
     );
 }

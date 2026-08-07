@@ -1,10 +1,10 @@
-//! RC4 (ARC4) stream cipher differential parity vs OTP 29.0.1.
+//! RC4 (ARC4) stream cipher differential parity vs OTP 29.0.5.
 //!
 //! RC4 is in OTP 29's `crypto:supports(ciphers)` and DREAM previously raised
 //! `notsup`. It is a no-IV, key-only stream cipher driven by the /4 (no-IV)
 //! `crypto_one_time` form and the streaming API. Implemented inline (KSA + PRGA)
 //! -- no crate dependency. Every vector is captured from the `mise.toml`-pinned
-//! OTP 29.0.1; byte-exact matching is required.
+//! OTP 29.0.5; byte-exact matching is required.
 //!
 //! ```erlang
 //! crypto:crypto_one_time(rc4, <<"Secret">>, <<"Attack at dawn">>, true).
@@ -71,7 +71,7 @@ fn rc4_known_answer_vectors_match_otp() {
         assert_eq!(
             ct,
             unhex(ct_hex),
-            "RC4({key:?}, {pt:?}) must match OTP 29.0.1"
+            "RC4({key:?}, {pt:?}) must match OTP 29.0.5"
         );
         // RC4 is symmetric: decrypting the ciphertext with the same key recovers
         // the plaintext (fresh state each call).
@@ -83,7 +83,7 @@ fn rc4_known_answer_vectors_match_otp() {
 #[test]
 fn rc4_keystream_past_256_bytes_matches_otp() {
     // A 300-byte all-zero message reveals 300 raw keystream bytes, exercising the
-    // PRGA past the 256-byte S-box wrap. OTP 29.0.1 vector.
+    // PRGA past the 256-byte S-box wrap. OTP 29.0.5 vector.
     let tbl = BifTable::new();
     let ct = one_time(&tbl, b"LongKeyMaterial123", &[0u8; 300]);
     const V4: &str = "103593F30306464BD0B584694BC37E26A763FFA2BD906D7AE3E62E22D0F5CD07\

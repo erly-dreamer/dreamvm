@@ -154,7 +154,7 @@ mod tests {
 
     /// The 2-node / 1-processor-per-node / 2-core / 2-thread topology used as a
     /// live-OTP differential oracle (ground truth captured from `erl +sct ...
-    /// +sbt ...` on OTP 29.0.1). Logicals 0..7; node `n` owns processor `n`.
+    /// +sbt ...` on OTP 29.0.5). Logicals 0..7; node `n` owns processor `n`.
     fn synthetic_two_node() -> CpuTopology {
         let mut raw = Vec::new();
         for n in 0..2 {
@@ -209,7 +209,7 @@ mod tests {
         // The end-to-end sched-side plan (topology spread order -> cpuset filter
         // -> per-scheduler assignment) must reproduce OTP's
         // `system_info(scheduler_bindings)` on the synthetic 2-node topology.
-        // Ground truth from `erl +S 8 +sct<topo> +sbt <T>`, OTP 29.0.1.
+        // Ground truth from `erl +S 8 +sct<topo> +sbt <T>`, OTP 29.0.5.
         let topo = synthetic_two_node();
         let all: Vec<u32> = (0..8).collect();
         let cases: &[(&str, [u32; 8])] = &[

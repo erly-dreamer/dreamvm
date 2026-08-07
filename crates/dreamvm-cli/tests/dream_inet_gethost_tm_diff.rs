@@ -28,7 +28,7 @@
 //! Unit tests in `dreamvm-bif-inet` call the BIF bodies directly and so bypass
 //! the interpreter's BIF dispatch. This test drives the real bytecode path
 //! (`inet.beam` -> the registered `_tm` intercept) inside `dreamvm escript` and
-//! asserts the stdout matches OTP 29.0.1 on the same script. The literal-IP and
+//! asserts the stdout matches OTP 29.0.5 on the same script. The literal-IP and
 //! loopback cases are deterministic on any box with the standard `/etc/hosts`
 //! `127.0.0.1 localhost` line, so the comparison is exact. Skips when the
 //! reference OTP installation is unavailable.
@@ -90,7 +90,7 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
 
 /// The timer-bearing `inet:*_tm` resolver entry points -- and an `ssh:connect`
 /// to a literal IP under the DEFAULT `[native]` lookup -- must behave
-/// identically on DREAM and OTP 29.0.1. Before the `_tm` intercept landed,
+/// identically on DREAM and OTP 29.0.5. Before the `_tm` intercept landed,
 /// every `_tm` call crashed `{could_not_start_server,inet_gethost_native}` and
 /// `ssh:connect` to a literal IP crashed the same way instead of reaching TCP.
 #[test]
@@ -129,12 +129,12 @@ fn dream_inet_gethost_tm_matches_otp() {
             "gethostbyaddr_tm={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
             "ssh_connect_litip={error,econnrefused}",
         ],
-        "sanity: OTP 29.0.1 baseline changed"
+        "sanity: OTP 29.0.5 baseline changed"
     );
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet *_tm resolver path diverged from OTP 29.0.1:\n  dream={dream_lines:#?}\n  \
+        "DREAM inet *_tm resolver path diverged from OTP 29.0.5:\n  dream={dream_lines:#?}\n  \
          otp={otp_lines:#?}\n(the timer-bearing _tm entry points must resolve literals in \
          pure Rust, not crash inet_gethost_native under the default [native] lookup)"
     );

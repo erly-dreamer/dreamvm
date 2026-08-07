@@ -1,5 +1,5 @@
 //! Differential test: `-pa`/`-pz` code-path precedence vs the kernel/stdlib
-//! boot ebins, matched byte-for-byte against the `mise`-pinned OTP 29.0.1.
+//! boot ebins, matched byte-for-byte against the `mise`-pinned OTP 29.0.5.
 //!
 //! ## The divergence this locks down
 //!
@@ -24,7 +24,7 @@
 //!
 //! ## Live OTP is the oracle
 //!
-//! Expected output is taken live from the `mise`-pinned OTP 29.0.1; DREAM must
+//! Expected output is taken live from the `mise`-pinned OTP 29.0.5; DREAM must
 //! match byte-for-byte. Skips (does not fail) when the pinned OTP is absent.
 
 #![cfg(unix)]
@@ -36,7 +36,7 @@ use std::process::{Command, Stdio};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -112,7 +112,7 @@ fn dream_erl(flags: &[&str], eval: &str) -> (String, i32) {
 #[test]
 fn pz_dir_does_not_shadow_kernel_global() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: pz_dir_does_not_shadow_kernel_global requires mise OTP 29.0.1");
+        eprintln!("skip: pz_dir_does_not_shadow_kernel_global requires mise OTP 29.0.5");
         return;
     };
     let dir = tempfile::tempdir().expect("temp dir");
@@ -140,7 +140,7 @@ fn pz_dir_does_not_shadow_kernel_global() {
     );
     assert_eq!(
         dream, otp,
-        "`dreamvm erl -pz <global-stub>` diverged from OTP 29.0.1: a `-pz` dir must \
+        "`dreamvm erl -pz <global-stub>` diverged from OTP 29.0.5: a `-pz` dir must \
          not shadow the kernel `global` module.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
     );
     assert!(
@@ -157,7 +157,7 @@ fn pz_dir_does_not_shadow_kernel_global() {
 #[test]
 fn pa_dir_shadows_otp_module_matching_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: pa_dir_shadows_otp_module_matching_otp requires mise OTP 29.0.1");
+        eprintln!("skip: pa_dir_shadows_otp_module_matching_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempfile::tempdir().expect("temp dir");
@@ -183,6 +183,6 @@ fn pa_dir_shadows_otp_module_matching_otp() {
     );
     assert_eq!(
         dream, otp,
-        "`-pa` shadow diverged from OTP 29.0.1.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
+        "`-pa` shadow diverged from OTP 29.0.5.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
     );
 }

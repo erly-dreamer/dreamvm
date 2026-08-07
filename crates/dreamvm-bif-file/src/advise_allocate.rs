@@ -423,7 +423,7 @@ mod tests {
         let _guard = rt().enter();
         let err = advise(&atom("not_an_fd"), &int(0), &int(0), &atom("normal"))
             .expect_err("malformed fd must raise");
-        // OTP 29.0.1: prim_file:advise(foo, 0, 0, normal) and
+        // OTP 29.0.5: prim_file:advise(foo, 0, 0, normal) and
         // prim_file:allocate(foo, 0, 1) both raise error:function_clause --
         // `get_fd_data/1` has no clause for a non-descriptor.
         assert!(
@@ -527,7 +527,7 @@ mod tests {
         let _guard = rt().enter();
         let err =
             allocate(&atom("not_an_fd"), &int(0), &int(4096)).expect_err("malformed fd must raise");
-        // OTP 29.0.1: prim_file:advise(foo, 0, 0, normal) and
+        // OTP 29.0.5: prim_file:advise(foo, 0, 0, normal) and
         // prim_file:allocate(foo, 0, 1) both raise error:function_clause --
         // `get_fd_data/1` has no clause for a non-descriptor.
         assert!(

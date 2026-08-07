@@ -35,7 +35,7 @@
 //! ## Algorithms
 //!
 //! All eight OTP `rand` algorithms (including the legacy `exs1024`) are
-//! implemented to byte-stream parity with the `mise.toml`-pinned OTP (29.0.1).
+//! implemented to byte-stream parity with the `mise.toml`-pinned OTP (29.0.5).
 //! The math follows `lib/stdlib/src/rand.erl` exactly so a state seeded with
 //! the same value reproduces OTP's draw sequence:
 //!
@@ -78,7 +78,7 @@
 //! `rand:seed(exsss, Seed)` for any `Seed` in `{int(), int(), int()}` or
 //! integer form. This is verified by the `otp_parity_exsss_seed_1_2_3` test
 //! which pins the first 10 draws from `seed({1,2,3})` against values captured
-//! from OTP 29.0.1.
+//! from OTP 29.0.5.
 //!
 //! ## State shape
 //!
@@ -2515,7 +2515,7 @@ pub fn bif_rand_uniform_real_0(caller: &Pid, table: &mut ProcessTable) -> Result
 /// failing.
 ///
 /// Anything else -- a negative integer, a float, a non-number -- matches no
-/// `bytes_s/2` clause. Probed on the pinned OTP 29.0.1: `rand:bytes(-1)`,
+/// `bytes_s/2` clause. Probed on the pinned OTP 29.0.5: `rand:bytes(-1)`,
 /// `rand:bytes(foo)` and `rand:bytes(1.0)` all raise `function_clause`.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `bytes_s/2`.
@@ -2835,7 +2835,7 @@ mod tests {
     // OTP byte-stream parity -- exsss, seed {1,2,3}
     // -----------------------------------------------------------------------
     //
-    // Reference values captured from OTP 29.0.1:
+    // Reference values captured from OTP 29.0.5:
     //
     //   S = rand:seed_s(exsss, {1,2,3}),
     //   lists:foldl(fun(_, {Acc, State}) ->
@@ -2944,7 +2944,7 @@ mod tests {
     /// uniform_s/2 with N close to but below 2^58 -- exercises the
     /// `?uniform_range` macro fast path / rejection band.
     ///
-    /// OTP 29.0.1 reference (fresh exsss {1,2,3}, N = 2^58 - 3):
+    /// OTP 29.0.5 reference (fresh exsss {1,2,3}, N = 2^58 - 3):
     #[test]
     fn otp_parity_exsss_uniform_n_near_2pow58() {
         // N = 288230376151711741 = (1 bsl 58) - 3
@@ -2968,7 +2968,7 @@ mod tests {
     /// (general, non-power-of-2 path: 2^100 IS a power of 2, so this is the
     /// power-of-2 sub-case).
     ///
-    /// OTP 29.0.1 reference (fresh exsss {1,2,3}, N = 1 bsl 100):
+    /// OTP 29.0.5 reference (fresh exsss {1,2,3}, N = 1 bsl 100):
     #[test]
     fn otp_parity_exsss_uniform_n_bignum_pow2() {
         assert_uniform_s2_parity(
@@ -2988,7 +2988,7 @@ mod tests {
     /// uniform_s/2 with a non-power-of-2 bignum N -- exercises the general
     /// `uniform_range/4` two-extra-bits path.
     ///
-    /// OTP 29.0.1 reference (fresh exsss {1,2,3}, N = 12345678901234567890123456789):
+    /// OTP 29.0.5 reference (fresh exsss {1,2,3}, N = 12345678901234567890123456789):
     #[test]
     fn otp_parity_exsss_uniform_n_bignum_general() {
         assert_uniform_s2_parity(
@@ -3008,7 +3008,7 @@ mod tests {
     /// uniform_s/2 bignum N for exrop (weak_low_bits = 1) -- the stitch path
     /// must waste the low bit per word like OTP.
     ///
-    /// OTP 29.0.1 reference (fresh exrop {1,2,3}, N = 2^100):
+    /// OTP 29.0.5 reference (fresh exrop {1,2,3}, N = 2^100):
     #[test]
     fn otp_parity_exrop_uniform_n_bignum() {
         assert_uniform_s2_parity(
@@ -3028,7 +3028,7 @@ mod tests {
     /// DREAM's `exsp` float stream byte-matches OTP's `exsp` (the modern
     /// xorshift116+ algorithm; `exsplus` is its legacy max-based alias).
     ///
-    /// OTP 29.0.1 reference (fresh exsp {1,2,3}, uniform_s/1):
+    /// OTP 29.0.5 reference (fresh exsp {1,2,3}, uniform_s/1):
     #[test]
     fn otp_parity_exsp_seed_1_2_3_floats() {
         let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
@@ -3058,7 +3058,7 @@ mod tests {
 
     /// `seed_s/2` returns OTP's exact `[S0|S1]` improper-list state.
     ///
-    /// OTP 29.0.1: `rand:seed_s(exsss, {1,2,3})` ->
+    /// OTP 29.0.5: `rand:seed_s(exsss, {1,2,3})` ->
     ///   `{#{...}, [117085240290607817|199386643319833935]}`.
     #[test]
     fn otp_parity_exsss_state_cons_shape() {
@@ -3083,7 +3083,7 @@ mod tests {
     /// `export_seed/0` returns OTP's `{Alg, [S0|S1]}`, and feeding it back to
     /// `seed_s/1` reproduces the same draw stream.
     ///
-    /// OTP 29.0.1: `rand:export_seed_s(rand:seed_s(exsss,{1,2,3}))` ->
+    /// OTP 29.0.5: `rand:export_seed_s(rand:seed_s(exsss,{1,2,3}))` ->
     ///   `{exsss,[117085240290607817|199386643319833935]}`.
     #[test]
     fn otp_parity_export_seed_cons_shape_and_round_trip() {
@@ -3820,7 +3820,7 @@ mod tests {
     }
 
     // =======================================================================
-    // OTP 29.0.1 differential streams -- new algorithms + surface
+    // OTP 29.0.5 differential streams -- new algorithms + surface
     // =======================================================================
     //
     // Every reference below was captured from the mise-pinned OTP via
@@ -4227,7 +4227,7 @@ mod tests {
 
     /// Everything that fails OTP's head guard is `function_clause`, not
     /// `badarg`: `bytes_s/2` has no fall-through clause. Probed on the pinned
-    /// OTP 29.0.1 for `-1`, `foo` and `1.0`.
+    /// OTP 29.0.5 for `-1`, `foo` and `1.0`.
     #[test]
     fn bytes_s_guard_failures_are_function_clause() {
         for n in [
@@ -4327,16 +4327,16 @@ mod tests {
     // ---- round-trip: decode(encode(state)) reproduces the stream ----
 
     // -----------------------------------------------------------------------
-    // OTP 29.0.1 bit-exact normal distribution parity
+    // OTP 29.0.5 bit-exact normal distribution parity
     //
-    // Reference values captured from OTP 29.0.1 via:
+    // Reference values captured from OTP 29.0.5 via:
     //   S0 = rand:seed_s(exsss, {1,2,3}),
     //   {N, S1} = rand:normal_s(S0), ...
     // Bit encodings: <<F/float>> -> binary:decode_unsigned/1.
     // -----------------------------------------------------------------------
 
     /// Helper: advance the normal_s/1 stream N times and assert bit-exact
-    /// agreement with OTP 29.0.1 for each draw.
+    /// agreement with OTP 29.0.5 for each draw.
     fn assert_normal_s1_bits(alg: &str, expected_bits: &[u64]) {
         let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
         let mut s = bif_rand_seed_s_2_inner(atom_named(alg), seed).expect("seed_s/2");
@@ -4360,7 +4360,7 @@ mod tests {
 
     #[test]
     fn otp_parity_normal_s1_exsss_seed_1_2_3() {
-        // OTP 29.0.1 reference (rand:seed_s(exsss,{1,2,3}), 5 normal_s draws):
+        // OTP 29.0.5 reference (rand:seed_s(exsss,{1,2,3}), 5 normal_s draws):
         //   floats: [1.3701979225129497, -0.4791401670399548, 0.6374730107805405,
         //            -0.2501880404299785, 0.5727512609749593]
         //   bits: [4608849642025900060, 13825675078683639239, 4603917065972896397,
@@ -4379,7 +4379,7 @@ mod tests {
 
     #[test]
     fn otp_parity_normal_s1_exrop_seed_1_2_3() {
-        // OTP 29.0.1 reference (rand:seed_s(exrop,{1,2,3}), 4 normal_s draws):
+        // OTP 29.0.5 reference (rand:seed_s(exrop,{1,2,3}), 4 normal_s draws):
         //   floats: [-0.8274681199562238, 0.16516407765801933,
         //            2.3252137639207056, 0.21027351649844472]
         //   bits: [13829000426633443853, 4595118683319300604,
@@ -4397,7 +4397,7 @@ mod tests {
 
     #[test]
     fn otp_parity_normal_s3_exsss_mean5_var2_seed_1_2_3() {
-        // OTP 29.0.1 reference (rand:seed_s(exsss,{1,2,3}),
+        // OTP 29.0.5 reference (rand:seed_s(exsss,{1,2,3}),
         //   5x normal_s(5.0, 2.0, State)):
         //   floats: [6.937752485153252, 4.322393477494385, 5.90152297749265,
         //            4.646180680080376, 5.809992601137079]
@@ -4477,7 +4477,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Process-implicit API for ring algorithms (exs1024s, exro928ss, exs1024)
     //
-    // Reference values from OTP 29.0.1 (fresh seed each case):
+    // Reference values from OTP 29.0.5 (fresh seed each case):
     //
     //   rand:seed(exs1024s, {1,2,3}),
     //   [rand:uniform() || _ <- lists:seq(1,3)]
@@ -4590,7 +4590,7 @@ mod tests {
         // the same f64 for those words); draw index 2 is where they part.
         //
         // OTP reference (`rand:seed_s(exs1024, {1,2,3})`, ten `uniform_s/1`
-        // draws), captured from the `mise.toml`-pinned OTP 29.0.1.
+        // draws), captured from the `mise.toml`-pinned OTP 29.0.5.
         let expected: &[f64] = &[
             0.06907625299228148,
             0.9812752738326551,

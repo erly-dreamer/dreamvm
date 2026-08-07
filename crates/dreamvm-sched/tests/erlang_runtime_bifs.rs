@@ -393,7 +393,7 @@ fn map_lookup(map: &Term, key: &str) -> Option<Term> {
 #[test]
 fn erlang_module_loaded_resolves_through_call_ext() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("module-loaded");
@@ -435,7 +435,7 @@ fn erlang_module_loaded_resolves_through_call_ext() {
 #[test]
 fn erlang_system_info_covers_boot_critical_keys() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("system-info");
@@ -506,7 +506,7 @@ fn erlang_system_info_covers_boot_critical_keys() {
 #[test]
 fn erlang_system_info_otp_release_matches_pinned_otp() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("otp-release");
@@ -540,18 +540,18 @@ fn erlang_system_info_otp_release_matches_pinned_otp() {
 }
 
 /// `erlang:system_info(version)` returns the EMULATED ERTS version
-/// ("17.0.1" for the pinned OTP 29.0.1), not a DREAM version. Real
+/// ("17.0.5" for the pinned OTP 29.0.5), not a DREAM version. Real
 /// consumers build paths and tokens from it: `peer:start/1` resolves
 /// `$ROOT/erts-VSN/bin/erlexec`, rebar3 computes NIF include dirs,
 /// `mix release` stamps `erts-VSN` into releases, mnesia keys dets
 /// transfers on it -- and DREAM's own install layout already creates
-/// `erts-17.0.1/` symlinks (`xtask/src/install.rs`). DREAM identity
+/// `erts-17.0.5/` symlinks (`xtask/src/install.rs`). DREAM identity
 /// lives in `system_info(system_version)` and the boot banner instead
 /// (same posture as the `"machine" -> "BEAM"` arm).
 #[test]
 fn erlang_system_info_version_reports_emulated_erts_version() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("erts-version");
@@ -577,7 +577,7 @@ fn erlang_system_info_version_reports_emulated_erts_version() {
     }
     let version: String = chars.into_iter().collect();
     assert_eq!(
-        version, "17.0.1",
+        version, "17.0.5",
         "system_info(version) must report the pinned OTP's ERTS version \
          (path construction in peer/rebar3/relx depends on it)"
     );
@@ -612,7 +612,7 @@ fn erlang_system_info_version_reports_emulated_erts_version() {
 #[test]
 fn system_info_via_apply_opcode() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sysinfo-apply-op");
@@ -638,7 +638,7 @@ fn system_info_via_apply_opcode() {
 #[test]
 fn system_info_via_apply_last_opcode() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sysinfo-applylast");
@@ -665,7 +665,7 @@ fn system_info_via_apply_last_opcode() {
 #[test]
 fn system_info_via_external_fun_call() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sysinfo-extfun");
@@ -704,7 +704,7 @@ fn expect_positive_int(value: Term, site: &str) {
 #[test]
 fn system_info_via_apply2_intercept_call() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sysinfo-apply2");
@@ -734,7 +734,7 @@ fn system_info_via_apply2_intercept_call() {
 #[test]
 fn system_info_via_apply2_intercept_tail() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sysinfo-apply2t");
@@ -768,7 +768,7 @@ fn system_info_via_apply2_intercept_tail() {
 #[test]
 fn apply2_missing_module_external_fun_raises_undef_not_badfun() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply2-undef");
@@ -807,7 +807,7 @@ fn apply2_missing_module_external_fun_raises_undef_not_badfun() {
 #[test]
 fn erlang_system_info_unknown_key_raises_badarg() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("system-info-unknown");
@@ -845,7 +845,7 @@ fn erlang_system_info_unknown_key_raises_badarg() {
 #[test]
 fn erlang_system_info_info_returns_a_diagnostic_binary() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("system-info-info");
@@ -985,7 +985,7 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
     }
     // time_warp_mode: multi_time_warp (OTP 29's default;
     // erl_init.c::set_default_time_adj sets ERTS_MULTI_TIME_WARP_MODE on
-    // Linux/macOS). Verified vs OTP 29.0.1.
+    // Linux/macOS). Verified vs OTP 29.0.5.
     match elems[9].view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
@@ -998,7 +998,7 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
     // supports drift correction, false elsewhere).
     // OTP default (erl_init.c::set_default_time_adj): 1 (true) on platforms
     // where erts_check_time_adj_support(1,...) passes; Linux CLOCK_MONOTONIC
-    // qualifies. OTP 29.0.1 confirmed: erlang:system_info(time_correction) = true.
+    // qualifies. OTP 29.0.5 confirmed: erlang:system_info(time_correction) = true.
     match elems[10].view() {
         ReprView::Atom(a) => {
             let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -1118,7 +1118,7 @@ fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
     // dirty_cpu_schedulers: integer >= 1. OTP makes dirty schedulers
     // mandatory (`erl_process.c::erts_init_scheduling` asserts >= 1) and
     // defaults the count to the normal scheduler count. DREAM mirrors the
-    // live scheduler count. Verified vs OTP 29.0.1 (returns the sched count).
+    // live scheduler count. Verified vs OTP 29.0.5 (returns the sched count).
     // OTP: `erl_bif_info.c` `ERTS_IS_ATOM_STR("dirty_cpu_schedulers", ...)` ->
     // `make_small(dirty_cpu)`.
     match elems[4].view() {
@@ -1546,7 +1546,7 @@ fn erlang_statistics_other_keys_return_without_raising() {
 /// dependent, so the oracle pins the structure, the state keys, and the
 /// enable/disable semantics -- not exact nanosecond counts.
 ///
-/// OTP 29.0.1: on a standard (msacc-compiled-in) build,
+/// OTP 29.0.5: on a standard (msacc-compiled-in) build,
 /// `erlang:statistics(microstate_accounting)` returns a list of
 /// `#{type=>scheduler, id=>Id, counters=>#{...}}` maps whether the flag is on or
 /// off -- `erts/emulator/beam/erl_msacc.c` GATHER never yields non-value, so
@@ -1966,7 +1966,7 @@ fn erlang_statistics_runtime_is_monotonic() {
 #[test]
 fn system_info_dist_buf_busy_limit_returns_integer() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("dist-buf-busy-limit");
@@ -1999,7 +1999,7 @@ fn system_info_dist_buf_busy_limit_returns_integer() {
 #[test]
 fn system_info_dist_buf_busy_limit_default_is_otp_default() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("dist-buf-busy-limit-default");
@@ -2038,7 +2038,7 @@ fn system_info_dist_buf_busy_limit_default_is_otp_default() {
 #[test]
 fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-fsa");
@@ -2085,7 +2085,7 @@ fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
 #[test]
 fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-mhs");
@@ -2128,12 +2128,12 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
 /// `system_info(garbage_collection)` reports the current max-heap default,
 /// not a hardcoded zero.
 ///
-/// OTP 29.0.1 after `system_flag(max_heap_size, 10000)` returns a list headed
+/// OTP 29.0.5 after `system_flag(max_heap_size, 10000)` returns a list headed
 /// by `{max_heap_size,10000}`.
 #[test]
 fn system_flag_max_heap_size_updates_garbage_collection_info() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-max-heap-gc-info");
@@ -2171,7 +2171,7 @@ fn system_flag_max_heap_size_updates_garbage_collection_info() {
 #[test]
 fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-btd");
@@ -2179,7 +2179,7 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
     // `backtrace_depth` is read back via a SECOND `system_flag/2` (which
     // returns the current value while restoring the old), NOT via
     // `system_info(backtrace_depth)` -- that is NOT a valid OTP system_info
-    // key and raises badarg on OTP 29.0.1 (confirmed live; pinned in the
+    // key and raises badarg on OTP 29.0.5 (confirmed live; pinned in the
     // dreamvm-interp key-shape tests). `backtrace_depth` is a system_FLAG.
     compile(
         &erlc,
@@ -2220,7 +2220,7 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
 #[test]
 fn system_flag_multi_scheduling_stub_returns_correct_atoms() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-ms");
@@ -2266,7 +2266,7 @@ fn system_flag_multi_scheduling_stub_returns_correct_atoms() {
 #[test]
 fn system_flag_dirty_cpu_schedulers_online_differential_and_vm_isolation() {
     let Some(erl) = erl_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-dcso");
@@ -2341,7 +2341,7 @@ fn system_flag_dirty_cpu_schedulers_online_differential_and_vm_isolation() {
 /// (b) `erlang:system_info(schedulers_online)` is consistent after the call;
 /// (c) N = 0 raises badarg; (d) N = 2 raises badarg on DREAM (single-scheduler).
 ///
-/// OTP 29.0.1 (on +S 1:1 probe):
+/// OTP 29.0.5 (on +S 1:1 probe):
 ///   schedulers = 1, schedulers_online = 1
 ///   system_flag(schedulers_online, 1) => 1  (prior = 1)
 ///   system_info(schedulers_online) after set => 1  (consistent)
@@ -2353,7 +2353,7 @@ fn system_flag_dirty_cpu_schedulers_online_differential_and_vm_isolation() {
 #[test]
 fn system_flag_schedulers_online_prior_value_and_system_info_consistency() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-so");
@@ -2477,7 +2477,7 @@ fn system_flag_schedulers_online_prior_value_and_system_info_consistency() {
 /// Forcing `erlang:garbage_collect()` between the two calls guarantees at least
 /// one GC fires node-wide, so `NumGcs_after > NumGcs_before` is expected.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   statistics(garbage_collection) -> {366,443738,0}
 ///   statistics(garbage_collection) after gc -> {367,443937,0}  (both counters grew)
 ///
@@ -2485,7 +2485,7 @@ fn system_flag_schedulers_online_prior_value_and_system_info_consistency() {
 #[test]
 fn statistics_garbage_collection_shape_and_monotonicity_via_full_vm() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("stats-gc-shape");
@@ -2576,7 +2576,7 @@ fn statistics_garbage_collection_shape_and_monotonicity_via_full_vm() {
 #[test]
 fn garbage_collection_statistics_are_isolated_across_vms_and_recreation() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("stats-gc-vm-isolation");
@@ -2647,7 +2647,7 @@ fn garbage_collection_statistics_are_isolated_across_vms_and_recreation() {
 /// `{{input, In}, {output, Out}}` -- an outer 2-tuple holding two inner 2-tuples,
 /// each tagged with the atom `input` or `output` and a non-negative integer.
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   statistics(io) -> {{input,50},{output,11}}
 ///   statistics(io) 2nd call -> {{input,50},{output,11}}  (same -- monotone non-decreasing)
 ///
@@ -2655,7 +2655,7 @@ fn garbage_collection_statistics_are_isolated_across_vms_and_recreation() {
 #[test]
 fn statistics_io_nested_shape_and_monotonicity_via_full_vm() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("stats-io-shape");
@@ -2783,7 +2783,7 @@ fn statistics_io_nested_shape_and_monotonicity_via_full_vm() {
 #[test]
 fn system_flag_error_logger_round_trips() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-el");
@@ -2841,7 +2841,7 @@ fn system_flag_error_logger_round_trips() {
 #[test]
 fn system_info_creation_non_distributed_is_zero() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("si-creation-zero");
@@ -2879,7 +2879,7 @@ fn system_info_creation_non_distributed_is_zero() {
 #[test]
 fn system_info_creation_distributed_returns_seeded_value() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("si-creation-dist");
@@ -2961,7 +2961,7 @@ fn system_info_creation_distributed_returns_seeded_value() {
 #[test]
 fn system_flag_negative_value_raises_badarg() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sys-flag-badarg");
@@ -3531,7 +3531,7 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
 // `erlc -S`: the shapes emit `{apply,N}`, `{apply_last,N,D}`, `call_fun2`,
 // and `call_ext apply/{2,3}` respectively).
 //
-// OTP return shapes probed empirically against OTP 29.0.1:
+// OTP return shapes probed empirically against OTP 29.0.5:
 //   put(K,V) new -> undefined; put(K,V) existing -> old value
 //   get(K) hit -> value; get(K) miss -> undefined
 //   erase(K) hit -> value; erase(K) miss -> undefined
@@ -3552,7 +3552,7 @@ fn list1(t: Term) -> Term {
 #[test]
 fn pdict_round_trip_via_apply_opcode() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pdict-apply-op");
@@ -3580,7 +3580,7 @@ fn pdict_round_trip_via_apply_opcode() {
 #[test]
 fn pdict_round_trip_via_apply_last_opcode() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pdict-applylast");
@@ -3613,7 +3613,7 @@ fn pdict_round_trip_via_apply_last_opcode() {
 #[test]
 fn pdict_round_trip_via_external_fun_call() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pdict-extfun");
@@ -3647,7 +3647,7 @@ fn pdict_round_trip_via_external_fun_call() {
 #[test]
 fn pdict_round_trip_via_apply2_intercept() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pdict-apply2");
@@ -3685,7 +3685,7 @@ fn pdict_round_trip_via_apply2_intercept() {
 #[test]
 fn pdict_round_trip_via_apply3_intercept() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pdict-apply3");
@@ -3723,11 +3723,11 @@ fn pdict_round_trip_via_apply3_intercept() {
 /// Pdict semantics through apply: `put` returns the prior value (or
 /// `undefined`), `erase` returns the value (or `undefined`), `get_keys/0`
 /// lists all keys, `get/0` lists all `{K,V}` pairs. Probed against OTP
-/// 29.0.1. All calls route through the `apply` opcode (runtime M).
+/// 29.0.5. All calls route through the `apply` opcode (runtime M).
 #[test]
 fn pdict_return_shapes_match_otp_via_apply() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pdict-shapes");
@@ -3798,7 +3798,7 @@ fn pdict_return_shapes_match_otp_via_apply() {
 ///     module dispatch -> doomed autoload -> `undef`. Now it dispatches with
 ///     the ctx threaded, identical to a direct call.
 ///
-/// OTP 29.0.1 oracle:
+/// OTP 29.0.5 oracle:
 ///   `put(a,true), put(b,false), lists:filtermap(fun erlang:get/1, [a,b])`
 ///     -> `[a]`  (a kept, b filtered)
 ///   `lists:filtermap(fun erlang:is_process_alive/1, [self()])`
@@ -3806,7 +3806,7 @@ fn pdict_return_shapes_match_otp_via_apply() {
 #[test]
 fn interp_intercepts_via_higher_order_bif_apply_fun() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-fun-intercepts");
@@ -3882,12 +3882,12 @@ fn interp_intercepts_via_higher_order_bif_apply_fun() {
 /// path raised; post-fix the code intercept answers `false` and `filtermap`
 /// yields `[]`.
 ///
-/// OTP 29.0.1 oracle:
+/// OTP 29.0.5 oracle:
 ///   `lists:filtermap(fun code:is_loaded/1, [no_such_mod_xyz])` -> `[]`
 #[test]
 fn pdict_via_higher_order_bif_apply_fun() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-fun-nonruntime");
@@ -3932,7 +3932,7 @@ fn pdict_via_higher_order_bif_apply_fun() {
 #[test]
 fn code_intercept_reaches_dynamic_apply_sites() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("dynamic-code-intercepts");
@@ -3985,7 +3985,7 @@ fn code_intercept_reaches_dynamic_apply_sites() {
 // Gate 1 (the v0.6 "no known incompatibilities" gate) flagged a
 // process_limit/port_limit mismatch + a production OOM risk (unbounded
 // process/port creation with no cap). These tests are the differential proof
-// that the gap is closed, against the mise-pinned OTP 29.0.1:
+// that the gap is closed, against the mise-pinned OTP 29.0.5:
 //
 //   erlang:system_info(process_limit) -> 1048576  (ERTS_DEFAULT_MAX_PROCESSES = 1<<20)
 //   erlang:system_info(port_limit)    ->  524288  (sys_max_files baseline on this host)
@@ -3993,7 +3993,7 @@ fn code_intercept_reaches_dynamic_apply_sites() {
 // and spawning past a lowered `+P` cap raises error:system_limit -- the hard
 // cap as a correctness bound (resilience.md) that also bounds the OOM lever.
 //
-// Live OTP 29.0.1 probe (the oracle for these values):
+// Live OTP 29.0.5 probe (the oracle for these values):
 //   $ erl -noshell -eval \
 //       'io:format("~p ~p~n",[erlang:system_info(process_limit),
 //                             erlang:system_info(port_limit)]),halt().'
@@ -4008,7 +4008,7 @@ fn code_intercept_reaches_dynamic_apply_sites() {
 #[test]
 fn process_and_port_limit_report_otp_defaults() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("proc-port-limit-defaults");
@@ -4057,12 +4057,12 @@ fn process_and_port_limit_report_otp_defaults() {
 /// cap as a correctness bound: unbounded process creation can no longer drive
 /// the VM into OOM -- it terminates the offending spawn cleanly instead.
 ///
-/// Live OTP 29.0.1 differential: `erl +P 1024` + spawn-past-cap raises
+/// Live OTP 29.0.5 differential: `erl +P 1024` + spawn-past-cap raises
 /// `{system_limit, _Stack}` (caught as `error:system_limit`).
 #[test]
 fn spawn_past_process_limit_raises_system_limit() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("spawn-cap-system-limit");
@@ -4122,7 +4122,7 @@ fn spawn_past_process_limit_raises_system_limit() {
 #[test]
 fn multi_scheduler_process_limit_counts_every_table() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("multi-scheduler-process-limit");

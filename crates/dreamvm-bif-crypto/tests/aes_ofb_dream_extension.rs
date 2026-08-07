@@ -1,9 +1,9 @@
 //! `aes_ofb` as the first `dream_extensions` consumer (ADR 0037).
 //!
-//! The generic `aes_ofb` length-alias is a DREAM *extension*: OTP 29.0.1 has no
+//! The generic `aes_ofb` length-alias is a DREAM *extension*: OTP 29.0.5 has no
 //! provider for it. It exposes only the keyed `aes_{128,192,256}_ofb` forms and
 //! rejects the generic alias at `get_init_args`' provider lookup. Verified live
-//! against the `mise.toml`-pinned OTP 29.0.1:
+//! against the `mise.toml`-pinned OTP 29.0.5:
 //!
 //! ```text
 //! lists:member(aes_ofb, crypto:supports(ciphers)).        %% => false
@@ -172,7 +172,7 @@ const PT: &[u8] = &[
     0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
     0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
 ];
-// OTP 29.0.1 capture of the KEYED aes_128_ofb over (K128, IV, PT). The generic
+// OTP 29.0.5 capture of the KEYED aes_128_ofb over (K128, IV, PT). The generic
 // `aes_ofb` alias, once enabled, resolves to this by key length.
 const AES_128_OFB_KAT: &str = "3b3fd92eb72dad20333449f8e83cfb4a7789508d16918f03f53c52dac54ed825";
 
@@ -189,7 +189,7 @@ fn default_vm_omits_aes_ofb_from_supports_ciphers() {
 
     assert!(
         !names.contains(&"aes_ofb".to_string()),
-        "a default VM must omit the aes_ofb extension, matching OTP 29.0.1"
+        "a default VM must omit the aes_ofb extension, matching OTP 29.0.5"
     );
     // Regression guard: the gate is aes_ofb-only. The keyed forms and the other
     // generic aliases OTP DOES provide stay advertised.
@@ -226,7 +226,7 @@ fn default_vm_rejects_aes_ofb_one_time_byte_identical_to_otp() {
             ("api_ng.c".to_string(), 244),
             "Unknown cipher".to_string()
         ),
-        "aes_ofb rejection must match OTP 29.0.1 {{badarg,{{\"api_ng.c\",244}},\"Unknown cipher\"}}"
+        "aes_ofb rejection must match OTP 29.0.5 {{badarg,{{\"api_ng.c\",244}},\"Unknown cipher\"}}"
     );
 }
 
@@ -248,7 +248,7 @@ fn default_vm_rejects_aes_ofb_init_byte_identical_to_otp() {
             ("api_ng.c".to_string(), 244),
             "Unknown cipher".to_string()
         ),
-        "crypto_init(aes_ofb) rejection must match OTP 29.0.1"
+        "crypto_init(aes_ofb) rejection must match OTP 29.0.5"
     );
 }
 

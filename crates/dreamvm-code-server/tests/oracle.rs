@@ -8,7 +8,7 @@
 //!
 //! PARTIAL regenerator (ADR 0008 amendment). The deterministic `code:` BIF
 //! subset (the `otp_expr` entries: `which_absent`, `is_loaded_absent`,
-//! `is_loaded_loaded`) is authored from the pinned OTP 29.0.1 by
+//! `is_loaded_loaded`) is authored from the pinned OTP 29.0.5 by
 //! `cargo xtask gen-code-server-oracle`; each projects a stable CLASSIFICATION
 //! (never an absolute path) and is dispatched here against the real DREAM
 //! `CodePath` / `CodeServer`. The remaining entries are `curated = true` with a
@@ -406,7 +406,7 @@ fn code_server_oracle_passes() {
         toml::from_str(&text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
 
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "oracle provenance mismatch"
     );
 
@@ -457,5 +457,5 @@ fn code_server_oracle_file_loads_cleanly() {
         !oracle.entries.is_empty(),
         "oracle must contain at least one entry"
     );
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
 }

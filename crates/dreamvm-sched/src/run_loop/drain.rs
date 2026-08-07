@@ -8410,7 +8410,7 @@ impl Scheduler {
                             // `EXC_UNDEF` in `beam_common.c`). The third element
                             // is the ARGUMENT LIST (the terms passed), not the
                             // arity; the trailing `[]` is the location slot.
-                            // Verified live against OTP 29.0.1: `spawn_monitor`,
+                            // Verified live against OTP 29.0.5: `spawn_monitor`,
                             // `spawn(M,F,A)`, and `spawn_request` all crash the
                             // child with `{undef, [{M, F, Args, []}]}`.
                             //
@@ -8545,7 +8545,7 @@ impl Scheduler {
                     // here, on its first scheduling slot, with the OTP-exact
                     // reason `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` (the
                     // `{Reason, Stacktrace}` shape of an uncaught `error`).
-                    // Verified live against OTP 29.0.1.
+                    // Verified live against OTP 29.0.5.
                     //
                     // The parent has already observed a real pid synchronously;
                     // observers receive EXIT / DOWN through the regular
@@ -8702,7 +8702,7 @@ impl Scheduler {
     /// an absent `M:F/arity` raises `undef` whose single stacktrace frame is
     /// `{M, F, Args, []}` -- the actual argument list (not the arity) in the
     /// third slot and the location info `[]` in the fourth. Verified live
-    /// against OTP 29.0.1 for `spawn_monitor`, `spawn(M,F,A)`, and
+    /// against OTP 29.0.5 for `spawn_monitor`, `spawn(M,F,A)`, and
     /// `spawn_request`; OTP source `beam_common.c` `EXC_UNDEF` /
     /// `erts_internal.erl:1011`.
     fn build_undef_reason(

@@ -46,7 +46,7 @@ pub enum FakeLoad {
 /// The package version(s) an interception was validated against.
 ///
 /// `provenance` is the human-readable label a `native_info` surface shows
-/// (for example `"OTP 29.0.1"`, `"hex bcrypt_elixir 3.3.2"`). `min`/`max` bound
+/// (for example `"OTP 29.0.5"`, `"hex bcrypt_elixir 3.3.2"`). `min`/`max` bound
 /// the validated version range for the drift check; today each interception is
 /// pinned to a single validated version, so `min == max`, but the range shape
 /// is what the design commits to (packages get validated across a span over
@@ -205,9 +205,9 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.1",
-            min: "29.0.1",
-            max: "29.0.1",
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
         },
     },
     NifInterception {
@@ -218,9 +218,9 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.1",
-            min: "29.0.1",
-            max: "29.0.1",
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
         },
     },
     NifInterception {
@@ -231,9 +231,9 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.1",
-            min: "29.0.1",
-            max: "29.0.1",
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
         },
     },
     NifInterception {
@@ -270,9 +270,9 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::Reload,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.1",
-            min: "29.0.1",
-            max: "29.0.1",
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
         },
     },
 ];
@@ -681,7 +681,7 @@ pub fn vsn_from_attributes(attributes: Option<&dreamvm_term::Term>) -> Option<St
 /// and wraps it in a one-element list otherwise, so both `{vsn, "1.2.3"}` and
 /// `{vsn, [<<"1.2.3">>]}` reach here. The binary form is what every Elixir
 /// module carries: `@vsn "1.2.3"` is an Elixir string, that is, a binary
-/// (verified on OTP 29.0.1 / Elixir 1.20.2 -- `-vsn("1.2.3")` yields
+/// (verified on OTP 29.0.5 / Elixir 1.20.2 -- `-vsn("1.2.3")` yields
 /// `[{vsn,"1.2.3"}]`, `-vsn(<<"4.5.6">>)` and `@vsn "7.8.9"` both yield
 /// `[{vsn,[<<"...">>]}]`). Decoding only the charlist form left every
 /// Elixir-compiled NIF module without a comparable version, silently skipping
@@ -776,7 +776,7 @@ mod tests {
     }
 
     /// The three shapes a `vsn` attribute actually arrives in, verified on
-    /// OTP 29.0.1 / Elixir 1.20.2: `-vsn("1.2.3")` is stored verbatim because
+    /// OTP 29.0.5 / Elixir 1.20.2: `-vsn("1.2.3")` is stored verbatim because
     /// it is already a list; `-vsn(<<"4.5.6">>)` and Elixir's `@vsn "7.8.9"`
     /// (an Elixir string is a binary) are wrapped in a one-element list.
     /// Decoding only the charlist form left every Elixir NIF module without a
@@ -797,7 +797,7 @@ mod tests {
     }
 
     /// A module with no `-vsn` directive carries its MD5 as a 128-bit integer
-    /// (`no_vsn:module_info(attributes)` on OTP 29.0.1 yields
+    /// (`no_vsn:module_info(attributes)` on OTP 29.0.5 yields
     /// `[{vsn,[274113822941274235462029125469797555956]}]`), which is not a
     /// comparable version; nor is a non-UTF-8 binary. Both stay silent rather
     /// than fabricating one.
@@ -1070,7 +1070,7 @@ mod tests {
         // "3.3.10" > "3.3.2" numerically (a lexical compare would get this wrong).
         assert_eq!(cmp_dotted("3.3.10", "3.3.2"), Some(Ordering::Greater));
         assert_eq!(cmp_dotted("3.3", "3.3.0"), Some(Ordering::Equal));
-        assert_eq!(cmp_dotted("29.0.1", "29.0.1"), Some(Ordering::Equal));
+        assert_eq!(cmp_dotted("29.0.5", "29.0.5"), Some(Ordering::Equal));
         assert_eq!(cmp_dotted("md5", "1.0.0"), None);
     }
 }

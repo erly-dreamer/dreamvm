@@ -5,7 +5,7 @@
 //! `Term` -> tagged `u64` flip, ADR 0013): `application:ensure_all_started(ssl)`
 //! failed because `ssl_pem_cache:init/1` raised `badarg`.
 //!
-//! `ssl_pem_cache:init/1` (OTP 29.0.1, `lib/ssl/src/ssl_pem_cache.erl`) ends
+//! `ssl_pem_cache:init/1` (OTP 29.0.5, `lib/ssl/src/ssl_pem_cache.erl`) ends
 //! with `erlang:convert_time_unit(os:system_time(), native, second)`.
 //! `os:system_time()` returns native-unit (nanosecond) wall-clock time --
 //! ~1.78e18 as of 2025. Under the tagged rep an `i64` outside the i61 immediate

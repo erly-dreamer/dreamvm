@@ -1,5 +1,5 @@
 //! Differential probe for the modern `net` module (the `prim_net` native-host
-//! surface: name / interface / service resolution), against OTP 29.0.1.
+//! surface: name / interface / service resolution), against OTP 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -48,7 +48,7 @@ use std::process::Command;
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -137,11 +137,11 @@ fn otp_lines(otp_root: &Path, script: &Path) -> std::collections::HashMap<String
     collect_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Every `net:*` result on DREAM must byte-match OTP 29.0.1 on the same host.
+/// Every `net:*` result on DREAM must byte-match OTP 29.0.5 on the same host.
 #[test]
 fn dream_net_module_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+        eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe("dream-net-module", NET_PROBE);
@@ -182,7 +182,7 @@ fn dream_net_module_matches_otp() {
         let o = o.unwrap();
         assert!(
             !o.contains("notsup") && !o.contains("EXIT") && !o.contains("undef"),
-            "OTP 29.0.1 baseline for {tag} is unexpectedly unsupported: {o}"
+            "OTP 29.0.5 baseline for {tag} is unexpectedly unsupported: {o}"
         );
     }
 
@@ -191,7 +191,7 @@ fn dream_net_module_matches_otp() {
         assert_eq!(
             dream.get(tag),
             otp.get(tag),
-            "net:{tag} diverged from OTP 29.0.1:\n  dream={:?}\n  otp={:?}",
+            "net:{tag} diverged from OTP 29.0.5:\n  dream={:?}\n  otp={:?}",
             dream.get(tag),
             otp.get(tag),
         );

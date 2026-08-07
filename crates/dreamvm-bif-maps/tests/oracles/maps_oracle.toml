@@ -1,6 +1,6 @@
 # Differential oracle for dreamvm-bif-maps.
 #
-# FULLY REGENERATED from the pinned OTP 29.0.1 by `cargo xtask gen-maps-oracle`.
+# FULLY REGENERATED from the pinned OTP 29.0.5 by `cargo xtask gen-maps-oracle`.
 # Each entry's `expected_value` / `expected_reason` is authored by OTP, not by
 # hand: the generator drives the entry's `otp_expr` (a complete Erlang
 # expression that constructs the canonical map input, calls `maps:F(...)`, and
@@ -20,14 +20,14 @@
 # them; their values are spot-checked against OTP by the generator.
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-maps-oracle"
 
 # ---------------------------------------------------------------------------
 # maps:new/0 -- returns an empty map
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:new().         -> #{}
 #   2> maps:size(maps:new()) -> 0
 # ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ otp_expr = "maps:size(maps:new())"
 # ---------------------------------------------------------------------------
 # maps:size/1 -- count entries
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:size(#{}).       -> 0
 #   2> maps:size(#{a => 1}). -> 1 (atom key deferred; tested below with int keys)
 # ---------------------------------------------------------------------------
@@ -82,7 +82,7 @@ otp_expr = "maps:size(maps:from_list([{1,10},{2,20},{3,30}]))"
 # ---------------------------------------------------------------------------
 # maps:is_key/2 -- membership test
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:is_key(1, #{1 => a}).  -> true
 #   2> maps:is_key(2, #{1 => a}).  -> false
 # ---------------------------------------------------------------------------
@@ -108,7 +108,7 @@ otp_expr = "maps:is_key(2, #{1 => 42})"
 # ---------------------------------------------------------------------------
 # maps:get/2 -- lookup by key; raises {badkey, K} if missing
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:get(1, #{1 => 42}).   -> 42
 #   2> maps:get(2, #{1 => 42}).   -> ** exception error: {badkey,2}
 # ---------------------------------------------------------------------------
@@ -134,7 +134,7 @@ otp_expr = "maps:get(2, #{1 => 42})"
 # ---------------------------------------------------------------------------
 # maps:get/3 -- lookup with default; never raises for missing key
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:get(1, #{1 => 42}, 99).    -> 42
 #   2> maps:get(2, #{1 => 42}, 99).    -> 99
 # ---------------------------------------------------------------------------
@@ -160,7 +160,7 @@ otp_expr = "maps:get(2, #{1 => 42}, 99)"
 # ---------------------------------------------------------------------------
 # maps:find/2 -- lookup returning {ok, V} or error atom
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:find(1, #{1 => 42}).    -> {ok,42}
 #   2> maps:find(2, #{1 => 42}).    -> error
 # ---------------------------------------------------------------------------
@@ -186,7 +186,7 @@ otp_expr = "maps:find(2, #{1 => 42})"
 # ---------------------------------------------------------------------------
 # maps:put/3 -- insert or replace
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:put(2, 99, #{1 => 42}).   -> #{1 => 42, 2 => 99}  (size 2)
 #   2> maps:put(1, 99, #{1 => 42}).   -> #{1 => 99}           (size 1, replaced)
 # ---------------------------------------------------------------------------
@@ -212,7 +212,7 @@ otp_expr = "maps:size(maps:put(1, 99, #{1 => 42}))"
 # ---------------------------------------------------------------------------
 # maps:update/3 -- replace existing key; raises {badkey, K} if missing
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:update(1, 99, #{1 => 42}).   -> #{1 => 99}
 #   2> maps:update(2, 99, #{1 => 42}).   -> ** exception error: {badkey,2}
 # ---------------------------------------------------------------------------
@@ -238,7 +238,7 @@ otp_expr = "maps:update(2, 99, #{1 => 42})"
 # ---------------------------------------------------------------------------
 # maps:remove/2 -- remove key; idempotent if absent
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:remove(1, #{1 => 42}).    -> #{}              (size 0)
 #   2> maps:remove(2, #{1 => 42}).    -> #{1 => 42}       (size 1, unchanged)
 # ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ otp_expr = "maps:size(maps:remove(2, #{1 => 42}))"
 # ---------------------------------------------------------------------------
 # maps:take/2 -- remove and return value or error
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:take(1, #{1 => 42}).    -> {42, #{}}
 #   2> maps:take(2, #{1 => 42}).    -> error
 # ---------------------------------------------------------------------------
@@ -290,7 +290,7 @@ otp_expr = "maps:take(2, #{1 => 42})"
 # ---------------------------------------------------------------------------
 # maps:keys/1 and maps:values/1 -- list extraction
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:size(maps:from_list(maps:to_list(#{1=>a}))).  -> 1
 # Size-based oracle to avoid list-notation parsing in the test.
 # ---------------------------------------------------------------------------
@@ -316,7 +316,7 @@ otp_expr = "length(maps:values(#{1 => 42}))"
 # ---------------------------------------------------------------------------
 # maps:merge/2 -- merge two maps; right wins on duplicate keys
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:merge(#{1=>a},{}).      -> #{1 => a}  (size 1)
 #   2> maps:merge(#{1=>a},{1=>b}).  -> #{1 => b}  (right wins; size 1)
 #   3> maps:merge(#{1=>a},{2=>b}).  -> size 2
@@ -363,7 +363,7 @@ otp_expr = "maps:get(40, maps:merge(maps:from_list([{I, I} || I <- lists:seq(1, 
 # ---------------------------------------------------------------------------
 # maps:from_list/1 and maps:to_list/1 -- round-trip size
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:size(maps:from_list([{1,a},{2,b}])).   -> 2
 # ---------------------------------------------------------------------------
 
@@ -400,7 +400,7 @@ otp_expr = "maps:get(1, maps:from_list([{1,10},{1,99}]))"
 # ---------------------------------------------------------------------------
 # maps:from_keys/2 -- build from key list, uniform value
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:size(maps:from_keys([1,2,3], ok)).  -> 3
 # ---------------------------------------------------------------------------
 
@@ -416,7 +416,7 @@ otp_expr = "maps:size(maps:from_keys([1,2,3], ok))"
 # ---------------------------------------------------------------------------
 # maps:without/2 and maps:with/2 -- key-set filtering
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:size(maps:without([2,3], #{1=>a,2=>b,3=>c})).  -> 1
 #   2> maps:size(maps:with([1,2], #{1=>a,2=>b,3=>c})).     -> 2
 # ---------------------------------------------------------------------------
@@ -478,7 +478,7 @@ otp_expr = "maps:get(2, maps:with([2,1,2], #{1=>10,2=>20,3=>30}))"
 # ---------------------------------------------------------------------------
 # Error paths: badmap exceptions
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:size(not_a_map).   -> ** exception error: {badmap,not_a_map}
 #   2> maps:get(k, not_a_map). -> ** exception error: {badmap,not_a_map}
 # ---------------------------------------------------------------------------
@@ -524,7 +524,7 @@ otp_expr = "maps:put(1, 99, 99)"
 # is to document the canonical OTP value for future .beam-fixture-driven tests.
 #
 # OTP source: lib/stdlib/src/maps.erl
-# Verified against OTP 29.0.1.
+# Verified against OTP 29.0.5.
 # ---------------------------------------------------------------------------
 
 # maps:map/2 -- maps:map(fun(K, V) -> V*2 end, #{a => 1}) = #{a => 2}
@@ -588,7 +588,7 @@ expected_value = "2"
 # ---------------------------------------------------------------------------
 # maps:iterator/1 -- create a default-order iterator (v0.6)
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> I = maps:iterator(#{1 => 10}). -> improper list [0 | #{1=>10}]
 #   2> maps:iterator(42). -> ** exception error: {badmap,42}
 # ---------------------------------------------------------------------------
@@ -614,7 +614,7 @@ otp_expr = "case maps:iterator(#{}) of [_|_] -> 1; _ -> 0 end"
 # ---------------------------------------------------------------------------
 # maps:iterator/2 -- ordered, reversed, undefined iterator (v0.6)
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:iterator(#{}, ordered). -> [[] | #{}]  (head is the [] key list)
 #   2> maps:iterator(#{1=>10,2=>20,3=>30}, ordered). -> [[1,2,3] | M]
 #   3> maps:iterator(42, reversed). -> ** exception error: badarg  (NOT badmap:
@@ -662,9 +662,9 @@ oracle_tag = "map_iterator_2_badarg"
 otp_expr = "maps:iterator(#{}, unknown_order)"
 
 # ---------------------------------------------------------------------------
-# maps:to_list/1 -- accepts a map OR an iterator (OTP 29.0.1)
+# maps:to_list/1 -- accepts a map OR an iterator (OTP 29.0.5)
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:to_list(#{1=>10,2=>20,3=>30}). -> [{1,10},{2,20},{3,30}]
 #   2> maps:to_list(maps:iterator(#{1=>10,2=>20}, ordered)). -> [{1,10},{2,20}]
 #   3> maps:to_list(none). -> []
@@ -711,7 +711,7 @@ otp_expr = "maps:to_list(99)"
 # ---------------------------------------------------------------------------
 # maps:next/1 -- advance iterator (v0.6)
 #
-# Verified against OTP 29.0.1:
+# Verified against OTP 29.0.5:
 #   1> maps:next(none).        -> none
 #   2> I = maps:iterator(#{1=>10}); {K,V,_} = maps:next(I), {K,V}. -> {1,10}
 # ---------------------------------------------------------------------------

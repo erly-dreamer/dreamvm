@@ -35,7 +35,7 @@
 //! - binary input    -> the in-memory `open_file(Binary)` path (no file I/O),
 //!   as a cross-check that the streamed bytes equal the in-memory bytes.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/stdlib/src/beam_lib.erl:338-339` -- `chunks(File, Chunks)` ->
 //!   `read_chunk_data/2`.

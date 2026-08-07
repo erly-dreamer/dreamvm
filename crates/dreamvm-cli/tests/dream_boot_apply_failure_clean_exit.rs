@@ -28,7 +28,7 @@ use std::process::Command;
 /// kernel boot (hence real OTP `.beam` modules on the code path).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -43,7 +43,7 @@ fn dream_bin() -> PathBuf {
 fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: boot_apply_failure_exits_cleanly_* requires mise OTP 29.0.1 \
+            "skip: boot_apply_failure_exits_cleanly_* requires mise OTP 29.0.5 \
              (a real kernel boot is needed to reach the no_such_module_xyz:start apply)"
         );
         return;

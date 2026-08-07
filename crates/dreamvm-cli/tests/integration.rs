@@ -746,7 +746,7 @@ fn doctor_checks_external_beam_tools_only_for_an_explicit_development_manifest()
     std::fs::write(&erl, "#!/bin/sh\nprintf '29\\n'\n").unwrap();
     std::fs::set_permissions(&erl, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mise_toml = sandbox.path().join("mise.toml");
-    std::fs::write(&mise_toml, "[tools]\nerlang = \"29.0.1\"\n").unwrap();
+    std::fs::write(&mise_toml, "[tools]\nerlang = \"29.0.5\"\n").unwrap();
 
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
     command
@@ -762,7 +762,7 @@ fn doctor_checks_external_beam_tools_only_for_an_explicit_development_manifest()
     assert!(output.status.success(), "doctor output:\n{stdout}");
     assert!(
         stdout.contains(
-            "PASS  development toolchain: pinned OTP 29.0.1, active `erl` reports OTP 29"
+            "PASS  development toolchain: pinned OTP 29.0.5, active `erl` reports OTP 29"
         ),
         "{stdout}"
     );
@@ -2773,7 +2773,7 @@ fn daemon_explicit_name_flag_beats_forward_compat_name() {
 /// the `{fd, 0, 1}` control port, registers `user`, and writes the
 /// `{started, node()}` handshake back to the origin -- so `peer:start/1` returns
 /// `{ok, Pid, Node}` and `peer:call(Pid, erlang, node, [])` answers `Node`,
-/// matching OTP 29.0.1 (`node =:= call`). The bounded `wait_boot` keeps a wedge
+/// matching OTP 29.0.5 (`node =:= call`). The bounded `wait_boot` keeps a wedge
 /// from hanging the suite.
 /// RAII reaper for a `peer:start(#{connection => standard_io})` child node.
 ///
@@ -3083,7 +3083,7 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
 /// in `dreamvm-interp` is retired; `application_controller:*` calls fall
 /// through to the real OTP gen_server.
 ///
-/// Skipped when the acceptance fixtures (mise OTP 29.0.1, Elixir 1.20.2-otp-29,
+/// Skipped when the acceptance fixtures (mise OTP 29.0.5, Elixir 1.20.2-otp-29,
 /// or the Phoenix `_build/` tree) are not present. Unix-only.
 #[cfg(unix)]
 #[test]
@@ -3093,7 +3093,7 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::time::{Duration, Instant};
 
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping phase6.0 integration: mise OTP 29.0.1 not installed");
+        eprintln!("skipping phase6.0 integration: mise OTP 29.0.5 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root_dir() else {
@@ -4824,7 +4824,7 @@ fn compat_path_resolves_erl_to_temp_dream_symlink() {
 #[test]
 fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping CB-4c PATH smoke: mise OTP 29.0.1 not installed");
+        eprintln!("skipping CB-4c PATH smoke: mise OTP 29.0.5 not installed");
         return;
     };
     let real_erl = otp_root.join("bin/erl");
@@ -4978,7 +4978,7 @@ fn find_path_named(
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping DT-CT-2 acceptance: mise OTP 29.0.1 not installed");
+        eprintln!("skipping DT-CT-2 acceptance: mise OTP 29.0.5 not installed");
         return;
     };
 
@@ -5083,7 +5083,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
 /// or a wrong callback order fails the case), and a test group via
 /// `groups/0` + `{group, _}` in `all/0`.
 ///
-/// The captured C BEAM oracle (OTP 29.0.1, `ct:run_test/1` on the same
+/// The captured C BEAM oracle (OTP 29.0.5, `ct:run_test/1` on the same
 /// `deep_SUITE.beam`) is `{5, 2, {1, 0}}` -- 5 ok, 2 failed, 1 user-skip,
 /// 0 auto-skip of 8 test cases -> `EXIT_STATUS_TEST_CASE_FAILED` (1). DREAM
 /// must match the summary tally, the exit code, and the per-case results in
@@ -5093,7 +5093,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_deep_suite_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping DT-CT-2 deep acceptance: mise OTP 29.0.1 not installed");
+        eprintln!("skipping DT-CT-2 deep acceptance: mise OTP 29.0.5 not installed");
         return;
     };
 
@@ -5201,7 +5201,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
 /// explicit {skip,_} return (counted UserSkip); a two-case group via groups/0;
 /// per-testcase timetrap override + the over-budget case (B-CT-TSSPIN guard).
 ///
-/// The captured C BEAM oracle (OTP 29.0.1, `ct:run_test/1` on the same
+/// The captured C BEAM oracle (OTP 29.0.5, `ct:run_test/1` on the same
 /// `discovery_SUITE.beam`) is `{5, 3, {1, 0}}` -- 5 ok, 3 failed, 1 user-skip,
 /// 0 auto-skip of 9 test cases -> `EXIT_STATUS_TEST_CASE_FAILED` (1). DREAM
 /// must match the summary tally, the exit code, and the per-case names in the
@@ -5211,7 +5211,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping DT-CT discovery acceptance: mise OTP 29.0.1 not installed");
+        eprintln!("skipping DT-CT discovery acceptance: mise OTP 29.0.5 not installed");
         return;
     };
 
@@ -5393,7 +5393,7 @@ fn run_ct_suite(
 /// `{ct_hooks, [ct_hooks_cth]}` in `suite/0`. The CTH records its callback
 /// sequence (init -> pre/post_init_per_suite -> per-testcase pre/post around a
 /// flat case and a grouped case -> on_tc_fail for the crashing case ->
-/// pre/post_end_per_suite -> terminate). The OTP 29.0.1 oracle is the 23-step
+/// pre/post_end_per_suite -> terminate). The OTP 29.0.5 oracle is the 23-step
 /// callback order printed to stdout (`CTH <callback> <arg>`) and the result
 /// `{2, 1, {0, 0}}` -- 2 ok, 1 failed of 3 cases -> exit 1.
 #[cfg(unix)]
@@ -5401,7 +5401,7 @@ fn run_ct_suite(
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping ct hooks acceptance: mise OTP 29.0.1 not installed");
+        eprintln!("skipping ct hooks acceptance: mise OTP 29.0.5 not installed");
         return;
     };
     let cth = dreamvm_test_fixtures::fixture_bytes("ct_hooks_cth");
@@ -5466,13 +5466,13 @@ fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
 /// `{save_config, _}`/`saved_config` Config threading. `groups_SUITE` nests an
 /// `inner` `[parallel]` group inside `outer`, and a `sv` case saves a token
 /// that a following `consume` case reads back from `saved_config`. The OTP
-/// 29.0.1 oracle is `{7, 0, {0, 0}}` -- all 7 cases pass -> exit 0.
+/// 29.0.5 oracle is `{7, 0, {0, 0}}` -- all 7 cases pass -> exit 0.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping ct groups acceptance: mise OTP 29.0.1 not installed");
+        eprintln!("skipping ct groups acceptance: mise OTP 29.0.5 not installed");
         return;
     };
     let (code, combined) = run_ct_suite(&otp_root, "groups_SUITE", &[], "ctgroups");
@@ -5493,7 +5493,7 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
 /// `ct_run` exit code. `skip_split_SUITE` runs a passing case, a group whose
 /// `init_per_group` crashes (every case in it auto-skips), and a group whose
 /// `init_per_group` returns `{skip, _}` (every case user-skips). The OTP
-/// 29.0.1 oracle is `{1, 0, {1, 1}}` -- 1 ok, 1 user-skip, 1 auto-skip; the
+/// 29.0.5 oracle is `{1, 0, {1, 1}}` -- 1 ok, 1 user-skip, 1 auto-skip; the
 /// summary line collapses both skip kinds into "2 skipped".
 ///
 /// Exit code: OTP's own `ct_run:analyze_test_result/2`
@@ -5514,7 +5514,7 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_skip_split_suite_auto_vs_user_skip_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping ct skip-split acceptance: mise OTP 29.0.1 not installed");
+        eprintln!("skipping ct skip-split acceptance: mise OTP 29.0.5 not installed");
         return;
     };
     let (code, combined) = run_ct_suite(&otp_root, "skip_split_SUITE", &[], "ctskip");
@@ -6065,7 +6065,7 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
 //
 // The tests use `-s init stop` / `-run init stop` since those don't require
 // stdlib on the path (init is a preloaded DREAM module). The `-eval` test
-// requires mise OTP 29.0.1 for erl_eval on the auto-load path.
+// requires mise OTP 29.0.5 for erl_eval on the auto-load path.
 // ---------------------------------------------------------------------------
 
 /// `-noshell -s init stop` must exit 0 within a bounded timeout (no hang).
@@ -6089,7 +6089,7 @@ fn erl_noshell_s_init_stop_exits_0() {
     // ~12s (a separately-tracked startup-perf bug), which would trip the 10s
     // dispatch deadline below. The disk path boots in ~1s.
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping erl_noshell_s_init_stop_exits_0: mise OTP 29.0.1 not installed");
+        eprintln!("skipping erl_noshell_s_init_stop_exits_0: mise OTP 29.0.5 not installed");
         return;
     };
 
@@ -6146,7 +6146,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     // tests -run dispatch, not embedded boot speed (~12s, tracked separately).
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
-            "skipping dream_erl_noshell_run_init_stop_exits_0: mise OTP 29.0.1 not installed"
+            "skipping dream_erl_noshell_run_init_stop_exits_0: mise OTP 29.0.5 not installed"
         );
         return;
     };
@@ -6196,7 +6196,7 @@ fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skip: dream_erl_eval_init_stop_badarg_reports_init_frame requires \
-             mise-pinned OTP 29.0.1"
+             mise-pinned OTP 29.0.5"
         );
         return;
     };
@@ -6258,17 +6258,17 @@ fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
 /// `dreamvm erl -- -noshell -eval 'halt().'` must exit 0.
 ///
 /// OTP-confirmed: `erl -noshell -eval 'halt().'` exits 0.
-/// Requires mise OTP 29.0.1: erl_eval must be auto-loadable from stdlib.
+/// Requires mise OTP 29.0.5: erl_eval must be auto-loadable from stdlib.
 /// The test skips when OTP is not installed.
 #[cfg(unix)]
 #[test]
 fn dream_erl_noshell_eval_halt_exits_0() {
     // Require mise OTP install for erl_eval.
     let home = std::env::var_os("HOME").expect("HOME must be set");
-    let otp_root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let otp_root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     if !otp_root.is_dir() {
         eprintln!(
-            "skip: dream_erl_noshell_eval_halt_exits_0 requires mise-pinned OTP 29.0.1 \
+            "skip: dream_erl_noshell_eval_halt_exits_0 requires mise-pinned OTP 29.0.5 \
              (run `mise install` to provision it)"
         );
         return;
@@ -6339,7 +6339,7 @@ fn dream_erl_noshell_eval_halt_exits_0() {
 #[test]
 fn dream_erl_eval_preserves_string_literals() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skip: dream_erl_eval_preserves_string_literals requires mise-pinned OTP 29.0.1");
+        eprintln!("skip: dream_erl_eval_preserves_string_literals requires mise-pinned OTP 29.0.5");
         return;
     };
     let real_erl = otp_root.join("bin/erl");
@@ -6395,7 +6395,7 @@ fn dream_erl_eval_without_trailing_period_matches_c_beam() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skip: dream_erl_eval_without_trailing_period_matches_c_beam requires \
-             mise-pinned OTP 29.0.1"
+             mise-pinned OTP 29.0.5"
         );
         return;
     };
@@ -6472,7 +6472,7 @@ fn dream_erl_eval_boot_tail_stacktrace_matches_c_beam() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skip: dream_erl_eval_boot_tail_stacktrace_matches_c_beam requires \
-             mise-pinned OTP 29.0.1"
+             mise-pinned OTP 29.0.5"
         );
         return;
     };
@@ -6543,7 +6543,7 @@ fn dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skip: dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif requires \
-             mise-pinned OTP 29.0.1"
+             mise-pinned OTP 29.0.5"
         );
         return;
     };
@@ -6617,7 +6617,7 @@ fn dream_erl_eval_bang_operator_sends_and_receives() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skip: dream_erl_eval_bang_operator_sends_and_receives requires \
-             mise-pinned OTP 29.0.1"
+             mise-pinned OTP 29.0.5"
         );
         return;
     };
@@ -6688,7 +6688,7 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skip: dream_erl_eval_spawn3_autoloads_unloaded_module requires \
-             mise-pinned OTP 29.0.1"
+             mise-pinned OTP 29.0.5"
         );
         return;
     };
@@ -6774,7 +6774,7 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
 fn dream_monitor_custom_tag_drives_down_first_element() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
-            "skip: dream_monitor_custom_tag_drives_down_first_element requires mise OTP 29.0.1"
+            "skip: dream_monitor_custom_tag_drives_down_first_element requires mise OTP 29.0.5"
         );
         return;
     };
@@ -6835,7 +6835,7 @@ fn dream_monitor_custom_tag_drives_down_first_element() {
 #[test]
 fn dream_ets_heir_data_survives_owner_gc_and_exit() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skip: dream_ets_heir_data_survives_owner_gc_and_exit requires mise OTP 29.0.1");
+        eprintln!("skip: dream_ets_heir_data_survives_owner_gc_and_exit requires mise OTP 29.0.5");
         return;
     };
     let real_erl = otp_root.join("bin/erl");
@@ -6900,7 +6900,7 @@ fn dream_ets_heir_data_survives_owner_gc_and_exit() {
 #[test]
 fn dream_ets_update_element_survives_caller_gc() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skip: dream_ets_update_element_survives_caller_gc requires mise OTP 29.0.1");
+        eprintln!("skip: dream_ets_update_element_survives_caller_gc requires mise OTP 29.0.5");
         return;
     };
     let real_erl = otp_root.join("bin/erl");
@@ -6961,7 +6961,7 @@ fn dream_ets_update_element_survives_caller_gc() {
 fn dream_elixir_e_preserves_string_literals() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
-            "skip: dream_elixir_e_preserves_string_literals requires mise OTP 29.0.1 \
+            "skip: dream_elixir_e_preserves_string_literals requires mise OTP 29.0.5 \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -7034,7 +7034,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
             "skip: dream_elixir_launcher_keeps_stdout_clean_without_dream_log requires \
-             mise OTP 29.0.1 and Elixir 1.20.2-otp-29"
+             mise OTP 29.0.5 and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -7071,7 +7071,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
 fn dream_elixir_runs_exs_file_through_parallel_checker() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
-            "skip: dream_elixir_runs_exs_file_through_parallel_checker requires mise OTP 29.0.1 \
+            "skip: dream_elixir_runs_exs_file_through_parallel_checker requires mise OTP 29.0.5 \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -7110,7 +7110,7 @@ fn dream_elixir_runs_exs_file_through_parallel_checker() {
 fn dream_elixir_file_touch_creates_file() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
-            "skip: dream_elixir_file_touch_creates_file requires mise OTP 29.0.1 \
+            "skip: dream_elixir_file_touch_creates_file requires mise OTP 29.0.5 \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -7150,7 +7150,7 @@ fn dream_elixir_file_touch_creates_file() {
 fn dream_mix_compile_fresh_project_succeeds() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
-            "skip: dream_mix_compile_fresh_project_succeeds requires mise OTP 29.0.1 \
+            "skip: dream_mix_compile_fresh_project_succeeds requires mise OTP 29.0.5 \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -7331,7 +7331,7 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
 fn dream_mix_test_exunit_suite_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
-            "skip: dream_mix_test_exunit_suite_matches_otp requires mise OTP 29.0.1 \
+            "skip: dream_mix_test_exunit_suite_matches_otp requires mise OTP 29.0.5 \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -7587,7 +7587,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
 fn dream_iex_version_exits_and_prints_banner() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
-            "skip: dream_iex_version_exits_and_prints_banner requires mise OTP 29.0.1 \
+            "skip: dream_iex_version_exits_and_prints_banner requires mise OTP 29.0.5 \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -7677,7 +7677,7 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!(
             "skipping dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0: \
-             mise OTP 29.0.1 not installed"
+             mise OTP 29.0.5 not installed"
         );
         return;
     };
@@ -7876,7 +7876,7 @@ fn pinned_rebar3() -> Result<Option<std::path::PathBuf>, String> {
 #[test]
 fn dream_rebar3_compile_and_eunit_matches_otp() {
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skip: dream_rebar3_compile_and_eunit_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_rebar3_compile_and_eunit_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let rebar3 = match pinned_rebar3() {

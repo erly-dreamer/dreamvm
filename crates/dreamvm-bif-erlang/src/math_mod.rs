@@ -212,7 +212,7 @@ pub fn bif_math_sqrt_1(x: Term) -> Result<Term, Exception> {
 // FreeBSD/Sun `s_erf.c`, which is the same algorithm family the C BEAM
 // links against.
 //
-// Differential evidence (vs OTP 29.0.1 on glibc, bit-exact `<<F/float>>`
+// Differential evidence (vs OTP 29.0.5 on glibc, bit-exact `<<F/float>>`
 // comparison): `libm::erf` matches OTP at every sampled point; `libm::erfc`
 // matches OTP across the well-conditioned region and differs by at most
 // 1 ULP only in the deep tail (e.g. `erfc(3.0)`, `erfc(5.0)`), where OTP's

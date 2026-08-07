@@ -45,7 +45,7 @@
 //!
 //! Real `.beam` fixture (`alloc_pressure_probe`), compiled from
 //! `crates/dreamvm-test-fixtures/sources/alloc_pressure_probe.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1. No mocks.
+//! `mise.toml`-pinned OTP 29.0.5. No mocks.
 
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::Harness;
@@ -92,10 +92,10 @@ fn alloc_pressure_probe_builds_full_list() {
     );
 }
 
-/// GC cadence over the 20000-cell build byte-matches OTP 29.0.1: `{0, 0, 20000}`.
+/// GC cadence over the 20000-cell build byte-matches OTP 29.0.5: `{0, 0, 20000}`.
 ///
 /// Probed live (`erlc alloc_pressure_probe && erl -eval alloc_pressure_probe:run()`
-/// on the mise-pinned OTP 29.0.1): the accumulating all-live list escalates the
+/// on the mise-pinned OTP 29.0.5): the accumulating all-live list escalates the
 /// young generation to a MAJOR collection (fullsweep), which resets the
 /// per-process `minor_gcs` counter, so OTP reports `minor_gcs_before = 0`,
 /// `minor_gcs_after = 0`. DREAM matches this exactly once the collector discards
@@ -115,7 +115,7 @@ fn alloc_pressure_gc_cadence_matches_otp() {
     assert_eq!(
         (before, after),
         (0, 0),
-        "OTP 29.0.1 reports {{0, 0, 20000}} for this build (a major GC resets \
+        "OTP 29.0.5 reports {{0, 0, 20000}} for this build (a major GC resets \
          minor_gcs); DREAM must match post old-heap-discard (was divergent: \
          before={before}, after={after})"
     );

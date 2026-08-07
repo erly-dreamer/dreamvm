@@ -3,7 +3,7 @@
 //! Both BIFs return a map with fixed keys describing the algorithm's parameters.
 //! Every hash and cipher returned by `crypto:supports/1` has
 //! a metadata entry. A generated public-MFA differential compares the complete
-//! advertised inventory and every map against pinned OTP 29.0.1.
+//! advertised inventory and every map against pinned OTP 29.0.5.
 //!
 //! ## `cipher_info/1`
 //!
@@ -97,7 +97,7 @@ impl CipherInfoEntry {
 }
 
 fn lookup_cipher_info(name: &str) -> Option<CipherInfoEntry> {
-    // Data captured from OTP 29.0.1 via escript:
+    // Data captured from OTP 29.0.5 via escript:
     // `crypto:cipher_info(Cipher)` for each atom.
     // NID values are the OpenSSL EVP_CIPHER type integers; `undefined` for
     // ciphers OTP reports as `type => undefined`.
@@ -455,7 +455,7 @@ impl HashInfoEntry {
 }
 
 fn lookup_hash_info(name: &str) -> Option<HashInfoEntry> {
-    // Data captured from OTP 29.0.1 via `crypto:hash_info(Algo)`.
+    // Data captured from OTP 29.0.5 via `crypto:hash_info(Algo)`.
     // NID `type` field: the OpenSSL EVP_MD NID.
     // For SHA-1: OTP returns `#{size => 20, type => 64, block_size => 64}`.
     // Note: sha512_224 / sha512_256 output sizes are 28 and 32 bytes.
@@ -703,7 +703,7 @@ mod tests {
             erly_symbols::Atom::from_utf8(b"chacha20_poly1305").unwrap(),
         ))
         .expect("cipher_info(chacha20_poly1305)");
-        // OTP 29.0.1: type => undefined, mode => stream_cipher, prop_aead => true
+        // OTP 29.0.5: type => undefined, mode => stream_cipher, prop_aead => true
         assert_atom(&map_lookup(&out, "type").unwrap(), "undefined", "type");
         assert_atom(&map_lookup(&out, "mode").unwrap(), "stream_cipher", "mode");
         assert_atom(&map_lookup(&out, "prop_aead").unwrap(), "true", "prop_aead");

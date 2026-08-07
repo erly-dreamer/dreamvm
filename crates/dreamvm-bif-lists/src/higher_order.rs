@@ -63,7 +63,7 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 /// The higher-order `lists:*` functions are pure-Erlang wrappers whose head
 /// clauses pattern-match the list spine (`[H|T]` / `[]`). A non-list (or
 /// improper list) argument matches no clause, so OTP raises
-/// `error:function_clause`, not `badarg`. Verified against live OTP 29.0.1:
+/// `error:function_clause`, not `badarg`. Verified against live OTP 29.0.5:
 /// `lists:sort(fun(A,B)->A=<B end, foo) -> error:function_clause`;
 /// `lists:zipwith(fun(X,Y)->{X,Y} end, foo, [1]) -> error:function_clause`.
 fn list_arg_to_vec(term: &Term) -> Result<Vec<Term>, Exception> {
@@ -719,7 +719,7 @@ pub(crate) fn lists_filtermap_2_inner<P: BifProcess + ?Sized>(
         // `case F(Hd) of true -> ...; {true,Val} -> ...; false -> ... end`,
         // so any other value raises `error:{case_clause, Value}`.
         // OTP source: `lib/stdlib/src/lists.erl:2604-2613`. Verified against
-        // live OTP 29.0.1: `lists:filtermap(fun(_) -> ok end, [1]) ->
+        // live OTP 29.0.5: `lists:filtermap(fun(_) -> ok end, [1]) ->
         // error:{case_clause, ok}`; `{ok,1}` -> `error:{case_clause,{ok,1}}`.
         let keep = match result.view() {
             ReprView::Atom(a) if a.atom().as_str() == "false" => None,
@@ -778,7 +778,7 @@ fn finish_zipwith(
 ///
 /// The length check therefore runs *after* the common prefix has been walked,
 /// not before: OTP calls `F` on every matched pair before discovering the
-/// mismatch. Probed on the pinned OTP 29.0.1:
+/// mismatch. Probed on the pinned OTP 29.0.5:
 /// `lists:zipwith(notafun, [1], [2])` is `{badfun, notafun}`,
 /// `lists:zipwith(fun(X) -> X end, [1], [2])` is `{badarity, ...}`,
 /// `lists:zipwith(notafun, [], [])` is `function_clause`, and
@@ -1644,7 +1644,7 @@ mod tests {
 
     /// OTP's first `zipwith/4` clause matches on the LISTS and then calls `F`,
     /// so a bad fun surfaces from the application, not from a head guard.
-    /// Probed on the pinned OTP 29.0.1:
+    /// Probed on the pinned OTP 29.0.5:
     ///   `lists:zipwith(notafun, [1], [2])` -> `error:{badfun, notafun}`
     ///   `lists:zipwith(fun(X) -> X end, [1], [2])` -> `error:{badarity, _}`
     ///   `lists:zipwith(notafun, [], [])` -> `error:function_clause`
@@ -1754,7 +1754,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // OTP error-class fidelity (verified against live OTP 29.0.1)
+    // OTP error-class fidelity (verified against live OTP 29.0.5)
     // -------------------------------------------------------------------
 
     use dreamvm_error::Class;

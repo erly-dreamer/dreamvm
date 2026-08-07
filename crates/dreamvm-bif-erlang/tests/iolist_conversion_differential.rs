@@ -1,5 +1,5 @@
 //! Differential battery for the iolist + type-conversion BIF surface, pinned
-//! against OTP 29.0.1 (the `mise.toml` reference).
+//! against OTP 29.0.5 (the `mise.toml` reference).
 //!
 //! Every expected value here was captured from the live pinned emulator via
 //! `mise exec erlang -- escript` (see the lane sweep notes). The battery is
@@ -610,12 +610,12 @@ fn atom_to_list_unicode_codepoints() {
 }
 
 // ===========================================================================
-// phash2/1,2 -- EXACT stable-hash values pinned against OTP 29.0.1.
+// phash2/1,2 -- EXACT stable-hash values pinned against OTP 29.0.5.
 //
 // These are the load-bearing assertions: phash2 is a documented stable hash;
 // ETS partitioning, `maps`, and any user code keyed on phash2 depend on the
 // exact value matching C BEAM bit-for-bit. Every expected value was captured
-// from `mise exec erlang -- escript` on OTP 29.0.1.
+// from `mise exec erlang -- escript` on OTP 29.0.5.
 // ===========================================================================
 
 #[test]

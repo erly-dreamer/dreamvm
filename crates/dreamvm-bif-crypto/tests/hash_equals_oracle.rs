@@ -1,11 +1,11 @@
-//! `crypto:hash_equals/2` differential oracle vs OTP 29.0.1.
+//! `crypto:hash_equals/2` differential oracle vs OTP 29.0.5.
 //!
 //! `crypto:hash_equals/2` (OTP 25+) is the constant-time binary comparison
 //! used by `Plug.Crypto.MessageVerifier` / `Phoenix.Token` to check a
 //! recomputed HMAC against a user-supplied token without leaking, via timing,
 //! where the two first differ.
 //!
-//! These goldens were captured from OTP 29.0.1 (`mise.toml`-pinned):
+//! These goldens were captured from OTP 29.0.5 (`mise.toml`-pinned):
 //!
 //! ```erlang
 //! crypto:hash_equals(<<1,2,3>>, <<1,2,3>>).   %% => true

@@ -9229,10 +9229,9 @@ fn fused_tail_cycle_admitted(module: &DreamModule, members: &[SccMember]) -> boo
         let mut saw_member_tail = false;
         for instr in &module.instructions[s..e] {
             match instr {
-                Instruction::Label { n }
-                    if !seen_labels.insert(*n) => {
-                        return false;
-                    }
+                Instruction::Label { n } if !seen_labels.insert(*n) => {
+                    return false;
+                }
                 Instruction::Call { .. } => return false,
                 Instruction::CallOnly { label, arity } => {
                     if label_arities.get(&label.0).copied() != Some(*arity) {

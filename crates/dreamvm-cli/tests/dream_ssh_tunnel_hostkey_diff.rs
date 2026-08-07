@@ -1,5 +1,5 @@
 //! `dreamvm escript` SSH TCP/IP-forwarding + host-key differential: DREAM vs
-//! C BEAM (OTP 29.0.1).
+//! C BEAM (OTP 29.0.5).
 //!
 //! The standing gate for the SSH *forwarding* (tunneling) channels and the
 //! client-side *host-key verification* path -- the surfaces the SFTP / exec /
@@ -69,7 +69,7 @@
 //! ships no `inet_gethost_native` port; OTP honours it identically). Every line
 //! is a normalized `tag=Result`, deterministic regardless of which VM ran it.
 //!
-//! OTP source authority (OTP 29.0.1 / ssh-6.0): `lib/ssh/src/ssh.erl`
+//! OTP source authority (OTP 29.0.5 / ssh-6.0): `lib/ssh/src/ssh.erl`
 //! (`tcpip_tunnel_to_server/6`, `tcpip_tunnel_from_server/6`, `connect/4`,
 //! `daemon/2`, `connection_info/2`), `lib/ssh/src/ssh_connection.erl` (the
 //! `direct-tcpip` / `forwarded-tcpip` channel-open + `tcpip-forward` global
@@ -88,7 +88,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -281,13 +281,13 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, 
 /// The differential gate: the full SSH forwarding + host-key surface must
 /// produce identical results under DREAM and under C BEAM.
 ///
-/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.1 is not
+/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.5 is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_ssh_tunnel_and_hostkey_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_ssh_tunnel_and_hostkey_match_otp requires mise OTP 29.0.1 \
+            "skip: dream_ssh_tunnel_and_hostkey_match_otp requires mise OTP 29.0.5 \
              (run `mise install`)"
         );
         return;

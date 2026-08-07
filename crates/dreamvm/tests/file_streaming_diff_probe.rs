@@ -1,5 +1,5 @@
 //! Differential probe: the `file:*` streaming surface through the
-//! `file_io_server` Pid-based IoDevice, pinned to OTP 29.0.1.
+//! `file_io_server` Pid-based IoDevice, pinned to OTP 29.0.5.
 //!
 //! The `prim_file:*` NIF surface is swept clean elsewhere; this probe targets
 //! the higher-level `file:*` module API as it actually runs in a booted node:
@@ -11,7 +11,7 @@
 //! serving exercises, so the whence semantics and the `{ok, _}` / `eof` reply
 //! shapes must match C BEAM byte-for-byte.
 //!
-//! The expected values are pinned from a direct OTP 29.0.1 escript probe over
+//! The expected values are pinned from a direct OTP 29.0.5 escript probe over
 //! the same byte sequence (see the comment block above the assertions). The
 //! probe returns one big proplist so a divergence names the exact operation.
 //!
@@ -284,7 +284,7 @@ fn file_streaming_surface_matches_otp_inner() {
     // The probe opens the file fresh (writing the seed bytes itself so the run
     // is hermetic), exercises every positioned op, then re-opens for read_line.
     // It returns a single `[{Key, Value}]` proplist. Each value is asserted
-    // against the OTP 29.0.1 escript oracle below.
+    // against the OTP 29.0.5 escript oracle below.
     let probe_src = format!(
         "-module(file_streaming_diff_probe).\n\
          -export([run/0]).\n\
@@ -379,7 +379,7 @@ fn file_streaming_surface_matches_otp_inner() {
     let result = drive_to_exit(&mut sched, &entry).expect("probe must complete");
     let pairs = decode_proplist(&result).expect("probe result must be a proplist");
 
-    // OTP 29.0.1 oracle (escript over the same byte sequence). Each entry is
+    // OTP 29.0.5 oracle (escript over the same byte sequence). Each entry is
     // `(key, expected_rendered_value)`. A mismatch names the exact operation.
     let expected: &[(&str, &str)] = &[
         ("pos_bof", "{ok, 0}"),
@@ -417,7 +417,7 @@ fn file_streaming_surface_matches_otp_inner() {
             .unwrap_or_else(|| panic!("probe result missing key {key:?}; got {pairs:?}"));
         assert_eq!(
             &got.1, want,
-            "file:* op {key:?} diverges from OTP 29.0.1: got {}, want {want}",
+            "file:* op {key:?} diverges from OTP 29.0.5: got {}, want {want}",
             got.1
         );
     }

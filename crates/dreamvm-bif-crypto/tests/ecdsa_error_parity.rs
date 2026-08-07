@@ -1,9 +1,9 @@
-//! ECDSA error-class parity for `crypto:sign/4` + `crypto:verify/5` vs OTP 29.0.1.
+//! ECDSA error-class parity for `crypto:sign/4` + `crypto:verify/5` vs OTP 29.0.5.
 //!
 //! These pin the narrow error-parity cases where DREAM previously diverged from
 //! C BEAM's class/value (all were LOUD errors, never silent-wrong, but the class
 //! was wrong). Each expectation below was probed live against the `mise.toml`-
-//! pinned OTP 29.0.1; the probe results are cited inline.
+//! pinned OTP 29.0.5; the probe results are cited inline.
 //!
 //! The cases:
 //!
@@ -139,7 +139,7 @@ fn assert_bool(r: Result<NativeOutcome, Exception>, expected: bool, context: &st
 
 #[test]
 fn ecdsa_verify_bogus_curve_is_badarg() {
-    // OTP 29.0.1: crypto:verify(ecdsa, sha256, Data, Sig, [Pub, bogus_curve])
+    // OTP 29.0.5: crypto:verify(ecdsa, sha256, Data, Sig, [Pub, bogus_curve])
     //   -> error:{badarg, {"pkey.c",703}, "Couldn't get ECDSA public key"}
     let tbl = BifTable::new();
     let (pub_point, priv_scalar) = gen_p256(&tbl);
@@ -166,7 +166,7 @@ fn ecdsa_verify_bogus_curve_is_badarg() {
 
 #[test]
 fn ecdsa_sign_bogus_curve_is_badarg() {
-    // OTP 29.0.1: crypto:sign(ecdsa, sha256, Data, [Priv, bogus_curve])
+    // OTP 29.0.5: crypto:sign(ecdsa, sha256, Data, [Priv, bogus_curve])
     //   -> error:{badarg, {"pkey.c",511}, "Couldn't get ECDSA private key"}
     let tbl = BifTable::new();
     let (_pub, priv_scalar) = gen_p256(&tbl);
@@ -186,7 +186,7 @@ fn ecdsa_sign_bogus_curve_is_badarg() {
 
 #[test]
 fn ecdsa_verify_md5_good_curve_returns_false() {
-    // OTP 29.0.1: crypto:verify(ecdsa, md5, Data, SigOverSha256, [Pub, secp256r1])
+    // OTP 29.0.5: crypto:verify(ecdsa, md5, Data, SigOverSha256, [Pub, secp256r1])
     //   -> false  (md5 is hashed; the sha256-derived signature does not match).
     let tbl = BifTable::new();
     let (pub_point, priv_scalar) = gen_p256(&tbl);
@@ -213,7 +213,7 @@ fn ecdsa_verify_md5_good_curve_returns_false() {
 
 #[test]
 fn ecdsa_md5_sign_verify_round_trips_true() {
-    // OTP 29.0.1: a md5 sign + md5 verify of the same message round-trips true.
+    // OTP 29.0.5: a md5 sign + md5 verify of the same message round-trips true.
     let tbl = BifTable::new();
     let (pub_point, priv_scalar) = gen_p256(&tbl);
 
@@ -243,7 +243,7 @@ fn ecdsa_md5_sign_verify_round_trips_true() {
 
 #[test]
 fn ecdsa_unknown_digest_is_badarg_bad_digest_type() {
-    // OTP 29.0.1: crypto:verify(ecdsa, notadigest, ...) -> error:badarg
+    // OTP 29.0.5: crypto:verify(ecdsa, notadigest, ...) -> error:badarg
     //   ("Bad digest type", pkey.c:278), even with a good curve.
     let tbl = BifTable::new();
     let (pub_point, priv_scalar) = gen_p256(&tbl);
@@ -270,7 +270,7 @@ fn ecdsa_unknown_digest_is_badarg_bad_digest_type() {
 
 #[test]
 fn ecdsa_unknown_digest_dominates_bogus_curve() {
-    // OTP 29.0.1: notadigest + bogus_curve -> "Bad digest type" badarg: the
+    // OTP 29.0.5: notadigest + bogus_curve -> "Bad digest type" badarg: the
     // digest-type check precedes the key check (probe (e)).
     let tbl = BifTable::new();
     let (pub_point, _priv) = gen_p256(&tbl);
@@ -289,7 +289,7 @@ fn ecdsa_unknown_digest_dominates_bogus_curve() {
 
 #[test]
 fn ecdsa_md5_plus_bogus_curve_is_badarg() {
-    // OTP 29.0.1: md5 (a BUILT digest) + bogus_curve -> the digest passes, the
+    // OTP 29.0.5: md5 (a BUILT digest) + bogus_curve -> the digest passes, the
     // key fails -> error:badarg ("Couldn't get ECDSA public key"). The key
     // (curve) resolution dominates once the digest is valid.
     let tbl = BifTable::new();

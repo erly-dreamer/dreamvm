@@ -1,5 +1,5 @@
 //! Differential battery (ADR 0008) for the live `logger` *handler runtime* vs
-//! OTP 29.0.1 -- the layer beneath the formatter/filter/level surface that
+//! OTP 29.0.5 -- the layer beneath the formatter/filter/level surface that
 //! `dream_logger_surface_diff` already pins.
 //!
 //! ## What this pins and why
@@ -63,7 +63,7 @@
 //! `collapse_escript_modules` scrubs it to `MOD` on both sides; it is not a
 //! BEAM-compat observable.
 //!
-//! Skips cleanly when the mise-pinned OTP 29.0.1 is absent.
+//! Skips cleanly when the mise-pinned OTP 29.0.5 is absent.
 
 mod support;
 
@@ -74,7 +74,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -348,7 +348,7 @@ fn run(cmd: &mut Command, who: &str) -> Vec<String> {
 #[test]
 fn dream_logger_handler_runtime_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_logger_handler_runtime_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_logger_handler_runtime_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe();
@@ -430,7 +430,7 @@ fn dream_logger_handler_runtime_matches_otp() {
     // bytes, or the disk_log file set fails here with both sides dumped.
     assert_eq!(
         dream, otp,
-        "logger handler runtime diverges from OTP 29.0.1.\n\
+        "logger handler runtime diverges from OTP 29.0.5.\n\
          --- DREAM ---\n{dream:#?}\n--- OTP ---\n{otp:#?}"
     );
 }

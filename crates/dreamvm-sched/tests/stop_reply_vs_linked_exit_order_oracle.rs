@@ -2,7 +2,7 @@
 //! reply-then-exit worker's message-reply wakeup vs its linked supervisor's
 //! EXIT-signal wakeup.
 //!
-//! See `fixtures_src/sched_stop_order.erl`. OTP 29.0.1 returns `true`
+//! See `fixtures_src/sched_stop_order.erl`. OTP 29.0.5 returns `true`
 //! (the linked "supervisor" processes the worker's EXIT before answering the
 //! caller's synchronous query). DREAM must match.
 
@@ -34,7 +34,7 @@ const SRC: &str = include_str!("fixtures_src/sched_stop_order.erl");
 #[test]
 fn stop_reply_vs_linked_exit_order_matches_otp() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let mut dir = std::env::temp_dir();
@@ -95,7 +95,7 @@ fn stop_reply_vs_linked_exit_order_matches_otp() {
     };
     assert_eq!(
         got, "true",
-        "OTP 29.0.1 returns `true` (supervisor processed worker EXIT before \
+        "OTP 29.0.5 returns `true` (supervisor processed worker EXIT before \
          answering caller query); DREAM returned `{got}`"
     );
     let _ = std::fs::remove_dir_all(&dir);

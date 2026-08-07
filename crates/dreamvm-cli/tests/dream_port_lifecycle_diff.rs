@@ -1,5 +1,5 @@
 //! Differential sweep of `erlang` PORT lifecycle BIFs on DREAM vs the pinned
-//! OTP 29.0.1, driving a real external program (`/bin/cat`, `/bin/sh`) over a
+//! OTP 29.0.5, driving a real external program (`/bin/cat`, `/bin/sh`) over a
 //! port and asserting DREAM produces byte-identical escript stdout to OTP's own
 //! `escript`.
 //!
@@ -61,7 +61,7 @@ mod support;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -156,7 +156,7 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: &str) {
 #[test]
 fn port_close_bif_is_silent_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: port_close_bif_is_silent_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: port_close_bif_is_silent_like_otp requires mise OTP 29.0.5");
         return;
     };
     assert_escript_matches(
@@ -182,7 +182,7 @@ fn port_close_bif_is_silent_like_otp() {
 #[test]
 fn port_info_registered_name_is_bare_nil_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: port_info_registered_name_is_bare_nil_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: port_info_registered_name_is_bare_nil_like_otp requires mise OTP 29.0.5");
         return;
     };
     assert_escript_matches(
@@ -204,7 +204,7 @@ fn port_info_registered_name_is_bare_nil_like_otp() {
 fn port_command_options_and_registered_names_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: port_command_options_and_registered_names_match_otp requires mise OTP 29.0.1"
+            "skip: port_command_options_and_registered_names_match_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -248,7 +248,7 @@ fn port_command_options_and_registered_names_match_otp() {
 #[test]
 fn unsupported_driver_control_and_call_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: unsupported_driver_control_and_call_match_otp requires mise OTP 29.0.1");
+        eprintln!("skip: unsupported_driver_control_and_call_match_otp requires mise OTP 29.0.5");
         return;
     };
     assert_escript_matches(
@@ -289,7 +289,7 @@ fn unsupported_driver_control_and_call_match_otp() {
 #[test]
 fn port_death_propagates_link_exit_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: port_death_propagates_link_exit_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: port_death_propagates_link_exit_like_otp requires mise OTP 29.0.5");
         return;
     };
     assert_escript_matches(
@@ -324,7 +324,7 @@ fn port_death_propagates_link_exit_like_otp() {
 fn owner_exit_releases_registered_port_name_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: owner_exit_releases_registered_port_name_like_otp requires mise OTP 29.0.1"
+            "skip: owner_exit_releases_registered_port_name_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -372,7 +372,7 @@ fn owner_exit_releases_registered_port_name_like_otp() {
 fn pipe_eof_waits_for_child_only_when_exit_status_is_requested() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: pipe_eof_waits_for_child_only_when_exit_status_is_requested requires mise OTP 29.0.1"
+            "skip: pipe_eof_waits_for_child_only_when_exit_status_is_requested requires mise OTP 29.0.5"
         );
         return;
     };
@@ -420,7 +420,7 @@ fn pipe_eof_waits_for_child_only_when_exit_status_is_requested() {
 fn exit_status_precedes_bounded_trailing_line_units() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: exit_status_precedes_bounded_trailing_line_units requires mise OTP 29.0.1"
+            "skip: exit_status_precedes_bounded_trailing_line_units requires mise OTP 29.0.5"
         );
         return;
     };

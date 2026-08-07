@@ -20,12 +20,12 @@ const PINNED_OTP_MAJOR: &str = "29";
 
 /// The full `mise.toml`-pinned OTP version, for the `system_version`
 /// banner string.
-pub(crate) const PINNED_OTP_VERSION: &str = "29.0.1";
+pub(crate) const PINNED_OTP_VERSION: &str = "29.0.5";
 
-/// The ERTS version shipped by the pinned OTP (OTP 29.0.1 -> erts-17.0.1;
+/// The ERTS version shipped by the pinned OTP (OTP 29.0.5 -> erts-17.0.5;
 /// authority: the mise install's `releases/*/start_erl.data`, the same
 /// mapping `xtask/src/install.rs::erts_vsn_for_otp` reads when it creates
-/// the `erts-17.0.1/` install symlinks).
+/// the `erts-17.0.5/` install symlinks).
 ///
 /// `system_info(version)` MUST report this, not a DREAM version: real
 /// programs build paths and tokens from it -- `peer:start/1` resolves
@@ -38,7 +38,7 @@ pub(crate) const PINNED_OTP_VERSION: &str = "29.0.1";
 /// rebar3, benign for 17.x). DREAM identity lives in `system_version`
 /// and the CLI banners instead -- the same posture as the `"machine"`
 /// arm returning `"BEAM"`.
-pub(crate) const PINNED_ERTS_VERSION: &str = "17.0.1";
+pub(crate) const PINNED_ERTS_VERSION: &str = "17.0.5";
 
 /// The driver ABI version, reported by `system_info(driver_version)` as a
 /// charlist `"MAJOR.MINOR"`. Tracks ERTS, not OTP: OTP 29 pins
@@ -64,7 +64,7 @@ fn charlist_from_str(s: &str) -> Term {
 /// Read the soft `RLIMIT_NOFILE` from `/proc/self/limits` (Linux).
 ///
 /// Returns `None` on non-Linux hosts or when the file is unreadable /
-/// unparseable. The caller falls back to 524288 (the OTP 29.0.1 default).
+/// unparseable. The caller falls back to 524288 (the OTP 29.0.5 default).
 ///
 /// We parse `/proc/self/limits` rather than calling `libc::getrlimit` so
 /// that `dreamvm-interp` stays in safe Rust (`unsafe_code = "forbid"`).
@@ -438,7 +438,7 @@ fn build_info_binary(ctx: &ProcessBifCtx<'_>) -> Vec<u8> {
 /// the disabled sentinel `false`, both numerator and denominator collapse to
 /// `lists:sum([]) = 0`, causing a `badarith` (0/0) crash in `memory(usage)`.
 ///
-/// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.1);
+/// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.5);
 /// `erl_bif_info.c`.
 pub(crate) const ALLOC_UTIL_NAMES: [&str; 10] = [
     "temp_alloc",
@@ -484,7 +484,7 @@ pub(crate) const FALSE_ALLOCATOR_NAMES: [&str; 2] = ["sys_alloc", "mseg_alloc"];
 ///
 /// Returns `Some(list)` for any name in [`ALLOC_UTIL_NAMES`], `None` otherwise.
 ///
-/// OTP shape (OTP 29.0.1 probe):
+/// OTP shape (OTP 29.0.5 probe):
 ///   `erlang:system_info({allocator, eheap_alloc})` ->
 ///     `[{instance,0,[{versions,...},{options,...},{mbcs,[...]},{sbcs,[...]},{calls,[...]}]},
 ///      {instance,1,[...]},...]`
@@ -560,7 +560,7 @@ pub(crate) fn allocator_tuple_info(name: &str) -> Option<Term> {
 /// `multi_time_warp`).
 ///
 /// Returns `(time_warp_mode, time_offset, tolerant_timeofday)` atom names. The
-/// per-mode states are verified live vs the mise-pinned OTP 29.0.1:
+/// per-mode states are verified live vs the mise-pinned OTP 29.0.5:
 ///
 /// | mode             | time_offset | tolerant_timeofday |
 /// |------------------|-------------|--------------------|
@@ -617,7 +617,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   `print_process_info` (from `erl_crash_dump.c`) for every process
         //   into a growing binary buffer, then returns the binary.
         //
-        // OTP 29.0.1 probe (on a minimal -noshell node):
+        // OTP 29.0.5 probe (on a minimal -noshell node):
         //   erlang:system_info(procs) starts with `<<"=proc:<0.0.0>\n...">>`.
         //   The binary is UTF-8 text; tools parse it by scanning for `=proc:`
         //   section headers and then reading named fields line-by-line.
@@ -642,7 +642,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP default: `ERTS_DEFAULT_MAX_PROCESSES = 1 << 20 = 1048576`
         //   (`erts/emulator/beam/erl_process.h`).
         //
-        // OTP probe (29.0.1): `erlang:system_info(process_limit)` -> `1048576`.
+        // OTP probe (29.0.5): `erlang:system_info(process_limit)` -> `1048576`.
         //
         // `ProcessTable::DEFAULT_MAX_PROCESSES` is already 1048576 and the table
         // enforces it at spawn time. Reading the live value here means `+P` wiring
@@ -764,7 +764,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   `am_outstanding_system_requests_limit` ->
         //   `erts_get_outstanding_system_requests_limit()`.
         // OTP default: `ERTS_DEFAULT_OUTSTANDING_SYSTEM_REQUESTS_LIMIT = 64`
-        //   (`erl_init.c`). OTP 29.0.1 probe: 64.
+        //   (`erl_init.c`). OTP 29.0.5 probe: 64.
         // DREAM has no separate system-request queue, but reports the OTP
         // default so tools that read the limit (and the
         // `system_information` report) see an OTP-shaped integer rather than
@@ -772,7 +772,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         "outstanding_system_requests_limit" => Some(Term::from(64_i64)),
 
         // `thread_pool_size` -- async thread pool worker count (+A flag).
-        // OTP 29.0.1 probe: erlang:system_info(thread_pool_size) -> 1
+        // OTP 29.0.5 probe: erlang:system_info(thread_pool_size) -> 1
         // OTP source: erl_bif_info.c:3032; default +A = 1 on OTP 29.
         // DREAM uses tokio (not the ERTS thread pool), but reports the
         // OTP default of 1 for tool compatibility.
@@ -827,7 +827,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `erl_bif_info.c::system_info_1` `am_heap_type` -> `am_private`.
         // DREAM's processes have private heaps, so `private` matches. It is a
         // valid documented key, so it must return a value rather than fall
-        // through to badarg. OTP 29.0.1 probe: heap_type -> private.
+        // through to badarg. OTP 29.0.5 probe: heap_type -> private.
         "heap_type" => Some(atom("private")),
 
         // `dynamic_trace` -- the compiled-in dynamic-trace backend:
@@ -835,7 +835,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `erl_bif_info.c::system_info_1` `am_dynamic_trace`. DREAM has no
         // dynamic-trace backend, so `none` is the faithful answer -- and it is
         // a valid documented key, so it must return a value rather than fall
-        // through to badarg. OTP 29.0.1 probe: dynamic_trace -> none.
+        // through to badarg. OTP 29.0.5 probe: dynamic_trace -> none.
         "dynamic_trace" => Some(atom("none")),
 
         // `dynamic_trace_probes` -- whether dynamic-trace PROBES are enabled in
@@ -843,7 +843,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `dyntrace` docs steer capability checks here. DREAM has no
         // dynamic-trace backend, so probes are `false` -- the faithful answer,
         // and a valid documented key, so it must return a value rather than fall
-        // through to badarg. OTP 29.0.1 probe: dynamic_trace_probes -> false.
+        // through to badarg. OTP 29.0.5 probe: dynamic_trace_probes -> false.
         // OTP source: `erl_bif_info.c::system_info_1` `am_dynamic_trace_probes`.
         "dynamic_trace_probes" => Some(atom("false")),
 
@@ -872,10 +872,10 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `ets_limit` -- maximum ETS tables per node.
         //
-        // OTP probe (29.0.1): `erlang:system_info(ets_limit)` -> 8192.
+        // OTP probe (29.0.5): `erlang:system_info(ets_limit)` -> 8192.
         //
         // The earlier hardcoded value of 2053 referenced OTP 26/27's `db_tables_max`
-        // default (`erl_db.c::init_db()`). OTP 29.0.1 ships with 8192 as the default,
+        // default (`erl_db.c::init_db()`). OTP 29.0.5 ships with 8192 as the default,
         // matching the probe. Updated to 8192 in the key-shape sweep (2026-06).
         //
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
@@ -901,7 +901,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // raises to `sys_max_files()` (`RLIMIT_NOFILE`, i.e. `ulimit -n`) in
         // `io.c::erts_init_io` when no `+Q` flag is given.
         //
-        // OTP probe (29.0.1, Linux `ulimit -n` = 524288):
+        // OTP probe (29.0.5, Linux `ulimit -n` = 524288):
         //   `erlang:system_info(port_limit)` -> `524288`.
         "port_limit" => {
             let limit = ctx
@@ -1048,7 +1048,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   tup = {max_heap_size, N};      res = [tup | res];
         // so the observable order is
         //   `[{max_heap_size,N},{min_bin_vheap_size,N},{min_heap_size,N},{fullsweep_after,N}]`.
-        // Verified against OTP 29.0.1; the earlier reversed (fullsweep-first)
+        // Verified against OTP 29.0.5; the earlier reversed (fullsweep-first)
         // order was a BEAM-compat divergence -- same CONS-order trap already
         // fixed for the per-process `process_info(Pid, garbage_collection)`.
         //
@@ -1076,7 +1076,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `max_heap_size` -- VM-wide default max-heap-size as a 4-key map.
         //
-        // OTP probe (29.0.1):
+        // OTP probe (29.0.5):
         //   `erlang:system_info(max_heap_size)` ->
         //   `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`
         //
@@ -1115,12 +1115,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   `ERTS_MONOTONIC_TIME_END_EXTERNAL` when start < 0:
         //   = start + ERTS_MONOTONIC_END = start + (i64::MAX / UNIT) * UNIT
         //   = -576460752000000000 + 9223372036000000000 = 8646911284000000000
-        // Verified against OTP 29.0.1: `erlang:system_info(start_time)`
+        // Verified against OTP 29.0.5: `erlang:system_info(start_time)`
         // returns `-576460752000000000` and `end_time` returns `8646911283000000000`.
         // The 1ns discrepancy in end_time comes from ERTS_MONOTONIC_END being
         // `MAX_SMALL` (not i64::MAX) aligned: use the OTP-verified constants.
         "start_time" => {
-            // OTP 29.0.1 verified value on 64-bit/ns. Constant: the external
+            // OTP 29.0.5 verified value on 64-bit/ns. Constant: the external
             // monotonic epoch start in native nanoseconds.
             // erl_time.h: ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units.
             //
@@ -1135,7 +1135,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(START_NS))
         }
         "end_time" => {
-            // OTP 29.0.1 verified value on 64-bit/ns. The external monotonic
+            // OTP 29.0.5 verified value on 64-bit/ns. The external monotonic
             // epoch end: the maximum representable monotonic time in ns.
             // erl_time.h: ERTS_MONOTONIC_TIME_END_EXTERNAL on ARCH_64/ns units.
             // (Same ns-unit assumption as start_time above; see the TODO there.)
@@ -1150,7 +1150,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `erl_init.c::set_default_time_adj` sets
         // `*time_warp_mode_p = ERTS_MULTI_TIME_WARP_MODE` on every platform
         // where `erts_check_time_adj_support` passes (Linux/macOS do). Verified
-        // live vs the mise-pinned OTP 29.0.1: a plain `erl` reports
+        // live vs the mise-pinned OTP 29.0.5: a plain `erl` reports
         // `multi_time_warp`; `erl +C <mode>` reports the selected mode.
         //
         // DREAM reads the boot-selected mode from the VM-global cell
@@ -1188,7 +1188,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_time_offset`
         //   -> returns `preliminary` | `final` | `volatile` based on
         //   `erts_time_offset_state()`, which is keyed off the time-warp mode.
-        // Derived from the boot-selected mode (verified live vs OTP 29.0.1):
+        // Derived from the boot-selected mode (verified live vs OTP 29.0.5):
         // no_time_warp -> `final`, single_time_warp -> `preliminary`,
         // multi_time_warp (the default) -> `volatile`. Note: an ATOM, not an
         // integer. See `time_warp_coupled_states`.
@@ -1206,7 +1206,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // time_correction on, DREAM's Linux/macOS target), so that is the only
         // mode reporting `enabled`; `single_time_warp` (preliminary) and
         // `multi_time_warp` (volatile) report `disabled`. Verified live vs OTP
-        // 29.0.1. Was previously unhandled (raised `badarg`); OTP always answers
+        // 29.0.5. Was previously unhandled (raised `badarg`); OTP always answers
         // this key. See `time_warp_coupled_states`.
         "tolerant_timeofday" => Some(atom(time_warp_coupled_states().2)),
 
@@ -1363,7 +1363,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `multi_scheduling` -- state of the multi-scheduler flag.
         // OTP: `enabled` | `disabled` | `blocked` | `blocked_normal`.
         // OTP source: `erl_bif_info.c::system_info_1` `am_multi_scheduling`.
-        // OTP 29.0.1 probe: erlang:system_info(multi_scheduling) -> enabled
+        // OTP 29.0.5 probe: erlang:system_info(multi_scheduling) -> enabled
         // OTP returns `enabled` when multi-scheduling is on and no blocker is active.
         // DREAM is single-scheduler but the observable state is `enabled` -- there
         // is nothing blocking multi-scheduling. `disabled` would mean it was never
@@ -1376,7 +1376,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `erl_bif_info.c::system_info_1` `am_kernel_poll`. DREAM's I/O reactor
         // is tokio, which is epoll-backed on Linux, so `true` matches OTP and is
         // an honest description of DREAM's actual poll mechanism.
-        // OTP 29.0.1 probe: erlang:system_info(kernel_poll) -> true.
+        // OTP 29.0.5 probe: erlang:system_info(kernel_poll) -> true.
         "kernel_poll" => Some(atom("true")),
 
         // `threads` -- whether the emulator uses async I/O threads.
@@ -1402,7 +1402,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `alloc_util_allocators` -- list of ERTS allocator-name atoms.
         //
-        // OTP 29.0.1 probe: erlang:system_info(alloc_util_allocators) ->
+        // OTP 29.0.5 probe: erlang:system_info(alloc_util_allocators) ->
         //   [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,
         //    literal_alloc,binary_alloc,driver_alloc]
         // OTP source: `erl_bif_info.c::system_info_1` `am_alloc_util_allocators`.
@@ -1434,7 +1434,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
         // `cpu_topology` -- the detected physical CPU hierarchy, in OTP's
-        // nested external shape (live probe, OTP 29.0.1, this host):
+        // nested external shape (live probe, OTP 29.0.5, this host):
         //   `[{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},
         //                 {core,[{thread,{logical,1}},{thread,{logical,17}}]},
         //                 ...]}]`
@@ -1506,10 +1506,10 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // to misbehave: they expect at least one proplist and use list-head /
         // proplist:get_value patterns that blow up or silently miss data on an
         // empty list. The OTP-safe stub is a single proplist that carries ALL
-        // 13 keys in the OTP 29.0.1 shape with zeroed / plausible values so
+        // 13 keys in the OTP 29.0.5 shape with zeroed / plausible values so
         // those consumers parse it cleanly.
         //
-        // OTP 29.0.1 key set (verified by probe):
+        // OTP 29.0.5 key set (verified by probe):
         //   erlang:system_info(check_io) =>
         //     [[{name, erts_poll}, {primary, epoll}, {kernel_poll, epoll},
         //       {memory_size, N}, {total_poll_set_size, N}, {lazy_updates, false},
@@ -1519,7 +1519,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //
         // Key set authoritative source: `erts/emulator/sys/unix/erl_unix_sys_io.c`
         // (`erts_poll_info` -> `bld_poll_info`) and the `erts_poll_info` struct in
-        // `erts/emulator/sys/common/erl_poll.c`. Probed against OTP 29.0.1.
+        // `erts/emulator/sys/common/erl_poll.c`. Probed against OTP 29.0.5.
         //
         // DREAM stub: one poll-set entry (`name = erts_poll`) with tokio as the
         // `primary` field and all counters zeroed. The `kernel_poll` field holds
@@ -1651,7 +1651,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   iterates `erts_num_heap_sizes` entries from `heap_sizes[]` and
         //   builds an Erlang list.
         //
-        // OTP 29.0.1 (64-bit): 138 entries starting [12, 38, 51, 90, 142, ...].
+        // OTP 29.0.5 (64-bit): 138 entries starting [12, 38, 51, 90, 142, ...].
         //
         // Used by observability tools and the OTP `system_information` module.
         // DREAM's `HEAP_SIZES` table is bit-identical to OTP's (tested in
@@ -1672,7 +1672,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // (`erl_bif_info.c::system_info_1`, the `am_async_dist` arm). The OTP
         // factory default is `false`; DREAM has no `+pad` / `system_flag(
         // async_dist, _)` VM-wide toggle, so the default constant `false` is the
-        // faithful answer. OTP 29.0.1 probe: `false`.
+        // faithful answer. OTP 29.0.5 probe: `false`.
         "async_dist" => Some(atom("false")),
 
         // `cpu_quota` -- the CPU quota the emulator sees, as a positive integer,
@@ -1684,7 +1684,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // count. DREAM reads the same value the `logical_processors_online` arm
         // uses -- `std::thread::available_parallelism()`, which is cpuset/cgroup
         // affinity-aware on Linux -- and maps an error to `unknown`, mirroring
-        // OTP's `no <= 0` fallback. OTP 29.0.1 probe on this 32-CPU box: `32`.
+        // OTP's `no <= 0` fallback. OTP 29.0.5 probe on this 32-CPU box: `32`.
         //
         // Caveat: `available_parallelism` reflects the CPU affinity mask, not the
         // CFS bandwidth quota (`cpu.cfs_quota_us`); under a pure CFS-quota
@@ -1703,7 +1703,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // (`erl_bif_info.c::system_info_1`). The default is
         // `ERTS_NODE_TAB_DELAY_GC_DEFAULT = 60` (`erl_node_tables.h`); it is set
         // only by the `+zdntgc` boot flag, which DREAM does not wire, so the
-        // constant default `60` is faithful. OTP 29.0.1 probe: `60`.
+        // constant default `60` is faithful. OTP 29.0.5 probe: `60`.
         "delayed_node_table_gc" => Some(Term::from(60_i64)),
 
         // `halt_flush_timeout` -- the timeout (in ms) the emulator waits for
@@ -1712,7 +1712,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // < 0`, else the integer (`erl_bif_info.c::system_info_1`). The default
         // is `-1` -> `infinity` (`erl_init.c`: `erts_halt_flush_timeout = -1`);
         // it is set only by the `+zhft` boot flag, which DREAM does not wire, so
-        // `infinity` is faithful. OTP 29.0.1 probe: `infinity`.
+        // `infinity` is faithful. OTP 29.0.5 probe: `infinity`.
         "halt_flush_timeout" => Some(atom("infinity")),
 
         // `multi_scheduling_blockers` / `normal_multi_scheduling_blockers` --
@@ -1721,7 +1721,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // when `erts_no_schedulers == 1`, else the live blocker pid list
         // (`erl_bif_info.c::system_info_1` -> `erts_multi_scheduling_blockers`).
         // DREAM has no multi-scheduling block API and no active blockers, so `[]`
-        // is faithful on every path. OTP 29.0.1 probe: `[]` for both.
+        // is faithful on every path. OTP 29.0.5 probe: `[]` for both.
         "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" => Some(Term::nil()),
 
         // `trace_control_word` -- the node-global 32-bit trace control word
@@ -1731,7 +1731,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // the `am_trace_control_word` arm); the default is `0`. The companion
         // setter `erlang:system_flag(trace_control_word, V)` (in
         // `dreamvm-bif-erlang`) writes the SAME cell via
-        // `trace_control_word::set`, so a set is observable here. OTP 29.0.1
+        // `trace_control_word::set`, so a set is observable here. OTP 29.0.5
         // probe (default node): `0`.
         "trace_control_word" => Some(Term::from(dreamvm_process::trace_control_word() as i64)),
 
@@ -1741,7 +1741,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `erts_update_cpu_info()`). DREAM does not cache a CPU topology to
         // re-read (`cpu_topology` returns `undefined`), so nothing ever changes
         // and `unchanged` is the stable, faithful answer -- matching OTP on a
-        // stable box. OTP 29.0.1 probe: `unchanged`.
+        // stable box. OTP 29.0.5 probe: `unchanged`.
         "update_cpu_info" => Some(atom("unchanged")),
 
         // `loaded` -- OTP's `system_info(loaded)` text binary: `Current code:` /
@@ -1893,7 +1893,7 @@ mod tests {
 
     #[test]
     fn start_time_is_negative_integer() {
-        // OTP 29.0.1 verified: erlang:system_info(start_time) = -576460752000000000.
+        // OTP 29.0.5 verified: erlang:system_info(start_time) = -576460752000000000.
         // erl_time.h ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units:
         //   (MIN_SMALL / 1e9) * 1e9 with C truncating division.
         let t = si("start_time").expect("start_time must be Some");
@@ -1911,7 +1911,7 @@ mod tests {
 
     #[test]
     fn end_time_is_positive_integer() {
-        // OTP 29.0.1 verified: erlang:system_info(end_time) = 8646911283000000000.
+        // OTP 29.0.5 verified: erlang:system_info(end_time) = 8646911283000000000.
         // 8.6e18 exceeds the narrow-Term `i61` immediate range (2^60 ~= 1.15e18),
         // so it is a boxed `BigInt` -- the same integer value (ADR 0013), and OTP
         // (i60 small) likewise bignums it.
@@ -1932,7 +1932,7 @@ mod tests {
         // `dreamvm-cli::configure_vm_flags`). The cell is process-global, so one
         // sequential test owns it (mirrors `scheduler_bind_type_reads_shared_store`)
         // and restores the default afterwards. The per-mode expectations below are
-        // verified live vs OTP 29.0.1:
+        // verified live vs OTP 29.0.5:
         //   default / multi_time_warp -> volatile    / disabled
         //   no_time_warp              -> final        / enabled
         //   single_time_warp          -> preliminary  / disabled
@@ -1993,7 +1993,7 @@ mod tests {
     #[test]
     fn message_queue_data_is_on_heap() {
         // VM-wide default mailbox storage policy. OTP factory default = on_heap;
-        // DREAM spawns on_heap. Verified vs OTP 29.0.1. Previously unhandled
+        // DREAM spawns on_heap. Verified vs OTP 29.0.5. Previously unhandled
         // (raised badarg).
         let t = si("message_queue_data").expect("message_queue_data must be Some");
         let ReprView::Atom(a) = t.view() else {
@@ -2005,9 +2005,9 @@ mod tests {
     #[test]
     fn break_ignored_is_false() {
         // The ERTS break handler (Ctrl+C / SIGINT) is NOT ignored by default
-        // (no `+Bi`). OTP 29.0.1 returns `false`. `user_drv:switch_cmd/3` reads
+        // (no `+Bi`). OTP 29.0.5 returns `false`. `user_drv:switch_cmd/3` reads
         // this for the Ctrl+G JCL `q`(uit) command; a missing key raised badarg
-        // and crashed that quit path. Verified vs OTP 29.0.1.
+        // and crashed that quit path. Verified vs OTP 29.0.5.
         let t = si("break_ignored").expect("break_ignored must be Some");
         let ReprView::Atom(a) = t.view() else {
             panic!("break_ignored must be Atom");
@@ -2028,7 +2028,7 @@ mod tests {
     fn async_dist_is_false() {
         // VM-wide default async_dist spawn flag (`+pad`). OTP factory default is
         // `false` (`erts_default_spo_flags & SPO_ASYNC_DIST` unset). Verified vs
-        // OTP 29.0.1. Previously unhandled (raised badarg).
+        // OTP 29.0.5. Previously unhandled (raised badarg).
         let t = si("async_dist").expect("async_dist must be Some");
         assert_eq!(atom_str(&t), "false");
     }
@@ -2039,7 +2039,7 @@ mod tests {
         // unconstrained). DREAM mirrors `available_parallelism`. On any real box
         // this is >= 1; the exact value tracks the host, so we assert the SHAPE
         // (positive integer) and non-`unknown`-ness rather than a fixed count.
-        // Verified vs OTP 29.0.1 (this 32-CPU box: both report 32).
+        // Verified vs OTP 29.0.5 (this 32-CPU box: both report 32).
         let t = si("cpu_quota").expect("cpu_quota must be Some");
         match t.view() {
             ReprView::Int(n) => assert!(n >= 1, "cpu_quota must be >= 1, got {n}"),
@@ -2054,7 +2054,7 @@ mod tests {
     #[test]
     fn delayed_node_table_gc_is_sixty() {
         // OTP default `ERTS_NODE_TAB_DELAY_GC_DEFAULT = 60` (seconds); set only
-        // by `+zdntgc`, which DREAM does not wire. Verified vs OTP 29.0.1.
+        // by `+zdntgc`, which DREAM does not wire. Verified vs OTP 29.0.5.
         let t = si("delayed_node_table_gc").expect("delayed_node_table_gc must be Some");
         assert_eq!(t, Term::from(60_i64));
     }
@@ -2062,7 +2062,7 @@ mod tests {
     #[test]
     fn halt_flush_timeout_is_infinity() {
         // OTP default `erts_halt_flush_timeout = -1` -> `infinity`; set only by
-        // `+zhft`, which DREAM does not wire. Verified vs OTP 29.0.1.
+        // `+zhft`, which DREAM does not wire. Verified vs OTP 29.0.5.
         let t = si("halt_flush_timeout").expect("halt_flush_timeout must be Some");
         assert_eq!(atom_str(&t), "infinity");
     }
@@ -2071,7 +2071,7 @@ mod tests {
     fn multi_scheduling_blockers_are_empty() {
         // No multi-scheduling block API and no active blockers -> `[]` on both
         // keys. OTP returns `NIL` outright when there is one scheduler. Verified
-        // vs OTP 29.0.1 (both `[]`).
+        // vs OTP 29.0.5 (both `[]`).
         for key in [
             "multi_scheduling_blockers",
             "normal_multi_scheduling_blockers",
@@ -2087,7 +2087,7 @@ mod tests {
         // `dreamvm_process::trace_control_word`. Default is 0; a set through
         // the shared setter is observable here (the cross-crate seam the
         // `system_flag(trace_control_word, _)` lane wires to). Verified vs OTP
-        // 29.0.1 (default node: 0).
+        // 29.0.5 (default node: 0).
         // Restore afterwards so we do not leak state into sibling tests.
         let saved = dreamvm_process::set_trace_control_word(0);
         let t = si("trace_control_word").expect("trace_control_word must be Some");
@@ -2103,7 +2103,7 @@ mod tests {
     #[test]
     fn update_cpu_info_is_unchanged() {
         // DREAM caches no CPU topology to re-read, so nothing ever changes ->
-        // `unchanged` (stable-box answer). Verified vs OTP 29.0.1.
+        // `unchanged` (stable-box answer). Verified vs OTP 29.0.5.
         let t = si("update_cpu_info").expect("update_cpu_info must be Some");
         assert_eq!(atom_str(&t), "unchanged");
     }
@@ -2178,7 +2178,7 @@ mod tests {
         // format. The test ctx is a non-distributed node (`nonode@nohost`), so
         // the dump is the byte-exact-complete two-line no-distribution form.
         // OTP `%T` single-quotes the node atom (`@` forces quoting), verified
-        // against a live OTP 29.0.1 `erlang:system_info(dist)` probe.
+        // against a live OTP 29.0.5 `erlang:system_info(dist)` probe.
         let t = si("dist").expect("dist must be Some (OTP never badargs it)");
         let ReprView::Binary(bytes) = t.view() else {
             panic!("dist must be a binary, got {t:?}");
@@ -2194,7 +2194,7 @@ mod tests {
     fn format_atom_ptt_matches_erts_percent_t() {
         // `%T` (erl_printf_term.c::print_atom_name) quoting is STRICTER than
         // `~p`: unquoted only when the first char is Latin-1 lowercase and every
-        // other char is Latin-1 alnum or `_`. Verified against OTP 29.0.1.
+        // other char is Latin-1 alnum or `_`. Verified against OTP 29.0.5.
         assert_eq!(super::format_atom_ptt("lists"), "lists"); // plain lowercase
         assert_eq!(super::format_atom_ptt("gen_server"), "gen_server"); // `_` ok
         assert_eq!(super::format_atom_ptt("nonode@nohost"), "'nonode@nohost'"); // `@` quotes
@@ -2206,7 +2206,7 @@ mod tests {
     fn dirty_io_schedulers_is_ten() {
         // OTP's fixed default dirty-IO scheduler count is 10 (erl_init.c:867).
         // DREAM had returned 0 (no dirty schedulers); OTP always reports >= 1.
-        // Verified vs OTP 29.0.1.
+        // Verified vs OTP 29.0.5.
         let t = si("dirty_io_schedulers").expect("dirty_io_schedulers must be Some");
         match t.view() {
             ReprView::Int(10) => {}
@@ -2315,7 +2315,7 @@ mod tests {
 
     /// `system_info(max_heap_size)` returns the 4-key map, NOT an integer.
     ///
-    /// OTP probe (29.0.1):
+    /// OTP probe (29.0.5):
     ///   `erlang:system_info(max_heap_size)` ->
     ///   `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`
     ///
@@ -2377,7 +2377,7 @@ mod tests {
     /// OTP default: `ERTS_DEFAULT_MAX_PROCESSES = 1 << 20 = 1048576`
     ///   (`erts/emulator/beam/erl_process.h`).
     ///
-    /// OTP probe (29.0.1):
+    /// OTP probe (29.0.5):
     ///   `erlang:system_info(process_limit)` -> `1048576`.
     ///
     /// The prior hardcoded 262144 was wrong: `ProcessTable::DEFAULT_MAX_PROCESSES`
@@ -2433,7 +2433,7 @@ mod tests {
     /// OTP source: `erl_bif_info.c::system_info_1` `am_port_limit` ->
     ///   `erts_ptab_max(&erts_port)`.
     ///
-    /// OTP probe (29.0.1, Linux, `ulimit -n` = 524288):
+    /// OTP probe (29.0.5, Linux, `ulimit -n` = 524288):
     ///   `erlang:system_info(port_limit)` -> `524288`.
     ///
     /// `erts/emulator/beam/io.c::erts_init_io`: starts from
@@ -2488,7 +2488,7 @@ mod tests {
     // ---------------------------------------------------------------------------
     // WS-1: garbage_collection -- max_heap_size must be integer 0, not a map.
     //
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   erlang:system_info(garbage_collection) ->
     //   [{max_heap_size,0},{min_bin_vheap_size,46422},{min_heap_size,233},{fullsweep_after,65535}]
     // OTP source: erl_bif_info.c:2905 -- erts_max_heap_size_to_int returns an integer.
@@ -2508,7 +2508,7 @@ mod tests {
 
     // `system_info(garbage_collection)` key ORDER must match OTP's CONS chain.
     //
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   erlang:system_info(garbage_collection) ->
     //   [{max_heap_size,0},{min_bin_vheap_size,46422},{min_heap_size,233},{fullsweep_after,65535}]
     // OTP source: erl_bif_info.c `am_garbage_collection` CONS-es fullsweep_after
@@ -2543,7 +2543,7 @@ mod tests {
 
     // WS-4: multi_scheduling must return `enabled`, not `disabled`.
     //
-    // OTP 29.0.1 probe: erlang:system_info(multi_scheduling) -> enabled
+    // OTP 29.0.5 probe: erlang:system_info(multi_scheduling) -> enabled
     // OTP source: erl_bif_info.c:2790 -- returns am_enabled when no blockers active.
     // DREAM is single-scheduler but the observable state is enabled (nothing blocked).
     #[test]
@@ -2562,7 +2562,7 @@ mod tests {
 
     // WS-6: thread_pool_size must return 1, not 0.
     //
-    // OTP 29.0.1 probe: erlang:system_info(thread_pool_size) -> 1
+    // OTP 29.0.5 probe: erlang:system_info(thread_pool_size) -> 1
     // OTP source: erl_bif_info.c:3032 -- returns the +A async thread pool size (default 1).
     #[test]
     fn thread_pool_size_returns_one() {
@@ -2577,7 +2577,7 @@ mod tests {
 
     // WS-5: kernel_poll must return `true`, not `false`.
     //
-    // OTP 29.0.1 probe: erlang:system_info(kernel_poll) -> true
+    // OTP 29.0.5 probe: erlang:system_info(kernel_poll) -> true
     // OTP source: erl_bif_info.c `am_kernel_poll` -- returns am_true when kernel
     // poll is active. On Linux OTP 29 uses epoll by default (the legacy `+K`
     // opt-in was removed; kernel poll is always on). DREAM's I/O reactor is
@@ -2601,7 +2601,7 @@ mod tests {
     // dynamic_trace is a valid system_info key; OTP returns the atom `none` on a
     // build without DTrace/SystemTap/lttng. DREAM must NOT raise badarg for it.
     //
-    // OTP 29.0.1 probe: erlang:system_info(dynamic_trace) -> none
+    // OTP 29.0.5 probe: erlang:system_info(dynamic_trace) -> none
     // OTP source: erl_bif_info.c `am_dynamic_trace` -- returns am_none /
     // am_dtrace / am_systemtap / am_lttng depending on the compiled-in tracer.
     // DREAM has no dynamic-trace backend, so `none` is the faithful answer.
@@ -2627,9 +2627,9 @@ mod tests {
     // `dyntrace` docs steer capability checks here. OTP returns `false` on a
     // build without dynamic-trace probes. DREAM must NOT raise badarg for it
     // (the runtime_tools + observer backend sweep found it raising badarg, which
-    // diverged from OTP 29.0.1).
+    // diverged from OTP 29.0.5).
     //
-    // OTP 29.0.1 probe: erlang:system_info(dynamic_trace_probes) -> false
+    // OTP 29.0.5 probe: erlang:system_info(dynamic_trace_probes) -> false
     // OTP source: erl_bif_info.c `am_dynamic_trace_probes`.
     #[test]
     fn dynamic_trace_probes_returns_false() {
@@ -2653,7 +2653,7 @@ mod tests {
     // `private` (the shared/hybrid heap was removed long ago). DREAM must NOT
     // raise badarg for it.
     //
-    // OTP 29.0.1 probe: erlang:system_info(heap_type) -> private
+    // OTP 29.0.5 probe: erlang:system_info(heap_type) -> private
     // (stable across OTP 26/27/28/29). OTP source: erl_bif_info.c am_heap_type.
     #[test]
     fn heap_type_returns_private() {
@@ -2674,7 +2674,7 @@ mod tests {
 
     // WS-7: alloc_util_allocators must return the OTP 29 default 10-atom list.
     //
-    // OTP 29.0.1 probe: erlang:system_info(alloc_util_allocators) ->
+    // OTP 29.0.5 probe: erlang:system_info(alloc_util_allocators) ->
     //   [temp_alloc,sl_alloc,std_alloc,ll_alloc,eheap_alloc,ets_alloc,fix_alloc,
     //    literal_alloc,binary_alloc,driver_alloc]
     // OTP source: erl_bif_info.c:3039. observer_cli reads this list.
@@ -2723,7 +2723,7 @@ mod tests {
     //   - sys_alloc, mseg_alloc: return `false` (handled by allocator_tuple_info)
     //   - erts_mmap and unknown names: return None (-> badarg)
     //
-    // OTP 29.0.1 probes:
+    // OTP 29.0.5 probes:
     //   erlang:system_info({allocator, sys_alloc})  -> false  (when disabled)
     //   erlang:system_info({allocator, mseg_alloc}) -> false  (when disabled)
     //   erlang:system_info({allocator, ets_alloc})  -> [{instance,...},...] (when enabled)
@@ -2784,7 +2784,7 @@ mod tests {
 
     // DREAM-EXTRA-1: system_info(backtrace_depth) must raise badarg (return None).
     //
-    // OTP 29.0.1 probe: erlang:system_info(backtrace_depth) -> {'EXIT',{badarg,...}}
+    // OTP 29.0.5 probe: erlang:system_info(backtrace_depth) -> {'EXIT',{badarg,...}}
     // OTP source: backtrace_depth is a system_flag key (bif.c:5098), not system_info.
     #[test]
     fn backtrace_depth_is_not_a_system_info_key() {
@@ -2798,7 +2798,7 @@ mod tests {
 
     // DREAM-EXTRA-2: system_info(memory) must raise badarg (return None).
     //
-    // OTP 29.0.1 probe: erlang:system_info(memory) -> {'EXIT',{badarg,...}}
+    // OTP 29.0.5 probe: erlang:system_info(memory) -> {'EXIT',{badarg,...}}
     // Correct API is erlang:memory/0; system_info has no 'memory' key in OTP.
     #[test]
     fn memory_is_not_a_system_info_key() {
@@ -2813,7 +2813,7 @@ mod tests {
     // WS-9: cpu_topology returns the detected nested hierarchy, or the atom
     // `undefined` when no topology can be probed (containers / non-Linux).
     //
-    // OTP 29.0.1 probe (live, this host):
+    // OTP 29.0.5 probe (live, this host):
     //   erlang:system_info(cpu_topology) ->
     //     [{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},
     //                  {core,[{thread,{logical,1}},{thread,{logical,17}}]},
@@ -2946,7 +2946,7 @@ mod tests {
     // `system_information:erlang_system_info/0` (runtime_tools) folds a fixed
     // list of `erlang:system_info/1` keys into its report. Any key that raises
     // `badarg` crashes the whole report -- a production diagnostic
-    // (`system_information:report/0`, `to_file/1`) must not crash. OTP 29.0.1
+    // (`system_information:report/0`, `to_file/1`) must not crash. OTP 29.0.5
     // differential: every key below returns a value, never badarg. DREAM has
     // no ERTS allocator / dirty schedulers / native poll set, so these are
     // tolerable OTP-typed shapes (the same "emulated name for tool parity"
@@ -2994,7 +2994,7 @@ mod tests {
 
     #[test]
     fn compat_rel_is_otp_major_integer() {
-        // OTP 29.0.1: erlang:system_info(compat_rel) = 29 (an integer).
+        // OTP 29.0.5: erlang:system_info(compat_rel) = 29 (an integer).
         let t = si("compat_rel").expect("compat_rel must be Some");
         assert_eq!(
             t,
@@ -3025,7 +3025,7 @@ mod tests {
     /// readback here is the other half of that accept/readback contract on a
     /// single-scheduler substrate.
     ///
-    /// OTP 29.0.1 (single-scheduler, `+S 1:1`):
+    /// OTP 29.0.5 (single-scheduler, `+S 1:1`):
     /// ```text
     /// erlang:system_info(schedulers)            => 1
     /// erlang:system_info(schedulers_online)     => 1
@@ -3058,7 +3058,7 @@ mod tests {
         // reports K. The run loop snapshots `VmRegistries::online_schedulers`
         // into `SchedulerInfo::online_count` each slot; here we build a ctx
         // carrying a reduced online_count directly to prove the two keys read
-        // distinct fields. OTP 29.0.1 @ +S 4 after set 2:
+        // distinct fields. OTP 29.0.5 @ +S 4 after set 2:
         //   system_info(schedulers) => 4 ; system_info(schedulers_online) => 2.
         let atom_table = Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -3087,7 +3087,7 @@ mod tests {
         // `dreamvm_process::scheduler_bind_type_atom_name` -- the cross-crate
         // seam the `system_flag(scheduler_bind_type, _)` lane wires to. Default
         // is `unbound` (DREAM applies no `+stbt` binding); a set through the
-        // shared setter is observable here. Verified vs OTP 29.0.1 at +S1.
+        // shared setter is observable here. Verified vs OTP 29.0.5 at +S1.
         // Restore afterwards so we do not leak state into sibling tests.
         let saved = dreamvm_process::set_scheduler_bind_type("unbound");
         assert!(saved.is_some(), "unbound is a valid bind type");
@@ -3253,11 +3253,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Runtime-introspection differential battery (vs OTP 29.0.1).
+    // Runtime-introspection differential battery (vs OTP 29.0.5).
     //
     // Values are runtime/host-dependent, so these assert SHAPES, key sets,
     // types, and invariants -- never exact numbers. Each test names the OTP
-    // 29.0.1 oracle shape it mirrors.
+    // 29.0.5 oracle shape it mirrors.
     // -----------------------------------------------------------------------
 
     /// `os_version` was a `badarg` divergence: OTP always returns the host
@@ -3373,7 +3373,7 @@ mod tests {
     // computes 0.0 / 0.0 (both numerator and denominator are `lists:sum([])`
     // = 0) and crashes with a badarith exception.
     //
-    // OTP 29.0.1: `erlang:system_info({allocator, eheap_alloc})` returns a
+    // OTP 29.0.5: `erlang:system_info({allocator, eheap_alloc})` returns a
     // list of `{instance, N, [{versions,...},{options,...},{mbcs,...},{sbcs,...},{calls,...}]}`
     // tuples. DREAM must return at least a single such instance with `mbcs` and
     // `sbcs` carrying non-zero carrier sizes so recon_alloc can compute a
@@ -3389,7 +3389,7 @@ mod tests {
         // to crash with badarith (0/0) because every util_alloc entry gets
         // filtered out, making used=0 and allocated=0.
         //
-        // OTP 29.0.1 probe:
+        // OTP 29.0.5 probe:
         //   erlang:system_info({allocator, eheap_alloc}) ->
         //     [{instance,0,[{versions,...},{options,...},{mbcs,...},{sbcs,...},{calls,...}]},
         //      {instance,1,[...]},...]
@@ -3495,9 +3495,9 @@ mod tests {
     fn heap_sizes_returns_list_matching_gc_table() {
         // OTP source: `erl_bif_info.c::system_info_1` `am_heap_sizes`:
         //   iterates `erts_num_heap_sizes` entries from `heap_sizes[]` and
-        //   returns them as a list. OTP 29.0.1 (64-bit): 138 entries.
+        //   returns them as a list. OTP 29.0.5 (64-bit): 138 entries.
         //
-        // Differential oracle: OTP 29.0.1 `erlang:system_info(heap_sizes)`:
+        // Differential oracle: OTP 29.0.5 `erlang:system_info(heap_sizes)`:
         //   [12, 38, 51, 90, 142, 233, ...]  (verified via OTP erl_gc.c)
         let t = si("heap_sizes").expect("heap_sizes must return Some");
         let sizes_table = dreamvm_gc::heap_sizes_slice();
@@ -3531,9 +3531,9 @@ mod tests {
             "heap_sizes list length {idx} != GC table length {}",
             sizes_table.len()
         );
-        // Spot-check first two entries match OTP 29.0.1 oracle.
-        assert_eq!(sizes_table[0], 12, "heap_sizes[0] must be 12 (OTP 29.0.1)");
-        assert_eq!(sizes_table[1], 38, "heap_sizes[1] must be 38 (OTP 29.0.1)");
+        // Spot-check first two entries match OTP 29.0.5 oracle.
+        assert_eq!(sizes_table[0], 12, "heap_sizes[0] must be 12 (OTP 29.0.5)");
+        assert_eq!(sizes_table[1], 38, "heap_sizes[1] must be 38 (OTP 29.0.5)");
         assert_eq!(
             sizes_table[5], 233,
             "heap_sizes[5] must be 233 (INITIAL_HEAP_SIZE)"
@@ -3541,7 +3541,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // `procs` -- OTP 29.0.1 shape contract.
+    // `procs` -- OTP 29.0.5 shape contract.
     //
     // OTP: erlang:system_info(procs) => binary starting with "=proc:<0.0.0>\n"
     // Prior state: DREAM raised badarg (no arm for the key -> None -> badarg).
@@ -3551,7 +3551,7 @@ mod tests {
 
     /// `erlang:system_info(procs)` must return a binary (not badarg).
     ///
-    /// OTP 29.0.1 probe: the return type is a binary (`is_binary/1` == true).
+    /// OTP 29.0.5 probe: the return type is a binary (`is_binary/1` == true).
     /// The binary starts with `=proc:` followed by the first process's PID in
     /// `<N.N.N>` format. Our test context spawns one process, so the binary
     /// must begin with `=proc:<`.
@@ -3563,7 +3563,7 @@ mod tests {
             .expect("erlang:system_info(procs) must return Some -- prior state was badarg (None)");
         let ReprView::Binary(bytes) = t.view() else {
             panic!(
-                "system_info(procs) must be a binary (OTP 29.0.1: binary starting \
+                "system_info(procs) must be a binary (OTP 29.0.5: binary starting \
                  with '=proc:<PID>'), got {t:?}"
             );
         };
@@ -3577,7 +3577,7 @@ mod tests {
         // The binary must start with the first proc section, not leading noise.
         assert!(
             text.starts_with("=proc:<"),
-            "system_info(procs) binary must START with '=proc:<' (OTP 29.0.1 shape); \
+            "system_info(procs) binary must START with '=proc:<' (OTP 29.0.5 shape); \
              got: {text:?}"
         );
     }
@@ -3620,7 +3620,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // `check_io` -- OTP 29.0.1 shape contract.
+    // `check_io` -- OTP 29.0.5 shape contract.
     //
     // OTP: erlang:system_info(check_io) => list of proplists, each with 13
     //   keys: name, primary, kernel_poll, memory_size, total_poll_set_size,
@@ -3635,7 +3635,7 @@ mod tests {
 
     /// `erlang:system_info(check_io)` must return a NON-EMPTY list.
     ///
-    /// OTP 29.0.1: the list always has at least one poll-set entry. An empty
+    /// OTP 29.0.5: the list always has at least one poll-set entry. An empty
     /// list breaks `hd(erlang:system_info(check_io))` in observer / recon.
     #[test]
     fn check_io_returns_non_empty_list() {
@@ -3643,7 +3643,7 @@ mod tests {
         // FAILING before the fix: si("check_io") returned Term::nil() (empty).
         assert!(
             matches!(t.view(), ReprView::Cons(_, _)),
-            "system_info(check_io) must be a NON-EMPTY list (OTP 29.0.1: at least \
+            "system_info(check_io) must be a NON-EMPTY list (OTP 29.0.5: at least \
              one poll-set proplist); prior state was [] which breaks recon/observer; \
              got {t:?}"
         );
@@ -3651,7 +3651,7 @@ mod tests {
 
     /// Each entry in `check_io` must be a proplist with all 13 OTP keys.
     ///
-    /// OTP 29.0.1 key set (verified by probe):
+    /// OTP 29.0.5 key set (verified by probe):
     ///   name, primary, kernel_poll, memory_size, total_poll_set_size,
     ///   lazy_updates, pending_updates, batch_updates, concurrent_updates,
     ///   fallback, max_fds, active_fds, poll_threads
@@ -3668,7 +3668,7 @@ mod tests {
             ReprView::Cons(head, _) => head.clone(),
             _ => panic!("check_io must be a non-empty list, got {t:?}"),
         };
-        // OTP 29.0.1 verified key set (authority: erl_unix_sys_io.c / erl_poll.c
+        // OTP 29.0.5 verified key set (authority: erl_unix_sys_io.c / erl_poll.c
         // `bld_poll_info` + live probe `proplists:get_keys(hd(erlang:system_info(check_io)))`).
         let required_keys = [
             "name",
@@ -3688,7 +3688,7 @@ mod tests {
         for key in required_keys {
             assert!(
                 proplist_find(&entry, key).is_some(),
-                "check_io entry must carry the '{key}' key (OTP 29.0.1 shape); \
+                "check_io entry must carry the '{key}' key (OTP 29.0.5 shape); \
                  missing keys cause downstream type errors in observer_cli and recon"
             );
         }

@@ -925,7 +925,7 @@ fn deliver_send(
     // `erlang:send/2,3` BIF entry points (and the `erlang:'!'/2` function form)
     // byte-identical to it. Pid / `{Name, Node}` / alias-ref misses are BEAM's
     // silent drop (the inner pid / remote peer / alias is just gone) -- only
-    // the bare-atom case raises. Verified differentially vs OTP 29.0.1.
+    // the bare-atom case raises. Verified differentially vs OTP 29.0.5.
     if delivered.is_none() && matches!(to.view(), ReprView::Atom(_)) {
         return Err(Exception::badarg_no_interner());
     }
@@ -1496,7 +1496,7 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
 /// - **`{M, F}` two-tuple of atoms** -> [`SpawnIntent::BadFunTuple`]: OTP
 ///   lowers this to `erlang:spawn(erlang, apply, [{M,F}, []])`; the child runs
 ///   `apply({M,F}, [])`, and a 2-tuple is not a fun, so it crashes
-///   `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` (verified live, OTP 29.0.1).
+///   `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` (verified live, OTP 29.0.5).
 ///   Routing `{M, F}` here -- instead of as a direct `M:F/0` dispatch -- is the
 ///   resilience fix that stops a malformed legacy spawn from tripping the
 ///   interpreter's `try_case` invariant (a host panic on user bytecode).
@@ -1547,7 +1547,7 @@ fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1` /  `spawn/1`,
 /// which lower to `erlang:spawn(erlang, apply, [F, []])`; the trace MFA reflects
-/// that `{erlang, apply, [F, []]}` shape (probed against OTP 29.0.1).
+/// that `{erlang, apply, [F, []]}` shape (probed against OTP 29.0.5).
 fn fun_apply_mfa(fun_or_mf: &Term) -> (Term, Term, Term) {
     let mfa_mod = Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("static atom"));
     let mfa_fun = Term::atom(erly_symbols::Atom::from_utf8(b"apply").expect("static atom"));
@@ -3754,7 +3754,7 @@ pub(crate) fn monitor_setup(
                 // monitors (OTP `ERTS_ML_FLG_NAME` drives both the DOWN object
                 // AND the monitors list representation).
                 //
-                // OTP 29.0.1 probe:
+                // OTP 29.0.5 probe:
                 //   erlang:monitor(process, init),
                 //   erlang:process_info(self(), monitors)
                 //   -> {monitors,[{process,{init,nonode@nohost}}]}
@@ -5041,7 +5041,7 @@ fn bif_process_flag(
             // the message is `{nodeup, Node, #{}}`; an empty LIST
             // (`monitor_nodes(true, [])` => `#{list => true}`) sets no bit, so
             // opts == 0 and the message collapses to the bare `{nodeup, Node}`.
-            // Verified differentially against OTP 29.0.1 (ADR 0008).
+            // Verified differentially against OTP 29.0.5 (ADR 0008).
             //
             // OTP source: `dist.c::erts_monitor_nodes` (option parse) +
             // `send_nodes_mon_msgs` (the `!opts` test).
@@ -5304,7 +5304,7 @@ fn bif_process_info(
         // `ERTS_ML_FLG_NAME` flag drives the same distinction for both the
         // DOWN object and the monitors list.
         //
-        // OTP 29.0.1 probe:
+        // OTP 29.0.5 probe:
         //   erlang:monitor(process, init),
         //   erlang:process_info(self(), monitors)
         //   -> {monitors,[{process,{init,nonode@nohost}}]}
@@ -5365,7 +5365,7 @@ fn bif_process_info(
         // - `Running` -> `running`
         // - `Waiting` -> `waiting` (parked in receive)
         // - `TrapWaiting` -> `waiting` (observable: parked)
-        // - `Hibernated` -> `waiting` (verified live against OTP 29.0.1: a
+        // - `Hibernated` -> `waiting` (verified live against OTP 29.0.5: a
         //   hibernated process reports `{status, waiting}` -- it is a deep-sleep
         //   variant of waiting, NOT `suspended`. OTP reserves `suspended` for a
         //   process under an explicit `erlang:suspend_process/1` hold, tracked by
@@ -5537,7 +5537,7 @@ fn bif_process_info(
         // `max_heap_size` LAST (so it lands at the HEAD). The observable order
         // is therefore `[max_heap_size, min_bin_vheap_size, min_heap_size,
         // fullsweep_after, minor_gcs]`. Verified differentially against OTP
-        // 29.0.1 (ADR 0008); the earlier ascending order was a divergence.
+        // 29.0.5 (ADR 0008); the earlier ascending order was a divergence.
         //
         // OTP source: `erl_bif_info.c::process_info_aux`
         // `ERTS_PI_IX_GARBAGE_COLLECTION` (the CONS chain).
@@ -5741,7 +5741,7 @@ fn bif_process_info(
         // fallback for a not-yet-sent token is the owning pid, matching OTP's
         // `new_seq_trace_token` initial `From = p->common.id`.
         //
-        // OTP probe (29.0.1): no token -> `{sequential_trace_token,[]}`; after
+        // OTP probe (29.0.5): no token -> `{sequential_trace_token,[]}`; after
         // `seq_trace:set_token(label,17)`, `set_token('receive',true)`,
         // `set_token(print,true)` -> `{sequential_trace_token,{6,17,0,self(),0}}`.
         let value = match proc.flags.seq_trace_token.as_ref() {
@@ -5759,7 +5759,7 @@ fn bif_process_info(
         // depth is a `ProcessImpl` stack attribute (layer 7), not reachable
         // here, so the value is bounded to `0` -- the OTP-correct depth for a
         // process not currently inside a `catch`/`try` (verified against OTP
-        // 29.0.1: a freshly-spawned `receive` loop reports `{catchlevel, 0}`).
+        // 29.0.5: a freshly-spawned `receive` loop reports `{catchlevel, 0}`).
         //
         // The SHAPE is the real fix: OTP always returns an INTEGER second
         // element. The prior `not_implemented` atom was a BEAM-compat
@@ -5810,7 +5810,7 @@ fn bif_process_info(
         //   old_heap_block_size, heap_block_size, mbuf_size, recent_size,
         //   stack_size, old_heap_size, heap_size, bin_vheap_size,
         //   bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size.
-        // (Verified against OTP 29.0.1: see the differential battery.)
+        // (Verified against OTP 29.0.5: see the differential battery.)
         //
         // DREAM mapping (the heap counters reachable from layer 6):
         //   old_heap_block_size <- ProcessHeap::old_limit  (OLD_HEND - OLD_HEAP capacity)
@@ -5920,7 +5920,7 @@ fn bif_process_info(
         // (it lives in `ProcessImpl`, layer 7) -- the same bound under which
         // the `dictionary` key returns `[]`. With no readable
         // `'$process_label'` entry, the OTP-correct value is the atom
-        // `undefined` (verified against OTP 29.0.1: an unlabelled process
+        // `undefined` (verified against OTP 29.0.5: an unlabelled process
         // reports `{label, undefined}`).
         //
         // The SHAPE is the real fix: the prior `not_implemented` atom was a
@@ -6985,7 +6985,7 @@ fn non_neg_delay_ms(time: &Term) -> Option<u64> {
 /// monotonic epoch (`dreamvm_timer::now_ms` / `now_ns`, the same clock
 /// `erlang:monotonic_time` reads) starts at 0, so DREAM's `BEGIN` is 0: a
 /// negative absolute deadline is below `BEGIN` and is `badarg`, matching OTP's
-/// out-of-range rejection (verified live against OTP 29.0.1:
+/// out-of-range rejection (verified live against OTP 29.0.5:
 /// `erlang:start_timer(NegBelowBegin, self(), m, [{abs, true}])` raises
 /// `{error, badarg}`). A deadline of exactly 0 equals `BEGIN` and is accepted
 /// (fires on the next sweep). This is the lower-bound complement to the
@@ -8225,7 +8225,7 @@ fn proper_list_length(t: &Term) -> Option<usize> {
 /// `Node =:= node()`, which in turn calls this `erts_internal` BIF.
 ///
 /// OTP behaviour (`erts/emulator/beam/bif.c` `erts_internal_spawn_request_4`),
-/// pinned against OTP 29.0.1:
+/// pinned against OTP 29.0.5:
 ///
 /// - Validates `Module` is an atom, `Function` is an atom, and `ArgList` is a
 ///   *proper* list (`erts_list_length(A) >= 0`). Any of these failing returns
@@ -8762,7 +8762,7 @@ fn bif_resume_process_1(
 /// OTP source: `erl_gc.c::erts_max_heap_size_map` (line 3776) builds a 4-key
 /// map `#{error_logger, include_shared_binaries, kill, size}`.
 ///
-/// OTP probe (29.0.1):
+/// OTP probe (29.0.5):
 ///   `erlang:process_info(self(), max_heap_size)` ->
 ///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
 ///
@@ -12038,7 +12038,7 @@ mod tests {
         // silent drop. The `!` operator (`op_send` in dreamvm-interp) already
         // enforces this; this pins the `erlang:send/2` BIF path to the same
         // semantics (it previously dropped the unresolved-name case silently
-        // and returned the message). Verified differentially vs OTP 29.0.1:
+        // and returned the message). Verified differentially vs OTP 29.0.5:
         //   erlang:send(no_such_name, hi) -> error:badarg.
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
@@ -12198,7 +12198,7 @@ mod tests {
     fn send_3_to_unregistered_atom_name_raises_badarg() {
         // send/3 shares OTP's `do_send` path with send/2: a bare-atom target
         // with no registered process raises `error:badarg`, not a silent
-        // ok-return. Verified differentially vs OTP 29.0.1.
+        // ok-return. Verified differentially vs OTP 29.0.5.
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
         let caller = pt.spawn(SpawnOpts::default());
@@ -13263,7 +13263,7 @@ mod tests {
     /// "monitor a named server on another node" clustering pattern (and
     /// `gen_server:call({Name, Node}, ...)`'s monitor-based timeout safety).
     ///
-    /// Verified against OTP 29.0.1 via escript: `monitor(process, {n, Node})`
+    /// Verified against OTP 29.0.5 via escript: `monitor(process, {n, Node})`
     /// on an unconnected node returns a ref and delivers
     /// `{'DOWN', Ref, process, {n, Node}, noconnection}`.
     #[test]
@@ -14451,7 +14451,7 @@ mod tests {
     #[test]
     fn process_info_otp_parity_catchlevel_and_label_match_otp_shapes() {
         // `catchlevel` and `label` previously returned `{Key, not_implemented}`
-        // -- a BEAM-compat divergence. The OTP 29.0.1 probe (cross-process,
+        // -- a BEAM-compat divergence. The OTP 29.0.5 probe (cross-process,
         // freshly-spawned receive loop) returns:
         //   {catchlevel, 0}        -- integer depth, 0 when not in a `catch`
         //   {label, undefined}     -- the atom, when no `'$process_label'` set
@@ -17354,7 +17354,7 @@ mod tests {
 
     /// `monitor/3` with `{tag, T}` on an already-DEAD local pid: the immediate
     /// `noproc` DOWN must carry the custom tag as its first element, not the
-    /// default `'DOWN'`. (Differentially verified against OTP 29.0.1:
+    /// default `'DOWN'`. (Differentially verified against OTP 29.0.5:
     /// `monitor(process, DeadPid, [{tag, deadtag}])` yields
     /// `{deadtag, Ref, process, DeadPid, noproc}`.)
     ///
@@ -17399,7 +17399,7 @@ mod tests {
 
     /// `monitor/3` with `{tag, T}` on an UNREGISTERED name: the immediate
     /// `noproc` DOWN must carry the custom tag AND the `{Name, node()}` object.
-    /// (Differentially verified against OTP 29.0.1:
+    /// (Differentially verified against OTP 29.0.5:
     /// `monitor(process, never_reg, [{tag, t2}])` yields
     /// `{t2, Ref, process, {never_reg, node()}, noproc}`.)
     ///
@@ -18709,12 +18709,12 @@ mod tests {
     // introspection BIF key-shape sweep (process_info shape pins, 2026-06)
     // ---------------------------------------------------------------------------
     // These tests pin the OTP-exact shapes discovered in the key-shape sweep.
-    // Reference: OTP 29.0.1 probes in commit accompanying these tests.
+    // Reference: OTP 29.0.5 probes in commit accompanying these tests.
 
     /// `process_info(Pid, sequential_trace_token)` returns `{sequential_trace_token, []}`
     /// when no seq-trace token is active.
     ///
-    /// OTP probe (29.0.1):
+    /// OTP probe (29.0.5):
     ///   `erlang:process_info(self(), sequential_trace_token)` ->
     ///   `{sequential_trace_token,[]}`
     ///
@@ -18737,7 +18737,7 @@ mod tests {
     /// `process_info(Pid, max_heap_size)` returns a 4-key map including
     /// `include_shared_binaries`.
     ///
-    /// OTP probe (29.0.1):
+    /// OTP probe (29.0.5):
     ///   `erlang:process_info(self(), max_heap_size)` ->
     ///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
     ///
@@ -18779,7 +18779,7 @@ mod tests {
     /// whose value is a 4-key map (not an integer).  The map must contain
     /// `include_shared_binaries`.
     ///
-    /// OTP probe (29.0.1): the `garbage_collection` proplist carries
+    /// OTP probe (29.0.5): the `garbage_collection` proplist carries
     ///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
     #[test]
     fn process_info_garbage_collection_max_heap_size_map_has_include_shared_binaries() {
@@ -18835,7 +18835,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // erts_internal:spawn_request/4 (local async spawn)
     //
-    // The full-stack interpreted differential against OTP 29.0.1 lives in
+    // The full-stack interpreted differential against OTP 29.0.5 lives in
     // `dreamvm-sched/tests/local_spawn_request.rs`. These unit tests pin the
     // synchronous validation + spawn/monitor/reply wiring at the BIF body
     // level (the inputs the .beam fixtures cannot easily reach).

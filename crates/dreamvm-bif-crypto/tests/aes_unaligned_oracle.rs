@@ -2,7 +2,7 @@
 //!
 //! These pin the stance the shipped crate previously got WRONG: it raised
 //! `error:badarg` on any non-block-aligned input to AES-CBC / AES-ECB /
-//! 3DES-CBC / AES-CFB128 / AES-OFB. OTP 29.0.1 does no such thing -- it runs
+//! 3DES-CBC / AES-CFB128 / AES-OFB. OTP 29.0.5 does no such thing -- it runs
 //! OpenSSL EVP with padding disabled, so:
 //!
 //! - **Block modes (CBC / ECB / 3DES-CBC)** emit the block-aligned PREFIX and
@@ -12,7 +12,7 @@
 //!   the keystream/feedback offset carries across `crypto_update/2` calls.
 //!   Byte-granular CFB/OFB input is the *normal* case.
 //!
-//! Every expected byte here was captured from the `mise.toml`-pinned OTP 29.0.1
+//! Every expected byte here was captured from the `mise.toml`-pinned OTP 29.0.5
 //! via `escript` calling `crypto:crypto_one_time/{4,5}` -- NOT fabricated. The
 //! capture script and its raw output are recorded in the lane log. CFB128 and
 //! OFB share the first-block keystream, which is why their `enc3` / `enc16`
@@ -119,7 +119,7 @@ const B35: &[u8] = b"0123456789abcdef0123456789abcdefXYZ"; // 2 blocks + 3
 #[test]
 fn aes_cbc_unaligned_returns_block_aligned_prefix() {
     let table = BifTable::new();
-    // (cipher, key, one-block ct, two-block ct) -- OTP 29.0.1 capture.
+    // (cipher, key, one-block ct, two-block ct) -- OTP 29.0.5 capture.
     let cases: &[(&str, &[u8], &str, &str)] = &[
         (
             "aes_128_cbc",
@@ -164,7 +164,7 @@ fn aes_cbc_unaligned_returns_block_aligned_prefix() {
 #[test]
 fn aes_ecb_unaligned_returns_block_aligned_prefix() {
     let table = BifTable::new();
-    // (cipher, key, one-block ct) -- OTP 29.0.1. ECB has no chaining, so the
+    // (cipher, key, one-block ct) -- OTP 29.0.5. ECB has no chaining, so the
     // two-block ct of a repeated block is that block twice.
     let cases: &[(&str, &[u8], &str)] = &[
         ("aes_128_ecb", K16, "281567ab2f4cf0d73d3198225b8b8393"),
@@ -189,7 +189,7 @@ fn aes_ecb_unaligned_returns_block_aligned_prefix() {
 #[test]
 fn des_ede3_cbc_unaligned_returns_block_aligned_prefix() {
     let table = BifTable::new();
-    // 3DES has an 8-byte block. OTP 29.0.1 capture.
+    // 3DES has an 8-byte block. OTP 29.0.5 capture.
     let one_block = "7638a27f4c46e0fc"; // enc of "01234567"
     let two_block = "7638a27f4c46e0fc058009fb0b47c30b"; // enc of "0123456701234567"
     assert_eq!(enc5(&table, "des_ede3_cbc", K24, IV8, b"", true), "");
@@ -258,7 +258,7 @@ fn aes_cbc_decrypt_drops_trailing_partial_block() {
 #[test]
 fn aes_cfb128_is_a_byte_stream() {
     let table = BifTable::new();
-    // (cipher, key, enc3, enc16, enc19) -- OTP 29.0.1 capture. enc19 = enc16
+    // (cipher, key, enc3, enc16, enc19) -- OTP 29.0.5 capture. enc19 = enc16
     // continued for 3 more keystream bytes (NOT truncated).
     let cases: &[(&str, &[u8], &str, &str, &str)] = &[
         (

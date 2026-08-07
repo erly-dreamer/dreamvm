@@ -1,4 +1,4 @@
-//! Differential coverage of the modern `socket:sendfile/5` path vs OTP 29.0.1.
+//! Differential coverage of the modern `socket:sendfile/5` path vs OTP 29.0.5.
 //!
 //! OTP's `socket:sendfile(Socket, FileHandle, Offset, Count, Timeout)` streams a
 //! file's bytes over a connected socket with the `sendfile(2)` zero-copy
@@ -27,7 +27,7 @@
 //! are covered by `dream_socket_module_diff`; the classic `gen_tcp`
 //! `{local, Path}` path is covered by `dream_uds_stream_diff`.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.1 runs live as the oracle; a byte difference
+//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle; a byte difference
 //! is a real divergence and a baseline drift fails loudly.
 
 mod support;
@@ -266,7 +266,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// `socket:sendfile/5` streams a file over a connected TCP socket with
-/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.1
+/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.5
 /// (`escript`): the same `{ok, BytesSent}` and the same bytes delivered to the
 /// peer, for whole-file, partial, and multi-chunk large transfers.
 #[test]
@@ -279,7 +279,7 @@ fn dream_socket_sendfile_matches_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 6,
-        "sanity: OTP 29.0.1 sendfile driver emitted too few lines ({}); output:\n{}",
+        "sanity: OTP 29.0.5 sendfile driver emitted too few lines ({}); output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -287,7 +287,7 @@ fn dream_socket_sendfile_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM socket:sendfile/5 diverged from OTP 29.0.1 (a divergence means the \
+        "DREAM socket:sendfile/5 diverged from OTP 29.0.5 (a divergence means the \
          file-fd handoff, the sendfile(2) transfer, the byte count, or the bytes \
          delivered to the peer did not match)"
     );
@@ -308,12 +308,12 @@ fn dream_socket_sendfile_nowait_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         2,
-        "sanity: OTP 29.0.1 nowait sendfile driver failed:\n{}",
+        "sanity: OTP 29.0.5 nowait sendfile driver failed:\n{}",
         otp_lines.join("\n")
     );
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM socket:sendfile nowait/continuation behavior diverged from OTP 29.0.1"
+        "DREAM socket:sendfile nowait/continuation behavior diverged from OTP 29.0.5"
     );
 }

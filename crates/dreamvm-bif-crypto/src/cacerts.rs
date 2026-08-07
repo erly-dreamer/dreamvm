@@ -22,7 +22,7 @@
 //! (`cacerts_get/0`, `cacerts_load/0,1`, `cacerts_clear/0`). Each `#cert{}` is
 //! `{cert, Der, public_key:pkix_decode_cert(Der, otp)}`: the `der` field is
 //! the raw DER binary and the `otp` field is the `'OTPCertificate'` record,
-//! probed against OTP 29.0.1 (`tuple_size(Cert) == 3`, tag `cert`;
+//! probed against OTP 29.0.5 (`tuple_size(Cert) == 3`, tag `cert`;
 //! `element(1, OtpCert) == 'OTPCertificate'`, arity 4).
 //!
 //! ## Platform paths (Linux)

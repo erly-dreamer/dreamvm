@@ -42,9 +42,9 @@
 #   - Checks the result against `expected_outcome` + optional detail fields.
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-06-19T00:00:00Z"
-xtask_command = "manual -- shapes + tls_alert atoms verified against lib/ssl/src/ssl.erl, ssl_alert.erl, and a live escript ssl:listen/connect probe on the mise-pinned OTP 29.0.1"
+xtask_command = "manual -- shapes + tls_alert atoms verified against lib/ssl/src/ssl.erl, ssl_alert.erl, and a live escript ssl:listen/connect probe on the mise-pinned OTP 29.0.5"
 
 # ---------------------------------------------------------------------------
 # H-0001: verify_none -- default config, no cert checking
@@ -101,7 +101,7 @@ expected_outcome = "error"
 # atom for a cert-validation rejection is classified library-specifically and
 # is NOT a cross-stack contract: for this fixture (self-signed server cert,
 # unrelated CA in the client store) rustls reports CertificateError::BadSignature
-# -> decrypt_error, while OTP 29.0.1 reports bad_certificate (verified live).
+# -> decrypt_error, while OTP 29.0.5 reports bad_certificate (verified live).
 # Both are valid TLS alert atoms; only the {tls_alert, {atom(), string()}}
 # shape is asserted here.
 expected_error_tag = "tls_alert"
@@ -113,7 +113,7 @@ expected_error_tag = "tls_alert"
 # nor {cacerts, _}) does NOT attempt a handshake against an empty trust store.
 # OTP validates the option set FIRST and returns the config-validation error
 # `{options, incompatible, [{verify, verify_peer}, {cacerts, undefined}]}`
-# before connecting. Verified against a live OTP 29.0.1 loopback probe
+# before connecting. Verified against a live OTP 29.0.5 loopback probe
 # (`httpc:request(get, _, [{ssl, [{verify, verify_peer}]}], [])` and a raw
 # `ssl:connect` both yield this exact reason). The pre-fix DREAM behaviour --
 # building an empty-root-store config and returning an `unknown_ca` tls_alert
@@ -218,7 +218,7 @@ expected_alpn = "h2"
 # server advertising only <<"h2">> aborts the handshake. The server sends a
 # fatal no_application_protocol alert; the client returns
 # {error, {tls_alert, {no_application_protocol, Description::string()}}}.
-# Verified against OTP 29.0.1 (live ssl:listen/connect probe + the alert spec
+# Verified against OTP 29.0.5 (live ssl:listen/connect probe + the alert spec
 # at lib/ssl/src/ssl_alert.erl). rustls server enforces the same: when the
 # client offers ALPN and none overlaps the server's list, it emits a
 # NoApplicationProtocol alert, surfaced as

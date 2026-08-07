@@ -167,7 +167,7 @@ fn required_otp_root() -> PathBuf {
             .unwrap_or_else(|| {
                 panic!(
                     "identity-provenance coverage requires the mise.toml-pinned \
-                     OTP 29.0.1 `erl` on PATH or a valid DREAM_OTP_ROOT; run \
+                     OTP 29.0.5 `erl` on PATH or a valid DREAM_OTP_ROOT; run \
                      `mise install`"
                 )
             });
@@ -196,7 +196,7 @@ fn required_otp_root() -> PathBuf {
     .unwrap_or_else(|error| {
         panic!(
             "identity-provenance coverage requires the mise.toml-pinned OTP \
-             29.0.1 installation; run `mise install` or set a valid \
+             29.0.5 installation; run `mise install` or set a valid \
              DREAM_OTP_ROOT: {error}"
         )
     });
@@ -219,8 +219,8 @@ fn required_otp_root() -> PathBuf {
     });
     assert_eq!(
         release.trim(),
-        "29.0.1",
-        "identity-provenance capture requires exact OTP 29.0.1, but {} records {:?}",
+        "29.0.5",
+        "identity-provenance capture requires exact OTP 29.0.5, but {} records {:?}",
         release_marker.display(),
         release.trim()
     );

@@ -100,7 +100,7 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
         return;
     };
 
-    // All OTP 29.0.1 ebin dirs on the code path so os_mon.beam + its
+    // All OTP 29.0.5 ebin dirs on the code path so os_mon.beam + its
     // transitive deps (application, application_controller, supervisor,
     // gen_server, cpu_sup, memsup, disksup, ...) are loadable.
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));

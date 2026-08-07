@@ -232,7 +232,7 @@ fn partial_copy_exact_count() {
 ///
 /// ADR 0013: an i64 past the i61 boundary is a boxed bignum (ReprView::BigInt),
 /// not ReprView::Int. Pre-fix `copy/3` matched only ReprView::Int and wrongly
-/// badarg'd. Probed on OTP 29.0.1: `file:copy(Src, Dst, 1 bsl 61)` returns
+/// badarg'd. Probed on OTP 29.0.5: `file:copy(Src, Dst, 1 bsl 61)` returns
 /// `{ok, 11}` for an 11-byte file (Length caps at EOF).
 #[test]
 fn copy_large_bignum_length_copies_to_eof() {

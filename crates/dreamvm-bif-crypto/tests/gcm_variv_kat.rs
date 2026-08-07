@@ -8,7 +8,7 @@
 //!
 //! ## Reference
 //!
-//! All expected ciphertext+tag bytes were captured from OTP 29.0.1 (the
+//! All expected ciphertext+tag bytes were captured from OTP 29.0.5 (the
 //! `mise.toml`-pinned reference) via:
 //!
 //!   Key128 = <<0,1,2,...,15>>
@@ -162,7 +162,7 @@ const AAD: &[u8] = b"additional data";
 // ---------------------------------------------------------------------------
 // KAT: aes_128_gcm -- IV=8 bytes (all-zero)
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = AC8454862B5504ED7CEC49D018
 //   Tag = 2AE74BC71BF6CB658943858B14A4ACC4
 // ---------------------------------------------------------------------------
@@ -178,12 +178,12 @@ fn aes_128_gcm_iv8_all_zero_encrypt() {
     assert_eq!(
         hex(&ct),
         "AC8454862B5504ED7CEC49D018",
-        "aes_128_gcm IV=8 ciphertext mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=8 ciphertext mismatch (OTP 29.0.5 reference)"
     );
     assert_eq!(
         hex(&tag),
         "2AE74BC71BF6CB658943858B14A4ACC4",
-        "aes_128_gcm IV=8 tag mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=8 tag mismatch (OTP 29.0.5 reference)"
     );
 }
 
@@ -206,7 +206,7 @@ fn aes_128_gcm_iv8_all_zero_decrypt_roundtrip() {
 // ---------------------------------------------------------------------------
 // KAT: aes_128_gcm -- IV=12 bytes (all-zero) -- fast-path regression
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = 01B3EB3FF6BBE2DEA6C8374941
 //   Tag = 925B7694DA2B5655A8B3485225660838
 // ---------------------------------------------------------------------------
@@ -234,7 +234,7 @@ fn aes_128_gcm_iv12_fast_path_regression() {
 // ---------------------------------------------------------------------------
 // KAT: aes_128_gcm -- IV=16 bytes (all-zero)
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = 4873179A849EB025A4704297DD
 //   Tag = 673695317227E62DAE0097121E245423
 // ---------------------------------------------------------------------------
@@ -250,12 +250,12 @@ fn aes_128_gcm_iv16_encrypt() {
     assert_eq!(
         hex(&ct),
         "4873179A849EB025A4704297DD",
-        "aes_128_gcm IV=16 ciphertext mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=16 ciphertext mismatch (OTP 29.0.5 reference)"
     );
     assert_eq!(
         hex(&tag),
         "673695317227E62DAE0097121E245423",
-        "aes_128_gcm IV=16 tag mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=16 tag mismatch (OTP 29.0.5 reference)"
     );
 }
 
@@ -278,7 +278,7 @@ fn aes_128_gcm_iv16_decrypt_roundtrip() {
 // ---------------------------------------------------------------------------
 // KAT: aes_128_gcm -- IV=24 bytes (all-zero)
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = DF761B2EE1FA8794064E609A27
 //   Tag = C020E22D3EC788D8157FBC07A5BB3ECD
 // ---------------------------------------------------------------------------
@@ -294,19 +294,19 @@ fn aes_128_gcm_iv24_encrypt() {
     assert_eq!(
         hex(&ct),
         "DF761B2EE1FA8794064E609A27",
-        "aes_128_gcm IV=24 ciphertext mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=24 ciphertext mismatch (OTP 29.0.5 reference)"
     );
     assert_eq!(
         hex(&tag),
         "C020E22D3EC788D8157FBC07A5BB3ECD",
-        "aes_128_gcm IV=24 tag mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=24 tag mismatch (OTP 29.0.5 reference)"
     );
 }
 
 // ---------------------------------------------------------------------------
 // KAT: aes_128_gcm -- IV=8 bytes (1..=8, non-zero)
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = 2ABDD127A6E4452AB69325A3EF
 //   Tag = AEE97968443F280E7928D2E233BBF6B2
 // ---------------------------------------------------------------------------
@@ -322,19 +322,19 @@ fn aes_128_gcm_iv8_nonzero_encrypt() {
     assert_eq!(
         hex(&ct),
         "2ABDD127A6E4452AB69325A3EF",
-        "aes_128_gcm IV=8 non-zero ciphertext mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=8 non-zero ciphertext mismatch (OTP 29.0.5 reference)"
     );
     assert_eq!(
         hex(&tag),
         "AEE97968443F280E7928D2E233BBF6B2",
-        "aes_128_gcm IV=8 non-zero tag mismatch (OTP 29.0.1 reference)"
+        "aes_128_gcm IV=8 non-zero tag mismatch (OTP 29.0.5 reference)"
     );
 }
 
 // ---------------------------------------------------------------------------
 // KAT: aes_256_gcm -- IV=8 bytes (all-zero)
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = 020CA92F50F54FAE86E08DFA08
 //   Tag = 35561C23E33ED28D544565E3F3B48891
 // ---------------------------------------------------------------------------
@@ -350,19 +350,19 @@ fn aes_256_gcm_iv8_encrypt() {
     assert_eq!(
         hex(&ct),
         "020CA92F50F54FAE86E08DFA08",
-        "aes_256_gcm IV=8 ciphertext mismatch (OTP 29.0.1 reference)"
+        "aes_256_gcm IV=8 ciphertext mismatch (OTP 29.0.5 reference)"
     );
     assert_eq!(
         hex(&tag),
         "35561C23E33ED28D544565E3F3B48891",
-        "aes_256_gcm IV=8 tag mismatch (OTP 29.0.1 reference)"
+        "aes_256_gcm IV=8 tag mismatch (OTP 29.0.5 reference)"
     );
 }
 
 // ---------------------------------------------------------------------------
 // KAT: aes_192_gcm -- IV=16 bytes (all-zero)
 //
-// OTP 29.0.1 reference:
+// OTP 29.0.5 reference:
 //   CT  = E19D1BF96275816867663B82FC
 //   Tag = DD68B8CAF98B6FBBA99DED18CE4BC24A
 // ---------------------------------------------------------------------------
@@ -378,12 +378,12 @@ fn aes_192_gcm_iv16_encrypt() {
     assert_eq!(
         hex(&ct),
         "E19D1BF96275816867663B82FC",
-        "aes_192_gcm IV=16 ciphertext mismatch (OTP 29.0.1 reference)"
+        "aes_192_gcm IV=16 ciphertext mismatch (OTP 29.0.5 reference)"
     );
     assert_eq!(
         hex(&tag),
         "DD68B8CAF98B6FBBA99DED18CE4BC24A",
-        "aes_192_gcm IV=16 tag mismatch (OTP 29.0.1 reference)"
+        "aes_192_gcm IV=16 tag mismatch (OTP 29.0.5 reference)"
     );
 }
 

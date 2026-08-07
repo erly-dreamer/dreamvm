@@ -1,5 +1,5 @@
 //! Differential sweep of `runtime_tools`, `observer` (headless data path),
-//! and `sasl`/`release_handler` vs OTP 29.0.1.
+//! and `sasl`/`release_handler` vs OTP 29.0.5.
 //!
 //! ## Modules covered
 //!
@@ -39,13 +39,13 @@
 //! These modules are pure OTP stdlib bytecode loaded from the code path.
 //! DREAM does not intercept them as BIFs. Passing here proves that the full
 //! dispatch path -- `dreamvm escript` -> OTP `.beam` -> interpreter -> lower
-//! BIF surface -- produces byte-identical output vs OTP 29.0.1's own `escript`
+//! BIF surface -- produces byte-identical output vs OTP 29.0.5's own `escript`
 //! on the same battery. Regressions in the BIF surface DREAM owns surface
 //! immediately.
 //!
 //! ## OTP citation
 //!
-//! OTP 29.0.1.
+//! OTP 29.0.5.
 
 mod support;
 
@@ -59,7 +59,7 @@ use support::{TempFile, executable_tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -145,12 +145,12 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `observer_backend` data surface matches OTP 29.0.1 byte-for-byte
+/// DREAM's `observer_backend` data surface matches OTP 29.0.5 byte-for-byte
 /// on every structural predicate in the battery.
 #[test]
 fn dream_observer_backend_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: observer_backend sweep requires mise OTP 29.0.1");
+        eprintln!("skip: observer_backend sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("obs-backend", OBSERVER_BACKEND_PROBE);
@@ -200,11 +200,11 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `dbg` module lifecycle matches OTP 29.0.1.
+/// DREAM's `dbg` module lifecycle matches OTP 29.0.5.
 #[test]
 fn dream_dbg_lifecycle_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dbg lifecycle sweep requires mise OTP 29.0.1");
+        eprintln!("skip: dbg lifecycle sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("dbg-lifecycle", DBG_LIFECYCLE_PROBE);
@@ -259,11 +259,11 @@ main(_) ->
 "#;
 
 /// DREAM's `scheduler` module returns structurally correct results matching
-/// OTP 29.0.1. Values (wall-clock counters) are not compared.
+/// OTP 29.0.5. Values (wall-clock counters) are not compared.
 #[test]
 fn dream_scheduler_module_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: scheduler sweep requires mise OTP 29.0.1");
+        eprintln!("skip: scheduler sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("scheduler", SCHEDULER_PROBE);
@@ -340,7 +340,7 @@ burn(N, Acc) -> burn(N - 1, Acc + N).
 #[test]
 fn dream_msacc_available_and_print_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: msacc sweep requires mise OTP 29.0.1");
+        eprintln!("skip: msacc sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("msacc", MSACC_PROBE);
@@ -409,11 +409,11 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `sasl`/`release_handler` surface matches OTP 29.0.1.
+/// DREAM's `sasl`/`release_handler` surface matches OTP 29.0.5.
 #[test]
 fn dream_sasl_release_handler_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: sasl sweep requires mise OTP 29.0.1");
+        eprintln!("skip: sasl sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("sasl", SASL_PROBE);
@@ -470,7 +470,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `system_information` surface matches OTP 29.0.1.
+/// DREAM's `system_information` surface matches OTP 29.0.5.
 ///
 /// `sanity_check/0` runs without the gen_server. `load_report/2` is called
 /// with a pre-built report term to bypass the `report()` internal which
@@ -481,7 +481,7 @@ main(_) ->
 #[test]
 fn dream_system_information_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: system_information sweep requires mise OTP 29.0.1");
+        eprintln!("skip: system_information sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("sys-info", SYSTEM_INFORMATION_PROBE);

@@ -1,5 +1,5 @@
 //! Differential pin for `erlang:get_module_info/2` on ERTS preloaded modules,
-//! DREAM vs the pinned OTP 29.0.1.
+//! DREAM vs the pinned OTP 29.0.5.
 //!
 //! ## The gap this guards
 //!
@@ -19,7 +19,7 @@
 //! gen_server mid-query (`xref:q(S, "XU")` throws), which is exactly the
 //! regression `dream_xref_live_analysis_diff` caught.
 //!
-//! ## The OTP contract (differential-verified, OTP 29.0.1)
+//! ## The OTP contract (differential-verified, OTP 29.0.5)
 //!
 //! A preloaded module is loaded from a STRIPPED image baked into the ERTS
 //! executable at build time. So for every preloaded module:

@@ -544,7 +544,7 @@ fn fun_info_refc_local_is_one_external_is_undefined() {
     // OTP `erl_bif_info.c` `fun_info_2` case `am_refc`:
     //   local fun  -> make_small(1)   => {refc, 1}
     //   external   -> am_undefined    => {refc, undefined}
-    // Verified against OTP 29.0.1 oracle (funrefc:main/0).
+    // Verified against OTP 29.0.5 oracle (funrefc:main/0).
     assert_eq!(fun_info(&local_fun(vec![]), "refc"), int(1));
     assert_eq!(fun_info(&external_fun(), "refc"), atom_term("undefined"));
 }

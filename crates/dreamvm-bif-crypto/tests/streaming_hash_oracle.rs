@@ -12,7 +12,7 @@
 //! `supports/0` that the streaming path cannot start (the `md4` gap fixed
 //! alongside this test) is an observable OTP divergence.
 //!
-//! Golden one-shot bytes captured from OTP 29.0.1 (`mise.toml`-pinned) for the
+//! Golden one-shot bytes captured from OTP 29.0.5 (`mise.toml`-pinned) for the
 //! input `"The quick brown fox jumps over the lazy dog"`.
 
 use dreamvm_bif_crypto::BifTable;
@@ -51,7 +51,7 @@ fn term_bytes(t: &Term) -> Vec<u8> {
 
 const DATA: &[u8] = b"The quick brown fox jumps over the lazy dog";
 
-/// `(algo, one_shot_golden_hex)` from OTP 29.0.1. Covers the full fixed-length
+/// `(algo, one_shot_golden_hex)` from OTP 29.0.5. Covers the full fixed-length
 /// set advertised by `crypto:supports(hashs)`.
 fn fixed_hash_goldens() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -130,7 +130,7 @@ fn streaming_hash_equals_one_shot_and_otp() {
         assert_eq!(
             hex(&term_bytes(&one_shot)),
             golden,
-            "crypto:hash({algo}) one-shot must match OTP 29.0.1"
+            "crypto:hash({algo}) one-shot must match OTP 29.0.5"
         );
 
         // Streaming: init -> update(head) -> update(tail) -> final.

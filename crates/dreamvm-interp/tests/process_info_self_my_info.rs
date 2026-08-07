@@ -16,7 +16,7 @@
 //! breaking supervisor restart-intensity accounting (the supervisor-
 //! correctness bug this guards).
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `escript`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `escript`):
 //!   probe/0 -> {[{dk, dv}], [m1, m2]}
 
 use dreamvm_term::{ReprView, Term};

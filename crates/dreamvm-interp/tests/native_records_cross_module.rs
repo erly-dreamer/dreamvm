@@ -12,11 +12,11 @@
 //!      `badrecord`; now it works like OTP.
 //!   2. **Cross-module instance flow** -- B creates the record, A reads it.
 //!   3. **term_to_binary / binary_to_term** (RECORD_EXT, tag 67) -- byte-for-byte
-//!      against the OTP 29.0.1 wire form, plus a round-trip.
+//!      against the OTP 29.0.5 wire form, plus a round-trip.
 //!   4. **Error shapes** -- unexported foreign create -> `{badrecord, {M, N}}`;
 //!      unknown foreign field -> `{badfield, {{M, N}, F}}`.
 //!
-//! Every expected value is what OTP 29.0.1 returns for the same call, captured
+//! Every expected value is what OTP 29.0.5 returns for the same call, captured
 //! from `escript` against the same `.beam` fixtures (compiled with the
 //! `mise.toml`-pinned OTP 29 erlc, `+deterministic`). The fixtures are real
 //! `.beam` per ADR 0008.
@@ -60,7 +60,7 @@ fn assert_returns(h: &Harness, func: &str, args: &[Term], expected: &str) {
     let want = parse(expected);
     assert_eq!(
         got, want,
-        "xrec_user:{func}{args:?}: DREAM returned {got:?}, OTP 29.0.1 returns {want:?}"
+        "xrec_user:{func}{args:?}: DREAM returned {got:?}, OTP 29.0.5 returns {want:?}"
     );
 }
 
@@ -136,7 +136,7 @@ fn local_unexported_record_access_still_works() {
 // 3: RECORD_EXT (term_to_binary / binary_to_term)
 // ---------------------------------------------------------------------------
 
-/// The exact bytes OTP 29.0.1 emits for `term_to_binary(#xrec_defs:vec{x=11,
+/// The exact bytes OTP 29.0.5 emits for `term_to_binary(#xrec_defs:vec{x=11,
 /// y=22})` (captured from the same `.beam`):
 ///
 /// ```text
@@ -163,7 +163,7 @@ fn term_to_binary_native_record_matches_otp_wire() {
     };
     assert_eq!(
         bytes, VEC_11_22_WIRE,
-        "term_to_binary(#xrec_defs:vec{{x=11,y=22}}) must byte-match OTP 29.0.1 RECORD_EXT"
+        "term_to_binary(#xrec_defs:vec{{x=11,y=22}}) must byte-match OTP 29.0.5 RECORD_EXT"
     );
 }
 

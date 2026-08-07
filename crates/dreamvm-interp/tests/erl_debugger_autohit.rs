@@ -12,7 +12,7 @@
 //! (`ProcessImpl::op_line_marker`) checks the debugger's line-breakpoint
 //! registry on each `line` marker and fires the identical notify + suspend path.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc +beam_debug_info` + `erl +D`):
+//! OTP 29.0.5 oracle (verified live, `erlc +beam_debug_info` + `erl +D`):
 //!   erl_debugger_autohit_test:run/0 ->
 //!     {true, {erl_debugger_autohit_test, target, 1}, 26, suspended, 43}
 //!
@@ -58,7 +58,7 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
          when the worker runs the line (no explicit erts_internal:breakpoint/4): \
          the debugger observes {{breakpoint, Pid, {{M,target,1}}, 26, Resume}}, \
          the worker suspends until Resume() fires, then returns target(21)=43 \
-         (differential vs OTP 29.0.1 +beam_debug_info +D)"
+         (differential vs OTP 29.0.5 +beam_debug_info +D)"
     );
 }
 
@@ -66,7 +66,7 @@ fn debugger_autohit_line_breakpoint_suspends_and_resumes() {
 /// `{error, {badkey, Module}}` (the OTP taxonomy verdict supplied by the
 /// interpreter's `try_intercept_erl_debugger_breakpoint_badkey`).
 ///
-/// OTP 29.0.1 oracle (`erl +D`):
+/// OTP 29.0.5 oracle (`erl +D`):
 ///   erl_debugger_autohit_test:badkey/0 ->
 ///     {error, {badkey, no_such_module_xyzzy}}
 #[test]
@@ -90,6 +90,6 @@ fn debugger_breakpoint_badkey_on_unloaded_module() {
     assert_eq!(
         result, expected,
         "erl_debugger:breakpoint/3 on an unloaded module must return \
-         {{error, {{badkey, Module}}}} (differential vs OTP 29.0.1 +D)"
+         {{error, {{badkey, Module}}}} (differential vs OTP 29.0.5 +D)"
     );
 }

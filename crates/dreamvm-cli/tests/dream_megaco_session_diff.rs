@@ -41,7 +41,7 @@
 //! path makes the very first `handle_connect` raise `undef` and the connection
 //! is refused, which this test catches as a hard divergence.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/megaco/src/app/megaco.erl` -- `start_user`/`connect`/`call`/
 //!   `disconnect`/`user_info`/`conn_info`.
@@ -60,7 +60,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -306,7 +306,7 @@ fn normalize(stdout: &str) -> String {
 #[test]
 fn dream_megaco_mg_mgc_session_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_megaco_mg_mgc_session_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_megaco_mg_mgc_session_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let Some(megaco_dir) = megaco_app_dir(&otp_root) else {

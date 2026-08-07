@@ -22,13 +22,13 @@
 //!
 //! The driver is the committed `tprof_driver.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/tprof_driver.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1. It loads the *real* OTP `tprof.beam` from the
+//! `mise.toml`-pinned OTP 29.0.5. It loads the *real* OTP `tprof.beam` from the
 //! pinned install's `tools` ebin and runs it on the DREAM interpreter. The
 //! per-MFA hit counts are deterministic (the call structure is fixed), so they
 //! are asserted by value; the volatile per-call measurement (microseconds for
 //! call_time, heap words for call_memory) is summed-then-dropped by the driver.
 //!
-//! ## Oracle (C BEAM, OTP 29.0.1)
+//! ## Oracle (C BEAM, OTP 29.0.5)
 //!
 //! ```text
 //! $ escript run_oracle.escript   % calls tprof_driver:run/0
@@ -45,7 +45,7 @@
 //! C BEAM; an integer-only driver would record zero words even on a VM that
 //! fully supports call_memory, making the differential vacuous.
 //!
-//! ## call_memory Words oracle (C BEAM, OTP 29.0.1)
+//! ## call_memory Words oracle (C BEAM, OTP 29.0.5)
 //!
 //! Reading the raw per-MFA `{Count, Words}` (before the driver's `summarize`
 //! drops the Words column) gives, on C BEAM:
@@ -111,7 +111,7 @@
 //!
 //! OTP source: `lib/tools/src/tprof.erl` (`combine_trace`, `collect_trace`,
 //! `enable_pattern`) + `lib/kernel/src/trace.erl` (`trace_info_item_result`
-//! call_memory shape) verified against the OTP 29.0.1 tag.
+//! call_memory shape) verified against the OTP 29.0.5 tag.
 
 use std::sync::Arc;
 

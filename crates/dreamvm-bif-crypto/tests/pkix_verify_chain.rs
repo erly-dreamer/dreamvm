@@ -27,7 +27,7 @@
 //!
 //! ## Provenance
 //!
-//! Every vector below is a real OTP 29.0.1 (mise-pinned) output:
+//! Every vector below is a real OTP 29.0.5 (mise-pinned) output:
 //! `crypto:sign(ecdsa, Digest, Msg, [D, Curve])` over the fixed `MSG`, with
 //! `crypto:verify(...)` confirming `true` on the producing node before capture.
 //! DER-encoded signatures, uncompressed SEC1 points -- the exact shapes
@@ -82,7 +82,7 @@ const MSG: &str =
 fn ecdsa_verify_is_digest_curve_independent() {
     let tbl = BifTable::new();
     let msg = hex(MSG);
-    // (curve, digest, point_hex, sig_hex) -- all real OTP 29.0.1 vectors.
+    // (curve, digest, point_hex, sig_hex) -- all real OTP 29.0.5 vectors.
     let cases: &[(&str, &str, &str, &str)] = &[
         (
             "secp256r1",
@@ -174,7 +174,7 @@ fn ecdsa_tampered_signature_is_false_not_spurious_true() {
     );
 }
 
-/// A malformed EC public-key point raises `badarg`, matching OTP 29.0.1: a point
+/// A malformed EC public-key point raises `badarg`, matching OTP 29.0.5: a point
 /// that is not a curve element raises badarg ("Could not get ECDSA public key").
 /// A bad point must NOT silently become `false` -- that would mask a bad key.
 #[test]

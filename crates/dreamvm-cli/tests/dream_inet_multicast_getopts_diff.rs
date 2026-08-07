@@ -1,6 +1,6 @@
 //! Differential coverage of `inet:getopts` for the IPv4 multicast controls
 //! (`multicast_ttl`, `multicast_loop`) across classic TCP and UDP sockets vs
-//! OTP 29.0.1.
+//! OTP 29.0.5.
 //!
 //! Root cause (verified against `inet_drv.c` + live OTP): OTP's inet driver
 //! reads `multicast_ttl` / `multicast_loop` through `IPPROTO_IP /
@@ -109,7 +109,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// `inet:getopts([multicast_ttl | multicast_loop])` produces byte-identical
-/// results on DREAM (`dreamvm escript`) and OTP 29.0.1 (`escript`) across
+/// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`) across
 /// connected-TCP, TCP-listen, UDP, and IPv6 sockets. Both VMs share the kernel,
 /// so the live getsockopt reads must agree exactly.
 #[test]
@@ -122,7 +122,7 @@ fn dream_inet_multicast_getopts_matches_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 7,
-        "sanity: OTP 29.0.1 multicast-getopts driver emitted too few lines ({}); \
+        "sanity: OTP 29.0.5 multicast-getopts driver emitted too few lines ({}); \
          the driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -131,7 +131,7 @@ fn dream_inet_multicast_getopts_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet multicast getopts diverged from OTP 29.0.1 (a divergence means \
+        "DREAM inet multicast getopts diverged from OTP 29.0.5 (a divergence means \
          DREAM returned {{error, einval}} or a stale value where OTP reads the live \
          IP_MULTICAST_TTL / IP_MULTICAST_LOOP)"
     );

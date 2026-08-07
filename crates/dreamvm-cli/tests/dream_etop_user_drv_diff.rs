@@ -30,7 +30,7 @@
 //! same probe, so an OTP behavior change is visible without a hand-copied
 //! golden.
 //!
-//! OTP citation: OTP 29.0.1.
+//! OTP citation: OTP 29.0.5.
 
 mod support;
 
@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -124,7 +124,7 @@ fn res_lines(stdout: &str) -> Vec<String> {
 #[test]
 fn start_interactive_noshell_raw_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: start_interactive_noshell_raw_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: start_interactive_noshell_raw_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir("startint");
@@ -164,7 +164,7 @@ fn start_interactive_noshell_raw_matches_otp() {
             "RES:cooked=ok".to_string(),
             "RES:again={error,enotsup}".to_string(),
         ],
-        "OTP 29.0.1 oracle drifted -- regenerate the expected start_interactive shapes"
+        "OTP 29.0.5 oracle drifted -- regenerate the expected start_interactive shapes"
     );
     assert_eq!(
         dream, otp,
@@ -190,7 +190,7 @@ fn start_interactive_noshell_raw_matches_otp() {
 #[test]
 fn start_interactive_zero_arity_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: start_interactive_zero_arity_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: start_interactive_zero_arity_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir("startint0");
@@ -226,7 +226,7 @@ fn start_interactive_zero_arity_matches_otp() {
 
     // OTP oracle: first call -> ok (old-shell fallback on non-tty,
     // shell_started flips to true), second call -> already_started.
-    // Verified against OTP 29.0.1: user_drv.erl server/3 clause at
+    // Verified against OTP 29.0.5: user_drv.erl server/3 clause at
     // shell_started=false catches enotsup for not-IsTTY, sets shell_started=old,
     // then the undefined initial_shell path calls init_local_shell -> reply ok.
     // The second call hits the shell_started != false guard (line 465) -> already_started.
@@ -236,7 +236,7 @@ fn start_interactive_zero_arity_matches_otp() {
             "RES:first=ok".to_string(),
             "RES:second={error,already_started}".to_string(),
         ],
-        "OTP 29.0.1 oracle drifted -- regenerate expected user_drv:start_shell/1 shapes"
+        "OTP 29.0.5 oracle drifted -- regenerate expected user_drv:start_shell/1 shapes"
     );
     assert_eq!(
         dream, otp,
@@ -259,7 +259,7 @@ fn start_interactive_zero_arity_matches_otp() {
 #[test]
 fn init_send_does_not_raise_badarg() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: init_send_does_not_raise_badarg requires mise OTP 29.0.1");
+        eprintln!("skip: init_send_does_not_raise_badarg requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir("initsend");
@@ -294,7 +294,7 @@ fn init_send_does_not_raise_badarg() {
     assert_eq!(
         otp,
         vec!["RES:send=ok".to_string()],
-        "OTP 29.0.1 oracle: init process must be registered; send must succeed"
+        "OTP 29.0.5 oracle: init process must be registered; send must succeed"
     );
     assert_eq!(
         dream, otp,
@@ -315,7 +315,7 @@ fn init_send_does_not_raise_badarg() {
 #[test]
 fn etop_text_report_reaches_output_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: etop_text_report_reaches_output_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: etop_text_report_reaches_output_like_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir("etop");

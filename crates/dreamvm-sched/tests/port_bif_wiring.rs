@@ -141,7 +141,7 @@ fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
 #[test]
 fn open_port_spawn_executable_returns_port() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     // /bin/true is POSIX-standard; skip if absent.
@@ -185,11 +185,11 @@ fn open_port_spawn_executable_returns_port() {
 /// `erlang:crc32/1` is implemented (needed by `peer.erl`'s `encode_port_data`).
 ///
 /// OTP: `erlang:crc32(<<"hello">>) =:= 907060870`.
-/// Verified against OTP 29.0.1 in an `erl -noshell -eval` session.
+/// Verified against OTP 29.0.5 in an `erl -noshell -eval` session.
 #[test]
 fn crc32_1_matches_otp_reference_value() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
 
@@ -209,7 +209,7 @@ fn crc32_1_matches_otp_reference_value() {
         // OTP: erlang:crc32(<<"hello">>) =:= 907060870
         ReprView::Int(n) => assert_eq!(
             n, 907_060_870,
-            "crc32(<<\"hello\">>) must equal 907060870 (OTP 29.0.1 reference)"
+            "crc32(<<\"hello\">>) must equal 907060870 (OTP 29.0.5 reference)"
         ),
         _ => panic!("expected integer, got {value:?}"),
     }
@@ -223,7 +223,7 @@ fn crc32_1_matches_otp_reference_value() {
 #[test]
 fn crc32_2_with_initial_zero_matches_crc32_1() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
 
@@ -257,7 +257,7 @@ fn crc32_2_with_initial_zero_matches_crc32_1() {
 #[test]
 fn port_info_1_returns_proplist_for_open_port() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let bin_true = if Path::new("/bin/true").exists() {
@@ -296,12 +296,12 @@ fn port_info_1_returns_proplist_for_open_port() {
 }
 
 /// An unknown `port_info/2` item raises `badarg`, while an unresolved
-/// registered name returns `undefined`. Verified against the pinned OTP 29.0.1
+/// registered name returns `undefined`. Verified against the pinned OTP 29.0.5
 /// runtime and `erl_bif_port.c::erts_internal_port_info_1/2`.
 #[test]
 fn port_info_distinguishes_unknown_item_from_missing_name() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     if !Path::new("/bin/cat").exists() {
@@ -353,7 +353,7 @@ fn port_info_distinguishes_unknown_item_from_missing_name() {
 #[test]
 fn port_info_2_charges_the_port_operation_reductions() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     if !Path::new("/bin/cat").exists() {
@@ -408,7 +408,7 @@ fn port_info_2_charges_the_port_operation_reductions() {
 /// raise `badarg`) -- the BIF send path is wired for ports, identical to the
 /// `Port ! {self(), {command, Data}}` operator.
 ///
-/// Differential reference (OTP 29.0.1, verified in an `erl -noshell` session):
+/// Differential reference (OTP 29.0.5, verified in an `erl -noshell` session):
 /// `erlang:send(P, {self(), {command, <<"hi\n">>}})` returns the message and
 /// `/bin/cat` echoes `{P, {data, "hi\n"}}` back -- byte-identical to `P ! ...`.
 /// Before this fix, DREAM's `erlang:send/2` BIF had no `port_table` and routed
@@ -418,7 +418,7 @@ fn port_info_2_charges_the_port_operation_reductions() {
 #[test]
 fn send_2_to_port_command_reaches_port_like_bang() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     if !Path::new("/bin/cat").exists() {
@@ -477,7 +477,7 @@ fn send_2_to_port_command_reaches_port_like_bang() {
 #[test]
 fn tail_position_port_command_trap_resumes_into_caller() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     if !Path::new("/bin/cat").exists() {
@@ -523,7 +523,7 @@ fn tail_position_port_command_trap_resumes_into_caller() {
 /// A malformed `erlang:send(Port, Msg)` surfaces a `badsig` exit signal to the
 /// port's owner -- `{'EXIT', Port, badsig}` for a trapping owner.
 ///
-/// Differential reference (OTP 29.0.1, verified in an `erl -noshell` session):
+/// Differential reference (OTP 29.0.5, verified in an `erl -noshell` session):
 /// ```erlang
 /// process_flag(trap_exit, true),
 /// P = open_port({spawn_executable, "/bin/cat"}, []),
@@ -539,7 +539,7 @@ fn tail_position_port_command_trap_resumes_into_caller() {
 #[test]
 fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     if !Path::new("/bin/cat").exists() {
@@ -580,7 +580,7 @@ fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
                     a.atom().as_str(),
                     "badsig",
                     "malformed erlang:send/2 to a port must surface reason `badsig` \
-                     (OTP 29.0.1 reference)"
+                     (OTP 29.0.5 reference)"
                 ),
                 other => panic!("expected `badsig` atom, got {other:?}"),
             }
@@ -695,7 +695,7 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
 /// `erlang:send/2` BIF leg above so a regression in either dispatch site is
 /// caught.
 ///
-/// Differential reference (OTP 29.0.1):
+/// Differential reference (OTP 29.0.5):
 /// ```erlang
 /// process_flag(trap_exit, true),
 /// P = open_port({spawn_executable, "/bin/cat"}, []),
@@ -711,7 +711,7 @@ fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
 #[test]
 fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     if !Path::new("/bin/cat").exists() {
@@ -753,7 +753,7 @@ fn bang_operator_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
                 ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
                     "badsig",
-                    "malformed `Port ! Msg` must surface reason `badsig` (OTP 29.0.1)"
+                    "malformed `Port ! Msg` must surface reason `badsig` (OTP 29.0.5)"
                 ),
                 other => panic!("expected `badsig` atom, got {other:?}"),
             }

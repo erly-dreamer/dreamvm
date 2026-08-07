@@ -1,5 +1,5 @@
 //! Live `typer` spec-inference + dialyzer opaque/`format_warning` differential
-//! vs OTP 29.0.1. The companion to `dream_dialyzer_live_analysis_diff.rs`: that
+//! vs OTP 29.0.5. The companion to `dream_dialyzer_live_analysis_diff.rs`: that
 //! battery pins the `dialyzer:run/1` warning *set*; this one pins the two
 //! surfaces the brief calls out as the remaining high-yield exactness spots and
 //! which had no coverage:
@@ -52,7 +52,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -119,7 +119,7 @@ tag(X) -> {ok, X}.\n\
 pick([H|_]) -> H;\n\
 pick([]) -> empty.\n";
 
-/// `typer` infers identical `-spec` annotations on DREAM and OTP 29.0.1.
+/// `typer` infers identical `-spec` annotations on DREAM and OTP 29.0.5.
 ///
 /// typer is the spec *annotator* -- a wholly separate driver from dialyzer
 /// (`typer.beam`, `-run typer start`). It cracks the `.beam`'s abstract code,
@@ -132,7 +132,7 @@ pick([]) -> empty.\n";
 #[test]
 fn dream_typer_specs_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_typer_specs_match_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_typer_specs_match_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = fresh_dir("typer");
@@ -160,7 +160,7 @@ fn dream_typer_specs_match_otp() {
 
     assert_eq!(
         dream_out, otp_out,
-        "DREAM typer inferred a different -spec set than OTP 29.0.1 (a \
+        "DREAM typer inferred a different -spec set than OTP 29.0.5 (a \
          divergence routes into the DREAM loader / beam_lib / abstract-code / \
          erl_types layer, never typer.beam)\nOTP:\n{otp_out}\nDREAM:\n{dream_out}"
     );
@@ -237,7 +237,7 @@ main([Dir, Plt]) ->
 #[test]
 fn dream_opaque_format_warning_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_opaque_format_warning_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_opaque_format_warning_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = fresh_dir("opaque");
@@ -274,7 +274,7 @@ fn dream_opaque_format_warning_matches_otp() {
     assert_eq!(
         dream_out, otp_out,
         "DREAM dialyzer:format_warning/2 on an opaque-type misuse diverged from \
-         OTP 29.0.1 (the opaque-type rendering or the re:run line-wrap routes \
+         OTP 29.0.5 (the opaque-type rendering or the re:run line-wrap routes \
          into the DREAM erl_types / re / erl_pp layer, never dialyzer.beam)\n\
          OTP:\n{otp_out}\nDREAM:\n{dream_out}"
     );

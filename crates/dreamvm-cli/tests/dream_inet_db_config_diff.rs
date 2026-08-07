@@ -1,4 +1,4 @@
-//! Differential sweep of the `inet_db` config / resolver cache vs OTP 29.0.1.
+//! Differential sweep of the `inet_db` config / resolver cache vs OTP 29.0.5.
 //!
 //! `inet_db` is the kernel resolver-configuration server: it owns the resolver
 //! options (`lookup`, `domain`, `search`, `nameservers`, `timeout`, `retry`,
@@ -6,7 +6,7 @@
 //! `inet:get_rc/0` view. It runs as real kernel bytecode (`inet_db.erl`) over
 //! DREAM's ETS registry; a divergence routes into the DREAM BIF / ETS / boot
 //! layer, never `inet_db.beam`. This test drives the surface through
-//! `dreamvm escript` and asserts byte-identity with OTP 29.0.1 on the same driver.
+//! `dreamvm escript` and asserts byte-identity with OTP 29.0.5 on the same driver.
 //!
 //! A prior lane fixed the `inet_udp:open` boot probe and the dotless-host domain
 //! default; this sweep is the regression lock confirming the resolver-config
@@ -110,7 +110,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 
 /// The whole `inet_db` resolver-config surface produces byte-identical results
 /// on DREAM (`dreamvm escript` -- real `inet_db.beam` over DREAM's ETS) and OTP
-/// 29.0.1 (`escript`). OTP runs live as a sanity gate so a baseline drift fails
+/// 29.0.5 (`escript`). OTP runs live as a sanity gate so a baseline drift fails
 /// loudly. This locks the dotless-host `domain`/`search` `[]` default and the
 /// `res_option` / `set_lookup` / `add_host` / `del_host` shapes.
 #[test]
@@ -123,7 +123,7 @@ fn dream_inet_db_config_matches_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 25,
-        "sanity: OTP 29.0.1 inet_db driver emitted too few lines ({}); the driver \
+        "sanity: OTP 29.0.5 inet_db driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -132,7 +132,7 @@ fn dream_inet_db_config_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet_db config result diverged from OTP 29.0.1 \
+        "DREAM inet_db config result diverged from OTP 29.0.5 \
          (a divergence routes into the DREAM BIF / ETS / boot layer, never inet_db.beam)"
     );
 }

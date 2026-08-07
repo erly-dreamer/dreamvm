@@ -79,7 +79,7 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // lowers cleanly through the kernel autoload sweep. Pinned green here so
     // a future opcode regression on any of the three surfaces fires loudly.
     ("unicode", Expect::Ok),
-    // OTP 29.0.1: `rand.beam` uses opcode `bif3` (num 185); lowering landed
+    // OTP 29.0.5: `rand.beam` uses opcode `bif3` (num 185); lowering landed
     // (see Instruction::Bif3 + op_bif3 in dreamvm-interp). Pinned green
     // here so a future opcode regression fires loudly.
     ("rand", Expect::Ok),

@@ -84,7 +84,7 @@
 //!
 //! ## Reference
 //!
-//! OTP source: `lib/tools/src/tprof.erl` (verified against OTP 29.0.1 tag,
+//! OTP source: `lib/tools/src/tprof.erl` (verified against OTP 29.0.5 tag,
 //! `~/github/erlang/otp/lib/tools/src/tprof.erl`).
 
 use dreamvm_atom_table::AtomTable;

@@ -49,11 +49,11 @@
 //! microseconds satisfy that contract and match the existing
 //! `erts_internal:scheduler_wall_time` accumulators DREAM already exposed.
 //!
-//! # Differential contract (vs OTP 29.0.1)
+//! # Differential contract (vs OTP 29.0.5)
 //!
 //! The values are timing-dependent, so this is a *shape + invariant* oracle
 //! rather than a byte oracle (a fixed-value oracle would lie). Verified against
-//! OTP 29.0.1 (`mise`-pinned `erl`):
+//! OTP 29.0.5 (`mise`-pinned `erl`):
 //!
 //! - `statistics(scheduler_wall_time)` is `undefined` while disabled.
 //! - `system_flag(scheduler_wall_time, true)` returns the prior `false`;

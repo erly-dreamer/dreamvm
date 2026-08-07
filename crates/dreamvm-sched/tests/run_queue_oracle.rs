@@ -2,7 +2,7 @@
 //!
 //! # Purpose
 //!
-//! Pins the OTP 29.0.1 observable SHAPES and INVARIANTS for the run-queue
+//! Pins the OTP 29.0.5 observable SHAPES and INVARIANTS for the run-queue
 //! statistics surface, driven through the full VM stack via the
 //! `run_queue_probe` fixture:
 //!
@@ -31,7 +31,7 @@
 //!   `erts_runqs_to_read_count()` which walks the run queues.
 //!   `erts/preloaded/src/erlang.erl::statistics/1` spec lines 9390-9425.
 //!
-//! OTP 29.0.1 on a 32-scheduler host with a single escript process:
+//! OTP 29.0.5 on a 32-scheduler host with a single escript process:
 //!   `run_queue = 1` (the process itself was just scheduled)
 //!   `run_queue_lengths = [0,1,0,...,0]` (32 normal queues)
 //!   `run_queue_lengths_all = [0,1,0,...,0,0,0]` (34 total including dirty)
@@ -48,7 +48,7 @@
 //! # ADR 0008
 //!
 //! Real `.beam` fixture (`run_queue_probe`) compiled against the mise-pinned
-//! OTP 29.0.1. The oracle asserts the SHAPES and INVARIANTS that both OTP
+//! OTP 29.0.5. The oracle asserts the SHAPES and INVARIANTS that both OTP
 //! and DREAM must satisfy -- exact queue lengths are not asserted (timing
 //! dependent), but the invariants RQ == TRQL and RQ == sum(RQL) are exact.
 
@@ -96,7 +96,7 @@ fn find_bool(proplist: &Term, key: &str) -> bool {
 /// startup processes, this produced `{run_queue, 32}` instead of `{run_queue, 0}`,
 /// and `run_queue_lengths` displayed as the charlist `" "` (ASCII 32 = space).
 ///
-/// OTP 29.0.1 oracle: all 14 `run_queue_probe:shapes()` entries return `true`.
+/// OTP 29.0.5 oracle: all 14 `run_queue_probe:shapes()` entries return `true`.
 #[test]
 fn statistics_run_queue_not_process_count_proxy() {
     let proplist = run_probe();
@@ -133,6 +133,6 @@ fn statistics_run_queue_not_process_count_proxy() {
          proplist: {proplist:?}\n\
          Most likely cause: statistics(run_queue) / run_queue_lengths is returning\n\
          the total process count instead of the scheduler run queue length.\n\
-         OTP 29.0.1 oracle: all entries are `true`."
+         OTP 29.0.5 oracle: all entries are `true`."
     );
 }

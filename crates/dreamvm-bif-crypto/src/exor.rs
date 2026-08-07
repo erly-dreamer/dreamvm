@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn xor_accepts_iodata_list_of_bytes() {
-        // OTP 29.0.1: crypto:exor([1, 2, 3], [4, 5, 6]) -> <<5, 7, 5>>.
+        // OTP 29.0.5: crypto:exor([1, 2, 3], [4, 5, 6]) -> <<5, 7, 5>>.
         // OTP's wrapper flattens iodata before the NIF; DREAM must too.
         let a = list(&[Term::int(1), Term::int(2), Term::int(3)]);
         let b = list(&[Term::int(4), Term::int(5), Term::int(6)]);
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn xor_accepts_mixed_binary_and_list_iodata() {
-        // OTP 29.0.1: crypto:exor([<<1>>, 2], [<<3>>, 4]) -> <<2, 6>>.
+        // OTP 29.0.5: crypto:exor([<<1>>, 2], [<<3>>, 4]) -> <<2, 6>>.
         // 1^3=2, 2^4=6.
         let a = list(&[binary(&[1]), Term::int(2)]);
         let b = list(&[binary(&[3]), Term::int(4)]);

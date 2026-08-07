@@ -3,7 +3,7 @@
 //! The committed `crypto_oracle.toml` covers `crypto:mac(hmac, ...)`
 //! exhaustively but has zero `cmac` / `poly1305` entries, even though both
 //! are advertised by `crypto:supports(macs)`. This file closes that gap with
-//! known-answer vectors captured from OTP 29.0.1 (the `mise.toml`-pinned
+//! known-answer vectors captured from OTP 29.0.5 (the `mise.toml`-pinned
 //! reference) via `escript` + `binary:encode_hex/1`.
 //!
 //! Crypto is byte-exact: a wrong MAC byte is a silent compatibility break, so
@@ -56,7 +56,7 @@ const K32: &[u8] = b"0123456789abcdef0123456789abcdef";
 const DATA: &[u8] = b"The quick brown fox jumps over the lazy dog";
 
 // ---------------------------------------------------------------------------
-// CMAC -- AES-CMAC (RFC 4493), KAT vs OTP 29.0.1
+// CMAC -- AES-CMAC (RFC 4493), KAT vs OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -73,7 +73,7 @@ fn cmac_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&out)),
             *expected,
-            "crypto:mac(cmac, {sub}, ...) must match OTP 29.0.1"
+            "crypto:mac(cmac, {sub}, ...) must match OTP 29.0.5"
         );
     }
 }
@@ -93,7 +93,7 @@ fn cmac_ecb_subcipher_errors() {
 }
 
 // ---------------------------------------------------------------------------
-// Poly1305 (RFC 8439), KAT vs OTP 29.0.1
+// Poly1305 (RFC 8439), KAT vs OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -111,12 +111,12 @@ fn poly1305_matches_otp() {
     assert_eq!(
         hex(&term_bytes(&out)),
         "db43e12c7422262b2b1a0d7802892735",
-        "crypto:mac(poly1305, ...) must match OTP 29.0.1"
+        "crypto:mac(poly1305, ...) must match OTP 29.0.5"
     );
 }
 
 /// RFC 8439 Section 2.5.2 canonical Poly1305 test vector, cross-confirmed
-/// against OTP 29.0.1. The 34-byte message also has a partial final block.
+/// against OTP 29.0.5. The 34-byte message also has a partial final block.
 #[test]
 fn poly1305_rfc8439_vector() {
     let table = BifTable::new();
@@ -148,13 +148,13 @@ fn poly1305_short_key_errors() {
 }
 
 // ---------------------------------------------------------------------------
-// HMAC over BLAKE2b/BLAKE2s/MD4, KAT vs OTP 29.0.1.
+// HMAC over BLAKE2b/BLAKE2s/MD4, KAT vs OTP 29.0.5.
 //
 // OTP 29's `crypto:mac(hmac, blake2b|blake2s|md4, ...)` produces a MAC (probed
 // live), and DREAM advertises all three in `crypto:supports(hashs)`. An earlier
 // DREAM version raised `notsup` for these HMAC sub-types -- a claimed-but-broken
 // divergence (a `supports`-gated caller would crash where OTP succeeds), now
-// fixed. The expected bytes are captured from OTP 29.0.1 with key `K16` over
+// fixed. The expected bytes are captured from OTP 29.0.5 with key `K16` over
 // `DATA` (the same shape the CMAC vectors use).
 // ---------------------------------------------------------------------------
 
@@ -180,7 +180,7 @@ fn hmac_blake2_and_md4_match_otp() {
         assert_eq!(
             hex(&term_bytes(&out)),
             expected_clean,
-            "crypto:mac(hmac, {hash}, ...) must match OTP 29.0.1"
+            "crypto:mac(hmac, {hash}, ...) must match OTP 29.0.5"
         );
     }
 }

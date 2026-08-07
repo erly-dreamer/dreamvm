@@ -4,7 +4,7 @@
 //! All tests run only on Unix (Linux / macOS), where `sh` is guaranteed.
 //! Windows is excluded via `#[cfg(unix)]`.
 //!
-//! Behaviour is pinned against OTP 29.0.1 (the `mise.toml` oracle); the
+//! Behaviour is pinned against OTP 29.0.5 (the `mise.toml` oracle); the
 //! `os:cmd` option set is exactly `max_size` + `exception_on_failure` (there
 //! is no `return => binary`), unknown keys are ignored, and the command runs
 //! under an absolute `/bin/sh` wrapped as `(<cmd>\n) </dev/null` with stdin
@@ -134,7 +134,7 @@ fn cmd_1_stderr_merged_into_output() {
 /// OTP wraps the command in a subshell `(<cmd>\n) </dev/null`; an empty body
 /// makes `(\n)` an empty subshell, which the shell reports as a syntax error.
 /// That diagnostic (merged from stderr) is the command output -- so the result
-/// is a non-empty charlist, matching C BEAM. Verified against OTP 29.0.1:
+/// is a non-empty charlist, matching C BEAM. Verified against OTP 29.0.5:
 /// `os:cmd("")` returns `"/bin/sh: line 2: syntax error ..."`.
 #[cfg(unix)]
 #[test]
@@ -199,7 +199,7 @@ fn cmd_2_max_size_infinity_is_no_cap() {
 /// defines `max_size` and `exception_on_failure`; an unrecognised key (here
 /// `return`) is silently ignored and the result is always a charlist.
 ///
-/// Verified against OTP 29.0.1: `os:cmd("echo x", #{return => binary})` returns
+/// Verified against OTP 29.0.5: `os:cmd("echo x", #{return => binary})` returns
 /// the list `"x\n"`, not a binary.
 #[cfg(unix)]
 #[test]
@@ -224,7 +224,7 @@ fn cmd_2_non_map_opts_is_badarg() {
 ///
 /// OTP's `get_option(Opt, Options, Default)` matches any map (`#{}`) and falls
 /// back to the default when a key is absent, so an unrecognised key never
-/// raises. Verified against OTP 29.0.1: `os:cmd("echo x", #{bogus => 1})`
+/// raises. Verified against OTP 29.0.5: `os:cmd("echo x", #{bogus => 1})`
 /// returns `"x\n"`.
 #[cfg(unix)]
 #[test]
@@ -239,7 +239,7 @@ fn cmd_2_unknown_opts_key_is_ignored() {
 /// `exception_on_failure => true` raises `error({command_failed, Result, Exit})`
 /// on a non-zero exit, where `Result` is the captured (stderr-merged) output.
 ///
-/// Verified against OTP 29.0.1:
+/// Verified against OTP 29.0.5:
 /// `os:cmd("echo out; exit 7", #{exception_on_failure => true})` raises
 /// `error({command_failed, "out\n", 7})`.
 #[cfg(unix)]
@@ -281,7 +281,7 @@ fn cmd_2_exception_on_failure_returns_output_on_success() {
 /// A command that exits non-zero still returns its output; the exit code is
 /// discarded (OTP does not surface it without `exception_on_failure`).
 ///
-/// Verified against OTP 29.0.1: `os:cmd("echo out; exit 3")` returns `"out\n"`.
+/// Verified against OTP 29.0.5: `os:cmd("echo out; exit 3")` returns `"out\n"`.
 #[cfg(unix)]
 #[test]
 fn cmd_1_nonzero_exit_still_returns_output() {
@@ -322,7 +322,7 @@ fn cmd_1_stdin_is_closed_so_reading_commands_terminate() {
 }
 
 /// A comment-only command produces a shell syntax error (the subshell body is
-/// empty), matching the empty-command case. Verified against OTP 29.0.1.
+/// empty), matching the empty-command case. Verified against OTP 29.0.5.
 #[cfg(unix)]
 #[test]
 fn cmd_1_comment_only_command_yields_syntax_error() {
@@ -337,7 +337,7 @@ fn cmd_1_comment_only_command_yields_syntax_error() {
 
 /// A command ending in a `#` comment with no trailing newline still runs: the
 /// wrapper inserts a `\n` after the command so the comment does not swallow the
-/// closing paren. Verified against OTP 29.0.1: returns `"hi\n"`.
+/// closing paren. Verified against OTP 29.0.5: returns `"hi\n"`.
 #[cfg(unix)]
 #[test]
 fn cmd_1_trailing_comment_without_newline_runs() {
@@ -473,13 +473,13 @@ fn getpid_0_matches_std_process_id() {
 // ---------------------------------------------------------------------------
 // os:version/0
 //
-// OTP 29.0.1: `os:version/0` is defined as `erlang:system_info(os_version)`,
+// OTP 29.0.5: `os:version/0` is defined as `erlang:system_info(os_version)`,
 // which on Linux returns `{Major, Minor, Release}` parsed from
 // `utsname.release` by three successive `get_number` calls
 // (`erts/emulator/sys/unix/sys.c::os_version`).  DREAM intercepts the call
 // natively using the same parser via `crate::os_info::os_version_triple`.
 //
-// Shape contract verified against OTP 29.0.1:
+// Shape contract verified against OTP 29.0.5:
 //   os:version() -> {7,0,12}  (on this host: Linux 7.0.12-arch1-1)
 // ---------------------------------------------------------------------------
 
@@ -514,7 +514,7 @@ fn version_0_is_a_non_negative_integer_triple() {
 /// split on `.`, take leading digits, stop at the first non-digit.
 /// The triple must match what a direct parse of that file would produce.
 ///
-/// Verified against OTP 29.0.1 on the same host:
+/// Verified against OTP 29.0.5 on the same host:
 ///   /proc/sys/kernel/osrelease = "7.0.12-arch1-1"
 ///   os:version()               = {7, 0, 12}
 #[cfg(target_os = "linux")]
@@ -577,14 +577,14 @@ fn version_0_matches_proc_osrelease_parse_on_linux() {
 // ---------------------------------------------------------------------------
 // os:perf_counter/{0,1}
 //
-// OTP 29.0.1: `os:perf_counter/0` returns a monotonically increasing integer
+// OTP 29.0.5: `os:perf_counter/0` returns a monotonically increasing integer
 // counter in native units (nanoseconds, 1e9 Hz on 64-bit Linux).
 // `os:perf_counter/1` converts to the given time unit exactly like
 // `erlang:convert_time_unit(os:perf_counter(), perf_counter, Unit)`.
 // DREAM backs this with the monotonic clock (same source as
 // `erlang:monotonic_time/0`).
 //
-// Shape verified against OTP 29.0.1:
+// Shape verified against OTP 29.0.5:
 //   os:perf_counter()              -> 417456410911100  (positive integer)
 //   os:perf_counter(millisecond)   -> 417456410         (positive integer)
 //   os:perf_counter(second)        -> 417456            (positive integer)
@@ -635,7 +635,7 @@ fn perf_counter_0_is_monotonically_non_decreasing() {
 /// OTP contract: `os:perf_counter(millisecond)` is
 /// `erlang:convert_time_unit(os:perf_counter(), perf_counter, millisecond)`.
 ///
-/// Verified against OTP 29.0.1: `os:perf_counter(millisecond)` returns a
+/// Verified against OTP 29.0.5: `os:perf_counter(millisecond)` returns a
 /// positive integer (the node uptime in milliseconds).
 #[test]
 fn perf_counter_1_millisecond_is_a_non_negative_integer() {

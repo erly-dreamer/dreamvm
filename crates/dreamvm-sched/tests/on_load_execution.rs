@@ -145,7 +145,7 @@ fn accepted_on_load_image_path(bifs: &BifTable) -> CodePath {
     let image = BootImage::build(
         BootImageHeader {
             schemas: SchemaVersions::CURRENT,
-            otp_release: "29.0.1".to_owned(),
+            otp_release: "29.0.5".to_owned(),
         },
         vec![source.clone()],
         vec![ModuleInput {
@@ -166,7 +166,7 @@ fn accepted_on_load_image_path(bifs: &BifTable) -> CodePath {
         zip_bytes,
         EMBEDDED_OTP_ROOT,
     ));
-    path.attach_boot_image(image.canonical_bytes().to_vec(), "29.0.1")
+    path.attach_boot_image(image.canonical_bytes().to_vec(), "29.0.5")
         .unwrap();
     path
 }
@@ -565,7 +565,7 @@ fn missing_wrapper_native_answer(_args: &[Term]) -> NativeOutcome {
 #[test]
 fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipped: mise erlc 29.0.1 not found");
+        eprintln!("skipped: mise erlc 29.0.5 not found");
         return;
     };
 
@@ -892,7 +892,7 @@ fn prim_file_on_load_short_circuit_even_when_body_returns_non_ok() {
     let erlc = match erlc_path() {
         Some(p) => p,
         None => {
-            eprintln!("skipped: mise erlc 29.0.1 not found");
+            eprintln!("skipped: mise erlc 29.0.5 not found");
             return;
         }
     };
@@ -940,7 +940,7 @@ fn prim_buffer_on_load_short_circuit_even_when_body_returns_non_ok() {
     let erlc = match erlc_path() {
         Some(p) => p,
         None => {
-            eprintln!("skipped: mise erlc 29.0.1 not found");
+            eprintln!("skipped: mise erlc 29.0.5 not found");
             return;
         }
     };

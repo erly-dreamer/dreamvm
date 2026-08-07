@@ -5,21 +5,21 @@
 //! engine (mirroring OTP's `db_prog_match`, shared between ETS `select` and
 //! tracing). This oracle drives a REAL traced execution of the
 //! `trace_matchspec.beam` fixture and asserts the exact sequence of trace
-//! messages a tracer receives matches what OTP 29.0.1 produces for the same
+//! messages a tracer receives matches what OTP 29.0.5 produces for the same
 //! match spec.
 //!
 //! ## Why this is a real-`.beam` oracle, not a mock
 //!
 //! The tracee is the committed `trace_matchspec.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/trace_matchspec.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1 (`cargo xtask gen-fixtures` +
+//! `mise.toml`-pinned OTP 29.0.5 (`cargo xtask gen-fixtures` +
 //! `check-fixture-provenance`). The interpreter runs the real bytecode, the
 //! real call-trace dispatch fires the real match-spec evaluator, and we assert
 //! on the actual trace tuples delivered to a tracer process's mailbox. A test
 //! that asserted on the evaluator's `TraceMatchResult` directly would be
 //! testing the engine, not the VM -- the anti-pattern this oracle avoids.
 //!
-//! ## Expected sequences (probed against OTP 29.0.1)
+//! ## Expected sequences (probed against OTP 29.0.5)
 //!
 //! The workload (`trace_matchspec:run_classify/0`) calls `classify/1` three
 //! times in a deterministic order: `classify(5)`, `classify(0)`,
@@ -39,7 +39,7 @@
 //!
 //! The `{caller}` and `{process_dump}` actions read the traced process's live
 //! stack at the call site, not through a cross-process snapshot. `{caller}`
-//! is the MFA of the frame making the call (probed against OTP 29.0.1:
+//! is the MFA of the frame making the call (probed against OTP 29.0.5:
 //! `{trace_matchspec, run_classify, 0}`), `{process_dump}` is that process's
 //! live backtrace binary, pinned by content like `process_info(P, backtrace)`.
 //!
@@ -529,7 +529,7 @@ fn ms_silent_true() -> Term {
 // ---------------------------------------------------------------------------
 
 /// `{enable_trace, return_to}` (self form) arms `return_to` tracing on the
-/// calling process from within the traced call. OTP 29.0.1 (probed): all three
+/// calling process from within the traced call. OTP 29.0.5 (probed): all three
 /// classify/1 calls emit a `call` event followed by a `return_to` to
 /// `run_classify/0` -- 6 messages, the triggering classify(5) included (the
 /// flag is applied after the call event but before the return).
@@ -554,7 +554,7 @@ fn oracle_enable_trace_return_to_arms_return_to() {
 }
 
 /// `{disable_trace, call}` (self form) turns `call` tracing OFF mid-stream. OTP
-/// 29.0.1 (probed): only the triggering classify(5) emits a `call` event (the
+/// 29.0.5 (probed): only the triggering classify(5) emits a `call` event (the
 /// flag is cleared AFTER the current event); the subsequent classify(0) /
 /// classify(-3) find `call` disabled and emit nothing -- 1 message total.
 ///
@@ -577,7 +577,7 @@ fn oracle_disable_trace_call_stops_after_first() {
 /// re-reads post-PAM and applies to the current event -- distinct from
 /// disable_trace(call), which still emits the triggering call.
 ///
-/// OTP 29.0.1 (probed live -- `erlang:trace_pattern(MFA, [{'_',[],[{silent,true}]}],
+/// OTP 29.0.5 (probed live -- `erlang:trace_pattern(MFA, [{'_',[],[{silent,true}]}],
 /// [local])` over a 3-call workload): the tracer receives ZERO messages. Empty
 /// match spec -> 3 messages; disable_trace(call) -> 1 (current fires). OTP source:
 /// `matchSilent` (`erl_db_util.c:3004`) sets F_TRACE_SILENT on the session ref;
@@ -604,7 +604,7 @@ fn oracle_silent_true_suppresses_current_event() {
 }
 
 /// Cross-process `{enable_trace, P, Flag}` (3-arg form): the action sets the
-/// flag on a DIFFERENT process P's PCB. OTP 29.0.1 (probed): `enable_trace(B,
+/// flag on a DIFFERENT process P's PCB. OTP 29.0.5 (probed): `enable_trace(B,
 /// call)` from within process A's traced call sets `call` on B
 /// (`trace_info(B, flags) -> {flags,[call]}`); the observable is B's flag state
 /// (OTP does not retroactively trace B's already-running breakpoints). This
@@ -694,7 +694,7 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
     );
 }
 
-/// A guard match spec gates whether the `call` event fires. OTP 29.0.1: only
+/// A guard match spec gates whether the `call` event fires. OTP 29.0.5: only
 /// `classify(5)` (N > 0) is traced -> exactly one `call` message.
 #[test]
 fn oracle_guard_gates_call_event() {
@@ -708,7 +708,7 @@ fn oracle_guard_gates_call_event() {
 }
 
 /// `{return_trace}` emits a `return_from` carrying the return value after each
-/// traced call. OTP 29.0.1: 6 messages, call+return_from interleaved.
+/// traced call. OTP 29.0.5: 6 messages, call+return_from interleaved.
 #[test]
 fn oracle_return_trace_emits_return_from() {
     let msgs = run_scenario(ms_return_trace());
@@ -726,7 +726,7 @@ fn oracle_return_trace_emits_return_from() {
 }
 
 /// `{message, X}` appends `X` to the `call` trace tuple (a 5-tuple). OTP
-/// 29.0.1: 3 call messages, each ending in the atom `matched`.
+/// 29.0.5: 3 call messages, each ending in the atom `matched`.
 #[test]
 fn oracle_message_action_appends_match_spec_result() {
     let msgs = run_scenario(ms_message());
@@ -738,7 +738,7 @@ fn oracle_message_action_appends_match_spec_result() {
 
 /// `{message, false}` suppresses the `call` event entirely (OTP: pam_result ==
 /// am_false -> no message). The guard `N < 0` matches only `classify(-3)`, but
-/// `{message,false}` suppresses even that. OTP 29.0.1: 0 messages.
+/// `{message,false}` suppresses even that. OTP 29.0.5: 0 messages.
 #[test]
 fn oracle_message_false_suppresses_call_event() {
     let msgs = run_scenario(ms_message_false());
@@ -753,7 +753,7 @@ fn oracle_message_false_suppresses_call_event() {
 /// traced `classify/1`. The workload calls `classify/1` only from
 /// `run_classify/0`, so every appended caller is `{trace_matchspec,
 /// run_classify, 0}` -- the SELF-read of the running caller frame at the call
-/// site, matching OTP 29.0.1 (probed: the appended term is
+/// site, matching OTP 29.0.5 (probed: the appended term is
 /// `{trace_matchspec, run_classify, 0}` for all three calls).
 ///
 /// OTP source: `erl_db_util.c:2879` `matchCaller` reads `c_p->stop[0]` and
@@ -776,7 +776,7 @@ fn oracle_caller_action_appends_caller_mfa() {
 /// I/O, which is out of the trace layer's scope -- see
 /// `dreamvm/tests/fprof_differential_probe.rs`).
 ///
-/// OTP 29.0.1 oracle (probed live, separate tracer + `[call,return_to,arity]`):
+/// OTP 29.0.5 oracle (probed live, separate tracer + `[call,return_to,arity]`):
 /// ```text
 /// {trace,P,call,{M,classify,1},{cp,{M,run_classify,0}}}
 /// {trace,P,return_to,{M,run_classify,0}}
@@ -1011,7 +1011,7 @@ fn assert_boom_call(t: &Term, expected_arg: i64) {
 }
 
 /// Assert `t` is `{trace, Pid, exception_from, {trace_matchspec, boom, 1},
-/// {error, {boom, N}}}` -- the OTP 29.0.1 shape.
+/// {error, {boom, N}}}` -- the OTP 29.0.5 shape.
 fn assert_boom_exception_from(t: &Term, expected_n: i64) {
     let ReprView::Tuple(elems) = t.view() else {
         panic!("expected exception_from tuple, got {t:?}");
@@ -1052,7 +1052,7 @@ fn assert_boom_exception_from(t: &Term, expected_n: i64) {
 }
 
 /// `{exception_trace}` on a CAUGHT raise: the exception unwinds past the armed
-/// `boom/1` frame to the `try` in `run_boom_caught/0`. OTP 29.0.1:
+/// `boom/1` frame to the `try` in `run_boom_caught/0`. OTP 29.0.5:
 /// ```text
 /// {trace,P,call,{trace_matchspec,boom,[7]}}
 /// {trace,P,exception_from,{trace_matchspec,boom,1},{error,{boom,7}}}
@@ -1071,7 +1071,7 @@ fn oracle_exception_trace_emits_exception_from_caught() {
 
 /// `{exception_trace}` on an UNCAUGHT raise: the exception propagates out of
 /// `run_boom_uncaught/0` to process termination, firing `exception_from` on the
-/// way. OTP 29.0.1 traces the same call + exception_from pair, reason
+/// way. OTP 29.0.5 traces the same call + exception_from pair, reason
 /// `{error, {boom, 9}}`.
 #[test]
 fn oracle_exception_trace_emits_exception_from_uncaught() {

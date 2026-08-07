@@ -9,10 +9,10 @@
 //!
 //! - `erlang:system_info(otp_release)` -- the *major* release ("29"). Stable
 //!   across a whole release series.
-//! - `erlang:system_info(version)` -- the ERTS version ("17.0.1"). Tools that
+//! - `erlang:system_info(version)` -- the ERTS version ("17.0.5"). Tools that
 //!   locate `erts-<vsn>/...` or compute NIF include dirs read this.
 //! - the file `$ROOT/releases/<otp_release>/OTP_VERSION` -- the *full* OTP
-//!   version ("29.0.1"), the only runtime source for the patch level. Read via
+//!   version ("29.0.5"), the only runtime source for the patch level. Read via
 //!   `file:read_file(filename:join([code:root_dir(), "releases",
 //!   erlang:system_info(otp_release), "OTP_VERSION"]))`. rebar3, mix, and any
 //!   version-gating build step consult it.
@@ -23,13 +23,13 @@
 //! but DREAM's *embedded* OTP archive did not carry `releases/<rel>/OTP_VERSION`
 //! (`build.rs::pack_tree` packed only `releases/*/*.boot|*.script`), so the
 //! documented full-version read returned `{error, enoent}` where OTP returns
-//! `{ok, <<"29.0.1\n">>}`. The embedded archive already serves non-`.beam`
+//! `{ok, <<"29.0.5\n">>}`. The embedded archive already serves non-`.beam`
 //! resources through the `file` BIF (a packed `.app`/`.boot` reads fine); the
 //! only fix is to pack the `OTP_VERSION` text file too.
 //!
 //! DREAM runs its EMBEDDED OTP here (no `DREAM_OTP_ROOT`): that is the shipped
 //! single-binary path this gap lives on. The oracle is the on-disk pinned OTP.
-//! Both are the same pinned 29.0.1, so all three facts must be byte-identical.
+//! Both are the same pinned 29.0.5, so all three facts must be byte-identical.
 //!
 //! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
 
@@ -151,8 +151,8 @@ fn otp_version_discovery_matches_otp() {
     // The full-version fact must be the patch-level version, not an error: this
     // is the row that was RED before the OTP_VERSION file was packed.
     assert!(
-        otp.iter().any(|l| l == "RELVER:otp_version=ok:29.0.1"),
-        "OTP oracle full-version fact unexpected (pinned OTP is 29.0.1):\n{otp:#?}"
+        otp.iter().any(|l| l == "RELVER:otp_version=ok:29.0.5"),
+        "OTP oracle full-version fact unexpected (pinned OTP is 29.0.5):\n{otp:#?}"
     );
 
     assert_eq!(

@@ -1,6 +1,6 @@
 //! `dreamvm escript` differential sweep: `ssh_file` SSH key parse/encode +
 //! `CertificationRequest` DER round-trip + remaining `pkix_*` surface edges
-//! -- DREAM vs OTP 29.0.1.
+//! -- DREAM vs OTP 29.0.5.
 //!
 //! ## What this proves
 //!
@@ -37,7 +37,7 @@
 //! - `pkix_test_data/1` structural sanity: chain structure, `cacerts` count,
 //!   and `pkix_path_validation/3` of the generated three-cert chain.
 //!
-//! ## API fact-check (OTP 29.0.1)
+//! ## API fact-check (OTP 29.0.5)
 //!
 //! In OTP 29, the SSH key parse/encode API is `ssh_file:decode/2` and
 //! `ssh_file:encode/2` (NOT the deprecated `public_key:ssh_decode/2` names
@@ -61,7 +61,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -307,7 +307,7 @@ fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<
 #[test]
 fn dream_pubkey_ssh_csr_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed (run `mise install`)");
+        eprintln!("SKIP: mise OTP 29.0.5 not installed (run `mise install`)");
         return;
     };
 
@@ -373,7 +373,7 @@ fn dream_pubkey_ssh_csr_matches_otp() {
 
     assert!(
         diffs.is_empty(),
-        "DREAM pubkey/ssh_file/CSR probe diverged from OTP 29.0.1:\n{}",
+        "DREAM pubkey/ssh_file/CSR probe diverged from OTP 29.0.5:\n{}",
         diffs.join("\n")
     );
 }

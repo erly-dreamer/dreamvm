@@ -34,7 +34,7 @@ use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType}
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -343,7 +343,7 @@ bin_to_hex(Bin) ->
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn export_key_materials_byte_identical_to_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: export_key_materials_byte_identical_to_otp requires mise OTP 29.0.1");
+        eprintln!("skip: export_key_materials_byte_identical_to_otp requires mise OTP 29.0.5");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -415,7 +415,7 @@ fn export_key_materials_byte_identical_to_otp() {
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn prf_canonical_matches_otp_exporter() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: prf_canonical_matches_otp_exporter requires mise OTP 29.0.1");
+        eprintln!("skip: prf_canonical_matches_otp_exporter requires mise OTP 29.0.5");
         return;
     };
     let (cert, key) = mint_self_signed();

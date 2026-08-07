@@ -24,7 +24,7 @@
 //!
 //! ## The expected values ARE the OTP oracle
 //!
-//! Every pattern match in the probe below is a value captured from OTP 29.0.1
+//! Every pattern match in the probe below is a value captured from OTP 29.0.5
 //! (the `mise.toml` pin) by running the identical `application:` call sequence
 //! under `erl -noshell` against the same fixture. They are reproduced inline
 //! as the probe's match patterns so a divergence surfaces as a `badmatch` the
@@ -229,7 +229,7 @@ const PROBE_B_DOT_APP: &str = r#"{application, probe_b,
   {env, [{b_key, b_val}]}]}.
 "#;
 
-/// The lifecycle probe. Every pattern match is an OTP 29.0.1-captured value
+/// The lifecycle probe. Every pattern match is an OTP 29.0.5-captured value
 /// (see the module docstring's transcript); a divergence is a `badmatch`. The
 /// bindings are disjoint per line so a single failure localises the call.
 const PROBE_SRC: &str = r#"-module(app_lifecycle_probe).
@@ -310,7 +310,7 @@ const BAD_DOT_APP: &str = r#"{application, bad,
   {env, []}]}.
 "#;
 
-/// Error-propagation probe. OTP 29.0.1 transcript (the match patterns):
+/// Error-propagation probe. OTP 29.0.5 transcript (the match patterns):
 ///
 /// ```text
 /// load(bad)                 => ok
@@ -404,7 +404,7 @@ fn run_probe(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str) {
         ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
         other => panic!(
             "{module_name}:run/0 expected atom `pass`; got: {other:?}\n\
-             A custom-application lifecycle call diverged from OTP 29.0.1 \
+             A custom-application lifecycle call diverged from OTP 29.0.5 \
              (see the probe's docstring transcript)."
         ),
     }
@@ -416,7 +416,7 @@ fn run_probe(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str) {
 // ---------------------------------------------------------------------------
 
 /// Drive the full custom-application lifecycle against DREAM's real OTP
-/// application controller and assert every result matches the OTP 29.0.1
+/// application controller and assert every result matches the OTP 29.0.5
 /// oracle baked into the probe's pattern matches.
 #[test]
 fn application_lifecycle_matches_otp() {
@@ -447,7 +447,7 @@ fn application_lifecycle_matches_otp() {
 
 /// Drive the `mod`-start-returns-`{error,_}` propagation path and assert the
 /// nested error-tuple shapes from `start/1` + `ensure_all_started/1` match OTP
-/// 29.0.1 (the load-bearing release error surface).
+/// 29.0.5 (the load-bearing release error surface).
 #[test]
 fn application_start_error_propagation_matches_otp() {
     let Some((otp, erlc)) = otp_tools() else {

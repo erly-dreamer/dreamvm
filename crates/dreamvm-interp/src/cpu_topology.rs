@@ -692,7 +692,7 @@ mod tests {
 
     /// The 2-node / 1-processor-per-node / 2-core / 2-thread synthetic topology
     /// used as a live-OTP differential oracle (see the module tests). Ground
-    /// truth captured from `erl +sct ... +sbt ...` on OTP 29.0.1:
+    /// truth captured from `erl +sct ... +sbt ...` on OTP 29.0.5:
     ///
     /// ```text
     /// L0: node0 proc0 core0 thread0    L4: node1 proc1 core0 thread0
@@ -772,7 +772,7 @@ mod tests {
 
     /// A single-node / single-processor / N-core / 2-thread box, mirroring this
     /// host's layout (core `c` owns logicals `c` and `c + ncores`). Matches
-    /// OTP 29.0.1's detected topology on the CI host.
+    /// OTP 29.0.5's detected topology on the CI host.
     fn synthetic_smt(ncores: i32) -> CpuTopology {
         let mut raw = Vec::new();
         for c in 0..ncores {
@@ -796,12 +796,12 @@ mod tests {
         CpuTopology::from_coords(raw, 1)
     }
 
-    // -- spread order: differential vs live OTP 29.0.1 --------------------
+    // -- spread order: differential vs live OTP 29.0.5 --------------------
 
     #[test]
     fn spread_order_matches_otp_on_two_node_topology() {
         // Ground truth captured from `erl +S 8 +sct<synthetic> +sbt <T>` on
-        // OTP 29.0.1 (system_info(scheduler_bindings), all 8 schedulers).
+        // OTP 29.0.5 (system_info(scheduler_bindings), all 8 schedulers).
         let topo = synthetic_two_node();
         let cases: &[(&str, [u32; 8])] = &[
             ("spread", [0, 4, 2, 6, 1, 5, 3, 7]),
@@ -827,7 +827,7 @@ mod tests {
     fn spread_order_distinguishes_no_spread_on_smt_box() {
         // On a single-node SMT box every thread-first comparator collapses to
         // ascending, but no_spread packs sibling threads together (core-major).
-        // Ground truth from `erl +S 8 +sbt <T>` on the OTP 29.0.1 CI host
+        // Ground truth from `erl +S 8 +sbt <T>` on the OTP 29.0.5 CI host
         // (16 cores x 2 threads: {0..7} for the spreads, {0,16,1,17,...} for ns).
         let topo = synthetic_smt(16);
         for bind in [
@@ -860,7 +860,7 @@ mod tests {
         assert_eq!(topo.spread_order("not_a_bind_type"), canonical);
     }
 
-    // -- cpu_topology term shape: differential vs live OTP 29.0.1 ---------
+    // -- cpu_topology term shape: differential vs live OTP 29.0.5 ---------
 
     /// Render a topology term to a normalized `{tag,...}` string for comparison
     /// against the OTP probe's `io:format("~p")` output.
@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn to_term_matches_otp_smt_shape() {
-        // OTP 29.0.1 on the CI host (16c x 2t, single node -> node elided):
+        // OTP 29.0.5 on the CI host (16c x 2t, single node -> node elided):
         //   [{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},...]}]
         let topo = synthetic_smt(2);
         assert_eq!(
@@ -911,7 +911,7 @@ mod tests {
 
     #[test]
     fn to_term_matches_otp_two_node_shape() {
-        // OTP 29.0.1 `+sct` probe of the synthetic two-node topology:
+        // OTP 29.0.5 `+sct` probe of the synthetic two-node topology:
         //   [{node,[{processor,[{core,[{thread,{logical,0}},{thread,{logical,1}}]},
         //                       {core,[{thread,{logical,2}},{thread,{logical,3}}]}]}]},
         //    {node,[{processor,[{core,[...4,5...]},{core,[...6,7...]}]}]}]

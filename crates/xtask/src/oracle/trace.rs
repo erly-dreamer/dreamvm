@@ -4,7 +4,7 @@
 //! # What this does
 //!
 //! Runs a curated set of trace scenarios under the `mise.toml`-pinned OTP
-//! (29.0.1) via an embedded escript, captures the EXACT sequence of trace
+//! (29.0.5) via an embedded escript, captures the EXACT sequence of trace
 //! messages a tracer process receives, normalizes it into the canonical form
 //! (pids/refs -> `$pid`/`$ref`; the `{trace_ts,...}` timestamp element ->
 //! `$ts_now` / `$ts_mono` / `$ts_strict` shape placeholders), and compares the

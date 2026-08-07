@@ -13,7 +13,7 @@
 //! `function` atom -- so a single-node `term_to_binary`/`binary_to_term`
 //! round-trip exercises the exact resolution the fix wires up.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `erl -noshell`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `erl -noshell`):
 //!   roundtrip_closure/0    -> 43            (captured X = 42, body X + 1)
 //!   roundtrip_zero_arity/0 -> wire_fun_ran
 //!   roundtrip_call_arg/0   -> 49            (1-arg closure applied to 7)
@@ -49,7 +49,7 @@ fn wire_decoded_closure_with_captured_var_applies() {
         run("roundtrip_closure"),
         Term::from(43i64),
         "a wire-decoded closure capturing a free var must resolve to its loaded \
-         lambda and run (OTP 29.0.1: 43), not raise badarg"
+         lambda and run (OTP 29.0.5: 43), not raise badarg"
     );
 }
 
@@ -59,7 +59,7 @@ fn wire_decoded_zero_capture_closure_applies() {
     assert_eq!(
         run("roundtrip_zero_arity"),
         atom("wire_fun_ran"),
-        "a wire-decoded 0-capture closure must run (OTP 29.0.1: wire_fun_ran)"
+        "a wire-decoded 0-capture closure must run (OTP 29.0.5: wire_fun_ran)"
     );
 }
 
@@ -71,7 +71,7 @@ fn wire_decoded_closure_applied_to_argument() {
     assert_eq!(
         run("roundtrip_call_arg"),
         Term::from(49i64),
-        "a wire-decoded 1-arity closure must apply to its argument (OTP 29.0.1: 49)"
+        "a wire-decoded 1-arity closure must apply to its argument (OTP 29.0.5: 49)"
     );
 }
 
@@ -84,6 +84,6 @@ fn wire_decoded_external_fun_applies() {
         run("roundtrip_external"),
         Term::from(30i64),
         "a wire-decoded external `fun M:F/A` must still dispatch by MFA \
-         (OTP 29.0.1: 30)"
+         (OTP 29.0.5: 30)"
     );
 }

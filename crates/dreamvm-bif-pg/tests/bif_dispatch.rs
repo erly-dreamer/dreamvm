@@ -1032,7 +1032,7 @@ fn etf_to_dream_group_round_trips_port_key() {
 
 /// A fun is a legal group name on OTP, so a complete closure encodes.
 ///
-/// OTP 29.0.1, verified directly:
+/// OTP 29.0.5, verified directly:
 ///
 /// ```erlang
 /// {ok, _} = pg:start_link(s), F = fun() -> ok end,

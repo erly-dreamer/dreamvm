@@ -7968,7 +7968,7 @@ mod tests {
     /// divergence -- a `visible`-only subscriber would wrongly receive
     /// `{nodeup, HiddenNode, #{node_type => visible}}`.
     ///
-    /// Differential oracle (OTP 29.0.1): a controller subscribes with
+    /// Differential oracle (OTP 29.0.5): a controller subscribes with
     /// `#{node_type => all, nodedown_reason => true}` and a HIDDEN peer joins
     /// (`erl -hidden` / a `peer` with no `?DFLAG_PUBLISHED`):
     ///   `{nodeup, Peer, #{node_type => hidden}}`
@@ -8273,7 +8273,7 @@ mod tests {
     /// (e.g. one `#{connection_id, node_type}` + one `#{}`), diverging from OTP.
     ///
     /// OTP delivers one message per live nodes-monitor, each carrying ONLY its
-    /// own subscription's keys. Verified differentially against OTP 29.0.1
+    /// own subscription's keys. Verified differentially against OTP 29.0.5
     /// (`escript` with two `net_kernel:monitor_nodes/2` subscriptions on `self()`
     /// plus one node event -> two messages: `#{connection_id => CId}` then
     /// `#{node_type => visible}`).

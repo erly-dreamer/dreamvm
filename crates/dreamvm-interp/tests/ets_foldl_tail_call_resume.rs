@@ -39,7 +39,7 @@
 //! slot-boundary GC fires between callback invocations -- the parked-
 //! continuation resume path the bug lived on.
 //!
-//! OTP 29.0.1 oracle (verified live):
+//! OTP 29.0.5 oracle (verified live):
 //!   via_wrapper(5) -> [{1,10},{2,20},{3,30},{4,40},{5,50}]
 //!   inline(5)      -> [{1,10},{2,20},{3,30},{4,40},{5,50}]
 
@@ -73,7 +73,7 @@ fn ets_foldl_tail_called_dict_store_resumes_to_caller() {
         run("via_wrapper", 5),
         expected,
         "tail-called ets:foldl + dict:store (the dialyzer codeserver conversion) \
-         must equal OTP 29.0.1; pre-fix the resume jumps back to the closure entry"
+         must equal OTP 29.0.5; pre-fix the resume jumps back to the closure entry"
     );
 }
 

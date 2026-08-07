@@ -22,7 +22,7 @@
 //! `recv` parses a fresh start-line; there is NO implicit switch to raw
 //! after `http_eoh`. A consumer that wants the body reads it by switching the
 //! socket to `{packet, raw}` itself (this is exactly what `httpd` / `cowboy`
-//! do). Verified against OTP 29.0.1: after `http_eoh`, a body with no CRLF
+//! do). Verified against OTP 29.0.5: after `http_eoh`, a body with no CRLF
 //! blocks the next `recv` (it is treated as a partial start-line), and an
 //! explicit-length `recv` returns `{error, einval}`.
 

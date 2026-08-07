@@ -78,11 +78,11 @@
 //! - `erts/preloaded/src/erlang.erl` -- `spawn_opt/2` lowering to `apply(F,[])`.
 //! - `lib/stdlib/src/ets.erl` -- `foldl/3`.
 //! - C BEAM oracle for shape 2: `ets:foldl(fun(_,A) -> file:sync(Fd), A+1 end,
-//!   0, T)` over a 3-row table returns `3` (run against OTP 29.0.1).
+//!   0, T)` over a 3-row table returns `3` (run against OTP 29.0.5).
 //!
 //! ## Skips when the pinned toolchain is not installed
 //!
-//! `mise install` provisions OTP 29.0.1. Without `mise` the test prints a SKIP
+//! `mise install` provisions OTP 29.0.5. Without `mise` the test prints a SKIP
 //! line and exits clean.
 
 use std::path::{Path, PathBuf};

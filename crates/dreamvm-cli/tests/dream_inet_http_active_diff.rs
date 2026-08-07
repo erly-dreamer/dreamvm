@@ -1,4 +1,4 @@
-//! Differential: active-mode `{packet, http | http_bin}` delivery vs OTP 29.0.1
+//! Differential: active-mode `{packet, http | http_bin}` delivery vs OTP 29.0.5
 //! (task #60).
 //!
 //! A socket in `{packet, http}` / `{packet, http_bin}` + `{active, true}` mode

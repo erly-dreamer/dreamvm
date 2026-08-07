@@ -2206,7 +2206,7 @@ mod tests {
     /// A sub-byte bitstring serialises to the exact OTP BIT_BINARY_EXT wire
     /// bytes and decodes back to the same value.
     ///
-    /// OTP probed (29.0.1): `term_to_binary(<<5:3>>)` =
+    /// OTP probed (29.0.5): `term_to_binary(<<5:3>>)` =
     /// `<<131,77,0,0,0,1,3,160>>` -- version magic 131, tag 77, Len=1 (u32 BE),
     /// bits_in_last_byte=3, data byte 160 (`0b1010_0000`: bits `101`=5 left-
     /// aligned). The `160` (not `5`) is OTP's MSB-first storage of the tail.
@@ -2280,7 +2280,7 @@ mod tests {
     /// (`case PORT_DEF: *ep++ = V4_PORT_EXT; ... enc_atom(sysname); put_int64(number);
     /// put_int32(creation)`).
     ///
-    /// The golden byte vector is the OTP-29.0.1 differential. A port
+    /// The golden byte vector is the OTP-29.0.5 differential. A port
     /// `#Port<0.5>` on `nonode@nohost` (id=5, creation=0) yields exactly:
     /// `[131, 120, 119,13,"nonode@nohost", 0,0,0,0,0,0,0,5(u64 id), 0,0,0,0(u32 creation)]`.
     /// Probed via `mise exec -- erl -noshell` against the pinned OTP:
@@ -2294,7 +2294,7 @@ mod tests {
         let erl_port = ErlPort::new(node, 5u64, 0u32);
         let term = Term::port(DreamPort::external(erl_port));
         let bytes = term_to_binary(&term).unwrap();
-        // OTP-29.0.1 golden for #Port<0.5> on nonode@nohost (creation 0).
+        // OTP-29.0.5 golden for #Port<0.5> on nonode@nohost (creation 0).
         // Layout: VERSION_MAGIC(131) | V4_PORT_EXT(120) | node atom
         // (SMALL_ATOM_UTF8_EXT 119, len 13, "nonode@nohost") | u64-BE id |
         // u32-BE creation.
@@ -2308,7 +2308,7 @@ mod tests {
     }
 
     /// Pid terms round-trip through `term_to_binary` / `binary_to_term` and
-    /// emit NEW_PID_EXT (tag 88) byte-for-byte as OTP 29.0.1 does.
+    /// emit NEW_PID_EXT (tag 88) byte-for-byte as OTP 29.0.5 does.
     ///
     /// OTP source: `erts/emulator/beam/external.c` enc_term PID path
     /// (`case PID_DEF: *ep++ = NEW_PID_EXT; ... enc_atom(sysname);
@@ -2316,7 +2316,7 @@ mod tests {
     /// `DFLAG_V4_NC`/big-creation modern shape is NEW_PID_EXT with a
     /// 4-byte creation; the legacy PID_EXT (103) is decode-only.
     ///
-    /// Golden bytes are the OTP-29.0.1 differential. `self()` on
+    /// Golden bytes are the OTP-29.0.5 differential. `self()` on
     /// `nonode@nohost` is `<0.10.0>` (id=10, serial=0, creation=0); its
     /// `term_to_binary` is exactly:
     /// `[131, 88, 119,13,"nonode@nohost", 0,0,0,10, 0,0,0,0, 0,0,0,0]`.
@@ -2343,7 +2343,7 @@ mod tests {
     }
 
     /// Reference terms round-trip and emit NEWER_REFERENCE_EXT (tag 90)
-    /// byte-for-byte as OTP 29.0.1 does.
+    /// byte-for-byte as OTP 29.0.5 does.
     ///
     /// OTP source: `erts/emulator/beam/external.c` enc_term REF path
     /// (`*ep++ = NEWER_REFERENCE_EXT; put_int16(ref_no_numbers);
@@ -2351,7 +2351,7 @@ mod tests {
     /// Modern refs carry 3 id words; legacy NEW_REFERENCE_EXT (114) and
     /// REFERENCE_EXT (101) are decode-only.
     ///
-    /// Golden bytes mirror the OTP-29.0.1 differential for a 3-word ref on
+    /// Golden bytes mirror the OTP-29.0.5 differential for a 3-word ref on
     /// `nonode@nohost` (creation=0). `make_ref()` ids are random, so the id
     /// words below are a fixed witness; the *layout* is what OTP fixes:
     /// `[131, 90, 0,3, 119,13,"nonode@nohost", 0,0,0,0(creation),
@@ -2421,7 +2421,7 @@ mod tests {
     /// External `fun M:F/A` round-trips through the full codec, emitting
     /// EXPORT_EXT (tag 113).
     ///
-    /// The golden byte vector is the OTP-29.0.1 differential:
+    /// The golden byte vector is the OTP-29.0.5 differential:
     /// `term_to_binary(fun erlang:length/1)` produces exactly these bytes (and
     /// OTP decodes DREAM's bytes back to `fun erlang:length/1`). Verified
     /// locally via `mise exec -- erl -noshell` against the pinned OTP.
@@ -2679,10 +2679,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // binary_to_term/2 [safe] -- DIFFERENTIAL against OTP 29.0.1
+    // binary_to_term/2 [safe] -- DIFFERENTIAL against OTP 29.0.5
     //
     // The byte vectors below are captured verbatim from the mise.toml-pinned
-    // `erl` (29.0.1) via `term_to_binary/1`, and the [safe] accept/reject
+    // `erl` (29.0.5) via `term_to_binary/1`, and the [safe] accept/reject
     // expectation for each is what that same OTP returns from
     // `binary_to_term(Bin, [safe])`. This pins DREAM's safe-prescan contract to
     // the real C BEAM oracle, not to a DREAM-encode/DREAM-decode round-trip.
@@ -2707,11 +2707,11 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `{ok, [1,2,3]}` -- a plain safe term carrying only the atom `ok`.
-    /// OTP 29.0.1: `term_to_binary({ok,[1,2,3]})`.
+    /// OTP 29.0.5: `term_to_binary({ok,[1,2,3]})`.
     const PLAIN_OK_LIST: &[u8] = &[131, 104, 2, 119, 2, 111, 107, 107, 0, 3, 1, 2, 3];
 
     /// `some_known_atom_qqq` -- a single-atom payload (SMALL_ATOM_UTF8 / ATOM).
-    /// OTP 29.0.1: `term_to_binary(some_known_atom_qqq)`.
+    /// OTP 29.0.5: `term_to_binary(some_known_atom_qqq)`.
     const ATOM_ONLY: &[u8] = &[
         131, 119, 19, 115, 111, 109, 101, 95, 107, 110, 111, 119, 110, 95, 97, 116, 111, 109, 95,
         113, 113, 113,
@@ -2720,8 +2720,8 @@ mod tests {
     /// `fun() -> 99 end` from a compiled module -- NEW_FUN_EXT (tag 112).
     /// Atoms carried: `mymod_safe_test` (module), `nonode@nohost` (creator pid
     /// node). The captured env is `[99]`, a plain integer (no extra atoms).
-    /// OTP 29.0.1: `term_to_binary(mymod_safe_test:mk(99))`.
-    /// OTP 29.0.1: `binary_to_term(<this>, [safe])` -> `#Fun<...>` (NOT badarg).
+    /// OTP 29.0.5: `term_to_binary(mymod_safe_test:mk(99))`.
+    /// OTP 29.0.5: `binary_to_term(<this>, [safe])` -> `#Fun<...>` (NOT badarg).
     const COMPILED_FUN: &[u8] = &[
         131, 112, 0, 0, 0, 83, 0, 9, 147, 67, 152, 166, 222, 199, 7, 254, 53, 67, 210, 25, 220,
         113, 251, 0, 0, 0, 0, 0, 0, 0, 1, 119, 15, 109, 121, 109, 111, 100, 95, 115, 97, 102, 101,
@@ -2730,7 +2730,7 @@ mod tests {
     ];
 
     /// `fun erlang:length/1` -- EXPORT_EXT (tag 113). Atoms: `erlang`, `length`.
-    /// OTP 29.0.1: `term_to_binary(fun erlang:length/1)`; both atoms always
+    /// OTP 29.0.5: `term_to_binary(fun erlang:length/1)`; both atoms always
     /// exist (erlang is the prelude), so OTP `binary_to_term(<this>, [safe])`
     /// decodes fine -- the loaded `erlang:length/1` export is active.
     const EXPORT_KNOWN: &[u8] = &[
@@ -2783,7 +2783,7 @@ mod tests {
 
     /// A compiled-module fun (NEW_FUN_EXT) decodes under [safe] once its atoms
     /// are known -- OTP does NOT reject funs per se, it only gates the atoms.
-    /// OTP 29.0.1 differential: `binary_to_term(<fun>, [safe])` -> `#Fun<...>`.
+    /// OTP 29.0.5 differential: `binary_to_term(<fun>, [safe])` -> `#Fun<...>`.
     #[test]
     fn diff_safe_accepts_fun_when_atoms_known() {
         let at = make_atom_table();

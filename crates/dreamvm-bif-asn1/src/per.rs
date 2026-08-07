@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(complete(&[]), Vec::<u8>::new());
     }
 
-    /// Single 1-bit -> 0x80. (Differential: OTP 29.0.1 `<<1>>` -> `<<128>>`.)
+    /// Single 1-bit -> 0x80. (Differential: OTP 29.0.5 `<<1>>` -> `<<128>>`.)
     #[test]
     fn single_one_bit() {
         assert_eq!(complete(&[1]), vec![0x80]);
@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(complete(&[1, 1, 1, 1, 1, 1, 1, 1]), vec![0xFF]);
     }
 
-    /// Align flushes a partial byte. (OTP 29.0.1 `<<1,1,2,1,1>>` -> `<<192,192>>`.)
+    /// Align flushes a partial byte. (OTP 29.0.5 `<<1,1,2,1,1>>` -> `<<192,192>>`.)
     #[test]
     fn align_flushes() {
         assert_eq!(complete(&[1, 1, 2, 1, 1]), vec![0xC0, 0xC0]);

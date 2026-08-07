@@ -32,7 +32,7 @@
 //! is already parked in the inner receive or still executing toward it is
 //! irrelevant -- the save-pointer sequence is identical either way.
 //!
-//! # OTP 29.0.1 oracle (verified live, `erlc` + `mise exec -- escript`)
+//! # OTP 29.0.5 oracle (verified live, `erlc` + `mise exec -- escript`)
 //!
 //!   nested_receive_saveptr:probe/0       -> late_payload
 //!   nested_receive_saveptr:probe_multi/0 -> [a,b]

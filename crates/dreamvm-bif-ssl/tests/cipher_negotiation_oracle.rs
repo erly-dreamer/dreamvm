@@ -11,7 +11,7 @@
 //!   - `ssl:versions/0`
 //!   - `ssl:groups/0,1` / `ssl:eccs/0,1`
 //!
-//! Each expected value is pinned to OTP 29.0.1 (the `mise.toml` reference),
+//! Each expected value is pinned to OTP 29.0.5 (the `mise.toml` reference),
 //! generated via `mise exec -- escript` and recorded inline.  Where DREAM's
 //! rustls (ring provider) backend supports a strict subset of OTP's advertised
 //! capabilities (groups / eccs / versions), the test asserts DREAM's HONEST
@@ -95,11 +95,11 @@ fn raised_reason(table: &BifTable, func: &str, arity: u32, args: &[Term]) -> Ter
 }
 
 // ---------------------------------------------------------------------------
-// suite_to_str/1 + suite_to_openssl_str/1 -- OTP 29.0.1 verified
+// suite_to_str/1 + suite_to_openssl_str/1 -- OTP 29.0.5 verified
 // ---------------------------------------------------------------------------
 
 /// The 9 rustls-supported suites: (kex, cipher, prf, rfc_name, openssl_name).
-/// Names pinned to OTP 29.0.1 `ssl:suite_to_str/1` + `suite_to_openssl_str/1`.
+/// Names pinned to OTP 29.0.5 `ssl:suite_to_str/1` + `suite_to_openssl_str/1`.
 const SUITES: &[(&str, &str, &str, &str, &str)] = &[
     (
         "any",
@@ -215,7 +215,7 @@ fn suite_to_str_bad_map_raises_function_clause() {
 }
 
 // ---------------------------------------------------------------------------
-// str_to_suite/1 -- OTP 29.0.1 verified (accepts BOTH RFC and OpenSSL names)
+// str_to_suite/1 -- OTP 29.0.5 verified (accepts BOTH RFC and OpenSSL names)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -274,7 +274,7 @@ fn str_to_suite_binary_input_echoes_input() {
 }
 
 // ---------------------------------------------------------------------------
-// prepend_cipher_suites/2 + append_cipher_suites/2 -- OTP 29.0.1 verified
+// prepend_cipher_suites/2 + append_cipher_suites/2 -- OTP 29.0.5 verified
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -371,7 +371,7 @@ fn versions_reports_dream_support_set() {
 #[test]
 fn groups_reports_pq_hybrid_lead_then_classical_fallback() {
     let table = BifTable::new();
-    // OTP 29.0.1 default (verified via `mise exec -- erl`, ssl:groups(default))
+    // OTP 29.0.5 default (verified via `mise exec -- erl`, ssl:groups(default))
     // LEADS with the PQ hybrid x25519mlkem768, then x25519, x448, secp521r1,
     // secp384r1, secp256r1, brainpoolP{512,384,256}r1tls13.
     //

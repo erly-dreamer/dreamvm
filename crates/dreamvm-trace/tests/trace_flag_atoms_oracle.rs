@@ -1,5 +1,5 @@
 //! Differential oracle for the `erlang:trace/3` flag-atom surface vs OTP
-//! 29.0.1 (ADR 0008).
+//! 29.0.5 (ADR 0008).
 //!
 //! The flag-name <-> bitmask helpers in `dreamvm_trace::flags` decide three
 //! BEAM-observable behaviours:
@@ -10,7 +10,7 @@
 //!   3. the exact flag set `[all]` turns on.
 //!
 //! Every expectation below was captured by an escript driving a real tracer
-//! against the `mise.toml`-pinned OTP 29.0.1 -- the captures live inline as the
+//! against the `mise.toml`-pinned OTP 29.0.5 -- the captures live inline as the
 //! committed ground truth (the functions under test are pure, so no VM is
 //! needed to exercise them; the OTP half is the authority on the SHAPE).
 //!
@@ -56,7 +56,7 @@ const OTP_ACCEPTED_FLAG_ATOMS: &[&str] = &[
     "all",
 ];
 
-/// Atoms OTP 29.0.1 REJECTS with `badarg` in a trace flag list -- including the
+/// Atoms OTP 29.0.5 REJECTS with `badarg` in a trace flag list -- including the
 /// loose aliases DREAM previously accepted (`gc`, `scheduler`) and an
 /// unsupported-here capability flag (`cpu_timestamp`).
 ///
@@ -94,7 +94,7 @@ fn flag_from_atom_rejects_what_otp_rejects() {
 
 /// `[all]` reads back, in OTP's emission order, as every tracee-settable flag
 /// including the three timestamp atoms (OTP's `TRACEE_FLAGS` carries
-/// `F_TIMESTAMP_MASK`). Captured verbatim from OTP 29.0.1:
+/// `F_TIMESTAMP_MASK`). Captured verbatim from OTP 29.0.5:
 ///
 /// ```text
 /// ALL: [running_procs,running_ports,ports,scheduler_id,silent,return_to,arity,

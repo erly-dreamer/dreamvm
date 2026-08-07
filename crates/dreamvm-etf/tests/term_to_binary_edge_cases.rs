@@ -9,7 +9,7 @@
 //!  - `binary_to_term` error shapes: empty, truncated, unknown tag.
 //!  - Compressed round-trip: DREAM decodes COMPRESSED_EXT (zlib-framed) payloads.
 //!
-//! All golden byte vectors are captured from OTP 29.0.1 via
+//! All golden byte vectors are captured from OTP 29.0.5 via
 //! `mise exec erlang -- escript` against the `mise.toml`-pinned toolchain.
 //! The probe commands are reproduced in comments next to each constant.
 //!
@@ -32,12 +32,12 @@ fn atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
-/// Assert `term_to_binary(term)` equals the OTP-29.0.1 golden bytes exactly.
+/// Assert `term_to_binary(term)` equals the OTP-29.0.5 golden bytes exactly.
 fn assert_golden(term: &Term, expected: &[u8], label: &str) {
     let got = term_to_binary(term).expect("term_to_binary must succeed");
     assert_eq!(
         got, expected,
-        "{label}: DREAM bytes diverge from OTP 29.0.1\n  got:      {got:?}\n  expected: {expected:?}"
+        "{label}: DREAM bytes diverge from OTP 29.0.5\n  got:      {got:?}\n  expected: {expected:?}"
     );
 }
 
@@ -61,11 +61,11 @@ fn one_bit_prefixed(bytes: &[u8]) -> Arc<[u8]> {
 /// Negative zero round-trips and emits the correct IEEE-754 negative-zero
 /// bit pattern.
 ///
-/// OTP 29.0.1: `term_to_binary(-0.0)` -> `<<131,70,128,0,0,0,0,0,0,0>>`
+/// OTP 29.0.5: `term_to_binary(-0.0)` -> `<<131,70,128,0,0,0,0,0,0,0>>`
 /// IEEE-754: sign=1, exponent=0, mantissa=0 -> 0x8000_0000_0000_0000.
 #[test]
 fn float_negative_zero_byte_exact() {
-    // OTP 29.0.1: term_to_binary(-0.0) = <<131,70,128,0,0,0,0,0,0,0>>
+    // OTP 29.0.5: term_to_binary(-0.0) = <<131,70,128,0,0,0,0,0,0,0>>
     let neg_zero = Term::float(-0.0_f64);
     assert_golden(&neg_zero, &[131, 70, 128, 0, 0, 0, 0, 0, 0, 0], "neg_zero");
 }
@@ -97,12 +97,12 @@ fn float_negative_zero_round_trip() {
 /// The smallest positive subnormal float encodes as NEW_FLOAT_EXT and
 /// round-trips correctly.
 ///
-/// OTP 29.0.1: `term_to_binary(5.0e-324)` -> `<<131,70,0,0,0,0,0,0,0,1>>`
+/// OTP 29.0.5: `term_to_binary(5.0e-324)` -> `<<131,70,0,0,0,0,0,0,0,1>>`
 /// IEEE-754: the smallest denormal has bit pattern 0x0000_0000_0000_0001.
 #[test]
 fn float_subnormal_byte_exact() {
     // 5.0e-324 is the smallest positive denormal (one ULP above zero).
-    // OTP 29.0.1: term_to_binary(5.0e-324) = <<131,70,0,0,0,0,0,0,0,1>>
+    // OTP 29.0.5: term_to_binary(5.0e-324) = <<131,70,0,0,0,0,0,0,0,1>>
     let sub = Term::float(5.0e-324_f64);
     assert_golden(&sub, &[131, 70, 0, 0, 0, 0, 0, 0, 0, 1], "subnormal");
 }
@@ -147,7 +147,7 @@ fn float_nan_encode_is_error() {
 /// A bignum requiring exactly 255 magnitude bytes still uses SMALL_BIG_EXT.
 ///
 /// The boundary value is (2^(255*8)) - 1: all 255 bytes are 0xFF.
-/// OTP 29.0.1: `term_to_binary((1 bsl (255*8)) - 1)` starts with
+/// OTP 29.0.5: `term_to_binary((1 bsl (255*8)) - 1)` starts with
 /// `<<131, 110, 255, 0, ...>>` (tag 110, n=255, sign=0, 255 * 0xFF bytes).
 ///
 /// OTP source: `external.c` `enc_big` -- `if (n <= 255) *ep++ = SMALL_BIG_EXT`.
@@ -158,7 +158,7 @@ fn bignum_small_big_ext_at_255_byte_boundary() {
     let term = Term::bigint_or_int(big255);
     let bytes = term_to_binary(&term).unwrap();
     // tag=110 (SMALL_BIG_EXT), n=255, sign=0, then 255 * 0xFF bytes.
-    // OTP 29.0.1: term_to_binary((1 bsl (255*8)) - 1) =
+    // OTP 29.0.5: term_to_binary((1 bsl (255*8)) - 1) =
     //   <<131,110,255,0,255,...,255>> (3-byte header + 255 data bytes = 259 total)
     assert_eq!(bytes[0], 131, "version byte");
     assert_eq!(bytes[1], 110, "SMALL_BIG_EXT tag");
@@ -182,7 +182,7 @@ fn bignum_small_big_ext_at_255_byte_boundary() {
 ///
 /// The boundary value is 2^(255*8): the leading bit pushes magnitude to 256
 /// bytes (1 byte of 0x01 followed by 255 bytes of 0x00 in LE).
-/// OTP 29.0.1: `term_to_binary(1 bsl (255*8))` starts with
+/// OTP 29.0.5: `term_to_binary(1 bsl (255*8))` starts with
 /// `<<131, 111, 0,0,1,0, 0, ...>>` (tag 111, n=256 in 4-byte BE, sign=0).
 ///
 /// OTP source: `external.c` `enc_big` -- `else *ep++ = LARGE_BIG_EXT`.
@@ -192,7 +192,7 @@ fn bignum_large_big_ext_at_256_byte_boundary() {
     let big256: NumBigInt = NumBigInt::from(1u64) << (255 * 8);
     let term = Term::bigint_or_int(big256);
     let bytes = term_to_binary(&term).unwrap();
-    // OTP 29.0.1: term_to_binary(1 bsl (255*8)) =
+    // OTP 29.0.5: term_to_binary(1 bsl (255*8)) =
     //   <<131,111, 0,0,1,0, 0, 0,...,0,1>>
     //   tag=111 (LARGE_BIG_EXT), n=256 (4-byte BE = 0x00000100), sign=0,
     //   then 256 magnitude bytes (255 zeros then 1).
@@ -232,7 +232,7 @@ fn bignum_large_big_ext_at_256_byte_boundary() {
 
 /// A proper list of 65535 byte-valued integers uses STRING_EXT (tag 107).
 ///
-/// OTP 29.0.1: `term_to_binary(lists:duplicate(65535, 1))` emits tag 107,
+/// OTP 29.0.5: `term_to_binary(lists:duplicate(65535, 1))` emits tag 107,
 /// length <<255,255>>, then 65535 bytes of value 1.
 /// OTP source: `external.c` enc_term STRING_EXT condition:
 /// `if (is_byte_list && len <= 0xffff) -> STRING_EXT`.
@@ -244,7 +244,7 @@ fn string_ext_at_65535_boundary() {
         .fold(Term::nil(), |acc, _| Term::cons(Term::from(1i64), acc));
     let bytes = term_to_binary(&list).unwrap();
     // STRING_EXT: tag 107, u16-BE length, then the bytes.
-    // OTP 29.0.1: term_to_binary(lists:duplicate(65535, 1)) =
+    // OTP 29.0.5: term_to_binary(lists:duplicate(65535, 1)) =
     //   <<131, 107, 255, 255, 1, 1, ...>> (65535 * 1's)
     assert_eq!(bytes[0], 131, "version byte");
     assert_eq!(bytes[1], 107, "STRING_EXT tag at length 65535");
@@ -259,7 +259,7 @@ fn string_ext_at_65535_boundary() {
 /// A proper list of 65536 byte-valued integers uses LIST_EXT (tag 108),
 /// because 65536 does not fit in a u16.
 ///
-/// OTP 29.0.1: `term_to_binary(lists:duplicate(65536, 1))` emits tag 108.
+/// OTP 29.0.5: `term_to_binary(lists:duplicate(65536, 1))` emits tag 108.
 /// OTP source: same condition -- `len <= 0xffff` fails for 65536.
 #[test]
 fn list_ext_at_65536_boundary() {
@@ -269,7 +269,7 @@ fn list_ext_at_65536_boundary() {
         .fold(Term::nil(), |acc, _| Term::cons(Term::from(1i64), acc));
     let bytes = term_to_binary(&list).unwrap();
     // LIST_EXT: tag 108, u32-BE element count, elements, then the NIL tail.
-    // OTP 29.0.1: term_to_binary(lists:duplicate(65536, 1)) = <<131, 108, ...>>
+    // OTP 29.0.5: term_to_binary(lists:duplicate(65536, 1)) = <<131, 108, ...>>
     assert_eq!(bytes[0], 131, "version byte");
     assert_eq!(bytes[1], 108, "LIST_EXT tag at length 65536");
     let count = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
@@ -292,27 +292,27 @@ fn list_ext_at_65536_boundary() {
 
 /// <<0:1>> encodes as BIT_BINARY_EXT (tag 77), bytes=[0], bits_in_last_byte=1.
 ///
-/// OTP 29.0.1: `term_to_binary(<<0:1>>)` -> `<<131,77,0,0,0,1,1,0>>`
+/// OTP 29.0.5: `term_to_binary(<<0:1>>)` -> `<<131,77,0,0,0,1,1,0>>`
 /// (version 131, tag 77, len=1 u32, bits=1, data=0).
 #[test]
 fn bitstring_one_bit_byte_exact() {
     // <<0:1>>: 1 significant bit, value 0, stored MSB-first in byte 0x00.
     let data: Arc<[u8]> = Arc::from([0u8].as_slice());
     let bits = Term::bitstring(data, 0, 1);
-    // OTP 29.0.1: term_to_binary(<<0:1>>) = <<131,77,0,0,0,1,1,0>>
+    // OTP 29.0.5: term_to_binary(<<0:1>>) = <<131,77,0,0,0,1,1,0>>
     assert_golden(&bits, &[131, 77, 0, 0, 0, 1, 1, 0], "bitstring_0_1bit");
 }
 
 /// <<255:8>> == <<255>> is byte-aligned; it encodes as BINARY_EXT (tag 109),
 /// not BIT_BINARY_EXT.
 ///
-/// OTP 29.0.1: `term_to_binary(<<255>>)` -> `<<131,109,0,0,0,1,255>>`
+/// OTP 29.0.5: `term_to_binary(<<255>>)` -> `<<131,109,0,0,0,1,255>>`
 /// (version 131, tag 109, len=1 u32, data=255).
 #[test]
 fn byte_aligned_8bit_is_binary_ext() {
     // <<255>> is a 1-byte binary; Term::binary promotes it to Repr::Binary.
     let b = Term::binary(vec![255u8]);
-    // OTP 29.0.1: term_to_binary(<<255>>) = <<131,109,0,0,0,1,255>>
+    // OTP 29.0.5: term_to_binary(<<255>>) = <<131,109,0,0,0,1,255>>
     assert_golden(&b, &[131, 109, 0, 0, 0, 1, 255], "binary_255");
 }
 
@@ -490,20 +490,20 @@ fn b2t_compressed_ext_map_round_trip() {
 // path, since erly_symbols::Atom::from_utf8 is not limited by OTP's runtime
 // restriction.
 //
-// OTP 29.0.1: `term_to_binary(list_to_atom(lists:duplicate(255, $x)))` ->
+// OTP 29.0.5: `term_to_binary(list_to_atom(lists:duplicate(255, $x)))` ->
 //   <<131, 119, 255, ...>> (SMALL_ATOM_UTF8_EXT, len=255, 255 'x' bytes).
 // ---------------------------------------------------------------------------
 
 /// A 255-byte atom name stays in SMALL_ATOM_UTF8_EXT (tag 119).
 ///
-/// OTP 29.0.1: tag=119, 1-byte len=255, then 255 'x' bytes.
+/// OTP 29.0.5: tag=119, 1-byte len=255, then 255 'x' bytes.
 #[test]
 fn atom_255_byte_utf8_is_small_atom_utf8_ext() {
     let name: String = "x".repeat(255);
     let a = atom(&name);
     let bytes = term_to_binary(&a).unwrap();
     // SMALL_ATOM_UTF8_EXT: tag=119, 1-byte length.
-    // OTP 29.0.1: term_to_binary(list_to_atom(lists:duplicate(255, $x))) =
+    // OTP 29.0.5: term_to_binary(list_to_atom(lists:duplicate(255, $x))) =
     //   <<131, 119, 255, 120,...,120>>
     assert_eq!(bytes[0], 131, "version byte");
     assert_eq!(bytes[1], 119, "SMALL_ATOM_UTF8_EXT tag");

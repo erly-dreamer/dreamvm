@@ -1,4 +1,4 @@
-//! VERIFY differential: `asn1` aligned + unaligned PER runtime vs pinned OTP 29.0.1.
+//! VERIFY differential: `asn1` aligned + unaligned PER runtime vs pinned OTP 29.0.5.
 //!
 //! DREAM's ASN.1 BER path is already proven via the TLS certificate chain, but
 //! the aligned/unaligned **PER** runtime (Packed Encoding Rules -- used by LTE/5G
@@ -129,14 +129,14 @@ fn run_driver(
 }
 
 /// The aligned (`per`) and unaligned (`uper`) PER runtime produce byte-identical
-/// results on DREAM (`dreamvm escript`) and OTP 29.0.1 (`escript`): the same
+/// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`): the same
 /// encoded bytes, the same successful round-trip, and the same decoded term, for
 /// both alignment modes. OTP runs live as a sanity gate.
 #[test]
 #[ignore = "OTP-oracle subprocess; compiles ASN.1 via asn1ct; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_asn1_per_runtime_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_asn1_per_runtime_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_asn1_per_runtime_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let work: TempDir = tempdir("asn1-per");
@@ -163,14 +163,14 @@ fn dream_asn1_per_runtime_matches_otp() {
         assert_eq!(
             otp_lines.len(),
             3,
-            "sanity: OTP 29.0.1 {mode} driver emitted {} lines, expected 3 -- output:\n{}",
+            "sanity: OTP 29.0.5 {mode} driver emitted {} lines, expected 3 -- output:\n{}",
             otp_lines.len(),
             otp_lines.join("\n")
         );
         assert_eq!(
             otp_lines[1],
             format!("{mode}_roundtrip|true"),
-            "sanity: OTP 29.0.1 {mode} round-trip did not reproduce the value:\n{}",
+            "sanity: OTP 29.0.5 {mode} round-trip did not reproduce the value:\n{}",
             otp_lines.join("\n")
         );
         all_aligned_enc.push(otp_lines[0].clone());
@@ -185,7 +185,7 @@ fn dream_asn1_per_runtime_matches_otp() {
         );
         assert_eq!(
             dream_lines, otp_lines,
-            "DREAM asn1 {mode} runtime diverged from OTP 29.0.1 (a divergence is in \
+            "DREAM asn1 {mode} runtime diverged from OTP 29.0.5 (a divergence is in \
              DREAM's asn1rt bit-packing / alignment, never the generated module)"
         );
     }

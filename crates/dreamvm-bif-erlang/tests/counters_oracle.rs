@@ -2,7 +2,7 @@
 //!
 //! The committed artifact `tests/oracles/counters_oracle.toml` is a FULL
 //! regenerator (ADR 0008): `cargo xtask gen-counters-oracle` drives each
-//! entry's `otp_expr` through the pinned OTP (29.0.1) and authors
+//! entry's `otp_expr` through the pinned OTP (29.0.5) and authors
 //! `expected_value` from OTP's actual output. This test is the DREAM side of
 //! that contract: it parses the same TOML, maps each entry's `oracle_tag` to
 //! the equivalent `BifTable` call sequence (no mocking -- a real
@@ -326,7 +326,7 @@ fn counters_oracle_passes() {
     );
     let toml_text = std::fs::read_to_string(oracle_path).unwrap_or_else(|e| panic!("{e}"));
     let oracle: CountersOracleFile = toml::from_str(&toml_text).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
 
     let table = BifTable::new();
     let mut checked = 0usize;

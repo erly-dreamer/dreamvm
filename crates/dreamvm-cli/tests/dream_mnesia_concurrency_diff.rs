@@ -1,5 +1,5 @@
 //! Differential sweep of mnesia transaction CONCURRENCY, ISOLATION and explicit
-//! LOCKS (single-node, RAM schema) vs OTP 29.0.1.
+//! LOCKS (single-node, RAM schema) vs OTP 29.0.5.
 //!
 //! Where `dream_mnesia_advanced_diff` covers the single-process operation surface
 //! (transactions, dirty ops, select/index, table management) and
@@ -17,7 +17,7 @@
 //! `mnesia_locker` server). A divergence here therefore routes into the DREAM
 //! ETS / BIF / scheduler layer, never into `mnesia.beam`.
 //!
-//! ## Surface covered (byte-identical to OTP 29.0.1)
+//! ## Surface covered (byte-identical to OTP 29.0.5)
 //!
 //! - **Read-your-writes:** a transaction observes its own uncommitted `write`
 //!   and a same-transaction `delete` hides the prior write.
@@ -75,7 +75,7 @@ use support::{TempFile, executable_tempfile};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -250,7 +250,7 @@ fn run_driver(
 
 /// Every concurrency / isolation / explicit-lock probe in the stable driver
 /// produces a byte-identical result on DREAM (`dreamvm escript` -- real
-/// `mnesia.beam` over DREAM's ETS + scheduler) and OTP 29.0.1 (`escript`). OTP
+/// `mnesia.beam` over DREAM's ETS + scheduler) and OTP 29.0.5 (`escript`). OTP
 /// runs live as a sanity gate; a baseline drift fails loudly.
 ///
 /// This proves the locker's read-your-writes semantics, explicit lock grants,
@@ -260,7 +260,7 @@ fn run_driver(
 #[test]
 fn dream_mnesia_concurrency_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_mnesia_concurrency_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_mnesia_concurrency_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_script("mnesia-conc", STABLE_DRIVER);
@@ -268,7 +268,7 @@ fn dream_mnesia_concurrency_matches_otp() {
     let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root, &[]);
     assert!(
         otp_lines.len() >= 14,
-        "sanity: OTP 29.0.1 mnesia-concurrency driver emitted too few lines ({}); the \
+        "sanity: OTP 29.0.5 mnesia-concurrency driver emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -278,7 +278,7 @@ fn dream_mnesia_concurrency_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM mnesia concurrency/isolation/lock result diverged from OTP 29.0.1 \
+        "DREAM mnesia concurrency/isolation/lock result diverged from OTP 29.0.5 \
          (a divergence routes into the DREAM ETS / BIF / scheduler layer, never mnesia.beam)"
     );
 }
@@ -307,7 +307,7 @@ fn dream_mnesia_concurrency_matches_otp() {
 #[test]
 fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+        eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
     let script = write_script("mnesia-contended", CONTENDED_DRIVER);
@@ -320,7 +320,7 @@ fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
             "workers_done|40".to_string(),
             "counter_final|[{cnt,c,40}]".to_string(),
         ],
-        "sanity: OTP 29.0.1 did not serialize all 40 contended transactions: {otp_lines:?}"
+        "sanity: OTP 29.0.5 did not serialize all 40 contended transactions: {otp_lines:?}"
     );
 
     // DREAM, pinned to 2 schedulers so the cross-scheduler path is deterministic.
@@ -334,7 +334,7 @@ fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM contended-mnesia-transaction result diverged from OTP 29.0.1: some \
+        "DREAM contended-mnesia-transaction result diverged from OTP 29.0.5: some \
          transactions wedged in the locker lock-grant receive (cross-scheduler \
          wakeup loss) -- see ## mnesia backlog"
     );

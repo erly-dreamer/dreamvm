@@ -3,7 +3,7 @@
 //!
 //! `process_flag(sensitive, true)` must both (a) suppress every trace event a
 //! sensitive process would otherwise emit and (b) scrub the payload-bearing
-//! `process_info` reads -- exactly as OTP 29.0.1 does. Ground truth:
+//! `process_info` reads -- exactly as OTP 29.0.5 does. Ground truth:
 //!
 //!   - Tracing: `bif.c::process_flag_2` sets `ERTS_P_ALL_TRACE_FLAGS(p) =
 //!     F_SENSITIVE`, and `erts_sum_all_trace_flags` (`erl_trace.c`) keeps it
@@ -154,7 +154,7 @@ fn dream_sensitive_flag_suppresses_trace_and_scrubs_process_info_like_otp() {
 
     assert_eq!(
         dream_norm, otp_norm,
-        "DREAM's `sensitive` process-flag behavior does not match OTP 29.0.1 \
+        "DREAM's `sensitive` process-flag behavior does not match OTP 29.0.5 \
          (trace suppression + process_info payload scrub).\n\
          DREAM output:\n{dream}\n---\nOTP output:\n{otp}"
     );

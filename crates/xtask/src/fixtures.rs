@@ -2240,7 +2240,7 @@ arith     = \"cafebabe\"\n\
         let path = std::path::Path::new("/tmp/dreamvm_test_otp_ver.toml");
         std::fs::write(
             path,
-            "otp_version = \"29.0.1\"\ngenerated_at = \"2026-01-01T00:00:00Z\"\n",
+            "otp_version = \"29.0.5\"\ngenerated_at = \"2026-01-01T00:00:00Z\"\n",
         )
         .expect("write must succeed");
 
@@ -2249,7 +2249,7 @@ arith     = \"cafebabe\"\n\
 
         assert_eq!(
             ver.as_deref(),
-            Some("29.0.1"),
+            Some("29.0.5"),
             "must extract otp_version from provenance"
         );
     }
@@ -2273,7 +2273,7 @@ arith     = \"cafebabe\"\n\
         let path = dir.path().join("prov.toml");
         std::fs::write(
             &path,
-            "otp_version = \"29.0.1\"\ngit_commit = \"deadbeefcafe\"\n",
+            "otp_version = \"29.0.5\"\ngit_commit = \"deadbeefcafe\"\n",
         )
         .expect("write must succeed");
         assert_eq!(
@@ -2288,7 +2288,7 @@ arith     = \"cafebabe\"\n\
     fn read_git_commit_from_provenance_absent_returns_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("prov.toml");
-        std::fs::write(&path, "otp_version = \"29.0.1\"\n").expect("write must succeed");
+        std::fs::write(&path, "otp_version = \"29.0.5\"\n").expect("write must succeed");
         assert!(read_git_commit_from_provenance(&path).is_none());
     }
 
@@ -2428,7 +2428,7 @@ arith     = \"cafebabe\"\n\
         // Write a provenance file with the correct hash.
         let hash = sha256_of_bytes(erl_content);
         let prov = format!(
-            "otp_version = \"29.0.1\"\ngenerated_at = \"2026-01-01T00:00:00Z\"\n\
+            "otp_version = \"29.0.5\"\ngenerated_at = \"2026-01-01T00:00:00Z\"\n\
              git_commit = \"abc\"\n\n[sources]\nhello = \"{hash}\"\n"
         );
         std::fs::write(fixtures_dir.join(".provenance.toml"), prov)
@@ -2475,7 +2475,7 @@ arith     = \"cafebabe\"\n\
         // Provenance has no entry for "mystery".
         std::fs::write(
             fixtures_dir.join(".provenance.toml"),
-            "otp_version = \"29.0.1\"\n\n[sources]\n",
+            "otp_version = \"29.0.5\"\n\n[sources]\n",
         )
         .expect("write provenance must succeed");
 
@@ -2540,7 +2540,7 @@ arith     = \"cafebabe\"\n\
         let path = dir.path().join("prov.toml");
         std::fs::write(
             &path,
-            "otp_version = \"29.0.1\"\ncompile_pipeline = \"erlc-opts=[+deterministic];scrub-env=[]\"\n",
+            "otp_version = \"29.0.5\"\ncompile_pipeline = \"erlc-opts=[+deterministic];scrub-env=[]\"\n",
         )
         .expect("write must succeed");
         assert_eq!(
@@ -2556,7 +2556,7 @@ arith     = \"cafebabe\"\n\
     fn read_pipeline_fingerprint_absent_returns_none() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("prov.toml");
-        std::fs::write(&path, "otp_version = \"29.0.1\"\n").expect("write must succeed");
+        std::fs::write(&path, "otp_version = \"29.0.5\"\n").expect("write must succeed");
         assert!(
             read_pipeline_fingerprint_from_provenance(&path).is_none(),
             "provenance without compile_pipeline must read as None"
@@ -2582,7 +2582,7 @@ arith     = \"cafebabe\"\n\
 
         // Provenance records the hash of the ORIGINAL content.
         let original_hash = sha256_of_bytes(original_content);
-        let prov = format!("otp_version = \"29.0.1\"\n\n[sources]\narith = \"{original_hash}\"\n");
+        let prov = format!("otp_version = \"29.0.5\"\n\n[sources]\narith = \"{original_hash}\"\n");
         std::fs::write(fixtures_dir.join(".provenance.toml"), prov)
             .expect("write provenance must succeed");
 
@@ -2734,7 +2734,7 @@ arith     = \"cafebabe\"\n\
         std::fs::write(fixtures_dir.join("cfg_reload_driver.beam"), b"stale beam").expect("beam");
         std::fs::write(
             fixtures_dir.join(".provenance.toml"),
-            "otp_version = \"29.0.1\"\n\n[sources]\ncfg_reload_driver = \"old-source-hash\"\n",
+            "otp_version = \"29.0.5\"\n\n[sources]\ncfg_reload_driver = \"old-source-hash\"\n",
         )
         .expect("provenance");
         let location = FixtureLocation {

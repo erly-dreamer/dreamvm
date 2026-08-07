@@ -1,7 +1,7 @@
 //! Differential oracle for `dreamvm-logging` severity behavior.
 //!
 //! Loads the committed oracle TOML (`tests/oracles/logger_oracle.toml`,
-//! captured against the mise-pinned OTP 29.0.1 via `logger:compare_levels/2`)
+//! captured against the mise-pinned OTP 29.0.5 via `logger:compare_levels/2`)
 //! and drives DREAM's `dreamvm_logging::level` severity ordering and
 //! `Threshold::allows` gate, asserting they match the OTP shapes.
 //!
@@ -69,7 +69,7 @@ fn logger_oracle_passes() {
         toml::from_str(&text).unwrap_or_else(|e| panic!("parse oracle {oracle_path}: {e}"));
 
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "oracle provenance otp_version mismatch"
     );
 

@@ -1,4 +1,4 @@
-//! Differential sweep of `digraph`, `digraph_utils`, and `sofs` vs OTP 29.0.1.
+//! Differential sweep of `digraph`, `digraph_utils`, and `sofs` vs OTP 29.0.5.
 //!
 //! These three stdlib modules back `xref`, `dialyzer`, the compiler, and
 //! `reltool` -- a deep, edge-heavy surface. None of them have Rust BIFs: they
@@ -8,7 +8,7 @@
 //! pure `ordsets` / `lists:sort` relational algebra over the term machinery.
 //! This test compiles the driver once with the pinned OTP `erlc` and runs the
 //! resulting `.beam` end-to-end on both VMs, asserting DREAM's printed result
-//! for each probe is byte-identical to OTP 29.0.1.
+//! for each probe is byte-identical to OTP 29.0.5.
 //!
 //! ## Surface covered
 //!
@@ -510,7 +510,7 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
 
 /// Every `digraph` / `digraph_utils` / `sofs` operation in the battery produces a
 /// byte-identical result on DREAM (running the real stdlib bytecode over DREAM's
-/// ETS + term + list machinery) and OTP 29.0.1. OTP runs live as a sanity gate;
+/// ETS + term + list machinery) and OTP 29.0.5. OTP runs live as a sanity gate;
 /// a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// This is the regression lock for: the N5 ref-tid digraph tables, acyclic cycle
@@ -529,12 +529,12 @@ fn dream_digraph_sofs_matches_otp() {
     otp_compile_driver(&otp_root, &dir);
     let runner = write_runner(&dir);
 
-    // Sanity gate: OTP 29.0.1 must run the whole battery and emit a non-trivial
+    // Sanity gate: OTP 29.0.5 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
     assert!(
         otp_lines.len() >= 80,
-        "sanity: OTP 29.0.1 digraph/sofs battery emitted too few lines ({}); the \
+        "sanity: OTP 29.0.5 digraph/sofs battery emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -544,7 +544,7 @@ fn dream_digraph_sofs_matches_otp() {
     let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM digraph/sofs result diverged from OTP 29.0.1 (a divergence routes \
+        "DREAM digraph/sofs result diverged from OTP 29.0.5 (a divergence routes \
          into the DREAM loader / ETS / interp / term layer, never the stdlib .beam)"
     );
 }

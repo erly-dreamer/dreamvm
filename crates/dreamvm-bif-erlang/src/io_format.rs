@@ -432,7 +432,7 @@ enum OutputEncoding {
 // Crucially the gate is whether `setlocale` succeeds (the locale is actually
 // installed), NOT merely whether the `LANG`/`LC_*` string contains "UTF-8": a
 // named-but-uninstalled `en_US.UTF-8` falls back to the C codeset and stays
-// `latin1`. Verified on OTP 29.0.1:
+// `latin1`. Verified on OTP 29.0.5:
 //   LC_ALL=C.UTF-8 (installed)         -> io:getopts(standard_io) -> unicode
 //   LC_ALL=en_US.UTF-8 (uninstalled)   -> latin1
 //   LC_ALL=C / POSIX / unset           -> latin1
@@ -765,7 +765,7 @@ impl std::future::Future for IoReplyORequest {
 }
 
 /// Map an io_server `{error, Reason}` reply onto the exception OTP's
-/// `io.erl::o_request/2` raises via `conv_reason/1` (OTP 29.0.1,
+/// `io.erl::o_request/2` raises via `conv_reason/1` (OTP 29.0.5,
 /// `lib/stdlib/src/io.erl:781`):
 ///
 /// ```text
@@ -1573,7 +1573,7 @@ pub fn bif_io_put_chars_1(
 /// OTP exposes this as a NIF (`lib/stdlib/src/io.erl`, `printable_range() ->
 /// erlang:nif_error(undefined).`) backed by the VM's `+pc` startup flag, which
 /// **defaults to `latin1`** (`erts/emulator/beam/erl_init.c`; verified against
-/// OTP 29.0.1: `io:printable_range()` returns `latin1` out of box). The range
+/// OTP 29.0.5: `io:printable_range()` returns `latin1` out of box). The range
 /// governs the `~tp`/`~tP` string-vs-list detection (`io_lib:printable_list/1`)
 /// and `Elixir.Inspect.Algebra`.
 ///
@@ -2366,7 +2366,7 @@ pub fn bif_io_get_chars_2(
 /// integer, a float, a non-number -- matches no `get_chars` clause, so the
 /// failure is `function_clause` rather than `badarg`.
 ///
-/// Probed on the pinned OTP 29.0.1 with an exhausted device:
+/// Probed on the pinned OTP 29.0.5 with an exhausted device:
 /// `io:get_chars(standard_io, '', 1 bsl 62)` is `eof`, and
 /// `io:get_chars(standard_io, '', -1)` raises `function_clause`.
 ///
@@ -2572,7 +2572,7 @@ pub fn bif_io_columns_1(
 ///   falls through to `enif_make_badarg`. `ebadf` is reserved for a
 ///   descriptor that was named correctly and turned out to be unusable.
 ///
-/// Probed on the pinned OTP 29.0.1: `prim_tty:isatty(bogus)`,
+/// Probed on the pinned OTP 29.0.5: `prim_tty:isatty(bogus)`,
 /// `prim_tty:isatty(0)` and `prim_tty:isatty(<<>>)` all raise `badarg`.
 ///
 /// OTP source: `lib/kernel/src/prim_tty.erl:isatty/1` (NIF stub);
@@ -2757,7 +2757,7 @@ mod tests {
     #[test]
     fn tilde_p_printable_range_is_latin1() {
         // OTP's `~p` uses the host `printable_range` (default `latin1`,
-        // verified against OTP 29.0.1) to decide string-vs-list: a list
+        // verified against OTP 29.0.5) to decide string-vs-list: a list
         // renders as a string ONLY if every element is a printable latin1
         // char (0x20..=0x7E, 0xA0..=0xFF, plus \t\n\v\f\r\b\e). A codepoint
         // above 0xFF keeps the list as `[N]`. The pre-fix heuristic rendered
@@ -2795,7 +2795,7 @@ mod tests {
 
     #[test]
     fn io_printable_range_returns_latin1() {
-        // OTP default (+pc latin1, verified against OTP 29.0.1); the BIF must
+        // OTP default (+pc latin1, verified against OTP 29.0.5); the BIF must
         // not return `unicode`, or the `~tp`/Inspect paths that consult it
         // diverge from C BEAM. `_inner` is the macro-generated plain-fn body.
         let _guard = lock_range();
@@ -2835,7 +2835,7 @@ mod tests {
     //
     // These pin the range-INDEPENDENT unicode behaviour of the `t` modifier
     // (string/char OUTPUT of codepoints > 0xFF), all verified end-to-end
-    // against OTP 29.0.1 via `escript`. The `t` modifier on `~s`/`~c` emits
+    // against OTP 29.0.5 via `escript`. The `t` modifier on `~s`/`~c` emits
     // the codepoints as-is regardless of `printable_range`; only the `~tp`
     // string-vs-LIST *detection* heuristic consults `printable_range` (see
     // `tilde_tp_unicode_codepoints_are_latin1_under_default_range` below).
@@ -2883,7 +2883,7 @@ mod tests {
         // Under the OTP default `printable_range` (latin1), `~tp` of a list
         // of codepoints > 0xFF stays a LIST -- string detection only widens
         // to the full unicode range under a runtime `+pc unicode`. Verified vs
-        // OTP 29.0.1: `+pc latin1` (default) -> `[955,956]`; `+pc unicode` ->
+        // OTP 29.0.5: `+pc latin1` (default) -> `[955,956]`; `+pc unicode` ->
         // "\x{3BB}..". The `+pc unicode` widening is exercised by
         // `tilde_tp_widens_to_string_under_unicode_range` below.
         let _guard = lock_range();
@@ -2896,7 +2896,7 @@ mod tests {
         assert_eq!(fmt("~tp", vec![l2]).unwrap(), "\"\u{c8}\u{c9}\"");
     }
 
-    // --- +pc unicode printable range (differential vs OTP 29.0.1) ----------
+    // --- +pc unicode printable range (differential vs OTP 29.0.5) ----------
     //
     // Verified at the pure `io_lib:format/2` level (the layer erly mirrors;
     // device-encoding escaping is a separate stage):
@@ -3540,7 +3540,7 @@ mod phase4_iter_tests {
     /// that is not a descriptor" with "the descriptor you named is
     /// unusable". OTP resolves the argument through `tty_get_fd`, which
     /// matches only `stdin` / `stdout` / `stderr`, and the NIF then falls
-    /// through to `enif_make_badarg`. Probed on the pinned OTP 29.0.1:
+    /// through to `enif_make_badarg`. Probed on the pinned OTP 29.0.5:
     /// `prim_tty:isatty(bogus)`, `prim_tty:isatty(0)` and
     /// `prim_tty:isatty(<<>>)` all raise `badarg`.
     #[test]
@@ -4603,7 +4603,7 @@ mod get_line_get_chars_tests {
     // fall-through, so a guard failure is `function_clause`. A bignum passes
     // the guard, so it is not a failure at all: the count travels to the io
     // server and `io_lib:collect_chars/4` stops at end of input. Probed on the
-    // pinned OTP 29.0.1 against an exhausted device --
+    // pinned OTP 29.0.5 against an exhausted device --
     //   io:get_chars(standard_io, '', 1 bsl 62) -> eof
     //   io:get_chars(standard_io, '', -1)       -> function_clause
 

@@ -43,7 +43,7 @@
 //! };
 //! let header = BootImageHeader {
 //!     schemas: SchemaVersions::CURRENT,
-//!     otp_release: "29.0.1".to_owned(),
+//!     otp_release: "29.0.5".to_owned(),
 //! };
 //! let image = BootImage::build(header, vec![source], vec![module], DecodeLimits::default())?;
 //! let decoded = BootImage::decode(image.canonical_bytes(), DecodeLimits::default())?;

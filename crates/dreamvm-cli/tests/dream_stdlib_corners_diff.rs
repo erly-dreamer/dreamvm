@@ -59,7 +59,7 @@ fn run_escript(bin: &Path, prefix: &[&str], script: &Path, otp_root: &Path) -> S
 
 /// `re:run/3` with `{capture, named, list}` must raise `badarg`.
 ///
-/// OTP 29.0.1 source: `erl_bif_re.c` `build_capture` -- the recognised atoms
+/// OTP 29.0.5 source: `erl_bif_re.c` `build_capture` -- the recognised atoms
 /// for the capture spec position of `{capture, ATOM}` are `all`, `first`,
 /// `none`, `all_but_first`, `all_names`. Any other atom (including `named`,
 /// which is not a valid PCRE2 term) raises `badarg`.
@@ -95,7 +95,7 @@ main(_) ->
     assert!(!otp_out.is_empty(), "OTP produced no output; wall={wall:?}");
     assert_eq!(
         dream_out, otp_out,
-        "DREAM re:run diverged from OTP 29.0.1 on {{capture, named, ...}}\n\
+        "DREAM re:run diverged from OTP 29.0.5 on {{capture, named, ...}}\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
@@ -107,7 +107,7 @@ main(_) ->
 /// `lists:sort/2` raises `{{badfun, Fun}}` (not `function_clause`) when given a
 /// non-function comparator and a list of 2+ elements.
 ///
-/// OTP 29.0.1 source: `lib/stdlib/src/lists.erl` -- the third head clause
+/// OTP 29.0.5 source: `lib/stdlib/src/lists.erl` -- the third head clause
 /// `sort(Fun, [X, Y | T])` has NO `is_function(Fun, 2)` guard. The BEAM runtime
 /// attempts `Fun(X, Y)` and raises `{badfun, Fun}` when `Fun` is not callable.
 ///
@@ -147,7 +147,7 @@ main(_) ->
     assert!(!otp_out.is_empty(), "OTP produced no output; check escript");
     assert_eq!(
         dream_out, otp_out,
-        "DREAM lists:sort/2 diverged from OTP 29.0.1 on non-function comparator\n\
+        "DREAM lists:sort/2 diverged from OTP 29.0.5 on non-function comparator\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }

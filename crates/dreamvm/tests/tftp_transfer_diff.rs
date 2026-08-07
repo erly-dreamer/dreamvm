@@ -1,6 +1,6 @@
 //! Probe: OTP's `tftp` (RFC 1350) transfers a real file end-to-end on DREAM,
 //! server *and* client both in-VM, over the `gen_udp` stack -- byte-identical
-//! to OTP 29.0.1.
+//! to OTP 29.0.5.
 //!
 //! ## What this proves
 //!
@@ -45,12 +45,12 @@
 //! `{error,{client_open,enoent,"no such file or directory"}}`.
 //!
 //! The driver collapses every result into a single `~p`-rendered binary and
-//! the test asserts it equals the OTP 29.0.1 reference (captured by running
+//! the test asserts it equals the OTP 29.0.5 reference (captured by running
 //! the identical driver under `mise exec -- erl`). If it matches, DREAM's
 //! `gen_udp` stack carries a real file-transfer protocol end-to-end,
 //! server-and-client, byte-for-byte like C BEAM.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/tftp/src/tftp.erl:372-404` -- `read_file/3` / `write_file/3` ->
 //!   `tftp_engine:client_start/4`.
@@ -133,7 +133,7 @@ rt(Dir, Name, Bin, COpts) ->
     {Name, W, R}.
 "#;
 
-// OTP 29.0.1 reference: the `~p` rendering of `tftp_xfer_probe:run/1`. Captured
+// OTP 29.0.5 reference: the `~p` rendering of `tftp_xfer_probe:run/1`. Captured
 // by running the identical driver under `mise exec -- erl` (see module
 // docstring). write_file returns `{ok, ByteCount}`; the read round-trips
 // byte-for-byte (`{read_ok, true}`); the missing-file read surfaces
@@ -267,7 +267,7 @@ fn charlist(s: &str) -> Term {
 
 /// `tftp` transfers all four payloads end-to-end (server + client in-VM, over
 /// `gen_udp`) and reports the file-not-found error byte-identically to OTP
-/// 29.0.1.
+/// 29.0.5.
 #[test]
 fn tftp_transfers_files_over_gen_udp_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -335,6 +335,6 @@ fn tftp_transfers_files_over_gen_udp_byte_identical_to_otp() {
 
     assert_eq!(
         rendered, REFERENCE,
-        "tftp file transfer over gen_udp diverged from OTP 29.0.1"
+        "tftp file transfer over gen_udp diverged from OTP 29.0.5"
     );
 }

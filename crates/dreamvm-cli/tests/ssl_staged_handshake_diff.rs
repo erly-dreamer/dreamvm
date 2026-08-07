@@ -2,7 +2,7 @@
 //! [{handshake, hello}])` pauses at the ClientHello, `ssl:handshake_continue/2,3`
 //! resumes, `ssl:handshake_cancel/1` aborts with a fatal `USER_CANCELED` alert.
 //!
-//! OTP contract, ground-truthed against 29.0.1 (`ssl_api_SUITE.erl:1108-1120` +
+//! OTP contract, ground-truthed against 29.0.5 (`ssl_api_SUITE.erl:1108-1120` +
 //! probes): on a `transport_accept` socket, `ssl:handshake(TSock, [{handshake,
 //! hello}])` returns the 2-tuple `{ok, Ext}` (the OTP spec's `{ok, Sock, Ext}`
 //! is a doc bug for this path) and the SAME socket handle is continued.
@@ -28,7 +28,7 @@ use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType}
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -257,7 +257,7 @@ fn script() -> TempFile {
 #[ignore = "OTP-oracle subprocesses + cross-impl staged TLS handshake; run via `cargo test -- --ignored`"]
 fn staged_handshake_continue_reads_sni_and_flows_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: staged_handshake_continue_* requires mise OTP 29.0.1");
+        eprintln!("skip: staged_handshake_continue_* requires mise OTP 29.0.5");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -323,7 +323,7 @@ fn staged_handshake_continue_reads_sni_and_flows_like_otp() {
 #[ignore = "OTP-oracle subprocesses + cross-impl staged TLS handshake; run via `cargo test -- --ignored`"]
 fn staged_handshake_cancel_fails_peer_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: staged_handshake_cancel_* requires mise OTP 29.0.1");
+        eprintln!("skip: staged_handshake_cancel_* requires mise OTP 29.0.5");
         return;
     };
     let (cert, key) = mint_self_signed();

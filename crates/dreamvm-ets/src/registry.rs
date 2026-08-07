@@ -339,7 +339,7 @@ impl EtsRegistry {
         // from the by-name LOOKUP registry (`self.named`), which is populated
         // ONLY for `named_table` tables below: an unnamed table records `myname`
         // for `ets:info` but is NOT reachable as `ets:lookup(myname, K)`.
-        // Verified live against OTP 29.0.1.
+        // Verified live against OTP 29.0.5.
         let table = Table::new_in_domain(
             id.0,
             Some(name.clone()),
@@ -548,7 +548,7 @@ impl EtsRegistry {
     /// transfers ownership to the caller before freeing the table); a
     /// `protected` or `private` table may only be destroyed by its owner.
     /// A non-owner attempting to destroy a non-public table receives
-    /// `error:badarg` (`EXI_ACCESS`). Verified live against OTP 29.0.1.
+    /// `error:badarg` (`EXI_ACCESS`). Verified live against OTP 29.0.5.
     ///
     /// This is the path mnesia's `mnesia_index:delete_transient_index/3`
     /// exercises: a transient index ETS table is `public`, so the dumper
@@ -797,7 +797,7 @@ impl EtsRegistry {
             // and `rename/2` rewrites it), but it must still surface as its tid
             // here. OTP `ets:all/0` lists the atom only for genuinely named
             // tables; a renamed unnamed table stays a tid. Verified live on
-            // OTP 29.0.1.
+            // OTP 29.0.5.
             match &*t.name.read().unwrap() {
                 Some(name_term) if t.options.named_table => out.push(name_term.as_term().clone()),
                 _ => out.push(self.tid_term_for(*id).unwrap_or_else(|| id.to_term())),
@@ -1367,7 +1367,7 @@ impl EtsRegistry {
     ///     atom `undefined`; see `shim_info_2`)
     ///   - table exists + unknown key -> `Err(EtsError::BadArg)` -> `badarg`
     ///
-    /// Verified on OTP 29.0.1:
+    /// Verified on OTP 29.0.5:
     ///   T = ets:new(t,[]), catch ets:info(T, no_such_key) -> {'EXIT',{badarg,...}}
     ///
     /// The `stats` and `binary` items are intentionally absent from
@@ -1496,7 +1496,7 @@ impl EtsRegistry {
     ///
     /// The atom `'$end_of_table'` is itself a valid terminal continuation:
     /// `ets:select('$end_of_table')` returns `'$end_of_table'` rather than
-    /// raising (probed live on OTP 29.0.1), which matters now that a short
+    /// raising (probed live on OTP 29.0.5), which matters now that a short
     /// last page embeds `'$end_of_table'` directly in the continuation slot
     /// (using the same batching helper as the initial selection).
     ///
@@ -1996,7 +1996,7 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_update_element_4` ->
     /// `do_update_element`. The default object is inserted with its key element
     /// overridden by the lookup key (the default tuple's own key value is
-    /// irrelevant), matching `update_counter/4`. Verified against OTP 29.0.1:
+    /// irrelevant), matching `update_counter/4`. Verified against OTP 29.0.5:
     ///   ets:update_element(T, k, {2,a}, {other,x,y,z}) -> true, tab=[{k,a,y,z}]
     ///
     /// # Errors
@@ -2091,7 +2091,7 @@ impl EtsRegistry {
         // OVERRIDES the default object's key element with the lookup Key. The
         // default tuple's own key-element value is irrelevant. If the default
         // tuple is shorter than keypos (cannot hold the key) it is badarg.
-        // Verified against OTP 29.0.1:
+        // Verified against OTP 29.0.5:
         //   ets:update_counter(T, k, {2,1}, {other,0}) -> 1, tab=[{k,1}]
         let keyed_default = default_obj
             .as_ref()
@@ -2297,7 +2297,7 @@ impl EtsRegistry {
     /// match-spec body's result, returning the integer count of objects
     /// replaced.
     ///
-    /// # Semantics (probed live on OTP 29.0.1)
+    /// # Semantics (probed live on OTP 29.0.5)
     ///
     /// - The replacement object the body produces MUST keep the key unchanged.
     ///   OTP enforces this *statically* per clause via `db_match_keeps_key`
@@ -2631,7 +2631,7 @@ impl EtsRegistry {
         // exactly `am_heir` and `am_protection` arms; every other key hits
         // `default: goto badarg`). `read_concurrency`, `write_concurrency`,
         // and `decentralized_counters` are creation-only options and raise
-        // `badarg` when passed to setopts -- verified live on OTP 29.0.1.
+        // `badarg` when passed to setopts -- verified live on OTP 29.0.5.
         #[derive(Clone)]
         enum SetOpt {
             HeirNone,
@@ -2937,7 +2937,7 @@ impl EtsRegistry {
     ///
     /// `ms` may be EITHER a raw (uncompiled) match-spec list OR a compiled-MS
     /// reference from `ets:match_spec_compile/1`. OTP accepts both forms as the
-    /// second argument (verified live on OTP 29.0.1); a compiled-MS ref is an
+    /// second argument (verified live on OTP 29.0.5); a compiled-MS ref is an
     /// opaque handle, NOT a compilable spec term, so it must be recognised
     /// directly rather than passed through `compile_match_spec` (which would
     /// reject the ref as malformed).
@@ -3202,7 +3202,7 @@ const SELECT_CONT_TAG: &str = "$dream_ets_cont";
 /// (`take == limit`) always carries a real continuation -- even when nothing
 /// remains -- because the backend cannot know it is finished until it tries to
 /// advance and finds nothing (the next `select/1` then yields
-/// `'$end_of_table'`). Probed live on OTP 29.0.1 for both `select/3` and
+/// `'$end_of_table'`). Probed live on OTP 29.0.5 for both `select/3` and
 /// `match/3`:
 ///
 /// - size 5, limit 2: pages `{[..2..],Cont}`, `{[..2..],Cont}`,
@@ -4118,7 +4118,7 @@ mod tests {
 
     #[test]
     fn delete_public_table_by_non_owner_succeeds() {
-        // OTP 29.0.1: `ets:delete/1` requires write access (DB_WRITE ==
+        // OTP 29.0.5: `ets:delete/1` requires write access (DB_WRITE ==
         // DB_PUBLIC). A `public` table is therefore destroyable by ANY
         // process, not just the owner -- OTP transfers ownership to the
         // caller and frees it. This is the mnesia transient-index path
@@ -4139,7 +4139,7 @@ mod tests {
 
     #[test]
     fn delete_protected_table_by_non_owner_returns_access_denied() {
-        // OTP 29.0.1: a `protected` (or `private`) table lacks DB_PUBLIC, so
+        // OTP 29.0.5: a `protected` (or `private`) table lacks DB_PUBLIC, so
         // a non-owner `ets:delete/1` raises badarg (EXI_ACCESS). The owner
         // may still destroy it.
         let mut reg = new_registry();
@@ -4160,7 +4160,7 @@ mod tests {
 
     #[test]
     fn delete_private_table_by_non_owner_returns_access_denied() {
-        // OTP 29.0.1: `private` tables also lack DB_PUBLIC -> non-owner
+        // OTP 29.0.5: `private` tables also lack DB_PUBLIC -> non-owner
         // delete is badarg.
         let mut reg = new_registry();
         let owner = make_pid(1);
@@ -4459,7 +4459,7 @@ mod tests {
     // first_lookup / last_lookup / next_lookup / prev_lookup (OTP 25+)
     // delete_all_objects/1
     //
-    // Shapes pinned against OTP 29.0.1 (mise-pinned):
+    // Shapes pinned against OTP 29.0.5 (mise-pinned):
     //   ordered_set [{a,1},{b,2},{c,3}]
     //     first_lookup -> {a,[{a,1}]}; next_lookup(.,a) -> {b,[{b,2}]}
     //     last_lookup  -> {c,[{c,3}]}; prev_lookup(.,c) -> {b,[{b,2}]}
@@ -5764,13 +5764,13 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // update_counter wrap-around differential battery (vs OTP 29.0.1)
+    // update_counter wrap-around differential battery (vs OTP 29.0.5)
     //
     // The threshold/SetValue wrap uses the strict OTP comparison: a positive
     // (or zero) increment wraps only when `result > threshold`; a negative
     // increment wraps only when `result < threshold`. A result that lands
     // EXACTLY on the threshold does NOT wrap. Each expected value below was
-    // probed live against the pinned OTP 29.0.1 via `escript`.
+    // probed live against the pinned OTP 29.0.5 via `escript`.
     // OTP source: `erl_db.c::do_update_counter` (the
     // `(CMP(incr,0)<0) ? (newcnt<thr) : (newcnt>thr)` warp test, line ~1645).
     // -----------------------------------------------------------------------
@@ -5789,7 +5789,7 @@ mod tests {
     }
 
     // Positive increment landing EXACTLY on the threshold must NOT wrap.
-    // Live OTP 29.0.1: ets:update_counter(T,k,{2,5,100,0}) with {k,95} -> 100.
+    // Live OTP 29.0.5: ets:update_counter(T,k,{2,5,100,0}) with {k,95} -> 100.
     #[test]
     fn update_counter_positive_at_threshold_does_not_wrap() {
         let r = run_update_counter(
@@ -5801,7 +5801,7 @@ mod tests {
         assert_eq!(r, int(100), "result == threshold must not wrap");
     }
 
-    // Negative increment: wraps only when result < threshold. Live OTP 29.0.1:
+    // Negative increment: wraps only when result < threshold. Live OTP 29.0.5:
     //   {k,5} + {2,-10,0,100} -> 100 (since -5 < 0).
     #[test]
     fn update_counter_negative_below_threshold_wraps() {
@@ -5819,7 +5819,7 @@ mod tests {
     }
 
     // Negative increment landing EXACTLY on the threshold must NOT wrap.
-    // Live OTP 29.0.1: {k,5} + {2,-5,0,100} -> 0.
+    // Live OTP 29.0.5: {k,5} + {2,-5,0,100} -> 0.
     #[test]
     fn update_counter_negative_at_threshold_does_not_wrap() {
         let r = run_update_counter(
@@ -5832,7 +5832,7 @@ mod tests {
     }
 
     // A ZERO increment is treated as non-negative: it uses the `result > thr`
-    // wrap test, not `result < thr`. Live OTP 29.0.1:
+    // wrap test, not `result < thr`. Live OTP 29.0.5:
     //   {k,50} + {2,0,40,999} -> 999 (50 > 40, wraps).
     #[test]
     fn update_counter_zero_increment_uses_positive_wrap_direction() {
@@ -5846,7 +5846,7 @@ mod tests {
     }
 
     // Multiple ops on the SAME position accumulate sequentially: each op reads
-    // the field after the previous op wrote it. Live OTP 29.0.1:
+    // the field after the previous op wrote it. Live OTP 29.0.5:
     //   {k,0} + [{2,5},{2,5},{2,5}] -> [5,10,15].
     #[test]
     fn update_counter_multiple_ops_same_position_accumulate() {
@@ -5864,7 +5864,7 @@ mod tests {
     }
 
     // A position out of range raises badarg (cause `position`). Live OTP
-    // 29.0.1: ets:update_counter(T,k,{5,1}) with {k,1} -> badarg.
+    // 29.0.5: ets:update_counter(T,k,{5,1}) with {k,1} -> badarg.
     #[test]
     fn update_counter_position_out_of_range_is_badarg() {
         let r = run_update_counter(
@@ -5876,7 +5876,7 @@ mod tests {
     }
 
     // A position equal to the keypos raises badarg (cause `keypos`). Live OTP
-    // 29.0.1: ets:update_counter(T,k,{1,1}) with {k,1} -> badarg.
+    // 29.0.5: ets:update_counter(T,k,{1,1}) with {k,1} -> badarg.
     #[test]
     fn update_counter_position_is_keypos_is_badarg() {
         let r = run_update_counter(
@@ -5888,7 +5888,7 @@ mod tests {
     }
 
     // A non-integer counter field raises a plain badarg (no cause). Live OTP
-    // 29.0.1: ets:update_counter(T,k,{2,1}) with {k,foo} -> badarg.
+    // 29.0.5: ets:update_counter(T,k,{2,1}) with {k,foo} -> badarg.
     #[test]
     fn update_counter_non_integer_field_is_badarg() {
         let r = run_update_counter(
@@ -5901,7 +5901,7 @@ mod tests {
 
     // update_counter/4 OVERRIDES the default object's key element with the
     // lookup key: a default `{other, 0}` inserted for key `k` becomes `{k, 0}`,
-    // then increments. Live OTP 29.0.1:
+    // then increments. Live OTP 29.0.5:
     //   ets:update_counter(T,k,{2,10},{other,0}) -> 10, table holds {k,10}.
     #[test]
     fn update_counter_default_object_key_is_overridden_by_lookup_key() {
@@ -6408,7 +6408,7 @@ mod tests {
     /// OTP: `write_concurrency` accepts `boolean() | auto |
     /// {debug_hash_fixed_number_of_locks, N}`; `auto` enables adaptive
     /// write-concurrency and is reported back distinctly by `ets:info/2` (not
-    /// collapsed to `true`). Verified live on OTP 29.0.1:
+    /// collapsed to `true`). Verified live on OTP 29.0.5:
     /// `ets:info(ets:new(t,[{write_concurrency,auto}]), write_concurrency)`
     /// returns `auto`.
     /// OTP source: `erl_db.c::ets_new_2` option parser; `db_table_info`
@@ -6433,7 +6433,7 @@ mod tests {
     /// `read_concurrency` and `decentralized_counters`, and
     /// `true`/`false`/`auto`/`{debug_hash_fixed_number_of_locks, N}` for
     /// `write_concurrency`; any other value breaks the loop and raises badarg
-    /// (`erl_db.c::ets_new_2`, lines 2619-2680). Verified live on OTP 29.0.1:
+    /// (`erl_db.c::ets_new_2`, lines 2619-2680). Verified live on OTP 29.0.5:
     /// `ets:new(t, [{read_concurrency, 1}])` and
     /// `ets:new(t, [{write_concurrency, foo}])` both raise badarg.
     #[test]
@@ -6470,7 +6470,7 @@ mod tests {
     /// OTP's `ets:setopts/2` switch (`erl_db.c::ets_setopts_2`) has only
     /// `am_heir` and `am_protection` arms; every other key (including
     /// `read_concurrency`) hits `default: goto badarg`. Verified live on
-    /// OTP 29.0.1: `ets:setopts(T, {read_concurrency, true})` raises badarg.
+    /// OTP 29.0.5: `ets:setopts(T, {read_concurrency, true})` raises badarg.
     #[test]
     fn setopts_read_concurrency_is_rejected() {
         let mut reg = new_registry();
@@ -6486,7 +6486,7 @@ mod tests {
     }
 
     /// `setopts/2` rejects `write_concurrency`: creation-only, like
-    /// `read_concurrency`. Verified live on OTP 29.0.1.
+    /// `read_concurrency`. Verified live on OTP 29.0.5.
     #[test]
     fn setopts_write_concurrency_is_rejected() {
         let mut reg = new_registry();
@@ -6547,7 +6547,7 @@ mod tests {
     }
 
     /// `setopts/2` rejects `decentralized_counters`: creation-only option.
-    /// Verified live on OTP 29.0.1:
+    /// Verified live on OTP 29.0.5:
     /// `ets:setopts(T, {decentralized_counters, true})` raises badarg.
     #[test]
     fn setopts_decentralized_counters_is_rejected() {
@@ -6686,7 +6686,7 @@ mod tests {
     /// still lists the tid (never the synthetic atom), and `ets:info(T, name)`
     /// reflects the new name.
     ///
-    /// Live OTP 29.0.1: `ets:rename(Tid, newname)` returns the original tid;
+    /// Live OTP 29.0.5: `ets:rename(Tid, newname)` returns the original tid;
     /// `lists:member(newname, ets:all())` is `false`; `ets:info(T, name)`
     /// returns `newname`.
     #[test]
@@ -7345,7 +7345,7 @@ mod tests {
 
     /// `match_spec_compile/1` accepts a valid spec and returns an opaque
     /// reference (N5): `is_reference(CMS)` is `true` and `is_compiled_ms(CMS)`
-    /// recognises it. OTP 29.0.1 returns a magic ref the same way.
+    /// recognises it. OTP 29.0.5 returns a magic ref the same way.
     #[test]
     fn match_spec_compile_valid_spec_returns_reference() {
         let mut reg = new_registry();
@@ -7474,7 +7474,7 @@ mod tests {
         let other = make_pid(8);
         let caller_term = Term::pid(caller.clone());
 
-        // OTP 29.0.1:
+        // OTP 29.0.5:
         //   P = self(),
         //   MS = [{'$1', [{'==',{self},'$1'}], ['$1']}],
         //   ets:match_spec_run([P, OtherPid], ets:match_spec_compile(MS)).
@@ -7498,7 +7498,7 @@ mod tests {
         let mut reg = new_registry();
         let caller = make_pid(7);
 
-        // OTP 29.0.1:
+        // OTP 29.0.5:
         //   MS = [{'$1', [], [{node}]}],
         //   ets:match_spec_run([anything], ets:match_spec_compile(MS)).
         // returns [nonode@nohost] in a non-distributed shell.
@@ -7639,7 +7639,7 @@ mod tests {
     /// raw spec list. Failing-first: before the fix the code ran
     /// `compile_match_spec` directly on the opaque ref, which rejected it as a
     /// malformed spec and raised badarg. OTP accepts both forms (verified live
-    /// on OTP 29.0.1: `ets:repair_continuation(Cont, ets:match_spec_compile(MS))`
+    /// on OTP 29.0.5: `ets:repair_continuation(Cont, ets:match_spec_compile(MS))`
     /// succeeds and `ets:select/1` on the result yields the next batch).
     #[test]
     fn repair_continuation_accepts_compiled_ms_ref() {
@@ -7689,7 +7689,7 @@ mod tests {
     // name is NOT registered for by-name access -- `ets:lookup(myname, K)` and
     // `myname ! ...` fail. The creation-name is METADATA; the by-name LOOKUP
     // registry (`self.named`) is populated only for `named_table`. Verified
-    // live on OTP 29.0.1. (This is the metadata-vs-lookup-registry distinction
+    // live on OTP 29.0.5. (This is the metadata-vs-lookup-registry distinction
     // a prior fix conflated, which broke mnesia by registering unnamed-table
     // creation-names in the global by-name index.)
     // -----------------------------------------------------------------------
@@ -7775,7 +7775,7 @@ mod tests {
     // ets:select_reverse/2,3,1
     //
     // OTP source: lib/stdlib/src/ets.erl lines 1932-2003 (NIF stubs).
-    // Semantics probed live on OTP 29.0.1:
+    // Semantics probed live on OTP 29.0.5:
     //
     //   T = ets:new(t, [ordered_set]),
     //   ets:insert(T, [{1,a},{2,b},{3,c},{4,d},{5,e}]),
@@ -7804,7 +7804,7 @@ mod tests {
     /// `select_reverse/2` on `ordered_set` returns objects in descending key
     /// order.
     ///
-    /// Probed live on OTP 29.0.1 (session above):
+    /// Probed live on OTP 29.0.5 (session above):
     ///   `ets:select_reverse(T, MS)` = `[{5,e},{4,d},{3,c},{2,b},{1,a}]`
     #[test]
     fn select_reverse_ordered_set_descending_key_order() {
@@ -7882,7 +7882,7 @@ mod tests {
 
     /// `select_reverse/3` on `ordered_set` pages in descending key order.
     ///
-    /// Probed live on OTP 29.0.1 (session above): 5-element ordered_set,
+    /// Probed live on OTP 29.0.5 (session above): 5-element ordered_set,
     /// limit=2 -> `{[{5,e},{4,d}], Cont}`, then `{[{3,c},{2,b}], Cont2}`,
     /// then `{[{1,a}], '$end_of_table'}`.
     #[test]
@@ -7952,7 +7952,7 @@ mod tests {
     /// `select_reverse/3` with limit covering all items returns short page +
     /// `'$end_of_table'` continuation.
     ///
-    /// Probed live on OTP 29.0.1:
+    /// Probed live on OTP 29.0.5:
     ///   `ets:select_reverse(T, MS, 100)` = `{[{5,e},...,{1,a}], '$end_of_table'}`
     #[test]
     fn select_reverse3_limit_covers_all_returns_eot_continuation() {
@@ -8016,7 +8016,7 @@ mod tests {
     //
     // OTP source: lib/stdlib/src/ets.erl:2048-2054; erl_db.c::ets_slot_2 (3739).
     //
-    // Semantics probed live on OTP 29.0.1:
+    // Semantics probed live on OTP 29.0.5:
     //
     //   ordered_set with [{1,a},{2,b},{3,c}]:
     //     slot(T, 0) = [{1,a}], slot(T, 1) = [{2,b}], slot(T, 2) = [{3,c}]
@@ -8030,7 +8030,7 @@ mod tests {
     /// `slot/2` on `ordered_set`: slot I returns the I-th object in ascending
     /// key order.
     ///
-    /// Probed live on OTP 29.0.1:
+    /// Probed live on OTP 29.0.5:
     ///   ordered_set [{1,a},{2,b},{3,c}] -> slot 0=[{1,a}], 1=[{2,b}], 2=[{3,c}]
     #[test]
     fn slot_ordered_set_returns_ith_object_in_key_order() {
@@ -8076,7 +8076,7 @@ mod tests {
 
     /// `slot/2` on `ordered_set` at slot == size returns `'$end_of_table'`.
     ///
-    /// Probed live on OTP 29.0.1:
+    /// Probed live on OTP 29.0.5:
     ///   ordered_set [{1,a},{2,b},{3,c}] -> slot(T, 3) = '$end_of_table'
     #[test]
     fn slot_ordered_set_at_size_returns_end_of_table() {

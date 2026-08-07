@@ -19,7 +19,7 @@
 //! exactly the UTF-8 form with an encoding comment on line 1:
 //! ```text
 //! %% coding: utf-8
-//! [{release,"Erlang/OTP","29","17.0.1",
+//! [{release,"Erlang/OTP","29","17.0.5",
 //!           [{kernel,"11.0.1","lib/kernel-11.0.1"},
 //!            ...],
 //!           permanent}].
@@ -807,14 +807,14 @@ permanent}].\n";
     /// Verify that the format produced by an actual OTP installation parses.
     ///
     /// This fixture matches the content of a real OTP 29 RELEASES file:
-    /// `%% coding: utf-8\n[{release,"Erlang/OTP","29","17.0.1",[...],permanent}].`
+    /// `%% coding: utf-8\n[{release,"Erlang/OTP","29","17.0.5",[...],permanent}].`
     ///
     /// OTP's `do_write_release/3` writes this format.
     #[test]
     fn real_otp_releases_format_parses() {
         let fixture: &[u8] = b"\
 %% coding: utf-8\n\
-[{release,\"Erlang/OTP\",\"29\",\"17.0.1\",\
+[{release,\"Erlang/OTP\",\"29\",\"17.0.5\",\
 [{kernel,\"11.0.1\",\"lib/kernel-11.0.1\"},\
 {stdlib,\"8.0\",\"lib/stdlib-8.0\"},\
 {sasl,\"4.4\",\"lib/sasl-4.4\"}],\
@@ -824,7 +824,7 @@ permanent}].\n";
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "Erlang/OTP");
         assert_eq!(entries[0].vsn, "29");
-        assert_eq!(entries[0].erts_vsn, "17.0.1");
+        assert_eq!(entries[0].erts_vsn, "17.0.5");
         assert_eq!(entries[0].status, ReleaseStatus::Permanent);
         assert_eq!(entries[0].apps.len(), 3);
         // Atom-form app names (real OTP uses atoms for app names):
@@ -844,7 +844,7 @@ permanent}].\n";
     fn live_otp_releases_file_parses_if_present() {
         // Look for any OTP 29 or similar RELEASES file on disk.
         let candidate =
-            std::path::Path::new("/home/devuser/.local/share/mise/installs/erlang/29.0.1");
+            std::path::Path::new("/home/devuser/.local/share/mise/installs/erlang/29.0.5");
         if !candidate.exists() {
             return; // Not installed; skip gracefully.
         }

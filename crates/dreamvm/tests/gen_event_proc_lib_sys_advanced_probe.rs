@@ -5,11 +5,11 @@
 //! introspection BIFs. Phoenix and the OTP behaviour stack lean on all three.
 //! This probe drives the advanced surface the existing `gen_event_probe` and
 //! `r2_sys_chain_probe` do not cover, each via a real `.beam` fixture compiled
-//! from `.erl` against the mise-pinned OTP 29.0.1.
+//! from `.erl` against the mise-pinned OTP 29.0.5.
 //!
 //! Each driver is self-asserting (returns `ok` on full success; any divergence
 //! is a `badmatch` crash that surfaces here as an abnormal exit). The driver
-//! was independently confirmed to return `ok` on C BEAM (OTP 29.0.1), so a
+//! was independently confirmed to return `ok` on C BEAM (OTP 29.0.5), so a
 //! DREAM `ok` is the differential pass (ADR 0008).
 //!
 //! Surfaces:
@@ -243,7 +243,7 @@ fn sys_advanced_introspection_round_trip() {
 /// proc_lib extended: start/3 init failure, start/4 timeout, set_label/get_label
 /// (self + cross-process), hibernate/3, and stop/1 on a gen_server.
 ///
-/// OTP-confirmed: all six surfaces produce the expected values on OTP 29.0.1.
+/// OTP-confirmed: all six surfaces produce the expected values on OTP 29.0.5.
 #[test]
 fn proc_lib_extended_surfaces() {
     match run_driver("proc_lib_ext_driver", &["proc_lib_ext_gs"]) {
@@ -262,7 +262,7 @@ fn proc_lib_extended_surfaces() {
 /// gen:call/4 error shapes: noproc and timeout both raise exit/1 with the
 /// correct reason atom.
 ///
-/// OTP-confirmed: noproc -> exit(noproc), timeout -> exit(timeout) on OTP 29.0.1.
+/// OTP-confirmed: noproc -> exit(noproc), timeout -> exit(timeout) on OTP 29.0.5.
 #[test]
 fn gen_call_error_shapes() {
     match run_driver("gen_call_error_driver", &[]) {
@@ -281,7 +281,7 @@ fn gen_call_error_shapes() {
 /// one_for_one supervisor; verify the bridge child appears in which_children
 /// as a live supervisor-type child.
 ///
-/// OTP-confirmed: supervisor_bridge works correctly on OTP 29.0.1.
+/// OTP-confirmed: supervisor_bridge works correctly on OTP 29.0.5.
 #[test]
 fn supervisor_bridge_plain_process() {
     match run_driver("supervisor_bridge_driver", &["sb_bridge_cb"]) {

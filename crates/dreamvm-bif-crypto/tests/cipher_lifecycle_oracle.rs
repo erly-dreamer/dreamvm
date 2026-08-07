@@ -1,4 +1,4 @@
-//! OTP 29.0.1 differentials for streaming cipher resource lifecycle.
+//! OTP 29.0.5 differentials for streaming cipher resource lifecycle.
 //!
 //! The expected maps, byte vectors, errors, argument lists, and EEP-54
 //! metadata were captured from the `mise.toml`-pinned runtime and checked

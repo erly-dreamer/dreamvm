@@ -107,7 +107,7 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 #[test]
 fn erts_internal_purge_module_returns_correct_op_shapes() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("purge-module");
@@ -171,7 +171,7 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
 #[test]
 fn erts_internal_purge_module_unknown_op_raises_badarg() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("purge-module-bad-op");
@@ -207,7 +207,7 @@ fn erts_internal_purge_module_unknown_op_raises_badarg() {
 #[test]
 fn erts_internal_purge_module_non_atom_module_raises_badarg() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("purge-module-bad-mod");
@@ -259,7 +259,7 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
 #[test]
 fn erts_internal_breakpoint_returns_ok() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("breakpoint");
@@ -295,7 +295,7 @@ fn erts_internal_breakpoint_returns_ok() {
 #[test]
 fn erts_internal_notify_breakpoint_hit_returns_noproc_without_debugger() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("notify-breakpoint-hit");

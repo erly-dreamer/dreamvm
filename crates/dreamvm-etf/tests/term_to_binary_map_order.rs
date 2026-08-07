@@ -5,7 +5,7 @@
 //! it is a *silent* byte divergence that only surfaces when two nodes hash the
 //! same logical map to different bytes.
 //!
-//! What OTP 29.0.1 actually does (captured via `mise exec erlang -- escript`):
+//! What OTP 29.0.5 actually does (captured via `mise exec erlang -- escript`):
 //!
 //!   - `term_to_binary(#{a=>1, c=>3, b=>2})` emits keys in *internal hash
 //!     order* (atom-id order), NOT term order and NOT insertion order. For
@@ -38,7 +38,7 @@ fn atom(name: &str) -> Term {
 /// DREAM's always-sorted map output matches OTP's `[deterministic]` bytes for an
 /// atom-keyed map.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   `term_to_binary(#{c=>3, a=>1, b=>2}, [deterministic])`
 ///     => [131,116,0,0,0,3, 119,1,97,97,1, 119,1,98,97,2, 119,1,99,97,3]
 ///   (keys a, b, c -- term order).
@@ -87,7 +87,7 @@ fn map_encoding_is_insertion_order_independent() {
 /// Exact signed-zero ordering is visible in deterministic MAP_EXT bytes:
 /// `-0.0` precedes `+0.0` while the two keys remain distinct.
 ///
-/// Captured from pinned OTP 29.0.1:
+/// Captured from pinned OTP 29.0.5:
 /// `term_to_binary(#{-0.0=>neg,0.0=>pos}, [deterministic])`.
 #[test]
 fn signed_zero_map_matches_otp_deterministic() {
@@ -108,7 +108,7 @@ fn signed_zero_map_matches_otp_deterministic() {
 /// A large (>32-entry) map -- a HAMT in both OTP and DREAM -- still encodes in
 /// term-sorted order in DREAM, matching OTP's `[deterministic]` output.
 ///
-/// OTP 29.0.1: a 50-entry integer-keyed map under `[deterministic]` emits keys
+/// OTP 29.0.5: a 50-entry integer-keyed map under `[deterministic]` emits keys
 /// 1..50 in order; the same map without `[deterministic]` emits HAMT-hash order
 /// (e.g. 39,45,50,22,...). DREAM emits 1..50 either way.
 #[test]
@@ -151,7 +151,7 @@ fn large_map_term_sorted() {
 /// "compare-then-length" or "length-then-compare" rule would mis-order these;
 /// only true lexicographic-with-prefix-first yields `a < ab < abc < b`.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   `term_to_binary(#{ab=>1,a=>2,abc=>3,b=>4}, [deterministic])`
 ///     => [131,116,0,0,0,4,
 ///         119,1,97,       97,2,      % a   => 2
@@ -187,7 +187,7 @@ fn atom_ordering_prefix_and_length_matches_otp_deterministic() {
 /// (`ReprView::HamtMap` sort in `dreamvm-etf/src/conv.rs`), which for atom keys
 /// is lexicographic name order -- byte-identical to OTP's `[deterministic]`.
 ///
-/// OTP 29.0.1 golden (`maps:from_list([{list_to_atom("k"++integer_to_list(N)),N}
+/// OTP 29.0.5 golden (`maps:from_list([{list_to_atom("k"++integer_to_list(N)),N}
 /// || N <- lists:seq(1,40)])` under `[deterministic]`): keys sort as strings, so
 /// k1 < k10 < k11 < ... < k19 < k2 < k20 < ... < k9. The same map WITHOUT
 /// `[deterministic]` emits HAMT-hash order in OTP, which DREAM does not (and
@@ -199,7 +199,7 @@ fn atom_keyed_large_map_matches_otp_deterministic() {
             .map(|n| (atom(&format!("k{n}")), Term::from(n)))
             .collect(),
     );
-    // Captured from OTP 29.0.1:
+    // Captured from OTP 29.0.5:
     //   escript -e 'term_to_binary(<the 40-entry atom map>, [deterministic])'
     let expected: &[u8] = &[
         131, 116, 0, 0, 0, 40, 119, 2, 107, 49, 97, 1, 119, 3, 107, 49, 48, 97, 10, 119, 3, 107,
@@ -235,7 +235,7 @@ fn atom_keyed_large_map_matches_otp_deterministic() {
 #[test]
 fn minor_version_0_emits_legacy_float_and_latin1_atom() {
     // V0 float 1.5 -> FLOAT_EXT (tag 99): 31-byte ASCII "1.5000000000000000e+00"
-    // zero-padded. OTP 29.0.1 golden.
+    // zero-padded. OTP 29.0.5 golden.
     let float_v0 = term_to_binary_opts(&Term::float(1.5), MinorVersion::V0).unwrap();
     assert_eq!(
         float_v0,
@@ -255,7 +255,7 @@ fn minor_version_0_emits_legacy_float_and_latin1_atom() {
     );
 
     // V0 non-ASCII atom 'h\x{e9}llo' -> ATOM_EXT with the e-acute as a SINGLE
-    // latin-1 byte (233), not the 2-byte UTF-8 form. OTP 29.0.1 golden.
+    // latin-1 byte (233), not the 2-byte UTF-8 form. OTP 29.0.5 golden.
     let atom_unicode_v0 = term_to_binary_opts(&atom("h\u{e9}llo"), MinorVersion::V0).unwrap();
     assert_eq!(
         atom_unicode_v0,

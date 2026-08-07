@@ -1,5 +1,5 @@
 //! Differential sweep of integer / base-conversion and bitwise BIFs against
-//! OTP 29.0.1, with emphasis on bignum correctness and error-class parity.
+//! OTP 29.0.5, with emphasis on bignum correctness and error-class parity.
 //!
 //! Surface covered:
 //!   - `integer_to_list/{1,2}`, `integer_to_binary/{1,2}` (bases 2..=36,
@@ -20,7 +20,7 @@
 //!
 //! ## Oracle provenance
 //!
-//! Every expected value in this file was captured from OTP 29.0.1
+//! Every expected value in this file was captured from OTP 29.0.5
 //! (`mise exec erlang -- escript`, the `mise.toml`-pinned reference) by
 //! evaluating the exact Erlang expression named in each test. The escript
 //! battery and its raw output are reproduced in the lane report; the values
@@ -286,7 +286,7 @@ fn binary_to_integer_empty_is_badarg() {
 
 #[test]
 fn binary_to_integer_oversized_decimal_is_system_limit() {
-    // Pinned OTP 29.0.1 checks this exact first-impossible decimal text size
+    // Pinned OTP 29.0.5 checks this exact first-impossible decimal text size
     // before constructing a bignum.
     let oversized = vec![b'9'; 1_262_612];
     assert_error(
@@ -321,7 +321,7 @@ fn bnot_two_complement_small_and_big() {
 fn band_mixed_sign_bignum_is_two_complement() {
     // The headline case: OTP treats negatives as infinite-precision two's
     // complement. num_bigint matches; these values are transcribed from
-    // OTP 29.0.1 directly.
+    // OTP 29.0.5 directly.
     //   (-(1 bsl 100)) band ((1 bsl 100) + 255) -> 1267650600228229401496703205376
     assert_int(
         call(

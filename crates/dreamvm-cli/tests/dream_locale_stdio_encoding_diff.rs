@@ -13,7 +13,7 @@
 //! - `C` / `POSIX`: `ANSI_X3.4` codeset -> `latin1`
 //! - unset: C codeset -> `latin1`
 //!
-//! Verified on OTP 29.0.1 (this box, no `+fnu`/`+fnl`), via
+//! Verified on OTP 29.0.5 (this box, no `+fnu`/`+fnl`), via
 //! `io:getopts(standard_io)`: `LC_ALL=C.UTF-8` -> `unicode`; `LC_ALL=C` ->
 //! `latin1`; `LC_ALL=en_US.UTF-8` (uninstalled) -> `latin1`.
 //!
@@ -36,7 +36,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -125,7 +125,7 @@ const ENC_PROBE: &str = "io:format(\"~p\\n\", [proplists:get_value(encoding, io:
 fn dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp requires mise OTP 29.0.1"
+            "skip: dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -165,7 +165,7 @@ fn dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp() {
 #[test]
 fn dream_posix_locale_stdio_stays_latin1_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_posix_locale_stdio_stays_latin1_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_posix_locale_stdio_stays_latin1_like_otp requires mise OTP 29.0.5");
         return;
     };
 
@@ -197,7 +197,7 @@ fn dream_posix_locale_stdio_stays_latin1_like_otp() {
 fn dream_uninstalled_utf8_locale_stays_latin1_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_uninstalled_utf8_locale_stays_latin1_like_otp requires mise OTP 29.0.1"
+            "skip: dream_uninstalled_utf8_locale_stays_latin1_like_otp requires mise OTP 29.0.5"
         );
         return;
     };

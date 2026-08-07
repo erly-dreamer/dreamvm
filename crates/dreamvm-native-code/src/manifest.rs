@@ -1533,7 +1533,7 @@ mod tests {
                 },
                 codegen: CodegenPolicy::initial_static_object(),
                 runtime: RuntimeIdentity {
-                    otp_release: "29.0.1".to_owned(),
+                    otp_release: "29.0.5".to_owned(),
                     runtime_profile: "full".to_owned(),
                     runtime_archives: BTreeMap::from([(
                         "otp".to_owned(),
@@ -1678,7 +1678,7 @@ mod tests {
         );
         assert_eq!(
             Fingerprint::new(Sha256::digest(&bytes).into()).to_string(),
-            "1f0a8b6a794c28a0edcc46faf710bc6fa8b65eca0c5b3d2705668de9349fb84f"
+            "ac4e450051ca81feb5c798b6bf280f1de309436c426d8d7cbb56ef3897b1297a"
         );
         assert_eq!(
             forward.definitions()[0].entry_ordinal(),

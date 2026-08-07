@@ -1,4 +1,4 @@
-//! Differential sweep of ETS ADVANCED operations vs OTP 29.0.1.
+//! Differential sweep of ETS ADVANCED operations vs OTP 29.0.5.
 //!
 //! ETS runs as DREAM's native registry + match-spec engine (no `ets.beam` --
 //! the stdlib `ets.erl` forms are pure `nif_error(undef)` shims), so every
@@ -7,7 +7,7 @@
 //! stack end-to-end through `dreamvm escript` (real bytecode: the escript body is
 //! compiled by the same toolchain on both sides, then the ETS BIFs execute
 //! natively) and asserts DREAM's printed result for each probe is byte-identical
-//! to OTP 29.0.1's `escript` on the same driver.
+//! to OTP 29.0.5's `escript` on the same driver.
 //!
 //! The basic ETS path (new/insert/lookup/delete) is covered elsewhere; this
 //! sweep targets the advanced/edge surface where divergences hide.
@@ -57,7 +57,7 @@ use support::{TempFile, executable_tempfile};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -536,7 +536,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Every advanced ETS operation in the driver produces a byte-identical result
-/// on DREAM (`dreamvm escript` -- native `dreamvm-ets` engine) and OTP 29.0.1
+/// on DREAM (`dreamvm escript` -- native `dreamvm-ets` engine) and OTP 29.0.5
 /// (`escript`). OTP runs live as a sanity gate; a baseline drift fails loudly
 /// rather than silently re-pinning.
 ///
@@ -554,7 +554,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 fn dream_ets_advanced_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_ets_advanced_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_ets_advanced_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_driver();
@@ -562,7 +562,7 @@ fn dream_ets_advanced_matches_otp() {
     let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 40,
-        "sanity: OTP 29.0.1 ETS driver emitted too few lines ({}); the driver \
+        "sanity: OTP 29.0.5 ETS driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -571,7 +571,7 @@ fn dream_ets_advanced_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM ETS advanced-op result diverged from OTP 29.0.1 \
+        "DREAM ETS advanced-op result diverged from OTP 29.0.5 \
          (a divergence routes into the DREAM ETS BIF / match-spec / table engine)"
     );
 }

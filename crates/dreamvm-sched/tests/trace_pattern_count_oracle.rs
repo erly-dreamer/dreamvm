@@ -13,7 +13,7 @@
 //! per-call breakpoint still fired at every covered call site; only the
 //! `trace_pattern/3` RETURN value was wrong. This oracle pins the count.
 //!
-//! ## The differential (captured from OTP 29.0.1)
+//! ## The differential (captured from OTP 29.0.5)
 //!
 //! `trace_pattern_count:run/0` installs each wildcard form on ITSELF and
 //! returns the counts as a 7-tuple. The fixture has 3 exported functions
@@ -125,7 +125,7 @@ fn trace_pattern_wildcard_returns_otp_match_count() {
     assert_eq!(
         got, expected,
         "erlang:trace_pattern/3 wildcard match counts must equal the C BEAM \
-         oracle (OTP 29.0.1):\n  \
+         oracle (OTP 29.0.5):\n  \
          {{GlobalAll, LocalAll, CallCountAll, FunWild, ConcreteHit, ConcreteMiss, Unloaded}}\n  \
          expected {expected:?}\n  got      {got:?}\n\
          (global = 5 exported; local / call_count = 7 all; {{M,exp_a,'_'}} = 1; \

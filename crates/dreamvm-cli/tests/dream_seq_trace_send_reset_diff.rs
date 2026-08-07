@@ -50,7 +50,7 @@ use support::{TempFile, executable_tempfile};
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -186,7 +186,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
 #[test]
 fn dream_seq_trace_send_reset_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_seq_trace_send_reset requires mise OTP 29.0.1");
+        eprintln!("skip: dream_seq_trace_send_reset requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe_escript();

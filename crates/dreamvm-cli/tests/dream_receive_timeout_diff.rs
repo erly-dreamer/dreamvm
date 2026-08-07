@@ -1,5 +1,5 @@
 //! Differential for `receive ... after` timeout semantics, DREAM vs OTP
-//! 29.0.1.
+//! 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -63,7 +63,7 @@ flush() -> receive _ -> flush() after 0 -> ok end.
 
 /// `receive ... after` timeout semantics -- `after 0` poll, finite `after N`,
 /// infinite receive, and selective-receive interaction with a non-matching
-/// mailbox -- must match OTP 29.0.1 on which branch fires and what remains
+/// mailbox -- must match OTP 29.0.5 on which branch fires and what remains
 /// queued.
 #[test]
 fn receive_timeout_matches_otp() {
@@ -90,13 +90,13 @@ fn receive_timeout_matches_otp() {
             "after0_selective_b|b",
             "after0_selective_a_remains|a",
         ],
-        "sanity: OTP 29.0.1 receive-timeout baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 receive-timeout baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM receive-after timeout semantics diverged from OTP 29.0.1",
+        "DREAM receive-after timeout semantics diverged from OTP 29.0.5",
     );
 }

@@ -1,5 +1,5 @@
 //! Error-class differential tests for `lists:*` BIFs, captured against the
-//! mise-pinned OTP 29.0.1 reference.
+//! mise-pinned OTP 29.0.5 reference.
 //!
 //! Several `lists` functions are pure-Erlang in OTP (head-clause guards, no
 //! `badarg` fall-through clause), so a shape/guard failure raises
@@ -11,7 +11,7 @@
 //!
 //! Each expectation is verified empirically:
 //!   $ mise exec -- escript probe.escript
-//! against OTP 29.0.1 (see the per-case OTP source citation).
+//! against OTP 29.0.5 (see the per-case OTP source citation).
 
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::{Class, Exception};
@@ -455,7 +455,7 @@ fn prefix_2_empty_against_improper_is_true() {
 //   concat(List) -> flatmap(fun thing_to_list/1, List).
 //   thing_to_list(X) when is_integer(X) -> integer_to_list(X);
 // `is_integer/1` holds for bignums, so a boxed integer takes the same
-// `integer_to_list/1` clause a small one does. Probed on OTP 29.0.1:
+// `integer_to_list/1` clause a small one does. Probed on OTP 29.0.5:
 //   lists:concat([1 bsl 62])  -> "4611686018427387904"
 // ---------------------------------------------------------------------------
 

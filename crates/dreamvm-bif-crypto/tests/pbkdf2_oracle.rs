@@ -1,6 +1,6 @@
 //! Differential KAT + contract battery for `crypto:pbkdf2_hmac/5`.
 //!
-//! Captured against OTP 29.0.1 (the `mise.toml`-pinned reference) via
+//! Captured against OTP 29.0.5 (the `mise.toml`-pinned reference) via
 //! `escript` + `crypto:pbkdf2_hmac/5`. PBKDF2 output is byte-defined
 //! (PKCS#5 v2.1 / RFC 8018) so a wrong byte is a silent compatibility break;
 //! these assert exact bytes.
@@ -14,7 +14,7 @@
 //! digest -- `sha3_*`, `md5`, `md4`, `ripemd160`, `sm3`, `blake2b`, `blake2s`,
 //! the SHAKE XOFs, AND the `sha1` alias (the C decoder only knows the atom
 //! `sha`) -- raises `error:badarg` ("Not eligible digest type" / "Bad digest
-//! type"). Probed live against OTP 29.0.1 this lane.
+//! type"). Probed live against OTP 29.0.5 this lane.
 //!
 //! Additionally, the Erlang wrapper (`crypto:pbkdf2_hmac/5`) passes `Pass` and
 //! `Salt` STRAIGHT to the NIF with no `iolist_to_binary`, so a non-`binary()`
@@ -82,11 +82,11 @@ fn pbkdf2(
 }
 
 // ---------------------------------------------------------------------------
-// Byte-exact KATs for the eligible digests (OTP 29.0.1)
+// Byte-exact KATs for the eligible digests (OTP 29.0.5)
 // ---------------------------------------------------------------------------
 
 /// One PBKDF2 known-answer vector: `(algo, pass, salt, iter, keylen,
-/// expected_hex)` captured from OTP 29.0.1.
+/// expected_hex)` captured from OTP 29.0.5.
 type Kat = (
     &'static str,
     &'static [u8],
@@ -138,7 +138,7 @@ const KATS: &[Kat] = &[
         16,
         "56fa6aa75548099dcc37d7f03425e0c3",
     ),
-    // OTP-29.0.1-captured 4096/32 for the SHA-2 family.
+    // OTP-29.0.5-captured 4096/32 for the SHA-2 family.
     (
         "sha",
         b"password",
@@ -224,7 +224,7 @@ fn pbkdf2_eligible_digests_match_otp_byte_for_byte() {
         assert_eq!(
             hex(&got),
             *expected,
-            "pbkdf2_hmac({algo}, .., {iter}, {keylen}) byte mismatch vs OTP 29.0.1"
+            "pbkdf2_hmac({algo}, .., {iter}, {keylen}) byte mismatch vs OTP 29.0.5"
         );
     }
 }
@@ -259,7 +259,7 @@ fn pbkdf2_ineligible_digests_raise_badarg_like_otp() {
     ];
     for algo in ineligible {
         let err = pbkdf2(&table, algo, b"password", b"salt", 1, 20).expect_err(&format!(
-            "pbkdf2_hmac({algo}, ..) must raise badarg like OTP 29.0.1"
+            "pbkdf2_hmac({algo}, ..) must raise badarg like OTP 29.0.5"
         ));
         assert_eq!(
             err.class,
@@ -384,6 +384,6 @@ fn pbkdf2_uint64_iteration_preserves_otp_backend_narrowing() {
     .expect("OTP narrows 2^32+1 to one iteration");
     assert!(
         matches!(got.view(), ReprView::Binary(bytes) if bytes == [0x84]),
-        "OTP 29.0.1 returns <<132>>, got {got:?}"
+        "OTP 29.0.5 returns <<132>>, got {got:?}"
     );
 }

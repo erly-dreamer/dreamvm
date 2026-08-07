@@ -6,7 +6,7 @@
 //! `dreamvm run` path). Without the intercept arms they fall through to an
 //! auto-loaded `code.beam`, whose body sends to the (non-existent)
 //! `code_server` process and crashes with `badarg`. This battery pins the
-//! OTP-faithful return shapes captured against OTP 29.0.1 (`escript`):
+//! OTP-faithful return shapes captured against OTP 29.0.5 (`escript`):
 //!
 //!   code:is_sticky(M)        => false for a loaded-but-non-sticky module
 //!   code:is_sticky(M)        => true after stick_dir over M's dir

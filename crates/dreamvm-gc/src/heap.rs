@@ -1663,7 +1663,7 @@ mod tests {
     // the old heap outright -- `OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`
     // (erl_gc.c:2020-2025). So immediately after a major GC,
     // `process_info(P, garbage_collection_info)` reports `old_heap_block_size ==
-    // 0` and `old_heap_size == 0` (verified against the mise-pinned OTP 29.0.1
+    // 0` and `old_heap_size == 0` (verified against the mise-pinned OTP 29.0.5
     // host: build survivors, `garbage_collect(P, [{type,major}])`, then both read
     // 0).
     //
@@ -2471,17 +2471,17 @@ mod tests {
         assert_eq!(HEAP_SIZES[5], INITIAL_HEAP_SIZE);
         // Stage-2 entries are ~20% growth.
         assert_eq!(HEAP_SIZES[24], 999631 + 999631 / 5);
-        // Differential oracle: OTP 29.0.1 (64-bit) has exactly 137 entries.
+        // Differential oracle: OTP 29.0.5 (64-bit) has exactly 137 entries.
         // `erlang:system_info(heap_sizes)` -> length 137.
         assert_eq!(
             NUM_HEAP_SIZES, 137,
-            "64-bit OTP 29.0.1 has 137 heap_sizes entries"
+            "64-bit OTP 29.0.5 has 137 heap_sizes entries"
         );
         assert_eq!(HEAP_SIZES.len(), 137);
-        // Last entry: OTP 29.0.1 oracle value (index 136).
+        // Last entry: OTP 29.0.5 oracle value (index 136).
         assert_eq!(
             HEAP_SIZES[136], 885_767_171_276_247,
-            "last heap_sizes entry must match OTP 29.0.1"
+            "last heap_sizes entry must match OTP 29.0.5"
         );
         // The entry OTP computed at index 137 (1062920605531496) does not
         // exceed max_heap_size -- OTP stops because the FOLLOWING entry
@@ -2609,7 +2609,7 @@ mod tests {
         //   {heap_size, 233}          -- young capacity (H_DEFAULT_SIZE)
         //   {total_heap_size, 233}    -- young + (OLD_HEND - OLD_HEAP) + mbuf = 233 + 0
         //   old_heap_block_size = 0   -- garbage_collection_info
-        // Verified against OTP 29.0.1: `spawn` + `process_info(P, total_heap_size)`
+        // Verified against OTP 29.0.5: `spawn` + `process_info(P, total_heap_size)`
         // => 233 (and old_heap_block_size => 0). DREAM previously pre-allocated
         // `old_limit = 2 * INITIAL_HEAP_SIZE` (466) at spawn, so it reported
         // total_heap_size = 699 and old_heap_block_size = 466 -- a subtle but

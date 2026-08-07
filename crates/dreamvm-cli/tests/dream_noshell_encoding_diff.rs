@@ -27,7 +27,7 @@ use support::{TempFile, executable_tempfile};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -77,7 +77,7 @@ fn run_dream_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
 fn dream_noshell_ts_latin1_range_downcodes_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_noshell_ts_latin1_range_downcodes_like_otp requires mise OTP 29.0.1"
+            "skip: dream_noshell_ts_latin1_range_downcodes_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -158,7 +158,7 @@ fn write_escript(body: &str) -> TempFile {
 #[test]
 fn dream_escript_noshell_latin1_downcodes_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_escript_noshell_latin1_downcodes_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_escript_noshell_latin1_downcodes_like_otp requires mise OTP 29.0.5");
         return;
     };
     // `~ts` latin1-range and `~p` latin1-detected-string both exercise the path.
@@ -251,7 +251,7 @@ fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
 fn dream_noshell_pid_to_stderr_renders_three_fields_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_noshell_pid_to_stderr_renders_three_fields_like_otp requires mise OTP 29.0.1"
+            "skip: dream_noshell_pid_to_stderr_renders_three_fields_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -280,7 +280,7 @@ fn dream_noshell_pid_to_stderr_renders_three_fields_like_otp() {
 #[test]
 fn dream_noshell_ts_above_latin1_escapes_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_noshell_ts_above_latin1_escapes_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_noshell_ts_above_latin1_escapes_like_otp requires mise OTP 29.0.5");
         return;
     };
     let expr = "io:format(\"~ts\",[[8364]]), halt(0).";
@@ -325,7 +325,7 @@ fn dream_noshell_ts_above_latin1_escapes_like_otp() {
 #[test]
 fn dream_io_put_chars_3_not_exported_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_io_put_chars_3_not_exported_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_io_put_chars_3_not_exported_like_otp requires mise OTP 29.0.5");
         return;
     };
     // function_exported/3 must return false for the non-existent arity-3 form.
@@ -382,7 +382,7 @@ fn dream_io_put_chars_3_not_exported_like_otp() {
 fn dream_escript_noshell_utf8_binary_downcodes_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_escript_noshell_utf8_binary_downcodes_like_otp requires mise OTP 29.0.1"
+            "skip: dream_escript_noshell_utf8_binary_downcodes_like_otp requires mise OTP 29.0.5"
         );
         return;
     };

@@ -608,7 +608,7 @@ fn rpc_erpc_full_surface_matches_c_beam() {
     }
 
     println!(
-        "rpc/erpc surface diff: {matched} probes match C BEAM (OTP 29.0.1); \
+        "rpc/erpc surface diff: {matched} probes match C BEAM (OTP 29.0.5); \
          {} known-divergent probe(s) carved out (filed): {}",
         carved.len(),
         carved.join(", ")

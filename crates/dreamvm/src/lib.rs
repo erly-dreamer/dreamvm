@@ -2131,7 +2131,7 @@ mod tests {
     //
     // OTP source: `erts/emulator/beam/erl_db.c::make_tid` (tid as magic ref),
     // `erl_db.c::ets_match_spec_compile_1` (compiled MS as magic-binary ref).
-    // OTP 29.0.1 verification:
+    // OTP 29.0.5 verification:
     //   is_reference(ets:new(t, [])) =:= true
     //   is_reference(ets:match_spec_compile([{'_',[],[true]}])) =:= true
     //   ets:is_compiled_ms(ets:match_spec_compile([{'_',[],[true]}])) =:= true
@@ -2157,7 +2157,7 @@ mod tests {
         //   (plus insert/lookup/member/delete round-trips via the ref tid)
         // Returns `pass` on all assertions green; badmatch-crashes otherwise.
         //
-        // Differential oracle: OTP 29.0.1 returns `pass` for the same source.
+        // Differential oracle: OTP 29.0.5 returns `pass` for the same source.
         let mut vm = Vm::new();
         load_otp_ets(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_magic_ref_test"))
@@ -2182,7 +2182,7 @@ mod tests {
         // a guard and dynamic apply(erlang, is_reference, [Resource]), keeping
         // the compiler from folding both checks to one opcode.
         //
-        // Differential oracle: OTP 29.0.1 returns `pass` for the same source.
+        // Differential oracle: OTP 29.0.5 returns `pass` for the same source.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
             "resource_reference_test",
@@ -2208,7 +2208,7 @@ mod tests {
         // true for the inner ref -- and still drive their consumer BIFs.
         //
         // The fixture `compiled_magic_ref_test:run/0` asserts (all probed
-        // against OTP 29.0.1):
+        // against OTP 29.0.5):
         //   re:compile(P)  -> {ok, {re_pattern, NSub, U, _, MagicRef}}
         //     false = is_reference(MP); true = is_reference(element(5, MP));
         //     re:run(Subj, MP) byte-matches OTP.
@@ -2465,7 +2465,7 @@ mod tests {
         // freshly initialized state, not merely have a different pid.
         //
         // Differential anchor (ADR 0008): the identical scenario run on real OTP
-        // 29.0.1 `erl` returns `pass` (after emitting the expected
+        // 29.0.5 `erl` returns `pass` (after emitting the expected
         // child_terminated/killed SUPERVISOR REPORT). DREAM must match.
         let vm = build_c12_supervisor_vm();
         let result = vm
@@ -2477,7 +2477,7 @@ mod tests {
             assert_eq!(
                 name, "pass",
                 "supervisor + child gen_server call-across-restart must return \
-                 `pass` (matching OTP 29.0.1), got atom `{name}`"
+                 `pass` (matching OTP 29.0.5), got atom `{name}`"
             );
         } else {
             panic!(
@@ -3032,7 +3032,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Advanced gen_statem semantics, checked against OTP 29.0.1
+    // Advanced gen_statem semantics, checked against OTP 29.0.5
     //
     // gen_statem runs as real OTP stdlib bytecode on DREAM, so any divergence
     // in these probes routes into the underlying DREAM BIFs (timer start /
@@ -3146,7 +3146,7 @@ mod tests {
         //   postponed events re-delivered FIFO (early1, await, await, early2) ->
         //   later, the heartbeat generic-timeout fires.
         //
-        // The probe self-asserts the OTP-29.0.1 ground-truth trace inside
+        // The probe self-asserts the OTP-29.0.5 ground-truth trace inside
         // run/0 and returns `pass` only when DREAM's callback / transition /
         // timeout order matches byte-for-byte. gen_statem runs as OTP stdlib
         // bytecode, so a divergence here is a DREAM timer / message-ordering /
@@ -3193,7 +3193,7 @@ mod tests {
         //      Parking after a message has already arrived would leave no later
         //      send to wake the process. Exercise both hibernate arities.
         //
-        // The fixture self-asserts against OTP 29.0.1 (verified green there) and
+        // The fixture self-asserts against OTP 29.0.5 (verified green there) and
         // is deliberately OTP-module-free, so it runs on a bare VM.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("hibernate_reclaim"))
@@ -3409,7 +3409,7 @@ mod tests {
     // reaches `reached_max_restart_intensity`: it stays alive and the driver
     // times out instead of seeing the `shutdown` DOWN.
     //
-    // OTP 29.0.1 oracle (verified live, escript): the driver returns `pass`
+    // OTP 29.0.5 oracle (verified live, escript): the driver returns `pass`
     // (supervisor terminates with `shutdown` on the 3rd self-crash).
     //
     // OTP citations:
@@ -3641,7 +3641,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Advanced supervisor semantics, checked against OTP 29.0.1
+    // Advanced supervisor semantics, checked against OTP 29.0.5
     //
     // These probes drive the parts of supervisor.erl that depend most
     // heavily on DREAM's exit-signal classification, monitor, and
@@ -3691,7 +3691,7 @@ mod tests {
         // abnormal exit restarts with a fresh pid (active=1). restart_child/2
         // revives a stopped placeholder.
         //
-        // OTP 29.0.1 oracle (erl -eval): g7_transient_driver:run/0 -> pass.
+        // OTP 29.0.5 oracle (erl -eval): g7_transient_driver:run/0 -> pass.
         // The likeliest DREAM divergence point: misclassifying `shutdown`
         // as abnormal (would restart instead of leaving a placeholder) or
         // `normal` as abnormal.
@@ -3710,7 +3710,7 @@ mod tests {
         // temporary from transient/permanent, which retain an `undefined`
         // placeholder.
         //
-        // OTP 29.0.1 oracle (erl -eval): g7_temporary_driver:run/0 -> pass.
+        // OTP 29.0.5 oracle (erl -eval): g7_temporary_driver:run/0 -> pass.
         let mut vm = build_g7_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_temporary_sup"))
             .expect("g7_temporary_sup.beam must load");
@@ -3726,7 +3726,7 @@ mod tests {
         // self-shutdown with reason `shutdown`, taking siblings down too.
         // (OTP 24+ feature.)
         //
-        // OTP 29.0.1 oracle (erl -eval): g7_auto_shutdown_driver:run/0 -> pass.
+        // OTP 29.0.5 oracle (erl -eval): g7_auto_shutdown_driver:run/0 -> pass.
         let mut vm = build_g7_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_auto_shutdown_sup"))
             .expect("g7_auto_shutdown_sup.beam must load");
@@ -3745,7 +3745,7 @@ mod tests {
         // returns `ok` for a valid spec list and
         // {error, {invalid_child_spec, Bad}} for an invalid entry.
         //
-        // OTP 29.0.1 oracle (erl -eval): g7_introspect_driver:run/0 -> pass.
+        // OTP 29.0.5 oracle (erl -eval): g7_introspect_driver:run/0 -> pass.
         let mut vm = build_g7_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_transient_sup"))
             .expect("g7_transient_sup.beam must load");
@@ -3765,7 +3765,7 @@ mod tests {
         // exit(shutdown), trapped by the child, terminate/2 runs) versus the
         // untrappable kill path -- both DREAM BIF surfaces.
         //
-        // OTP 29.0.1 oracle (erl -eval): g7_shutdown_order_driver:run/0 -> pass.
+        // OTP 29.0.5 oracle (erl -eval): g7_shutdown_order_driver:run/0 -> pass.
         let mut vm = build_g7_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_order_worker"))
             .expect("g7_order_worker.beam must load");
@@ -3796,7 +3796,7 @@ mod tests {
         // does not interrupt the trap-parked child never completes this test
         // wedges (or times out).
         //
-        // OTP 29.0.1 oracle (erl -eval): sup_infinity_accept_driver:run/0 -> pass
+        // OTP 29.0.5 oracle (erl -eval): sup_infinity_accept_driver:run/0 -> pass
         // (verified directly; an exit signal aborts a process blocked in a BIF).
         //
         // A trap-parked process must be interrupted by an observable exit

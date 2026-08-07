@@ -35,7 +35,7 @@ ok = escript:create(Target, [shebang, comment, {beam, Beam}]),
 halt(0).
 "#;
 
-// Captured live from OTP 29.0.1 by the active characterization below. The
+// Captured live from OTP 29.0.5 by the active characterization below. The
 // projection contains no pid text, registry-owner pid, host name, or raw
 // creation, so any change is a real supported-OTP behavior change rather than
 // runtime noise.
@@ -164,7 +164,7 @@ fn required_otp_root() -> PathBuf {
             .unwrap_or_else(|| {
                 panic!(
                     "mutable-identity ordering coverage requires the \
-                     mise.toml-pinned OTP 29.0.1 `erl` on PATH or a valid \
+                     mise.toml-pinned OTP 29.0.5 `erl` on PATH or a valid \
                      DREAM_OTP_ROOT; run `mise install`"
                 )
             });
@@ -193,7 +193,7 @@ fn required_otp_root() -> PathBuf {
     .unwrap_or_else(|error| {
         panic!(
             "mutable-identity ordering coverage requires the mise.toml-pinned \
-             OTP 29.0.1 installation; run `mise install` or set a valid \
+             OTP 29.0.5 installation; run `mise install` or set a valid \
              DREAM_OTP_ROOT: {error}"
         )
     });
@@ -216,8 +216,8 @@ fn required_otp_root() -> PathBuf {
     });
     assert_eq!(
         release.trim(),
-        "29.0.1",
-        "identity-order capture requires exact OTP 29.0.1, but {} records {:?}",
+        "29.0.5",
+        "identity-order capture requires exact OTP 29.0.5, but {} records {:?}",
         release_marker.display(),
         release.trim()
     );

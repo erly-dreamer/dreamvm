@@ -631,7 +631,7 @@ fn discover_elixir_root() -> Option<PathBuf> {
 }
 
 /// Read the OTP version string from the install root. Prefers the precise
-/// `releases/<rel>/OTP_VERSION` (e.g. `"29.0.1"`), where `<rel>` is the release
+/// `releases/<rel>/OTP_VERSION` (e.g. `"29.0.5"`), where `<rel>` is the release
 /// directory named in `start_erl.data`'s second field; falls back to a
 /// top-level `OTP_VERSION` (full-install layout), then to that second field
 /// (which on a mise/kerl layout is often just the major, e.g. `"29"`), then to

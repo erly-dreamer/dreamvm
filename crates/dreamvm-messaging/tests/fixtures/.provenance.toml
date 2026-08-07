@@ -1,4 +1,4 @@
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generator = "cargo xtask gen-messaging-oracle"
 source = "messaging_oracle.escript"
 output = "messaging_oracle.etf"

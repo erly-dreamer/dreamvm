@@ -6,7 +6,7 @@
 //! Before this chunk `crypto:supports(rsa_opts)` returned only:
 //! `[rsa_pkcs1_padding, rsa_pkcs1_pss_padding]`.
 //!
-//! OTP 29.0.1 (probed live, mise-pinned) returns:
+//! OTP 29.0.5 (probed live, mise-pinned) returns:
 //! `[rsa_pkcs1_pss_padding, rsa_pss_saltlen, rsa_mgf1_md,
 //!   rsa_pkcs1_oaep_padding, rsa_oaep_label, rsa_oaep_md,
 //!   signature_md, rsa_pkcs1_padding, rsa_x931_padding, rsa_no_padding]`.
@@ -127,7 +127,7 @@ fn make_rsa_keypair(tbl: &BifTable) -> (Term, Term) {
 /// `sign`/`verify`. A claimed-but-not-advertised opt is a lie-by-omission:
 /// callers probe `supports(rsa_opts)` to decide whether to use an option.
 ///
-/// OTP 29.0.1 (probed live, mise-pinned) advertises:
+/// OTP 29.0.5 (probed live, mise-pinned) advertises:
 ///   rsa_pkcs1_pss_padding, rsa_pss_saltlen, rsa_mgf1_md,
 ///   rsa_pkcs1_oaep_padding, rsa_oaep_label, rsa_oaep_md,
 ///   signature_md, rsa_pkcs1_padding, rsa_x931_padding, rsa_no_padding
@@ -630,14 +630,14 @@ fn ed25519_rfc8032_test3_kat() {
 }
 
 // ---------------------------------------------------------------------------
-// ECDH secp521r1 byte-exact KAT vs OTP 29.0.1
+// ECDH secp521r1 byte-exact KAT vs OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 /// Fixed-key P-521 ECDH KAT. Private scalars derive the public keys and shared
-/// secret captured from OTP 29.0.1. Supplementing the round-trip-only test in
+/// secret captured from OTP 29.0.5. Supplementing the round-trip-only test in
 /// key_agreement_oracle.rs with a byte-exact pin.
 ///
-/// OTP 29.0.1 (mise-pinned):
+/// OTP 29.0.5 (mise-pinned):
 ///   APriv = <<1 zero-padded to 66 bytes>>
 ///   BPriv = <<2 zero-padded to 66 bytes>>
 ///   APub = crypto:generate_key(ecdh, secp521r1, APriv) -> {APub, _}
@@ -658,7 +658,7 @@ fn ecdh_secp521r1_fixed_key_kat() {
     let mut b_priv = vec![0u8; 66];
     b_priv[65] = 2;
 
-    // Public key for scalar=1 (the generator G itself), captured from OTP 29.0.1.
+    // Public key for scalar=1 (the generator G itself), captured from OTP 29.0.5.
     // OTP: crypto:generate_key(ecdh, secp521r1, <<0:520, 1>>) -> {APub, _}
     let a_pub_expected = unhex(
         "0400c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3\
@@ -666,7 +666,7 @@ fn ecdh_secp521r1_fixed_key_kat() {
          011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662\
          c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
     );
-    // Shared secret for A=scalar 1, B=scalar 2, captured from OTP 29.0.1.
+    // Shared secret for A=scalar 1, B=scalar 2, captured from OTP 29.0.5.
     // OTP: crypto:compute_key(ecdh, BPub, APriv, secp521r1) where APriv=<<0:520,1>>
     let shared_expected = unhex(
         "00433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be\
@@ -709,7 +709,7 @@ fn ecdh_secp521r1_fixed_key_kat() {
     let a_pub_bytes = binary_bytes(a_pub_t, "p521 A pub");
     assert_eq!(
         a_pub_bytes, a_pub_expected,
-        "P-521 scalar=1 public key must match OTP 29.0.1 byte-for-byte"
+        "P-521 scalar=1 public key must match OTP 29.0.5 byte-for-byte"
     );
 
     let shared = binary_bytes(
@@ -729,7 +729,7 @@ fn ecdh_secp521r1_fixed_key_kat() {
     );
     assert_eq!(
         shared, shared_expected,
-        "P-521 ECDH shared secret must match OTP 29.0.1 byte-for-byte"
+        "P-521 ECDH shared secret must match OTP 29.0.5 byte-for-byte"
     );
     assert_eq!(
         shared.len(),
@@ -739,10 +739,10 @@ fn ecdh_secp521r1_fixed_key_kat() {
 }
 
 // ---------------------------------------------------------------------------
-// hash_equals/2 differential oracle (OTP 29.0.1)
+// hash_equals/2 differential oracle (OTP 29.0.5)
 // ---------------------------------------------------------------------------
 
-/// `crypto:hash_equals/2` matches OTP 29.0.1's behaviour exactly:
+/// `crypto:hash_equals/2` matches OTP 29.0.5's behaviour exactly:
 /// - equal same-length binaries -> true
 /// - differing same-length -> false
 /// - size mismatch -> error:badarg (NOT false)
@@ -793,7 +793,7 @@ fn hash_equals_otp_parity() {
 // ---------------------------------------------------------------------------
 
 /// `crypto:supports(kems)` must advertise `mlkem512`, `mlkem768`, `mlkem1024`
-/// (matching OTP 29.0.1). DREAM has the `ml-kem` workspace dependency and the
+/// (matching OTP 29.0.5). DREAM has the `ml-kem` workspace dependency and the
 /// BIF implementation in `mlkem.rs`; the kems category is backed.
 #[test]
 fn supports_kems_advertises_mlkem_variants() {
@@ -838,7 +838,7 @@ fn supports_public_keys_mldsa_backed_slhdsa_absent() {
         );
     }
 
-    // These are present in OTP 29.0.1 but DREAM does not implement them.
+    // These are present in OTP 29.0.5 but DREAM does not implement them.
     // Advertising without implementation is a lie; they must be absent.
     let absent = [
         "slh_dsa_sha2_128f",

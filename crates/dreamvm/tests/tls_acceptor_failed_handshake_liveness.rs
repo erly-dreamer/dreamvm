@@ -36,7 +36,7 @@
 //!
 //! ## OTP differential (ADR 0008)
 //!
-//! Verified against OTP 29.0.1: the equivalent `ssl:transport_accept` +
+//! Verified against OTP 29.0.5: the equivalent `ssl:transport_accept` +
 //! `ssl:handshake` loop survives the failed handshake and reports two accept
 //! outcomes (VERDICT `listener_stayed_live`). DREAM must match.
 
@@ -177,7 +177,7 @@ fn tls_acceptor_survives_failed_handshake() {
                 "persistent TLS acceptor did not survive a failed handshake: {e}\n\
                  The acceptor's next transport_accept never resumed after the \
                  failed-handshake trap completed -- the listener went deaf. OTP \
-                 29.0.1 keeps the acceptor live (VERDICT listener_stayed_live)."
+                 29.0.5 keeps the acceptor live (VERDICT listener_stayed_live)."
             );
         }
         None => {

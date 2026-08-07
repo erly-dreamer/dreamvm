@@ -1,7 +1,7 @@
 //! `unicode:characters_to_{binary,list}/{1,2,3}` differential oracle (ADR 0008).
 //!
 //! Drives the chardata conversion surface through DREAM's *production* CallExt
-//! dispatch and asserts byte/codepoint-exact equality with pinned OTP 29.0.1.
+//! dispatch and asserts byte/codepoint-exact equality with pinned OTP 29.0.5.
 //! Every expected value below was captured from OTP via `mise exec -- escript`;
 //! if DREAM diverges, fix DREAM, not the value.
 //!
@@ -143,7 +143,7 @@ fn assert_conv(vm: &Vm, label: &str, fun: &str, args: &[Term], expected: E) {
     assert_eq!(
         to_e(&got),
         expected,
-        "[{label}] unicode_conv_wrapper:{fun} diverged from OTP 29.0.1"
+        "[{label}] unicode_conv_wrapper:{fun} diverged from OTP 29.0.5"
     );
 }
 

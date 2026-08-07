@@ -9,7 +9,7 @@
 //! eccs(Other)     -> erlang:error({badarg, Other}).
 //! ```
 //!
-//! (`lib/ssl/src/ssl.erl`, OTP 29.0.1.)
+//! (`lib/ssl/src/ssl.erl`, OTP 29.0.5.)
 //!
 //! So `try ssl:eccs(V) catch error:{badarg, _} -> fallback end` is the idiom a
 //! caller writes. A DREAM that *returns* `{error, {badarg, not_sup_in,

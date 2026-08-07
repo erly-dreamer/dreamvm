@@ -3,7 +3,7 @@
 //!
 //! # Purpose
 //!
-//! Pins the OTP 29.0.1 observable SHAPES the observability surface must
+//! Pins the OTP 29.0.5 observable SHAPES the observability surface must
 //! reproduce, driven through the full VM stack (`Harness::run_scheduled`):
 //!
 //! - `statistics(garbage_collection)` -> `{NumGcs, WordsReclaimed, 0}` -- a
@@ -22,7 +22,7 @@
 //!   `erts/emulator/beam/erl_trace.c::profile_runnable_proc`
 //!     (`{profile, Pid, Status, Where, Ts}`, TUPLE5).
 //!
-//! OTP 29.0.1 captured reference (informational, in
+//! OTP 29.0.5 captured reference (informational, in
 //! `oracles/statistics_profile_oracle.toml`):
 //!   statistics(garbage_collection) -> {352,430476,0} then {375,830898,0}
 //!   statistics(io)                 -> {{input,50},{output,11}}
@@ -279,7 +279,7 @@ fn system_profile_runnable_procs_emits_profile_5_tuple() {
 // The discriminator is the ACTIVE count, which is decided by the worker's true
 // runnable transitions and is race-free (unlike the exit `inactive`, which is
 // emitted as the process dies and races with teardown collection). Captured
-// against OTP 29.0.1:
+// against OTP 29.0.5:
 //   cpu_runnable_counts/0   -> {Active=1, Inactive=0|1}
 //   block_runnable_counts/0 -> {Active=2, Inactive>=1}
 // ---------------------------------------------------------------------------

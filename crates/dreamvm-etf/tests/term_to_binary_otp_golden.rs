@@ -1,15 +1,15 @@
-//! Byte-level differential battery: `dreamvm_etf::term_to_binary` vs OTP 29.0.1.
+//! Byte-level differential battery: `dreamvm_etf::term_to_binary` vs OTP 29.0.5.
 //!
 //! The external term format is distribution-wire-critical: a single wrong tag
 //! byte or length field is a silent BEAM-compat divergence that corrupts every
 //! message a peer decodes. This battery pins DREAM's `term_to_binary` output
-//! against golden bytes captured from the `mise.toml`-pinned OTP (29.0.1) so a
+//! against golden bytes captured from the `mise.toml`-pinned OTP (29.0.5) so a
 //! drift in tag selection, length encoding, or term layout fails loudly.
 //!
 //! How the goldens were produced
 //! -----------------------------
 //! Each `EXPECTED` constant is the exact `binary_to_list(term_to_binary(T))`
-//! output of OTP 29.0.1, captured via `mise exec erlang -- escript` against the
+//! output of OTP 29.0.5, captured via `mise exec erlang -- escript` against the
 //! pinned toolchain. The probe and its raw output are reproducible:
 //!
 //! ```erlang
@@ -48,12 +48,12 @@ fn atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
 }
 
-/// Assert `term_to_binary(term)` equals the OTP-29.0.1 golden bytes exactly.
+/// Assert `term_to_binary(term)` equals the OTP-29.0.5 golden bytes exactly.
 fn assert_golden(term: &Term, expected: &[u8], label: &str) {
     let got = term_to_binary(term).expect("term_to_binary must succeed");
     assert_eq!(
         got, expected,
-        "{label}: DREAM term_to_binary bytes diverge from OTP 29.0.1\n  got:      {got:?}\n  expected: {expected:?}"
+        "{label}: DREAM term_to_binary bytes diverge from OTP 29.0.5\n  got:      {got:?}\n  expected: {expected:?}"
     );
 }
 

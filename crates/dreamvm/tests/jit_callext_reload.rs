@@ -7,7 +7,7 @@
 //! guard and `sync_epoch` cache clear ensure that the next call after a reload
 //! resolves the current callee rather than retaining that old entry.
 //!
-//! The scenario (real `.beam`, ADR 0008 fixture discipline, OTP 29.0.1):
+//! The scenario (real `.beam`, ADR 0008 fixture discipline, OTP 29.0.5):
 //!
 //!   1. `b_target:val/0` returns 1; a driver warms it past the JIT hotness
 //!      threshold so it compiles + caches as an ext_callable leaf.

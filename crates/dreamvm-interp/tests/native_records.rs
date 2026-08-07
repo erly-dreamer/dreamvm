@@ -4,11 +4,11 @@
 //! get_record_field, get_record_elements, is_any_native_record,
 //! is_native_record, is_record_accessible) plus the `erlang:is_record/1,2,3`
 //! BIFs against the mise-pinned OTP 29 oracle. Every expected value below is
-//! byte-for-byte what OTP 29.0.1 returns for the same call (captured directly
+//! byte-for-byte what OTP 29.0.5 returns for the same call (captured directly
 //! from `escript`; see the oracle block at the bottom of this file).
 //!
 //! The fixture (`native_records.beam`, compiled from
-//! `sources/native_records.erl` against the OTP 29.0.1 toolchain pinned in
+//! `sources/native_records.erl` against the OTP 29.0.5 toolchain pinned in
 //! `mise.toml`) is a real `.beam` per ADR 0008; it DEFINES native records
 //! (`-record #point{...}` / `-export_record([...])`) and exercises them.
 //!
@@ -43,7 +43,7 @@ fn assert_returns(h: &Harness, func: &str, args: &[Term], expected: &str) {
         .unwrap_or_else(|e| panic!("expected term {expected:?} failed to parse: {e}"));
     assert_eq!(
         got, want,
-        "{func}{args:?}: DREAM returned {got:?}, OTP 29.0.1 returns {want:?}"
+        "{func}{args:?}: DREAM returned {got:?}, OTP 29.0.5 returns {want:?}"
     );
 }
 

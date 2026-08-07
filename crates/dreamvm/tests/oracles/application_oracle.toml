@@ -24,7 +24,7 @@
 # identically. The consuming test boots the real OTP AC and drives the same
 # BEAM-observable calls against DREAM's interpreter (no mocks).
 #
-# Values verified against OTP 29.0.1 per ADR 0008.
+# Values verified against OTP 29.0.5 per ADR 0008.
 #
 # OTP citations:
 # - application.erl::get_env/2,3 (lines 918-933): pure BEAM stubs delegating to
@@ -47,9 +47,9 @@
 #   node's running / loaded set (state-dependent -- curated).
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_by = "partial-regenerator"
-note = "application: app-not-loaded / set_env round-trip subset authored from OTP 29.0.1; state-dependent entries curated"
+note = "application: app-not-loaded / set_env round-trip subset authored from OTP 29.0.5; state-dependent entries curated"
 
 # ---------------------------------------------------------------------------
 # Driveable subset (otp_expr; authored from OTP)

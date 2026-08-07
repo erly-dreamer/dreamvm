@@ -164,7 +164,7 @@ fn add_path_nonexistent_dir_returns_error_bad_directory() {
     let src = "-module(clp_add_path).\n\
         -export([f/1]).\n\
         f(bad_dir) ->\n\
-            %% OTP 29.0.1: code:add_path(\"/no_such_dir\") => {error, bad_directory}\n\
+            %% OTP 29.0.5: code:add_path(\"/no_such_dir\") => {error, bad_directory}\n\
             code:add_path(\"/no_such_dreamvm_compat_dir_zzz\").\n";
     compile(&erlc, &dir, "clp_add_path", src);
 
@@ -203,7 +203,7 @@ fn load_binary_nonatomic_module_raises_function_clause() {
     let dir = unique_tmpdir("lb-nonmod");
 
     // Fixture: catch code:load_binary with a non-atom module.
-    // OTP 29.0.1: `code:load_binary(123, "t", <<>>)` raises function_clause
+    // OTP 29.0.5: `code:load_binary(123, "t", <<>>)` raises function_clause
     // (the `is_atom(Mod)` guard in code.erl:667 rejects it).
     let src = "-module(clp_lb_nonmod).\n\
         -export([f/1]).\n\
@@ -243,7 +243,7 @@ fn load_binary_nonbinary_bytes_raises_function_clause() {
     let dir = unique_tmpdir("lb-nonbin");
 
     // Fixture: catch code:load_binary with a non-binary third arg.
-    // OTP 29.0.1: `code:load_binary(foo, "t", not_a_binary)` raises
+    // OTP 29.0.5: `code:load_binary(foo, "t", not_a_binary)` raises
     // function_clause (the `is_binary(Bin)` guard in code.erl:667).
     let src = "-module(clp_lb_nonbin).\n\
         -export([f/1]).\n\
@@ -405,7 +405,7 @@ fn all_available_returns_proper_3tuple_list() {
     //   - element(1) is a charlist (list, not atom)
     //   - element(3) is a boolean atom (true | false)
     //
-    // OTP 29.0.1 verified: first element is
+    // OTP 29.0.5 verified: first element is
     //   {"AlgorithmInformation-2009",
     //    ".../AlgorithmInformation-2009.beam", false}
     // and preloaded modules appear as e.g. {"erlang", preloaded, true}.

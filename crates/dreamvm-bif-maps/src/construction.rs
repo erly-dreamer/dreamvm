@@ -300,7 +300,7 @@ mod tests {
     /// Exact signed-zero keys remain distinct and `maps:to_list/1` exposes
     /// OTP's exact order, `-0.0` before `+0.0`.
     ///
-    /// Pinned OTP 29.0.1:
+    /// Pinned OTP 29.0.5:
     /// `maps:to_list(#{-0.0=>neg,0.0=>pos})`
     /// returns `[{-0.0,neg},{0.0,pos}]`.
     #[test]

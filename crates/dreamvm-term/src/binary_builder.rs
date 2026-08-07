@@ -672,7 +672,7 @@ fn codepoint(value: &Term) -> Result<char, BuildError> {
 /// matching C BEAM exactly: a single-rounding `f64 -> f16` conversion,
 /// round-to-nearest, ties-to-even.
 ///
-/// On the targets the pinned OTP 29.0.1 ships on (x86-64, where `_Float16` is
+/// On the targets the pinned OTP 29.0.5 ships on (x86-64, where `_Float16` is
 /// available, `erts/emulator/beam/erl_bits.c:45-53`), BEAM converts a
 /// `Float:16` value with `FP16_FROM_FP64(x)` = `(_Float16) x` -- a SINGLE
 /// IEEE rounding from f64 straight to f16 (lines 47, 1404-1411). The software
@@ -688,7 +688,7 @@ fn codepoint(value: &Term) -> Result<char, BuildError> {
 /// FULL dropped f64 tail (guard + sticky), ties-to-even; saturate to +/-inf
 /// when the f16 exponent reaches 31 (including a rounding carry); handle
 /// subnormals (unbiased exponent < -14) and underflow to signed zero.
-/// Differentially verified against live OTP 29.0.1 over 2000 random f64 values
+/// Differentially verified against live OTP 29.0.5 over 2000 random f64 values
 /// plus the boundary set in the unit tests.
 ///
 /// OTP source: `erts/emulator/beam/erl_bits.c` `FP16_FROM_FP64` (lines 45-53,
@@ -987,7 +987,7 @@ mod tests {
 
     #[test]
     fn ten_bit_result_round_trips_as_bitbinary() {
-        // <<5:3, 17:5, 3:2>> -- 10 significant bits, matching OTP 29.0.1.
+        // <<5:3, 17:5, 3:2>> -- 10 significant bits, matching OTP 29.0.5.
         let mut b = BinaryBuilder::new();
         b.push_integer(&Term::int(5), 3, BuildFlags::default())
             .unwrap();
@@ -1006,7 +1006,7 @@ mod tests {
     #[test]
     fn concat_two_sub_byte_bitstrings() {
         // <<A/bitstring, B/bitstring>> with A = <<5:3>>, B = <<2:6>>.
-        // Build the two sub-byte sources, then concat. OTP 29.0.1: 9 bits,
+        // Build the two sub-byte sources, then concat. OTP 29.0.5: 9 bits,
         // re-matching as <<5:3, 2:6>>.
         let mut ba = BinaryBuilder::new();
         ba.push_integer(&Term::int(5), 3, BuildFlags::default())
@@ -1108,7 +1108,7 @@ mod tests {
     }
 
     /// A bignum that overflows the f64 range is `badarg` in a float segment,
-    /// NOT a silent infinity. Verified against OTP 29.0.1:
+    /// NOT a silent infinity. Verified against OTP 29.0.5:
     ///   `<<(1 bsl 1024):64/float>>` -> `error:badarg`
     ///   `<<(1 bsl 1024):32/float>>` -> `error:badarg`
     /// while the largest finite-double bignum still encodes:
@@ -1166,7 +1166,7 @@ mod tests {
         assert_eq!(
             b64.finish(),
             Term::binary(vec![127, 224, 0, 0, 0, 0, 0, 0]),
-            "<<(1 bsl 1023):64/float>> matches OTP 29.0.1"
+            "<<(1 bsl 1023):64/float>> matches OTP 29.0.5"
         );
         // :32 -> f32 saturates to +inf (OTP returns <<127,128,0,0>>), no badarg.
         let mut b32 = BinaryBuilder::new();
@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!(
             b32.finish(),
             Term::binary(vec![127, 128, 0, 0]),
-            "<<(1 bsl 1023):32/float>> saturates to f32 +inf (OTP 29.0.1)"
+            "<<(1 bsl 1023):32/float>> saturates to f32 +inf (OTP 29.0.5)"
         );
     }
 
@@ -1190,7 +1190,7 @@ mod tests {
     /// `<<F:16/float>>` round-to-nearest, ties-to-even, matching C BEAM.
     ///
     /// The values are `1.0 + N*(0.5/1024)` -- the same inputs the interp f16
-    /// oracle pins against OTP 29.0.1. N=1 and N=3 are exact half-ulp TIES that
+    /// oracle pins against OTP 29.0.5. N=1 and N=3 are exact half-ulp TIES that
     /// must round to the EVEN mantissa (0 and 2 respectively), which a
     /// truncating conversion gets wrong (it would give 0 and 1).
     ///
@@ -1218,7 +1218,7 @@ mod tests {
         }
     }
 
-    /// `f64_to_f16_bits` against values verified against LIVE OTP 29.0.1 that
+    /// `f64_to_f16_bits` against values verified against LIVE OTP 29.0.5 that
     /// distinguish single-rounding (the `_Float16` hardware path) from the
     /// f64->f32->f16 double-rounding software fallback, and exercise the
     /// subnormal / overflow / NaN edges.

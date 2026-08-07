@@ -1,5 +1,5 @@
 //! Differential pin for the sticky-directory code-loading contract on DREAM vs
-//! the pinned OTP 29.0.1.
+//! the pinned OTP 29.0.5.
 //!
 //! ## The gap this guards
 //!
@@ -47,7 +47,7 @@ mod support;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -203,7 +203,7 @@ pp(L, V) -> io:format("~s => ~p~n", [L, V]).
 #[test]
 fn code_sticky_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: code_sticky_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: code_sticky_matches_otp requires mise OTP 29.0.5");
         return;
     };
 

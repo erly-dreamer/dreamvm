@@ -1,6 +1,6 @@
 //! End-to-end differential probe: the `{verify_fun, {Fun, State}}` callback
 //! contract of `public_key:pkix_path_validation/3` on DREAM vs C BEAM
-//! (OTP 29.0.1).
+//! (OTP 29.0.5).
 //!
 //! ## What this proves
 //!
@@ -259,7 +259,7 @@ fn run_case(
 // ---------------------------------------------------------------------------
 
 /// The `verify_fun` callback steering of `pkix_path_validation/3` matches OTP
-/// 29.0.1: accept/unknown/fail replies drive the same verdict, with the caller's
+/// 29.0.5: accept/unknown/fail replies drive the same verdict, with the caller's
 /// custom fail reason propagated.
 #[test]
 fn pkix_verify_fun_callback_matches_otp() {
@@ -331,7 +331,7 @@ fn pkix_verify_fun_callback_matches_otp() {
 
     assert!(
         failures.is_empty(),
-        "pkix verify_fun callback verdict diverged from OTP 29.0.1:\n{}",
+        "pkix verify_fun callback verdict diverged from OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }

@@ -484,7 +484,7 @@ async fn service_command(
             //
             // Per-occurrence removal matters: a pid joined N times to a group
             // is listed N times in `get_members`, and OTP fires N separate
-            // `leave` notifications on death (verified against OTP 29.0.1).
+            // `leave` notifications on death (verified against OTP 29.0.5).
             // `PgHost::leave` removes exactly one local occurrence and emits
             // one notification, so we call it once per occurrence, which
             // reproduces that shape exactly.

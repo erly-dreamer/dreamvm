@@ -192,7 +192,7 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     // The atom `sha1` is NOT a valid OTP crypto algorithm name -- the canonical
     // SHA-1 atom is `sha`. OTP's C digest decoder registers only `sha`, so
     // `crypto:hash(sha1, _)` raises `error:badarg` "Bad digest type"
-    // (`lib/crypto/c_src/hash.c:111`; probed live against OTP 29.0.1). DREAM
+    // (`lib/crypto/c_src/hash.c:111`; probed live against OTP 29.0.5). DREAM
     // formerly accepted `sha1` as an alias -- a BEAM-compat divergence (it
     // changes the observable result on an input OTP rejects), now removed.
     if algo_name == "sha1" {
@@ -200,12 +200,12 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     }
 
     // `digest_fixed` handles all supported atoms including shake128/shake256
-    // (which produce 16 / 32-byte defaults in hash/2, matching OTP 29.0.1).
+    // (which produce 16 / 32-byte defaults in hash/2, matching OTP 29.0.5).
     // Any unrecognised atom returns None and maps to badarg here.
     //
-    // OTP 29.0.1: `crypto:hash(unknown_foo, <<>>)` raises
+    // OTP 29.0.5: `crypto:hash(unknown_foo, <<>>)` raises
     // `error:{badarg,{"hash.c",111},"Bad digest type"}` -- the reason atom is
-    // `badarg`, NOT `notsup`. Probed live against OTP 29.0.1.
+    // `badarg`, NOT `notsup`. Probed live against OTP 29.0.5.
     // OTP source: `lib/crypto/c_src/hash.c:111`, get_digest_type()
     // "EVP_get_digestbyname returned NULL" -> "Bad digest type".
     let digest_bytes = digest_fixed(&algo_name, bytes)
@@ -287,17 +287,17 @@ pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
         //   Blake2s256 = 32-byte output (matching OpenSSL EVP defaults).
         "blake2b" => Blake2b512::digest(bytes).to_vec(),
         "blake2s" => Blake2s256::digest(bytes).to_vec(),
-        // SHAKE128/256 via crypto:hash/2: OTP 29.0.1 accepts these atoms in
+        // SHAKE128/256 via crypto:hash/2: OTP 29.0.5 accepts these atoms in
         // hash/2 (not just hash_xof/3) and returns a default-length digest:
         //   crypto:hash(shake128, Data) -> 16 bytes  (= hash_xof(shake128, D, 128))
         //   crypto:hash(shake256, Data) -> 32 bytes  (= hash_xof(shake256, D, 256))
         // OTP source: lib/crypto/c_src/hash.c; OpenSSL EVP_shake128 / EVP_shake256
         // use EVP_DigestFinalXOF with a fixed output length equal to the security
         // parameter when called from the non-XOF path (128-bit / 256-bit).
-        // Probed live against OTP 29.0.1 (mise-pinned):
+        // Probed live against OTP 29.0.5 (mise-pinned):
         //   crypto:hash(shake128, <<"abc">>) = <<0x58,0x81,...>> (16 bytes)
         //   crypto:hash(shake256, <<"abc">>) = <<0x48,0x33,...>> (32 bytes)
-        // Both are in crypto:supports(hashs) in OTP 29.0.1.
+        // Both are in crypto:supports(hashs) in OTP 29.0.5.
         "shake128" => {
             use sha3::digest::ExtendableOutput;
             use sha3::digest::Update;
@@ -357,7 +357,7 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
     let data_bytes = flatten_iodata(&data)?;
     let bytes = data_bytes.as_ref();
 
-    // OutputLength is in BITS (OTP semantics; verified against OTP 29.0.1).
+    // OutputLength is in BITS (OTP semantics; verified against OTP 29.0.5).
     // Convert to bytes by dividing by 8 (truncating; odd lengths produce
     // fewer bytes than requested, matching OTP's behaviour for non-multiples-of-8).
     // OTP source: lib/crypto/c_src/hash.c, hash_xof_nif -- the C NIF calls
@@ -394,7 +394,7 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
             // resolves the digest through the same `get_digest_type` table
             // `crypto:hash/2` uses and then calls `EVP_DigestFinalXOF` on a
             // non-XOF context, which OpenSSL accepts only when the requested
-            // length equals the digest length. Probed live against OTP 29.0.1:
+            // length equals the digest length. Probed live against OTP 29.0.5:
             //   crypto:hash_xof(sha256, <<"abc">>, 256) = crypto:hash(sha256, <<"abc">>)
             //   crypto:hash_xof(md5, <<"abc">>, 128)    = crypto:hash(md5, <<"abc">>)
             // and the same holds for sha, sha512, sha3_256, ripemd160, sm3,
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn md4_unknown_algo_raises_badarg() {
-        // OTP 29.0.1: crypto:hash(unknown_algo, _) raises error:{badarg,...}.
+        // OTP 29.0.5: crypto:hash(unknown_algo, _) raises error:{badarg,...}.
         // DREAM raises the bare atom error:badarg.
         let result = bif_hash_2_inner(atom_term("no_such_hash"), binary_term(b"test"));
         assert!(result.is_err(), "unknown hash algo must raise error");
@@ -582,7 +582,7 @@ mod tests {
     }
     // --- crypto:hash_xof/3 over a fixed-length digest atom -----------------
     //
-    // OTP does not reject a non-XOF atom here (probed live against OTP 29.0.1),
+    // OTP does not reject a non-XOF atom here (probed live against OTP 29.0.5),
     // so neither does DREAM, at exactly the digest's own length.
 
     #[test]

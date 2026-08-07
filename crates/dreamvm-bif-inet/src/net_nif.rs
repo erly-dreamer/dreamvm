@@ -124,7 +124,7 @@ fn parse_ai_arg(t: &Term) -> Result<Option<CString>, AiArgReject> {
             let bytes = crate::tcp::collect_list_bytes_pub(t).map_err(|_| AiArgReject::Badarg)?;
             // `enif_get_string` copies the list into a NUL-terminated buffer,
             // so an interior NUL simply ends the name C sees. Probed on OTP
-            // 29.0.1: `prim_net:getaddrinfo("a\0b", undefined)` resolves "a"
+            // 29.0.5: `prim_net:getaddrinfo("a\0b", undefined)` resolves "a"
             // and answers `{error, enoname}` rather than rejecting the term.
             let truncated = match bytes.iter().position(|&b| b == 0) {
                 Some(nul) => &bytes[..nul],
@@ -147,7 +147,7 @@ fn parse_ai_arg(t: &Term) -> Result<Option<CString>, AiArgReject> {
 /// `is_list(Host) orelse (Host =:= undefined)`, so a binary, atom or integer
 /// never reaches the NIF: it is a `function_clause`. A term that *is* a list
 /// passes the guard and is rejected inside `nif_getaddrinfo` instead, which
-/// raises `badarg`. Probed on OTP 29.0.1: `getaddrinfo(<<"localhost">>, _)`,
+/// raises `badarg`. Probed on OTP 29.0.5: `getaddrinfo(<<"localhost">>, _)`,
 /// `getaddrinfo(foo, _)` and `getaddrinfo(42, _)` raise `function_clause`,
 /// while `getaddrinfo([foo], _)`, `getaddrinfo([300], _)` and the improper
 /// `getaddrinfo([$a|b], _)` raise `badarg`.
@@ -245,7 +245,7 @@ pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, 
     // `not ((Service =:= undefined) andalso (Host =:= undefined))` is part of
     // the same clause guard, so both-`undefined` is a `function_clause` too --
     // not the `{error, einval}` value this used to return. Probed on OTP
-    // 29.0.1: `prim_net:getaddrinfo(undefined, undefined)` and
+    // 29.0.5: `prim_net:getaddrinfo(undefined, undefined)` and
     // `net:getaddrinfo(undefined, undefined)` both raise
     // `error:function_clause`.
     if host_arg.is_none() && service_arg.is_none() {
@@ -910,7 +910,7 @@ mod tests {
     /// (not ((Service =:= undefined) andalso (Host =:= undefined)))`, so a
     /// non-list argument and the both-`undefined` case never reach the NIF. A
     /// term that *is* a list passes the guard and the NIF rejects it instead.
-    /// Probed on OTP 29.0.1:
+    /// Probed on OTP 29.0.5:
     ///
     /// ```text
     /// prim_net:getaddrinfo(undefined, undefined)   -> error:function_clause

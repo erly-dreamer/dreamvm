@@ -7,7 +7,7 @@
 //! numeric-`==` tie stability, `zip`/`zip3` unequal-length `function_clause`,
 //! and `nth`/`nthtail` out-of-range error shapes.
 //!
-//! Every expected value below is the LITERAL output of OTP 29.0.1 (the
+//! Every expected value below is the LITERAL output of OTP 29.0.5 (the
 //! `mise.toml`-pinned reference), captured via `escript` running
 //! `lists:F(Args)` and transcribed here. If DREAM diverges, fix DREAM, not the
 //! expectation (ADR 0008). These drive `BifTable::dispatch` directly -- the
@@ -581,7 +581,7 @@ fn flatten_deep_and_improper() {
 // raise badarg on invalid N. Only the pure-Erlang key-mutation functions raise
 // function_clause.
 //
-// Verified against OTP 29.0.1:
+// Verified against OTP 29.0.5:
 //   lists:keydelete(a, 0, [{a,1}])               -> error:function_clause
 //   lists:keyreplace(a, 0, [{a,1}], {new})        -> error:function_clause
 //   lists:keyreplace(a, 1, [{a,1}], not_a_tuple)  -> error:function_clause
@@ -646,7 +646,7 @@ fn keyreplace_invalid_n_is_function_clause() {
 fn keyreplace_non_tuple_new_is_function_clause() {
     // `keyreplace(K, N, L, New) when ... is_tuple(New)`: if New is not a tuple,
     // the head guard fails -> function_clause (not badarg).
-    // Verified OTP 29.0.1: lists:keyreplace(a, 1, [{a,1}], not_a_tuple)
+    // Verified OTP 29.0.5: lists:keyreplace(a, 1, [{a,1}], not_a_tuple)
     //   -> error:function_clause.
     let l = list(vec![tuple(vec![atom("a"), int(1)])]);
     assert_error(
@@ -678,7 +678,7 @@ fn keystore_invalid_n_is_function_clause() {
 fn keystore_non_tuple_new_is_function_clause() {
     // `keystore(K, N, L, New) when ... is_tuple(New)`: non-tuple New ->
     // function_clause, NOT badarg.
-    // Verified OTP 29.0.1: lists:keystore(a, 1, [{a,1}], not_a_tuple)
+    // Verified OTP 29.0.5: lists:keystore(a, 1, [{a,1}], not_a_tuple)
     //   -> error:function_clause.
     let l = list(vec![tuple(vec![atom("a"), int(1)])]);
     assert_error(
@@ -717,7 +717,7 @@ fn key_mutation_bifs_non_list_is_function_clause() {
     // the list argument is not a proper list: their inner recursive helpers
     // (keydelete3/3, keyreplace3/4, keystore2/4, keytake/4) hit no matching
     // clause on a non-cons, non-nil tail, producing function_clause.
-    // Verified OTP 29.0.1: all four raise error:function_clause.
+    // Verified OTP 29.0.5: all four raise error:function_clause.
     //
     // Contrast with keyfind/keysearch/keymember (C BIFs) which raise badarg.
     let not_list = atom("not_a_list");

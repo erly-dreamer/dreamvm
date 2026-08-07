@@ -2,7 +2,7 @@
 //!
 //! Drives the identity-term <-> charlist conversion BIFs end-to-end through
 //! the interpreter via a real `.beam` fixture and asserts DREAM's output
-//! matches OTP 29.0.1.
+//! matches OTP 29.0.5.
 //!
 //! # Discipline under test: the dense channel number
 //!
@@ -35,7 +35,7 @@
 //!
 //! OTP source: `erts/emulator/beam/bif.c` (`pid_to_list_1`, `list_to_pid_1`,
 //! `list_to_ref_1`, `list_to_port_1`), `erl_node_container_utils.h`
-//! (`dist_entry_channel_no`). OTP version: 29.0.1.
+//! (`dist_entry_channel_no`). OTP version: 29.0.5.
 
 use dreamvm::Vm;
 use dreamvm_term::ReprView;
@@ -86,7 +86,7 @@ fn as_atom(t: &dreamvm_term::Term) -> String {
 
 /// `pid_to_list(self())` -- the local channel number is the dense `0`.
 ///
-/// OTP 29.0.1: e.g. `<0.10.0>`. The id/serial are scheduler-assigned and
+/// OTP 29.0.5: e.g. `<0.10.0>`. The id/serial are scheduler-assigned and
 /// not portable, but the leading channel field is deterministically `0` for
 /// any local pid (`dist_entry_channel_no` -> `ERST_INTERNAL_CHANNEL_NO`).
 #[test]
@@ -116,7 +116,7 @@ fn pid_to_list_self_uses_dense_local_channel_zero() {
 
 /// `pid_to_list(list_to_pid("<0.42.0>"))` round-trips byte-for-byte.
 ///
-/// OTP 29.0.1: `<0.42.0>`.
+/// OTP 29.0.5: `<0.42.0>`.
 #[test]
 fn pid_canonical_roundtrips_to_otp_form() {
     let mut vm = build_vm();
@@ -131,7 +131,7 @@ fn pid_canonical_roundtrips_to_otp_form() {
 ///
 /// The middle printed word is the internal word-one scheduler field; zero
 /// keeps this real fixture valid under the runner's fixed one-scheduler total.
-/// OTP 29.0.1: `#Ref<0.1.0.3>`.
+/// OTP 29.0.5: `#Ref<0.1.0.3>`.
 #[test]
 fn ref_canonical_roundtrips_to_otp_form() {
     let mut vm = build_vm();
@@ -144,7 +144,7 @@ fn ref_canonical_roundtrips_to_otp_form() {
 
 /// `port_to_list(list_to_port("#Port<0.5>"))` round-trips byte-for-byte.
 ///
-/// OTP 29.0.1: `#Port<0.5>`.
+/// OTP 29.0.5: `#Port<0.5>`.
 #[test]
 fn port_canonical_roundtrips_to_otp_form() {
     let mut vm = build_vm();
@@ -157,7 +157,7 @@ fn port_canonical_roundtrips_to_otp_form() {
 
 /// A live local ref survives `ref_to_list` -> `list_to_ref` unchanged.
 ///
-/// OTP 29.0.1: `true`. This proves the dense-index forward/inverse pair is
+/// OTP 29.0.5: `true`. This proves the dense-index forward/inverse pair is
 /// self-consistent on a real `make_ref()` term (id words reversed on print,
 /// restored on parse).
 #[test]
@@ -172,7 +172,7 @@ fn ref_make_ref_roundtrips_to_equal_term() {
 
 /// A live local pid survives `pid_to_list` -> `list_to_pid` unchanged.
 ///
-/// OTP 29.0.1: `true`.
+/// OTP 29.0.5: `true`.
 #[test]
 fn pid_self_roundtrips_to_equal_term() {
     let mut vm = build_vm();

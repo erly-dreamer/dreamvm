@@ -2,11 +2,15 @@ error[E0432]: unresolved imports `rustler::EnifAllocator`, `rustler::Nif`
  --> tests/ui/surface/declined_entry_points.rs:1:15
   |
 1 | use rustler::{EnifAllocator, Nif};
-  |               ^^^^^^^^^^^^^  ^^^
-  |               |              |
-  |               |              no `Nif` in the root
-  |               |              help: a similar name exists in the module: `nif`
+  |               ^^^^^^^^^^^^^  ^^^ no `Nif` in the root
+  |               |
   |               no `EnifAllocator` in the root
+  |
+help: a similar name exists in the module
+  |
+1 - use rustler::{EnifAllocator, Nif};
+1 + use rustler::{EnifAllocator, nif};
+  |
 
 error[E0438]: const `IMPLEMENTS_DYNCALL` is not a member of trait `rustler::Resource`
  --> tests/ui/surface/declined_entry_points.rs:6:5

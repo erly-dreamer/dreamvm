@@ -1,10 +1,10 @@
 //! Optional OpenSSL C backend (`c-openssl`) -- differential cross-verification
-//! against OTP 29.0.1 (ADR 0026, ADR 0008).
+//! against OTP 29.0.5 (ADR 0026, ADR 0008).
 //!
 //! This whole file compiles to nothing without the `c-openssl` feature; the
 //! default (pure-Rust) build is untouched. When the feature is on it proves the
 //! newly-closed exotic tail against real OTP vectors: OTP produced every KAT
-//! below on the `mise.toml`-pinned OTP 29.0.1 (built on the same OpenSSL 3.x),
+//! below on the `mise.toml`-pinned OTP 29.0.5 (built on the same OpenSSL 3.x),
 //! so deterministic Ed448 matches byte-for-byte and the randomized ECDSA/DSA
 //! anchors cross-verify (OTP signs -> DREAM verifies true; DREAM signs -> DREAM
 //! verifies true; tamper -> false).

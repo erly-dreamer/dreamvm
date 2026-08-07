@@ -30,7 +30,7 @@ use std::time::Duration;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.join("bin/erl").exists().then_some(root)
 }
 
@@ -157,7 +157,7 @@ fn eval_src(uname: &str, peer_node: &str) -> String {
 #[test]
 fn tokenless_inbound_dist_send_resets_receiver_matching_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 

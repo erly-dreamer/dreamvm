@@ -6,10 +6,10 @@
 //!
 //! When a process traced with `[procs]` performs a linked spawn, OTP delivers
 //! TWO parent-side events, in order: `spawn` then `link`. DREAM historically
-//! emitted only the `spawn`. This oracle pins the full pair against OTP 29.0.1
+//! emitted only the `spawn`. This oracle pins the full pair against OTP 29.0.5
 //! for both spawn shapes, plus the fun-form spawn MFA fidelity.
 //!
-//! ## Ground truth (probed against OTP 29.0.1, [procs] on the parent)
+//! ## Ground truth (probed against OTP 29.0.5, [procs] on the parent)
 //!
 //! The `trace_spawn_link_events:run/0` parent does an MFA `spawn_link/3` (child
 //! A) then a fun `spawn_link/1` (child B):
@@ -29,7 +29,7 @@
 //!
 //! The tracee is the committed `trace_spawn_link_events.beam` fixture, compiled
 //! from `crates/dreamvm-test-fixtures/sources/trace_spawn_link_events.erl`
-//! against the `mise.toml`-pinned OTP 29.0.1. The real `spawn_link/{1,3}` BIFs
+//! against the `mise.toml`-pinned OTP 29.0.5. The real `spawn_link/{1,3}` BIFs
 //! fire the real trace-emit path; we assert on the actual trace tuples delivered
 //! to a tracer process's mailbox.
 //!

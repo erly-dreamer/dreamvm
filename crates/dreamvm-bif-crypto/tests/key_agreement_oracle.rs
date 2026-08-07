@@ -1,4 +1,4 @@
-//! Key-agreement differential tests vs OTP 29.0.1 (mise-pinned).
+//! Key-agreement differential tests vs OTP 29.0.5 (mise-pinned).
 //!
 //! Covers the `crypto:compute_key/4` / `crypto:generate_key/{2,3}` surface that
 //! the earlier lanes left only partially exercised:
@@ -17,7 +17,7 @@
 //!   `generate_key(dh, ...)` already shipped; this adds the matching agreement
 //!   primitive.
 //!
-//! The OTP oracle values were captured live against OTP 29.0.1 via `escript`
+//! The OTP oracle values were captured live against OTP 29.0.5 via `escript`
 //! (`crypto:generate_key`/`crypto:compute_key`). See the per-vector comments.
 //!
 //! OTP source: `lib/crypto/src/crypto.erl:generate_key/{2,3}`, `compute_key/4`,
@@ -106,11 +106,11 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// ECDH secp256r1: byte-exact KAT (OTP 29.0.1)
+// ECDH secp256r1: byte-exact KAT (OTP 29.0.5)
 // ---------------------------------------------------------------------------
 
 /// Fixed-key P-256 ECDH KAT. Private scalars APriv/BPriv derive the public keys
-/// and shared secret captured from OTP 29.0.1:
+/// and shared secret captured from OTP 29.0.5:
 ///   crypto:generate_key(ecdh, secp256r1, APriv) -> {APub, _}
 ///   crypto:compute_key(ecdh, BPub, APriv, secp256r1) -> Shared
 #[test]
@@ -188,11 +188,11 @@ fn ecdh_secp256r1_fixed_key_kat() {
 }
 
 // ---------------------------------------------------------------------------
-// ECDH secp384r1: byte-exact KAT (OTP 29.0.1)
+// ECDH secp384r1: byte-exact KAT (OTP 29.0.5)
 // ---------------------------------------------------------------------------
 
 /// Fixed-key P-384 ECDH KAT. Private scalars are 1 and 2 (left-padded to 48
-/// bytes); the public keys + shared secret were captured from OTP 29.0.1.
+/// bytes); the public keys + shared secret were captured from OTP 29.0.5.
 #[test]
 fn ecdh_secp384r1_fixed_key_kat() {
     // Private scalar = 1 (48-byte BE) and 2.
@@ -283,7 +283,7 @@ fn ecdh_secp384r1_fixed_key_kat() {
 /// `secp521r1` is advertised in `crypto:supports(curves)`; OTP supports ECDH on
 /// it. Public key = 133-byte uncompressed SEC1 (`04 || X(66) || Y(66)`), private
 /// scalar = 66 bytes, shared secret = 66-byte X-coordinate. Verified against OTP
-/// 29.0.1 (shapes; the bytes are randomised, so this is a cross-direction +
+/// 29.0.5 (shapes; the bytes are randomised, so this is a cross-direction +
 /// shape test; byte-exact pinning is covered by the p256/p384 KATs above).
 #[test]
 fn ecdh_secp521r1_generate_compute_round_trip() {
@@ -380,7 +380,7 @@ fn ecdh_secp521r1_rederive_3arity() {
 }
 
 // ---------------------------------------------------------------------------
-// DH compute_key (OTP 29.0.1)
+// DH compute_key (OTP 29.0.5)
 // ---------------------------------------------------------------------------
 
 /// RFC 3526 1536-bit MODP group (group 5), prime as a big-endian binary.
@@ -437,7 +437,7 @@ fn dh_compute_key_round_trip() {
     assert_eq!(s1, s2, "DH shared secrets must agree on both sides");
 }
 
-/// DH `compute_key` fixed-key KAT vs OTP 29.0.1.
+/// DH `compute_key` fixed-key KAT vs OTP 29.0.5.
 ///
 /// The OTP DH NIF under OpenSSL 3.0 (OTP 29) *ignores* the private key passed to
 /// `generate_key(dh, [P,G], PrivKey)` and generates a fresh random scalar each
@@ -453,7 +453,7 @@ fn dh_compute_key_round_trip() {
 ///
 /// Vector: `OthersPublic = mod_pow(2, 7777, P)` over the RFC 3526 1536-bit
 /// group, `MyPrivate = 12345`. The expected shared secret was captured from OTP
-/// 29.0.1 (`crypto:compute_key(dh, OthersPublic, 12345, [P,2])`).
+/// 29.0.5 (`crypto:compute_key(dh, OthersPublic, 12345, [P,2])`).
 #[test]
 fn dh_compute_key_fixed_kat() {
     let tbl = BifTable::new();
@@ -492,7 +492,7 @@ fn dh_compute_key_fixed_kat() {
     );
     assert_eq!(
         shared, expected,
-        "DH compute_key shared secret must match OTP 29.0.1 byte-for-byte \
+        "DH compute_key shared secret must match OTP 29.0.5 byte-for-byte \
          (OthersPublic^MyPrivate mod P)"
     );
 }
@@ -503,7 +503,7 @@ fn dh_compute_key_fixed_kat() {
 //
 // RSA `public_encrypt` is randomised (PKCS#1 v1.5 random pad / OAEP random
 // seed), so there is no stable ciphertext KAT. The deterministic, verifiable
-// direction is the *decrypt*: feed DREAM the exact ciphertext OTP 29.0.1
+// direction is the *decrypt*: feed DREAM the exact ciphertext OTP 29.0.5
 // produced and assert DREAM recovers the plaintext. This is the cross-VM
 // interop the encryption pair must hold (a peer running C BEAM encrypts; DREAM
 // must decrypt). The legacy sign/verify_recover pair (private_encrypt /
@@ -554,14 +554,14 @@ fn rsa_plaintext() -> Vec<u8> {
 }
 
 /// Cross-VM: DREAM's `private_decrypt(rsa, OtpCipher, Priv, pkcs1)` must recover
-/// the plaintext OTP 29.0.1's `public_encrypt` produced under the same key.
+/// the plaintext OTP 29.0.5's `public_encrypt` produced under the same key.
 ///
 /// This case supplies OTP's integer `key_integer()` representation (rather
 /// than the equivalent binary representation used by the OAEP case below), so
 /// the oracle also covers direct bignum-to-RSA limb marshaling.
 #[test]
 fn rsa_private_decrypt_pkcs1_recovers_otp_cipher() {
-    // OTP 29.0.1: crypto:public_encrypt(rsa, Msg, Pub, [{rsa_padding,
+    // OTP 29.0.5: crypto:public_encrypt(rsa, Msg, Pub, [{rsa_padding,
     // rsa_pkcs1_padding}]).
     let otp_cipher = unhex(
         "2a4020297b0f08c14d0e5e1568d5281c3d0ab43a0edadee4666f74fec4b8e9af\
@@ -606,10 +606,10 @@ fn rsa_private_decrypt_pkcs1_recovers_otp_cipher() {
 }
 
 /// Cross-VM: DREAM's `private_decrypt(rsa, OtpCipher, Priv, oaep)` must recover
-/// the plaintext OTP 29.0.1's OAEP `public_encrypt` produced (SHA-1 default MD).
+/// the plaintext OTP 29.0.5's OAEP `public_encrypt` produced (SHA-1 default MD).
 #[test]
 fn rsa_private_decrypt_oaep_recovers_otp_cipher() {
-    // OTP 29.0.1: crypto:public_encrypt(rsa, Msg, Pub, [{rsa_padding,
+    // OTP 29.0.5: crypto:public_encrypt(rsa, Msg, Pub, [{rsa_padding,
     // rsa_pkcs1_oaep_padding}]) -- default OAEP digest is SHA-1.
     let otp_cipher = unhex(
         "361dcb7e8e5255427d09f93d55660af099a507f6210d0fd25b45c9ba10398799\
@@ -654,23 +654,23 @@ fn rsa_private_decrypt_oaep_recovers_otp_cipher() {
 //
 // `eddh` is the OTP-29 algorithm name for Edwards-curve DH. Over x25519 the math
 // is plain X25519 (RFC 7748) and interoperates byte-for-byte with the `ecdh`
-// x25519 path. OTP 29.0.1 advertises `eddh` in `crypto:supports(public_keys)`;
+// x25519 path. OTP 29.0.5 advertises `eddh` in `crypto:supports(public_keys)`;
 // DREAM previously returned `notsup` for `generate_key(eddh, x25519)` -- a
 // standard-OTP-success gap. These vectors are the RFC 7748 6.1 KAT, re-captured
-// live from OTP 29.0.1 (`crypto:generate_key(eddh, x25519, PrivK)` +
+// live from OTP 29.0.5 (`crypto:generate_key(eddh, x25519, PrivK)` +
 // `crypto:compute_key(eddh, Pub, Priv, x25519)`).
 
 /// eddh/x25519 fixed-key KAT: derived public keys and the shared secret match
-/// OTP 29.0.1 byte-for-byte, and eddh interoperates with ecdh over x25519.
+/// OTP 29.0.5 byte-for-byte, and eddh interoperates with ecdh over x25519.
 #[test]
 fn eddh_x25519_fixed_key_kat() {
     // RFC 7748 6.1: Alice/Bob private scalars.
     let a_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
     let b_priv = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
-    // OTP 29.0.1: crypto:generate_key(eddh, x25519, {A,B}Priv) public halves.
+    // OTP 29.0.5: crypto:generate_key(eddh, x25519, {A,B}Priv) public halves.
     let a_pub_expected = unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
     let b_pub_expected = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
-    // OTP 29.0.1: crypto:compute_key(eddh, BPub, APriv, x25519).
+    // OTP 29.0.5: crypto:compute_key(eddh, BPub, APriv, x25519).
     let shared_expected = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
 
     let tbl = BifTable::new();

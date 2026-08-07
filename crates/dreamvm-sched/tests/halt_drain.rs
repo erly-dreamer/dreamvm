@@ -69,7 +69,7 @@ impl AtomLowerer for TableLowerer<'_> {
 #[test]
 fn runnable_processes_drain_before_halt_surfaces() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("drain");
@@ -165,7 +165,7 @@ fn runnable_processes_drain_before_halt_surfaces() {
 #[test]
 fn erlang_halt_stops_scheduling_processes_at_the_halt_site() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("erlhalt");
@@ -242,7 +242,7 @@ fn erlang_halt_stops_scheduling_processes_at_the_halt_site() {
 #[test]
 fn erlang_halt_integer_status_surfaces_code() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("erlhaltcode");
@@ -314,7 +314,7 @@ fn erlang_halt_integer_status_surfaces_code() {
 #[test]
 fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sharedhalt");
@@ -408,7 +408,7 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
 #[test]
 fn shared_halt_cell_immediate_kind_surfaces_without_burning_the_backstop() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("sharedhaltnow");
@@ -499,7 +499,7 @@ fn shared_halt_cell_immediate_kind_surfaces_without_burning_the_backstop() {
 #[test]
 fn erlang_halt_via_dynamic_apply_also_stops_scheduling_processes() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("erlhaltapply");
@@ -594,7 +594,7 @@ fn erlang_halt_via_dynamic_apply_also_stops_scheduling_processes() {
 #[test]
 fn erlang_halt_terminates_caller_at_halt_site() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("haltsite");
@@ -685,7 +685,7 @@ fn erlang_halt_terminates_caller_at_halt_site() {
 #[test]
 fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("haltbadmatch");
@@ -762,7 +762,7 @@ fn erlang_halt_no_badmatch_ok_from_caller_continuation() {
 #[test]
 fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("hohalt");
@@ -868,7 +868,7 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
 #[test]
 fn halt_caller_must_not_deliver_down_to_monitor_observer() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("haltdown");
@@ -972,7 +972,7 @@ fn halt_caller_must_not_deliver_down_to_monitor_observer() {
 #[test]
 fn normal_exit_must_still_deliver_down_to_monitor_observer() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("normaldown");

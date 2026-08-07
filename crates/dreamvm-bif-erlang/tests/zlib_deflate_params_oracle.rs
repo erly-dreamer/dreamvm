@@ -8,7 +8,7 @@
 //! concatenation does NOT inflate as one -- a real divergence from C BEAM.
 //!
 //! This test drives that exact sequence through DREAM's zlib BIFs and asserts:
-//!   1. DREAM's concatenated output is BYTE-IDENTICAL to OTP 29.0.1's (the
+//!   1. DREAM's concatenated output is BYTE-IDENTICAL to OTP 29.0.5's (the
 //!      committed `<case>.full` oracle bytes -- same C zlib, so byte-exact).
 //!   2. DREAM's output inflates back to the original input as ONE stream.
 //!   3. OTP's own `<case>.full` bytes inflate via DREAM back to the input
@@ -19,7 +19,7 @@
 //! concatenation truncates / errors and the bytes differ from OTP.
 //!
 //! Oracle: `tests/oracles/zlib_deflate_params.txt`, generated against the
-//! `mise.toml`-pinned OTP 29.0.1 (`zlib:deflateInit/6` -> `deflate(sync)` ->
+//! `mise.toml`-pinned OTP 29.0.5 (`zlib:deflateInit/6` -> `deflate(sync)` ->
 //! `deflateParams/3` -> `deflate(finish)`). See ADR 0008 (differential oracle).
 
 use dreamvm_bif_erlang::BifTable;

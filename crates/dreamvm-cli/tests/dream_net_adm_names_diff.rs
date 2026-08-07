@@ -50,7 +50,7 @@ use std::process::Command;
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -90,14 +90,14 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// The exported `inet:gethostbyname/3` must resolve a literal IP (and reject a
-/// bad family with `{error,einval}`) byte-identically to OTP 29.0.1, and
+/// bad family with `{error,einval}`) byte-identically to OTP 29.0.5, and
 /// `net_adm:names/0` must NOT crash `{could_not_start_server,inet_gethost_native}`.
 /// Before the `gethostbyname/3` intercept landed, both `gethostbyname/3` and
 /// `names/0` crashed with that error under the default `[native]` lookup.
 #[test]
 fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_net_adm_names_* requires mise OTP 29.0.1");
+        eprintln!("skip: dream_net_adm_names_* requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe();
@@ -125,7 +125,7 @@ fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "inet:gethostbyname/3 diverged from OTP 29.0.1 for {label}:\n  \
+            "inet:gethostbyname/3 diverged from OTP 29.0.5 for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}"
         );
     }
@@ -134,7 +134,7 @@ fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
     assert_eq!(
         result_line(&otp_stdout, "ghbn3_litip"),
         Some("ghbn3_litip={ok,{hostent,\"127.0.0.1\",[],inet,4,[{127,0,0,1}]}}"),
-        "sanity: OTP 29.0.1 gethostbyname/3 baseline changed"
+        "sanity: OTP 29.0.5 gethostbyname/3 baseline changed"
     );
 
     // --- names/0: the filed symptom is a crash; assert the precise negative ---

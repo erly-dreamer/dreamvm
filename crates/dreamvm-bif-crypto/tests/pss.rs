@@ -4,13 +4,13 @@
 //!
 //! 1. **OTP-cross-verify (the load-bearing KAT).** PSS is randomised, so the
 //!    signature bytes cannot be a fixed vector. Instead we embed a fixed RSA
-//!    public key `(N, E)` and a signature *produced by OTP 29.0.1* over a known
+//!    public key `(N, E)` and a signature *produced by OTP 29.0.5* over a known
 //!    message, then assert DREAM's `verify/6` returns `true`. This proves
 //!    DREAM's PSS encoding (MGF1 = signing digest, salt-length resolution, EMSA
 //!    layout) matches OTP byte-for-byte: an OTP signature only verifies if every
 //!    parameter agrees.
 //!
-//!    Generated with OTP 29.0.1 (`mise.toml`-pinned):
+//!    Generated with OTP 29.0.5 (`mise.toml`-pinned):
 //!    ```erlang
 //!    {[E,N],[E,N,D|_]} = crypto:generate_key(rsa, {2048, 65537}),
 //!    Msg = <<"DREAM PSS cross-verify vector">>,
@@ -23,7 +23,7 @@
 //! 3. **Distinct MGF1 digest (`{rsa_mgf1_md, X}` with `X != signing digest`).**
 //!    The `rsa` crate ties MGF1 to the signing digest, so DREAM computes
 //!    EMSA-PSS by hand for this case. Cross-verified: DREAM `verify/6` accepts an
-//!    OTP-29.0.1 signature made with sha256 digest + sha512 MGF1, and rejects it
+//!    OTP-29.0.5 signature made with sha256 digest + sha512 MGF1, and rejects it
 //!    under the default MGF1 -- proving the MGF1 digest actually varies. A
 //!    `{rsa_pss_saltlen, N}` with `N < -2` still raises `badarg` (OTP's range
 //!    check); an unknown MGF1 digest atom raises `badarg` ("Bad digest type").
@@ -32,7 +32,7 @@
 //!    `-2` on verify to OpenSSL `RSA_PSS_SALTLEN_AUTO`, which accepts any valid
 //!    salt length embedded in the signature (probe confirmed: OTP's `-2` verify
 //!    accepts salt=0, 32, 48, 64, 100, 200, 222). KAT vectors produced with OTP
-//!    29.0.1 against a fresh RSA-2048 key.
+//!    29.0.5 against a fresh RSA-2048 key.
 //!
 //! OTP source: `lib/crypto/src/crypto.erl:sign/5`, `verify/6`;
 //!             `lib/crypto/c_src/pkey.c:get_pkey_sign_options`.
@@ -112,7 +112,7 @@ fn err_reason(r: Result<NativeOutcome, Exception>) -> String {
     }
 }
 
-// Fixed RSA-2048 public key + OTP-produced PSS signatures (OTP 29.0.1).
+// Fixed RSA-2048 public key + OTP-produced PSS signatures (OTP 29.0.5).
 const E_HEX: &str = "010001";
 const N_HEX: &str = "B7456C352FA4778FB078020BFC2AC6A000B170483647060949FD61854504DE47\
 DC7F444922617D09E2B198F1A93171C6EA97E7A4D3B805390B9EEB80549BBDF4C\
@@ -340,7 +340,7 @@ fn pss_saltlen_digest_alias_round_trip() {
 // Documented divergence / error cases
 // ---------------------------------------------------------------------------
 
-// Distinct-MGF1 KAT: fixed RSA-2048 key + an OTP-29.0.1 signature produced with
+// Distinct-MGF1 KAT: fixed RSA-2048 key + an OTP-29.0.5 signature produced with
 // sha256 digest, sha512 MGF1, salt length = digest length (-1). OTP self-verified
 // `true` under matching opts and `false` under default MGF1 (see the generator in
 // the lane report). DREAM's hand-rolled EMSA-PSS must reproduce both.
@@ -526,11 +526,11 @@ fn pss_saltlen_below_minus_two_is_badarg() {
 // ---------------------------------------------------------------------------
 // MAX-salt / auto-detect (`{rsa_pss_saltlen, -2}` on VERIFY)
 //
-// OTP probe (OTP 29.0.1, RSA-2048, sha256):
+// OTP probe (OTP 29.0.5, RSA-2048, sha256):
 //   -2 on verify == RSA_PSS_SALTLEN_AUTO: accepts any valid salt length.
 //   Tested: salt 0, 1, 16, 32, 48, 64, 100, 200, 222 -- all true.
 //
-// KAT vectors generated with OTP 29.0.1 against a fresh RSA-2048 key:
+// KAT vectors generated with OTP 29.0.5 against a fresh RSA-2048 key:
 //   {PubKey,PrivKey} = crypto:generate_key(rsa, {2048, 65537}),
 //   [E2,N2] = PubKey, [E2,N2,D2|_] = PrivKey,
 //   Msg = <<"DREAM PSS saltlen-auto cross-verify">>,

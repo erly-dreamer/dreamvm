@@ -169,7 +169,7 @@ fn write_callee(erlc: &Path, dir: &Path) {
 #[test]
 fn call_ext_resolves_unloaded_callee() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("callext");
@@ -200,7 +200,7 @@ fn call_ext_resolves_unloaded_callee() {
 #[test]
 fn call_ext_only_tail_resolves_unloaded_callee() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("calltail");
@@ -223,7 +223,7 @@ fn call_ext_only_tail_resolves_unloaded_callee() {
 #[test]
 fn apply_3_resolves_unloaded_callee() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("apply3");
@@ -247,7 +247,7 @@ fn apply_3_resolves_unloaded_callee() {
 #[test]
 fn apply_last_resolves_unloaded_callee() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("applylast");
@@ -274,7 +274,7 @@ fn apply_last_resolves_unloaded_callee() {
 #[test]
 fn apply_fun_closure_body_resolves_unloaded_callee() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("applyfun");
@@ -315,7 +315,7 @@ fn apply_fun_closure_body_resolves_unloaded_callee() {
 #[test]
 fn present_module_missing_export_raises_catchable_undef() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("noexport");
@@ -352,7 +352,7 @@ fn present_module_missing_export_raises_catchable_undef() {
 #[test]
 fn unresolvable_callee_raises_catchable_undef() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("ghost");
@@ -401,7 +401,7 @@ fn unresolvable_callee_raises_catchable_undef() {
 #[test]
 fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("sentinel36");

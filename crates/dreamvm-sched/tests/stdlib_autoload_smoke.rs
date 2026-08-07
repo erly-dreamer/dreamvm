@@ -35,7 +35,7 @@
 //! Where a module requires ETS (digraph, graph) the scheduler is used in its
 //! full form (run_scheduled path) so the ETS registry is live.
 //!
-//! OTP reference: OTP 29.0.1 stdlib-8.0, xmerl-2.2.
+//! OTP reference: OTP 29.0.5 stdlib-8.0, xmerl-2.2.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -229,7 +229,7 @@ fn assert_ok(outcome: Outcome, label: &str) {
 #[test]
 fn gb_trees_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("gb-trees");
@@ -260,7 +260,7 @@ fn gb_trees_smoke() {
 #[test]
 fn gb_sets_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("gb-sets");
@@ -296,7 +296,7 @@ fn gb_sets_smoke() {
 #[test]
 fn digraph_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("digraph");
@@ -329,7 +329,7 @@ fn digraph_smoke() {
 #[test]
 fn digraph_utils_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("digraph-utils");
@@ -365,7 +365,7 @@ fn digraph_utils_smoke() {
 #[test]
 fn queue_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("queue");
@@ -404,7 +404,7 @@ fn queue_smoke() {
 #[test]
 fn io_lib_based_integer_format_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("io-lib-based-integer-format");
@@ -437,7 +437,7 @@ fn io_lib_based_integer_format_smoke() {
 #[test]
 fn filename_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("filename");
@@ -474,7 +474,7 @@ fn filename_smoke() {
 #[test]
 fn base64_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("base64");
@@ -496,7 +496,7 @@ fn base64_smoke() {
 
 // ---------------------------------------------------------------------------
 
-/// `base64` + `binary` hex differential: drive the real OTP 29.0.1 `base64.beam`
+/// `base64` + `binary` hex differential: drive the real OTP 29.0.5 `base64.beam`
 /// and `binary.beam` bytecode on DREAM and assert byte-for-byte against OTP
 /// golden values captured with `mise exec -- escript`.
 ///
@@ -519,14 +519,14 @@ fn base64_smoke() {
 /// - `binary:decode_hex/1` accepting both cases; odd-length and non-hex both
 ///   raise `error:_`.
 ///
-/// OTP 29.0.1 oracle (`base64:encode(<<"f">>)` -> `<<"Zg==">>`, etc.) captured
+/// OTP 29.0.5 oracle (`base64:encode(<<"f">>)` -> `<<"Zg==">>`, etc.) captured
 /// 2026-06. This probe found NO base64/hex VM divergence -- DREAM reproduces OTP
 /// exactly. It guards against a future regression in the binary
 /// pattern-match/`bs_create_bin` opcodes those modules lean on.
 #[test]
 fn base64_and_binary_hex_match_otp() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("b64hex");
@@ -575,7 +575,7 @@ fn base64_and_binary_hex_match_otp() {
 /// Pure Erlang; uses binary pattern matching + unicode module.
 ///
 /// The original ignore was "bs_match utf8 command not lowered", but with
-/// OTP 29.0.1 the compiler emits standalone `bs_get_utf8` opcodes rather
+/// OTP 29.0.5 the compiler emits standalone `bs_get_utf8` opcodes rather
 /// than utf8 commands inside `bs_match` command lists. The blocking issue
 /// for this test was `erlang:split_binary/2` missing from DREAM's BIF table.
 /// Both issues are now fixed: `BsMatchCommand::Utf8/Utf16/Utf32` added for
@@ -583,7 +583,7 @@ fn base64_and_binary_hex_match_otp() {
 #[test]
 fn uri_string_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("uri-string");
@@ -615,7 +615,7 @@ fn uri_string_smoke() {
 #[test]
 fn sets_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("sets");
@@ -656,7 +656,7 @@ fn sets_smoke() {
 #[test]
 fn xmerl_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("xmerl");
@@ -776,11 +776,11 @@ fn expect_binary(outcome: Outcome, label: &str) -> Vec<u8> {
 #[test]
 fn xmerl_differential() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let Some(escript) = escript_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 escript not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 escript not installed");
         return;
     };
     let dir = unique_tmpdir("xmerl-diff");
@@ -841,7 +841,7 @@ fn xmerl_differential() {
 #[test]
 fn json_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("json");
@@ -872,7 +872,7 @@ fn json_smoke() {
 #[test]
 fn json_map_roundtrip() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("json-map");
@@ -911,7 +911,7 @@ fn json_map_roundtrip() {
 #[test]
 fn json_decode_unicode_escape() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("json-unicode");
@@ -949,7 +949,7 @@ fn json_decode_unicode_escape() {
 #[test]
 fn graph_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("graph");
@@ -1000,7 +1000,7 @@ fn graph_smoke() {
 #[test]
 fn kernel_trace_session_smoke() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("kernel-trace-session");
@@ -1377,7 +1377,7 @@ fn containers_oracle_etf(escript: &Path, dir: &Path) -> Vec<u8> {
 /// `array` / `sets` / `dict` / `orddict` / `gb_trees` / `gb_sets` / `queue` /
 /// `proplists` exercise through DREAM's interpreter and assert the
 /// `term_to_binary` of the full result -- values *and* error-tuple shapes -- is
-/// byte-identical to OTP 29.0.1's. These modules are pure Erlang sitting on the
+/// byte-identical to OTP 29.0.5's. These modules are pure Erlang sitting on the
 /// term / list / map BIFs, so any divergence is a VM (or BIF) bug, not a
 /// wrapper gap.
 ///
@@ -1390,11 +1390,11 @@ fn containers_oracle_etf(escript: &Path, dir: &Path) -> Vec<u8> {
 #[test]
 fn containers_deep_differential() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let Some(escript) = escript_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 escript not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 escript not installed");
         return;
     };
     let dir = unique_tmpdir("containers-diff");

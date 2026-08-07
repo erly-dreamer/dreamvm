@@ -1,5 +1,5 @@
 //! Differential for a process ring: N workers forwarding a token around a
-//! closed ring, DREAM vs OTP 29.0.1.
+//! closed ring, DREAM vs OTP 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -61,7 +61,7 @@ worker_loop(I, Next, Coord) ->
 
 /// A closed ring of processes forwarding a token must produce the same final
 /// worker, visit count, and full ordered visit sequence on DREAM as on OTP
-/// 29.0.1 -- the send/receive ordering guarantee end to end.
+/// 29.0.5 -- the send/receive ordering guarantee end to end.
 #[test]
 fn process_ring_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -81,13 +81,13 @@ fn process_ring_matches_otp() {
             "ring_len|16",
             "ring_visits|[1,2,3,4,5,1,2,3,4,5,1,2,3,4,5,1]",
         ],
-        "sanity: OTP 29.0.1 process-ring baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 process-ring baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM process ring diverged from OTP 29.0.1 (spawn / send / selective receive ordering)",
+        "DREAM process ring diverged from OTP 29.0.5 (spawn / send / selective receive ordering)",
     );
 }

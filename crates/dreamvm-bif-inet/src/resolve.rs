@@ -528,7 +528,7 @@ fn os_hostname_full() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    //! Every expected value here was captured live from OTP 29.0.1
+    //! Every expected value here was captured live from OTP 29.0.5
     //! (`mise exec -- escript`, `inet:getaddr` / `getaddrs` / `gethostbyaddr` /
     //! `gethostname`). The pure-validation arms (tuple family, einval) are a
     //! true differential against C BEAM; the resolver arms exercise loopback
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn getaddr_tuple_family_matches_otp() {
-        // OTP 29.0.1:
+        // OTP 29.0.5:
         //   inet:getaddr({1,2,3,4}, inet)            => {ok,{1,2,3,4}}
         //   inet:getaddr({0,..,1}, inet)             => {error,eafnosupport}
         //   inet:getaddr({1,2,3,4}, inet6)           => {error,eafnosupport}
@@ -902,7 +902,7 @@ mod tests {
     /// `gen_tcp`/`ssh` reach for a literal IP. Before the intercept these
     /// crashed `{could_not_start_server,inet_gethost_native}` for *every*
     /// argument under `lookup=[native]`. The fix routes them through the same
-    /// pure-Rust resolution as the non-`_tm` BIFs; these assert the OTP 29.0.1
+    /// pure-Rust resolution as the non-`_tm` BIFs; these assert the OTP 29.0.5
     /// oracle (`inet:getaddr_tm` / `getaddrs_tm` / `gethostbyaddr_tm`).
     #[test]
     fn getaddr_tm_resolves_literal_ip() {

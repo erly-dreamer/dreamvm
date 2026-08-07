@@ -1644,7 +1644,7 @@ mod tests {
     /// `code_server:strip_path/2` filters the boot path through `check_path/1`
     /// in interactive mode, and `-pa` / `-pz` go through
     /// `code_server:add_path/6`, which refuses a directory `check_path/1`
-    /// rejects. Verified on OTP 29.0.1:
+    /// rejects. Verified on OTP 29.0.5:
     /// `code:set_path(["/definitely/not/here"])` -> `{error, bad_directory}`.
     #[test]
     fn from_sources_drops_directories_that_do_not_exist() {
@@ -1818,7 +1818,7 @@ mod tests {
     /// OTP's `del_path1/5` tries `get_name(P) =:= Name` and then `Name =:= P`
     /// on every entry regardless of how the caller spelled the argument, so
     /// `code:del_path("kernel")` -- a charlist naming an *application* --
-    /// removes `.../kernel-9.2/ebin`. Verified on OTP 29.0.1.
+    /// removes `.../kernel-9.2/ebin`. Verified on OTP 29.0.5.
     #[test]
     fn del_path_matches_an_app_name_given_as_a_directory_style_string() {
         let mut path = CodePath::from_dirs([

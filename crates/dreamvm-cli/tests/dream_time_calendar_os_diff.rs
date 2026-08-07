@@ -1,5 +1,5 @@
 //! Differential sweep of `erlang` time BIFs, `os` module, and `calendar`
-//! vs OTP 29.0.1.
+//! vs OTP 29.0.5.
 //!
 //! ## Surfaces covered
 //!
@@ -52,7 +52,7 @@
 //!
 //! ## Method
 //!
-//! A single escript driver prints `KEY=VALUE` lines. OTP 29.0.1's `escript`
+//! A single escript driver prints `KEY=VALUE` lines. OTP 29.0.5's `escript`
 //! runs it first to produce the golden output; then DREAM's `escript` runs the
 //! same script and the two outputs are compared line-by-line. Variable values
 //! (timestamps, monotonic, TZ-dependent) are normalised to a shape tag before
@@ -437,7 +437,7 @@ os_deterministic() ->
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Run the DRIVER escript on both OTP 29.0.1 and DREAM, then diff line by line.
+/// Run the DRIVER escript on both OTP 29.0.5 and DREAM, then diff line by line.
 ///
 /// Variable values (timestamps, monotonic, TZ-dependent) have been normalised
 /// to shape tags inside the driver -- the printed tag must match on both sides.
@@ -451,7 +451,7 @@ fn time_calendar_os_diff_matches_otp() {
 
     let script = tempfile("time-cal-diff-main", ".escript", DRIVER);
 
-    // --- Run on OTP 29.0.1 ---
+    // --- Run on OTP 29.0.5 ---
     let mut otp_cmd = Command::new(otp_escript(&otp_root));
     otp_cmd.arg(&script);
     let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(60)).expect("OTP escript run");

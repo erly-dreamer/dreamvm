@@ -3,7 +3,7 @@
 #
 # This file is the COMMITTED PROOF for DREAM's trace-message shapes. Each
 # scenario records the EXACT sequence of trace messages a tracer process
-# receives from real OTP 29.0.1 (the mise.toml pin), captured by
+# receives from real OTP 29.0.5 (the mise.toml pin), captured by
 # `cargo xtask gen-trace-oracle` and rendered in the canonical normalized form
 # both OTP and DREAM produce.
 #
@@ -49,7 +49,7 @@
 # ---------------------------------------------------------------------------
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-06-20T00:00:00Z"
 xtask_command = "cargo xtask gen-trace-oracle"
 

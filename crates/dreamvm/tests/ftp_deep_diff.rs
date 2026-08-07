@@ -1,6 +1,6 @@
 //! Deep differential probe: OTP's `ftp` client across its full command surface,
 //! driven against a controlled RFC 959 passive-mode responder in the same VM,
-//! over `gen_tcp` -- byte-identical to OTP 29.0.1.
+//! over `gen_tcp` -- byte-identical to OTP 29.0.5.
 //!
 //! ## What this proves (beyond `ftp_transfer_diff.rs`)
 //!
@@ -29,7 +29,7 @@
 //! pipeline, the line-framed control channel, the second (data) connection, and
 //! the reply parser -- byte-for-byte like C BEAM.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/ftp/src/ftp.erl` -- `cd/2`, `pwd/1`, `mkdir/2`, `rmdir/2`,
 //!   `rename/3`, `delete/2`, `ls/2`, `nlist/2`, `type/2`, `append_bin/3`,
@@ -243,7 +243,7 @@ recv_all(Sock, Acc) ->
     end.
 "#;
 
-// OTP 29.0.1 reference: the `~p` rendering of `ftp_deep_probe:run/0`. Captured
+// OTP 29.0.5 reference: the `~p` rendering of `ftp_deep_probe:run/0`. Captured
 // by running the identical driver under `mise exec -- erl`. The `~p`
 // pretty-printer breaks the outer list across lines at the same columns C BEAM
 // does, so the golden string carries the exact wrapped bytes.
@@ -372,7 +372,7 @@ fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Resu
 
 /// `ftp` drives the full directory + listing + chunk-stream + raw-quote +
 /// error-code command surface against a controlled responder over `gen_tcp`,
-/// byte-identical to OTP 29.0.1.
+/// byte-identical to OTP 29.0.5.
 #[test]
 fn ftp_deep_command_surface_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -437,6 +437,6 @@ fn ftp_deep_command_surface_byte_identical_to_otp() {
 
     assert_eq!(
         rendered, REFERENCE,
-        "ftp deep command surface over gen_tcp diverged from OTP 29.0.1"
+        "ftp deep command surface over gen_tcp diverged from OTP 29.0.5"
     );
 }

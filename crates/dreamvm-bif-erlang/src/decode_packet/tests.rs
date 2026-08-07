@@ -1,6 +1,6 @@
 //! Differential battery for `erlang:decode_packet/3`.
 //!
-//! Every assertion below records the term OTP 29.0.1 returns for the same
+//! Every assertion below records the term OTP 29.0.5 returns for the same
 //! `(Type, Bin, Opts)` input -- captured by running the BIF under the
 //! `mise.toml`-pinned `escript`. The tests assert DREAM produces the same
 //! term shape.
@@ -155,7 +155,7 @@ fn expect_badarg(ty: Term, bin: &[u8], opts: Term) {
 
 #[test]
 fn raw_battery() {
-    // OTP 29.0.1: {ok,<<"hello">>,<<>>}
+    // OTP 29.0.5: {ok,<<"hello">>,<<>>}
     expect(
         type_atom("raw"),
         b"hello",
@@ -178,7 +178,7 @@ fn raw_battery() {
 
 #[test]
 fn sized_battery() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         Term::int(1),
         &[3, b'a', b'b', b'c', b'x'],
@@ -215,7 +215,7 @@ fn sized_battery() {
 #[test]
 fn sized_packet_size_caps_body_not_total() {
     // packet_size limits plen (body), not header+body. OTP `remain:` label.
-    // OTP 29.0.1: {error,invalid}
+    // OTP 29.0.5: {error,invalid}
     let mut buf = vec![10u8];
     buf.extend_from_slice(b"0123456789");
     expect(Term::int(1), &buf, opt_packet_size(5), "{error,invalid}");
@@ -255,7 +255,7 @@ fn sized_packet_size_caps_body_not_total() {
 
 #[test]
 fn sunrm_battery() {
-    // OTP 29.0.1: 4-byte length, high bit = record marker (masked), header kept.
+    // OTP 29.0.5: 4-byte length, high bit = record marker (masked), header kept.
     expect(
         type_atom("sunrm"),
         &[0, 0, 0, 3, b'a', b'b', b'c'],
@@ -284,7 +284,7 @@ fn sunrm_battery() {
 
 #[test]
 fn asn1_battery() {
-    // OTP 29.0.1: short-form length, whole TLV returned as-is.
+    // OTP 29.0.5: short-form length, whole TLV returned as-is.
     expect(
         type_atom("asn1"),
         &[48, 2, 1, 2],
@@ -316,7 +316,7 @@ fn asn1_battery() {
 
 #[test]
 fn cdr_battery() {
-    // OTP 29.0.1: 12-byte GIOP header, big-endian message size, whole msg.
+    // OTP 29.0.5: 12-byte GIOP header, big-endian message size, whole msg.
     let pkt = [b'G', b'I', b'O', b'P', 1, 0, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4];
     expect(
         type_atom("cdr"),
@@ -337,7 +337,7 @@ fn cdr_battery() {
 
 #[test]
 fn fcgi_battery() {
-    // OTP 29.0.1: 8-byte header, content+padding length, padding stripped from
+    // OTP 29.0.5: 8-byte header, content+padding length, padding stripped from
     // the body tail. Header is kept. (Here padding = 0, so whole 16 bytes.)
     let pkt = [1, 1, 0, 1, 0, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
     expect(
@@ -358,7 +358,7 @@ fn fcgi_battery() {
 
 #[test]
 fn tpkt_battery() {
-    // OTP 29.0.1: version 3, reserved, 2-byte total length (header included).
+    // OTP 29.0.5: version 3, reserved, 2-byte total length (header included).
     let pkt = [3, 0, 0, 6, b'a', b'b'];
     expect(
         type_atom("tpkt"),
@@ -393,7 +393,7 @@ fn tpkt_battery() {
 
 #[test]
 fn line_battery() {
-    // OTP 29.0.1: newline included in the packet.
+    // OTP 29.0.5: newline included in the packet.
     expect(
         type_atom("line"),
         b"hello\nworld",
@@ -417,7 +417,7 @@ fn line_battery() {
 
 #[test]
 fn line_length_truncation() {
-    // OTP 29.0.1: line_length splits over-long lines, delimiter stays in Rest.
+    // OTP 29.0.5: line_length splits over-long lines, delimiter stays in Rest.
     expect(
         type_atom("line"),
         b"toolong\n",
@@ -468,7 +468,7 @@ fn line_length_truncation() {
 
 #[test]
 fn line_packet_size() {
-    // OTP 29.0.1: packet_size errors when the line (incl. delimiter) > limit.
+    // OTP 29.0.5: packet_size errors when the line (incl. delimiter) > limit.
     expect(
         type_atom("line"),
         b"abcdef",
@@ -498,7 +498,7 @@ fn line_packet_size() {
 
 #[test]
 fn line_custom_delimiter() {
-    // OTP 29.0.1: line_delimiter overrides `\n`; delimiter included in packet.
+    // OTP 29.0.5: line_delimiter overrides `\n`; delimiter included in packet.
     expect(
         type_atom("line"),
         b"abc;def",
@@ -513,7 +513,7 @@ fn line_custom_delimiter() {
 
 #[test]
 fn http_request_line_binary_form() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("http_bin"),
         b"GET /foo HTTP/1.1\r\nrest",
@@ -593,7 +593,7 @@ fn http_request_line_binary_form() {
 
 #[test]
 fn http_request_line_charlist_form() {
-    // OTP 29.0.1: http (non-binary) emits string fields as charlists.
+    // OTP 29.0.5: http (non-binary) emits string fields as charlists.
     expect(
         type_atom("http"),
         b"GET /foo HTTP/1.1\r\n",
@@ -610,7 +610,7 @@ fn http_request_line_charlist_form() {
 
 #[test]
 fn http_request_target_variants() {
-    // OTP 29.0.1: absoluteURI, scheme, and the {0,9} lenient forms.
+    // OTP 29.0.5: absoluteURI, scheme, and the {0,9} lenient forms.
     expect(
         type_atom("http_bin"),
         b"GET http://example.com/path HTTP/1.1\r\n",
@@ -678,7 +678,7 @@ fn http_request_target_variants() {
 
 #[test]
 fn http_request_line_errors() {
-    // OTP 29.0.1: lenient 2-token line -> {0,9}, bare-string URI.
+    // OTP 29.0.5: lenient 2-token line -> {0,9}, bare-string URI.
     expect(
         type_atom("http_bin"),
         b"garbage line\r\n",
@@ -737,7 +737,7 @@ fn http_request_line_errors() {
 
 #[test]
 fn http_status_line() {
-    // OTP 29.0.1: lines starting "HTTP/" are responses.
+    // OTP 29.0.5: lines starting "HTTP/" are responses.
     expect(
         type_atom("http_bin"),
         b"HTTP/1.1 200 OK\r\n",
@@ -807,7 +807,7 @@ fn http_status_line() {
 
 #[test]
 fn http_packet_size_boundary() {
-    // OTP 29.0.1: packet_size caps the whole line length (incl. CRLF).
+    // OTP 29.0.5: packet_size caps the whole line length (incl. CRLF).
     // "GET / HTTP/1.1\r\n" is 16 bytes.
     expect(
         type_atom("http_bin"),
@@ -840,7 +840,7 @@ fn http_packet_size_boundary() {
 fn httph_needs_trailing_byte_after_crlf() {
     // THE key OTP subtlety: a header whose terminating CRLF is the last byte
     // returns {more, undefined} -- OTP cannot yet rule out a folded line.
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"Host: example.com\r\n",
@@ -876,7 +876,7 @@ fn httph_needs_trailing_byte_after_crlf() {
 #[test]
 fn httph_known_header_with_trailing_byte() {
     // With a byte after the CRLF, the header is complete. Host -> index 14.
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"Host: example.com\r\nX",
@@ -923,11 +923,11 @@ fn httph_known_header_with_trailing_byte() {
 #[test]
 fn httph_unknown_header() {
     // Unknown header -> bit 0; Name (3rd element) is title-cased; Oname (4th)
-    // preserves the raw wire bytes.  OTP 29.0.1 applies
+    // preserves the raw wire bytes.  OTP 29.0.5 applies
     // `http_header_title_case` (erl_bif_port.c / packet_parser.c) to Name.
     //
     // Case 1: already-title-cased input ("X-Custom") -- Name == Oname.
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"X-Custom: value\r\nX",
@@ -949,7 +949,7 @@ fn httph_unknown_header() {
 
     // Case 2: all-uppercase wire bytes ("AB-CD") -> Name is title-cased
     // ("Ab-Cd"), Oname preserves the original ("AB-CD").
-    // OTP 29.0.1 emits Name = <<"Ab-Cd">>, Oname = <<"AB-CD">>.
+    // OTP 29.0.5 emits Name = <<"Ab-Cd">>, Oname = <<"AB-CD">>.
     expect(
         type_atom("httph_bin"),
         b"AB-CD: test\r\nX",
@@ -964,7 +964,7 @@ fn httph_unknown_header() {
     );
 
     // Case 3: all-lowercase wire bytes ("x-request-id") -> Name title-cased.
-    // OTP 29.0.1 emits Name = <<"X-Request-Id">>, Oname = <<"x-request-id">>.
+    // OTP 29.0.5 emits Name = <<"X-Request-Id">>, Oname = <<"x-request-id">>.
     expect(
         type_atom("httph_bin"),
         b"x-request-id: abc123\r\nY",
@@ -979,7 +979,7 @@ fn httph_unknown_header() {
     );
 
     // Case 4: single-word uppercase-only ("TE") -> title-cased ("Te").
-    // OTP 29.0.1 emits Name = <<"Te">>, Oname = <<"TE">>.
+    // OTP 29.0.5 emits Name = <<"Te">>, Oname = <<"TE">>.
     expect(
         type_atom("httph_bin"),
         b"TE: deflate\r\nZ",
@@ -998,7 +998,7 @@ fn httph_unknown_header() {
 fn httph_oname_preserves_original_case() {
     // Known header with lowercase wire bytes: name -> canonical atom, but
     // oname -> the original raw bytes. (Needs a trailing byte to complete.)
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"host: x\r\nY",
@@ -1027,7 +1027,7 @@ fn httph_oname_preserves_original_case() {
 fn httph_value_whitespace() {
     // OTP only strips leading SP/TAB after the colon; trailing whitespace in
     // the value is preserved.
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"X-Foo:   spaced   \r\nZ",
@@ -1071,7 +1071,7 @@ fn httph_value_whitespace() {
 fn httph_folded_continuation() {
     // A folded value (CRLF followed by SP/TAB) is one header; the embedded
     // CRLF + leading whitespace stay in the value verbatim.
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"Folded: line1\r\n  line2\r\nX",
@@ -1101,7 +1101,7 @@ fn httph_folded_continuation() {
 #[test]
 fn httph_eoh_and_errors() {
     // Blank line at the head -> http_eoh.
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"\r\nrest",
@@ -1138,7 +1138,7 @@ fn httph_blank_line_at_end_of_buffer_is_eoh() {
     // {more, undefined} here, so Bandit's header read loop blocked forever
     // waiting for http_eoh -> `Bandit.TransportError: timeout`.
     //
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     expect(
         type_atom("httph_bin"),
         b"\r\n",
@@ -1172,7 +1172,7 @@ fn bandit_request_walk_matches_otp() {
     // Mirrors Bandit/Thousand Island's exact decode_packet call sequence:
     // one :http_bin request-line decode, then :httph_bin header decodes
     // until {ok, :http_eoh, _}, each fed the `rest` of the previous call.
-    // Every expected term below is the OTP 29.0.1 oracle for the same input.
+    // Every expected term below is the OTP 29.0.5 oracle for the same input.
     // Header names arrive lower-case on the wire (HTTP/2-style) but resolve to
     // the canonical known-header atom; the oname preserves the wire bytes.
     let size = opt_packet_size(10_000);
@@ -1240,7 +1240,7 @@ fn bandit_request_walk_matches_otp() {
 
 #[test]
 fn bad_type_is_badarg() {
-    // OTP 29.0.1: an unknown integer or atom type raises error:badarg.
+    // OTP 29.0.5: an unknown integer or atom type raises error:badarg.
     expect_badarg(Term::int(3), b"x", Term::nil());
     expect_badarg(type_atom("foo"), b"x", Term::nil());
 }

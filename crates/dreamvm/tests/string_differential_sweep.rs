@@ -1,8 +1,8 @@
-//! Differential-discovery sweep for the `string:` module surface vs OTP 29.0.1.
+//! Differential-discovery sweep for the `string:` module surface vs OTP 29.0.5.
 //!
 //! DREAM runs OTP's `string.beam` directly (no native shadowing). This suite
 //! drives the key `string:` APIs through a scheduled VM and asserts byte/
-//! codepoint-exact equality with pinned OTP 29.0.1. Every expected value was
+//! codepoint-exact equality with pinned OTP 29.0.5. Every expected value was
 //! captured via `mise exec erlang -- erl -eval '...' -noshell -s init stop`.
 //!
 //! # Coverage
@@ -157,7 +157,7 @@ fn assert_str(vm: &Vm, label: &str, f: &str, args: &[Term], expected: Expect) {
     let got_e = to_expect(&got);
     assert_eq!(
         got_e, expected,
-        "[{label}] string:{f} diverged from OTP 29.0.1"
+        "[{label}] string:{f} diverged from OTP 29.0.5"
     );
 }
 
@@ -166,7 +166,7 @@ fn assert_str(vm: &Vm, label: &str, f: &str, args: &[Term], expected: Expect) {
 // ---------------------------------------------------------------------------
 
 /// `string:length(<<"hello">>)` -> `5`.
-/// OTP 29.0.1: grapheme-cluster count, not byte count.
+/// OTP 29.0.5: grapheme-cluster count, not byte count.
 #[test]
 fn length_binary() {
     let vm = build_vm();
@@ -187,7 +187,7 @@ fn length_list() {
 }
 
 /// Combining characters count as ONE grapheme cluster.
-/// OTP 29.0.1: `string:length([101, 769])` -> `1` (e + combining acute = 1 cluster).
+/// OTP 29.0.5: `string:length([101, 769])` -> `1` (e + combining acute = 1 cluster).
 #[test]
 fn length_combining_char_is_one_grapheme() {
     let vm = build_vm();
@@ -201,7 +201,7 @@ fn length_combining_char_is_one_grapheme() {
 }
 
 /// ZWJ emoji sequence counts as ONE grapheme cluster.
-/// OTP 29.0.1: `string:length([128104, 8205, 128105])` -> `1`.
+/// OTP 29.0.5: `string:length([128104, 8205, 128105])` -> `1`.
 #[test]
 fn length_zwj_emoji_is_one_grapheme() {
     let vm = build_vm();
@@ -215,7 +215,7 @@ fn length_zwj_emoji_is_one_grapheme() {
 }
 
 /// Two regional indicator codepoints form ONE flag grapheme cluster.
-/// OTP 29.0.1: `string:length([127466, 127480])` -> `1`.
+/// OTP 29.0.5: `string:length([127466, 127480])` -> `1`.
 #[test]
 fn length_regional_indicators_one_grapheme() {
     let vm = build_vm();
@@ -233,7 +233,7 @@ fn length_regional_indicators_one_grapheme() {
 // ---------------------------------------------------------------------------
 
 /// `string:slice(<<"hello world">>, 6, 5)` -> `<<"world">>`.
-/// OTP 29.0.1: grapheme-cluster indexed.
+/// OTP 29.0.5: grapheme-cluster indexed.
 #[test]
 fn slice_binary_with_length() {
     let vm = build_vm();
@@ -277,7 +277,7 @@ fn slice_list_with_length() {
 // ---------------------------------------------------------------------------
 
 /// `string:prefix(<<"hello world">>, <<"hello">>)` -> `<<" world">>`.
-/// OTP 29.0.1: returns the REMAINDER chardata after stripping the prefix.
+/// OTP 29.0.5: returns the REMAINDER chardata after stripping the prefix.
 #[test]
 fn prefix_match_binary_returns_remainder() {
     let vm = build_vm();
@@ -291,7 +291,7 @@ fn prefix_match_binary_returns_remainder() {
 }
 
 /// `string:prefix(<<"hello world">>, <<"world">>)` -> `nomatch`.
-/// OTP 29.0.1: returns `nomatch` atom when the prefix is absent.
+/// OTP 29.0.5: returns `nomatch` atom when the prefix is absent.
 #[test]
 fn prefix_no_match_returns_nomatch() {
     let vm = build_vm();
@@ -305,7 +305,7 @@ fn prefix_no_match_returns_nomatch() {
 }
 
 /// `string:prefix(<<"hello">>, <<>>)` -> `<<"hello">>`.
-/// OTP 29.0.1: empty prefix strips nothing, returns the full string.
+/// OTP 29.0.5: empty prefix strips nothing, returns the full string.
 #[test]
 fn prefix_empty_prefix_returns_full() {
     let vm = build_vm();
@@ -336,7 +336,7 @@ fn prefix_match_list_returns_remainder() {
 // ---------------------------------------------------------------------------
 
 /// `string:find(<<"hello world">>, <<"world">>)` -> `<<"world">>`.
-/// OTP 29.0.1: returns the SUFFIX starting from the match position.
+/// OTP 29.0.5: returns the SUFFIX starting from the match position.
 #[test]
 fn find_leading_returns_suffix() {
     let vm = build_vm();
@@ -363,7 +363,7 @@ fn find_no_match_returns_nomatch() {
 }
 
 /// `string:find(<<"hello world">>, <<"o">>, trailing)` -> `<<"orld">>`.
-/// OTP 29.0.1: trailing direction finds the LAST occurrence.
+/// OTP 29.0.5: trailing direction finds the LAST occurrence.
 #[test]
 fn find_trailing_returns_last_suffix() {
     let vm = build_vm();
@@ -390,7 +390,7 @@ fn find_list_returns_charlist_suffix() {
 }
 
 /// `string:find(<<"hello world">>, <<"o">>, leading)` -> `<<"o world">>`.
-/// OTP 29.0.1: leading direction finds the first occurrence.
+/// OTP 29.0.5: leading direction finds the first occurrence.
 #[test]
 fn find_leading_explicit_direction() {
     let vm = build_vm();
@@ -408,7 +408,7 @@ fn find_leading_explicit_direction() {
 // ---------------------------------------------------------------------------
 
 /// `string:pad(<<"hello">>, 8)` -> `[<<"hello">>,32,32,32]`.
-/// OTP 29.0.1: returns a DEEP LIST (chardata). Default direction is trailing.
+/// OTP 29.0.5: returns a DEEP LIST (chardata). Default direction is trailing.
 /// Padding elements are bare codepoint integers in the list.
 #[test]
 fn pad_trailing_default_returns_deep_list() {
@@ -430,7 +430,7 @@ fn pad_trailing_default_returns_deep_list() {
 }
 
 /// `string:pad(<<"hello">>, 8, leading)` -> `["   ",<<"hello">>]`.
-/// OTP 29.0.1: leading pad -- spaces first (as a charlist), then the string.
+/// OTP 29.0.5: leading pad -- spaces first (as a charlist), then the string.
 #[test]
 fn pad_leading_returns_spaces_then_string() {
     let vm = build_vm();
@@ -446,7 +446,7 @@ fn pad_leading_returns_spaces_then_string() {
 }
 
 /// `string:pad(<<"hello">>, 8, both)` -> `[" ",<<"hello">>," ",32]`.
-/// OTP 29.0.1: both sides -- spaces split between front and back.
+/// OTP 29.0.5: both sides -- spaces split between front and back.
 /// The odd padding byte ends up in the trailing position.
 #[test]
 fn pad_both_splits_padding() {
@@ -468,7 +468,7 @@ fn pad_both_splits_padding() {
 }
 
 /// `string:pad("hello", 8, trailing, $*)` -> `["hello",42,42,42]`.
-/// OTP 29.0.1: custom pad character -- asterisk (codepoint 42).
+/// OTP 29.0.5: custom pad character -- asterisk (codepoint 42).
 #[test]
 fn pad_custom_char() {
     let vm = build_vm();
@@ -489,7 +489,7 @@ fn pad_custom_char() {
 }
 
 /// `string:pad(<<"hello">>, 5)` -> `[<<"hello">>]`.
-/// OTP 29.0.1: when already at the requested length, returns a single-element chardata list.
+/// OTP 29.0.5: when already at the requested length, returns a single-element chardata list.
 #[test]
 fn pad_exact_length_no_padding() {
     let vm = build_vm();
@@ -503,7 +503,7 @@ fn pad_exact_length_no_padding() {
 // ---------------------------------------------------------------------------
 
 /// `string:take("hello123", "abcdefghijklmnopqrstuvwxyz")` -> `{"hello","123"}`.
-/// OTP 29.0.1: returns a 2-tuple `{Taken, Rest}`.
+/// OTP 29.0.5: returns a 2-tuple `{Taken, Rest}`.
 #[test]
 fn take_forward_letters() {
     let vm = build_vm();
@@ -519,7 +519,7 @@ fn take_forward_letters() {
 }
 
 /// `string:take("123hello", "abcdefghijklmnopqrstuvwxyz", true)` -> `{"123","hello"}`.
-/// OTP 29.0.1: complement=true -- takes while NOT in the set.
+/// OTP 29.0.5: complement=true -- takes while NOT in the set.
 #[test]
 fn take_complement_takes_non_letters() {
     let vm = build_vm();
@@ -535,7 +535,7 @@ fn take_complement_takes_non_letters() {
 }
 
 /// `string:take("hello123", "abcdefghijklmnopqrstuvwxyz", false, trailing)`.
-/// OTP 29.0.1: -> `{"hello123",[]}` -- scan from back, no trailing letters in "hello123".
+/// OTP 29.0.5: -> `{"hello123",[]}` -- scan from back, no trailing letters in "hello123".
 #[test]
 fn take_trailing_no_trailing_letters() {
     let vm = build_vm();
@@ -566,7 +566,7 @@ fn take_trailing_no_trailing_letters() {
 // ---------------------------------------------------------------------------
 
 /// `string:lexemes(<<"hello world">>, " ")` -> `[<<"hello">>,<<"world">>]`.
-/// OTP 29.0.1: binary input, binary output elements.
+/// OTP 29.0.5: binary input, binary output elements.
 #[test]
 fn lexemes_binary() {
     let vm = build_vm();
@@ -581,7 +581,7 @@ fn lexemes_binary() {
 }
 
 /// `string:lexemes("hello, world; foo", ", ;")` -> `["hello","world","foo"]`.
-/// OTP 29.0.1: multiple separator chars in the set.
+/// OTP 29.0.5: multiple separator chars in the set.
 #[test]
 fn lexemes_multiple_separators() {
     let vm = build_vm();
@@ -605,7 +605,7 @@ fn lexemes_multiple_separators() {
 // ---------------------------------------------------------------------------
 
 /// `string:nth_lexeme("hello world foo", 1, " ")` -> `"hello"`.
-/// OTP 29.0.1: 1-indexed lexeme extraction.
+/// OTP 29.0.5: 1-indexed lexeme extraction.
 #[test]
 fn nth_lexeme_first() {
     let vm = build_vm();
@@ -649,7 +649,7 @@ fn nth_lexeme_third() {
 // ---------------------------------------------------------------------------
 
 /// `string:trim(<<"  hello  ">>)` -> `<<"hello">>`.
-/// OTP 29.0.1: default trims both sides, whitespace only.
+/// OTP 29.0.5: default trims both sides, whitespace only.
 #[test]
 fn trim_both_default() {
     let vm = build_vm();
@@ -689,7 +689,7 @@ fn trim_trailing() {
 }
 
 /// `string:trim(<<"...hello...">>, both, ".")` -> `<<"hello">>`.
-/// OTP 29.0.1: custom separator characters.
+/// OTP 29.0.5: custom separator characters.
 #[test]
 fn trim_custom_chars() {
     let vm = build_vm();
@@ -703,7 +703,7 @@ fn trim_custom_chars() {
 }
 
 /// `string:trim(<<"\t hello \n">>, both)` -> `<<"hello">>`.
-/// OTP 29.0.1: default separator includes tab and newline.
+/// OTP 29.0.5: default separator includes tab and newline.
 #[test]
 fn trim_whitespace_tab_newline() {
     let vm = build_vm();
@@ -721,7 +721,7 @@ fn trim_whitespace_tab_newline() {
 // ---------------------------------------------------------------------------
 
 /// `string:split(<<"hello world foo">>, <<" ">>)` -> `[<<"hello">>,<<"world foo">>]`.
-/// OTP 29.0.1: default direction is leading (first occurrence only).
+/// OTP 29.0.5: default direction is leading (first occurrence only).
 #[test]
 fn split_leading_default() {
     let vm = build_vm();
@@ -736,7 +736,7 @@ fn split_leading_default() {
 }
 
 /// `string:split(<<"hello world foo">>, <<" ">>, all)`.
-/// OTP 29.0.1: -> `[<<"hello">>,<<"world">>,<<"foo">>]`.
+/// OTP 29.0.5: -> `[<<"hello">>,<<"world">>,<<"foo">>]`.
 #[test]
 fn split_all() {
     let vm = build_vm();
@@ -755,7 +755,7 @@ fn split_all() {
 }
 
 /// `string:split(<<"hello world foo">>, <<" ">>, trailing)`.
-/// OTP 29.0.1: -> `[<<"hello world">>,<<"foo">>]`.
+/// OTP 29.0.5: -> `[<<"hello world">>,<<"foo">>]`.
 #[test]
 fn split_trailing() {
     let vm = build_vm();
@@ -774,7 +774,7 @@ fn split_trailing() {
 // ---------------------------------------------------------------------------
 
 /// `string:replace(<<"hello world">>, <<"world">>, <<"there">>)`.
-/// OTP 29.0.1: -> `[<<"hello ">>,<<"there">>,<<>>]`. Chardata list output.
+/// OTP 29.0.5: -> `[<<"hello ">>,<<"there">>,<<>>]`. Chardata list output.
 #[test]
 fn replace_first_occurrence() {
     let vm = build_vm();
@@ -794,7 +794,7 @@ fn replace_first_occurrence() {
 }
 
 /// `string:replace(<<"aa">>, <<"a">>, <<"b">>, all)`.
-/// OTP 29.0.1: -> `[<<>>,<<"b">>,<<>>,<<"b">>,<<>>]`.
+/// OTP 29.0.5: -> `[<<>>,<<"b">>,<<>>,<<"b">>,<<>>]`.
 #[test]
 fn replace_all_occurrences() {
     let vm = build_vm();
@@ -815,7 +815,7 @@ fn replace_all_occurrences() {
 }
 
 /// `string:replace(<<"aa">>, <<"a">>, <<"b">>, leading)`.
-/// OTP 29.0.1: -> `[<<>>,<<"b">>,<<"a">>]`.
+/// OTP 29.0.5: -> `[<<>>,<<"b">>,<<"a">>]`.
 #[test]
 fn replace_leading() {
     let vm = build_vm();
@@ -830,7 +830,7 @@ fn replace_leading() {
 }
 
 /// `string:replace(<<"aa">>, <<"a">>, <<"b">>, trailing)`.
-/// OTP 29.0.1: -> `[<<"a">>,<<"b">>,<<>>]`.
+/// OTP 29.0.5: -> `[<<"a">>,<<"b">>,<<>>]`.
 #[test]
 fn replace_trailing() {
     let vm = build_vm();
@@ -849,7 +849,7 @@ fn replace_trailing() {
 // ---------------------------------------------------------------------------
 
 /// `string:uppercase("hello")` -> `"HELLO"`.
-/// OTP 29.0.1: list input -> list output.
+/// OTP 29.0.5: list input -> list output.
 #[test]
 fn uppercase_list() {
     let vm = build_vm();
@@ -863,7 +863,7 @@ fn uppercase_list() {
 }
 
 /// `string:uppercase(<<"hello">>)` -> `<<"HELLO">>`.
-/// OTP 29.0.1: binary input -> binary output.
+/// OTP 29.0.5: binary input -> binary output.
 #[test]
 fn uppercase_binary() {
     let vm = build_vm();
@@ -907,7 +907,7 @@ fn lowercase_binary() {
 // ---------------------------------------------------------------------------
 
 /// `string:titlecase("hello world")` -> `"Hello world"`.
-/// OTP 29.0.1: only the first grapheme is title-cased.
+/// OTP 29.0.5: only the first grapheme is title-cased.
 #[test]
 fn titlecase_list() {
     let vm = build_vm();
@@ -938,7 +938,7 @@ fn titlecase_binary() {
 // ---------------------------------------------------------------------------
 
 /// `string:casefold("HELLO WORLD")` -> `"hello world"`.
-/// OTP 29.0.1: Unicode casefold.
+/// OTP 29.0.5: Unicode casefold.
 #[test]
 fn casefold_uppercase_ascii() {
     let vm = build_vm();
@@ -965,7 +965,7 @@ fn casefold_mixed_case() {
 }
 
 /// German sharp-s (U+00DF = 223) casefolds to "ss".
-/// OTP 29.0.1: `string:casefold([223])` -> `"ss"`.
+/// OTP 29.0.5: `string:casefold([223])` -> `"ss"`.
 #[test]
 fn casefold_sharp_s_to_ss() {
     let vm = build_vm();
@@ -984,7 +984,7 @@ fn casefold_sharp_s_to_ss() {
 // ---------------------------------------------------------------------------
 
 /// `string:reverse("hello")` -> `"olleh"`.
-/// OTP 29.0.1: list input -> list output reversed.
+/// OTP 29.0.5: list input -> list output reversed.
 #[test]
 fn reverse_list() {
     let vm = build_vm();
@@ -998,7 +998,7 @@ fn reverse_list() {
 }
 
 /// `string:reverse(<<"hello">>)` -> `"olleh"` (charlist, NOT a binary).
-/// OTP 29.0.1: binary input produces a charlist output.
+/// OTP 29.0.5: binary input produces a charlist output.
 #[test]
 fn reverse_binary_produces_charlist() {
     let vm = build_vm();
@@ -1044,7 +1044,7 @@ fn equal_case_sensitive_default() {
 }
 
 /// `string:equal("HELLO", "hello", true)` -> `true`.
-/// OTP 29.0.1: case-insensitive comparison via casefold.
+/// OTP 29.0.5: case-insensitive comparison via casefold.
 #[test]
 fn equal_case_insensitive() {
     let vm = build_vm();
@@ -1062,10 +1062,10 @@ fn equal_case_insensitive() {
 // ---------------------------------------------------------------------------
 
 /// `string:next_grapheme("hello")` -> the whole string as an improper list head.
-/// OTP 29.0.1: `string:next_grapheme("hello")` -> `"hello"` (the whole string,
+/// OTP 29.0.5: `string:next_grapheme("hello")` -> `"hello"` (the whole string,
 /// since "h" is a single grapheme and the rest is the tail).
 ///
-/// Actually OTP 29.0.1 returns the WHOLE string unchanged for ASCII input because
+/// Actually OTP 29.0.5 returns the WHOLE string unchanged for ASCII input because
 /// `next_grapheme` returns `[Grapheme | Rest]` as an improper list in the sense
 /// that it is NOT splitting -- it produces the full string with the first grapheme
 /// extractable.
@@ -1083,7 +1083,7 @@ fn equal_case_insensitive() {
 fn next_grapheme_combining_char() {
     let vm = build_vm();
     // e + combining acute + h: first grapheme is [101,769], rest is [104].
-    // OTP 29.0.1: `string:next_grapheme([101, 769, 104, 101])` -> `[[101,769],104,101]`.
+    // OTP 29.0.5: `string:next_grapheme([101, 769, 104, 101])` -> `[[101,769],104,101]`.
     let got = vm
         .run_scheduled("string", "next_grapheme", &[cps(&[101, 769, 104, 101])])
         .unwrap_or_else(|e| panic!("[next_grapheme_combining] raised: {e:?}"));
@@ -1098,7 +1098,7 @@ fn next_grapheme_combining_char() {
     ]);
     assert_eq!(
         got_e, expected,
-        "[next_grapheme_combining] string:next_grapheme diverged from OTP 29.0.1"
+        "[next_grapheme_combining] string:next_grapheme diverged from OTP 29.0.5"
     );
 }
 
@@ -1108,7 +1108,7 @@ fn next_grapheme_combining_char() {
 // ---------------------------------------------------------------------------
 
 /// `string:to_graphemes(<<"hello">>)` -> `"hello"` (charlist of graphemes).
-/// OTP 29.0.1: binary input -> list of grapheme clusters; ASCII = list of ints.
+/// OTP 29.0.5: binary input -> list of grapheme clusters; ASCII = list of ints.
 #[test]
 fn to_graphemes_binary_ascii() {
     let vm = build_vm();
@@ -1127,7 +1127,7 @@ fn to_graphemes_binary_ascii() {
 // ---------------------------------------------------------------------------
 
 /// `string:to_integer("42 rest")` -> `{42,"rest"}`.
-/// OTP 29.0.1: returns `{Int, Rest}` or `{error, Reason}`.
+/// OTP 29.0.5: returns `{Int, Rest}` or `{error, Reason}`.
 #[test]
 fn to_integer_basic() {
     let vm = build_vm();
@@ -1138,18 +1138,18 @@ fn to_integer_basic() {
     let expected = expect_tuple2(expect_int(42), expect_str(" rest"));
     assert_eq!(
         got_e, expected,
-        "[to_integer] string:to_integer diverged from OTP 29.0.1"
+        "[to_integer] string:to_integer diverged from OTP 29.0.5"
     );
 }
 
 /// `string:to_float("1.25 rest")` -> `{1.25,"rest"}`.
-/// OTP 29.0.1: returns `{Float, Rest}`.
+/// OTP 29.0.5: returns `{Float, Rest}`.
 /// Note: we compare the tuple shape (the float value comparison is done
 /// separately as `Expect` doesn't model floats -- check via Rust f64 parse).
 #[test]
 fn to_float_basic() {
     let vm = build_vm();
-    // OTP 29.0.1: `string:to_float("1.25 rest")` -> `{1.25," rest"}`.
+    // OTP 29.0.5: `string:to_float("1.25 rest")` -> `{1.25," rest"}`.
     let got = vm
         .run_scheduled("string", "to_float", &[str_term("1.25 rest")])
         .unwrap_or_else(|e| panic!("[to_float] raised: {e:?}"));
@@ -1179,7 +1179,7 @@ fn to_float_basic() {
 // ---------------------------------------------------------------------------
 
 /// `string:is_empty(<<>>)` -> `true`.
-/// OTP 29.0.1: empty binary is empty.
+/// OTP 29.0.5: empty binary is empty.
 #[test]
 fn is_empty_binary_true() {
     let vm = build_vm();
@@ -1193,7 +1193,7 @@ fn is_empty_binary_true() {
 }
 
 /// `string:is_empty([])` -> `true`.
-/// OTP 29.0.1: empty list is empty.
+/// OTP 29.0.5: empty list is empty.
 #[test]
 fn is_empty_list_true() {
     let vm = build_vm();
@@ -1224,7 +1224,7 @@ fn is_empty_nonempty_false() {
 // ---------------------------------------------------------------------------
 
 /// `string:length([<<"hel">>, "lo"])` -> `5`.
-/// OTP 29.0.1: mixed chardata (binary + charlist) treated as one string.
+/// OTP 29.0.5: mixed chardata (binary + charlist) treated as one string.
 #[test]
 fn length_mixed_chardata() {
     let vm = build_vm();
@@ -1236,7 +1236,7 @@ fn length_mixed_chardata() {
 }
 
 /// `string:uppercase([<<"hel">>, "lo"])` -> `"HELLO"` (charlist).
-/// OTP 29.0.1: mixed input produces charlist output.
+/// OTP 29.0.5: mixed input produces charlist output.
 #[test]
 fn uppercase_mixed_chardata() {
     let vm = build_vm();
@@ -1252,7 +1252,7 @@ fn uppercase_mixed_chardata() {
 }
 
 /// `string:trim([" ", <<"hello">>, " "])` -> `<<"hello">>`.
-/// OTP 29.0.1: mixed chardata (string " " + binary <<"hello">> + string " ").
+/// OTP 29.0.5: mixed chardata (string " " + binary <<"hello">> + string " ").
 #[test]
 fn trim_mixed_chardata() {
     let vm = build_vm();
@@ -1270,7 +1270,7 @@ fn trim_mixed_chardata() {
 // ---------------------------------------------------------------------------
 
 /// `string:slice([101, 769, 104], 0, 1)` -> `[101,769]`.
-/// OTP 29.0.1: slice of 1 grapheme from pos 0 gets the FULL cluster [e + combining acute].
+/// OTP 29.0.5: slice of 1 grapheme from pos 0 gets the FULL cluster [e + combining acute].
 #[test]
 fn slice_unicode_grapheme_cluster() {
     let vm = build_vm();
@@ -1283,12 +1283,12 @@ fn slice_unicode_grapheme_cluster() {
     let expected = expect_list(vec![expect_int(101), expect_int(769)]);
     assert_eq!(
         got_e, expected,
-        "[slice_gc] string:slice grapheme-cluster slice diverged from OTP 29.0.1"
+        "[slice_gc] string:slice grapheme-cluster slice diverged from OTP 29.0.5"
     );
 }
 
 /// `string:slice([101, 769, 104], 1, 1)` -> `"h"` (i.e. `[104]`).
-/// OTP 29.0.1: slice at pos 1 (SECOND grapheme cluster) gets `h`.
+/// OTP 29.0.5: slice at pos 1 (SECOND grapheme cluster) gets `h`.
 #[test]
 fn slice_unicode_second_grapheme() {
     let vm = build_vm();

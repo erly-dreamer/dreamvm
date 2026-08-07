@@ -95,7 +95,7 @@
 //! `crypto:compute_key(dh, OthersPublic, MyPrivate, [P, G])` ->
 //! `OthersPublic^MyPrivate mod P` as a big-endian binary. This *is* deterministic
 //! in OTP and honours `MyPrivate` (it matches `crypto:mod_pow/3` exactly,
-//! verified live), so DREAM pins it byte-for-byte against OTP 29.0.1. This is the
+//! verified live), so DREAM pins it byte-for-byte against OTP 29.0.5. This is the
 //! primitive the SSH (`ssh_transport`) and TLS-1.2 finite-field key exchanges
 //! drive.
 //!
@@ -429,7 +429,7 @@ fn ecdh_k256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
 ///
 /// x25519-dalek's `StaticSecret::to_bytes()` and `PublicKey::to_bytes()` emit
 /// exactly that raw 32-byte encoding, matching OTP byte-for-byte. Verified live
-/// against OTP 29.0.1 with the RFC 7748 6.1 test vector (Alice's private key
+/// against OTP 29.0.5 with the RFC 7748 6.1 test vector (Alice's private key
 /// `77076d0a...` -> public `8520f009...`).
 ///
 /// OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path),
@@ -466,7 +466,7 @@ fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
 
 /// Compute the X25519 ECDH shared secret: `compute_key(ecdh, OthersPub, MyPriv,
 /// x25519)`. Returns the raw 32-byte shared secret (RFC 7748). Verified against
-/// OTP 29.0.1 with the RFC 7748 6.1 vector (shared secret `4a5d9d5b...`).
+/// OTP 29.0.5 with the RFC 7748 6.1 vector (shared secret `4a5d9d5b...`).
 ///
 /// OTP source: `lib/crypto/c_src/ec.c` (X25519 ECDH path).
 fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
@@ -504,7 +504,7 @@ fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> 
 /// UNCLAMPED -- matching OTP/OpenSSL's `raw_private_key`, which stores the scalar
 /// unclamped and clamps only at use so `priv_roundtrip == true`. The public key
 /// is `X448(priv, basepoint)`; the `x448` crate applies RFC 7748 scalar clamping
-/// internally. Verified byte-for-byte against OTP 29.0.1 (`tests/x448_oracle.rs`).
+/// internally. Verified byte-for-byte against OTP 29.0.5 (`tests/x448_oracle.rs`).
 ///
 /// OTP source: `lib/crypto/c_src/ec.c` (X448 `EVP_PKEY_X448` path).
 fn x448_generate(priv_term: &Term) -> Result<Term, Exception> {
@@ -536,7 +536,7 @@ fn x448_generate(priv_term: &Term) -> Result<Term, Exception> {
 /// Compute the X448 ECDH shared secret (`crypto:compute_key(ecdh | eddh,
 /// OthersPub, MyPriv, x448)`) as the raw 56-byte RFC 7748 output. Safe-Rust
 /// default via the `x448` crate: the scalar is clamped internally and a
-/// low-order peer point is rejected (`badarg`). Verified against OTP 29.0.1
+/// low-order peer point is rejected (`badarg`). Verified against OTP 29.0.5
 /// (`tests/x448_oracle.rs`).
 ///
 /// OTP source: `lib/crypto/c_src/ec.c` (X448 ECDH path).

@@ -18,7 +18,7 @@
 //! corrupting the `:dbg` / `:recon` / `observer_cli` call-tracing surface. With
 //! the whitelist fix only the patterned function fires.
 //!
-//! ## The differential (captured from OTP 29.0.1)
+//! ## The differential (captured from OTP 29.0.5)
 //!
 //! `tpl_whitelist:run/0` enables `call` tracing on a worker but installs NO
 //! trace pattern, then runs a workload making two local `step/1` calls. This is
@@ -118,7 +118,7 @@ fn term_list_to_vec(t: &Term) -> Vec<Term> {
 
 /// `dbg:p(W, call)` with NO `dbg:tpl` pattern installed must deliver ZERO
 /// `call` trace messages: the `call` flag alone is not sufficient, a breakpoint
-/// must be installed first (OTP 29.0.1 whitelist semantics). This is the
+/// must be installed first (OTP 29.0.5 whitelist semantics). This is the
 /// regression that broke the full `dbg:tpl` flow -- DREAM used to trace every
 /// call in this no-pattern window, flooding the `:dbg` server's tracer with
 /// dbg's own internals.
@@ -128,6 +128,6 @@ fn tpl_call_flag_without_pattern_traces_nothing() {
     assert!(
         msgs.is_empty(),
         "the `call` flag with no trace pattern installed must trace nothing \
-         (OTP 29.0.1 whitelist semantics); got {msgs:?}"
+         (OTP 29.0.5 whitelist semantics); got {msgs:?}"
     );
 }

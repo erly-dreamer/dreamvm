@@ -2,7 +2,7 @@
 //! exposed through `OwnedTerm`.
 //!
 //! A mixed-type term set sorted with this `Ord` must agree with the
-//! `mise.toml`-pinned reference, **OTP 29.0.1**, captured via `escript`:
+//! `mise.toml`-pinned reference, **OTP 29.0.5**, captured via `escript`:
 //!
 //! ```erlang
 //! Sorted = lists:sort(Terms),                     %% arithmetic =<
@@ -19,7 +19,7 @@
 //! place they diverge (the int-before-float tie-break) is pinned directly in
 //! `off_heap.rs`'s unit tests, which `lists:sort` cannot express.
 //!
-//! These are not aspirational values: they are what OTP-29.0.1 actually returned
+//! These are not aspirational values: they are what OTP-29.0.5 actually returned
 //! (`SORTED [-3,1,1.5,2,100000000000000000000,bar,foo,{1},{1,1},{1,2},#{a=>1},
 //! #{b=>1},#{a=>1,b=>2},[],[1],[1,2],[1,2,3],<<>>,<<1>>,<<1,2>>]`). If this test
 //! fails, `OffHeapTerm: Ord` has diverged from C BEAM -- fix the impl, never the
@@ -50,7 +50,7 @@ fn map(pairs: Vec<(Term, Term)>) -> Term {
     Term::map_from_pairs(pairs)
 }
 
-/// The OTP-29.0.1 golden order, rebuilt term-by-term in the exact sequence the
+/// The OTP-29.0.5 golden order, rebuilt term-by-term in the exact sequence the
 /// reference emitted. Kept as a fn so both the ladder test and any future
 /// consumer share one source of truth.
 fn otp_sorted_golden() -> Vec<Term> {
@@ -119,13 +119,13 @@ fn offheap_ord_matches_otp_lists_sort_and_ordered_set() {
     let got: Vec<Term> = scrambled.iter().map(|o| o.as_term().clone()).collect();
     assert_eq!(
         got, golden,
-        "OffHeapTerm::cmp must reproduce OTP 29.0.1 lists:sort/1 order exactly"
+        "OffHeapTerm::cmp must reproduce OTP 29.0.5 lists:sort/1 order exactly"
     );
 }
 
 /// Map ordering is by SIZE first: an empty map, a size-1 map, a size-2 map, and
 /// a 34-key map (large enough to be a HAMT internally) sort strictly by size.
-/// OTP 29.0.1: `lists:sort([#{a=>1,b=>2}, #{a=>1}, Big34, #{}])`
+/// OTP 29.0.5: `lists:sort([#{a=>1,b=>2}, #{a=>1}, Big34, #{}])`
 ///   => `[#{}, #{a=>1}, #{a=>1,b=>2}, Big34]`.
 /// The small (flatmap) vs large (hashmap) internal repr split does NOT change
 /// the size-first rule.

@@ -41,7 +41,7 @@
 //! exercises the same delivery path via the legacy `{tracer, Pid}` flag (the
 //! `recon_trace` model), which the same change keeps green.
 //!
-//! ## Expected sequence (probed against OTP 29.0.1)
+//! ## Expected sequence (probed against OTP 29.0.5)
 //!
 //! `dbg_trace_smoke:run/0` returns the tracer's collected messages in order.
 //! The match spec is `[{'_', [], [{return_trace}, {message, traced}]}]`:
@@ -229,14 +229,14 @@ fn assert_return_from(t: &Term, expected_tag: &str) {
 /// The full `:dbg` / `recon`-style flow, driven end-to-end through the public
 /// `erlang:trace_pattern/3` + `erlang:trace/3` BIFs from BEAM bytecode, must
 /// deliver to the dedicated tracer process the exact 6-message sequence OTP
-/// 29.0.1 delivers for the same fixture.
+/// 29.0.5 delivers for the same fixture.
 #[test]
 fn dbg_trace_smoke_matches_otp_29() {
     let msgs = run_smoke();
     assert_eq!(
         msgs.len(),
         6,
-        "expected 3 call + 3 return_from interleaved (OTP 29.0.1); got {msgs:?}"
+        "expected 3 call + 3 return_from interleaved (OTP 29.0.5); got {msgs:?}"
     );
     assert_call(&msgs[0], 5);
     assert_return_from(&msgs[1], "positive");

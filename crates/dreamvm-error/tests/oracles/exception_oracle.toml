@@ -2,7 +2,7 @@
 #
 # GENERATED FILE -- do not hand-edit. Produced by
 #   cargo xtask gen-exception-oracle
-# which drives OTP 29.0.1: each entry's reason is captured from
+# which drives OTP 29.0.5: each entry's reason is captured from
 #   try <expr> catch Class:R -> io:format("~p~n", [R]) end
 # so the committed value is OTP's actual output, not a transcription.
 #
@@ -14,7 +14,7 @@
 # the term printed for R in the try/catch above.
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-06-06T00:00:00Z"
 xtask_command = "cargo xtask gen-exception-oracle"
 

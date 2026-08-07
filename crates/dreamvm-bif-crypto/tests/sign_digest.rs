@@ -188,7 +188,7 @@ fn ecdsa_digest_form_sign_verifies_against_plaintext() {
 // ECDSA: a private scalar shorter than the curve field width signs cleanly.
 //
 // OTP accepts a `key_integer()` private scalar of any width and left-pads it to
-// the curve field size (verified live against OTP 29.0.1: both `[16#1234,
+// the curve field size (verified live against OTP 29.0.5: both `[16#1234,
 // secp256r1]` and a 31-byte binary scalar sign without error). DREAM stripped
 // leading zeroes via `key_integer_to_biguint(..).to_bytes_be()`, then handed the
 // short slice to `p256::ecdsa::SigningKey::from_bytes(slice.into())`. The `.into()`

@@ -498,7 +498,7 @@ mod tests {
             target: TargetSpec::baseline_x86_64_linux(),
             codegen: CodegenPolicy::initial_static_object(),
             runtime: RuntimeIdentity {
-                otp_release: "29.0.1".to_owned(),
+                otp_release: "29.0.5".to_owned(),
                 runtime_profile: "full".to_owned(),
                 runtime_archives: BTreeMap::new(),
                 features: BTreeSet::from(["unsafe-jit".to_owned()]),

@@ -2446,17 +2446,16 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                         level,
                         optname,
                         val,
+                    } if crate::raw_sockopt::raw_setsockopt(
+                        &*inner.sock_handle,
+                        level,
+                        optname,
+                        &val,
+                    )
+                    .is_err() =>
+                    {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                     }
-                        if crate::raw_sockopt::raw_setsockopt(
-                            &*inner.sock_handle,
-                            level,
-                            optname,
-                            &val,
-                        )
-                        .is_err()
-                        => {
-                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                        }
                     _ => {}
                 }
                 // `{mode, binary | list}` (and the bare `binary` / `list`
@@ -2872,7 +2871,7 @@ pub fn bif_gethostbyname_1(hostname: Term) -> Result<NativeOutcome, Exception> {
 /// bad family (`any`, `local`, a non-atom, ...) answers `{error,einval}`
 /// rather than raising; resolution reaches `gethostbyname_string/2` with a
 /// `Type` that matches no clause and falls through to `{error,einval}`.
-/// Probed against OTP 29.0.1: `inet:gethostbyname("127.0.0.1", any) =>
+/// Probed against OTP 29.0.5: `inet:gethostbyname("127.0.0.1", any) =>
 /// {error,einval}` and likewise for `frobnicate`, `123`, `{a,b}`. Mirror the
 /// `_tm` variant exactly.
 ///
@@ -2909,7 +2908,7 @@ pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<NativeOutcome
 /// Unlike the exported `gethostbyname/2`, the `_tm` path answers a bad family
 /// (`any`, `local`, ...) with `{error,einval}` rather than raising; the
 /// resolution reaches `gethostbyname_string/2` with a `Type` that matches no
-/// clause and falls through to `{error,einval}` (probed against OTP 29.0.1:
+/// clause and falls through to `{error,einval}` (probed against OTP 29.0.5:
 /// `inet:gethostbyname_tm("127.0.0.1", any, infinity) => {error,einval}`). The
 /// `Timer` is dropped (literal/loopback are synchronous, the name path traps).
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname_tm", arity = 3, cost = 30)]
@@ -2943,7 +2942,7 @@ pub fn bif_gethostbyname_tm_3(
 /// tail-calls the internal `gethostbyname_tm/3`, so it behaves identically to
 /// that function, including a bad family (`any`, a non-`inet`/`inet6` atom, a
 /// non-atom) answering `{error,einval}` rather than raising (probed against OTP
-/// 29.0.1: `inet:gethostbyname("127.0.0.1", any, infinity) => {error,einval}`).
+/// 29.0.5: `inet:gethostbyname("127.0.0.1", any, infinity) => {error,einval}`).
 ///
 /// This is the entry point `net_adm:names/0`, `erl_epmd:getepmdbyname/2`, and
 /// any caller that resolves a host with an explicit timeout reach via a
@@ -3798,7 +3797,7 @@ mod tests {
     /// `gethostbyname/2` is a shim over `gethostbyname_tm/3`, so the bad
     /// family falls through `gethostbyname_string/2` to `{error,einval}`.
     ///
-    /// Probed against OTP 29.0.1:
+    /// Probed against OTP 29.0.5:
     /// ```text
     /// inet:gethostbyname("127.0.0.1", any)        => {error,einval}
     /// inet:gethostbyname("127.0.0.1", frobnicate) => {error,einval}
@@ -3851,7 +3850,7 @@ mod tests {
     }
 
     /// `inet:gethostbyname/2` with a valid family still resolves an IP
-    /// literal to a hostent. OTP 29.0.1:
+    /// literal to a hostent. OTP 29.0.5:
     /// `inet:gethostbyname("127.0.0.1", inet) => {ok,{hostent,...,inet,...}}`.
     #[test]
     fn gethostbyname_2_valid_family_resolves_literal() {
@@ -4319,7 +4318,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Closed-socket strictness: setopts/getopts on a closed UDP socket
     //
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
     //   inet:setopts(U,[{active,true}]) -> {error,einval}
     //   inet:getopts(U,[active])       -> {error,einval}
@@ -4343,7 +4342,7 @@ mod tests {
 
     /// `inet:setopts/2` on a closed UDP socket returns `{error, einval}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
     ///   inet:setopts(U,[{active,true}]) -> {error,einval}
     #[test]
@@ -4366,7 +4365,7 @@ mod tests {
 
     /// `inet:getopts/2` on a closed UDP socket returns `{error, einval}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
     ///   inet:getopts(U,[active]) -> {error,einval}
     #[test]
@@ -4418,7 +4417,7 @@ mod tests {
     /// A closed UDP socket reports its inspection BIFs as `{error, einval}` and
     /// its data-path BIFs as `{error, closed}` -- never a raised `badarg`. OTP
     /// keeps the closed term valid (`is_port/1`-true) and the wrappers surface an
-    /// error value. OTP 29.0.1 differential.
+    /// error value. OTP 29.0.5 differential.
     ///
     /// OTP probe:
     ///   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
@@ -4463,7 +4462,7 @@ mod tests {
 
     /// A *live* (unconnected) UDP socket has no peer: `inet:peername` is
     /// `{error, enotconn}`, not a raised `badarg`. `gen_udp:open` never connects
-    /// the socket, so this is the always-applicable case. OTP 29.0.1 differential.
+    /// the socket, so this is the always-applicable case. OTP 29.0.5 differential.
     #[test]
     fn live_udp_socket_peername_returns_enotconn() {
         let rt = rt();
@@ -4486,7 +4485,7 @@ mod tests {
     /// Before the intercept it crashed `inet_gethost_native` for a literal IP;
     /// now it resolves like `gethostbyname/1`. A bad family is `{error,einval}`,
     /// NOT a raised `badarg` (the `_tm` path differs from `gethostbyname/2`
-    /// here). OTP 29.0.1: `inet:gethostbyname_tm("127.0.0.1", inet, infinity)`
+    /// here). OTP 29.0.5: `inet:gethostbyname_tm("127.0.0.1", inet, infinity)`
     /// => `{ok,{hostent,"127.0.0.1",[],inet,4,[{127,0,0,1}]}}`;
     /// `inet:gethostbyname_tm("127.0.0.1", any, infinity)` => `{error,einval}`.
     #[test]
@@ -4553,7 +4552,7 @@ mod tests {
     /// `names/0` path crashed `{could_not_start_server,inet_gethost_native}`.
     /// It behaves identically to `gethostbyname_tm/3`: a literal IP resolves,
     /// a bad family is `{error,einval}` (a VALUE, not a raised `badarg`). OTP
-    /// 29.0.1: `inet:gethostbyname("127.0.0.1", inet, infinity)` =>
+    /// 29.0.5: `inet:gethostbyname("127.0.0.1", inet, infinity)` =>
     /// `{ok,{hostent,"127.0.0.1",[],inet,4,[{127,0,0,1}]}}`;
     /// `inet:gethostbyname("127.0.0.1", any, infinity)` => `{error,einval}`.
     #[test]
@@ -4639,7 +4638,7 @@ mod tests {
     }
 
     /// Open a passive UDP socket in `{mode, list}` and recv -- the `Data`
-    /// element must be a charlist, not a binary. OTP 29.0.1 differential:
+    /// element must be a charlist, not a binary. OTP 29.0.5 differential:
     /// `gen_udp:recv(S, 0)` on a `[list, {active,false}]` socket returns
     /// `{ok, {{127,0,0,1}, P, "hello"}}`.
     #[test]
@@ -4694,7 +4693,7 @@ mod tests {
     }
 
     /// `inet:setopts({mode, binary|list})` switches the live mode and
-    /// `getopts([mode])` reports it. OTP 29.0.1: a `[list]` socket reports
+    /// `getopts([mode])` reports it. OTP 29.0.5: a `[list]` socket reports
     /// `{mode, list}`; after `setopts([{mode, binary}])` it reports
     /// `{mode, binary}`.
     #[test]
@@ -4740,7 +4739,7 @@ mod tests {
     }
 
     /// `gen_udp:connect/3` fixes a default peer, then `gen_udp:send/2` targets
-    /// it. OTP 29.0.1: connect ok, send/2 ok, the connected peer receives.
+    /// it. OTP 29.0.5: connect ok, send/2 ok, the connected peer receives.
     #[test]
     fn udp_connect_then_send2_round_trip() {
         let rt = rt();
@@ -5160,7 +5159,7 @@ mod tests {
 
     /// `inet:ip/1`: a valid IPv4 4-tuple short-circuits; a literal-IP string or
     /// loopback name resolves to the first address; a bad shape / out-of-range
-    /// tuple / non-resolvable arg is `{error,einval}`. OTP 29.0.1:
+    /// tuple / non-resolvable arg is `{error,einval}`. OTP 29.0.5:
     /// `inet:ip({1,2,3,4}) => {ok,{1,2,3,4}}`, `inet:ip("127.0.0.1") =>
     /// {ok,{127,0,0,1}}`, `inet:ip({256,1,1,1}) => {error,einval}`,
     /// `inet:ip(12345) => {error,einval}`. Before the intercept, every
@@ -5251,7 +5250,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Item 3: UDP open-time recbuf / sndbuf applied to fd
     //
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   {ok,U}=gen_udp:open(0,[{recbuf,131072},{sndbuf,65536}]),
     //   inet:getopts(U,[recbuf,sndbuf]) ->
     //     {ok,[{recbuf,262144},{sndbuf,131072}]}
@@ -5264,7 +5263,7 @@ mod tests {
 
     /// Opening a UDP socket with `{recbuf, N}` applies `SO_RCVBUF` to the fd.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,U}=gen_udp:open(0,[{recbuf,131072}]),
     ///   inet:getopts(U,[recbuf]) -> {ok,[{recbuf,262144}]}
     ///   (Linux doubles; the value must differ from the unset default.)
@@ -5313,7 +5312,7 @@ mod tests {
 
     /// Opening a UDP socket with `{sndbuf, N}` applies `SO_SNDBUF` to the fd.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,U}=gen_udp:open(0,[{sndbuf,65536}]),
     ///   inet:getopts(U,[sndbuf]) -> {ok,[{sndbuf,131072}]}
     #[test]

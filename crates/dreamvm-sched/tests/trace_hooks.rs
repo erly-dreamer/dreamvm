@@ -783,7 +783,7 @@ fn gc_trace_event_emitted() {
             tag == "gc_minor_start" || tag == "gc_minor_end",
             "tag must be gc_minor_start or gc_minor_end, got {tag}"
         );
-        // Info is a 12-key proplist matching OTP 29.0.1 (wordsize, heap_size,
+        // Info is a 12-key proplist matching OTP 29.0.5 (wordsize, heap_size,
         // old_heap_block_size, etc. -- see emit_gc_event for the full key list).
         assert!(
             matches!(elems[3].view(), ReprView::Cons(_, _) | ReprView::Nil),
@@ -1047,7 +1047,7 @@ fn return_to_trace_event_emitted() {
 /// `call` events followed by exactly ONE `return_to` reporting the shared
 /// caller `{trace_events, run_chain, 1}`.
 ///
-/// OTP 29.0.1 oracle (probed live, `trace_pattern([local])` on the three chain
+/// OTP 29.0.5 oracle (probed live, `trace_pattern([local])` on the three chain
 /// functions + `trace(Runner, true, [call, return_to])`):
 /// ```text
 /// {trace, P, call, {trace_events, chain_f, [10]}}

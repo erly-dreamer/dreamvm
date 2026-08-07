@@ -31,7 +31,7 @@
 //! the named tokenizer (`erl_scan:tokens`) and translates its `{done,...}` /
 //! `{more,...}` protocol into the `{stop, Result, Buf}` / continuation protocol
 //! the io-server loop (and erly's `resume_get_until`) expects. Pinned against
-//! OTP 29.0.1:
+//! OTP 29.0.5:
 //!
 //! ```text
 //! io_lib:get_until(start, "{alpha,1}.\n", unicode, {erl_scan,tokens,[1]})

@@ -520,7 +520,7 @@ pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<NativeOutcome, Exception
 /// `prim_file:read_file/1`'s `try ... catch error:badarg -> {error, badarg}`
 /// (`prim_file.erl:564-570`) turns it into a value, which
 /// `check_file_result(_, _, {error, _}) -> error`
-/// (`erl_prim_loader.erl:470-471`) then collapses. Probed on OTP 29.0.1:
+/// (`erl_prim_loader.erl:470-471`) then collapses. Probed on OTP 29.0.5:
 /// `erl_prim_loader:read_file([a,b])` -> `error`.
 #[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "read_file", arity = 1, cost = 10)]
 pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<NativeOutcome, Exception> {

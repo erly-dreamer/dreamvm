@@ -414,7 +414,7 @@ mod tests {
     /// `strong_rand_range(N)` returns an integer in [0, N).
     #[test]
     fn strong_rand_range_integer_in_bounds() {
-        // OTP 29.0.1 contract: 0 <= result < Range.
+        // OTP 29.0.5 contract: 0 <= result < Range.
         for n in [1i64, 2, 10, 100, 1_000_000, i64::MAX] {
             let result = bif_strong_rand_range_1_inner(Term::int(n))
                 .unwrap_or_else(|e| panic!("range({n}) failed: {e:?}"));

@@ -17,7 +17,7 @@
 //! arg_mem(_)           -> erlang:error(bad_memlevel).
 //! ```
 //!
-//! Every expected reason below was probed against the pinned OTP 29.0.1, with
+//! Every expected reason below was probed against the pinned OTP 29.0.5, with
 //! both an unrecognised atom and a non-atom at each argument position.
 //!
 //! `MemLevel` gets its own differential. It is not a hint: it selects zlib's

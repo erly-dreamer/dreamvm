@@ -31,7 +31,7 @@
 //! # Oracle curation policy
 //!
 //! The oracle file (`tests/oracles/gc_stress_oracle.toml`) is curated and
-//! verified manually against the `mise.toml`-pinned OTP (29.0.1, matching the
+//! verified manually against the `mise.toml`-pinned OTP (29.0.5, matching the
 //! file's `[provenance]` block).  This test does NOT regenerate the file; per
 //! ADR 0008, regeneration happens only via `cargo xtask gen-gc-oracle` when
 //! the OTP version is bumped.

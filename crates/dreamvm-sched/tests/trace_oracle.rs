@@ -2,7 +2,7 @@
 //!
 //! This is the DREAM half of the O7 trace oracle. The OTP half --
 //! `cargo xtask gen-trace-oracle` -- captures the exact tracer-message sequence
-//! each scenario produces under the `mise.toml`-pinned OTP 29.0.1, normalizes
+//! each scenario produces under the `mise.toml`-pinned OTP 29.0.5, normalizes
 //! it, and writes the committed oracle
 //! (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`). This test replays
 //! the SAME scenarios through DREAM, normalizes DREAM's tracer mailbox into the
@@ -573,7 +573,7 @@ fn replay(name: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Every committed scenario must replay through DREAM to the exact normalized
-/// sequence captured from OTP 29.0.1. This is the consolidated ADR-0008 trace
+/// sequence captured from OTP 29.0.5. This is the consolidated ADR-0008 trace
 /// differential: one committed oracle, one assertion loop, all scenarios.
 #[test]
 fn dream_matches_committed_trace_oracle() {

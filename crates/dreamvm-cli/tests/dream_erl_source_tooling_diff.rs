@@ -4,7 +4,7 @@
 //! These modules back code formatters, refactoring tools, doc generators,
 //! and the compiler front-end. All are pure-Erlang stdlib; the sweep
 //! exercises DREAM's interpreter, BIF surface, and term handling end-to-end
-//! through `dreamvm escript` and asserts output matches OTP 29.0.1 byte-for-byte.
+//! through `dreamvm escript` and asserts output matches OTP 29.0.5 byte-for-byte.
 //!
 //! ## Surfaces covered
 //!
@@ -70,7 +70,7 @@ const fn c(key: &'static str, expected: &'static str) -> Case {
     Case { key, expected }
 }
 
-/// Pinned OTP 29.0.1 output for every case. Format: `key|value` where `value`
+/// Pinned OTP 29.0.5 output for every case. Format: `key|value` where `value`
 /// is the `~0tp` render (unlimited width, always one line).
 ///
 /// The escript writes `~p|~0tp` so the key is always a bare atom (no quotes).
@@ -377,7 +377,7 @@ fn expected_line(case: &Case) -> String {
 }
 
 /// Differential sweep: `erl_pp`, `erl_anno`, `erl_features`, `epp_dodger`,
-/// and `erl_syntax` / `erl_prettypr` match OTP 29.0.1 across a broad battery.
+/// and `erl_syntax` / `erl_prettypr` match OTP 29.0.5 across a broad battery.
 ///
 /// The 2026-06-21 sweep found zero divergences; this test locks the clean
 /// baseline against regression.
@@ -392,7 +392,7 @@ fn dream_erl_source_tooling_matches_otp() {
 
     let want: Vec<String> = CASES.iter().map(expected_line).collect();
 
-    // Sanity gate: OTP 29.0.1 must produce the pinned baseline.  A failure
+    // Sanity gate: OTP 29.0.5 must produce the pinned baseline.  A failure
     // here means the oracle drifted (e.g. an OTP bump) -- regenerate the
     // expected constants, never silently re-pin.
     let otp_lines = run_battery(
@@ -404,7 +404,7 @@ fn dream_erl_source_tooling_matches_otp() {
     );
     assert_eq!(
         otp_lines, want,
-        "sanity: OTP 29.0.1 erl_pp/erl_anno/erl_features/epp_dodger/erl_syntax baseline \
+        "sanity: OTP 29.0.5 erl_pp/erl_anno/erl_features/epp_dodger/erl_syntax baseline \
          drifted from the pinned expected strings"
     );
 
@@ -412,6 +412,6 @@ fn dream_erl_source_tooling_matches_otp() {
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &macro_file, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM erl_pp/erl_anno/erl_features/epp_dodger/erl_syntax diverged from OTP 29.0.1"
+        "DREAM erl_pp/erl_anno/erl_features/epp_dodger/erl_syntax diverged from OTP 29.0.5"
     );
 }

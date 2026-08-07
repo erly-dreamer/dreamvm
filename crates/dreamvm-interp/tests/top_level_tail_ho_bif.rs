@@ -35,11 +35,11 @@
 //!   guards the fix from over-reach.
 //!
 //! The fixture is committed pre-compiled against the `mise.toml`-pinned OTP
-//! (29.0.1) and lives inside the interp test crate -- it is NOT a shared
+//! (29.0.5) and lives inside the interp test crate -- it is NOT a shared
 //! `dreamvm-test-fixtures` entry, carries no `.provenance.toml` row, and is
 //! untouched by `cargo xtask gen-fixtures`.
 //!
-//! OTP 29.0.1 oracle (verified live):
+//! OTP 29.0.5 oracle (verified live):
 //!   whole_body(5) -> 150   (10 + 20 + 30 + 40 + 50)
 //!   via_caller(5) -> 150
 
@@ -65,7 +65,7 @@ fn ho_bif_as_whole_process_body_resumes_to_exit() {
         run("whole_body", 5),
         Term::from(150i64),
         "ets:foldl/3 tail-called as the entire process body must run to \
-         completion and return its accumulator (OTP 29.0.1 oracle = 150)"
+         completion and return its accumulator (OTP 29.0.5 oracle = 150)"
     );
 }
 
@@ -78,6 +78,6 @@ fn ho_bif_with_real_caller_frame_unaffected() {
         run("via_caller", 5),
         Term::from(150i64),
         "the same fold from a non-tail caller frame must still equal the \
-         OTP 29.0.1 oracle (150)"
+         OTP 29.0.5 oracle (150)"
     );
 }

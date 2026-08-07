@@ -5,7 +5,7 @@
 //! process attempting the same class is queued without touching the descriptor.
 //! Completion, cancellation, or death of the current requestor promotes exactly
 //! one FIFO successor. This probe drives those public observables against the
-//! `mise.toml`-pinned OTP 29.0.1 rather than inferring parity from internal
+//! `mise.toml`-pinned OTP 29.0.5 rather than inferring parity from internal
 //! readiness-task structure.
 
 mod support;
@@ -360,7 +360,7 @@ fn dream_socket_operation_queues_match_otp() {
     assert_eq!(
         &dream_lines[..7],
         &otp_lines[..7],
-        "DREAM per-socket reader/writer/acceptor queues diverged from OTP 29.0.1"
+        "DREAM per-socket reader/writer/acceptor queues diverged from OTP 29.0.5"
     );
     // OTP's controller-down callback races the already-selected head: native
     // runs expose either a silent current plus a closed queued follower, or

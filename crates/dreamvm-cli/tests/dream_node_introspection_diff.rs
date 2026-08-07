@@ -44,7 +44,7 @@ use support::{TempFile, executable_tempfile};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -164,7 +164,7 @@ fn probe_lines(stdout: &str) -> String {
 #[test]
 fn dream_node_introspection_matches_otp_non_distributed() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_node_introspection_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_node_introspection_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe_escript();

@@ -18,7 +18,7 @@
 //! # Differential discipline (ADR 0008)
 //!
 //! The fixture `process_info_cross_stacktrace.beam` is compiled against the
-//! `mise.toml`-pinned OTP 29.0.1. OTP 29.0.1, run live, returns for B parked in
+//! `mise.toml`-pinned OTP 29.0.5. OTP 29.0.5, run live, returns for B parked in
 //! the innermost receive of the fixture's non-tail call chain:
 //!
 //! ```text
@@ -194,7 +194,7 @@ fn process_info_cross_current_stacktrace_matches_otp() {
         })
         .collect();
 
-    // The compatibility assertion: the MFA chain exactly matches OTP 29.0.1.
+    // The compatibility assertion: the MFA chain exactly matches OTP 29.0.5.
     // Innermost (parked in receive) first, then its non-tail callers.
     let expected: Vec<(String, String, i64)> = vec![
         (
@@ -215,7 +215,7 @@ fn process_info_cross_current_stacktrace_matches_otp() {
     ];
     assert_eq!(
         mfa_chain, expected,
-        "cross-process current_stacktrace MFA chain must match OTP 29.0.1 \
+        "cross-process current_stacktrace MFA chain must match OTP 29.0.5 \
          (B = {b_pid:?})"
     );
 }
@@ -287,7 +287,7 @@ fn process_info_cross_o4b_keys_match_otp() {
     // `process_info(B, Key)` for each stack or dictionary key. B is parked in a
     // `receive` inside a live `try` with its pdict seeded. The fixture also
     // carries two self-introspection probes. Reference
-    // values captured live from OTP 29.0.1.
+    // values captured live from OTP 29.0.5.
     let result = run_fixture("process_info_cross_o4b");
 
     let top = match result.view() {
@@ -328,7 +328,7 @@ fn process_info_cross_o4b_keys_match_otp() {
     assert_eq!(
         dict_pairs_sorted(&dict_val),
         expected_dict,
-        "cross-process dictionary must match OTP 29.0.1 (order-independent)"
+        "cross-process dictionary must match OTP 29.0.5 (order-independent)"
     );
 
     // {dictionary, colour}: {{dictionary, colour}, blue}.
@@ -376,7 +376,7 @@ fn process_info_cross_o4b_keys_match_otp() {
     let (k, cl_val) = key_value(&proplist_get(pl, "catchlevel"), "catchlevel reply");
     assert_eq!(k, "catchlevel");
     match cl_val.view() {
-        ReprView::Int(n) => assert_eq!(n, 1, "B has one live `try` -> catchlevel 1 (OTP 29.0.1)"),
+        ReprView::Int(n) => assert_eq!(n, 1, "B has one live `try` -> catchlevel 1 (OTP 29.0.5)"),
         other => panic!("catchlevel value must be an integer, got {other:?}"),
     }
 
@@ -464,7 +464,7 @@ fn process_info_cross_o4c_keys_match_otp() {
     // `process_info(B, Key)` for each key (B parked in a `receive` at the
     // innermost frame of the worker -> middle -> inner tail chain), plus a self
     // garbage_collection_info probe. Reference values captured live from OTP
-    // 29.0.1:
+    // 29.0.5:
     //
     //   {current_function, {process_info_cross_o4c, inner, 1}}
     //   {current_location, {process_info_cross_o4c, inner, 1, [{file,_},{line,_}]}}
@@ -489,7 +489,7 @@ fn process_info_cross_o4c_keys_match_otp() {
 
     // current_function: {current_function, {process_info_cross_o4c, inner, 1}}.
     // The MFA is a BEAM-SEMANTIC value -- pinned EXACTLY. B's worker/middle/inner
-    // chain is all tail calls, so the live function is `inner/1` (OTP 29.0.1).
+    // chain is all tail calls, so the live function is `inner/1` (OTP 29.0.5).
     let (k, cf_val) = key_value(
         &proplist_get(pl, "current_function"),
         "current_function reply",
@@ -498,7 +498,7 @@ fn process_info_cross_o4c_keys_match_otp() {
     assert_eq!(
         mfa_3tuple(&cf_val, "current_function MFA"),
         ("process_info_cross_o4c".to_owned(), "inner".to_owned(), 1),
-        "cross-process current_function MFA must match OTP 29.0.1"
+        "cross-process current_function MFA must match OTP 29.0.5"
     );
 
     // current_location: {current_location, {M, F, A, Loc}}. The MFA is pinned
@@ -522,7 +522,7 @@ fn process_info_cross_o4c_keys_match_otp() {
             assert_eq!(
                 (m, f, a),
                 ("process_info_cross_o4c".to_owned(), "inner".to_owned(), 1),
-                "cross-process current_location MFA must match OTP 29.0.1"
+                "cross-process current_location MFA must match OTP 29.0.5"
             );
             assert!(
                 matches!(elems[3].view(), ReprView::Nil | ReprView::Cons(_, _)),
@@ -600,7 +600,7 @@ fn process_info_cross_o4c_keys_match_otp() {
 // The list form must return the SAME `{Key, Value}` pairs, in the SAME order,
 // as N single-key calls, with ALWAYS_WRAP (every entry wrapped, so
 // `{registered_name, []}` appears even though the single-key form returns a
-// bare `[]`). OTP 29.0.1 reference captured live in the fixture doc.
+// bare `[]`). OTP 29.0.5 reference captured live in the fixture doc.
 // ---------------------------------------------------------------------------
 
 #[test]

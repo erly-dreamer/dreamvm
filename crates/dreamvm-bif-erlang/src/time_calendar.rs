@@ -935,7 +935,7 @@ mod tests {
     #[test]
     fn is_builtin_true_for_every_pdict_bif() {
         // OTP 29 returns true for all seven pdict BIFs (verified live
-        // against the mise.toml-pinned 29.0.1). The pdict ops are served
+        // against the mise.toml-pinned 29.0.5). The pdict ops are served
         // by the interp intercept, but they are still BIFs in OTP's
         // bif.tab -- each needs a #[bif] registration for is_builtin/3
         // and function_exported/3 BEAM compat.

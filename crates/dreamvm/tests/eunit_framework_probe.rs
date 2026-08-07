@@ -1,12 +1,12 @@
 //! eunit framework differential probe (ct/eunit framework sweep).
 //!
 //! Runs the eunit test framework as OTP bytecode under DREAM and verifies the
-//! observable contract matches the OTP 29.0.1 oracle. The Erlang driver
+//! observable contract matches the OTP 29.0.5 oracle. The Erlang driver
 //! (`eunit_framework_driver:run/0`) is the definitive expression of the
 //! surface; it self-asserts and returns `ok`, or crashes with a descriptive
 //! term naming the divergent surface.
 //!
-//! Surfaces exercised (all verified to return `ok` on OTP 29.0.1):
+//! Surfaces exercised (all verified to return `ok` on OTP 29.0.5):
 //!
 //! | Surface                | What is checked                                |
 //! |------------------------|------------------------------------------------|
@@ -66,7 +66,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// eunit framework probe: boots `eunit_framework_driver:run/0`, which exercises
 /// generators, setup/foreach fixtures, the `eunit:test/2` ok|error contract,
 /// and the `?assert*` failure-term shapes, self-asserting against the OTP
-/// 29.0.1 oracle. A non-`ok` outcome crashes the driver with a descriptive
+/// 29.0.5 oracle. A non-`ok` outcome crashes the driver with a descriptive
 /// term that this harness surfaces.
 ///
 /// Run with:
@@ -150,7 +150,7 @@ fn eunit_framework_driver_matches_otp_oracle() {
              setup+foreach fixtures.\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace.\n\
-             The driver self-asserts against the OTP 29.0.1 oracle; a crash term \
+             The driver self-asserts against the OTP 29.0.5 oracle; a crash term \
              like {{missing_assertion_key, value, _}} names the divergent surface."
         );
     }

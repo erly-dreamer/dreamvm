@@ -11,13 +11,13 @@
 //!
 //! `erlang:trace_pattern({M,F,'_'}, true, [local])` + `erlang:trace(Pid, true,
 //! [call])` delivered ZERO `{trace, Pid, call, {M,F,Args}}` messages to the
-//! tracer in DREAM, while OTP 29.0.1 delivers one per matching call. The
+//! tracer in DREAM, while OTP 29.0.5 delivers one per matching call. The
 //! mechanism behind `dbg:tpl`, `:recon`, `et_collector`, and `observer_cli`
 //! call tracing -- all silently broken for the bare-pattern path. The match
 //! count was correct (`{matched, _, N}`), but the per-call call-trace MESSAGE
 //! emit to a process tracer never fired for a bare `true` `[local]` pattern.
 //!
-//! Differential captured live from OTP 29.0.1 (the committed `tpl_bare_local`
+//! Differential captured live from OTP 29.0.5 (the committed `tpl_bare_local`
 //! fixture, `run/0`):
 //!
 //! | # | message                                          |
@@ -153,14 +153,14 @@ fn assert_call(t: &Term, expected_arg: i64) {
 }
 
 /// The bare `trace_pattern(MFA, true, [local])` form must deliver one `call`
-/// event per matching non-tail local call, exactly as OTP 29.0.1 does.
+/// event per matching non-tail local call, exactly as OTP 29.0.5 does.
 #[test]
 fn tpl_bare_local_emits_call_events() {
     let msgs = run_entry("run");
     assert_eq!(
         msgs.len(),
         3,
-        "expected 3 call events for 3 local calls (OTP 29.0.1); got {msgs:?}"
+        "expected 3 call events for 3 local calls (OTP 29.0.5); got {msgs:?}"
     );
     assert_call(&msgs[0], 5);
     assert_call(&msgs[1], 0);

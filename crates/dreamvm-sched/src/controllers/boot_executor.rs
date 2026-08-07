@@ -1232,7 +1232,7 @@ mod tests {
     #[test]
     fn boot_process_child_io_format_does_not_wedge_under_user_gl() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("gl-child-io");
@@ -1294,7 +1294,7 @@ mod tests {
     #[test]
     fn boot_io_format_tilde_s_codepoint_over_255_raises_badarg_under_user_gl() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("tilde-s-latin1");
@@ -1354,7 +1354,7 @@ mod tests {
     #[test]
     fn boot_process_group_leader_is_user() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("gl-is-user");
@@ -1493,7 +1493,7 @@ mod tests {
     #[test]
     fn progress_hook_is_opt_in_and_bounded_by_scheduler_slots() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("progress-hook");
@@ -1563,7 +1563,7 @@ mod tests {
     #[test]
     fn socket_delivery_not_stranded_behind_far_receive_after_deadline() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("socket-race");
@@ -1665,7 +1665,7 @@ mod tests {
     #[test]
     fn waiting_with_pending_message_recovers_instead_of_wedging() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("wakeup-loss");
@@ -1773,7 +1773,7 @@ mod tests {
     #[test]
     fn boot_driver_parks_on_pending_timer_does_not_spin() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         let dir = unique_tmpdir("timer-park");
@@ -1859,7 +1859,7 @@ mod tests {
     #[test]
     fn boot_process_blocking_on_spawn_port_is_woken_not_wedged() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
         // `{spawn, "echo ..."}` runs the command via /bin/sh -c; skip if absent.
@@ -1937,7 +1937,7 @@ mod tests {
     #[test]
     fn boot_path_directive_adds_dir_to_code_path_so_apply_can_load_module() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
 
@@ -2004,7 +2004,7 @@ mod tests {
     #[test]
     fn boot_path_directive_expands_root_variable_with_root_dir() {
         let Some(erlc) = erlc_path() else {
-            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
             return;
         };
 

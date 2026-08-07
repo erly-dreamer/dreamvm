@@ -15,7 +15,7 @@
 //! # Differential discipline (ADR 0008)
 //!
 //! `process_info_blocked_states.beam` is compiled against the `mise.toml`-pinned
-//! OTP 29.0.1. Run live, OTP 29.0.1 returns (verified with a standalone probe):
+//! OTP 29.0.5. Run live, OTP 29.0.5 returns (verified with a standalone probe):
 //!
 //! ```text
 //! HIBERNATE: [{current_function, {erlang, hibernate, 3}},
@@ -183,7 +183,7 @@ fn process_info_blocked_states_match_otp() {
             "hib current_function"
         ),
         ("erlang".to_owned(), "hibernate".to_owned(), 3),
-        "a hibernated process reports current_function {{erlang, hibernate, 3}} (OTP 29.0.1)"
+        "a hibernated process reports current_function {{erlang, hibernate, 3}} (OTP 29.0.5)"
     );
     // current_stacktrace = [] (the stack was discarded on hibernate).
     assert!(
@@ -191,13 +191,13 @@ fn process_info_blocked_states_match_otp() {
             proplist_get(hib, "current_stacktrace").view(),
             ReprView::Nil
         ),
-        "a hibernated process reports an EMPTY current_stacktrace (OTP 29.0.1)"
+        "a hibernated process reports an EMPTY current_stacktrace (OTP 29.0.5)"
     );
     // status = waiting (NOT suspended -- the prior DREAM mapping was wrong).
     assert_eq!(
         atom_str(&proplist_get(hib, "status"), "hib status"),
         "waiting",
-        "a hibernated process reports {{status, waiting}} (OTP 29.0.1), NOT suspended"
+        "a hibernated process reports {{status, waiting}} (OTP 29.0.5), NOT suspended"
     );
     // message_queue_len = 0.
     assert!(

@@ -1,5 +1,5 @@
 //! Cross-node error_logger / logger / SASL report routing (2-node) differential
-//! test against OTP 29.0.1 (#195 / #130).
+//! test against OTP 29.0.5 (#195 / #130).
 //!
 //! # What OTP 29 actually does (probed, not assumed)
 //!

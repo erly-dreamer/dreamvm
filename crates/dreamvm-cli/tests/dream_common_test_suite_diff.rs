@@ -1,4 +1,4 @@
-//! VERIFY differential: `common_test` end-to-end run vs pinned OTP 29.0.1.
+//! VERIFY differential: `common_test` end-to-end run vs pinned OTP 29.0.5.
 //!
 //! Common Test is a first-class framework real projects run for their
 //! integration suites. It is large but pure Erlang (the `test_server` engine,
@@ -118,13 +118,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], work: &Path, otp_root: &Path) ->
 
 /// A full `ct:run_test/1` produces byte-identical results on DREAM (`dreamvm
 /// escript` -- real `common_test` `.beam` over DREAM's native process model) and
-/// OTP 29.0.1 (`escript`): the same 2-ok/1-failed tally and the same generated
+/// OTP 29.0.5 (`escript`): the same 2-ok/1-failed tally and the same generated
 /// log structure. OTP runs live as a sanity gate.
 #[test]
 #[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_common_test_suite_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_common_test_suite_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_common_test_suite_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let otp_work = work_dir("ct-otp");
@@ -141,14 +141,14 @@ fn dream_common_test_suite_matches_otp() {
     assert_eq!(
         otp_lines,
         vec!["ct_result|{2,1,{0,0}}", "ct_logs|{true,true,1}"],
-        "sanity: OTP 29.0.1 ct:run_test produced unexpected signals:\n{}",
+        "sanity: OTP 29.0.5 ct:run_test produced unexpected signals:\n{}",
         otp_lines.join("\n")
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM common_test run diverged from OTP 29.0.1 (a divergence routes into \
+        "DREAM common_test run diverged from OTP 29.0.5 (a divergence routes into \
          DREAM's process model / timer / IO substrate or the CT auto-load path, \
          never test_server/ct_*.beam)"
     );

@@ -1,7 +1,7 @@
 //! `crypto:verify(eddsa, none, Msg, Sig, [Pub, ed25519])` -- Ed25519 signature
 //! verification, the EdDSA leaf the `pkix` chunk deferred.
 //!
-//! ## What OTP 29.0.1 does (probed, mise-pinned)
+//! ## What OTP 29.0.5 does (probed, mise-pinned)
 //!
 //! Pure Ed25519 (RFC 8032) signs the *whole message* and hashes it internally
 //! with SHA-512; there is no external prehash. The OTP call shape is:
@@ -11,7 +11,7 @@
 //! ```
 //!
 //! with `PubKey` a 32-byte binary and `Sig` a 64-byte binary. Probe matrix
-//! against OTP 29.0.1:
+//! against OTP 29.0.5:
 //!
 //! - valid signature                         -> `true`
 //! - tampered message / wrong key            -> `false`
@@ -33,7 +33,7 @@
 //! ## Provenance
 //!
 //! Two vector sources, both real (no fabrication):
-//! - OTP 29.0.1 `crypto:generate_key(eddsa, ed25519)` + `crypto:sign(...)`,
+//! - OTP 29.0.5 `crypto:generate_key(eddsa, ed25519)` + `crypto:sign(...)`,
 //!   captured with `crypto:verify` confirming `true` on the producing node.
 //! - RFC 8032 Section 7.1 TEST 2 (the canonical 1-byte-message Ed25519 KAT),
 //!   an independent oracle that does not come from the same backend.
@@ -92,7 +92,7 @@ fn verify5(tbl: &BifTable, args: &[Term]) -> Result<bool, Term> {
     }
 }
 
-// --- OTP 29.0.1 (mise-pinned) generated vector ---------------------------------
+// --- OTP 29.0.5 (mise-pinned) generated vector ---------------------------------
 const OTP_MSG: &str =
     "445245414d2063727970746f3a7665726966792f3520656432353531392066697874757265207631";
 const OTP_PUB: &str = "99e0e8a44ec1b83841bed9c5dae63f04c6f0a6cd1ff867cba6a1a36675c64202";
@@ -198,7 +198,7 @@ fn ed25519_malformed_signature_is_false() {
     );
 }
 
-/// A malformed public key (wrong length) raises `badarg`, matching OTP 29.0.1
+/// A malformed public key (wrong length) raises `badarg`, matching OTP 29.0.5
 /// ("Couldn't get EDDSA public key"). A bad key must NOT silently become
 /// `false` -- that would mask a provisioning error.
 #[test]
@@ -224,7 +224,7 @@ fn ed25519_malformed_public_key_raises_badarg() {
 }
 
 /// The `{digest, H}` Msg form is unwrapped to `H` and verified as the whole
-/// message (Ed25519 has no prehash). Probed against OTP 29.0.1:
+/// message (Ed25519 has no prehash). Probed against OTP 29.0.5:
 /// `sign(eddsa, none, {digest,H}, ...)` == `sign(eddsa, none, H, ...)`, so a
 /// signature over raw bytes `B` verifies against `{digest, B}` and vice versa.
 #[test]

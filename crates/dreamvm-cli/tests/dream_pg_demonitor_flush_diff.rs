@@ -1,6 +1,6 @@
 //! Differential test for `pg:demonitor/2`'s self-mailbox flush, driving the real
 //! bytecode dispatch path in `dreamvm escript` and byte-comparing against OTP
-//! 29.0.1.
+//! 29.0.5.
 //!
 //! OTP `pg:demonitor(Scope, Ref)` unsubscribes the caller, then runs `flush/1`
 //! (`lib/kernel/src/pg.erl:672`):
@@ -50,7 +50,7 @@ use std::process::Command;
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -128,7 +128,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     )
 }
 
-/// `pg:demonitor/2` must match OTP 29.0.1 byte-for-byte: a real `Ref` from
+/// `pg:demonitor/2` must match OTP 29.0.5 byte-for-byte: a real `Ref` from
 /// `monitor_scope`, an `ok` return, both queued `{Ref, join|leave, _, _}`
 /// membership notifications flushed from the caller's mailbox, and the unrelated
 /// message left in place.
@@ -140,7 +140,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 #[test]
 fn pg_demonitor_flush_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: pg_demonitor_flush_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: pg_demonitor_flush_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe("pg-demonitor-flush", PROBE);
@@ -154,7 +154,7 @@ fn pg_demonitor_flush_matches_otp() {
         "unrelated",
     ];
 
-    // Sanity: pin the OTP 29.0.1 baseline so a future OTP change is loud.
+    // Sanity: pin the OTP 29.0.5 baseline so a future OTP change is loud.
     let expected = [
         ("ref_is_reference", "ref_is_reference=true"),
         ("demonitor_ret", "demonitor_ret=ok"),
@@ -166,7 +166,7 @@ fn pg_demonitor_flush_matches_otp() {
         assert_eq!(
             result_line(&otp_stdout, label),
             Some(want),
-            "sanity: OTP 29.0.1 pg:demonitor/2 flush baseline changed for {label}:\n{otp_stdout}"
+            "sanity: OTP 29.0.5 pg:demonitor/2 flush baseline changed for {label}:\n{otp_stdout}"
         );
     }
 
@@ -177,7 +177,7 @@ fn pg_demonitor_flush_matches_otp() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "pg:demonitor/2 diverged from OTP 29.0.1 for {label}:\n  \
+            "pg:demonitor/2 diverged from OTP 29.0.5 for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}\n\
              (demonitor flushes queued {{Ref, join|leave, _, _}} notifications from \
               the caller's mailbox via pg:flush/1 while unrelated messages stay put)"

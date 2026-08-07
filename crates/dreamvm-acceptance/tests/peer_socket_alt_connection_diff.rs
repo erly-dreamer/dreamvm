@@ -30,7 +30,7 @@
 //! returns `{ok, Pid, Node}` with `is_pid(Pid)` true, and the child is NOT in
 //! the origin's `nodes()` (the alternative-connection contract). For a child
 //! with no `name` option peer leaves it non-distributed, so `Node` is
-//! `nonode@nohost` -- exactly what OTP 29.0.1 returns for the same call
+//! `nonode@nohost` -- exactly what OTP 29.0.5 returns for the same call
 //! (verified directly: `{ok, <pid>, nonode@nohost}`, `is_pid` true,
 //! `lists:member(Node, nodes())` false).
 //!

@@ -4,7 +4,7 @@
 #
 # AUTHORED (not machine-generated): `factorial:fact/1` is pure integer
 # arithmetic with no OTP-state dependency, so its values are ground truth --
-# n! is the same on OTP 29.0.1 and DREAM by construction. These are the same
+# n! is the same on OTP 29.0.5 and DREAM by construction. These are the same
 # values the harness's own in-crate oracle test pins (fact_0 / fact_1 /
 # fact_20). This file exists to exercise `dreamvm_test::replay`'s
 # reuse wiring end to end -- it is a mechanism demonstration for out-of-tree
@@ -13,7 +13,7 @@
 # If DREAM ever diverges here, fix DREAM, not the value (ADR 0008).
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_at = "2026-07-03T00:00:00Z"
 xtask_command = "authored: deterministic factorial sequence (fact/1 is pure arithmetic)"
 

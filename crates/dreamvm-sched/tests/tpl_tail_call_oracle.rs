@@ -16,7 +16,7 @@
 //! tracing silently delivered ZERO messages for any function reached via a
 //! local tail call -- a hard divergence (OTP delivers the `call` event).
 //!
-//! Differential captured live from OTP 29.0.1 by running the committed
+//! Differential captured live from OTP 29.0.5 by running the committed
 //! `tpl_tail_call` fixture under `escript`:
 //!
 //! `run/0` -- match spec `[{'_',[],[]}]` (the `dbg:tpl(M,F,[])` default):
@@ -184,7 +184,7 @@ fn assert_return_from(t: &Term, expected_tag: &str) {
 }
 
 /// `dbg:tpl(M,F,[])` (empty match spec) on a function reached via a LOCAL TAIL
-/// call must deliver the three `call` events OTP 29.0.1 delivers. This is the
+/// call must deliver the three `call` events OTP 29.0.5 delivers. This is the
 /// core regression: `op_call_only` dropped them all.
 #[test]
 fn tpl_tail_call_emits_call_events() {
@@ -192,7 +192,7 @@ fn tpl_tail_call_emits_call_events() {
     assert_eq!(
         msgs.len(),
         3,
-        "expected 3 call events for 3 tail calls (OTP 29.0.1); got {msgs:?}"
+        "expected 3 call events for 3 tail calls (OTP 29.0.5); got {msgs:?}"
     );
     assert_call(&msgs[0], 5);
     assert_call(&msgs[1], 0);
@@ -200,7 +200,7 @@ fn tpl_tail_call_emits_call_events() {
 }
 
 /// `[{return_trace}]` on a function reached via a LOCAL TAIL call must deliver
-/// the interleaved `call` + `return_from` sequence OTP 29.0.1 delivers. Proves
+/// the interleaved `call` + `return_from` sequence OTP 29.0.5 delivers. Proves
 /// the synthetic tail-trace return frame fires `return_from` and re-returns
 /// through the real caller.
 #[test]
@@ -209,7 +209,7 @@ fn tpl_tail_call_return_trace_matches_otp_29() {
     assert_eq!(
         msgs.len(),
         6,
-        "expected 3 call + 3 return_from interleaved (OTP 29.0.1); got {msgs:?}"
+        "expected 3 call + 3 return_from interleaved (OTP 29.0.5); got {msgs:?}"
     );
     assert_call(&msgs[0], 5);
     assert_return_from(&msgs[1], "positive");

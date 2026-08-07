@@ -1,7 +1,7 @@
 //! Differential oracle runner for `dreamvm-error` exception shapes (ADR 0008).
 //!
 //! Loads the committed oracle from `tests/oracles/exception_oracle.toml` --
-//! OTP 29.0.1-verified exception class and reason-term shapes -- and asserts
+//! OTP 29.0.5-verified exception class and reason-term shapes -- and asserts
 //! that DREAM's `Exception` constructors reproduce them. The oracle file is
 //! the OTP-captured proof; this test is the DREAM side that consumes it.
 //!

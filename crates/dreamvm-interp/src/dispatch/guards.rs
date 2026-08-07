@@ -313,7 +313,7 @@ pub(crate) fn is_binary<P: SchedulingPolicy>(
 /// the test calls `is_bitstring(Src)` which covers both `BIN_REF_SUBTAG` and
 /// `SUB_BITS_SUBTAG` shapes -- the DREAM analogue is `Repr::Binary |
 /// Repr::BitBinary`.
-/// Probed on OTP 29.0.1: `is_bitstring(<<5:3>>) = true`,
+/// Probed on OTP 29.0.5: `is_bitstring(<<5:3>>) = true`,
 /// `is_bitstring(<<"abc">>) = true`, `is_bitstring(42) = false`.
 pub(crate) fn is_bitstring<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,

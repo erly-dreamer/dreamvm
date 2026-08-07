@@ -21,7 +21,7 @@
 //! on-demand bring-up). The private epmd is a reaped child (killed on drop), so
 //! the test never touches the well-known 4369 and leaks no daemon.
 //!
-//! Skips when the mise-pinned OTP 29.0.1 is not installed.
+//! Skips when the mise-pinned OTP 29.0.5 is not installed.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use std::time::Duration;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.join("bin/erl").exists().then_some(root)
 }
 
@@ -138,7 +138,7 @@ fn tagged_line<'a>(out: &'a str, tag: &str) -> Option<&'a str> {
 #[test]
 fn net_kernel_start_brings_up_distribution_matching_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -225,7 +225,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
 #[test]
 fn net_kernel_second_start_reports_already_started() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -286,7 +286,7 @@ fn net_kernel_second_start_reports_already_started() {
 #[test]
 fn net_kernel_start_retags_pre_start_local_pids() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -376,7 +376,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
 #[test]
 fn net_kernel_start_from_boot_eval_directly_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -459,7 +459,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
 #[test]
 fn net_kernel_start_from_boot_eval_pings_otp_peer() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -566,7 +566,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
 #[test]
 fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -637,7 +637,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
 #[test]
 fn net_kernel_stop_reports_otp_owner_errors() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -688,7 +688,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
 #[test]
 fn net_kernel_start_then_halt_finishes_cleanly() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -722,7 +722,7 @@ fn net_kernel_start_then_halt_finishes_cleanly() {
 #[test]
 fn net_kernel_stop_fanouts_peer_down_before_restart() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -804,7 +804,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
 #[test]
 fn scheduler_two_caller_starts_and_uses_distribution() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -926,7 +926,7 @@ fn scheduler_two_caller_starts_and_uses_distribution() {
 #[test]
 fn scheduler_two_net_adm_ping_routes_alias_reply() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -1028,7 +1028,7 @@ fn scheduler_two_net_adm_ping_routes_alias_reply() {
 #[test]
 fn direct_boot_start_hands_live_distribution_to_serving_loop() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -1079,7 +1079,7 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
 #[test]
 fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -1127,7 +1127,7 @@ fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
 #[test]
 fn net_kernel_registration_never_precedes_identity_publication() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
@@ -1184,7 +1184,7 @@ fn net_kernel_registration_never_precedes_identity_publication() {
 #[test]
 fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 

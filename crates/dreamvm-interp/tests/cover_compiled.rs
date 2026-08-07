@@ -15,14 +15,14 @@
 //! `debug_line_target`) is `erlc +beam_debug_info` output carrying 17
 //! `debug_line` instructions. Both compile from an identical source body
 //! (distinct `-module` names so the two coexist in one loader registry)
-//! against the mise-pinned OTP 29.0.1; regenerate via
+//! against the mise-pinned OTP 29.0.5; regenerate via
 //! `crates/dreamvm-test-fixtures/fixtures/cover_gen/gen_cover_fixtures.escript`.
 //!
 //! Coverage COLLECTION (the per-line counter bump + `code:get_coverage/2`
 //! retrieval) is a separate substrate DREAM does not have; the markers execute
 //! as no-ops, so coverage numbers are not gathered. That is invisible to the
 //! module's own behaviour -- the instrumented code computes identical results.
-//! Every expected value below is what OTP 29.0.1 returns for the same call
+//! Every expected value below is what OTP 29.0.5 returns for the same call
 //! (captured from `escript`; oracle block at the bottom of this file).
 
 use dreamvm_term::Term;
@@ -52,7 +52,7 @@ fn assert_returns(h: &Harness, module: &str, func: &str, args: &[Term], expected
         .unwrap_or_else(|e| panic!("expected term {expected:?} failed to parse: {e}"));
     assert_eq!(
         got, want,
-        "{module}:{func}{args:?}: DREAM returned {got:?}, OTP 29.0.1 returns {want:?}"
+        "{module}:{func}{args:?}: DREAM returned {got:?}, OTP 29.0.5 returns {want:?}"
     );
 }
 
@@ -125,7 +125,7 @@ fn debug_line_compiled_all_paths_run() {
 }
 
 // ---------------------------------------------------------------------------
-// OTP 29.0.1 oracle (captured via mise exec -- escript):
+// OTP 29.0.5 oracle (captured via mise exec -- escript):
 //
 //   cover_target:run() = {negative,zero,{even,4},{odd,7},15,55}
 //   classify(-5)=negative  classify(0)=zero

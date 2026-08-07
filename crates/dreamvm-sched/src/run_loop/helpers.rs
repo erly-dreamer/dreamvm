@@ -489,7 +489,7 @@ pub fn build_busy_port_monitor_msg(
 /// always `normal`: DREAM terminates ports cleanly on close, child EOF, and
 /// owner exit (a child's nonzero exit status rides a separate
 /// `{Port, {exit_status, N}}` message, not the monitor reason -- verified
-/// against OTP 29.0.1).
+/// against OTP 29.0.5).
 pub(super) fn build_port_monitor_down_msg(
     down: dreamvm_port::PortMonitorDown,
     local_node: &erly_symbols::Atom,

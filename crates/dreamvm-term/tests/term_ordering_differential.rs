@@ -1,10 +1,10 @@
-//! Differential term-ordering battery against OTP 29.0.1.
+//! Differential term-ordering battery against OTP 29.0.5.
 //!
 //! BEAM term ordering underpins `<`, `>`, `=<`, `>=`, `==`, `/=`, `=:=`,
 //! `=/=`, `lists:sort/1`, `lists:max/min`, `erlang:max/2` / `min/2`,
 //! ordered_set ETS, and map key ordering. A single wrong comparison is a
 //! pervasive silent divergence, so the expected orders below are pinned from
-//! the `mise.toml`-pinned OTP (erl 29.0.1) via escript oracles -- not from
+//! the `mise.toml`-pinned OTP (erl 29.0.5) via escript oracles -- not from
 //! memory.
 //!
 //! The canonical order (OTP `erts/emulator/beam/utils.c` `erts_cmp` /
@@ -76,7 +76,7 @@ fn int_bits(value: u64, bits_len: u64) -> Term {
 
 /// OTP-pinned canonical cross-type order.
 ///
-/// Oracle (escript, erl 29.0.1) -- `lists:sort/1` of one representative of
+/// Oracle (escript, erl 29.0.5) -- `lists:sort/1` of one representative of
 /// every rank produced exactly this order:
 ///
 /// ```text
@@ -170,7 +170,7 @@ fn canonical_cross_type_sort_matches_otp() {
 
     assert_eq!(
         sorted, expected,
-        "DREAM sort order must match the OTP 29.0.1 lists:sort/1 oracle"
+        "DREAM sort order must match the OTP 29.0.5 lists:sort/1 oracle"
     );
 }
 
@@ -243,7 +243,7 @@ fn cross_type_rank_boundaries() {
 ///
 /// `==` is true across the type on numeric equality; `=:=` is always false.
 ///
-/// Oracle (erl 29.0.1):
+/// Oracle (erl 29.0.5):
 ///   1 == 1.0  -> true     1 =:= 1.0 -> false
 ///   1 <  1.5  -> true     2 >  1.5  -> true
 #[test]
@@ -267,7 +267,7 @@ fn int_vs_float_value_ordering() {
 /// integer is strictly larger, so the integer sorts AFTER the float despite
 /// both casting to the same `f64`.
 ///
-/// Oracle (erl 29.0.1):
+/// Oracle (erl 29.0.5):
 ///   Big = (1 bsl 60)+1, F = float(1 bsl 60)
 ///   Big < F -> false, Big > F -> true, Big == F -> false
 ///   (1 bsl 60) == F -> true; lists:sort([F, (1 bsl 60)]) keeps [F, int]
@@ -315,7 +315,7 @@ fn bignum_vs_float_exact_ordering() {
 /// Exact float ordering uses OTP's sortable-bit transform, which distinguishes
 /// signed zero as `-0.0 < +0.0` even though arithmetic `<` is false both ways.
 ///
-/// Pinned OTP 29.0.1:
+/// Pinned OTP 29.0.5:
 /// `erts_internal:cmp_term(-0.0, 0.0) -> -1` and the reverse -> `1`.
 #[test]
 fn exact_signed_zero_order_matches_otp() {
@@ -330,7 +330,7 @@ fn exact_signed_zero_order_matches_otp() {
 /// PID and port node creation is part of exact identity after the ordinary
 /// numeric fields and node sysname have tied.
 ///
-/// Pinned OTP 29.0.1, using hand-crafted `NEW_PID_EXT` / `NEW_PORT_EXT` terms
+/// Pinned OTP 29.0.5, using hand-crafted `NEW_PID_EXT` / `NEW_PORT_EXT` terms
 /// with node `a@b`, id 7, and creation 1 vs 2: both pairs are `=:= false`,
 /// `erts_internal:cmp_term(creation_1, creation_2) -> -1`, and occupy two map
 /// entries.
@@ -360,7 +360,7 @@ fn pid_and_port_creation_order_matches_otp() {
 
 /// Tuples: arity first, then elementwise.
 ///
-/// Oracle (erl 29.0.1): {} < {1} < {1,2}; {1,2} < {1,3}; {2} > {1,9999}.
+/// Oracle (erl 29.0.5): {} < {1} < {1,2}; {1,2} < {1,3}; {2} > {1,9999}.
 #[test]
 fn tuple_arity_then_elementwise() {
     let t0 = Term::tuple(vec![]);
@@ -381,7 +381,7 @@ fn tuple_arity_then_elementwise() {
 
 /// Lists: elementwise, then the tail (including improper tails).
 ///
-/// Oracle (erl 29.0.1):
+/// Oracle (erl 29.0.5):
 ///   [1,2] < [1,2,3]   (shorter proper list is a prefix)
 ///   [1|2] < [1,2,3]   (tail 2 is a number; rank 0 < list rank 9)
 ///   [1,2|3] vs [1,2|4] -> the improper tail decides: [1,2|3] < [1,2|4]
@@ -420,7 +420,7 @@ fn list_elementwise_then_tail() {
 /// Maps order by size first, then keys-as-sorted-set, then values in key
 /// order -- in TWO phases (all keys, then all values), not interleaved.
 ///
-/// Oracle (erl 29.0.1):
+/// Oracle (erl 29.0.5):
 ///   #{} < #{a=>1}                              (size)
 ///   #{1=>0, 3=>0} > #{1=>9, 2=>0}              (keys phase: 3 > 2 decides)
 ///   #{1=>5, 2=>0} > #{1=>0, 2=>9}              (values phase: first value 5>0)
@@ -469,7 +469,7 @@ fn map_size_then_two_phase_key_value() {
 /// Bitstrings compare by significant bits MSB-first up to the shorter length,
 /// then by bit length.
 ///
-/// Oracle (erl 29.0.1):
+/// Oracle (erl 29.0.5):
 ///   <<>> < <<1,2,3>> < <<1:3>>
 ///   (<<1,2,3>> first byte = 00000001; <<1:3>> = 001; the 3rd bit differs:
 ///    0 vs 1, so <<1,2,3>> < <<1:3>>)
@@ -489,7 +489,7 @@ fn bitstring_bits_then_length() {
     // Pure length tiebreak: the shorter bitstring is a PREFIX of the longer,
     // so all shared bits are equal and the shorter one is less.
     // <<2:3>> = 010, <<4:4>> = 0100; 010 is a prefix of 0100.
-    // Oracle (erl 29.0.1): <<2:3>> < <<4:4>> -> true.
+    // Oracle (erl 29.0.5): <<2:3>> < <<4:4>> -> true.
     let three = int_bits(2, 3); // <<2:3>> = 010
     let four = int_bits(4, 4); // <<4:4>> = 0100
     assert_eq!(
@@ -505,7 +505,7 @@ fn bitstring_bits_then_length() {
 
 /// `==` (arithmetic equality) vs `=:=` (exact equality) on numerics.
 ///
-/// Oracle (erl 29.0.1):
+/// Oracle (erl 29.0.5):
 ///   1 == 1.0  -> true     1 =:= 1.0 -> false
 ///   1 == 1    -> true     1.0 =:= 1.0 -> true
 #[test]

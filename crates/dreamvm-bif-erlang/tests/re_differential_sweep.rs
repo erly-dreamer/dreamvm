@@ -1,5 +1,5 @@
 //! Differential-discovery regression sweep for the `re:` module surface vs
-//! OTP 29.0.1 (PCRE2). Every expected value in this file was probed directly
+//! OTP 29.0.5 (PCRE2). Every expected value in this file was probed directly
 //! against the `mise.toml`-pinned OTP via `escript`; the cases pin the option-
 //! handling, capture-mode, anchoring, unicode, split, and replace semantics
 //! that the v0.6 `re` differential sweep exercised. See ADR 0008.
@@ -61,7 +61,7 @@
 //! `re:replace` REPLACEMENT (OTP crashes there; DREAM does not). They are
 //! asserted at their DREAM-defined values below with an OTP-evidence comment.
 //!
-//! A pure-Rust closure sweep (w17) then closed more residue against OTP 29.0.1
+//! A pure-Rust closure sweep (w17) then closed more residue against OTP 29.0.5
 //! (each has a `#[test]` in the "Pure-Rust PCRE2-residue closures" block below):
 //!
 //! 12. `\R` (any-newline) is native in fancy-regex and matches OTP's default
@@ -543,7 +543,7 @@ fn run_capture_modes() {
 /// `rebar_utils:version_tuple("29")` runs `re:run("29","R?(\\d+)...(\\d+)?...")`
 /// and pattern-matches the result list arity to pick a clause, then
 /// `list_to_integer([])` raised `badarg` on the spurious trailing `[]`. All
-/// expectations below are the OTP 29.0.1 oracle.
+/// expectations below are the OTP 29.0.5 oracle.
 #[test]
 fn run_trailing_nonparticipating_groups_truncated() {
     let t = BifTable::new();
@@ -560,16 +560,16 @@ fn run_trailing_nonparticipating_groups_truncated() {
         "version_tuple_29",
         &["29", "29"],
     );
-    // re:run("29.0.1", same RE) -> all three groups participate, none dropped.
+    // re:run("29.0.5", same RE) -> all three groups participate, none dropped.
     assert_lists(
         run(
             &t,
-            bin("29.0.1"),
+            bin("29.0.5"),
             bin(r"R?(\d+)B?.?-?(\d+)?.?-?(\d+)?"),
             list(vec![capture(atom("all"), "list")]),
         ),
         "version_tuple_29_0_1",
-        &["29.0.1", "29", "0", "1"],
+        &["29.0.5", "29", "0", "5"],
     );
     // Two trailing optional groups dropped; whole match + group 1 + group 2 kept.
     // re:run("ab","(a)(b)(c)?(d)?",[{capture,all,list}]) -> {match,["ab","a","b"]}
@@ -751,7 +751,7 @@ fn run_global_and_offset() {
 }
 
 /// FIXED divergence #1: a bad `{offset, N}` raises `badarg`, not `nomatch`.
-/// OTP 29.0.1 probes:
+/// OTP 29.0.5 probes:
 ///   re:run("abc","b",[{offset,10}])  -> error:badarg   (past the end)
 ///   re:run("abc","b",[{offset,-1}])  -> error:badarg   (negative)
 ///   re:run("abc","b",[{offset,foo}]) -> error:badarg   (non-integer)
@@ -905,7 +905,7 @@ fn run_flag_matrix() {
 }
 
 /// FIXED divergence #2: `firstline` -- the match must START before the first
-/// newline (the span may continue past it). OTP 29.0.1 probes:
+/// newline (the span may continue past it). OTP 29.0.5 probes:
 ///   re:run("abc\nxyz","abc",[firstline]) -> {match,[{0,3}]}  (line 1)
 ///   re:run("xyz\nabc","abc",[firstline]) -> nomatch          (starts on line 2)
 ///   re:run("xyabcz\nq","abc",[firstline]) -> {match,[{2,3}]} (mid line 1)
@@ -1017,7 +1017,7 @@ fn run_unicode_and_ucp() {
 }
 
 /// FIXED divergence #3: `unicode` with an invalid-UTF-8 subject/pattern.
-/// OTP 29.0.1 probes:
+/// OTP 29.0.5 probes:
 ///   re:run(<<255,97>>,"a",[unicode])              -> error:badarg
 ///   re:run(<<"ab">>,<<255,97>>,[unicode])         -> error:badarg
 ///   re:replace(<<255,97>>,"a","X",[unicode,...])  -> error:badarg
@@ -1381,7 +1381,7 @@ fn proper_list_with_tail(t: &Term) -> (Vec<Term>, Option<Term>) {
 #[test]
 fn compile_error_shapes() {
     let t = BifTable::new();
-    // Bad patterns -> {error, {MessageCharlist, Pos}}. OTP 29.0.1:
+    // Bad patterns -> {error, {MessageCharlist, Pos}}. OTP 29.0.5:
     //   re:compile("[")     -> {error,{"missing terminating ] for character class",1}}
     //   re:compile("(abc")  -> {error,{"missing closing parenthesis",4}}
     // DREAM cannot reproduce PCRE2 wording (different engine) but pins the SHAPE.
@@ -1411,7 +1411,7 @@ fn compile_error_shapes() {
     }
     // Unknown compile option -> error:badarg (NOT a `{error, badopt}` tuple).
     // OTP's `re:compile/2` is a NIF whose C BIF rejects unknown options by
-    // raising (probed OTP 29.0.1: `re:compile(<<"a">>,[bogus])` ->
+    // raising (probed OTP 29.0.5: `re:compile(<<"a">>,[bogus])` ->
     // `error:badarg`; `re.erl` throws `badopt` -> `badarg_with_cause`). The
     // `{error, _}` shape is reserved for a real PATTERN error, never an option
     // error. (Was `{error, badopt}` before the differential-sweep fix.)
@@ -1419,7 +1419,7 @@ fn compile_error_shapes() {
         compile_outcome(bin("a"), list(vec![atom("totally_bogus_option")])),
         "compile_unknown_option_is_badarg",
     );
-    // A bad *tuple* option likewise raises (probed OTP 29.0.1:
+    // A bad *tuple* option likewise raises (probed OTP 29.0.5:
     // `re:compile(<<"a">>,[{bogus,1}])` -> `error:badarg`).
     assert_badarg(
         compile_outcome(bin("a"), list(vec![tup(vec![atom("bogus"), int(1)])])),
@@ -1434,7 +1434,7 @@ fn compile_error_shapes() {
 #[test]
 fn inspect_namelist_is_sorted() {
     let t = BifTable::new();
-    // re:inspect(MP, namelist) reports names SORTED. OTP 29.0.1:
+    // re:inspect(MP, namelist) reports names SORTED. OTP 29.0.5:
     // {ok,MP}=re:compile("(?<foo>a)(?<bar>b)"), re:inspect(MP,namelist) -> {namelist,[<<"bar">>,<<"foo">>]}
     let mp = compile(&t, bin("(?<foo>a)(?<bar>b)"), list(vec![]));
     let mp = match mp.view() {
@@ -1513,14 +1513,14 @@ fn replace_named_ref_does_not_crash() {
 // ===========================================================================
 // Differential-sweep regressions (round 2): empty-match GLOBAL semantics,
 // `re:split` `group`, `extended` whitespace/comment handling, and the
-// run/compile bad-input contracts. Each value was probed against OTP 29.0.1.
+// run/compile bad-input contracts. Each value was probed against OTP 29.0.5.
 // ===========================================================================
 
 /// `global` reports a zero-width match that sits directly after a non-empty
 /// match -- the PCRE/OTP empty-match advance rule. DREAM's previous
 /// `fancy_regex::captures_iter` path SUPPRESSED these (Rust's deliberate
 /// "skip the empty match adjacent to a real one" rule), dropping every `{N,0}`
-/// that followed a non-empty span. Probed OTP 29.0.1:
+/// that followed a non-empty span. Probed OTP 29.0.5:
 ///   re:run("aaa","a*",[global,{capture,all,index}]) -> [[{0,3}],[{3,0}]]
 ///   re:run("abc","a*",[global,{capture,all,index}]) -> [[{0,1}],[{1,0}],[{2,0}],[{3,0}]]
 ///   re:run("a,b,","[^,]*",[global,...]) -> [[{0,1}],[{1,0}],[{2,1}],[{3,0}],[{4,0}]]
@@ -1581,7 +1581,7 @@ fn run_global_empty_match_advance() {
 /// `re:replace` with `global` inserts the replacement at a zero-width match
 /// that follows a non-empty match, matching OTP's `[global]` empty-match rule
 /// (the replace path had the same `captures_iter` suppression bug as run).
-/// Probed OTP 29.0.1:
+/// Probed OTP 29.0.5:
 ///   re:replace("xax","a*","-",[global,{return,binary}]) -> <<"-x--x-">>
 ///   re:replace("aaa","a*","-",[global,{return,binary}]) -> <<"--">>
 #[test]
@@ -1613,7 +1613,7 @@ fn replace_global_empty_match_advance() {
 
 /// `re:split` with `group` wraps each split element (the kept text + that
 /// match's sub-captures) into a sublist; the trailing remainder is its own
-/// singleton sublist. Probed OTP 29.0.1:
+/// singleton sublist. Probed OTP 29.0.5:
 ///   re:split("a1b2c","(\\d)",[{return,binary},group]) ->
 ///       [[<<"a">>,<<"1">>],[<<"b">>,<<"2">>],[<<"c">>]]
 ///   re:split("a1b2c","\\d",[{return,binary},group]) ->
@@ -1670,7 +1670,7 @@ fn split_group_option() {
 /// escaped whitespace is literal, whitespace inside a class is literal, `#`
 /// outside a class is a line comment, and `(?#...)` comment groups survive.
 /// DREAM does the stripping itself (the `regex`-crate `ignore_whitespace`
-/// flag drops escaped spaces and rejects class whitespace). Probed OTP 29.0.1:
+/// flag drops escaped spaces and rejects class whitespace). Probed OTP 29.0.5:
 ///   re:run("a b","a\\ b",[extended])      -> {match,[<<"a b">>]}
 ///   re:run("a b","a[ ]b",[extended])      -> {match,[<<"a b">>]}
 ///   re:run("ab","a # c\nb",[extended])    -> {match,[<<"ab">>]}
@@ -1710,7 +1710,7 @@ fn run_extended_whitespace_and_comments() {
 /// A genuinely bad inline pattern raises `error:badarg` from `re:run/3`, NOT
 /// `nomatch`. OTP compiles the pattern with the same entry point as
 /// `re:compile/2`, so a compile failure propagates as a raised `badarg`
-/// (probed OTP 29.0.1: `re:run("abc","(unclosed",[])` -> `error:badarg`,
+/// (probed OTP 29.0.5: `re:run("abc","(unclosed",[])` -> `error:badarg`,
 /// matching `re:replace`/`re:split`). DREAM previously degraded to `nomatch`.
 #[test]
 fn run_bad_inline_pattern_is_badarg() {
@@ -1727,7 +1727,7 @@ fn run_bad_inline_pattern_is_badarg() {
 // ===========================================================================
 // {newline, Type} option -- BEAM-compat divergence (previously unimplemented)
 //
-// All expected values probed against OTP 29.0.1 via `mise exec erlang -- erl`.
+// All expected values probed against OTP 29.0.5 via `mise exec erlang -- erl`.
 //
 // The gap before this fix: `{newline, cr|lf|crlf|anycrlf|any}` was silently
 // discarded, so DREAM always matched with the `lf`-only convention.
@@ -1757,7 +1757,7 @@ fn run_bad_inline_pattern_is_badarg() {
 
 /// `{newline, lf}` (the default) -- DREAM's existing behaviour is correct.
 /// Explicit `{newline, lf}` and the implicit default must agree.
-/// Probed OTP 29.0.1:
+/// Probed OTP 29.0.5:
 ///   re:run("first\nsecond","(?m)^second",[{newline,lf},{capture,first,index}]) -> {match,[{6,6}]}
 ///   re:run("first\rsecond","(?m)^second",[{newline,lf},{capture,first,index}]) -> nomatch
 #[test]
@@ -1840,7 +1840,7 @@ fn newline_lf_default_correct() {
 /// `^`/`$` (multiline) anchor at any of the three; `.` does not match `\r` or `\n`.
 /// DREAM maps this to the engine's `crlf` flag (exact match).
 ///
-/// Probed OTP 29.0.1:
+/// Probed OTP 29.0.5:
 ///   re:run("first\r\nsecond","(?m)^second",[{newline,anycrlf},{capture,first,index}]) -> {match,[{7,6}]}
 ///   re:run("first\rsecond","(?m)^second",[{newline,anycrlf},{capture,first,index}])   -> {match,[{6,6}]}
 ///   re:run("first\nsecond","(?m)^second",[{newline,anycrlf},{capture,first,index}])   -> {match,[{6,6}]}
@@ -2000,7 +2000,7 @@ fn newline_anycrlf_anchors_and_dot() {
 /// This is a documented residual gap for mixed line-ending subjects. For
 /// well-formed Windows text (only `\r\n` terminators) the behaviour is correct.
 ///
-/// Probed OTP 29.0.1:
+/// Probed OTP 29.0.5:
 ///   re:run("first\r\nsecond","(?m)^second",[{newline,crlf},{capture,first,index}]) -> {match,[{7,6}]}
 ///   re:run("first\rsecond", "(?m)^second",[{newline,crlf},{capture,first,index}]) -> nomatch
 ///   re:run("first\nsecond", "(?m)^second",[{newline,crlf},{capture,first,index}]) -> nomatch
@@ -2093,7 +2093,7 @@ fn newline_crlf_common_cases() {
 /// run path raises `badarg`; `nomatch` would incorrectly claim that a
 /// successfully understood pattern did not match.
 ///
-/// OTP 29.0.1 SUCCEEDS with these (native PCRE2 support):
+/// OTP 29.0.5 SUCCEEDS with these (native PCRE2 support):
 ///   re:run("first\rsecond","(?m)^second",[{newline,cr}]) -> {match,[{6,6}]}
 ///   re:run(<<"a",16#85,"b">>,"(?m)^b",[{newline,any}])  -> {match,[{2,1}]}
 ///
@@ -2179,7 +2179,7 @@ fn newline_cr_and_any_are_notsup() {
 // ---------------------------------------------------------------------------
 // Compiled-pattern term_to_binary / binary_to_term round-trip
 //
-// OTP 29.0.1 (live oracle): `re:compile/1` returns a magic-ref MP
+// OTP 29.0.5 (live oracle): `re:compile/1` returns a magic-ref MP
 // `{re_pattern,_,_,_,#Ref<...>}`; `term_to_binary` serialises only the ref
 // identity (~55 bytes, no compiled program), and `binary_to_term` re-attaches
 // the rehydrated ref to the still-live magic binary in the node. So an
@@ -2269,7 +2269,7 @@ fn compiled_pattern_survives_term_to_binary_roundtrip() {
 #[test]
 fn rehydrated_pattern_with_dropped_program_is_badarg() {
     // OTP-faithful negative: once the compiled program is gone, a rehydrated ref
-    // is a program-less ref and re:run raises badarg (verified vs OTP 29.0.1:
+    // is a program-less ref and re:run raises badarg (verified vs OTP 29.0.5:
     // child-compiled / GC'd programs badarg even in-session).
     let t = BifTable::default();
 
@@ -2292,7 +2292,7 @@ fn rehydrated_pattern_with_dropped_program_is_badarg() {
 // ===========================================================================
 // Pure-Rust PCRE2-residue closures (w17): `\R` BSR modes, default `$` /
 // `\Z` end-anchor semantics, and `dollar_endonly`. Every expected value below
-// was probed directly against OTP 29.0.1 (PCRE2) via `escript`. See the
+// was probed directly against OTP 29.0.5 (PCRE2) via `escript`. See the
 // `re.rs` module docs for the engine mapping and the honest-error boundary.
 // ===========================================================================
 
@@ -2301,7 +2301,7 @@ fn rehydrated_pattern_with_dropped_program_is_badarg() {
 /// supports `\R` natively as exactly this set, so DREAM matches OTP without a
 /// rewrite (the pre-w17 "notsup" label was stale).
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a\r\nb","\\R",[{capture,all,index}]) -> {match,[{1,2}]}
 ///   re:run("a\rb","\\R",...)  -> {match,[{1,1}]}
 ///   re:run("a\nb","\\R",...)  -> {match,[{1,1}]}
@@ -2337,7 +2337,7 @@ fn backslash_r_default_bsr_unicode() {
 /// Unicode line breaks (VT/FF/NEL/LS/PS) no longer match. DREAM rewrites `\R`
 /// to the atomic group `(?>\r\n|[\r\n])`.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a\vb","\\R",[bsr_anycrlf,...])   -> nomatch      (VT excluded)
 ///   re:run("a\r\nb","\\R",[bsr_anycrlf,...]) -> {match,[{1,2}]}
 ///   re:run("a\rb","\\R",[bsr_anycrlf,...])   -> {match,[{1,1}]}
@@ -2404,7 +2404,7 @@ fn backslash_r_bsr_anycrlf_restricts() {
 /// end only), so DREAM rewrites `$` to the zero-width lookahead `(?=\n?\z)`.
 /// This closes a common-case BEAM-compat gap (`Foo$` on `"Foo\n"`).
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a","a$")        -> {match,[{0,1}]}
 ///   re:run("a\n","a$")      -> {match,[{0,1}]}   (before the final \n)
 ///   re:run("a\n\n","a$")    -> nomatch           (only ONE trailing \n)
@@ -2450,7 +2450,7 @@ fn dollar_default_matches_before_trailing_newline() {
 /// `\Z` (end of subject, or before a final newline -- independent of
 /// `multiline`). `fancy-regex` has no `\Z`; DREAM rewrites it to `(?=\n?\z)`.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a","a\\Z")     -> {match,[{0,1}]}
 ///   re:run("a\n","a\\Z")   -> {match,[{0,1}]}
 ///   re:run("a\n\n","a\\Z") -> nomatch
@@ -2470,7 +2470,7 @@ fn backslash_bigz_end_anchor() {
 /// SUPPRESSING the default before-trailing-newline rewrite. Ignored under
 /// `multiline` (exactly like PCRE2 -- `$` still anchors per-line there).
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a\n","a$",[dollar_endonly]) -> nomatch
 ///   re:run("a","a$",[dollar_endonly])   -> {match,[{0,1}]}
 ///   re:run("a\nb","(?m)a$",[dollar_endonly]) -> {match,[{0,1}]} (multiline wins)
@@ -2515,7 +2515,7 @@ fn dollar_endonly_restricts_to_absolute_end() {
 /// (the default-`$` rewrite is suppressed under `multiline`), and the inline
 /// `(?m)` form behaves identically.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a\nb","a$",[multiline]) -> {match,[{0,1}]}
 ///   re:run("a\nb","(?m)a$")         -> {match,[{0,1}]}
 ///   re:run("x\nfoo\ny","(?m)^foo$") -> {match,[{2,3}]}
@@ -2554,7 +2554,7 @@ fn dollar_multiline_unaffected() {
 /// `$` is literal inside a character class and when backslash-escaped, so the
 /// end-anchor rewrite must leave those untouched.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   re:run("a$b","a[$]b")  -> {match,[{0,3}]}
 ///   re:run("a$b","a\\$b")  -> {match,[{0,3}]}
 ///   re:run("ab","a[$]b")   -> nomatch

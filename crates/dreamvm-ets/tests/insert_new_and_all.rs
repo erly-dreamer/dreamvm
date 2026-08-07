@@ -141,7 +141,7 @@ fn insert_new_accepts_internal_duplicate_in_batch_last_wins() {
     // has_member` (erl_db.c) checks each key against the TABLE only, never
     // against the rest of the batch. So `insert_new([{7,70},{7,77}])` on a
     // fresh set table returns `true` and stores `{7,77}` (set last-wins).
-    // Verified against OTP 29.0.1:
+    // Verified against OTP 29.0.5:
     //   ets:insert_new(S, [{7,70},{7,77}]) -> true, tab=[{7,77}]
     let owner = make_pid(1);
     let mut reg = new_registry();
@@ -187,7 +187,7 @@ fn insert_new_internal_duplicate_in_batch_blocked_only_by_table_membership() {
     // the table rejects. After {a,1} exists, `insert_new([{b,_},{b,_}])` (b not
     // in table) returns true.
     //
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   ets:insert(S, {a,1}),
     //   true = ets:insert_new(S, [{b,2},{b,3}]),  %% b absent -> ok, last wins
     //   [{a,1},{b,3}] = lists:sort(ets:tab2list(S)).
@@ -238,7 +238,7 @@ fn insert_new_bag_internal_duplicate_keys_keeps_distinct_objects() {
     // bag: in-batch duplicate KEYS with distinct objects all inserted; return
     // true (no key in table).
     //
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   B = ets:new(b, [bag]),
     //   true = ets:insert_new(B, [{x,1},{x,2}]),
     //   [{x,1},{x,2}] = ets:tab2list(B).

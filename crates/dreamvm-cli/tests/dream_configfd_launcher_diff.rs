@@ -24,7 +24,7 @@ fn dream_bin() -> PathBuf {
 
 fn mise_otp_erl() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let binary = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erl");
+    let binary = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5/bin/erl");
     binary.is_file().then_some(binary)
 }
 
@@ -78,7 +78,7 @@ fn configfd_launcher_matches_otp_order_and_init_argument() {
     );
 
     let Some(otp) = mise_otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.1");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
     let (reference, reference_expected) = run_with_config_descriptors(&otp, &[]);

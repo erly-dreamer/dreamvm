@@ -14,7 +14,7 @@
 //! `{dictionary, []}` from the list form, so the `=:=` against the live
 //! single-key dict (`[{a,1},{b,2}]`) would be `false`.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `escript`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `escript`):
 //!   list_dict/0        -> true
 //!   list_dict_sorted/0 -> [{a, 1}, {b, 2}]
 

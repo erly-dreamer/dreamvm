@@ -4,7 +4,7 @@
 //!
 //! ## What eprof exercises
 //!
-//! `eprof` (lib/tools/src/eprof.erl, OTP 29.0.1) is the call-time profiler.
+//! `eprof` (lib/tools/src/eprof.erl, OTP 29.0.5) is the call-time profiler.
 //! Where cprof counts calls, eprof additionally accumulates wall time, leaning
 //! on the `call_time` breakpoint family:
 //!
@@ -28,13 +28,13 @@
 //!
 //! The driver is the committed `eprof_driver.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/eprof_driver.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1. It loads the *real* OTP `eprof.beam` from the
+//! `mise.toml`-pinned OTP 29.0.5. It loads the *real* OTP `eprof.beam` from the
 //! pinned install's `tools` ebin and runs it on the DREAM interpreter. The
 //! per-MFA CALL COUNT is deterministic (eprof's call_time counts every dispatch,
 //! exactly like cprof's call_count), so the counts are asserted by value; the
 //! TIME column is wall-volatile and intentionally dropped by the driver.
 //!
-//! ## Oracle (C BEAM, OTP 29.0.1)
+//! ## Oracle (C BEAM, OTP 29.0.5)
 //!
 //! ```text
 //! $ escript eprof_driver_oracle.escript
@@ -237,7 +237,7 @@ fn eprof_call_time_counts_match_otp() {
         })
         .into_term();
 
-    // Expected C BEAM oracle (OTP 29.0.1): {go, 21, helper, 20}.
+    // Expected C BEAM oracle (OTP 29.0.5): {go, 21, helper, 20}.
     let top = tuple_to_vec(&report)
         .unwrap_or_else(|| panic!("run/0 must return a 4-tuple; got {report:?}"));
     assert_eq!(

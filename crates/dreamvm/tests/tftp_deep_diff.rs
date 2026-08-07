@@ -1,6 +1,6 @@
 //! Deep differential probe: OTP's `tftp` (RFC 1350) sustained multi-block
 //! transfers, server *and* client both in-VM over `gen_udp`, byte-identical to
-//! OTP 29.0.1.
+//! OTP 29.0.5.
 //!
 //! ## What this proves (beyond `tftp_transfer_diff.rs`)
 //!
@@ -31,7 +31,7 @@
 //! transfer end-to-end -- server and client -- with the block arithmetic
 //! byte-for-byte like C BEAM.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/tftp/src/tftp_engine.erl:652,700` -- `NextBlockNo = (BlockNo + 1) rem
 //!   65536` (the block-number sequencing).
@@ -98,7 +98,7 @@ rt(Dir, Name, Bin, Mode, COpts0) ->
     {Name, W, R}.
 "#;
 
-// OTP 29.0.1 reference: the `~p` rendering of `tftp_deep_probe:run/1`. Captured
+// OTP 29.0.5 reference: the `~p` rendering of `tftp_deep_probe:run/1`. Captured
 // by running the identical driver under `mise exec -- erl`. The big transfer
 // round-trips byte-exact (`{read_md5_match,true,700000}`); the exact-multiple
 // transfer terminates with a zero-length block (`{read_md5_match,true,8192}`);
@@ -231,7 +231,7 @@ fn charlist(s: &str) -> Term {
 
 /// `tftp` transfers a 1368-block file (plus an exact-multiple and the netascii
 /// rejection and a file-not-found) end-to-end over `gen_udp`, server and client
-/// in-VM, byte-identical to OTP 29.0.1.
+/// in-VM, byte-identical to OTP 29.0.5.
 #[test]
 fn tftp_sustained_multiblock_transfer_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -297,6 +297,6 @@ fn tftp_sustained_multiblock_transfer_byte_identical_to_otp() {
 
     assert_eq!(
         rendered, REFERENCE,
-        "tftp sustained multi-block transfer over gen_udp diverged from OTP 29.0.1"
+        "tftp sustained multi-block transfer over gen_udp diverged from OTP 29.0.5"
     );
 }

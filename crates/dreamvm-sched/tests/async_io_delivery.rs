@@ -475,7 +475,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
 /// A line-mode (`{line, L}`) port delivers `{Port, {data, {eol, Line}}}` into
 /// the owner mailbox -- the full scheduler-path proof of the eol/noeol wrap.
 ///
-/// OTP 29.0.1: `open_port({spawn, "printf 'hi\\n'"}, [{line,80}, binary])`
+/// OTP 29.0.5: `open_port({spawn, "printf 'hi\\n'"}, [{line,80}, binary])`
 /// delivers `{P, {data, {eol, <<"hi">>}}}`.
 /// OTP: `erts/emulator/beam/io.c` `deliver_read_message` line-buffer path.
 #[test]
@@ -627,7 +627,7 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
 /// Natural child EOF on a plain port (no `exit_status`, no `eof` option) must
 /// deliver the OTP-faithful default port-exit signal to the owner.
 ///
-/// OTP probe (29.0.1): a trapping owner spawning a port whose child exits
+/// OTP probe (29.0.5): a trapping owner spawning a port whose child exits
 /// immediately (`/bin/true`) receives `{'EXIT', Port, normal}`. OTP source:
 /// `erts/emulator/beam/io.c` `driver_failure_eof` -> `driver_failure_term(ix,
 /// NIL, 1)` -> (no SOFT_EOF) `erts_deliver_port_exit(prt, prt->common.id,

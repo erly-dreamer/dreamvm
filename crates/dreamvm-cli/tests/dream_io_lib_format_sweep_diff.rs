@@ -1,11 +1,11 @@
-//! Differential sweep of `io_lib:format/2,3` control sequences vs OTP 29.0.1.
+//! Differential sweep of `io_lib:format/2,3` control sequences vs OTP 29.0.5.
 //!
 //! DREAM's `io`/`io_lib` BIF surface (`dreamvm-bif-erlang::io_format`) extracts
 //! the format string + args and delegates all control-sequence rendering to the
 //! erly-owned format engine (`erly_io_lib::format`). This test exercises the
 //! whole stack end-to-end through `dreamvm escript` -- the real bytecode path that
 //! runs OTP's own `io_lib.beam` / the erly format engine -- and asserts the
-//! rendered bytes match OTP 29.0.1's `escript` on the same battery.
+//! rendered bytes match OTP 29.0.5's `escript` on the same battery.
 //!
 //! ## Surface covered
 //!
@@ -30,7 +30,7 @@
 //! included.
 //!
 //! Each case is `(format, args_literal, expected)` where `expected` is the
-//! OTP-29.0.1-pinned rendered string. The test runs OTP live as a sanity gate
+//! OTP-29.0.5-pinned rendered string. The test runs OTP live as a sanity gate
 //! (so a baseline shift fails loudly) and then asserts DREAM matches OTP.
 
 mod support;
@@ -51,7 +51,7 @@ fn dream_bin() -> PathBuf {
 }
 
 /// One differential case: a format string, an Erlang term literal for the args
-/// list, and the OTP-29.0.1-pinned rendered output.
+/// list, and the OTP-29.0.5-pinned rendered output.
 struct Case {
     fmt: &'static str,
     args: &'static str,
@@ -67,7 +67,7 @@ const fn c(fmt: &'static str, args: &'static str, expected: &'static str) -> Cas
 }
 
 /// The battery. Args are Erlang term literals spliced into the generated
-/// escript verbatim. `expected` is the pinned OTP 29.0.1 `io_lib:format/2`
+/// escript verbatim. `expected` is the pinned OTP 29.0.5 `io_lib:format/2`
 /// output for that pair (rendered with `~ts` so the bytes survive a roundtrip).
 #[rustfmt::skip]
 const CASES: &[Case] = &[
@@ -178,7 +178,7 @@ const ERROR_CASES: &[(&str, &str)] = &[
     ("~p", "[]"),            // missing arg
     ("~*c", "[bad, $a]"),    // non-integer field-width arg
     // ~d takes NO field-width / precision / pad modifiers (unlike ~b/~B);
-    // any modifier makes the control invalid -> badarg. Verified OTP 29.0.1.
+    // any modifier makes the control invalid -> badarg. Verified OTP 29.0.5.
     ("~5d", "[42]"),         // field width on ~d
     ("~-5d", "[42]"),        // negative field width on ~d
     ("~5..0d", "[42]"),      // pad char on ~d
@@ -257,7 +257,7 @@ fn expected_line(i: usize) -> String {
 
 /// Every control sequence in the battery renders byte-for-byte identically on
 /// DREAM (`dreamvm escript`, the real bytecode + erly format-engine path) and OTP
-/// 29.0.1 (`escript`), and every error case raises `badarg` on both. This locks
+/// 29.0.5 (`escript`), and every error case raises `badarg` on both. This locks
 /// in the DREAM-owned `io`/`io_lib` BIF surface against regression. Atom-keyed
 /// map ordering is deliberately excluded (pinned known-divergence; see the
 /// module doc).
@@ -270,20 +270,20 @@ fn dream_io_lib_format_sweep_matches_otp() {
     let total = CASES.len() + ERROR_CASES.len();
     let want: Vec<String> = (0..total).map(expected_line).collect();
 
-    // Sanity gate: OTP 29.0.1 must produce the pinned baseline. A failure here
+    // Sanity gate: OTP 29.0.5 must produce the pinned baseline. A failure here
     // means the pinned oracle drifted (deliberate OTP bump) and the `expected`
     // constants need regenerating -- never silently re-pin.
     let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(
         otp_lines, want,
-        "sanity: OTP 29.0.1 io_lib:format baseline drifted from the pinned expected strings"
+        "sanity: OTP 29.0.5 io_lib:format baseline drifted from the pinned expected strings"
     );
 
     // The contract: DREAM matches OTP byte-for-byte across the whole battery.
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM io_lib:format diverged from OTP 29.0.1 on a control sequence"
+        "DREAM io_lib:format diverged from OTP 29.0.5 on a control sequence"
     );
 }
 
@@ -308,7 +308,7 @@ fn dream_io_lib_format_sweep_matches_otp() {
 /// suffixes -- so the exact bytes are NOT portable across VMs. The contract the
 /// fix establishes is the *shape*: `#Fun<atom.int.int>` (module . OldIndex .
 /// OldUniq), with real numeric fields rather than the `...` placeholder. OTP
-/// runs as a sanity gate that the shape itself is correct for 29.0.1.
+/// runs as a sanity gate that the shape itself is correct for 29.0.5.
 ///
 /// OTP source: `erts/emulator/beam/erl_printf_term.c:674-690` (FUN_DEF,
 /// is_local_fun) -- `#Fun<`, module atom, `.`, `old_index`, `.`, `old_uniq`,
@@ -365,13 +365,13 @@ fn dream_local_closure_renders_otp_fun_form() {
         parts.len() == 3 && !parts[2].is_empty() && is_int(parts[1]) && is_int(parts[0])
     };
 
-    // Sanity gate: OTP 29.0.1 renders the local-fun shape on both controls.
+    // Sanity gate: OTP 29.0.5 renders the local-fun shape on both controls.
     assert_eq!(otp_lines.len(), 2, "OTP stderr output: {otp_lines:?}");
     for line in &otp_lines {
         let render = line.split_once('|').expect("Tag|Body").1;
         assert!(
             is_local_fun_render(render),
-            "sanity: OTP 29.0.1 closure render not #Fun<atom.int.int>: {render:?}"
+            "sanity: OTP 29.0.5 closure render not #Fun<atom.int.int>: {render:?}"
         );
     }
 

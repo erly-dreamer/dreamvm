@@ -12,8 +12,8 @@
 //!
 //! This is the failing-first proof for that fix. The fixture
 //! (`bs_match_fail_restore.beam`, compiled from `sources/bs_match_fail_restore.erl`
-//! against the OTP 29.0.1 toolchain pinned in `mise.toml`) is a real `.beam`
-//! per ADR 0008; the expected values below are byte-for-byte what OTP 29.0.1
+//! against the OTP 29.0.5 toolchain pinned in `mise.toml`) is a real `.beam`
+//! per ADR 0008; the expected values below are byte-for-byte what OTP 29.0.5
 //! returns (captured from `erl` directly).
 //!
 //! OTP source for the save/restore semantics:
@@ -48,7 +48,7 @@ fn assert_returns(harness: &Harness, func: &str, arg: Term, expected: &str) {
         .unwrap_or_else(|e| panic!("expected term {expected:?} failed to parse: {e}"));
     assert_eq!(
         got, want,
-        "{func}: DREAM returned {got:?}, OTP 29.0.1 returns {want:?}"
+        "{func}: DREAM returned {got:?}, OTP 29.0.5 returns {want:?}"
     );
 }
 

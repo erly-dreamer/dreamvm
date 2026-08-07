@@ -205,7 +205,7 @@ pub enum Pattern {
     /// `'_'` wildcard in key position is a compile error
     /// (`erl_db_util.c:1790` "Variable found in map key." / "Underscore found
     /// in map key."). Values are full sub-patterns (bind variables, nest, etc.).
-    /// Probed on OTP 29.0.1: `[{#{a=>'$1'},[],['$1']}]` over `#{a=>1,b=>2}`
+    /// Probed on OTP 29.0.5: `[{#{a=>'$1'},[],['$1']}]` over `#{a=>1,b=>2}`
     /// selects `1`; a missing key excludes the row; a non-map object excludes
     /// the row (no exception).
     ///
@@ -256,7 +256,7 @@ pub enum Guard {
     /// raises `badarg` (guard-fail); if `E` is not an integer the result is
     /// `false` (NOT guard-fail); otherwise the result is
     /// `Lo =< E =< Hi` under BEAM term order via `CMP_LE`. Probed on OTP
-    /// 29.0.1: `{is_integer,'$1',1,10}` selects `5`, excludes `0`/`11`, and a
+    /// 29.0.5: `{is_integer,'$1',1,10}` selects `5`, excludes `0`/`11`, and a
     /// float `5.0` yields `false`; `{is_integer,'$1',a,10}` selects nothing
     /// (badarg bound -> guard-fail). Bounds are inclusive; bignum bounds work.
     IsIntegerRange(Expr, Expr, Expr),
@@ -270,7 +270,7 @@ pub enum Guard {
     /// byte-aligned subset. DREAM's `Repr::Binary` is byte-granular only, so
     /// `is_bitstring` and `is_binary` agree on every term DREAM can build
     /// today. When sub-byte bitstrings land, this arm must widen to include
-    /// them while `is_binary` stays byte-aligned. Probed on OTP 29.0.1:
+    /// them while `is_binary` stays byte-aligned. Probed on OTP 29.0.5:
     /// `{is_bitstring,'$1'}` selects `<<1,2>>`
     /// and `<<>>`, excludes atoms and lists.
     IsBitstring(Expr),
@@ -320,7 +320,7 @@ pub enum Guard {
     /// OTP's `guard_tab[]` entry that points at `is_record_3` itself. A
     /// runtime `badarg` (non-atom Tag, or a Size that is neither a small int
     /// nor an atom) is guard-fail, not an error from `select`. Verified live
-    /// against OTP 29.0.1.
+    /// against OTP 29.0.5.
     ///
     /// OTP source: `erl_db_util.c` `guard_tab[]` line 671
     /// (`am_is_record` / `is_record_3`); `erl_bif_op.c::is_record_3`
@@ -348,7 +348,7 @@ pub enum Guard {
     /// `'$1'`), not a nested guard: OTP routes `not` through `guard_tab[]`
     /// to the `not_1` BIF (`erl_db_util.c` line 946), which requires an
     /// exact boolean and raises `badarg` (guard-fail) otherwise. Probed on
-    /// OTP 29.0.1: guard `[{'not','$2'}]` selects only the row whose value
+    /// OTP 29.0.5: guard `[{'not','$2'}]` selects only the row whose value
     /// is the atom `false`.
     Not(Box<Expr>),
     /// `{'and', E...}` -- strict AND over 1+ expression operands.
@@ -415,7 +415,7 @@ pub enum Expr {
     /// call, an unbound variable) fails to compile -> `badarg`. Proper lists
     /// are nested cons cells terminating in `Repr::Nil` (a literal); improper
     /// lists have a non-`Nil` tail expression. `None` (guard-fail) propagates
-    /// from either side. Probed live on OTP 29.0.1: body `[['$1','$2']]` over
+    /// from either side. Probed live on OTP 29.0.5: body `[['$1','$2']]` over
     /// `{a,1,2}` -> `[[1,2]]`; `[['$2'|'$3']]` -> `[[1|2]]`.
     List(Box<Expr>, Box<Expr>),
 
@@ -427,7 +427,7 @@ pub enum Expr {
     /// Unlike the head map PATTERN (where keys are ground and a variable key is
     /// a compile error), a body map key MAY be a variable or computed value:
     /// OTP's `dmc_map` (`erl_db_util.c:4411`) compiles each key and value
-    /// through `dmc_expr`. Probed on OTP 29.0.1: body `[#{'$1'=>'$2'}]` over
+    /// through `dmc_expr`. Probed on OTP 29.0.5: body `[#{'$1'=>'$2'}]` over
     /// `{x,k1,9}` builds `#{k1=>9}`; `[#{{'+','$1','$2'}=>'$3'}]` builds
     /// `#{3=>9}`. A failing value substitutes `'EXIT'` in body position
     /// (matchCatch); a failing value or key is guard-fail in guard position.
@@ -527,7 +527,7 @@ pub enum Expr {
     /// `{'map_get', Key, MapExpr}` -- the value stored under `Key` in the map
     /// produced by `MapExpr`. `eval_expr` returns `None` when `MapExpr` is not
     /// a map (OTP `badmap`) or the key is absent (OTP `badkey`). Probed on OTP
-    /// 29.0.1: in a GUARD, a missing key or non-map excludes the row; in a
+    /// 29.0.5: in a GUARD, a missing key or non-map excludes the row; in a
     /// BODY, OTP substitutes `'EXIT'` (the body do_catch model). DREAM matches
     /// both: the `None` excludes the row in guard position, and
     /// `eval_expr_body`'s catch-all substitutes `'EXIT'` in body position.
@@ -552,7 +552,7 @@ pub enum Expr {
     /// A `dmc_self` special form, not a `guard_tab[]` BIF: `matchSelf` pushes
     /// `self->common.id` (`erl_db_util.c:2747`). In an `ets:select` the
     /// running process is the caller, threaded via [`MatchEnv`]. `None`
-    /// (guard-fail) under a detached env. Probed on OTP 29.0.1: body
+    /// (guard-fail) under a detached env. Probed on OTP 29.0.5: body
     /// `[{self}]` returns the calling pid; guard `[{'==','$1',{self}}]`
     /// selects the row equal to the caller's pid.
     SelfPid,
@@ -560,14 +560,14 @@ pub enum Expr {
     ///
     /// `min(A, B) = CMP_GT(A, B) ? B : A` (`erl_bif_guard.c:475`): returns `A`
     /// on a tie (and when `A < B`). Total-order comparison spans all term
-    /// types. Probed on OTP 29.0.1: `min(3,5)=3`, `min(5,3)=3`, `min(a,1)=1`
+    /// types. Probed on OTP 29.0.5: `min(3,5)=3`, `min(5,3)=3`, `min(a,1)=1`
     /// (numbers sort before atoms), `min(1,1.0)=1` (first arg wins the tie).
     /// OTP: `guard_tab[]` `am_min` / `min_2`.
     Min(Box<Expr>, Box<Expr>),
     /// `{'max', A, B}` -- the greater of `A` and `B` under BEAM term order.
     ///
     /// `max(A, B) = CMP_LT(A, B) ? B : A` (`erl_bif_guard.c:481`): returns `A`
-    /// on a tie, `B` when `A < B`. Probed on OTP 29.0.1: `max(3,5)=5`,
+    /// on a tie, `B` when `A < B`. Probed on OTP 29.0.5: `max(3,5)=5`,
     /// `max(a,1)=a`, `max(1,1.0)=1` (first arg wins the tie).
     /// OTP: `guard_tab[]` `am_max` / `max_2`.
     Max(Box<Expr>, Box<Expr>),
@@ -580,7 +580,7 @@ pub enum Expr {
     /// `{'binary_part', Bin, Pos, Len}` -- the sub-binary at byte offset `Pos`
     /// of length `Len` (`binary_part/3`). A negative `Len` counts backward
     /// from `Pos`. `None` (guard-fail) on non-binary `Bin`, non-integer
-    /// `Pos`/`Len`, or an out-of-bounds range. Probed on OTP 29.0.1:
+    /// `Pos`/`Len`, or an out-of-bounds range. Probed on OTP 29.0.5:
     /// `binary_part(<<1,2,3,4>>,1,2)=<<2,3>>`,
     /// `binary_part(<<1,2,3,4>>,3,-2)=<<2,3>>`, OOB -> badarg (guard-fail).
     /// OTP: `guard_tab[]` `am_binary_part` / `binary_part_3`
@@ -611,7 +611,7 @@ pub enum Expr {
     /// flows through unchecked: OTP's `dmc_andalso` (`erl_db_util.c:4760`)
     /// emits `matchAndAlso` for every operand but the last and a plain
     /// `matchJump` for the last, so its raw value is the result. Probed on
-    /// OTP 29.0.1: body `[{'andalso',true,5}]` -> `5` per row. Non-last
+    /// OTP 29.0.5: body `[{'andalso',true,5}]` -> `5` per row. Non-last
     /// operands must be exactly `true`/`false` (`matchAndAlso`,
     /// `erl_db_util.c:2729-2742`): `false` short-circuits to `false`
     /// without evaluating the rest, a non-boolean FAILs. `andthen` is the
@@ -711,7 +711,7 @@ pub enum Expr {
     /// to `true`.
     ///
     /// Unknown flag atoms in either list are a runtime no-op, not a compile
-    /// error (probed against OTP 29.0.1: `{trace, [], [nonesuch]}` compiles
+    /// error (probed against OTP 29.0.5: `{trace, [], [nonesuch]}` compiles
     /// clean); the dispatch site drops any flag atom that does not resolve to a
     /// `trace_flags` bit, mirroring `matchEnableTrace`'s `FAIL_TERM` skip.
     ///
@@ -1177,7 +1177,7 @@ impl MatchSpec {
                 //       break;
                 //
                 // so `[{'+',1,1}]` (evaluating to 2) fails the clause, as
-                // does any guard-fail (None). Probed live on OTP 29.0.1.
+                // does any guard-fail (None). Probed live on OTP 29.0.5.
                 let all_guards_pass = clause.guards.iter().all(|g| {
                     matches!(eval_expr(g, obj, &bindings.slots, env),
                              Some(v) if term_as_bool(&v) == Some(true))
@@ -1669,7 +1669,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             // does_not_exist.") -- even though the call form
             // erlang:is_record/2 exists. All three arguments are runtime
             // expressions (a variable Tag or computed Size is legal).
-            // Verified live against OTP 29.0.1.
+            // Verified live against OTP 29.0.5.
             check_arity(elems, 4, op)?;
             Ok(Guard::IsRecord(
                 compile_expr(&elems[1])?,
@@ -1706,7 +1706,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
         }
         // Variadic: 1+ operands. Zero operands is a compile error (OTP:
         // "Special form 'and' called without arguments", dmc_and/dmc_or
-        // `a < 2` check; probed badarg on 29.0.1).
+        // `a < 2` check; probed badarg on 29.0.5).
         "and" | "or" => {
             if elems.len() < 2 {
                 return Err(format!("special form '{op}' called without arguments"));
@@ -1983,7 +1983,7 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // --- short-circuit special forms: andalso / orelse ---
         //
         // Expr variants (not BoolGuard) because the LAST operand's value
-        // flows through unchecked (probed on OTP 29.0.1: body
+        // flows through unchecked (probed on OTP 29.0.5: body
         // [{'andalso',true,5}] -> 5 per row). Variadic with 1+ operands;
         // zero operands is a compile error ("Special form 'andalso' called
         // without arguments", dmc_andalso/dmc_orelse `a < 2` check).
@@ -2005,7 +2005,7 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // 572-975), so the type tests, comparisons, and logical operators
         // are legal in body/operand position and return booleans
         // (`[{is_record,'$1',foo,3}]` as a select body yields
-        // [false,false,true] on OTP 29.0.1). The and/or special forms
+        // [false,false,true] on OTP 29.0.5). The and/or special forms
         // compile context-free in dmc_fun (line 5460), so they are
         // body-legal too. Delegate to compile_guard -- one home for arity
         // rules and operand compilation -- and wrap in Expr::BoolGuard so
@@ -2168,7 +2168,7 @@ fn compile_body(t: &Term) -> Result<Expr, String> {
         // expressions (`erl_db_util.c` -- the body is iterated as a list and a
         // non-list term yields a compile error -> `badarg`). A bare atom,
         // integer, or tuple here is malformed user input, not a 1-element body.
-        // Verified against OTP 29.0.1: `ets:select(T, [{'_',[],not_a_list}])`,
+        // Verified against OTP 29.0.5: `ets:select(T, [{'_',[],not_a_list}])`,
         // `[{'_',[],5}]`, and `[{'_',[],{{ok}}}]` all raise `error:badarg`.
         _ => Err("match-spec body must be a list of expressions".to_string()),
     }
@@ -2216,7 +2216,7 @@ fn match_pattern(pat: &Pattern, term: &Term, bindings: &mut Vec<Option<Term>>) -
         // present with a value that matches the sub-pattern. Extra object keys
         // are ignored. A non-map object fails (no exception). An empty map
         // pattern `#{}` matches any map but NOT a non-map (probed on OTP
-        // 29.0.1), so the is-a-map check precedes the per-key check.
+        // 29.0.5), so the is-a-map check precedes the per-key check.
         Pattern::Map(pairs) => {
             term.is_map()
                 && pairs.iter().all(|(key, val_pat)| {
@@ -2497,7 +2497,7 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
 /// OTP source: `erl_db_util.c` `guard_tab[]` points `<`/`>`/`=<`/`>=` at
 /// `slt_2`/`sgt_2`/`sle_2`/`sge_2` (`erl_bif_guard.c`), each of which is
 /// `CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE` (`erl_utils.h:125-130`) over the
-/// arithmetic `erts_cmp(A, B, 0, 0)`. Probed live on OTP 29.0.1:
+/// arithmetic `erts_cmp(A, B, 0, 0)`. Probed live on OTP 29.0.5:
 /// `[{'<','$1',1.0}]` over `{1}` selects nothing; `[{'=<','$1',1.0}]`
 /// selects `1`.
 fn arith_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
@@ -2597,7 +2597,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
         // of truth for type predicates, shared with the erlang:is_*/1 BIFs.
         // is_integer/is_number include Repr::BigInt (regression guard for #57):
         // OTP match-spec is_integer/is_number are true for bignums; verified
-        // live on OTP 29.0.1 (`is_integer(1 bsl 65)` is `true`).
+        // live on OTP 29.0.5 (`is_integer(1 bsl 65)` is `true`).
         // A future Repr variant only needs handling in Term::is_*, not here
         // AND in type_tests.rs.
         Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings, env)?.is_integer()),
@@ -2658,7 +2658,7 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) 
             // expressions. Share the Term-level tuple-record predicate with
             // erlang:is_record/3, while keeping match-spec guard-fail
             // handling for runtime badarg cases.
-            // Verified live against OTP 29.0.1:
+            // Verified live against OTP 29.0.5:
             //   {is_record,'$1',42,3} -> [] ; {is_record,'$1',foo,3.0} -> [].
             let term = eval_expr(e, obj, bindings, env)?;
             let tag = eval_expr(tag_expr, obj, bindings, env)?;
@@ -3096,7 +3096,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // and `false` continues; anything else FAILs
         // (matchAndAlso/matchOrElse, erl_db_util.c:2715-2742). The LAST
         // operand's value flows through unchecked (dmc_andalso emits a
-        // plain matchJump for it) -- probed on OTP 29.0.1: body
+        // plain matchJump for it) -- probed on OTP 29.0.5: body
         // [{'andalso',true,5}] -> 5, [{'orelse',false,5}] -> 5.
         //
         // The compiler guarantees 1+ operands; `split_last()?` is a
@@ -3203,7 +3203,7 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
         // Map constructor `#{K => V, ...}`: build the map even when some key or
         // value fails. Each sub-expression evaluates in body-catch mode so
         // 'EXIT' appears where a failing expression would have produced a
-        // value/key. Probed on OTP 29.0.1: body `[#{k=>{hd,'$1'}}]` over an
+        // value/key. Probed on OTP 29.0.5: body `[#{k=>{hd,'$1'}}]` over an
         // atom builds `#{k => 'EXIT'}`. OTP: matchMkFlatMap proceeds through all
         // pairs after do_catch is set.
         Expr::Map(pairs) => {
@@ -3890,7 +3890,7 @@ fn bif_floor(a: Term) -> Option<Term> {
 ///     break;
 /// ```
 ///
-/// Probed on OTP 29.0.1: guard `[{'+',1,1}]` (evaluating to 2) selects
+/// Probed on OTP 29.0.5: guard `[{'+',1,1}]` (evaluating to 2) selects
 /// nothing -- there is no truthiness coercion anywhere in match-spec
 /// evaluation.
 #[inline]
@@ -4228,7 +4228,7 @@ mod tests {
     // `erts_cmp(A, B, 0, 0)` where `1` and `1.0` are EQUAL, so `1 < 1.0` is
     // false and `1 =< 1.0` is true. Cross-type ordering (number vs atom)
     // still follows the standard term order. Every expected value probed live
-    // on OTP 29.0.1 (escript over `ets:match_spec_run`).
+    // on OTP 29.0.5 (escript over `ets:match_spec_run`).
     //
     // OTP source: `erl_db_util.c` `guard_tab[]` points the comparators at
     // `sgt_2`/`slt_2`/`sge_2`/`sle_2` (`erl_bif_guard.c`), each of which is
@@ -4248,7 +4248,7 @@ mod tests {
 
     #[test]
     fn cmp_int_vs_equal_float_is_arithmetic() {
-        // OTP 29.0.1, row {1}, RHS 1.0 (and the float-LHS mirror, row {1.0},
+        // OTP 29.0.5, row {1}, RHS 1.0 (and the float-LHS mirror, row {1.0},
         // RHS 1): the two numbers are arithmetically equal, so the strict
         // comparators are false and the non-strict ones are true.
         assert!(!cmp_row("<", int(1), float(1.0)), "1 < 1.0 must be false");
@@ -4264,7 +4264,7 @@ mod tests {
 
     #[test]
     fn cmp_int_vs_unequal_float_orders_by_value() {
-        // OTP 29.0.1: unequal numeric values order by arithmetic value
+        // OTP 29.0.5: unequal numeric values order by arithmetic value
         // regardless of int/float type.
         assert!(cmp_row("<", int(1), float(2.0)), "1 < 2.0");
         assert!(!cmp_row("<", int(2), float(1.0)), "not 2 < 1.0");
@@ -4275,7 +4275,7 @@ mod tests {
 
     #[test]
     fn cmp_cross_type_preserves_term_order() {
-        // OTP 29.0.1: number < atom under the standard term order; the
+        // OTP 29.0.5: number < atom under the standard term order; the
         // arithmetic tie only applies between two NUMBERS, so cross-type
         // ordering is unchanged.
         assert!(cmp_row("<", int(1), atom("a")), "1 < a (number < atom)");
@@ -4306,12 +4306,12 @@ mod tests {
     // (erl_db_util.c:4269), which compiles CAR and CDR recursively via
     // `dmc_expr` (dispatched at line 5610). A list element that is a
     // variable must therefore resolve to its BOUND value, not the literal
-    // `'$N'` atom. All expected values probed live on OTP 29.0.1.
+    // `'$N'` atom. All expected values probed live on OTP 29.0.5.
     // -----------------------------------------------------------------------
 
     #[test]
     fn body_flat_list_substitutes_bound_vars() {
-        // OTP 29.0.1: body ['$1','$2'] over row {a,1,2} -> [a,1]
+        // OTP 29.0.5: body ['$1','$2'] over row {a,1,2} -> [a,1]
         //   [{{'$1','$2','$3'}, [], [['$1','$2']]}]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let body_list = list(vec![atom("$1"), atom("$2")]);
@@ -4324,7 +4324,7 @@ mod tests {
 
     #[test]
     fn body_nested_list_substitutes_bound_vars() {
-        // OTP 29.0.1: body [['$2','$3']] over row {a,1,2} -> [[1,2]]
+        // OTP 29.0.5: body [['$2','$3']] over row {a,1,2} -> [[1,2]]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let inner = list(vec![atom("$2"), atom("$3")]);
         let spec_term = build_spec(head, vec![], list(vec![inner]));
@@ -4336,7 +4336,7 @@ mod tests {
 
     #[test]
     fn body_improper_list_substitutes_both_ends() {
-        // OTP 29.0.1: body [['$2'|'$3']] over row {a,1,2} -> [[1|2]]
+        // OTP 29.0.5: body [['$2'|'$3']] over row {a,1,2} -> [[1|2]]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let improper = cons(atom("$2"), atom("$3"));
         let spec_term = build_spec(head, vec![], list(vec![improper.clone()]));
@@ -4349,7 +4349,7 @@ mod tests {
 
     #[test]
     fn body_list_mixes_bound_vars_and_literals() {
-        // OTP 29.0.1: body [['$2',foo]] over row {a,1,2} -> [[1,foo]]
+        // OTP 29.0.5: body [['$2',foo]] over row {a,1,2} -> [[1,foo]]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let body_list = list(vec![atom("$2"), atom("foo")]);
         let spec_term = build_spec(head, vec![], list(vec![body_list]));
@@ -4361,7 +4361,7 @@ mod tests {
 
     #[test]
     fn body_list_element_evaluates_calls() {
-        // OTP 29.0.1: body [[{'+','$2',1}]] over row {a,1,2} -> [[2]]
+        // OTP 29.0.5: body [[{'+','$2',1}]] over row {a,1,2} -> [[2]]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let plus = tuple(vec![atom("+"), atom("$2"), int(1)]);
         let inner = list(vec![plus]);
@@ -4374,7 +4374,7 @@ mod tests {
 
     #[test]
     fn guard_list_construction_compares_values() {
-        // OTP 29.0.1: guard [{'==',['$2'],[1]}] over row {a,1,2} -> selects.
+        // OTP 29.0.5: guard [{'==',['$2'],[1]}] over row {a,1,2} -> selects.
         //   [{{'$1','$2','$3'}, [{'==',['$2'],[1]}], ['$1']}]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let guard = tuple(vec![atom("=="), list(vec![atom("$2")]), list(vec![int(1)])]);
@@ -4391,7 +4391,7 @@ mod tests {
 
     #[test]
     fn body_empty_list_is_literal_nil() {
-        // OTP 29.0.1: body [[]] over row {a,1,2} -> [[]]
+        // OTP 29.0.5: body [[]] over row {a,1,2} -> [[]]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let spec_term = build_spec(head, vec![], list(vec![nil()]));
         let spec = compile_match_spec(&spec_term).unwrap();
@@ -4402,7 +4402,7 @@ mod tests {
 
     #[test]
     fn body_list_with_bare_tuple_element_is_badarg() {
-        // OTP 29.0.1: body [[{'$1','$2'}]] -> error:badarg (bare tuple in
+        // OTP 29.0.5: body [[{'$1','$2'}]] -> error:badarg (bare tuple in
         // expr position; tuples are written {{ ... }}). dmc_list recurses
         // into dmc_expr which rejects the bare tuple.
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
@@ -4417,7 +4417,7 @@ mod tests {
 
     #[test]
     fn body_list_with_unbound_var_is_badarg() {
-        // OTP 29.0.1: body [['$5']] over a head binding $1..$3 -> error:badarg.
+        // OTP 29.0.5: body [['$5']] over a head binding $1..$3 -> error:badarg.
         // check_expr_vars must recurse into list elements.
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let inner = list(vec![atom("$5")]);
@@ -4430,7 +4430,7 @@ mod tests {
 
     #[test]
     fn body_improper_list_with_bare_tuple_tail_is_badarg() {
-        // OTP 29.0.1: body [['$2'|{'$3','$1'}]] -> error:badarg. The improper
+        // OTP 29.0.5: body [['$2'|{'$3','$1'}]] -> error:badarg. The improper
         // tail is a bare tuple; dmc_list recurses CDR into dmc_expr -> reject.
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let bad_tail = tuple(vec![atom("$3"), atom("$1")]);
@@ -4446,7 +4446,7 @@ mod tests {
     fn guard_list_with_failing_element_fails_guard() {
         // A guard-fail (None) inside a list element propagates out of the
         // list build, failing the guard (the row is excluded). Probed on OTP
-        // 29.0.1: guard [{'==', [{element,99,'$1'}], [foo]}] over {a,1,2}
+        // 29.0.5: guard [{'==', [{element,99,'$1'}], [foo]}] over {a,1,2}
         // -> [] (the out-of-range element/2 fails the guard).
         //   [{{'$1','$2','$3'}, [{'==',[{element,99,'$1'}],[foo]}], ['$1']}]
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
@@ -4697,7 +4697,7 @@ mod tests {
     // `[{'not', {'=:=', '$3', {rep}}}]` where `rep` is a `{name, vsn}` tuple,
     // so `{rep}` compiles to `{{name, vsn}}` -- the OTP constant-tuple form.
     // The compiler must unwrap the outer arity-1 tuple and compare against the
-    // inner `{name, vsn}` value. Verified against OTP 29.0.1 (see oracle).
+    // inner `{name, vsn}` value. Verified against OTP 29.0.5 (see oracle).
     // -----------------------------------------------------------------------
 
     #[test]
@@ -5660,7 +5660,7 @@ mod tests {
 
     #[test]
     fn guard_is_function_arity2_accepts_runtime_arity_expr() {
-        // OTP 29.0.1:
+        // OTP 29.0.5:
         //   F2 = fun(A, B) -> {A, B} end,
         //   MS = [{{'$1','$2'}, [{is_function,'$1','$2'}], ['$2']}],
         //   ets:match_spec_run([{F2,2},{F2,1},{foo,2},{F2,-1},{F2,a}],
@@ -5689,7 +5689,7 @@ mod tests {
 
     #[test]
     fn guard_is_function_arity2_negative_arity_guard_fails() {
-        // OTP 29.0.1: a negative arity expression compiles, then the
+        // OTP 29.0.5: a negative arity expression compiles, then the
         // `is_function/2` BIF raises badarg during evaluation. Match-spec
         // catches that as guard-fail, so the row is excluded.
         let closure = make_fun(2);
@@ -5703,7 +5703,7 @@ mod tests {
 
     #[test]
     fn guard_is_function_arity2_invalid_arity_is_not_false() {
-        // OTP 29.0.1: [{'==',{is_function,'$1',a},false}] selects nothing.
+        // OTP 29.0.5: [{'==',{is_function,'$1',a},false}] selects nothing.
         // The invalid arity guard-fails; it does not produce the boolean
         // `false` that the outer equality could match.
         let closure = make_fun(2);
@@ -5742,7 +5742,7 @@ mod tests {
     // erlang:is_record/2 exists -- erlang:match_spec_test reports
     // "Function is_record/2 does_not_exist.".
     //
-    // Empirically verified against OTP 29.0.1 (escript probe over a set
+    // Empirically verified against OTP 29.0.5 (escript probe over a set
     // table holding {foo,1,2}, {bar,1}, {baz}):
     //   {is_record,'$1',foo,3}         -> [{foo,1,2}]
     //   {is_record,'$1',foo,2}         -> []
@@ -5856,7 +5856,7 @@ mod tests {
     fn guard_is_record_3_nonatom_tag_guard_fails_not_raises() {
         // {is_record,'$1',42,3}: runtime badarg in is_record_3 -> guard-fail
         // (the row is excluded), NOT an error from select. Verified on OTP
-        // 29.0.1: select returns [].
+        // 29.0.5: select returns [].
         let spec = is_record_spec(int(42), int(3));
         assert!(
             spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
@@ -5868,7 +5868,7 @@ mod tests {
     #[test]
     fn guard_is_record_3_float_size_guard_fails() {
         // 3.0 is neither a small int nor an atom: is_record_3 raises badarg
-        // at runtime -> guard-fail. Verified on OTP 29.0.1: select returns [].
+        // at runtime -> guard-fail. Verified on OTP 29.0.5: select returns [].
         let spec = is_record_spec(atom("foo"), Term::float(3.0));
         assert!(
             spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
@@ -5880,7 +5880,7 @@ mod tests {
     #[test]
     fn guard_is_record_3_bignum_size_guard_fails() {
         // OTP's is_small rejects a bignum Size with badarg -> guard-fail.
-        // Verified on OTP 29.0.1 with 1 bsl 70: select returns [].
+        // Verified on OTP 29.0.5 with 1 bsl 70: select returns [].
         let big = Term::bigint(num_bigint::BigInt::from(1) << 70);
         let spec = is_record_spec(atom("foo"), big);
         assert!(
@@ -5893,7 +5893,7 @@ mod tests {
     #[test]
     fn guard_is_record_3_negative_size_is_false() {
         // A negative small Size takes the tuple arm and can never equal a
-        // tuple arity: false, not badarg. Verified on OTP 29.0.1.
+        // tuple arity: false, not badarg. Verified on OTP 29.0.5.
         let spec = is_record_spec(atom("foo"), int(-3));
         assert!(
             spec.run(&tuple(vec![tuple(vec![atom("foo"), int(1), int(2)])]))
@@ -5905,7 +5905,7 @@ mod tests {
     #[test]
     fn guard_is_record_3_size_is_an_expression() {
         // Size is a full guard expression: {'+',2,1} == 3. Verified on OTP
-        // 29.0.1: {is_record,'$1',foo,{'+',2,1}} matches {foo,1,2}.
+        // 29.0.5: {is_record,'$1',foo,{'+',2,1}} matches {foo,1,2}.
         let size_expr = tuple(vec![atom("+"), int(2), int(1)]);
         let spec = is_record_spec(atom("foo"), size_expr);
         assert!(
@@ -5918,7 +5918,7 @@ mod tests {
     #[test]
     fn guard_is_record_3_tag_from_bound_variable() {
         // Tag from a bound variable: head {'$1','$2','$3'} binds $1=foo for
-        // {foo,1,2}; guard {is_record,'$_','$1',3}. Verified on OTP 29.0.1.
+        // {foo,1,2}; guard {is_record,'$_','$1',3}. Verified on OTP 29.0.5.
         let head = tuple(vec![atom("$1"), atom("$2"), atom("$3")]);
         let guard = tuple(vec![atom("is_record"), atom("$_"), atom("$1"), int(3)]);
         let spec_term = build_spec(head, vec![guard], atom("$_"));
@@ -6062,13 +6062,13 @@ mod tests {
     // admits a BIF in body position whenever the DBIF_TABLE_BODY bit is
     // set (the context check at lines 5544-5552). So the type tests,
     // comparisons, and logical forms are all legal in body position and
-    // return booleans. Probed live against OTP 29.0.1, e.g.:
+    // return booleans. Probed live against OTP 29.0.5, e.g.:
     //   ets:select(T, [{'$1', [], [{is_record, '$1', foo, 3}]}])
     //     -> [false,false,true]   (rows {bar,1}, {baz}, {foo,1,2})
     // -----------------------------------------------------------------------
 
     /// Body `[{is_record, '$1', foo, 3}]` returns a boolean per row.
-    /// OTP 29.0.1 probe: [false,false,true] over {bar,1}, {baz}, {foo,1,2}.
+    /// OTP 29.0.5 probe: [false,false,true] over {bar,1}, {baz}, {foo,1,2}.
     #[test]
     fn body_is_record_returns_boolean_per_row() {
         let run_body = |t: &Term| {
@@ -6094,7 +6094,7 @@ mod tests {
     }
 
     /// Type tests in body position return booleans.
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   [{'$1', [], [{is_atom, {element, 1, '$1'}}]}] -> [true,true,true]
     ///   [{'$1', [], [{is_tuple, '$1'}]}]              -> [true,true,true]
     ///   [{'$1', [], [{is_list, '$1'}]}]               -> [false,false,false]
@@ -6130,7 +6130,7 @@ mod tests {
 
     /// Comparisons in body position return booleans, with the same
     /// arithmetic-vs-exact split as guard position.
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   [{{'$1','_','_'}, [], [{'==', '$1', foo}]}] -> [true]
     ///   [{'$1', [], [{'=:=', 1, 1.0}]}]             -> [false,false,false]
     ///   [{{'$1','_','_'}, [], [{'<', 1, '$1'}]}]    -> [true]  (number < atom)
@@ -6173,7 +6173,7 @@ mod tests {
 
     /// Logical forms in body position return booleans, including the
     /// short-circuit forms.
-    /// OTP 29.0.1 probe (rows {bar,1}, {baz}, {foo,1,2}):
+    /// OTP 29.0.5 probe (rows {bar,1}, {baz}, {foo,1,2}):
     ///   [{'not', {is_atom, '$1'}}]                                -> [true,true,true]
     ///   [{'andalso', {is_tuple,'$1'}, {is_record,'$1',foo,3}}]    -> [false,false,true]
     ///   [{'orelse', {is_record,'$1',foo,3}, {is_record,'$1',baz,1}}] -> [false,true,true]
@@ -6219,7 +6219,7 @@ mod tests {
 
     /// A boolean form is also legal as a comparison OPERAND in guard
     /// position (compile_expr is shared between guard operands and body).
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   [{'$1', [{'==', {is_tuple, '$1'}, true}], ['$1']}] -> all rows.
     #[test]
     fn boolean_form_as_comparison_operand_in_guard() {
@@ -6238,7 +6238,7 @@ mod tests {
     /// OTP matchCatch semantics: a runtime failure in a body sub-expression
     /// produces `'EXIT'` rather than dropping the row.
     ///
-    /// OTP 29.0.1 probe: `[{'$1', [], [{is_record,'$1',42,3}]}]` over
+    /// OTP 29.0.5 probe: `[{'$1', [], [{is_record,'$1',42,3}]}]` over
     /// `{foo,1,2}` -> `['EXIT']`.
     #[test]
     fn body_runtime_failure_substitutes_exit() {
@@ -6257,7 +6257,7 @@ mod tests {
     /// Trace-only guard_tab[] entries and trace special forms stay rejected
     /// in body position for the table dialect: OTP's `message/1` carries no
     /// DBIF_TABLE_* bit (dmc_message rejects DCOMP_TABLE), so ets:select
-    /// raises badarg. OTP 29.0.1 probe: {'EXIT', {badarg, ...}}.
+    /// raises badarg. OTP 29.0.5 probe: {'EXIT', {badarg, ...}}.
     #[test]
     fn body_trace_only_form_stays_rejected() {
         let body = list(vec![tuple(vec![atom("message"), atom("$1")])]);
@@ -6384,7 +6384,7 @@ mod tests {
 
     /// `{trace}` (arity 0) and `{trace, X}` (arity 1) are compile errors even in
     /// the trace dialect: OTP `dmc_trace` accepts arity 2 and 3 ONLY (probed
-    /// against OTP 29.0.1: `{trace, [call]}` -> badarg at `trace_pattern`).
+    /// against OTP 29.0.5: `{trace, [call]}` -> badarg at `trace_pattern`).
     #[test]
     fn trace_action_bad_arity_is_compile_error() {
         let one = list(vec![tuple(vec![atom("trace"), list(vec![atom("call")])])]);
@@ -6426,7 +6426,7 @@ mod tests {
     // matchTrue truth semantics + strict and/or/not/xor + andalso/orelse
     // passthrough.
     //
-    // All expected values probed live on OTP 29.0.1 (escript; ordered_set
+    // All expected values probed live on OTP 29.0.5 (escript; ordered_set
     // rows {k1,true}, {k2,false}, {k3,5}, {k4,[1,2]}):
     //
     //   guard [{'+',1,1}]             -> []                (matchTrue: not 'true')
@@ -6584,7 +6584,7 @@ mod tests {
         // dmc_and/dmc_or/dmc_andalso/dmc_orelse accept 1+ operands (tuple
         // arity >= 2); zero operands is a compile error ("Special form 'and'
         // called without arguments", the `a < 2` checks). Probed on OTP
-        // 29.0.1: {'and'}, {'andalso'}, and {'orelse'} guards all badarg.
+        // 29.0.5: {'and'}, {'andalso'}, and {'orelse'} guards all badarg.
         let and3 = tuple(vec![atom("and"), atom("true"), atom("true"), atom("true")]);
         assert_eq!(run_kv_guard(vec![and3], int(7)), Some(int(7)));
 
@@ -6693,7 +6693,7 @@ mod tests {
     /// Body-position non-boolean inside strict and/or substitutes 'EXIT' per
     /// OTP matchCatch. Previously tracked as a divergence; now fixed.
     ///
-    /// OTP 29.0.1 probe: body `[{'and',true,5}]` -> `['EXIT' x4]`.
+    /// OTP 29.0.5 probe: body `[{'and',true,5}]` -> `['EXIT' x4]`.
     #[test]
     fn body_strict_and_failure_substitutes_exit() {
         let and_body = tuple(vec![atom("and"), atom("true"), int(5)]);
@@ -6706,7 +6706,7 @@ mod tests {
 
     // =======================================================================
     // Additional guard_tab[] entries. Every expected value below was probed
-    // live against OTP 29.0.1 via ets:match_spec_run.
+    // live against OTP 29.0.5 via ets:match_spec_run.
     // =======================================================================
 
     fn binary(bytes: &[u8]) -> Term {
@@ -6990,7 +6990,7 @@ mod tests {
     fn body_binary_part3_out_of_bounds_substitutes_exit() {
         // OTP: OOB / negative-pos / over-long backward window raise badarg ->
         // in body position under matchCatch, 'EXIT' is substituted rather than
-        // dropping the row. OTP 29.0.1 probe: body [{binary_part,'$1',1,99}]
+        // dropping the row. OTP 29.0.5 probe: body [{binary_part,'$1',1,99}]
         // over {<<1,2,3,4>>} -> ['EXIT'].
         let bp3 = |pos: i64, len: i64| {
             let head = tuple(vec![atom("$1")]);
@@ -7046,7 +7046,7 @@ mod tests {
     // Guards are UNCHANGED: a failing guard still drops the row (do_catch
     // is 0 during guard evaluation).
     //
-    // All shapes below were probed live against OTP 29.0.1 and are the
+    // All shapes below were probed live against OTP 29.0.5 and are the
     // authoritative oracle.
     // =======================================================================
 
@@ -7070,7 +7070,7 @@ mod tests {
         spec.run(&tuple(vec![v1, v2]))
     }
 
-    /// Probe 1 (OTP 29.0.1): body `[{is_record,'$1',42,3}]` over 3 atom rows
+    /// Probe 1 (OTP 29.0.5): body `[{is_record,'$1',42,3}]` over 3 atom rows
     /// yields `['EXIT','EXIT','EXIT']`.
     ///
     /// `is_record/4` in body position applies the record test and returns a
@@ -7095,7 +7095,7 @@ mod tests {
         assert_eq!(run_body_expr(body, atom("c")), Some(atom("EXIT")));
     }
 
-    /// Probe 2 (OTP 29.0.1): body `[{{a,{hd,'$1'}}}]` over a non-list row
+    /// Probe 2 (OTP 29.0.5): body `[{{a,{hd,'$1'}}}]` over a non-list row
     /// yields `[{a,'EXIT'}]`.
     ///
     /// The inner `{hd,'$1'}` raises because `'$1'` is not a list; 'EXIT' is
@@ -7117,7 +7117,7 @@ mod tests {
         );
     }
 
-    /// Probe 3a (OTP 29.0.1): body `[{'and',true,5}]` over 4 rows yields
+    /// Probe 3a (OTP 29.0.5): body `[{'and',true,5}]` over 4 rows yields
     /// `['EXIT','EXIT','EXIT','EXIT']`.
     ///
     /// `{'and',true,5}`: the operand `5` is not a boolean, so `matchAnd`
@@ -7138,7 +7138,7 @@ mod tests {
         }
     }
 
-    /// Probe 3b (OTP 29.0.1): body `[{'or',true,5}]` over 4 rows yields
+    /// Probe 3b (OTP 29.0.5): body `[{'or',true,5}]` over 4 rows yields
     /// `['EXIT','EXIT','EXIT','EXIT']`.
     #[test]
     fn body_or_with_nonbool_operand_substitutes_exit() {
@@ -7153,7 +7153,7 @@ mod tests {
         }
     }
 
-    /// Probe 3c (OTP 29.0.1): body `[{'xor',true,5}]` over 4 rows yields
+    /// Probe 3c (OTP 29.0.5): body `[{'xor',true,5}]` over 4 rows yields
     /// `['EXIT','EXIT','EXIT','EXIT']`.
     #[test]
     fn body_xor_with_nonbool_operand_substitutes_exit() {
@@ -7168,7 +7168,7 @@ mod tests {
         }
     }
 
-    /// Probe 4 (OTP 29.0.1): body `[{'not','$2'}]` over rows binding '$2' to
+    /// Probe 4 (OTP 29.0.5): body `[{'not','$2'}]` over rows binding '$2' to
     /// `true`, `false`, `5`, `[1,2]` yields `[false, true, 'EXIT', 'EXIT']`
     /// (sorted: `'EXIT' < false < true` in BEAM term order).
     ///
@@ -7279,7 +7279,7 @@ mod tests {
     // A failing sub-expression INSIDE a body list element must produce 'EXIT'
     // for that element (body do_catch model), not drop the whole row.
     //
-    // OTP 29.0.1 probes (all confirmed live):
+    // OTP 29.0.5 probes (all confirmed live):
     //   body [[{hd,'$1'}, foo]] over {not_a_list}   -> [['EXIT', foo]]
     //   body [[{hd,'$1'}]]      over {not_a_list}   -> [['EXIT']]
     //   body [['$1', {'+','$1',1}]] over {not_a_num} -> [[not_a_num, 'EXIT']]
@@ -7289,7 +7289,7 @@ mod tests {
     // the surrounding list cons cell is still built.
     // -----------------------------------------------------------------------
 
-    /// OTP 29.0.1: body `[[{hd,'$1'}, foo]]` over `{not_a_list}` ->
+    /// OTP 29.0.5: body `[[{hd,'$1'}, foo]]` over `{not_a_list}` ->
     /// `[['EXIT', foo]]`.
     ///
     /// `{hd,'$1'}` raises because `$1 = not_a_list` is not a list.  Under body
@@ -7310,7 +7310,7 @@ mod tests {
         );
     }
 
-    /// OTP 29.0.1: body `[[{hd,'$1'}]]` over `{not_a_list}` -> `[['EXIT']]`.
+    /// OTP 29.0.5: body `[[{hd,'$1'}]]` over `{not_a_list}` -> `[['EXIT']]`.
     ///
     /// Single-element list; the only element fails -> `['EXIT']`.
     #[test]
@@ -7326,7 +7326,7 @@ mod tests {
         );
     }
 
-    /// OTP 29.0.1: body `[['$1', {'+','$1',1}]]` over `{not_a_number}` ->
+    /// OTP 29.0.5: body `[['$1', {'+','$1',1}]]` over `{not_a_number}` ->
     /// `[[not_a_number, 'EXIT']]`.
     ///
     /// `$1` evaluates to the bound atom (infallible); `{'+','$1',1}` raises
@@ -7348,7 +7348,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Map patterns (head) and map constructors (body)
     //
-    // Differential battery against OTP 29.0.1 (`ets:test_ms`). Maps in
+    // Differential battery against OTP 29.0.5 (`ets:test_ms`). Maps in
     // match-spec heads do a SUBSET match binding value sub-patterns; in body
     // position maps are constructed with both keys and values as expressions.
     // -----------------------------------------------------------------------
@@ -7357,7 +7357,7 @@ mod tests {
         Term::map_from_pairs(pairs)
     }
 
-    /// OTP 29.0.1: `[{#{a=>'$1'},[],['$1']}]` over `#{a=>1,b=>2}` -> `{ok,1}`.
+    /// OTP 29.0.5: `[{#{a=>'$1'},[],['$1']}]` over `#{a=>1,b=>2}` -> `{ok,1}`.
     /// A map head pattern binds the value sub-pattern; extra keys are ignored.
     #[test]
     fn map_head_pattern_binds_value_and_ignores_extra_keys() {
@@ -7368,7 +7368,7 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(int(1)));
     }
 
-    /// OTP 29.0.1: a map pattern key absent from the object -> `{ok,false}`
+    /// OTP 29.0.5: a map pattern key absent from the object -> `{ok,false}`
     /// (the clause does not match), NOT an exception.
     #[test]
     fn map_head_pattern_absent_key_no_match() {
@@ -7379,7 +7379,7 @@ mod tests {
         assert_eq!(spec.run(&obj), None);
     }
 
-    /// OTP 29.0.1: `[{#{a=>1},[],[matched]}]` matches `#{a=>1}` but excludes
+    /// OTP 29.0.5: `[{#{a=>1},[],[matched]}]` matches `#{a=>1}` but excludes
     /// `#{a=>2}` -- a literal value in a map pattern is matched exactly.
     #[test]
     fn map_head_pattern_literal_value_matches_exactly() {
@@ -7393,7 +7393,7 @@ mod tests {
         assert_eq!(spec.run(&map(vec![(atom("a"), int(2))])), None);
     }
 
-    /// OTP 29.0.1: an empty map pattern `#{}` matches any map (`{ok,matched}`)
+    /// OTP 29.0.5: an empty map pattern `#{}` matches any map (`{ok,matched}`)
     /// but excludes a non-map object (`{ok,false}`).
     #[test]
     fn map_head_empty_pattern_matches_any_map_only() {
@@ -7407,7 +7407,7 @@ mod tests {
         assert_eq!(spec.run(&tuple(vec![atom("a"), int(1)])), None);
     }
 
-    /// OTP 29.0.1: a map pattern nested inside a tuple head still binds:
+    /// OTP 29.0.5: a map pattern nested inside a tuple head still binds:
     /// `[{{row,#{k=>'$1'}},[],['$1']}]` over `{row,#{k=>9}}` -> `{ok,9}`.
     #[test]
     fn map_head_pattern_nested_in_tuple_binds() {
@@ -7418,7 +7418,7 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(int(9)));
     }
 
-    /// OTP 29.0.1: a value bound by a map pattern flows into a guard:
+    /// OTP 29.0.5: a value bound by a map pattern flows into a guard:
     /// `[{#{a=>'$1'},[{'>','$1',3}],['$1']}]` over `#{a=>5}` -> `{ok,5}`.
     #[test]
     fn map_head_bound_value_usable_in_guard() {
@@ -7430,7 +7430,7 @@ mod tests {
         assert_eq!(spec.run(&map(vec![(atom("a"), int(1))])), None);
     }
 
-    /// OTP 29.0.1: a `'$N'` variable in a map head KEY is a compile error
+    /// OTP 29.0.5: a `'$N'` variable in a map head KEY is a compile error
     /// ("Variable found in map key."); `'_'` is "Underscore found in map key.".
     #[test]
     fn map_head_variable_or_underscore_key_is_compile_error() {
@@ -7445,7 +7445,7 @@ mod tests {
         assert!(err.contains("Underscore found in map key"), "got: {err}");
     }
 
-    /// OTP 29.0.1: body `[#{first=>'$1',second=>'$2'}]` over `{x,1,2}` builds
+    /// OTP 29.0.5: body `[#{first=>'$1',second=>'$2'}]` over `{x,1,2}` builds
     /// `#{first=>1,second=>2}` -- map construction substitutes bound values.
     #[test]
     fn map_body_construct_substitutes_bound_values() {
@@ -7463,7 +7463,7 @@ mod tests {
         );
     }
 
-    /// OTP 29.0.1: body `[#{sum=>{'+','$1','$2'}}]` over `{x,1,2}` builds
+    /// OTP 29.0.5: body `[#{sum=>{'+','$1','$2'}}]` over `{x,1,2}` builds
     /// `#{sum=>3}` -- a map value is a full expression (evaluated call).
     #[test]
     fn map_body_value_is_evaluated_expression() {
@@ -7476,7 +7476,7 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(map(vec![(atom("sum"), int(3))])));
     }
 
-    /// OTP 29.0.1: body `[#{'$1'=>'$2'}]` over `{x,k1,9}` builds `#{k1=>9}` --
+    /// OTP 29.0.5: body `[#{'$1'=>'$2'}]` over `{x,k1,9}` builds `#{k1=>9}` --
     /// a map body KEY is also a full expression (variable substitution legal,
     /// unlike head keys).
     #[test]
@@ -7489,7 +7489,7 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(map(vec![(atom("k1"), int(9))])));
     }
 
-    /// OTP 29.0.1: body `[#{k=>{hd,'$1'}}]` over `{x,a}` builds `#{k=>'EXIT'}`
+    /// OTP 29.0.5: body `[#{k=>{hd,'$1'}}]` over `{x,a}` builds `#{k=>'EXIT'}`
     /// -- a failing map VALUE substitutes 'EXIT' under matchCatch, the map is
     /// still produced.
     #[test]
@@ -7503,7 +7503,7 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(map(vec![(atom("k"), atom("EXIT"))])));
     }
 
-    /// OTP 29.0.1: body `[#{outer=>#{inner=>'$1'}}]` over `{x,1}` builds
+    /// OTP 29.0.5: body `[#{outer=>#{inner=>'$1'}}]` over `{x,1}` builds
     /// `#{outer=>#{inner=>1}}` -- nested map construction.
     #[test]
     fn map_body_nested_construction() {
@@ -7517,7 +7517,7 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(expected));
     }
 
-    /// OTP 29.0.1: body `[{map_get,y,'$_'}]` over `#{x=>1}` -> `{ok,'EXIT'}`
+    /// OTP 29.0.5: body `[{map_get,y,'$_'}]` over `#{x=>1}` -> `{ok,'EXIT'}`
     /// (badkey under matchCatch in body position). The row is kept; 'EXIT' is
     /// the result. (In guard position the same failure excludes the row.)
     #[test]
@@ -7531,7 +7531,7 @@ mod tests {
 
     /// Guard-position counterpart: `[{'$1',[{'==',{map_get,y,'$1'},1}],['$1']}]`
     /// over `#{x=>1}` -> `{ok,false}` (the missing-key failure excludes the row,
-    /// no 'EXIT'). Probed on OTP 29.0.1.
+    /// no 'EXIT'). Probed on OTP 29.0.5.
     #[test]
     fn map_get_guard_missing_key_excludes_row() {
         let map_get = tuple(vec![atom("map_get"), atom("y"), atom("$1")]);
@@ -7547,7 +7547,7 @@ mod tests {
     /// `{x,#{a=>1,b=>2}}` -> `{ok,x}`. The const-wrapped map is a literal whose
     /// `==` uses BEAM term equality (sorted-key invariant), so it matches even
     /// though the literal was written in a different key order. Probed on OTP
-    /// 29.0.1.
+    /// 29.0.5.
     #[test]
     fn map_const_value_compares_key_order_independently() {
         let head = tuple(vec![atom("$1"), atom("$2")]);

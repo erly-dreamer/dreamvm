@@ -29,7 +29,7 @@
 //! `application_master.beam` (booted on a live scheduler, ADR 0012) -- no mocks.
 //! Each probe records the observable sequence (callback order, phase args, the
 //! node-down decision) and pattern-matches it against a value captured from
-//! OTP 29.0.1 (the `mise.toml` pin) by running the identical fixture under
+//! OTP 29.0.5 (the `mise.toml` pin) by running the identical fixture under
 //! `erl -noshell`. A divergence surfaces as a `badmatch` localised to the call.
 //!
 //! ## OTP transcripts (the captured oracle values, verbatim, for review)
@@ -253,7 +253,7 @@ fn assert_pass(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str)
         ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
         other => panic!(
             "{module_name}:run/0 expected atom `pass`; got: {other:?}\n\
-             A deep application-lifecycle call diverged from OTP 29.0.1 \
+             A deep application-lifecycle call diverged from OTP 29.0.5 \
              (see the probe's docstring transcript)."
         ),
     }
@@ -306,7 +306,7 @@ const SP_DOT_APP: &str = r#"{application, sp,
   {env, []}]}.
 "#;
 
-/// start_phases probe. The recorded callback sequence is the OTP 29.0.1 oracle:
+/// start_phases probe. The recorded callback sequence is the OTP 29.0.5 oracle:
 /// `start/2` first (Type=normal), then `start_phase/3` once per declared phase
 /// in order, each with Type=normal and the phase's args.
 const SP_PROBE_SRC: &str = r#"-module(sp_probe).
@@ -393,7 +393,7 @@ const CHILD_DOT_APP: &str = r#"{application, child,
   {env, []}]}.
 "#;
 
-/// included_applications probe. OTP 29.0.1 contract:
+/// included_applications probe. OTP 29.0.5 contract:
 ///   - load(inc) auto-loads child (transitive include load).
 ///   - get_key(inc, included_applications) => {ok,[child]}.
 ///   - get_key(child, included_applications) => {ok,[]}.
@@ -485,7 +485,7 @@ const ENV_DOT_APP: &str = r#"{application, env,
   {env, [{k1, from_app}, {k2, app_only}]}]}.
 "#;
 
-/// env precedence + bulk set_env + prep_stop probe. OTP 29.0.1 contract:
+/// env precedence + bulk set_env + prep_stop probe. OTP 29.0.5 contract:
 ///   - .app env is the floor; set_env/3 overrides; get_env/3 echoes default;
 ///     get_all_env reflects merged view.
 ///   - bulk set_env/1 ([{App,[{K,V}]}]) sets multiple keys.
@@ -577,7 +577,7 @@ const CC_DOT_APP: &str = r#"{application, cc,
   {env, [{a, 1}, {b, 2}]}]}.
 "#;
 
-/// config_change/3 probe. OTP 29.0.1 oracle (captured against the same flow):
+/// config_change/3 probe. OTP 29.0.5 oracle (captured against the same flow):
 /// after changing a->10, removing b, adding c=3, the callback receives
 /// `Changed=[{a,10}]`, `New=[{c,3}]`, `Removed=[b]`.
 const CC_PROBE_SRC: &str = r#"-module(cc_probe).
@@ -695,7 +695,7 @@ fn run_crash_scenario(
     node_down
 }
 
-/// The full start-type x exit-reason crash matrix. OTP 29.0.1:
+/// The full start-type x exit-reason crash matrix. OTP 29.0.5:
 ///   temporary: never down. transient: down only on abnormal. permanent: always down.
 #[test]
 fn application_crash_matrix_matches_otp() {
@@ -718,7 +718,7 @@ fn application_crash_matrix_matches_otp() {
         assert_eq!(
             got, *expected_down,
             "crash matrix divergence: start_type={start_type} reason={reason} \
-             expected node_down={expected_down}, got {got} (OTP 29.0.1 oracle)"
+             expected node_down={expected_down}, got {got} (OTP 29.0.5 oracle)"
         );
     }
 }

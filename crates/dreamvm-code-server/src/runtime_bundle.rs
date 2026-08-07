@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn only_otp_profiles_may_carry_the_optional_boot_image() {
         let error = RuntimeBundle::minimal(ApplicationBundle::empty())
-            .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
+            .with_otp_boot_image(b"optional".as_slice(), "29.0.5")
             .unwrap_err();
         assert_eq!(
             error,
@@ -512,7 +512,7 @@ mod tests {
         let otp_zip = zip("lib/stdlib-1/ebin/lists.beam", b"OTP");
         let otp = RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty())
             .unwrap()
-            .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
+            .with_otp_boot_image(b"optional".as_slice(), "29.0.5")
             .unwrap();
         assert!(otp.has_otp_boot_image());
 
@@ -534,7 +534,7 @@ mod tests {
         let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
         let elixir = RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty())
             .unwrap()
-            .with_otp_boot_image(b"optional".as_slice(), "29.0.1")
+            .with_otp_boot_image(b"optional".as_slice(), "29.0.5")
             .unwrap();
         assert!(elixir.has_otp_boot_image());
     }

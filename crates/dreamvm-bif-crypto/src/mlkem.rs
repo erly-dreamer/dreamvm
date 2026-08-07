@@ -9,7 +9,7 @@
 //! crypto:decapsulate_key(mlkem768, DecapKey, Ciphertext) -> SharedSecret
 //! ```
 //!
-//! ## OTP semantics (OTP 29.0.1)
+//! ## OTP semantics (OTP 29.0.5)
 //!
 //! - `generate_key/2` (the `/3` form with `PrivKeyIn = undefined`) returns
 //!   `{PublicKey, PrivKey}` where `PublicKey` is the raw FIPS 203 *encapsulation
@@ -28,7 +28,7 @@
 //!
 //! ## Scheduling
 //!
-//! OTP 29.0.1 registers `evp_generate_key_nif`, `encapsulate_key_nif`, and
+//! OTP 29.0.5 registers `evp_generate_key_nif`, `encapsulate_key_nif`, and
 //! `decapsulate_key_nif` as ordinary NIFs (flags `0`). None of their EVP
 //! implementations reschedules itself onto a dirty CPU scheduler. DREAM keeps
 //! the same split: binary-shape and fixed-width key decoding, key generation,
@@ -43,7 +43,7 @@
 //! internal threshold, this scheduling choice must be reviewed against that
 //! pinned source rather than inferred from the algorithm family.
 //!
-//! ## Byte layout (verified against OTP 29.0.1)
+//! ## Byte layout (verified against OTP 29.0.5)
 //!
 //! OTP emits the *raw FIPS 203 byte encodings* (no DER/PKCS#8 wrapper):
 //!
@@ -300,7 +300,7 @@ mod tests {
     /// with the FIPS 203 byte sizes OTP emits, for all three parameter sets.
     #[test]
     fn roundtrip_all_variants() {
-        // (atom, ek, dk, ct, ss) sizes from FIPS 203 / OTP 29.0.1.
+        // (atom, ek, dk, ct, ss) sizes from FIPS 203 / OTP 29.0.5.
         let cases = [
             ("mlkem512", 800usize, 1632usize, 768usize),
             ("mlkem768", 1184, 2400, 1088),

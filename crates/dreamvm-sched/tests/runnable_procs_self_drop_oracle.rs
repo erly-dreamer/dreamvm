@@ -14,7 +14,7 @@
 //! as the profiler never receives profile messages about its own
 //! runnable<->non-runnable transitions.
 //!
-//! Empirically confirmed against OTP 29.0.1 (mise-pinned): a self-registered
+//! Empirically confirmed against OTP 29.0.5 (mise-pinned): a self-registered
 //! `[runnable_procs]` profiler that spawns a busy worker collects only
 //! `{profile, Worker, ...}` messages -- `self_msgs = 0`.
 //!
@@ -170,10 +170,9 @@ fn system_profile_runnable_procs_drops_self_messages() {
         match sched.run_one() {
             RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
             RunResult::Exception(pid, err) if pid == worker => panic!("worker raised: {err:?}"),
-            RunResult::Drained
-                if worker_exited => {
-                    break;
-                }
+            RunResult::Drained if worker_exited => {
+                break;
+            }
             _ => {}
         }
     }

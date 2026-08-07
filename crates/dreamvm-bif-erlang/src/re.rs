@@ -75,7 +75,7 @@
 //! `fancy-regex` covers most PCRE constructs OTP code exercises (lookaround,
 //! backreferences, named groups, conditionals, atomic groups, possessive
 //! quantifiers, `\K`, `\R`, POSIX classes, `\p{...}`, inline flags, comments,
-//! all verified against OTP 29.0.1 in `tests/oracles/re_oracle.toml`). The
+//! all verified against OTP 29.0.5 in `tests/oracles/re_oracle.toml`). The
 //! constructs it cannot do are surfaced as typed errors (`{error, _}` /
 //! `badarg`), never a silent mismatch:
 //!
@@ -94,14 +94,14 @@
 //!   NOT recurse, so a balanced-paren pattern matches the WRONG span -- a
 //!   silent wrong answer (the worst case). DREAM rejects it at compile time
 //!   (`{error, {Reason, Pos}}`); on the inline run path it raises `badarg`,
-//!   never a plausible but wrong `nomatch`. Probed OTP 29.0.1:
+//!   never a plausible but wrong `nomatch`. Probed OTP 29.0.5:
 //!   `re:run("(a(b)c)","\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`.
 //! - **Subroutine calls `(?1)`, `(?+1)`, `(?-1)`, `(?&name)`, `(?P>name)`
 //!   fail to compile** (an honest `fancy-regex` parse error surfaced as
 //!   `{error, _}`). OTP supports them; DREAM does not. This is a bounded gap,
 //!   not a silent-mismatch risk -- no extra guard needed.
 //!
-//! ## Bounded known divergences (probed OTP 29.0.1, fixed where tractable)
+//! ## Bounded known divergences (probed OTP 29.0.5, fixed where tractable)
 //!
 //! - **`anchored` + `global` (bounded gap).** DREAM implements `anchored` by
 //!   prepending `\A` (absolute string start). For a single match this is
@@ -135,7 +135,7 @@
 //! the still-live magic binary in the node; DREAM mirrors that via a node-local
 //! `Weak`-keyed registry (see [`regex_registry`]): an in-session round-trip
 //! re-attaches and runs, while a pattern whose program has been GC'd (or whose
-//! compiling process has died) fails with `badarg`, exactly as OTP 29.0.1 does.
+//! compiling process has died) fails with `badarg`, exactly as OTP 29.0.5 does.
 //!
 //! ## Option coverage (OTP 29)
 //!
@@ -286,7 +286,7 @@ impl CompiledRegex {
 /// the magic-ref doc in `dreamvm-term`), so a rehydrated MP carries a
 /// payload-less ref. OTP behaves the same way -- it serialises the magic ref
 /// alone and, on decode, re-attaches it to the still-live magic binary in the
-/// node. Verified against OTP 29.0.1: an in-session round-trip runs, but a
+/// node. Verified against OTP 29.0.5: an in-session round-trip runs, but a
 /// pattern whose program has been garbage-collected (or whose compiling process
 /// has died) fails with `badarg` even in the same session, because there is no
 /// live magic binary to re-attach to.
@@ -391,7 +391,7 @@ where
 /// `erlang:iolist_to_binary/1` semantics -- a (possibly improper-tail-binary)
 /// list whose elements are bytes (0..=255), binaries, or nested iodata lists.
 /// Integers outside 0..=255 raise `badarg` (probed: `re:run([256],"x")` ->
-/// `badarg` on OTP 29.0.1), matching `collect_iolist`'s `Err` path. The
+/// `badarg` on OTP 29.0.5), matching `collect_iolist`'s `Err` path. The
 /// latin1-vs-UTF-8 interpretation of those bytes happens downstream in
 /// [`Subject::decode`], not here -- this stage is byte-faithful.
 ///
@@ -424,7 +424,7 @@ fn term_to_bytes(term: &Term, unicode: bool) -> Option<Vec<u8>> {
 /// codepoints, but an EMBEDDED BINARY in the iodata passes through raw, so a
 /// binary carrying non-UTF-8 bytes reaches the engine unvalidated. OTP rejects
 /// that: `re:run/replace/split` raise `badarg` and `re:compile` returns a
-/// UTF-8 `{error, {Reason, 0}}` tuple (probed OTP 29.0.1:
+/// UTF-8 `{error, {Reason, 0}}` tuple (probed OTP 29.0.5:
 /// `re:run(<<255,97>>,"a",[unicode])` -> `badarg`;
 /// `re:compile(<<255,97>>,[unicode])` -> `{error, {"UTF-8 error...", 0}}`).
 /// Without `unicode` the bytes are latin1 and never invalid, so this is a
@@ -932,7 +932,7 @@ fn escape_regex_meta(c: char, out: &mut String) {
 /// `\Q...\E` (it parse-errors on `\Q`).
 ///
 /// Everything between `\Q` and `\E` is a literal string in PCRE2/OTP (probed
-/// OTP 29.0.1: `re:run("a.b","a\\Q.\\Eb",...)` -> `{match,[{0,3}]}`;
+/// OTP 29.0.5: `re:run("a.b","a\\Q.\\Eb",...)` -> `{match,[{0,3}]}`;
 /// `re:run("a.+b","\\Qa.+b\\E",...)` -> `{match,[{0,4}]}`). Each quoted char is
 /// re-emitted with metacharacter escaping (`escape_regex_meta`). An
 /// unterminated `\Q` (no closing `\E`) quotes to end-of-pattern, matching PCRE.
@@ -941,7 +941,7 @@ fn escape_regex_meta(c: char, out: &mut String) {
 /// (`translate_backrefs`, `translate_ascii_classes`, `translate_pcre_quirks`,
 /// `rewrite_no_auto_capture`) never see the raw quoted text and misread a
 /// quoted `[` / `\g{` / `(` as a real metaconstruct. PCRE recognises `\Q`
-/// EVERYWHERE, including inside a character class (probed OTP 29.0.1:
+/// EVERYWHERE, including inside a character class (probed OTP 29.0.5:
 /// `re:run("]","[\\Q]")` raises because the `\Q` quotes the `]`, leaving the
 /// class unterminated), so the walk does not track class state -- every `\Q`
 /// is a quote start. Each quoted char is emitted via `escape_regex_meta`,
@@ -1119,7 +1119,7 @@ fn translate_pcre_quirks(pat: &str) -> String {
                 // natively by `fancy-regex` and must pass through verbatim --
                 // escaping the inner `[` to `\[` would silently turn the POSIX
                 // class into a literal `[` plus `:name:`, so `[[:alpha:]]+`
-                // would `nomatch` where OTP matches (probed OTP 29.0.1:
+                // would `nomatch` where OTP matches (probed OTP 29.0.5:
                 // `re:run("abc123","[[:alpha:]]+",...)` -> `{match,[{0,3}]}`).
                 // Any other interior `[` (e.g. the `prim_tty` ANSI_REGEXP
                 // `[[\]()#;?]*`) is literal in PCRE and `fancy-regex` rejects
@@ -1189,7 +1189,7 @@ fn posix_class_end(bytes: &[u8], start: usize) -> Option<usize> {
 ///   plain literal, not whitespace it might itself ignore).
 /// - Other escapes (`\t`, `\d`, `\1`, ...) pass through verbatim.
 ///
-/// Probed OTP 29.0.1: `re:run("a b","a\\ b",[extended])` -> `{match,[{0,3}]}`;
+/// Probed OTP 29.0.5: `re:run("a b","a\\ b",[extended])` -> `{match,[{0,3}]}`;
 /// `re:run("a b","a[ ]b",[extended])` -> `{match,[{0,3}]}`;
 /// `re:run("ab","a # c\nb",[extended])` -> `{match,[{0,2}]}`.
 fn translate_extended(pat: &str) -> String {
@@ -1224,7 +1224,7 @@ fn translate_extended(pat: &str) -> String {
             // unescaped `)`. Pass it through verbatim so the `#` inside is not
             // mistaken for a line comment and the whole group stays intact for
             // the engine (fancy-regex strips it). PCRE keeps `(?#...)` working
-            // under `extended` (probed OTP 29.0.1: `re:run("ab","a(?# c )b",
+            // under `extended` (probed OTP 29.0.5: `re:run("ab","a(?# c )b",
             // [extended])` -> `{match,[{0,2}]}`).
             '(' if chars.peek() == Some(&'?') => {
                 out.push('(');
@@ -1371,7 +1371,7 @@ fn rewrite_brace_backref(body: &str, allow_numeric: bool) -> Option<String> {
 /// under the `unicode` option. Only `ucp` widens them to Unicode-property
 /// classes. `fancy-regex`/`regex` default to the Unicode-aware versions, so to
 /// match OTP without `ucp` we expand each escape to its explicit ASCII set
-/// (probed OTP 29.0.1: `re:run("café","\\w+",[unicode])` ->
+/// (probed OTP 29.0.5: `re:run("café","\\w+",[unicode])` ->
 /// `{match,[<<"caf">>]}`, not `café`; `re:run("１２３","\\d+",[unicode])` ->
 /// `nomatch`).
 ///
@@ -1485,7 +1485,7 @@ impl From<fancy_regex::Error> for RegexError {
 /// Whole-pattern recursion `(?R)` (and the equivalent `(?0)`) is the prime
 /// case: `fancy-regex` accepts `(?R)` as a token but does NOT recurse, so a
 /// balanced-paren pattern like `\((?:[^()]|(?R))*\)` matches the wrong span
-/// (probed OTP 29.0.1: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` ->
+/// (probed OTP 29.0.5: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` ->
 /// `{match,[{0,7}]}`; fancy-regex yields `{2,3}` -- a silent wrong answer).
 /// `(?0)` already fails to compile in fancy-regex, but is rejected here too so
 /// the honest-error boundary is explicit rather than incidental.
@@ -1544,7 +1544,7 @@ fn reject_unsupported_pcre(pat: &str) -> Result<(), RegexError> {
 /// default `BSR_UNICODE`), so this pass only runs when `bsr_anycrlf` was
 /// requested. The atomic group `(?>...)` with the CRLF alternative FIRST
 /// mirrors PCRE2's atomic `\R`: once `\r\n` is consumed it is never split into
-/// `\r` + `\n` on backtracking (probed OTP 29.0.1:
+/// `\r` + `\n` on backtracking (probed OTP 29.0.5:
 /// `re:run("\r\n","\\R",[bsr_anycrlf,{capture,all,index}])` -> `{match,[{0,2}]}`).
 ///
 /// `\R` outside a character class is the only valid PCRE placement; an interior
@@ -1623,7 +1623,7 @@ fn has_inline_multiline_toggle(pat: &str) -> bool {
 /// immediately before a single trailing newline" semantics, which `fancy-regex`
 /// does not provide (its non-multiline `$` is `\z`, the absolute end only; it
 /// has no `\Z` at all). The faithful form is the zero-width lookahead
-/// `(?=\n?\z)` (probed OTP 29.0.1: `re:run("a\n","a$")` -> `{match,[{0,1}]}`;
+/// `(?=\n?\z)` (probed OTP 29.0.5: `re:run("a\n","a$")` -> `{match,[{0,1}]}`;
 /// `re:run("a\n\n","a$")` -> `nomatch`; `re:run("a","a$")` -> `{match,[{0,1}]}`).
 ///
 /// - `rewrite_dollar` rewrites bare `$`. The caller sets it only for the `lf`
@@ -1686,7 +1686,7 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // `ignore_whitespace` flag: the `regex`-crate flag drops even an ESCAPED
     // space (`a\ b` -> `ab`, a silent mismatch) and rejects whitespace inside a
     // class (`a[ ]b` -> compile error), neither of which is PCRE behaviour
-    // (probed OTP 29.0.1: `re:run("a b","a\\ b",[extended])` -> `{match,...}`;
+    // (probed OTP 29.0.5: `re:run("a b","a\\ b",[extended])` -> `{match,...}`;
     // `re:run("a b","a[ ]b",[extended])` -> `{match,...}`). Runs after `\Q...\E`
     // expansion so quoted whitespace stays literal.
     let extended_owned;
@@ -1717,7 +1717,7 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         // required to match before or at the first newline in the subject
         // string, though the matched text may continue over the newline."
         // i.e. the match START must precede the first `\n`; the span may run
-        // past it. Probed OTP 29.0.1:
+        // past it. Probed OTP 29.0.5:
         //   re:run("xyabcz\nq","abc",[firstline]) -> {match,[{2,3}]} (starts in
         //     the first line, mid-line is fine),
         //   re:run("xyz\nabc","abc",[firstline]) -> nomatch (start is on line 2),
@@ -1866,7 +1866,7 @@ fn compile_inner_with_minter(
 ) -> Result<Term, Exception> {
     // An unrecognised option raises `error:badarg` -- NOT a `{error, badopt}`
     // tuple. OTP's `re:compile/2` is a NIF whose C BIF rejects unknown options
-    // by raising (probed OTP 29.0.1: `re:compile(<<"a">>,[bogus])` ->
+    // by raising (probed OTP 29.0.5: `re:compile(<<"a">>,[bogus])` ->
     // `error:badarg`; `re.erl` throws `badopt` -> `badarg_with_cause`, lines
     // 1144/1435). The `{error, _}` shape is reserved for a real PATTERN error
     // (`{ErrString, Position}`), never an option error.
@@ -1880,7 +1880,7 @@ fn compile_inner_with_minter(
     // (UTF-8-encoded codepoints); otherwise it is latin1 bytes.
     //
     // A non-iodata pattern term (atom, oversized integer, tuple) raises
-    // `badarg` -- `re:compile(foo)` raises (probed OTP 29.0.1). But a valid
+    // `badarg` -- `re:compile(foo)` raises (probed OTP 29.0.5). But a valid
     // iodata pattern that is invalid UTF-8 under `unicode` does NOT raise; OTP
     // returns a `{error, {Reason, 0}}` tuple (`re:compile(<<255,97>>,[unicode])`
     // -> `{error,{"UTF-8 error: illegal byte (0xfe or 0xff)",0}}`), so emit the
@@ -1911,7 +1911,7 @@ fn compile_inner_with_minter(
             if flags.export {
                 // OTP returns an exportable 5-tuple
                 // `{re_exported_pattern, HeaderBin, SourceBin, OrigOpts,
-                // EncodedBin}` (probed OTP 29.0.1). DREAM is not PCRE2-backed,
+                // EncodedBin}` (probed OTP 29.0.5). DREAM is not PCRE2-backed,
                 // so the header (idx 1) and encoded-blob (idx 4) binaries carry
                 // no engine state -- `:re.import/1` recompiles from `SourceBin`
                 // (idx 2) under `OrigOpts` (idx 3) regardless. OTP keeps the
@@ -1929,7 +1929,7 @@ fn compile_inner_with_minter(
                 return Ok(ok_tuple(exported));
             }
             // OTP's `mp()` is the 5-tuple `{re_pattern, NumSubpatterns, Unicode,
-            // _, MagicRef}` (probed OTP 29.0.1: `(a)(b)c` -> `{re_pattern,2,0,0,
+            // _, MagicRef}` (probed OTP 29.0.5: `(a)(b)c` -> `{re_pattern,2,0,0,
             // #Ref<...>}`, `[unicode]` -> `{re_pattern,0,1,0,#Ref<...>}`).
             // `NumSubpatterns` is the capture-group count (excluding group 0);
             // the 4th field is 0 in every probed case. The 5th element is a
@@ -1958,7 +1958,7 @@ fn compile_inner_with_minter(
 
 /// Build OTP's `re:compile` error reason from a [`RegexError`].
 ///
-/// OTP shape (probed against OTP 29.0.1):
+/// OTP shape (probed against OTP 29.0.5):
 /// `re:compile("[")` -> `{error, {"missing terminating ] for character
 /// class", 1}}` -- a 2-tuple of a charlist message and a byte position.
 ///
@@ -2112,13 +2112,13 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.1).
+    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.5).
     if !unicode_bytes_ok(&subject_bytes, unicode) {
         return Err(Exception::badarg_no_interner());
     }
     let opts = parse_run_options(options);
 
-    // `{offset, N}` validation (OTP byte semantics, probed OTP 29.0.1):
+    // `{offset, N}` validation (OTP byte semantics, probed OTP 29.0.5):
     // N must satisfy `0 <= N <= byte_len(flattened_subject)`. A negative or
     // non-integer N (`bad_offset`), or N past the subject's end, raises
     // `badarg` -- NOT `nomatch`. N exactly equal to the length is valid and
@@ -2129,7 +2129,7 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // An unrecognised capture-spec atom (e.g. `named`) raises `badarg`.
     // OTP `erl_bif_re.c` `build_capture` rejects any atom other than the
     // five documented values (`all`, `first`, `none`, `all_but_first`,
-    // `all_names`). Probed OTP 29.0.1: `{capture, named, list}` -> `badarg`.
+    // `all_names`). Probed OTP 29.0.5: `{capture, named, list}` -> `badarg`.
     if opts.bad_capture_spec {
         return Err(Exception::badarg_no_interner());
     }
@@ -2153,7 +2153,7 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // string/charlist. Compile on the fly (OTP supports this shape).
     //
     // A GENUINELY bad inline pattern raises `error:badarg` -- NOT `nomatch`
-    // (probed OTP 29.0.1: `re:run("abc","(unclosed",[])` -> `error:badarg`;
+    // (probed OTP 29.0.5: `re:run("abc","(unclosed",[])` -> `error:badarg`;
     // likewise `[z-a]`, `a**`). OTP's `re:run/3` compiles the pattern with the
     // same C entry point as `re:compile/2`, so every compile failure propagates
     // as a raised `badarg`, identical to `re:replace`/`re:split`. This includes
@@ -2277,7 +2277,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
 /// previous match's end (Rust's deliberate "don't report the zero-width match
 /// right after a real one" rule). PCRE/OTP do the opposite -- after a match
 /// ending at position `E`, the search resumes AT `E`, and a zero-width match
-/// found there IS reported (probed OTP 29.0.1:
+/// found there IS reported (probed OTP 29.0.5:
 /// `re:run("aaa","a*",[global])` -> `[[{0,3}],[{3,0}]]`;
 /// `re:run("a,b,","[^,]*",[global])` ->
 /// `[[{0,1}],[{1,0}],[{2,1}],[{3,0}],[{4,0}]]`). Using `captures_iter` dropped
@@ -2292,7 +2292,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
 ///
 /// `notempty` keeps its OTP semantics: a zero-width whole-match is NOT
 /// reported, but the scan still advances and continues looking for later
-/// non-empty matches (probed OTP 29.0.1:
+/// non-empty matches (probed OTP 29.0.5:
 /// `re:run("a,b,","[^,]*",[notempty,global])` -> `[[{0,1}],[{2,1}]]`).
 ///
 /// An engine error (e.g. a backtrack-limit hit) stops iteration with whatever
@@ -2330,7 +2330,7 @@ fn global_matches(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Vec<Term>
 /// `regex.captures(text)`. With `notempty` an empty whole-match at the found
 /// position is rejected and the scan resumes one char later, until a
 /// non-empty match is found or the subject is exhausted -- mirroring PCRE2's
-/// `PCRE2_NOTEMPTY` retry (probed OTP 29.0.1:
+/// `PCRE2_NOTEMPTY` retry (probed OTP 29.0.5:
 /// `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}`).
 ///
 /// An engine error (e.g. backtrack-limit) degrades to `None` (`nomatch`),
@@ -2377,7 +2377,7 @@ struct RunOptions {
     offset: usize,
     /// An `{offset, V}` option was present with a value OTP rejects (a non-
     /// integer, or a negative integer). OTP raises `badarg` in that case
-    /// (probed OTP 29.0.1: `re:run("abc","b",[{offset,-1}])` and
+    /// (probed OTP 29.0.5: `re:run("abc","b",[{offset,-1}])` and
     /// `[{offset,foo}]` both `badarg`), so `run_inner` must raise rather than
     /// degrade to offset 0. The upper-bound check (`offset > subject length`)
     /// is done in `run_inner` where the flattened subject length is known.
@@ -2385,13 +2385,13 @@ struct RunOptions {
     /// A `{capture, ATOM}` or `{capture, ATOM, Type}` option was present with
     /// an ATOM that is not one of the recognised capture-spec atoms (`all`,
     /// `first`, `none`, `all_but_first`, `all_names`). OTP's `erl_bif_re.c`
-    /// `build_capture` raises `badarg` in that case (probed OTP 29.0.1:
+    /// `build_capture` raises `badarg` in that case (probed OTP 29.0.5:
     /// `re:run("hello world", MP, [{capture, named, list}])` -> `badarg`).
     bad_capture_spec: bool,
     /// `notempty` -- a match whose whole-match (group 0) span is EMPTY is
     /// rejected; the engine keeps scanning forward for the first NON-empty
     /// match (OTP `erl_bif_re.c` maps it to `PCRE2_NOTEMPTY`). Probed against
-    /// OTP 29.0.1: `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}` (skips
+    /// OTP 29.0.5: `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}` (skips
     /// the empty match at offset 0), `re:run("abc","x*",[notempty])` ->
     /// `nomatch` (no non-empty match exists).
     notempty: bool,
@@ -2453,7 +2453,7 @@ fn parse_run_options(options: &Term) -> RunOptions {
                                     // `{offset, N}` -- N is a non-negative byte
                                     // offset into the flattened subject. OTP
                                     // raises `badarg` on a negative or non-
-                                    // integer value (probed OTP 29.0.1), so
+                                    // integer value (probed OTP 29.0.5), so
                                     // flag it for `run_inner` to raise rather
                                     // than silently degrading to 0. The upper-
                                     // bound check is in `run_inner`.
@@ -2847,7 +2847,7 @@ fn replace_inner(
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.1:
+    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.5:
     // `re:replace(<<255,97>>,"a","X",[unicode])` -> `badarg`).
     if !unicode_bytes_ok(&subject_bytes, unicode) {
         return Err(Exception::badarg_no_interner());
@@ -2876,7 +2876,7 @@ fn replace_inner(
             // faithful to OTP's `[global]` replace empty-match semantics. The
             // `regex`-crate iterator suppresses a zero-width match adjacent to a
             // prior match end; OTP reports it, inserting the replacement there
-            // (probed OTP 29.0.1: `re:replace("xax","a*","-",[global])` ->
+            // (probed OTP 29.0.5: `re:replace("xax","a*","-",[global])` ->
             // `<<"-x--x-">>` -- the empty match after `x` IS replaced;
             // `re:replace("aaa","a*","-",[global])` -> `<<"--">>`). `pos` is the
             // running scan cursor; `seg_start` is where the current untouched
@@ -3076,7 +3076,7 @@ struct SplitOptions {
     /// `group` -- wrap each split element (the text before a match) together
     /// with that match's sub-captures into a sublist; the trailing remainder
     /// is its own singleton sublist. OTP `do_split`'s `Group` flag
-    /// (`stdlib/src/re.erl:1222-1241`). Probed OTP 29.0.1:
+    /// (`stdlib/src/re.erl:1222-1241`). Probed OTP 29.0.5:
     /// `re:split("a1b2c","(\\d)",[{return,binary},group])` ->
     /// `[[<<"a">>,<<"1">>],[<<"b">>,<<"2">>],[<<"c">>]]`.
     group: bool,
@@ -3170,7 +3170,7 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.1:
+    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.5:
     // `re:split(<<255,97>>,"a",[unicode])` -> `badarg`).
     if !unicode_bytes_ok(&subject_bytes, unicode) {
         return Err(Exception::badarg_no_interner());
@@ -3387,7 +3387,7 @@ impl SplitPart {
 /// stateless and does not need it.
 ///
 /// OTP source: `lib/stdlib/src/re.erl` line 820 (spec), line 850 (NIF stub).
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 ///   `re:run("aaab", MP, [global])` -> `{match,[[{0,4},{0,3}]]}`.
 /// Called internally as:
 ///   `re:internal_run(Subject, RE, [{offset,X}|Opts], FirstBool)` -> same shape.
@@ -3412,7 +3412,7 @@ pub fn bif_re_internal_run_4(
 
 /// `re:version/0` -- return the regex-engine version as a binary.
 ///
-/// OTP behaviour (OTP 29.0.1): returns the PCRE2 version string, e.g.
+/// OTP behaviour (OTP 29.0.5): returns the PCRE2 version string, e.g.
 /// `<<"10.47 2025-10-21">>` (a binary, not a charlist).
 ///
 /// DREAM uses the Rust `fancy-regex` crate (a backtracking engine over the
@@ -3456,7 +3456,7 @@ pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
         if key_str == "namelist" {
             // OTP/PCRE2 reports the namelist SORTED, not in declaration order
             // (PCRE2 stores named groups in a sorted name table). Probed OTP
-            // 29.0.1: `re:compile("(?<foo>a)(?<bar>b)")` then
+            // 29.0.5: `re:compile("(?<foo>a)(?<bar>b)")` then
             // `re:inspect(MP, namelist)` -> `{namelist, [<<"bar">>,<<"foo">>]}`.
             // Both engines report the same sort `{capture, all_names}` uses,
             // keeping the two name-ordered surfaces consistent.
@@ -3526,7 +3526,7 @@ mod tests {
     }
     /// Assert `mp` is OTP's `mp()` shape: the `{re_pattern, NSub, U, _, MagicRef}`
     /// 5-tuple whose element 5 is a (magic) reference -- `is_reference/1`-true,
-    /// exactly as OTP 29.0.1.
+    /// exactly as OTP 29.0.5.
     fn assert_mp_shape(mp: &Term) {
         match mp.view() {
             ReprView::Tuple(t) if t.len() == 5 => {
@@ -3613,7 +3613,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // PCRE constructs (fancy-regex): lookaround / backref in replace + split.
-    // Ground truth probed against OTP 29.0.1.
+    // Ground truth probed against OTP 29.0.5.
     // -----------------------------------------------------------------------
 
     /// `re:replace` with a lookahead pattern. OTP:
@@ -3725,7 +3725,7 @@ mod tests {
     /// a flat codepoint charlist. OTP's subject spec is
     /// `iodata() | unicode:charlist()` (`re.erl:293`); the C BIF flattens it
     /// with `erts_iolist_to_buf` == `erlang:iolist_to_binary/1`
-    /// (`erl_bif_re.c:1691,1702`). Ground truth probed against OTP 29.0.1
+    /// (`erl_bif_re.c:1691,1702`). Ground truth probed against OTP 29.0.5
     /// (`re:run(Subject, "b")` and capture variants):
     ///   <<"abc">>                       -> {match,[{1,1}]}
     ///   "abc"                           -> {match,[{1,1}]}
@@ -3765,7 +3765,7 @@ mod tests {
             }
             cur = tl;
         }
-        assert_eq!(got, want, "capture spans diverge from OTP 29.0.1");
+        assert_eq!(got, want, "capture spans diverge from OTP 29.0.5");
     }
 
     #[test]
@@ -3816,7 +3816,7 @@ mod tests {
     /// High-byte iodata subject is treated as latin1 bytes (NOT UTF-8) without
     /// the `unicode` option, and index offsets stay byte-accurate. The
     /// subject `[200, <<201>>]` flattens to the two raw bytes `<<200, 201>>`;
-    /// each is one byte to the byte-oriented engine. OTP 29.0.1 ground truth:
+    /// each is one byte to the byte-oriented engine. OTP 29.0.5 ground truth:
     ///   re:run([200, <<201>>], "^..$")  -> {match,[{0,2}]}  (exactly 2 bytes)
     ///   re:run([200, $b, <<201>>], "b") -> {match,[{1,1}]}  (byte at offset 1)
     /// Confirms the SUBJECT flattens to raw bytes 0..255 and `Subject::decode`'s
@@ -3846,7 +3846,7 @@ mod tests {
     /// `erts_iolist_to_buf` exactly like the subject. Before this fix DREAM's
     /// pattern path went through `term_to_string`, which rejected non-UTF-8
     /// binaries and real iolists (deep nesting, embedded binaries, improper
-    /// tails). Ground truth probed against OTP 29.0.1:
+    /// tails). Ground truth probed against OTP 29.0.5:
     ///   re:run("abc", ["a", <<"b">>])  -> {match,[{0,2}]}   (iolist pattern "ab")
     ///   re:run("abc", ["ab"|<<"c">>])  -> {match,[{0,3}]}   (improper-tail "abc")
     ///   re:run(<<200,"abc">>, <<200>>) -> {match,[{0,1}]}   (high-byte binary pat)
@@ -3870,7 +3870,7 @@ mod tests {
     }
 
     /// High-byte (non-UTF-8) binary PATTERN is treated as a latin1 byte and
-    /// matches the corresponding byte in a latin1 subject. OTP 29.0.1:
+    /// matches the corresponding byte in a latin1 subject. OTP 29.0.5:
     ///   re:run(<<200,"abc">>, <<200>>) -> {match,[{0,1}]}
     /// Before the fix `term_to_string(<<200>>)` returned None (invalid UTF-8)
     /// and the run raised `badarg`. The flatten+latin1-decode pattern path
@@ -3883,7 +3883,7 @@ mod tests {
     }
 
     /// `re:compile/1` accepts a high-byte (non-UTF-8) binary pattern. OTP
-    /// 29.0.1: `element(1, re:compile(<<200>>))` -> `ok`. Before the fix the
+    /// 29.0.5: `element(1, re:compile(<<200>>))` -> `ok`. Before the fix the
     /// pattern was rejected by `term_to_string` and compile raised `badarg`.
     #[test]
     fn compile_high_byte_binary_pattern_returns_ok_mp() {
@@ -3905,7 +3905,7 @@ mod tests {
     /// `badarg`'d, so DREAM fell into the unwrapped-signature fallback and the
     /// default-indentation warning text diverged from C BEAM. With the iodata
     /// subject path, the captured group matches OTP byte-for-byte. Ground
-    /// truth (OTP 29.0.1, both flat and deep subjects):
+    /// truth (OTP 29.0.5, both flat and deep subjects):
     ///   {match,["() -> {'tuple', 'here'}"]}
     #[test]
     fn run_dt3a_pp_spec_deep_iolist_subject_matches_otp() {
@@ -4167,7 +4167,7 @@ mod tests {
         // `:re.compile(source, [:export | opts])` at AST-escape time on
         // OTP 28.1+. Without the `:export` arm this returned `{error, badopt}`,
         // breaking EVERY `~r` sigil with a `MatchError` in `Regex.__escape__/1`.
-        // The exportable shape mirrors OTP 29.0.1's 5-tuple
+        // The exportable shape mirrors OTP 29.0.5's 5-tuple
         // `{re_exported_pattern, HeaderBin, SourceBin, OrigOpts, EncodedBin}`.
         let result = bif_re_compile_2_inner(bin(r"\d+"), list(vec![atom("export")])).unwrap();
         let ReprView::Tuple(ok) = result.view() else {
@@ -4577,7 +4577,7 @@ mod tests {
     // The DEFAULT return type is `iodata`, and OTP's `do_mlist`
     // (stdlib/src/re.erl:1533-1548) builds an UNFLATTENED improper iolist:
     // a prefix binary, the replacement binary, then the remaining-subject
-    // tail as the improper-list cdr. Differential ground truth (OTP 29.0.1):
+    // tail as the improper-list cdr. Differential ground truth (OTP 29.0.5):
     //   re:replace("aabbcc","b+","X") -> [<<"aa">>,<<"X">>|<<"cc">>]
     #[test]
     fn replace_basic_first_match_only() {
@@ -4837,7 +4837,7 @@ mod tests {
 
     /// `re:version/0` returns a binary (not undef, not an atom).
     ///
-    /// OTP probe (OTP 29.0.1): `re:version()` -> `<<"10.47 2025-10-21">>` (binary).
+    /// OTP probe (OTP 29.0.5): `re:version()` -> `<<"10.47 2025-10-21">>` (binary).
     /// DREAM returns a binary describing its regex backend -- honesty over OTP
     /// impersonation. See scope doc for the re:version decision.
     #[test]
@@ -4886,7 +4886,7 @@ mod tests {
     // Signature: internal_run(Subject, RE, Options, FirstCall :: boolean())
     // Return shape: same as re:run/3.
     //
-    // OTP probe (OTP 29.0.1):
+    // OTP probe (OTP 29.0.5):
     //   re:run("aaab", MP, [global])  -> {match,[[{0,4},{0,3}]]}
     //   re:run("xyz",  MP, [global])  -> nomatch
     // internal_run with Options=[] is equivalent to re:run/2.
@@ -4954,12 +4954,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Differential fixes vs OTP 29.0.1 (empirical, golden output hardcoded).
+    // Differential fixes vs OTP 29.0.5 (empirical, golden output hardcoded).
     // Each golden was captured via `mise exec -- erl -noshell -eval`.
     // -----------------------------------------------------------------------
 
     /// #1 `re:run` `{offset, N}` on the SINGLE-match path. OTP starts the
-    /// search N bytes in and reports ABSOLUTE offsets. Ground truth (29.0.1):
+    /// search N bytes in and reports ABSOLUTE offsets. Ground truth (29.0.5):
     ///   re:run("abcabc","bc",[{offset,3}]) -> {match,[{4,2}]}  (2nd "bc")
     ///   re:run("abcabc","bc",[{offset,0}]) -> {match,[{1,2}]}  (1st, unchanged)
     ///   re:run("abcabc","bc",[{offset,6}]) -> nomatch          (offset == end)
@@ -5017,7 +5017,7 @@ mod tests {
 
     /// #2 `re:split` inserts every capturing group's matched text between the
     /// separated parts (OTP `do_split`/`dig_subpatterns`, re.erl:1224-1255).
-    /// Ground truth (29.0.1, `{return,list}`):
+    /// Ground truth (29.0.5, `{return,list}`):
     ///   re:split("a1b","([0-9])")        -> ["a","1","b"]
     ///   re:split("a1b","([0-9])(b)")     -> ["a","1","b",[]]   (trailing empty remainder)
     ///   re:split("a1b","([0-9])|(x)")    -> ["a","1",[],"b"]   (unmatched group -> [])
@@ -5083,7 +5083,7 @@ mod tests {
     }
 
     /// #3 A CHARLIST subject under `[unicode]` reports CODEPOINT-aware BYTE
-    /// offsets (the charlist is UTF-8-encoded). Ground truth (29.0.1):
+    /// offsets (the charlist is UTF-8-encoded). Ground truth (29.0.5):
     ///   re:run("aéb","b",[unicode])  -> {match,[{3,1}]}  (é = 2 UTF-8 bytes)
     ///   re:run("a€b","b",[unicode])  -> {match,[{4,1}]}  (€ = 3 UTF-8 bytes)
     ///   re:run("aéb","b",[])         -> {match,[{2,1}]}  (latin1: é = 1 byte)
@@ -5124,7 +5124,7 @@ mod tests {
     }
 
     /// #4 `re:replace/3` default (`iodata`) return builds OTP's UNFLATTENED
-    /// improper iolist, not a flat binary. Ground truth (29.0.1):
+    /// improper iolist, not a flat binary. Ground truth (29.0.5):
     ///   re:replace("abc","b","X")  -> [<<"a">>,<<"X">>|<<"c">>]
     ///   re:replace("abc","a","X")  -> [<<"X">>|<<"bc">>]   (no empty prefix)
     /// And the `{return,binary}` / `{return,list}` paths flatten correctly.
@@ -5179,7 +5179,7 @@ mod tests {
     }
 
     // =======================================================================
-    // Advanced PCRE surface -- differential vs OTP 29.0.1 (mise-pinned).
+    // Advanced PCRE surface -- differential vs OTP 29.0.5 (mise-pinned).
     // Each test cites the exact `re:run`/`re:replace` probed on C BEAM.
     // =======================================================================
 
@@ -5238,7 +5238,7 @@ mod tests {
     // -- Named backreferences -------------------------------------------------
     // PCRE/OTP accept several backref spellings; `fancy-regex` only reads the
     // `\k<name>` / `\k'name'` / numbered / relative forms natively, so the
-    // brace forms are translated. Ground truth (OTP 29.0.1):
+    // brace forms are translated. Ground truth (OTP 29.0.5):
     //   re:run("hello hello","(?<w>\\w+) \\g{w}",[{capture,first,list}])
     //     -> {match,["hello hello"]}
     // and identically for \k{w}, \k<w>, \k'w', (?P=w).
@@ -5301,7 +5301,7 @@ mod tests {
     #[test]
     fn backref_k_brace_numeric_is_rejected_like_otp() {
         // PCRE rejects a NUMERIC `\k{N}` (only `\g{N}` is numeric); OTP RAISES
-        // `error:badarg` (probed OTP 29.0.1: `re:run("abcabc","(abc)\\k{1}",
+        // `error:badarg` (probed OTP 29.0.5: `re:run("abcabc","(abc)\\k{1}",
         // [...])` -> `error:badarg`). DREAM's run path raises `badarg` on a
         // genuinely bad inline pattern too (it does not silently match, nor
         // degrade to `nomatch`, where OTP errors).
@@ -5352,7 +5352,7 @@ mod tests {
 
     // -- {capture, all_names} -------------------------------------------------
     // OTP returns ONLY the named groups, in SORTED name order (the order
-    // re:inspect/2 namelist reports). Ground truth (OTP 29.0.1):
+    // re:inspect/2 namelist reports). Ground truth (OTP 29.0.5):
     //   re:run("ab","(?<x>a)(?<y>b)",[{capture,all_names,list}]) -> {match,["a","b"]}
     //   re:run("12","(?<z>1)(?<a>2)",[{capture,all_names,list}]) -> {match,["2","1"]}
     //   re:run("ab","(a)(b)",[{capture,all_names,list}]) -> match  (no named groups)
@@ -5413,7 +5413,7 @@ mod tests {
 
     // -- notempty -------------------------------------------------------------
     // PCRE2_NOTEMPTY: an empty whole-match is rejected; the engine scans on
-    // for the first NON-empty match. Ground truth (OTP 29.0.1):
+    // for the first NON-empty match. Ground truth (OTP 29.0.5):
     //   re:run("abc","x*",[notempty]) -> nomatch  (only empties available)
     //   re:run("baa","a*",[notempty]) -> {match,[{1,2}]}  (skips empty at 0)
     //   re:run("  ab","\\s*",[notempty]) -> {match,[{0,2}]}
@@ -5514,7 +5514,7 @@ mod tests {
 
     // -- ASCII-default \w \d \s (no ucp) --------------------------------------
     // OTP/PCRE2 keep \w \d \s ASCII-only by DEFAULT, even under `unicode`;
-    // only `ucp` widens them. Ground truth (OTP 29.0.1):
+    // only `ucp` widens them. Ground truth (OTP 29.0.5):
     //   re:run("café","\\w+",[unicode,{cap,first,binary}]) -> {match,[<<"caf">>]}
     //   re:run("café","\\w+",[unicode,ucp,...])            -> {match,[<<"café">>]}
     //   re:run("１２３","\\d+",[unicode,...])                -> nomatch
@@ -5650,7 +5650,7 @@ mod tests {
     // OTP's PCRE2 supports whole-pattern recursion `(?R)`; the `fancy-regex`
     // engine PARSES `(?R)` but does not recurse, so a balanced-paren pattern
     // matches the WRONG span (a silent wrong answer -- the worst case). DREAM
-    // must instead raise an HONEST compile error. Probed OTP 29.0.1:
+    // must instead raise an HONEST compile error. Probed OTP 29.0.5:
     // `re:run("(a(b)c)","\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`;
     // raw fancy-regex yields `{2,3}` (the inner `(b)`).
 
@@ -5731,7 +5731,7 @@ mod tests {
     }
 
     /// A `(?R)` that is QUOTED with `\Q...\E` is literal text, not recursion,
-    /// so the honest-error guard must NOT false-reject it (probed OTP 29.0.1:
+    /// so the honest-error guard must NOT false-reject it (probed OTP 29.0.5:
     /// `re:run("(?R)","\\Q(?R)\\E")` -> `{match,[{0,4}]}`). The rejection runs
     /// after `translate_quote_blocks`, so the quoted `(?R)` is already escaped
     /// literals by the time the guard sees it.
@@ -5783,7 +5783,7 @@ mod tests {
         // Unterminated `\Q` quotes to end-of-pattern.
         assert_eq!(translate_quote_blocks(r"a\Q.b"), r"a\.b");
         // A `\Q` inside a character class IS a quote start in PCRE (probed OTP
-        // 29.0.1: `[\Q]` quotes the `]` and leaves the class unterminated), so
+        // 29.0.5: `[\Q]` quotes the `]` and leaves the class unterminated), so
         // the `]` is emitted escaped rather than closing the class.
         assert_eq!(translate_quote_blocks(r"[\Q]"), r"[\]");
         // No `\Q` -- pattern is unchanged.

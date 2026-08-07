@@ -22,7 +22,7 @@
 //! directive (same shape as the phase3/4/5/6 probes).  The `cfg_reload_driver`
 //! fixture then talks to that live gen_server.
 //!
-//! Skipped (not failed) when OTP 29.0.1 is not installed (the `application.beam`
+//! Skipped (not failed) when OTP 29.0.5 is not installed (the `application.beam`
 //! auto-load needs the OTP ebin path).
 //!
 //! OTP source citations:
@@ -59,7 +59,7 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-/// OTP 29.0.1 install root. Returns `None` when not installed -- the calling
+/// OTP 29.0.5 install root. Returns `None` when not installed -- the calling
 /// test prints a skip notice and returns cleanly.
 fn otp_root() -> Option<PathBuf> {
     dreamvm_test::otp_root().ok()
@@ -215,7 +215,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
 /// (optional_callback per OTP), so `do_config_change` takes the
 /// `{'EXIT',{undef,_}} -> ok` path (application_controller.erl:1829).
 ///
-/// Skip when OTP 29.0.1 ebin is not installed (the `application.beam`
+/// Skip when OTP 29.0.5 ebin is not installed (the `application.beam`
 /// auto-load path is not available).
 #[test]
 fn cfg_reload_driver_returns_pass() {
@@ -354,7 +354,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
 ///   `application_controller.erl:1829` -- `{'EXIT', {undef, _}} -> ok` (NOT hit here)
 ///   `release_handler.erl:1166` -- canonical caller sequence.
 ///
-/// Skip when OTP 29.0.1 ebin is not installed.
+/// Skip when OTP 29.0.5 ebin is not installed.
 #[test]
 fn cfg_reload_callback_invoked_with_correct_diff() {
     let Some(otp_root) = otp_root() else {

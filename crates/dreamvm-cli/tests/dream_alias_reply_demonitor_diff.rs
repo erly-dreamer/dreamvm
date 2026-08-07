@@ -1,5 +1,5 @@
 //! Differential for process aliases and `{alias, reply_demonitor}` monitor
-//! semantics, DREAM vs OTP 29.0.1.
+//! semantics, DREAM vs OTP 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -91,7 +91,7 @@ main(_) ->
 
 /// Process alias deactivation and `{alias, reply_demonitor}` once-semantics --
 /// plain `unalias/1` drop, reply-triggered deactivate + auto-demonitor, and the
-/// DOWN-triggered path -- must match OTP 29.0.1 on which branch fires and what is
+/// DOWN-triggered path -- must match OTP 29.0.5 on which branch fires and what is
 /// dropped.
 #[test]
 fn alias_reply_demonitor_matches_otp() {
@@ -112,13 +112,13 @@ fn alias_reply_demonitor_matches_otp() {
             "reply_demonitor_reply|{reply,ok}|timeout|no_down",
             "reply_demonitor_down|{down,boom}|timeout",
         ],
-        "sanity: OTP 29.0.1 alias / reply_demonitor baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 alias / reply_demonitor baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM alias / reply_demonitor deactivation diverged from OTP 29.0.1",
+        "DREAM alias / reply_demonitor deactivation diverged from OTP 29.0.5",
     );
 }

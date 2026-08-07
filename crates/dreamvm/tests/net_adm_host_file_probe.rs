@@ -6,7 +6,7 @@
 //! `init:get_argument(home)` to locate `$HOME`, then delegates to
 //! `file:path_consult([".", Home, code:root_dir()], ".hosts.erlang")`.
 //!
-//! OTP source: `lib/kernel/src/net_adm.erl::host_file/0` (OTP 29.0.1):
+//! OTP source: `lib/kernel/src/net_adm.erl::host_file/0` (OTP 29.0.5):
 //!
 //! ```erlang
 //! host_file() ->
@@ -174,7 +174,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 /// device serve `file:path_consult/2`, wires `-home` to the scratch dir, and
 /// asserts the parsed host atoms.
 ///
-/// OTP source: `lib/kernel/src/net_adm.erl::host_file/0` (OTP 29.0.1);
+/// OTP source: `lib/kernel/src/net_adm.erl::host_file/0` (OTP 29.0.5);
 /// `lib/kernel/src/file.erl:2314::path_consult/2` -> `file_server_2`.
 #[test]
 fn net_adm_host_file_returns_host_list() {

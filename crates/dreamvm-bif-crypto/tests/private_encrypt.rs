@@ -10,12 +10,12 @@
 //! 1. **OTP golden vector (the load-bearing KAT).** RSA block-type-1 padding is
 //!    *deterministic* (the padding is all-`0xFF`, not random), so the cipher
 //!    bytes are reproducible. We embed a fixed RSA-2048 key `[E, N, D]` and the
-//!    exact cipher OTP 29.0.1 produced for `<<"hi">>`, then assert:
+//!    exact cipher OTP 29.0.5 produced for `<<"hi">>`, then assert:
 //!    a. DREAM's `private_encrypt` produces those same bytes (encoding parity),
 //!    b. DREAM's `public_decrypt` of those bytes recovers `<<"hi">>` (cross-VM:
 //!    DREAM decrypts what OTP encrypted).
 //!
-//!    Generated with OTP 29.0.1 (`mise.toml`-pinned):
+//!    Generated with OTP 29.0.5 (`mise.toml`-pinned):
 //!    ```erlang
 //!    {[E,N],[E,N,D|_]} = crypto:generate_key(rsa, {2048, 65537}),
 //!    crypto:private_encrypt(rsa, <<"hi">>, [E,N,D], rsa_pkcs1_padding).
@@ -114,7 +114,7 @@ fn err_reason(r: Result<NativeOutcome, Exception>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Fixed RSA-2048 key + OTP-produced golden cipher (OTP 29.0.1).
+// Fixed RSA-2048 key + OTP-produced golden cipher (OTP 29.0.5).
 //
 // rsa_pkcs1_padding block type 1 is deterministic, so the cipher is a stable
 // vector. `<<"hi">>` private_encrypt'd under the key below yields CIPHER_HEX.
@@ -172,7 +172,7 @@ fn pkcs1_opts() -> Term {
 #[test]
 fn private_encrypt_matches_otp_golden_cipher() {
     // Block-type-1 padding is deterministic: DREAM must produce the exact bytes
-    // OTP 29.0.1 produced for the same key + message.
+    // OTP 29.0.5 produced for the same key + message.
     let tbl = BifTable::new();
     let bif = tbl
         .lookup("crypto", "private_encrypt", 4)
@@ -192,7 +192,7 @@ fn private_encrypt_matches_otp_golden_cipher() {
     assert_eq!(
         bytes_of(out),
         unhex(CIPHER_HEX),
-        "DREAM private_encrypt must produce the OTP 29.0.1 block-type-1 cipher byte-for-byte"
+        "DREAM private_encrypt must produce the OTP 29.0.5 block-type-1 cipher byte-for-byte"
     );
 }
 

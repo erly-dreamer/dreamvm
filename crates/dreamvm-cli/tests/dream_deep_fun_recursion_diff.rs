@@ -1,5 +1,5 @@
 //! Differential for deep recursive closure / higher-order-BIF chains,
-//! DREAM vs OTP 29.0.1.
+//! DREAM vs OTP 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -84,7 +84,7 @@ so(N) ->
 
 /// Deep recursive closure and higher-order-BIF chains (depth 2000, ~7.8x the
 /// `APPLY_FUN_MAX_DEPTH` guard) must return the same values on DREAM as on OTP
-/// 29.0.1 -- never `error:system_limit`. Locks the resumable `ApplyFunCall`
+/// 29.0.5 -- never `error:system_limit`. Locks the resumable `ApplyFunCall`
 /// trampoline and the in-loop `call_fun` dispatch that keep the recursion bound
 /// at memory (as on C BEAM), not at the native-stack safety cap.
 #[test]
@@ -108,14 +108,14 @@ fn deep_fun_recursion_matches_otp() {
             "filtermap_chain|done",
             "sort_chain|done",
         ],
-        "sanity: OTP 29.0.1 deep-recursion baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 deep-recursion baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM deep recursive closure / HO-BIF chains diverged from OTP 29.0.1 \
+        "DREAM deep recursive closure / HO-BIF chains diverged from OTP 29.0.5 \
          (a system_limit here means fun-application fell into the capped \
          synchronous apply_fun path instead of the ApplyFunCall trampoline)",
     );

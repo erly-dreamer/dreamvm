@@ -1,5 +1,5 @@
 //! Cross-node, MULTI-SCOPE `pg` differential against a real C BEAM peer
-//! (OTP 29.0.1), over the [`ClusterLab`] [`NodeKind::CBeam`] path.
+//! (OTP 29.0.5), over the [`ClusterLab`] [`NodeKind::CBeam`] path.
 //!
 //! One real `dreamvm-cli daemon` (DREAM) and one real `erl -name` C BEAM node
 //! boot on a shared embedded EPMD. Both run the REAL OTP `pg.beam`: DREAM serves
@@ -289,7 +289,7 @@ fn pg_multiscope_converges_and_isolates_vs_cbeam() {
 
     println!(
         "pg_cross_node_multiscope: DREAM<->real C BEAM per-scope convergence + isolation \
-         matches OTP 29.0.1 -- alpha={dream_alpha} beta(cbeam)={cbeam_beta}"
+         matches OTP 29.0.5 -- alpha={dream_alpha} beta(cbeam)={cbeam_beta}"
     );
 
     drop(lab);

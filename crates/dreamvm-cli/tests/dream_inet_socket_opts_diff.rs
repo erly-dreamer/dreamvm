@@ -1,5 +1,5 @@
 //! Differential sweep of `inet:getopts` / `inet:setopts` kernel-option reads vs
-//! OTP 29.0.1, across connected-TCP, TCP-listen, and UDP sockets.
+//! OTP 29.0.5, across connected-TCP, TCP-listen, and UDP sockets.
 //!
 //! A prior `gen_tcp`/`inet` lane fixed `{packet,N}` send-framing, `inet:getstat`,
 //! and open-option inheritance, and filed three lower-yield residuals (backlog
@@ -168,7 +168,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// The `inet:getopts`/`setopts` kernel-option surface produces byte-identical
-/// results on DREAM (`dreamvm escript`) and OTP 29.0.1 (`escript`) across
+/// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`) across
 /// connected-TCP, TCP-listen, and UDP sockets. Both VMs share the kernel, so the
 /// OS-adjusted buffer sizes must agree exactly.
 #[test]
@@ -181,7 +181,7 @@ fn dream_inet_socket_opts_match_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 20,
-        "sanity: OTP 29.0.1 socket-opts driver emitted too few lines ({}); the \
+        "sanity: OTP 29.0.5 socket-opts driver emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -190,7 +190,7 @@ fn dream_inet_socket_opts_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet socket-option reads diverged from OTP 29.0.1 \
+        "DREAM inet socket-option reads diverged from OTP 29.0.5 \
          (a divergence routes into the DREAM inet BIF layer: a cached default \
          instead of a live getsockopt, or a dropped/mis-validated option)"
     );

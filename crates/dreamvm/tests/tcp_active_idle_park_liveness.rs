@@ -34,7 +34,7 @@
 //!
 //! ## OTP differential (ADR 0008)
 //!
-//! Verified against OTP 29.0.1 (`active_idle_diff`): the equivalent program
+//! Verified against OTP 29.0.5 (`active_idle_diff`): the equivalent program
 //! delivers `{tcp, S, <<"late">>}` at ~800 ms (tracking the peer's send), never
 //! waiting out the 4000 ms `after` -- VERDICT `{delivered, ~800}`. DREAM must
 //! match: the fixture returns `ok`.
@@ -153,7 +153,7 @@ fn active_once_idle_owner_wakes_on_late_send() {
             panic!(
                 "active-mode idle-park delivery diverged: {e}\n\
                  The owner armed {{active, once}} and parked idle; the peer's \
-                 late send must wake it within its receive window. OTP 29.0.1 \
+                 late send must wake it within its receive window. OTP 29.0.5 \
                  delivers {{tcp, S, <<\"late\">>}} at ~800 ms (VERDICT \
                  {{delivered, ~800}}), never waiting out the 4000 ms after."
             );

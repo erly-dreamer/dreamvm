@@ -1,9 +1,9 @@
 //! Cross-node `exit/2` (DOP_EXIT2) 2-node differential against a real C BEAM
-//! peer (OTP 29.0.1), over the [`ClusterLab`] [`NodeKind::CBeam`] path -- NAMED
+//! peer (OTP 29.0.5), over the [`ClusterLab`] [`NodeKind::CBeam`] path -- NAMED
 //! and ALIASED exit targets, in BOTH directions (DREAM->C and C->DREAM).
 //!
 //! One real `dreamvm-cli daemon` (DREAM) and one real `erl -name` C BEAM node
-//! (the pinned mise OTP 29.0.1 `erl`) boot on a shared embedded EPMD. `cluster
+//! (the pinned mise OTP 29.0.5 `erl`) boot on a shared embedded EPMD. `cluster
 //! rpc` then drives a committed driver module (`xnode_exit_driver.erl`, on both
 //! nodes' code paths) on EITHER node over the real dist wire and compares
 //! DREAM's observable result to the genuine C BEAM oracle's. The probes return
@@ -22,15 +22,15 @@
 //!     at a process ALIAS minted on the peer. The aliased target traps the exit
 //!     and reports the same two observables. (`exit/2` accepts a process alias
 //!     as its target in OTP 24+; a `{Name, Node}` tuple instead raises badarg --
-//!     verified against OTP 29.0.1 -- which is why the "named" leg resolves the
+//!     verified against OTP 29.0.5 -- which is why the "named" leg resolves the
 //!     name to a pid rather than passing a name tuple to exit/2.)
 //!
 //! Each leg runs with host = DREAM (peer = C BEAM) AND host = C BEAM (peer =
 //! DREAM), and DREAM's result is asserted EQUAL to the C BEAM oracle in both
 //! directions. The C BEAM oracle is additionally pinned to the recorded OTP
-//! 29.0.1 shape so a broken-both-ways match cannot pass silently.
+//! 29.0.5 shape so a broken-both-ways match cannot pass silently.
 //!
-//! OTP 29.0.1 oracle (both directions):
+//! OTP 29.0.5 oracle (both directions):
 //!   - `{exit_named_probe, true, custom_named_reason}`
 //!   - `{exit_alias_probe, true, custom_alias_reason}`
 //!
@@ -240,7 +240,7 @@ fn cross_node_exit_named_alias_matches_cbeam() {
          alias  C-exits/DREAM-target  = {cbeam_alias}"
     );
 
-    // The C BEAM node IS the oracle: pin its results to the recorded OTP 29.0.1
+    // The C BEAM node IS the oracle: pin its results to the recorded OTP 29.0.5
     // shape so a broken-both-ways match cannot pass silently.
     assert!(
         cbeam_named.contains("exit_named_probe")

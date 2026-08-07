@@ -1,6 +1,6 @@
-//! Differential KAT battery from the `crypto` one-shot sweep (vs OTP 29.0.1).
+//! Differential KAT battery from the `crypto` one-shot sweep (vs OTP 29.0.5).
 //!
-//! Every hex vector here was captured live from OTP 29.0.1 (the
+//! Every hex vector here was captured live from OTP 29.0.5 (the
 //! `mise.toml`-pinned reference) via `escript` calling `crypto:*` and hex-
 //! encoding the result with `binary:encode_hex/2`. Crypto must be byte-exact:
 //! a single wrong byte is a silent security-relevant compatibility break, so
@@ -18,7 +18,7 @@
 //! - `crypto:mac(cmac, aes_128_cbc, ...)` and `crypto:mac(poly1305, ...)` KATs.
 //! - `crypto:mod_pow/3` -- zero-result encodes as `<<>>` (not `<<0>>`), and a
 //!   zero modulus raises `error:badarg` (not the atom `error`). Both probed
-//!   live against OTP 29.0.1.
+//!   live against OTP 29.0.5.
 //! - `crypto:bytes_to_integer/1` preserves the `undefined` sentinel used for
 //!   optional key material.
 //! - `crypto:rand_uniform/2` accepts mixed small-integer and bignum bounds
@@ -96,13 +96,13 @@ const PT16: &[u8] = b"sixteen-byte msg";
 // AES-ECB one-shot KAT + round-trip
 // ---------------------------------------------------------------------------
 
-/// `crypto:crypto_one_time(aes_*_ecb, Key, Data, Enc)` matches OTP 29.0.1
+/// `crypto:crypto_one_time(aes_*_ecb, Key, Data, Enc)` matches OTP 29.0.5
 /// byte-for-byte for all three key sizes, plus the `aes_ecb` key-length alias.
 /// ECB is the /4 form (no IV).
 #[test]
 fn aes_ecb_one_shot_matches_otp() {
     let table = BifTable::new();
-    // (cipher, key, expected_ct_hex) captured from OTP 29.0.1.
+    // (cipher, key, expected_ct_hex) captured from OTP 29.0.5.
     let cases: &[(&str, &[u8], &str)] = &[
         ("aes_128_ecb", K16, "9e438e1f1959a42866ad5d525434558e"),
         ("aes_192_ecb", K24, "c1988e93c65a86f58c98c89dcbbcbf1d"),
@@ -120,7 +120,7 @@ fn aes_ecb_one_shot_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&ct)),
             *expected,
-            "{cipher} ciphertext must match OTP 29.0.1"
+            "{cipher} ciphertext must match OTP 29.0.5"
         );
         // Decrypt round-trip recovers the plaintext.
         let pt = call(
@@ -139,7 +139,7 @@ fn aes_ecb_one_shot_matches_otp() {
 
 /// ECB with a sub-block input returns the block-aligned prefix (`<<>>` here),
 /// NOT `badarg`: OTP runs OpenSSL EVP with padding disabled, which drops a
-/// trailing partial block. Probed live against OTP 29.0.1
+/// trailing partial block. Probed live against OTP 29.0.5
 /// (`crypto:crypto_one_time(aes_128_ecb, K16, <<"abc">>, true) =:= <<>>`). The
 /// full unaligned sweep across CBC/ECB/CFB128/OFB/3DES lives in
 /// `tests/aes_unaligned_oracle.rs`.
@@ -162,7 +162,7 @@ fn aes_ecb_sub_block_input_returns_empty_prefix() {
 // ChaCha20 standalone one-shot KAT
 // ---------------------------------------------------------------------------
 
-/// `crypto:crypto_one_time(chacha20, Key, IV, Data, Enc)` matches OTP 29.0.1
+/// `crypto:crypto_one_time(chacha20, Key, IV, Data, Enc)` matches OTP 29.0.5
 /// for the OpenSSL 16-byte IV layout (`[32-bit counter LE][96-bit nonce]`),
 /// including a non-zero initial counter and a >64-byte message (counter
 /// advance), and round-trips an odd-length message.
@@ -186,7 +186,7 @@ fn chacha20_one_shot_matches_otp() {
     assert_eq!(
         hex(&term_bytes(&ct)),
         "3149e477828f7db2ea5d0ec5cbaf8344",
-        "chacha20 (counter 0) must match OTP 29.0.1"
+        "chacha20 (counter 0) must match OTP 29.0.5"
     );
 
     // Non-zero initial block counter (5) packed little-endian in the IV head.
@@ -207,7 +207,7 @@ fn chacha20_one_shot_matches_otp() {
     assert_eq!(
         hex(&term_bytes(&ct_ctr)),
         "177819a75d7b22a4e71d5b59567e7d21",
-        "chacha20 with initial counter 5 must match OTP 29.0.1"
+        "chacha20 with initial counter 5 must match OTP 29.0.5"
     );
 
     // 128-byte message: spans 2 ChaCha20 blocks, exercising the counter advance.
@@ -235,7 +235,7 @@ fn chacha20_one_shot_matches_otp() {
          63af29182870d8eb8fd6577374653f9ef396b6f2f1caad4471f2ca40df5dd1bbe07cae21\
          49aad3c1dbe50cbd8208e053e9600b54292e94e5f16a3320ebdb58ec7c0c6017b4e4f85b\
          bd78cb6762e84e86f1eb8eaa4eed961978035777",
-        "chacha20 multi-block keystream must match OTP 29.0.1"
+        "chacha20 multi-block keystream must match OTP 29.0.5"
     );
 
     // Odd-length round-trip (stream cipher: any length).
@@ -288,7 +288,7 @@ fn chacha20_short_key_raises_badarg() {
 // MD4 hash KAT
 // ---------------------------------------------------------------------------
 
-/// `crypto:hash(md4, ...)` matches OTP 29.0.1 (and RFC 1320). `md4` is
+/// `crypto:hash(md4, ...)` matches OTP 29.0.5 (and RFC 1320). `md4` is
 /// advertised in `crypto:supports(hashs)`, so it must produce real output.
 #[test]
 fn md4_hash_matches_otp() {
@@ -312,7 +312,7 @@ fn md4_hash_matches_otp() {
 // CMAC + Poly1305 KAT
 // ---------------------------------------------------------------------------
 
-/// `crypto:mac(cmac, aes_128_cbc, ...)` matches OTP 29.0.1. The empty-message
+/// `crypto:mac(cmac, aes_128_cbc, ...)` matches OTP 29.0.5. The empty-message
 /// case is the RFC 4493 example-key K1 derivation anchor.
 #[test]
 fn cmac_aes128_matches_otp() {
@@ -341,7 +341,7 @@ fn cmac_aes128_matches_otp() {
 }
 
 /// `crypto:mac(poly1305, Key, Data)` matches the RFC 8439 2.5.2 vector
-/// (cross-checked against OTP 29.0.1).
+/// (cross-checked against OTP 29.0.5).
 #[test]
 fn poly1305_rfc8439_matches_otp() {
     let table = BifTable::new();
@@ -371,9 +371,9 @@ fn poly1305_rfc8439_matches_otp() {
 /// zero result as `<<>>` (probed: `mod_pow(6,2,9) =:= <<>>`), and raises
 /// `error:badarg` on a zero modulus (probed: `mod_pow(4,13,0)` raises). An
 /// earlier DREAM version returned `<<0>>` and the atom `error` respectively --
-/// both BEAM-compat divergences from OTP 29.0.1.
+/// both BEAM-compat divergences from OTP 29.0.5.
 ///
-/// Extended KAT table probed against OTP 29.0.1 (`crypto:mod_pow(B,E,M)`):
+/// Extended KAT table probed against OTP 29.0.5 (`crypto:mod_pow(B,E,M)`):
 /// - 2^10 mod 1000 = 24 = <<24>>
 /// - 3^13 mod 17   = 12 = <<12>>
 /// - 65537^65537 mod 0xfffffffd = 0xcfc7d1f4 = <<0xcf, 0xc7, 0xd1, 0xf4>>
@@ -416,10 +416,10 @@ fn mod_pow_result_encoding_matches_otp() {
     assert_eq!(error_reason(&err), "badarg");
 }
 
-/// Extended byte-exact KAT table for `crypto:mod_pow/3` vs OTP 29.0.1.
+/// Extended byte-exact KAT table for `crypto:mod_pow/3` vs OTP 29.0.5.
 ///
 /// Each vector is `(base, exponent, modulus, expected_hex)` captured from
-/// `crypto:mod_pow/3` on OTP 29.0.1 with `binary:encode_hex/2`.
+/// `crypto:mod_pow/3` on OTP 29.0.5 with `binary:encode_hex/2`.
 #[test]
 fn mod_pow_extended_kats_match_otp() {
     type Kat = (i64, i64, i64, &'static str);
@@ -455,7 +455,7 @@ fn mod_pow_extended_kats_match_otp() {
         );
     }
 
-    // 65537^65537 mod 0xfffffffd = 0xcfc7d1f4 (OTP 29.0.1 live capture).
+    // 65537^65537 mod 0xfffffffd = 0xcfc7d1f4 (OTP 29.0.5 live capture).
     let r = call(
         &table,
         "mod_pow",
@@ -469,12 +469,12 @@ fn mod_pow_extended_kats_match_otp() {
     assert_eq!(
         hex(&term_bytes(&r)),
         "cfc7d1f4",
-        "65537^65537 mod 0xfffffffd byte mismatch vs OTP 29.0.1"
+        "65537^65537 mod 0xfffffffd byte mismatch vs OTP 29.0.5"
     );
 }
 
 /// Binary `key_integer()` form: `mod_pow/3` also accepts binaries (big-endian
-/// unsigned) for all three arguments. OTP 29.0.1 probed.
+/// unsigned) for all three arguments. OTP 29.0.5 probed.
 #[test]
 fn mod_pow_binary_key_integer_form_matches_otp() {
     let table = BifTable::new();
@@ -494,12 +494,12 @@ fn mod_pow_binary_key_integer_form_matches_otp() {
 // rand_uniform/2 and strong_rand_range/1 -- contract battery
 //
 // These are non-deterministic so we assert the distribution contract rather
-// than byte-exact output. Probed against OTP 29.0.1 for error shape.
+// than byte-exact output. Probed against OTP 29.0.5 for error shape.
 // ---------------------------------------------------------------------------
 
 /// `crypto:strong_rand_range(N)` returns a non-negative integer in [0, N).
 /// The result is always an integer (not a binary) when the input is an integer.
-/// Contract probed against OTP 29.0.1.
+/// Contract probed against OTP 29.0.5.
 #[test]
 fn strong_rand_range_contract_matches_otp() {
     let table = BifTable::new();
@@ -546,7 +546,7 @@ fn strong_rand_range_contract_matches_otp() {
 }
 
 /// `crypto:rand_uniform(Lo, Hi)` returns an integer in [Lo, Hi).
-/// Raises error:badarg when Lo >= Hi. Probed against OTP 29.0.1.
+/// Raises error:badarg when Lo >= Hi. Probed against OTP 29.0.5.
 #[test]
 fn rand_uniform_contract_matches_otp() {
     let table = BifTable::new();
@@ -593,7 +593,7 @@ fn rand_uniform_contract_matches_otp() {
     );
 }
 
-/// OTP 29.0.1 treats small integers and bignums as the same integer domain.
+/// OTP 29.0.5 treats small integers and bignums as the same integer domain.
 /// These mixed bounds were probed live against the pinned runtime.
 #[test]
 fn rand_uniform_mixed_full_width_bounds_match_otp() {
@@ -629,7 +629,7 @@ fn rand_uniform_mixed_full_width_bounds_match_otp() {
     assert!(negative < BigInt::from(1));
 }
 
-/// OTP 29.0.1 returns the absent-key sentinel unchanged.
+/// OTP 29.0.5 returns the absent-key sentinel unchanged.
 #[test]
 fn bytes_to_integer_preserves_undefined_like_otp() {
     let table = BifTable::new();

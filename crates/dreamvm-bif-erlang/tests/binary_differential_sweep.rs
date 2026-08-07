@@ -1,5 +1,5 @@
 //! Differential-discovery regression sweep for the `binary:` module surface
-//! vs OTP 29.0.1. Every expected value in this file was probed directly against
+//! vs OTP 29.0.5. Every expected value in this file was probed directly against
 //! the `mise.toml`-pinned OTP via `escript`; the cases pin the match/matches
 //! tie-break, scope direction, split/replace, hex codec, `bin_to_list` ranges,
 //! and the unsigned codec that the v0.6 `binary` differential sweep exercised.
@@ -119,7 +119,7 @@ fn assert_badarg(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) {
 /// `matches` returns the LONGEST match at the leftmost start, independent of
 /// pattern declaration order.
 ///
-/// OTP 29.0.1:
+/// OTP 29.0.5:
 ///   binary:matches(<<"xaby">>, [<<"a">>, <<"ab">>]) -> [{1,2}]
 ///   binary:matches(<<"xaby">>, [<<"ab">>, <<"a">>]) -> [{1,2}]
 /// A `LeftmostFirst` automaton would return `[{1,1}]` for the first ordering.

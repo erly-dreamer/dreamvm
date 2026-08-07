@@ -2,7 +2,7 @@
 //!
 //! Rationale
 //! ---------
-//! DREAM and its erly upstream are both pinned to OTP 29.0.1 (`mise.toml`).
+//! DREAM and its erly upstream are both pinned to OTP 29.0.5 (`mise.toml`).
 //! A value that erly-etf encodes with the wrong tag byte would silently
 //! misdecode for any peer -- and in a mixed-version cluster, a tag an older
 //! decoder (e.g. OTP 28) does not recognise corrupts the message.  This test

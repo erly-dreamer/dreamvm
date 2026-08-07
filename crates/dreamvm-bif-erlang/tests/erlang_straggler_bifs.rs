@@ -1,5 +1,5 @@
 //! Differential tests for a set of `erlang` BIF stragglers, each pinned to a
-//! golden captured from the `mise.toml`-pinned OTP (29.0.1) oracle.
+//! golden captured from the `mise.toml`-pinned OTP (29.0.5) oracle.
 //!
 //! Surface covered (the corners not swept elsewhere this cycle):
 //!   - `erlang:external_size/1,2`   -- compression IGNORED, minor_version HONOURED.
@@ -116,7 +116,7 @@ fn external_size_1_small_int() {
 
 #[test]
 fn external_size_2_compression_does_not_shrink_the_size() {
-    // OTP (29.0.1): for a highly compressible term,
+    // OTP (29.0.5): for a highly compressible term,
     //   external_size(T, [{compressed,6}]) == external_size(T)  (12007)
     // even though byte_size(term_to_binary(T, [{compressed,6}])) is far smaller.
     // The compression option is validated but NOT applied to the size.
@@ -286,7 +286,7 @@ fn adler32_combine_equals_concatenation() {
 
 #[test]
 fn crc32_combine_zero_len_matches_zlib() {
-    // OTP (29.0.1): crc32_combine(C1, C2, 0) is NOT C1 -- zlib transforms C2
+    // OTP (29.0.5): crc32_combine(C1, C2, 0) is NOT C1 -- zlib transforms C2
     // through the zero-length combine. crc32("hello")=907060870,
     // crc32_combine(C1, C2, 0)=208123845.
     let c1 = expect_int(&call("crc32", 1, &[binary(b"hello".to_vec())]).unwrap());
@@ -344,7 +344,7 @@ fn unique_integer_positive_monotonic_combo() {
 
 #[test]
 fn unique_integer_duplicate_options_are_accepted() {
-    // OTP (29.0.1): unique_integer([positive, positive]) does NOT raise -- repeats
+    // OTP (29.0.5): unique_integer([positive, positive]) does NOT raise -- repeats
     // are tolerated. (Probed: returned an integer, no badarg.)
     let r = call(
         "unique_integer",
@@ -517,7 +517,7 @@ fn fun_info_mfa_non_fun_is_badarg() {
 //   max_2: CMP_LT(A, B) ? B : A   (arithmetic <, exact==0)
 //   min_2: CMP_GT(A, B) ? B : A
 // On a NUMERIC tie the relation is false, so the FIRST argument is returned:
-//   max(1, 1.0) = 1 ; max(1.0, 1) = 1.0  (verified, OTP 29.0.1)
+//   max(1, 1.0) = 1 ; max(1.0, 1) = 1.0  (verified, OTP 29.0.5)
 // Cross-type operands fall back to the standard term order (number < atom):
 //   max(1, a) = a ; max(a, 1) = a.
 // ---------------------------------------------------------------------------

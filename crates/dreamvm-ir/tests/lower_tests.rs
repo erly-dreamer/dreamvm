@@ -1426,7 +1426,7 @@ fn module_info_exports_in_funtab_order_matches_c_beam() {
         })
         .collect();
 
-    // The exact order C BEAM (OTP 29.0.1) returns from
+    // The exact order C BEAM (OTP 29.0.5) returns from
     // `exceptions:module_info(exports)` against these committed bytes.
     let expected = vec![
         ("raise_error".to_string(), 1),
@@ -6185,13 +6185,13 @@ fn put_record_non_integer_live_operand_is_rejected() {
 // ---------------------------------------------------------------------------
 // put_record_test.beam lowers without error (opcode 189)
 //
-// Verifies that a real OTP-29.0.1 compiled `.beam` containing `put_record`
+// Verifies that a real OTP-29.0.5 compiled `.beam` containing `put_record`
 // opcodes (both Src=nil creation and Src=register update forms) loads and
 // lowers without an `UnsupportedOpcode` error.
 //
 // The fixture is `crates/dreamvm-test-fixtures/fixtures/put_record_test.beam`,
 // compiled from `crates/dreamvm-test-fixtures/sources/put_record_test.erl`
-// against the mise-pinned OTP 29.0.1 toolchain.
+// against the mise-pinned OTP 29.0.5 toolchain.
 //
 // OTP source: `lib/compiler/src/genop.tab` opcode 189.
 // ---------------------------------------------------------------------------

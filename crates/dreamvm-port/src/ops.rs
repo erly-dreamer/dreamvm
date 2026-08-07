@@ -1234,7 +1234,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // extra links yet. Return the owner pid so `port_info(P, links)` is
         // non-empty and the {links, [Pid]} shape matches OTP for the common case.
         //
-        // OTP 29.0.1 probe:
+        // OTP 29.0.5 probe:
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, links) -> {links, [<0.10.0>]}
         "links" => {
@@ -1279,7 +1279,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // `memory` -- bytes consumed by the port (links + monitors + queue + linebuf).
         // OTP: `erl_bif_info.c` line 3825: `erts_port_data_size(prt) + ...`.
         //
-        // OTP 29.0.1 probe:
+        // OTP 29.0.5 probe:
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, memory) -> {memory, 48}
         //
@@ -2059,7 +2059,7 @@ mod tests {
     /// through. This is the value observer's port panel renders in the "Name"
     /// column.
     ///
-    /// Live OTP 29.0.1 probe (`observer_backend:get_port_list/0` -> the `name`
+    /// Live OTP 29.0.5 probe (`observer_backend:get_port_list/0` -> the `name`
     /// proplist key is `erlang:port_info(P, name)`):
     ///   `open_port({spawn, "cat"}, [binary])` -> `{name, "cat"}`
     ///   `open_port({spawn, "grep foo"}, [binary])` -> `{name, "grep foo"}`
@@ -2092,10 +2092,10 @@ mod tests {
 
     /// `port_info(P, name)` on a `{spawn_executable, Path}` port returns the
     /// exact `Path` -- this path was already correct (DREAM stored the program
-    /// directly), and this test pins it against the OTP 29.0.1 contract so the
+    /// directly), and this test pins it against the OTP 29.0.5 contract so the
     /// spawn-name fix above does not regress it.
     ///
-    /// Live OTP 29.0.1 probe:
+    /// Live OTP 29.0.5 probe:
     ///   `open_port({spawn_executable, "/bin/cat"}, [binary])` -> `{name, "/bin/cat"}`
     #[test]
     fn port_info_name_for_spawn_executable_is_path() {
@@ -2124,7 +2124,7 @@ mod tests {
     /// bounds unbounded port creation. Mirrors OTP: a full port table makes
     /// `create_port` return NULL and `erts_open_driver` returns `SYSTEM_LIMIT`
     /// (`io.c:670`), which `erlang:open_port/2` raises as `error:system_limit`.
-    /// Live OTP 29.0.1 probe (`+Q 1024`, then open past the cap):
+    /// Live OTP 29.0.5 probe (`+Q 1024`, then open past the cap):
     /// `{caught, error, system_limit}`.
     #[test]
     fn open_port_at_port_limit_raises_system_limit() {
@@ -2477,7 +2477,7 @@ mod tests {
 
     #[test]
     fn open_port_packet_zero_raises_badarg() {
-        // OTP 29.0.1: open_port({spawn,"true"}, [{packet,0}]) raises badarg.
+        // OTP 29.0.5: open_port({spawn,"true"}, [{packet,0}]) raises badarg.
         // {packet,N} accepts only 1/2/4; 0 is bad_settings.
         // OTP: `erts/emulator/beam/erl_bif_port.c` lines 853-866.
         let opt = Term::tuple(vec![atom_term("packet"), Term::from(0i64)]);
@@ -2519,7 +2519,7 @@ mod tests {
 
     #[test]
     fn open_port_bare_line_atom_is_accepted() {
-        // OTP 29.0.1: open_port({spawn,"true"}, [line]) is accepted (line mode,
+        // OTP 29.0.5: open_port({spawn,"true"}, [line]) is accepted (line mode,
         // linebuf 512). OTP: `erts/emulator/beam/erl_bif_port.c` line 985.
         assert!(
             open_with_opt(atom_term("line")).is_ok(),
@@ -2529,7 +2529,7 @@ mod tests {
 
     #[test]
     fn open_port_stream_atom_is_accepted() {
-        // OTP 29.0.1: open_port({spawn,"true"}, [stream]) is accepted (no
+        // OTP 29.0.5: open_port({spawn,"true"}, [stream]) is accepted (no
         // framing -- the default). OTP: `erts/emulator/beam/erl_bif_port.c`
         // line 979 (`am_stream` -> packet_bytes = 0).
         assert!(
@@ -3778,7 +3778,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // open_port option-parsing differential (vs OTP 29.0.1)
+    // open_port option-parsing differential (vs OTP 29.0.5)
     //
     // These options were verified accepted/rejected by probing real OTP
     // (`open_port({spawn, "/bin/cat"}, [Opt])`). They drive `parse_port_opts`
@@ -3808,7 +3808,7 @@ mod tests {
 
     #[test]
     fn open_port_accepts_in_out_direction_options() {
-        // OTP 29.0.1: `in`, `out` are accepted (DO_READ / DO_WRITE bits).
+        // OTP 29.0.5: `in`, `out` are accepted (DO_READ / DO_WRITE bits).
         // Before this fix DREAM raised badarg on both.
         for opt in ["in", "out"] {
             assert!(
@@ -3825,7 +3825,7 @@ mod tests {
 
     #[test]
     fn open_port_accepts_overlapped_io() {
-        // OTP 29.0.1: `overlapped_io` is accepted on every platform (a
+        // OTP 29.0.5: `overlapped_io` is accepted on every platform (a
         // Windows-only no-op off Windows, like `hide`). DREAM badarg'd before.
         assert!(
             open_cat_with_opts(vec![atom_term("overlapped_io")]).is_ok(),
@@ -3835,7 +3835,7 @@ mod tests {
 
     #[test]
     fn open_port_accepts_parallelism_bool_rejects_other() {
-        // OTP 29.0.1: `{parallelism, true|false}` accepted; any other value
+        // OTP 29.0.5: `{parallelism, true|false}` accepted; any other value
         // bad_settings -> badarg.
         for v in ["true", "false"] {
             let opt = Term::tuple(vec![atom_term("parallelism"), atom_term(v)]);
@@ -3853,7 +3853,7 @@ mod tests {
 
     #[test]
     fn open_port_busy_limits_shape_and_range_match_otp() {
-        // OTP 29.0.1 probe matrix:
+        // OTP 29.0.5 probe matrix:
         //   {busy_limits_port, disabled}     -> ok
         //   {busy_limits_port, {1, 2}}       -> ok
         //   {busy_limits_port, {4096, 1024}} -> ok (Low > High clamped, not error)
@@ -3957,7 +3957,7 @@ mod tests {
 
     #[test]
     fn open_port_line_and_packet_together_is_badarg() {
-        // OTP 29.0.1: `{line, _}` and `{packet, _}` are mutually exclusive
+        // OTP 29.0.5: `{line, _}` and `{packet, _}` are mutually exclusive
         // (`erl_bif_port.c` line 1019: `linebuf && packet_bytes` -> bad_settings).
         // Both orderings badarg. Before this fix DREAM silently let the last
         // option win.
@@ -3982,7 +3982,7 @@ mod tests {
 
     #[test]
     fn open_port_stderr_to_stdout_with_nouse_stdio_is_badarg() {
-        // OTP 29.0.1: `stderr_to_stdout` requires stdio
+        // OTP 29.0.5: `stderr_to_stdout` requires stdio
         // (`erl_bif_port.c` line 1020: `redir_stderr && !use_stdio` ->
         // bad_settings). Combined with `nouse_stdio` -> badarg, both orders.
         assert!(
@@ -4020,7 +4020,7 @@ mod tests {
 
     #[test]
     fn open_port_out_only_suppresses_stdout_data_delivery() {
-        // OTP 29.0.1: an `out`-only port (DO_WRITE without DO_READ) does not
+        // OTP 29.0.5: an `out`-only port (DO_WRITE without DO_READ) does not
         // read the child's stdout, so the owner receives no `{Port,{data,_}}`.
         // We spawn `/bin/echo hi` with [out, binary]: in a read-capable port
         // this would deliver `{data, <<"hi\n">>}`; out-only must deliver none.
@@ -4064,7 +4064,7 @@ mod tests {
     // port_info links / memory (BEAM-compat observability)
     // ------------------------------------------------------------------
 
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   P = open_port({spawn, "cat"}, []),
     //   erlang:port_info(P, links) -> {links, [<0.10.0>]}   -- opener pid
     //   erlang:port_info(P, memory) -> {memory, 48}          -- non-zero
@@ -4079,7 +4079,7 @@ mod tests {
         // only linked process is the opener.  The opener is linked atomically at
         // `open_port` time (`erl_bif_port.c:92-100`).
         //
-        // OTP 29.0.1 probe:
+        // OTP 29.0.5 probe:
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, links) -> {links, [<0.10.0>]}
         let handle = local_handle();
@@ -4125,13 +4125,13 @@ mod tests {
     #[test]
     fn port_info_2_memory_is_nonzero() {
         // OTP: `port_info(Port, memory)` returns `{memory, Bytes}` where
-        // `Bytes > 0`.  OTP 29.0.1 returns 48 for a fresh spawn port (the
+        // `Bytes > 0`.  OTP 29.0.5 returns 48 for a fresh spawn port (the
         // initial link-struct overhead + port control block baseline).
         //
         // OTP source: `erl_bif_info.c` line 3825:
         //   `erts_port_data_size(prt) + sizeof(Port) + link_sizes + ...`.
         //
-        // OTP 29.0.1 probe:
+        // OTP 29.0.5 probe:
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, memory) -> {memory, 48}
         let handle = local_handle();

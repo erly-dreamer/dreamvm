@@ -1,6 +1,6 @@
 //! systools BUILD-side probe: `systools:make_relup/4` runs on DREAM's
 //! interpreter and produces a `relup` term byte-identical to C BEAM (OTP
-//! 29.0.1) for the same two `.rel` files + the app's `.appup`.
+//! 29.0.5) for the same two `.rel` files + the app's `.appup`.
 //!
 //! ## What this proves (the release-tooling BUILD side, relup half)
 //!
@@ -498,7 +498,7 @@ fn systools_make_relup_term_bytes_match_c_beam() {
         let _ = std::fs::remove_dir_all(&work);
         panic!(
             "systools:make_relup BUILD-side byte-differential FAILED.\n\
-             DREAM's generated relup term differs from C BEAM's (OTP 29.0.1) for \
+             DREAM's generated relup term differs from C BEAM's (OTP 29.0.5) for \
              the same two `.rel`s + `.appup`. `systools_relup` / `systools_rc` \
              run UNMODIFIED on both VMs, so this is a DREAM divergence: a wrong \
              appup-version match, a missed changed-module, a wrong instruction \

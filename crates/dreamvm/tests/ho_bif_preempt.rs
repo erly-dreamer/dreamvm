@@ -23,7 +23,7 @@
 //!    path runs the fun as a genuine call frame, which is MORE OTP-faithful than
 //!    the old sync path's synthesised trace.
 //!
-//! ADR 0008: real `.beam` fixture compiled against OTP 29.0.1.
+//! ADR 0008: real `.beam` fixture compiled against OTP 29.0.5.
 
 use dreamvm::Vm;
 use dreamvm_term::ReprView;
@@ -264,7 +264,7 @@ fn update_with_external_fun_interleaves_with_sibling() {
 /// The comparator runs through the normal dispatch loop, so the raise
 /// propagates with the correct class/reason and the partially-built sort state
 /// is dropped with the discarded continuation (no partial value escapes).
-/// OTP 29.0.1: `error:boom`.
+/// OTP 29.0.5: `error:boom`.
 #[test]
 fn sort_comparator_raise_propagates_error_boom() {
     let mut vm = build_vm();

@@ -1,6 +1,6 @@
 //! Scheduler-class coverage for the post-quantum crypto surface.
 //!
-//! OTP 29.0.1 registers ML-KEM key generation, encapsulation, and
+//! OTP 29.0.5 registers ML-KEM key generation, encapsulation, and
 //! decapsulation through ordinary NIF entries. ML-DSA key generation,
 //! signing, and verification are ordinary too: only SLH-DSA signing selects
 //! OTP's separate dirty-CPU signing entry. These tests pin DREAM to that split

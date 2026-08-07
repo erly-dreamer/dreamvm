@@ -14,7 +14,7 @@
 //! This test fails against the pre-fix interpreter: `exit_normal/0` would
 //! return `{error, {normal, _}}` (or similar) instead of `{exit, normal}`.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `escript`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `escript`):
 //!   exit_normal/0  -> {exit, normal}
 //!   exit_reason/0  -> {exit, my_reason}
 //!   throw_reason/0 -> {throw, my_thrown}

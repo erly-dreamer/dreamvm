@@ -1,6 +1,6 @@
 //! systools BUILD-side probe: `systools:make_script/2` runs on DREAM's
 //! interpreter and produces a `.boot` (and `.script` term) byte-identical to
-//! C BEAM (OTP 29.0.1) for the same `.rel` + code path.
+//! C BEAM (OTP 29.0.5) for the same `.rel` + code path.
 //!
 //! ## What this proves (the release-tooling BUILD side)
 //!
@@ -416,7 +416,7 @@ fn run_make_script_differential(
         let _ = std::fs::remove_dir_all(work);
         panic!(
             "systools:make_script BUILD-side byte-differential FAILED.\n\
-             DREAM's generated `.boot` differs from C BEAM's (OTP 29.0.1) for \
+             DREAM's generated `.boot` differs from C BEAM's (OTP 29.0.5) for \
              the same `.rel` + code path. `systools_make` / `term_to_binary` run \
              UNMODIFIED on both VMs, so this is a DREAM divergence: a wrong \
              module load order, a `.app` resolution miss, an io_lib term-format \

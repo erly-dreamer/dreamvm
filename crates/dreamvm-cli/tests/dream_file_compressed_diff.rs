@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -123,7 +123,7 @@ fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
 #[test]
 fn file_open_compressed_round_trip_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: file_open_compressed_round_trip_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: file_open_compressed_round_trip_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -161,7 +161,7 @@ fn file_open_compressed_round_trip_matches_otp() {
 fn erl_tar_compressed_table_and_extract_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: erl_tar_compressed_table_and_extract_matches_otp requires mise OTP 29.0.1"
+            "skip: erl_tar_compressed_table_and_extract_matches_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -199,7 +199,7 @@ fn erl_tar_compressed_table_and_extract_matches_otp() {
 #[test]
 fn safe_inflate_drains_buffered_input_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: safe_inflate_drains_buffered_input_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: safe_inflate_drains_buffered_input_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -233,7 +233,7 @@ fn safe_inflate_drains_buffered_input_matches_otp() {
 fn inflate_auto_detect_streaming_and_reset_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: inflate_auto_detect_streaming_and_reset_matches_otp requires mise OTP 29.0.1"
+            "skip: inflate_auto_detect_streaming_and_reset_matches_otp requires mise OTP 29.0.5"
         );
         return;
     };

@@ -19,9 +19,9 @@
 //! sentinel / `pending_apply_fun` machinery is only for NATIVE HO BIFs that
 //! re-enter `dispatch_loop` on the Rust stack (ssl:filter_cipher_suites,
 //! ets:foldl, maps:update_with), which meck does not use. These tests pin that
-//! the bytecode fun-apply trap+resume matches OTP 29.0.1.
+//! the bytecode fun-apply trap+resume matches OTP 29.0.5.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc +deterministic` + `erl -noshell`):
+//! OTP 29.0.5 oracle (verified live, `erlc +deterministic` + `erl -noshell`):
 //!   apply2_receive/0        -> 108
 //!   direct_receive/0        -> 108
 //!   apply3_to_fun_receive/0 -> 108
@@ -55,7 +55,7 @@ fn apply2_of_trapping_fun_suspends_and_resumes() {
         run("apply2_receive"),
         Term::from(108i64),
         "apply/2 of a trapping fun must suspend on the empty mailbox and resume \
-         with its captured env intact (OTP 29.0.1: 108)"
+         with its captured env intact (OTP 29.0.5: 108)"
     );
 }
 
@@ -66,7 +66,7 @@ fn direct_fun_apply_trap_is_the_oracle() {
     assert_eq!(
         run("direct_receive"),
         Term::from(108i64),
-        "direct Fun() of a trapping fun must suspend + resume (OTP 29.0.1: 108)"
+        "direct Fun() of a trapping fun must suspend + resume (OTP 29.0.5: 108)"
     );
 }
 
@@ -79,7 +79,7 @@ fn apply3_reaching_a_fun_apply_traps_and_resumes() {
         run("apply3_to_fun_receive"),
         Term::from(108i64),
         "apply/3 reaching a fun-apply that traps must suspend + resume \
-         (OTP 29.0.1: 108)"
+         (OTP 29.0.5: 108)"
     );
 }
 
@@ -92,7 +92,7 @@ fn nested_fun_apply_frames_survive_the_trap() {
         run("nested_apply_receive"),
         Term::from(108i64),
         "nested fun-apply frames must survive the trap and unwind on resume \
-         (OTP 29.0.1: 108)"
+         (OTP 29.0.5: 108)"
     );
 }
 
@@ -105,7 +105,7 @@ fn meck_style_dynamic_dispatch_traps_and_resumes() {
         run("meck_style_dynamic"),
         Term::from(42i64),
         "a dynamically-dispatched meck-style mock fun must trap + resume \
-         (OTP 29.0.1: 42)"
+         (OTP 29.0.5: 42)"
     );
 }
 
@@ -118,6 +118,6 @@ fn applied_fun_resumes_across_two_sequential_traps() {
         run("multi_resume"),
         Term::from(15i64),
         "an applied fun that traps twice must resume across both cycles \
-         (OTP 29.0.1: 15)"
+         (OTP 29.0.5: 15)"
     );
 }

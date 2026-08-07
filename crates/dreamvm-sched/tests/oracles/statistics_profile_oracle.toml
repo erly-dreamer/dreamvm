@@ -1,7 +1,7 @@
 # Differential oracle for erlang:statistics(garbage_collection | io) and
 # erlang:system_profile/2 message shapes (v0.6 observability).
 #
-# Curated input set manually verified against OTP 29.0.1 (the mise.toml pin).
+# Curated input set manually verified against OTP 29.0.5 (the mise.toml pin).
 # The fixture is statistics_profile_probe.beam (sources/statistics_profile_probe.erl).
 #
 # IMPORTANT: Do not hand-edit oracle values to make a failing test pass. If
@@ -31,7 +31,7 @@
 #     erts/emulator/beam/erl_trace.c::profile_scheduler.
 #
 # ---------------------------------------------------------------------------
-# OTP 29.0.1 captured reference (probe at /tmp, this session)
+# OTP 29.0.5 captured reference (probe at /tmp, this session)
 #
 #   statistics(garbage_collection) -> {352,430476,0} then {375,830898,0}
 #     after a lists:seq(1,200000) + garbage_collect(). Third element 0 in both;

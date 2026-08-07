@@ -1,4 +1,4 @@
-//! Distributed mnesia (2-node) differential test against OTP 29.0.1.
+//! Distributed mnesia (2-node) differential test against OTP 29.0.5.
 //!
 //! # What this proves (when green)
 //!
@@ -141,7 +141,7 @@ fn drive(lab: &ClusterLab, node: &str, fun: &str, args: &[&str]) -> String {
 /// operation to be performed on one node but not the others"). So an immediate
 /// remote `dirty_read` racing that replication can legitimately return
 /// `not_found` -- on C BEAM too (measured: 41/200 misses under load against OTP
-/// 29.0.1). The value, once it arrives, MUST still match; a poll absorbs only the
+/// 29.0.5). The value, once it arrives, MUST still match; a poll absorbs only the
 /// async-replication window, never a wrong value. Transactional reads are NOT
 /// driven through this: `mnesia:transaction` / `sync_transaction` commit
 /// synchronously to every replica, so those single-shot reads stay single-shot.
@@ -404,7 +404,7 @@ fn two_node_mnesia_replicates_matching_otp() {
         }
     }
 
-    println!("mnesia_dist: 2-node cluster formed + replicated (ram + disc) matching OTP 29.0.1");
+    println!("mnesia_dist: 2-node cluster formed + replicated (ram + disc) matching OTP 29.0.5");
     drop(lab);
     let _ = std::fs::remove_dir_all(&scratch);
 }
@@ -418,7 +418,7 @@ const N4: &str = "mddn4@127.0.0.1";
 /// cover: the ONLINE replication op (`add_table_copy`), the conflict-resolution
 /// policy (`set_master_nodes`), and a net-partition + heal convergence shape --
 /// each driven on a live 2-node DREAM cluster and asserted against the values
-/// OTP 29.0.1 produces for the identical sequence (recorded inline next to each
+/// OTP 29.0.5 produces for the identical sequence (recorded inline next to each
 /// assertion from the `mnesia_dist_driver.erl` fixture run on two `erl` peers).
 ///
 /// # What this proves (when green)
@@ -724,7 +724,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     );
 
     println!(
-        "mnesia_dist: add_table_copy + set_master_nodes + partition/heal converge matching OTP 29.0.1"
+        "mnesia_dist: add_table_copy + set_master_nodes + partition/heal converge matching OTP 29.0.5"
     );
     drop(lab);
     let _ = std::fs::remove_dir_all(&scratch);
@@ -766,7 +766,7 @@ const N6: &str = "mfdn2@127.0.0.1";
 /// # Oracle
 ///
 /// Recorded from the identical `mnesia_dist_driver` frag sequence run on two real
-/// OTP 29.0.1 `peer` nodes (`frag_node_count -> 2`, `frag_counts -> [2, 2]`,
+/// OTP 29.0.5 `peer` nodes (`frag_node_count -> 2`, `frag_counts -> [2, 2]`,
 /// cross-node `frag_sum -> 2100`, `frag_placement -> {match, _}`, cross-node
 /// `frag_read_one(99) -> {ok, 990}`). The assertions are node-name-PORTABLE
 /// (counts + cross-node scalars, not embedded node atoms), so they encode the
@@ -916,7 +916,7 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
 
     println!(
         "mnesia_dist: mnesia_frag node_pool distributes across the 2-node DREAM \
-         cluster + cross-node frag read/write matching OTP 29.0.1"
+         cluster + cross-node frag read/write matching OTP 29.0.5"
     );
     drop(lab);
     let _ = std::fs::remove_dir_all(&scratch);

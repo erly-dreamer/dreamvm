@@ -17,7 +17,7 @@
 //!   same-id alarm in place.
 //!
 //! This probe drives the exact sequence the OTP oracle (escript on the pinned
-//! C BEAM 29.0.1) produces and asserts the identical `get_alarms` shapes. No
+//! C BEAM 29.0.5) produces and asserts the identical `get_alarms` shapes. No
 //! mocks: the real `dreamvm_sched::Scheduler` boots the OTP `gen_event` +
 //! `alarm_handler.beam`.
 //!

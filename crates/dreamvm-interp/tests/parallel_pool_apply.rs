@@ -9,7 +9,7 @@
 //! closure capturing the source app-dir string; the worker evaluates
 //! `WorkF(Task, WArgs)` = `erlang:apply(Task, [])`.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `erl -noshell`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `erl -noshell`):
 //!   run/0    -> {new,{deps,"/tmp/cmp-dream2",[a,b]}}
 //!   apply2/0 -> {ok,"/tmp/cmp-dream2"}
 //!   direct/0 -> {ok,"/tmp/cmp-dream2"}

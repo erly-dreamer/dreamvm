@@ -292,7 +292,7 @@ fn code_path_service_rejects_non_otp_argument_shapes() {
 #[test]
 fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("strict-load-binary");
@@ -368,7 +368,7 @@ fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
 #[test]
 fn strict_ensure_loaded_rejection_removes_the_candidate_from_every_registry() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("strict-ensure-loaded");
@@ -430,7 +430,7 @@ fn strict_ensure_loaded_rejection_removes_the_candidate_from_every_registry() {
 #[test]
 fn code_loading_pipeline_end_to_end() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("pipeline");
@@ -503,7 +503,7 @@ fn code_loading_pipeline_end_to_end() {
 #[test]
 fn finish_after_on_load_stub_returns_ok() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("finish-after-on-load");
@@ -538,7 +538,7 @@ fn finish_after_on_load_stub_returns_ok() {
 #[test]
 fn finish_loading_badarg_on_non_handle_list() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("finish-loading-badarg");
@@ -685,13 +685,13 @@ fn code_load_binary_loads_module_from_bytes() {
 /// (`cover.erl`) filters on `code:which(Module) =:= cover_compiled`. If DREAM
 /// coerces the atom to a string, every cover-compiled module is filtered out of
 /// `cover:modules/0` and `cover:is_compiled/1` returns `false`, breaking the
-/// whole tool. Differential-verified on OTP 29.0.1:
+/// whole tool. Differential-verified on OTP 29.0.5:
 ///   `code:which(M)` => `cover_compiled` (atom)
 ///   `code:is_loaded(M)` => `{file, cover_compiled}`
 #[test]
 fn code_load_binary_atom_filename_round_trips_verbatim() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("load-binary-atom");
@@ -967,7 +967,7 @@ fn code_atomic_load_success_promotes_staged_etf_entry_in_one_batch_flip() {
 #[test]
 fn code_atomic_load_partial_failure_does_not_promote_staged_etf_entry() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-partial");
@@ -1023,7 +1023,7 @@ fn code_atomic_load_partial_failure_does_not_promote_staged_etf_entry() {
 #[test]
 fn code_atomic_load_rejects_duplicated_module() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-dup");
@@ -1069,7 +1069,7 @@ fn code_atomic_load_rejects_duplicated_module() {
 #[test]
 fn code_atomic_load_rejects_not_purged_and_commits_nothing() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-notpurged");
@@ -1151,7 +1151,7 @@ fn code_atomic_load_rejects_not_purged_and_commits_nothing() {
 #[test]
 fn code_atomic_load_rejects_on_load_module() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-onload");
@@ -1200,7 +1200,7 @@ fn code_atomic_load_rejects_on_load_module() {
 #[test]
 fn code_atomic_load_duplicated_wins_over_badfile() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-dup-vs-badfile");
@@ -1243,7 +1243,7 @@ fn code_atomic_load_duplicated_wins_over_badfile() {
 #[test]
 fn code_atomic_load_duplicated_wins_over_nofile() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-dup-missing");
@@ -1273,7 +1273,7 @@ fn code_atomic_load_duplicated_wins_over_nofile() {
 #[test]
 fn code_atomic_load_triple_duplicate_yields_two_entries() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-triple-dup");
@@ -1304,7 +1304,7 @@ fn code_atomic_load_triple_duplicate_yields_two_entries() {
 #[test]
 fn code_atomic_load_badfile_wins_over_on_load() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-badfile-vs-onload");
@@ -1348,7 +1348,7 @@ fn code_atomic_load_badfile_wins_over_on_load() {
 #[test]
 fn code_atomic_load_binary_form_errors_precede_atom_form() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-err-order");
@@ -1382,7 +1382,7 @@ fn code_atomic_load_binary_form_errors_precede_atom_form() {
 #[test]
 fn code_atomic_load_malformed_element_raises_function_clause() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-bad-element");
@@ -1426,7 +1426,7 @@ fn code_atomic_load_malformed_element_raises_function_clause() {
 #[test]
 fn code_atomic_load_non_list_raises_function_clause() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("atomic-nonlist");
@@ -1465,7 +1465,7 @@ fn code_atomic_load_non_list_raises_function_clause() {
 #[test]
 fn cold_load_abs_does_not_block_other_beam_processes() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("cold-load-progress");
@@ -1545,7 +1545,7 @@ fn cold_load_abs_does_not_block_other_beam_processes() {
 #[test]
 fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("cold-load-cancel");
@@ -1629,7 +1629,7 @@ fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
 #[test]
 fn explicit_load_file_runs_on_load_before_publication() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("explicit-on-load-ok");
@@ -1667,7 +1667,7 @@ fn explicit_load_file_runs_on_load_before_publication() {
 #[test]
 fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("explicit-on-load-pinned");
@@ -1771,7 +1771,7 @@ fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
 #[test]
 fn explicit_load_file_rolls_back_failed_on_load() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("explicit-on-load-fail");
@@ -1810,7 +1810,7 @@ fn explicit_load_file_rolls_back_failed_on_load() {
 #[test]
 fn code_query_work_is_charged_to_the_calling_process() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("query-reductions");
@@ -1841,7 +1841,7 @@ fn code_query_work_is_charged_to_the_calling_process() {
 #[test]
 fn ensure_modules_loaded_runs_each_on_load_candidate_in_sequence() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("ensure-many-on-load");
@@ -1885,7 +1885,7 @@ fn ensure_modules_loaded_runs_each_on_load_candidate_in_sequence() {
 #[test]
 fn scheduler_code_service_ensure_many_ghost_only_does_not_flip_etf_entries() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("ensure-many-ghost-etf");

@@ -53,15 +53,15 @@
 //!
 //! The driver is the committed `fprof_driver.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/fprof_driver.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1. It loads the *real* OTP `fprof.beam` and runs
+//! `mise.toml`-pinned OTP 29.0.5. It loads the *real* OTP `fprof.beam` and runs
 //! the full `fprof:profile([start])` -> `fprof:trace` -> `fprof:analyse`
 //! pipeline on the DREAM interpreter, then parses deterministic per-MFA call
 //! counts from the call-graph report. Counts are asserted by
 //! value; the ACC/OWN time columns are wall-volatile and dropped by the driver.
 //!
-//! ## Oracle (C BEAM, OTP 29.0.1)
+//! ## Oracle (C BEAM, OTP 29.0.5)
 //!
-//! Running the same `fprof_driver:run/1` on stock OTP 29.0.1:
+//! Running the same `fprof_driver:run/1` on stock OTP 29.0.5:
 //!
 //! ```text
 //! 1> fprof_driver:run("/tmp").
@@ -332,7 +332,7 @@ fn fprof_call_graph_counts_match_otp_inner(rt_handle: tokio::runtime::Handle) {
         );
     });
 
-    // Expected C BEAM oracle (OTP 29.0.1): {go, 6, helper, 5}.
+    // Expected C BEAM oracle (OTP 29.0.5): {go, 6, helper, 5}.
     let top = tuple_to_vec(&report)
         .unwrap_or_else(|| panic!("run/1 must return a 4-tuple; got {report:?}"));
     assert_eq!(

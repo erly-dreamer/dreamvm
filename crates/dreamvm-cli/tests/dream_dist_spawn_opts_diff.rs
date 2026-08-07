@@ -46,7 +46,7 @@ use std::time::Duration;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.join("bin/erl").exists().then_some(root)
 }
 
@@ -200,7 +200,7 @@ fn probes_of(out: &str, who: &str) -> Vec<(String, String)> {
 #[test]
 fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 

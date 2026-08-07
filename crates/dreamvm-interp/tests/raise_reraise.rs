@@ -7,7 +7,7 @@
 //! DREAM captures matches OTP frame-for-frame at the head (the tail-called
 //! deep/a/b frames are correctly elided by both VMs).
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `erl -noshell`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `erl -noshell`):
 //!   reraise_equal/0 -> true
 //!   top_two/0       -> [{raise_reraise_test, c, 0},
 //!                       {raise_reraise_test, capture, 0}]

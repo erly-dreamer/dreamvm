@@ -10,7 +10,7 @@
 //! crypto:verify(mldsa65, none, Msg, Sig, PublicKey) -> boolean()
 //! ```
 //!
-//! ## OTP semantics (OTP 29.0.1)
+//! ## OTP semantics (OTP 29.0.5)
 //!
 //! - `generate_key/2` (the `/3` form with `PrivKeyIn = undefined`) returns
 //!   `{PublicKey, PrivKey}` where both are the *raw FIPS 204 byte encodings*
@@ -20,7 +20,7 @@
 //!   randomized; `PrivKeyIn` is ignored.
 //! - `sign(Type, DigestType, Msg, PrivKey)` produces a FIPS 204 signature over
 //!   the whole `Msg` with an empty context string. **The `DigestType` argument
-//!   is ignored**: probed against OTP 29.0.1, `none` / `sha256` / `sha512` all
+//!   is ignored**: probed against OTP 29.0.5, `none` / `sha256` / `sha512` all
 //!   produce a valid pure-ML-DSA signature of the same size that cross-verifies
 //!   (OTP does *not* select HashML-DSA off the digest type here). We mirror that:
 //!   the digest type is accepted and ignored, exactly like the `eddsa` path.
@@ -30,7 +30,7 @@
 //!
 //! ## Scheduling
 //!
-//! OTP 29.0.1 keeps ML-DSA key generation, signing, and verification on the
+//! OTP 29.0.5 keeps ML-DSA key generation, signing, and verification on the
 //! ordinary scheduler. `evp_generate_key_nif`, `pkey_sign_nif`, and
 //! `pkey_verify_nif` are registered with flags `0`. OTP's Erlang wrapper has a
 //! separate dirty-CPU `pkey_sign_heavy_nif`, but its `is_heavy/1` table selects
@@ -44,7 +44,7 @@
 //! change to OTP's entry flags or heavy-algorithm table is the trigger to
 //! reconsider this choice; the cost of lattice arithmetic alone is not.
 //!
-//! ## Byte layout (verified against OTP 29.0.1)
+//! ## Byte layout (verified against OTP 29.0.5)
 //!
 //! | Variant   | pk (pub) | sk (priv) | sig  |
 //! |-----------|----------|-----------|------|

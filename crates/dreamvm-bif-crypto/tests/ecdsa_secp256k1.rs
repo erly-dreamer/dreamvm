@@ -1,4 +1,4 @@
-//! secp256k1 (Koblitz) ECDSA + ECDH cross-impl parity vs OTP 29.0.1, wired via
+//! secp256k1 (Koblitz) ECDSA + ECDH cross-impl parity vs OTP 29.0.5, wired via
 //! the production-grade RustCrypto `k256` crate.
 //!
 //! secp256k1 is the Bitcoin / Ethereum curve. OTP 29 lists it in
@@ -7,7 +7,7 @@
 //! secp256k1 implementation (unlike the brainpool `bp256`/`bp384` crates, whose
 //! arithmetic is `wip-arithmetic-do-not-use`), so secp256k1 is now fully wired.
 //!
-//! KAT vectors were generated on the `mise.toml`-pinned OTP 29.0.1:
+//! KAT vectors were generated on the `mise.toml`-pinned OTP 29.0.5:
 //!
 //! ```text
 //! Priv = <<16#C9AF...6721>>,
@@ -26,7 +26,7 @@ use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
-// OTP 29.0.1 KAT vectors (hex), secp256k1.
+// OTP 29.0.5 KAT vectors (hex), secp256k1.
 const PRIV_HEX: &str = "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721";
 const PUB_HEX: &str = "042C8C31FC9F990C6B55E3865A184A4CE50E09481F2EAEB3E60EC1CEA13A6AE64564B95E4FDB6948C0386E189B006A29F686769B011704275E4459822DC3328085";
 const SIG_SHA256_HEX: &str = "30450221008EEFD570E6F5F7C3659ACE43817C4E1A6222CDDECFDA0A7315B41AD433F9292E0220582C09E2F0921504F9C3F756CCCB06837F83B3E2FA52F0F3E522378E4FDDF2F5";
@@ -87,7 +87,7 @@ fn verify_bool(tbl: &BifTable, digest: &str, data: Term, sig: Term, key: Term) -
     }
 }
 
-// DREAM verifies an OTP 29.0.1-produced secp256k1 signature (sha256).
+// DREAM verifies an OTP 29.0.5-produced secp256k1 signature (sha256).
 #[test]
 fn otp_kat_sha256_verifies() {
     let tbl = BifTable::new();

@@ -24,7 +24,7 @@
 //! All three arguments are `key_integer()`. Returns the result as a minimal
 //! big-endian binary; a zero result is `<<>>` (not `<<0>>`). A zero modulus
 //! raises `error:badarg` (OTP/OpenSSL reject it). Both behaviours probed live
-//! against OTP 29.0.1. Backend: `num-bigint::BigUint::modpow`.
+//! against OTP 29.0.5. Backend: `num-bigint::BigUint::modpow`.
 //!
 //! ## Scheduling
 //!
@@ -292,7 +292,7 @@ fn parse_rsa_private_key(key_list: &Term) -> Result<rsa::RsaPrivateKey, Exceptio
 ///
 /// Computes `Base^Exponent mod Modulus`, big-endian binary.
 ///
-/// **Zero modulus raises `error:badarg`.** Probed live against OTP 29.0.1:
+/// **Zero modulus raises `error:badarg`.** Probed live against OTP 29.0.5:
 /// `crypto:mod_pow(4, 13, 0)` raises `error:badarg` (OpenSSL `BN_mod_exp` rejects
 /// a zero modulus; the failure surfaces as the `mod_exp_nif` bad argument). An
 /// earlier DREAM version returned the atom `error` here -- a BEAM-compat
@@ -438,7 +438,7 @@ fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
 ///   (OTP/OpenSSL `rsa_oaep_md = NULL`) and is overridable via `{rsa_oaep_md,
 ///   Md}` to any built digest; `{rsa_mgf1_md, Md}` overrides the MGF1 digest
 ///   (defaulting to the OAEP digest), and `{rsa_oaep_label, Bin}` sets the OAEP
-///   label. All cross-verified against OTP 29.0.1.
+///   label. All cross-verified against OTP 29.0.5.
 /// - `rsa_no_padding` -- the raw RSA primitive (`PlainText^e mod n`), no
 ///   padding. `PlainText` must be exactly the modulus-octet length and numerically
 ///   below the modulus, matching OpenSSL `RSA_NO_PADDING`.
@@ -595,7 +595,7 @@ pub fn bif_private_encrypt_4(
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
         // Raw RSA private op (`M^d mod n`), no padding. OTP: probed live against
-        // OTP 29.0.1, `private_encrypt(rsa, Block256, Key, [{rsa_padding,
+        // OTP 29.0.5, `private_encrypt(rsa, Block256, Key, [{rsa_padding,
         // rsa_no_padding}])` returns the 256-byte raw block.
         LegacyPadding::NoPadding => rsa_no_padding_private_op(&priv_key, &pt)?,
     };
@@ -927,7 +927,7 @@ impl OaepParams {
 /// Build a boxed `DynDigest` for a named OTP digest atom, for OAEP's OAEP-hash
 /// and MGF1-hash slots.
 ///
-/// OTP 29.0.1 (OpenSSL 3, `HAVE_RSA_OAEP_MD` / `HAVE_RSA_MGF1_MD` defined)
+/// OTP 29.0.5 (OpenSSL 3, `HAVE_RSA_OAEP_MD` / `HAVE_RSA_MGF1_MD` defined)
 /// accepts any built digest for `rsa_oaep_md` / `rsa_mgf1_md` -- probed live:
 /// `sha`, `sha224`, `sha256`, `sha384`, `sha512`, `sha3_*`, `blake2b/s`, `md5`,
 /// `ripemd160` all round-trip. We back the full set DREAM already depends on. An
@@ -961,7 +961,7 @@ fn oaep_dyn_digest(name: &str) -> Result<Box<dyn digest::DynDigest + Send + Sync
 /// Parse the RSA `Options` proplist for `public_encrypt/4` / `private_decrypt/4`.
 ///
 /// OTP defaults `rsa_padding` to `rsa_pkcs1_padding`. Supported paddings
-/// (cross-verified against OTP 29.0.1):
+/// (cross-verified against OTP 29.0.5):
 /// - `rsa_pkcs1_padding` (default) -> PKCS#1 v1.5.
 /// - `rsa_pkcs1_oaep_padding` -> OAEP. `rsa_oaep_md` defaults to SHA-1
 ///   (`rsa_oaep_md = NULL` -> OpenSSL SHA-1) and accepts any built digest;
@@ -1235,7 +1235,7 @@ pub fn bif_sign_4(
 /// Extract the message bytes for an ML-DSA sign/verify. Like `eddsa`, ML-DSA
 /// signs the whole message; the `{digest, H}` form is unwrapped to its inner
 /// bytes (OTP ignores the `DigestType` argument for ML-DSA -- probed against
-/// OTP 29.0.1). No prehash, no length check.
+/// OTP 29.0.5). No prehash, no length check.
 fn mldsa_message(data: &Term) -> Result<Vec<u8>, Exception> {
     Ok(match get_sign_input(data)? {
         SignInput::Plaintext(m) | SignInput::Prehashed(m) => m,
@@ -1467,7 +1467,7 @@ fn get_sign_input(data: &Term) -> Result<SignInput, Exception> {
 /// on a size mismatch (`lib/crypto/c_src/pkey.c:get_pkey_sign_digest`).
 ///
 /// Covers the full fixed-length digest set OTP accepts for sign/verify (probed
-/// against OTP 29.0.1 via `byte_size(crypto:hash(D, <<>>))`). `none` and any
+/// against OTP 29.0.5 via `byte_size(crypto:hash(D, <<>>))`). `none` and any
 /// unrecognised atom return `None`, so the length check is skipped -- matching
 /// raw RSA (`crypto:sign(rsa, none, ...)`), where there is no fixed size.
 fn digest_len(digest_type: &str) -> Option<usize> {
@@ -1482,13 +1482,13 @@ fn digest_len(digest_type: &str) -> Option<usize> {
     }
 }
 
-/// Reject the `sha1` atom as a digest type, matching OTP 29.0.1.
+/// Reject the `sha1` atom as a digest type, matching OTP 29.0.5.
 ///
 /// The canonical (and only) OTP SHA-1 digest atom is `sha`. OTP's
 /// `get_pkey_sign_digest` / `get_pkey_digest_type` (`lib/crypto/c_src/pkey.c`)
 /// validate the digest atom up front and raise `error:badarg` "Bad digest
 /// type" (`pkey.c:278`) for `sha1` -- it is not in the digest table. Probed
-/// live against OTP 29.0.1 (`crypto:sign(rsa, sha1, _, _)` => badarg). DREAM
+/// live against OTP 29.0.5 (`crypto:sign(rsa, sha1, _, _)` => badarg). DREAM
 /// formerly accepted `sha1` as an alias here; that was a BEAM-compat
 /// divergence (it changed the observable result on an input OTP rejects).
 fn reject_sha1_digest(digest_type: &str) -> Result<(), Exception> {
@@ -1551,7 +1551,7 @@ enum RsaSigPaddingSelection {
 ///   any explicit non-negative salt length.
 /// - `Auto` -- `{rsa_pss_saltlen, -2}` on VERIFY only: OpenSSL
 ///   `RSA_PSS_SALTLEN_AUTO`, which accepts any valid salt length embedded in the
-///   signature. Probe-confirmed (OTP 29.0.1): salt 0/1/16/32/48/64/100/200/222
+///   signature. Probe-confirmed (OTP 29.0.5): salt 0/1/16/32/48/64/100/200/222
 ///   all verify true under saltlen=-2. Not applicable to signing.
 #[derive(Clone, Copy)]
 enum PssSaltLen {
@@ -1564,7 +1564,7 @@ enum PssSaltLen {
 
 /// Parse the `sign/5` / `verify/6` `Options` proplist for RSA.
 ///
-/// Supported (KAT-verified against OTP 29.0.1):
+/// Supported (KAT-verified against OTP 29.0.5):
 /// - `{rsa_padding, rsa_pkcs1_padding}` (default) -> PKCS#1 v1.5.
 /// - `{rsa_padding, rsa_pkcs1_pss_padding}` -> PSS, MGF1 = signing digest,
 ///   salt length = digest length by default.
@@ -1872,7 +1872,7 @@ fn rsa_pss_verify(
 /// PSS verify with auto-salt-length detection. Implements OTP's
 /// `{rsa_pss_saltlen, -2}` on VERIFY = OpenSSL `RSA_PSS_SALTLEN_AUTO`.
 ///
-/// OTP probe (OTP 29.0.1, RSA-2048, sha256): saltlen=-2 on verify accepts
+/// OTP probe (OTP 29.0.5, RSA-2048, sha256): saltlen=-2 on verify accepts
 /// any salt length that is structurally valid (0..=222 all verified true).
 ///
 /// Implementation: we reconstruct the EMSA-PSS encoded message (EM) by doing
@@ -2355,7 +2355,7 @@ fn rsa_verify_with_options(
 /// (truncating to the field bit-length per SEC1 / RFC 6979).
 ///
 /// The accepted digest set is exactly OTP's `crypto:hash/2` set -- ECDSA places
-/// no constraint of its own on the digest (probed against OTP 29.0.1:
+/// no constraint of its own on the digest (probed against OTP 29.0.5:
 /// `crypto:verify(ecdsa, D, ...)` returns `false` for *any* built digest --
 /// `md4`, `md5`, `ripemd160`, `sha`..`sha512`, `sha3_*`, `blake2b/s`, `sm3` --
 /// and raises `badarg` "Bad digest type" only for `none` / unknown atoms). So
@@ -2380,7 +2380,7 @@ fn ecdsa_digest(digest_type: &str, msg: &[u8]) -> Option<Vec<u8>> {
 /// Both forms validate the digest *type* first: an unrecognised digest atom
 /// (`none`, a XOF atom, or any unknown atom) raises `badarg` "Bad digest type"
 /// (`lib/crypto/c_src/pkey.c:278`), ahead of the key check and ahead of the
-/// `{digest,_}` length check. Probed against OTP 29.0.1: `verify(ecdsa,
+/// `{digest,_}` length check. Probed against OTP 29.0.5: `verify(ecdsa,
 /// notadigest, {digest,H}, ...)` and `verify(ecdsa, notadigest, Msg, ...,
 /// [Pub, bogus_curve])` both raise "Bad digest type"; a `{digest,_}` length
 /// mismatch (`pkey.c:338` "Bad binary size") in turn dominates a bogus curve.
@@ -2414,7 +2414,7 @@ fn ecdsa_prehash(digest_type: &str, input: &SignInput) -> Result<Vec<u8>, Except
 /// `from_bytes` would reject an out-of-range scalar anyway, so the over-width
 /// case is a genuine bad key.
 ///
-/// Verified against OTP 29.0.1: `crypto:sign(ecdsa, sha256, {digest, H},
+/// Verified against OTP 29.0.5: `crypto:sign(ecdsa, sha256, {digest, H},
 /// [16#1234, secp256r1])` and a 31-byte binary scalar both sign without error.
 fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
     if scalar.len() > width {
@@ -2470,7 +2470,7 @@ fn pad_prehash_to_field(prehash: &[u8], field_width: usize) -> Vec<u8> {
 ///   etc.) -> honest `notsup`: DREAM cannot perform the operation. This is a
 ///   loud backend gap, never a silent wrong answer (per the crypto scope doc).
 ///
-/// The recognised-curve set is OTP 29.0.1's `crypto:supports(curves)`, narrowed
+/// The recognised-curve set is OTP 29.0.5's `crypto:supports(curves)`, narrowed
 /// to the curves that carry ECDSA keys (the prime and binary EC families); the
 /// Edwards/Montgomery curves (`ed25519`/`ed448`/`x25519`/`x448`) are *not* ECDSA
 /// curves and so fall through to `badarg`, matching the probe above.
@@ -2654,7 +2654,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             // k256 signatures are normalized to low-S by default (BIP-0062);
             // OpenSSL/OTP does not enforce low-S. Emit the DER as-is: low-S is a
-            // valid ECDSA signature that OTP verifies (verified against OTP 29.0.1).
+            // valid ECDSA signature that OTP verifies (verified against OTP 29.0.5).
             sig.to_der().as_bytes().to_vec()
         }
         // Exotic curves with no mature pure-Rust backend (brainpool, binary
@@ -2676,7 +2676,7 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
 /// DER plaintext, DigestType = the certificate's signature digest), so the
 /// digest must not be constrained by the curve.
 ///
-/// Error semantics match OTP 29.0.1 (probed): a malformed EC public key (point
+/// Error semantics match OTP 29.0.5 (probed): a malformed EC public key (point
 /// that is not a valid curve element) raises `badarg` ("Couldn't get ECDSA
 /// public key"); a bad / unparseable / wrong signature verifies as `false`
 /// (fail closed, never a spurious `true`); a bogus (non-curve) atom raises
@@ -2753,7 +2753,7 @@ fn ecdsa_verify(
             // Accept both low-S and high-S DER signatures: OTP/OpenSSL does not
             // enforce low-S, so an OTP-produced secp256k1 signature may carry a
             // high-S value. `Signature::from_der` accepts either; verification is
-            // malleability-agnostic (verified against OTP 29.0.1).
+            // malleability-agnostic (verified against OTP 29.0.5).
             let Ok(sig) = Signature::from_der(&sig_bytes) else {
                 return Ok(false);
             };
@@ -2825,7 +2825,7 @@ fn eddsa_sign(data: &Term, key: &Term) -> Result<Term, Exception> {
 ///
 /// Pure Ed25519 (RFC 8032) signs the *whole message* and hashes it internally
 /// with SHA-512; there is no external prehash and the `DigestType` is ignored
-/// (probed against OTP 29.0.1: `sha256` gives the same result as `none`). The
+/// (probed against OTP 29.0.5: `sha256` gives the same result as `none`). The
 /// caller's `DigestType` argument is therefore not consulted here.
 ///
 /// `Msg` accepts the OTP `iodata() | {digest, iodata()}` shape via
@@ -2838,7 +2838,7 @@ fn eddsa_sign(data: &Term, key: &Term) -> Result<Term, Exception> {
 /// Key shape: `[PubKey, Curve]` where `PubKey` is the 32-byte public key binary
 /// and `Curve` is `ed25519`.
 ///
-/// Error / fail-closed semantics, probed against OTP 29.0.1:
+/// Error / fail-closed semantics, probed against OTP 29.0.5:
 /// - valid -> `true`; tampered / wrong-key -> `false`.
 /// - malformed *signature* (wrong length / not a valid Ed25519 sig) -> `false`
 ///   (a bad signature is a non-verifying input, not a bad argument).

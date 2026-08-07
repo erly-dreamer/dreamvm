@@ -24,7 +24,7 @@ use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType}
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -234,7 +234,7 @@ fn run_two_step(
 #[ignore = "OTP-oracle subprocesses + cross-impl two-step TLS accept; run via `cargo test -- --ignored`"]
 fn transport_accept_then_handshake_flows_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: transport_accept_then_handshake_* requires mise OTP 29.0.1");
+        eprintln!("skip: transport_accept_then_handshake_* requires mise OTP 29.0.5");
         return;
     };
     let (cert, key) = mint_self_signed();

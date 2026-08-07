@@ -18,7 +18,7 @@
 //!
 //! # OTP verification provenance
 //!
-//! All vectors verified against OTP 29.0.1 (the `mise.toml`-pinned version and
+//! All vectors verified against OTP 29.0.5 (the `mise.toml`-pinned version and
 //! the oracle TOML provenance block). See the oracle TOML for per-entry
 //! citations.
 
@@ -237,7 +237,7 @@ fn crypto_oracle_file_loads_cleanly() {
         !oracle.entries.is_empty(),
         "oracle must contain at least one entry"
     );
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
     eprintln!(
         "crypto_oracle_file_loads_cleanly: {} entries, OTP {}",
         oracle.entries.len(),
@@ -315,7 +315,7 @@ fn strong_rand_bytes_non_integer_raises_badarg() {
 
 /// `crypto:hash(blake3, <<>>)` raises an exception (unknown algorithm).
 ///
-/// OTP 29.0.1: raises `error:{badarg,...}` for unrecognised hash atoms.
+/// OTP 29.0.5: raises `error:{badarg,...}` for unrecognised hash atoms.
 /// The exact reason atom is `badarg`; see `error_class_parity.rs` for the
 /// OTP-specific assertion.
 #[test]
@@ -368,16 +368,16 @@ fn hash_blake2b_returns_correct_digest() {
 }
 
 /// `crypto:hash(shake128, <<"abc">>)` and `crypto:hash(shake256, <<"abc">>)`
-/// succeed in OTP 29.0.1 and return default-length digests.
+/// succeed in OTP 29.0.5 and return default-length digests.
 ///
-/// ## OTP 29.0.1 parity
+/// ## OTP 29.0.5 parity
 ///
-/// Probed live against OTP 29.0.1 (mise-pinned):
+/// Probed live against OTP 29.0.5 (mise-pinned):
 ///   `crypto:hash(shake128, <<"abc">>) -> <<88,129,...>>` (16 bytes)
 ///   `crypto:hash(shake256, <<"abc">>) -> <<72,51,...>>` (32 bytes)
 ///
 /// This corrects the previous assumption that shake atoms raise `notsup` from
-/// `hash/2`. OTP 29.0.1 accepts them and routes to the XOF with the canonical
+/// `hash/2`. OTP 29.0.5 accepts them and routes to the XOF with the canonical
 /// output size (128 bits for shake128, 256 bits for shake256). Full KAT vectors
 /// are in `tests/shake_in_hash2_kat.rs`.
 #[test]
@@ -392,7 +392,7 @@ fn hash_shake_via_hash2_returns_default_length_digest() {
         bif_ref,
         &[atom_term("shake128"), Term::binary(b"abc".to_vec())],
     ))
-    .expect("hash(shake128, abc) must succeed (OTP 29.0.1 parity)");
+    .expect("hash(shake128, abc) must succeed (OTP 29.0.5 parity)");
     match result.view() {
         ReprView::Binary(b) => assert_eq!(
             b.len(),
@@ -407,7 +407,7 @@ fn hash_shake_via_hash2_returns_default_length_digest() {
         bif_ref,
         &[atom_term("shake256"), Term::binary(b"abc".to_vec())],
     ))
-    .expect("hash(shake256, abc) must succeed (OTP 29.0.1 parity)");
+    .expect("hash(shake256, abc) must succeed (OTP 29.0.5 parity)");
     match result.view() {
         ReprView::Binary(b) => assert_eq!(
             b.len(),
@@ -465,7 +465,7 @@ fn hash_xof_with_a_fixed_algo_at_the_wrong_length_raises() {
 /// `crypto:mac(cmac, sha256, Key, Data)` raises an exception (sha256 is not a
 /// valid CMAC cipher sub-type; CMAC requires an AES cipher atom).
 ///
-/// OTP 29.0.1: `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
+/// OTP 29.0.5: `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
 /// The test only checks `is_err()`; the exact reason atom is in `error_class_parity.rs`.
 #[test]
 fn mac_cmac_sha256_subtype_raises_error() {
@@ -485,7 +485,7 @@ fn mac_cmac_sha256_subtype_raises_error() {
 /// `crypto:mac(hmac, shake128, Key, Data)` raises an exception (SHAKE is
 /// not a valid HMAC hash type).
 ///
-/// OTP 29.0.1: raises `error:{error,{"mac.c",405},"Couldn't get mac"}` (unusual
+/// OTP 29.0.5: raises `error:{error,{"mac.c",405},"Couldn't get mac"}` (unusual
 /// OTP error shape -- an OpenSSL error propagated through). DREAM raises
 /// `error:badarg`; the key invariant is that `notsup` is NOT the correct class.
 /// See `error_class_parity.rs` for the OTP-specific assertion.
@@ -617,7 +617,7 @@ fn streaming_hash_copy_on_update() {
     eprintln!("streaming_hash_copy_on_update: passed");
 }
 
-/// `crypto:hash_init(unknown_atom)` raises `error:badarg` (OTP 29.0.1 parity).
+/// `crypto:hash_init(unknown_atom)` raises `error:badarg` (OTP 29.0.5 parity).
 ///
 /// OTP: `error:{badarg,{"hash.c",175},"Bad digest type"}` (probed live).
 /// See `error_class_parity.rs` for the full assertion on the reason atom.
@@ -850,7 +850,7 @@ fn hash_xof_non_atom_algo_raises_badarg() {
 
 /// `crypto:hash_xof(blake3, <<"abc">>, 256)` raises `error:badarg` (unknown algo).
 ///
-/// OTP 29.0.1: `error:{badarg,{"hash.c",175},"Bad digest type"}` -- probed live.
+/// OTP 29.0.5: `error:{badarg,{"hash.c",175},"Bad digest type"}` -- probed live.
 /// Corrected from the earlier DREAM assumption of `notsup`; OTP raises `badarg`
 /// for any unrecognised hash algorithm atom in the XOF path too.
 #[test]
@@ -942,7 +942,7 @@ fn mac_non_atom_hash_algo_raises_badarg() {
 
 /// `crypto:mac(hmac, blake3, <<"key">>, <<"data">>)` raises `error:badarg`.
 ///
-/// OTP 29.0.1: `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
+/// OTP 29.0.5: `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
 /// Corrected from the earlier DREAM assumption of `notsup`.
 #[test]
 fn mac_unknown_hash_algo_raises_badarg() {
@@ -1012,10 +1012,10 @@ fn hash_final_non_resource_raises_badarg() {
 
 // ---------------------------------------------------------------------------
 // The `sha1` atom is rejected everywhere in the public crypto BIF surface,
-// matching OTP 29.0.1. The canonical SHA-1 algorithm name is `sha`; OTP's C
+// matching OTP 29.0.5. The canonical SHA-1 algorithm name is `sha`; OTP's C
 // digest decoders register only the atom `sha`, so `sha1` raises
 // `error:badarg` "Bad digest type" in hash/2, hash_init/1, and HMAC mac/4
-// (probed live against OTP 29.0.1):
+// (probed live against OTP 29.0.5):
 //
 //   crypto:hash(sha1, <<>>)            => error:{badarg,{"hash.c",111},...}
 //   crypto:hash_init(sha1)             => error:{badarg,{"hash.c",175},...}
@@ -1027,7 +1027,7 @@ fn hash_final_non_resource_raises_badarg() {
 // an input OTP rejects. The canonical `sha` atom still works.
 // ---------------------------------------------------------------------------
 
-/// `crypto:hash(sha1, <<>>)` raises `error:badarg`, matching OTP 29.0.1.
+/// `crypto:hash(sha1, <<>>)` raises `error:badarg`, matching OTP 29.0.5.
 #[test]
 fn hash_sha1_atom_raises_badarg() {
     let bif_table = BifTable::new();
@@ -1036,7 +1036,7 @@ fn hash_sha1_atom_raises_badarg() {
     assert_eq!(
         error_reason(&result),
         "badarg",
-        "crypto:hash(sha1, _) must raise badarg like OTP 29.0.1"
+        "crypto:hash(sha1, _) must raise badarg like OTP 29.0.5"
     );
 }
 
@@ -1057,7 +1057,7 @@ fn hash_sha_atom_still_succeeds() {
     );
 }
 
-/// `crypto:hash_init(sha1)` raises `error:badarg`, matching OTP 29.0.1.
+/// `crypto:hash_init(sha1)` raises `error:badarg`, matching OTP 29.0.5.
 #[test]
 fn hash_init_sha1_atom_raises_badarg() {
     let bif_table = BifTable::new();
@@ -1066,7 +1066,7 @@ fn hash_init_sha1_atom_raises_badarg() {
     assert_eq!(
         error_reason(&result),
         "badarg",
-        "crypto:hash_init(sha1) must raise badarg like OTP 29.0.1"
+        "crypto:hash_init(sha1) must raise badarg like OTP 29.0.5"
     );
 }
 
@@ -1080,7 +1080,7 @@ fn hash_init_sha_atom_still_succeeds() {
     assert!(matches!(state.view(), ReprView::Resource(_)));
 }
 
-/// `crypto:mac(hmac, sha1, K, D)` raises `error:badarg`, matching OTP 29.0.1.
+/// `crypto:mac(hmac, sha1, K, D)` raises `error:badarg`, matching OTP 29.0.5.
 #[test]
 fn mac_hmac_sha1_atom_raises_badarg() {
     let bif_table = BifTable::new();
@@ -1097,7 +1097,7 @@ fn mac_hmac_sha1_atom_raises_badarg() {
     assert_eq!(
         error_reason(&result),
         "badarg",
-        "crypto:mac(hmac, sha1, _, _) must raise badarg like OTP 29.0.1"
+        "crypto:mac(hmac, sha1, _, _) must raise badarg like OTP 29.0.5"
     );
 }
 
@@ -1424,7 +1424,7 @@ fn streaming_ctr_aes_128_ctr_round_trip() {
 /// the keystream, and a second `crypto_final/1` again returns `<<>>`. DREAM
 /// must not consume the state or panic.
 ///
-/// Verified against OTP 29.0.1 on `aes_128_ctr`:
+/// Verified against OTP 29.0.5 on `aes_128_ctr`:
 ///   crypto_final(S)           -> <<>>
 ///   crypto_update(S, <<P>>)   -> next keystream block
 ///   crypto_final(S)           -> <<>>
@@ -1527,10 +1527,10 @@ fn streaming_ctr_state_reusable_after_final() {
 
 /// One-shot AEAD decrypt with a tampered tag returns the atom `error`.
 ///
-/// OTP 29.0.1 contract: `crypto_one_time_aead/7`'s spec is
+/// OTP 29.0.5 contract: `crypto_one_time_aead/7`'s spec is
 /// `DecryptResult :: OutPlainText | error` (`lib/crypto/src/crypto.erl:1817`).
 /// A tag mismatch returns the bare atom `error` as a *value*, not an exception.
-/// Verified live against OTP 29.0.1.
+/// Verified live against OTP 29.0.5.
 #[test]
 fn one_time_aead_tampered_tag_returns_error_atom() {
     let bt = BifTable::new();

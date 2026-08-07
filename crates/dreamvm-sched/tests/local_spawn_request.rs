@@ -12,7 +12,7 @@
 //! reachable here; the wrapper's local-vs-remote routing is OTP's own
 //! preloaded code and is exercised in the daemon/acceptance layer.)
 //!
-//! Differential anchor (OTP 29.0.1, `erts_internal:spawn_request/4`
+//! Differential anchor (OTP 29.0.5, `erts_internal:spawn_request/4`
 //! called directly, captured live -- see commit body for the script):
 //!
 //! ```text
@@ -137,7 +137,7 @@ fn atom_str(t: &Term) -> String {
 #[test]
 fn local_spawn_request_monitor_success_reply_then_down() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("ok");
@@ -217,7 +217,7 @@ fn local_spawn_request_monitor_success_reply_then_down() {
 #[test]
 fn local_spawn_request_arity_mismatch_reply_then_undef_down() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("undef");
@@ -282,7 +282,7 @@ fn local_spawn_request_arity_mismatch_reply_then_undef_down() {
 /// Assert a reason term matches the OTP `undef` shape:
 /// `{undef, [{M, F, Args, []}]}` where `Args` is a proper list of `arity`
 /// elements and the trailing element is `[]`. Verified live against OTP
-/// 29.0.1 (`spawn_monitor` / `spawn(M,F,A)` / `spawn_request`).
+/// 29.0.5 (`spawn_monitor` / `spawn(M,F,A)` / `spawn_request`).
 fn assert_undef_reason(reason: &Term, module: &str, function: &str, arity: usize) {
     let ReprView::Tuple(t) = reason.view() else {
         panic!("reason not a tuple, got {reason:?} -- expected {{undef, [...]}}");
@@ -349,12 +349,12 @@ fn assert_undef_reason(reason: &Term, module: &str, function: &str, arity: usize
 /// child gets a pid, fails MFA resolution in `drain_spawn_intents`, crashes
 /// `undef`, and `exit_process` wakes the parked parent. A regression (the old
 /// `noproc` + dropped-wake) hangs the parent -> `drive_caller` panics on
-/// `Drained`. Verified live against OTP 29.0.1: `spawn_monitor(M,F,A)` on an
+/// `Drained`. Verified live against OTP 29.0.5: `spawn_monitor(M,F,A)` on an
 /// absent module yields `{undef, [{M, F, A, []}]}`.
 #[test]
 fn spawn_opt_monitor_absent_mfa_wakes_parent_with_undef_down() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("spawn_opt_undef");
@@ -393,7 +393,7 @@ fn spawn_opt_monitor_absent_mfa_wakes_parent_with_undef_down() {
 #[test]
 fn spawn_opt_monitor_present_mfa_delivers_normal_down() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("spawn_opt_ok");
@@ -433,7 +433,7 @@ fn spawn_opt_monitor_present_mfa_delivers_normal_down() {
 #[test]
 fn local_spawn_request_improper_arglist_returns_badarg_atom() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("badarg");
@@ -458,13 +458,13 @@ fn local_spawn_request_improper_arglist_returns_badarg_atom() {
 
 /// Resilience + BEAM-compat: the legacy two-tuple `spawn({M, F})` form must
 /// NOT panic the interpreter, and the spawned child must exit with the exact
-/// OTP 29.0.1 reason.
+/// OTP 29.0.5 reason.
 ///
 /// OTP `erlang.erl` lowers `spawn({M,F}=MF) when is_atom(M), is_atom(F)` to
 /// `erlang:spawn(erlang, apply, [MF, []])`, so the child runs
 /// `erlang:apply({M,F}, [])`. A 2-tuple is not a fun, so `apply/2` raises
 /// `error:{badfun, {M,F}}` with the stacktrace `[{erlang, apply, 2, []}]`.
-/// Probed live against OTP 29.0.1 (`spawn_opt({mymod, worker}, [monitor])`):
+/// Probed live against OTP 29.0.5 (`spawn_opt({mymod, worker}, [monitor])`):
 ///
 /// ```text
 /// {child_down_reason, {{badfun,{mymod,worker}}, [{erlang,apply,2,[]}]}}
@@ -483,7 +483,7 @@ fn local_spawn_request_improper_arglist_returns_badarg_atom() {
 #[test]
 fn spawn_two_tuple_mf_exits_badfun_not_panic() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("spawn_mf_badfun");
@@ -546,7 +546,7 @@ fn spawn_two_tuple_mf_exits_badfun_not_panic() {
 #[test]
 fn try_around_spawn_two_tuple_mf_does_not_panic_host() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("try_spawn_mf");
@@ -576,7 +576,7 @@ fn try_around_spawn_two_tuple_mf_does_not_panic_host() {
 
 /// Assert a reason matches OTP's `spawn({M,F})` child crash:
 /// `{{badfun, {M, F}}, [{erlang, apply, 2, []}]}`. Verified live against OTP
-/// 29.0.1.
+/// 29.0.5.
 fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
     let ReprView::Tuple(outer) = reason.view() else {
         panic!("reason not a tuple, got {reason:?} -- expected {{{{badfun, {{M,F}}}}, ST}}");
@@ -642,7 +642,7 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
 /// DOWN arrives. This is the exact OTP 24+ contract that `erpc:multicall` and
 /// distributed mnesia rely on.
 ///
-/// OTP oracle (probed live, OTP 29.0.1):
+/// OTP oracle (probed live, OTP 29.0.5):
 ///
 /// ```text
 /// R = erts_internal:spawn_request(M, F, A, [{reply, error_only}, monitor]),
@@ -656,7 +656,7 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
 #[test]
 fn local_spawn_request_reply_error_only_suppresses_success_reply() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("reply_error_only");
@@ -704,7 +704,7 @@ fn local_spawn_request_reply_error_only_suppresses_success_reply() {
 /// `{reply_tag, T}` renames the tag of the spawn_reply from the default
 /// `spawn_reply` to `T`. The success reply arrives as `{T, Ref, ok, Pid}`.
 ///
-/// OTP oracle (probed live, OTP 29.0.1):
+/// OTP oracle (probed live, OTP 29.0.5):
 ///
 /// ```text
 /// R = erts_internal:spawn_request(M, F, A, [{reply_tag, my_tag}]),
@@ -713,7 +713,7 @@ fn local_spawn_request_reply_error_only_suppresses_success_reply() {
 #[test]
 fn local_spawn_request_custom_reply_tag() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("reply_tag");
@@ -750,7 +750,7 @@ fn local_spawn_request_custom_reply_tag() {
 /// tag instead of the default `'DOWN'`. The DOWN arrives as `{T, Ref, process,
 /// Pid, Why}`. The success spawn_reply is unaffected (still `{spawn_reply, ...}`).
 ///
-/// OTP oracle (probed live, OTP 29.0.1):
+/// OTP oracle (probed live, OTP 29.0.5):
 ///
 /// ```text
 /// R = erts_internal:spawn_request(M, F, A, [{monitor, [{tag, my_tag}]}]),
@@ -763,7 +763,7 @@ fn local_spawn_request_custom_reply_tag() {
 #[test]
 fn local_spawn_request_monitor_custom_down_tag() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("monitor_tag");
@@ -829,7 +829,7 @@ fn local_spawn_request_monitor_custom_down_tag() {
 /// `{monitor, [{tag, T}]}`. No spawn_reply; the result is the custom-tagged DOWN:
 /// `{T, Ref, process, Pid, normal}`.
 ///
-/// OTP oracle (probed live, OTP 29.0.1):
+/// OTP oracle (probed live, OTP 29.0.5):
 ///
 /// ```text
 /// T = my_erpc_tag,
@@ -846,7 +846,7 @@ fn local_spawn_request_monitor_custom_down_tag() {
 #[test]
 fn local_spawn_request_erpc_multicall_shape() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("erpc_shape");

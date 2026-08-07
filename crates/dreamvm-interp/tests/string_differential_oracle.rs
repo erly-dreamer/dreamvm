@@ -6,7 +6,7 @@
 //! in that BIF or in the interpreter, never in a DREAM reimplementation of
 //! `string`. Each case drives a zero-arity wrapper in the
 //! `string_differential` fixture (which calls one `string:*` function) and
-//! asserts the result equals the OTP 29.0.1 value captured via
+//! asserts the result equals the OTP 29.0.5 value captured via
 //! `mise exec -- escript`.
 //!
 //! Expected values are constructed directly as `Term`s rather than parsed
@@ -78,7 +78,7 @@ fn check(h: &Harness, f: &str, expected: Term) {
     let got = h.run_scheduled("string_differential", f, &[]).expect_ok();
     assert_eq!(
         got, expected,
-        "string_differential:{f}/0 diverged from OTP 29.0.1\n  got:      {got:?}\n  expected: {expected:?}"
+        "string_differential:{f}/0 diverged from OTP 29.0.5\n  got:      {got:?}\n  expected: {expected:?}"
     );
 }
 

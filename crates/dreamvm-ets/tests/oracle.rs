@@ -19,7 +19,7 @@
 //!
 //! # OTP curation
 //!
-//! Each oracle entry was verified against the pinned OTP version (29.0.1, per
+//! Each oracle entry was verified against the pinned OTP version (29.0.5, per
 //! `tests/oracles/ets_oracle.toml` provenance) running
 //! `erl -noshell -eval "<expression>, halt(0)"`. The oracle TOML records the
 //! OTP verification expression as documentation.
@@ -722,7 +722,7 @@ fn oracle_first_on_empty_table() {
 // (`max(64, round_down_pow2(N))`; `erl_db_hash.c` lines 1044-1049), so N=64 -> 64
 // (see oracle_write_concurrency_explicit_locks_are_reduced for the reduction).
 //
-// OTP 29.0.1 ground truth (escript probe, run under LANG=C.UTF-8 LC_ALL=C.UTF-8,
+// OTP 29.0.5 ground truth (escript probe, run under LANG=C.UTF-8 LC_ALL=C.UTF-8,
 // enumerating `[Type, Access, {write_concurrency, Opt}]` and calling
 // `ets:info(T, write_concurrency)`, catching badarg):
 //   hash type (set|bag|duplicate_bag) + public|protected:
@@ -769,7 +769,7 @@ fn access_atom(a: AccessMode) -> Term {
     })
 }
 
-/// Pinned OTP 29.0.1 `ets:info(T, write_concurrency)` for one matrix cell, or
+/// Pinned OTP 29.0.5 `ets:info(T, write_concurrency)` for one matrix cell, or
 /// `None` when table creation raises `badarg`. Mirrors the ground-truth table
 /// documented above.
 fn expected_write_concurrency(ty: TableType, access: AccessMode, o: WcOpt) -> Option<Term> {
@@ -848,7 +848,7 @@ fn oracle_write_concurrency_explicit_locks_are_reduced() {
     // actual lock count: N is rounded DOWN to the nearest power of two and
     // clamped up to a 64 floor (erl_db_hash.c lines 1044-1049,
     // NLOCKS_WITH_ITEM_COUNTERS = 64). ets:info(T, write_concurrency) echoes the
-    // reduced count. Ground truth (OTP 29.0.1 escript probe, set/public):
+    // reduced count. Ground truth (OTP 29.0.5 escript probe, set/public):
     //   N in {1,2,3,63,64,65,100,127} -> 64
     //   N=128|129|255 -> 128   N=256 -> 256   N=1000 -> 512   N=1024 -> 1024
     //   N=16383 -> 8192   N=16384|32767 -> 16384   N=32768 -> 32768
@@ -906,7 +906,7 @@ fn oracle_write_concurrency_explicit_locks_are_reduced() {
 fn oracle_write_concurrency_explicit_locks_out_of_range_badarg() {
     // OTP requires the explicit lock count in [1, 32768]; outside the range the
     // option loop breaks -> badarg (erl_db.c::ets_new_2 lines 2645-2646).
-    // Ground truth (OTP 29.0.1 escript probe): N in {0, 32769, 100000} -> badarg.
+    // Ground truth (OTP 29.0.5 escript probe): N in {0, 32769, 100000} -> badarg.
     for n in [0i64, 32769, 100000] {
         let opts_list = list(vec![
             atom_term("set"),
@@ -926,7 +926,7 @@ fn oracle_write_concurrency_explicit_locks_out_of_range_badarg() {
 
 // ---------------------------------------------------------------------------
 // OTP-25 combined iterate+lookup family + delete_all_objects/1.
-// Shapes pinned live against OTP 29.0.1 (see ets_oracle.toml entries).
+// Shapes pinned live against OTP 29.0.5 (see ets_oracle.toml entries).
 // ---------------------------------------------------------------------------
 
 fn ordered_set_tid(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
@@ -1211,7 +1211,7 @@ fn oracle_select_with_guard_filters() {
 
 #[test]
 fn oracle_select_map_pattern_subset_match_and_body_construct() {
-    // OTP 29.0.1 (real ets:select over map-valued objects):
+    // OTP 29.0.5 (real ets:select over map-valued objects):
     //   ets:insert(T, {1, #{role=>admin, age=>30}}), {2,user/25}, {3,admin/40}.
     //   ets:select(T, [{{'$1', #{role=>admin, age=>'$2'}}, [], [{{'$1','$2'}}]}])
     //     -> [{1,30},{3,40}]  (subset map head binds the value sub-pattern,
@@ -1271,7 +1271,7 @@ fn first_int(t: &Term) -> i64 {
 
 #[test]
 fn oracle_select_is_integer_guard_matches_bignum() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   Big = 1 bsl 65,
     //   ets:insert(T, {Big, big}),
     //   [{Big, big}] = ets:select(T, [{{'$1','_'},[{is_integer,'$1'}],['$_']}]).
@@ -1314,7 +1314,7 @@ fn oracle_select_is_integer_guard_matches_bignum() {
 
 #[test]
 fn oracle_select_is_number_guard_matches_bignum() {
-    // OTP 29.0.1: `is_number/1` is true for bignums; verified live:
+    // OTP 29.0.5: `is_number/1` is true for bignums; verified live:
     // is_number(1 bsl 65) is `true`. Same eager-demote reasoning as
     // is_integer. OTP source: erl_db_util.c matchIsNumber -> is_number(term).
     let mut reg = new_registry();
@@ -1364,7 +1364,7 @@ fn is_record_table(reg: &mut EtsRegistry, owner: &ErlPid) -> Term {
 
 #[test]
 fn oracle_select_is_record_guard_matches_tag_and_size() {
-    // OTP 29.0.1 (escript probe):
+    // OTP 29.0.5 (escript probe):
     //   [{foo,1,2}] = ets:select(T, [{'$1',[{is_record,'$1',foo,3}],['$1']}]),
     //   []          = ets:select(T, [{'$1',[{is_record,'$1',foo,2}],['$1']}]),
     //   [{baz}]     = ets:select(T, [{'$1',[{is_record,'$1',baz,1}],['$1']}]),
@@ -1412,7 +1412,7 @@ fn oracle_select_is_record_guard_matches_tag_and_size() {
 
 #[test]
 fn oracle_select_is_record_2arity_guard_raises_badarg() {
-    // OTP 29.0.1 (escript probe): the 3-element guard form
+    // OTP 29.0.5 (escript probe): the 3-element guard form
     // {is_record,'$1',foo} raises error:badarg from ets:select --
     // guard_tab[] has no is_record/2 entry (erlang:match_spec_test reports
     // "Function is_record/2 does_not_exist."), even though the call form
@@ -1439,7 +1439,7 @@ fn oracle_select_is_record_2arity_guard_raises_badarg() {
 
 #[test]
 fn oracle_select_is_record_runtime_badarg_is_guard_fail() {
-    // OTP 29.0.1 (escript probe): a runtime badarg inside is_record_3
+    // OTP 29.0.5 (escript probe): a runtime badarg inside is_record_3
     // fails the guard (row excluded), it does NOT propagate out of select:
     //   [] = ets:select(T, [{'$1',[{is_record,'$1',42,3}],['$1']}]),
     //   [] = ets:select(T, [{'$1',[{is_record,'$1',foo,3.0}],['$1']}]).
@@ -1478,7 +1478,7 @@ fn oracle_select_is_record_runtime_badarg_is_guard_fail() {
 // admits any BIF with the DBIF_TABLE_BODY bit in body position, and the
 // logical special forms compile context-free (line 5460). Type tests,
 // comparisons, and logical operators are therefore legal select BODIES and
-// return booleans per row. All expected values probed live on OTP 29.0.1.
+// return booleans per row. All expected values probed live on OTP 29.0.5.
 // ---------------------------------------------------------------------------
 
 /// Shared fixture for the body-lift oracle tests: a public ORDERED_SET
@@ -1521,7 +1521,7 @@ fn bools(v: &[&str]) -> Vec<Term> {
 
 #[test]
 fn oracle_select_body_type_tests_return_booleans() {
-    // OTP 29.0.1 (escript probe, rows in key order bar, baz, foo):
+    // OTP 29.0.5 (escript probe, rows in key order bar, baz, foo):
     //   [false,false,true] = ets:select(T, [{'$1',[],[{is_record,'$1',foo,3}]}]),
     //   [true,true,true]   = ets:select(T, [{'$1',[],[{is_atom,{element,1,'$1'}}]}]),
     //   [true]             = ets:select(T, [{{'_','$2','_'},[],[{is_integer,'$2'}]}]),
@@ -1573,7 +1573,7 @@ fn oracle_select_body_type_tests_return_booleans() {
 
 #[test]
 fn oracle_select_body_comparisons_return_booleans() {
-    // OTP 29.0.1 (escript probe):
+    // OTP 29.0.5 (escript probe):
     //   [true]  = ets:select(T, [{{foo,'_','_'},[],[{'==',{element,1,'$_'},foo}]}]),
     //   [false,false,false] = ets:select(T, [{'$1',[],[{'=:=',1,1.0}]}]),
     //   [true,true,true]    = ets:select(T, [{'$1',[],[{'<',1,{element,1,'$1'}}]}]),
@@ -1621,7 +1621,7 @@ fn oracle_select_body_comparisons_return_booleans() {
 
 #[test]
 fn oracle_select_body_logical_forms_return_booleans() {
-    // OTP 29.0.1 (escript probe, rows in key order bar, baz, foo):
+    // OTP 29.0.5 (escript probe, rows in key order bar, baz, foo):
     //   [true,true,true]   = [{'not',{is_atom,'$1'}}]
     //   [false,false,true] = [{'andalso',{is_tuple,'$1'},{is_record,'$1',foo,3}}]
     //   [false,true,true]  = [{'orelse',{is_record,'$1',foo,3},{is_record,'$1',baz,1}}]
@@ -1677,7 +1677,7 @@ fn oracle_select_body_logical_forms_return_booleans() {
 
 #[test]
 fn oracle_select_body_value_bifs_unchanged() {
-    // OTP 29.0.1 (escript probe, rows in key order bar, baz, foo):
+    // OTP 29.0.5 (escript probe, rows in key order bar, baz, foo):
     //   [bar,baz,foo] = [{element,1,'$1'}] body,
     //   [2,1,3]       = [{tuple_size,'$1'}] body,
     //   [2,1,3]       = [{size,'$1'}] body,
@@ -1734,7 +1734,7 @@ fn oracle_select_body_value_bifs_unchanged() {
 // (erl_map.c:266); binary_part_2/3 (erl_bif_guard.c:455/460, erts_binary_part
 // at erl_bif_binary.c:1954); self/0 dmc_self special form (matchSelf pushes
 // self->common.id, erl_db_util.c:2747 -- the calling process in ets:select).
-// Every expected value below was probed live on OTP 29.0.1 via
+// Every expected value below was probed live on OTP 29.0.5 via
 // ets:match_spec_run; the select path threads the caller pid as the match
 // env, so self/0 and node/0 resolve to the owner here.
 // ---------------------------------------------------------------------------
@@ -1745,7 +1745,7 @@ fn binary_term(bytes: &[u8]) -> Term {
 
 #[test]
 fn oracle_select_is_integer3_range_form() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   ets:select(T, [{{'$1'},[{is_integer,'$1',1,10}],['$1']}]) keeps 5,
     //   drops 0, 11, 5.0 (float X -> false), and a non-integer bound
     //   (is_integer,'$1',a,10) drops every row (badarg -> guard-fail).
@@ -1781,7 +1781,7 @@ fn oracle_select_is_integer3_range_form() {
 
 #[test]
 fn oracle_select_is_bitstring_guard() {
-    // OTP 29.0.1 (ordered_set, so the kept rows come out in BEAM term order):
+    // OTP 29.0.5 (ordered_set, so the kept rows come out in BEAM term order):
     //   ets:select(T, [{{'$1'},[{is_bitstring,'$1'}],['$1']}]) = [<<>>, <<1,2>>]
     // -- keeps both binaries (incl <<>>), drops the atom and the list. An
     // ordered_set is used (not a set) so the multi-row result order is
@@ -1817,7 +1817,7 @@ fn oracle_select_is_bitstring_guard() {
 
 #[test]
 fn oracle_select_map_get_present_and_guard_fail() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   body [{map_get,k,'$1'}] over {#{k=>42}} -> [42];
     //   guard [{'==',{map_get,nope,'$1'},42}] over the same row -> [] (badkey
     //     -> guard-fail);
@@ -1865,7 +1865,7 @@ fn oracle_select_map_get_present_and_guard_fail() {
 
 #[test]
 fn oracle_select_node_self_and_node_of_pid() {
-    // OTP 29.0.1: body [{node}] returns the local node; [{node,'$1'}] over a
+    // OTP 29.0.5: body [{node}] returns the local node; [{node,'$1'}] over a
     // pid returns that pid's node; in DREAM the select caller is the owner, so
     // node/0 resolves to nonode@nohost (the owner pid's node).
     let mut reg = new_registry();
@@ -1908,7 +1908,7 @@ fn oracle_select_node_self_and_node_of_pid() {
 
 #[test]
 fn oracle_select_self_returns_caller_pid() {
-    // OTP 29.0.1: body [{self}] returns the calling process's pid; a guard
+    // OTP 29.0.5: body [{self}] returns the calling process's pid; a guard
     // [{'==','$1',{self}}] filters to the row equal to the caller. In DREAM's
     // select the caller is the owner, so {self} == owner's pid term.
     let mut reg = new_registry();
@@ -1956,7 +1956,7 @@ fn oracle_select_self_returns_caller_pid() {
 
 #[test]
 fn oracle_select_min_max_arithmetic_order() {
-    // OTP 29.0.1: min/max use CMP_GT/CMP_LT (arithmetic erts_cmp), so on a
+    // OTP 29.0.5: min/max use CMP_GT/CMP_LT (arithmetic erts_cmp), so on a
     // mixed int/float TIE the FIRST argument wins:
     //   min(3,5)=3, max(3,5)=5, min(a,1)=1, max(a,1)=a,
     //   min(1,1.0)=1, min(1.0,1)=1.0, max(1,1.0)=1.
@@ -2005,7 +2005,7 @@ fn lit(v: Term) -> Term {
 
 #[test]
 fn oracle_select_binary_part_2_and_3() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   binary_part(<<1,2,3,4>>,1,2)=<<2,3>>;
     //   binary_part(<<1,2,3,4>>,3,-2)=<<2,3>> (negative len counts backward);
     //   binary_part(<<1,2,3,4>>,{1,2})=<<2,3>> (the /2 PosLen-tuple form);
@@ -2057,7 +2057,7 @@ fn oracle_select_binary_part_2_and_3() {
     assert_eq!(run_body(bp2), vec![binary_term(&[2, 3])]);
 
     // OOB -> matchCatch substitutes 'EXIT' per OTP body do_catch semantics.
-    // OTP 29.0.1 probe: body [{binary_part,'$1',1,99}] over {<<1,2,3,4>>} ->
+    // OTP 29.0.5 probe: body [{binary_part,'$1',1,99}] over {<<1,2,3,4>>} ->
     // ['EXIT']. Under guard-fail semantics the row would be excluded; under
     // body do_catch the row is kept with 'EXIT' as the result.
     let bp3_oob = tuple(vec![
@@ -2079,7 +2079,7 @@ fn oracle_select_binary_part_2_and_3() {
 // operand's value flow through (2715-2742); dmc_and/dmc_or/dmc_andalso/
 // dmc_orelse accept 1+ operands and compile every operand with dmc_expr
 // (4701-4860); not/xor are the strict-boolean BIFs not_1/xor_2 (lines
-// 946-957). All expected values probed live on OTP 29.0.1.
+// 946-957). All expected values probed live on OTP 29.0.5.
 // ---------------------------------------------------------------------------
 
 /// Shared fixture for the truth-semantics oracle tests: a public ordered_set
@@ -2137,7 +2137,7 @@ fn all_truth_values() -> Vec<Term> {
 
 #[test]
 fn oracle_select_guard_element_requires_exactly_true() {
-    // OTP 29.0.1 (escript probe):
+    // OTP 29.0.5 (escript probe):
     //   [] = guard [{'+',1,1}]            -- 2 is not 'true': matchTrue FAILs
     //   [true,false,5,[1,2]] = guard [true]
     //   [] = guard [5]
@@ -2175,7 +2175,7 @@ fn oracle_select_guard_element_requires_exactly_true() {
 
 #[test]
 fn oracle_select_guard_not_operand_is_expression_strict_boolean() {
-    // OTP 29.0.1: [false] = guard [{'not','$2'}] -- compiles (the operand is
+    // OTP 29.0.5: [false] = guard [{'not','$2'}] -- compiles (the operand is
     // an expression), and not_1 selects only the row whose value is 'false'.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -2190,7 +2190,7 @@ fn oracle_select_guard_not_operand_is_expression_strict_boolean() {
 
 #[test]
 fn oracle_select_guard_and_or_evaluate_all_operands() {
-    // OTP 29.0.1: and/or evaluate ALL operands; ANY non-boolean FAILs the
+    // OTP 29.0.5: and/or evaluate ALL operands; ANY non-boolean FAILs the
     // guard even when another operand already decided the result:
     //   [] = guard [{'and',true,5}]
     //   [] = guard [{'and',false,5}]
@@ -2236,7 +2236,7 @@ fn oracle_select_guard_and_or_evaluate_all_operands() {
 
 #[test]
 fn oracle_select_guard_and_or_are_variadic() {
-    // OTP 29.0.1: dmc_and/dmc_or accept 1+ operands; zero operands is badarg:
+    // OTP 29.0.5: dmc_and/dmc_or accept 1+ operands; zero operands is badarg:
     //   all rows = guard [{'and',true,true,true}] / [{'and',true}] /
     //              [{'or',false,false,true}]
     //   {'EXIT',{badarg,_}} = guard [{'and'}]
@@ -2280,7 +2280,7 @@ fn oracle_select_guard_and_or_are_variadic() {
 
 #[test]
 fn oracle_select_guard_andalso_orelse_short_circuit_strict_nonlast() {
-    // OTP 29.0.1: andalso/orelse DO short-circuit (contrast strict and/or);
+    // OTP 29.0.5: andalso/orelse DO short-circuit (contrast strict and/or);
     // non-last operands must be exactly boolean; the last operand's value
     // flows through and matchTrue requires exactly 'true':
     //   [] = guard [{'andalso',false,{hd,'$2'}}]    (short-circuit, no FAIL)
@@ -2321,7 +2321,7 @@ fn oracle_select_guard_andalso_orelse_short_circuit_strict_nonlast() {
 
 #[test]
 fn oracle_select_body_andalso_orelse_last_operand_passthrough() {
-    // OTP 29.0.1 (body position, 4 rows):
+    // OTP 29.0.5 (body position, 4 rows):
     //   [5,5,5,5]     = [{'andalso',true,5}]   -- last operand value through
     //   [5,5,5,5]     = [{'orelse',false,5}]
     //   [false x4]    = [{'andalso',false,5}]  -- short-circuit value
@@ -2376,7 +2376,7 @@ fn oracle_select_body_andalso_orelse_last_operand_passthrough() {
 
 #[test]
 fn oracle_select_guard_xor_strict_boolean_arity_2() {
-    // OTP 29.0.1: xor_2 is a plain arity-2 BIF -- a non-boolean operand is
+    // OTP 29.0.5: xor_2 is a plain arity-2 BIF -- a non-boolean operand is
     // guard-fail, three operands is compile badarg:
     //   [false] = guard [{'xor','$2',true}]
     //   {'EXIT',{badarg,_}} = guard [{'xor',true,false,false}]
@@ -2806,7 +2806,7 @@ fn oracle_update_counter_4_default_key_element_overridden_with_lookup_key() {
     // before inserting it. The default tuple's own key-element value is
     // irrelevant -- it is replaced by `key` at `keypos`.
     //
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   T = ets:new(t, [set]),
     //   1 = ets:update_counter(T, k, {2, 1}, {other, 0}),
     //   [{k, 1}] = ets:tab2list(T).   %% NOT {other, 1}
@@ -2850,7 +2850,7 @@ fn oracle_update_counter_4_default_key_element_overridden_with_lookup_key() {
 fn oracle_update_counter_4_default_with_custom_keypos_overridden() {
     // Same override under a non-default keypos.
     //
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   T = ets:new(t, [set, {keypos, 2}]),
     //   1 = ets:update_counter(T, k, {3, 1}, {val, placeholder, 0}),
     //   [{val, k, 1}] = ets:tab2list(T).
@@ -2885,7 +2885,7 @@ fn oracle_update_counter_4_default_shorter_than_keypos_is_badarg() {
     // A default tuple too short to hold the key at `keypos` is badarg, matching
     // OTP's assertion that `arity >= keypos` for the default object.
     //
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   T = ets:new(t, [set, {keypos, 2}]),
     //   {error, badarg} = (catch ets:update_counter(T, k, {3,1}, {onlyone})).
     let mut reg = new_registry();
@@ -2997,7 +2997,7 @@ fn oracle_foldr_sums_values() {
 fn oracle_update_counter_int_overflow_promotes_to_bigint() {
     // OTP: 9223372036854775808 = ets:update_counter(T, 1, 1)
     //      after ets:insert(T, {1, 9223372036854775807}).
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     // Source: db_add_counter (erl_db_util.c lines 3206-3251) uses bignum
     // arithmetic; there is no wrapping.
     let mut reg = new_registry();
@@ -3019,7 +3019,7 @@ fn oracle_update_counter_int_overflow_promotes_to_bigint() {
 fn oracle_update_counter_bigint_incr_accepted() {
     // OTP: 36893488147419103232 = ets:update_counter(T, 1, 1 bsl 65)
     //      after ets:insert(T, {1, 0}).
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     // Source: do_update_counter line 1576: `if (is_big(incr))` is valid.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -3040,7 +3040,7 @@ fn oracle_update_counter_bigint_incr_accepted() {
 fn oracle_update_counter_bigint_field_accepted() {
     // OTP: 36893488147419103233 = ets:update_counter(T, 1, 1)
     //      after ets:insert(T, {1, 1 bsl 65}).
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     // Source: do_update_counter line 1594: `if (is_big(oldcnt))` is valid.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -3063,7 +3063,7 @@ fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
     // OTP: 0 = ets:update_counter(T, 1, {2, 5, Max, 0})
     //      after ets:insert(T, {1, Max - 2})  where Max = i64::MAX.
     // Result = i64::MAX + 3 (a bigint) > i64::MAX (threshold) -> wraps to 0.
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     // Source: do_update_counter lines 1643-1649: CMP(newcnt, threshold) > 0.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -3083,12 +3083,12 @@ fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
 // B5: ets:select/3, ets:select/1, ets:select_delete/2, ets:match_delete/2
 //
 // These BIFs unblock Phoenix.Tracker.State's CRDT. Every entry below is a
-// Tracker-shaped operation verified against OTP 29.0.1. The replica refs are
+// Tracker-shaped operation verified against OTP 29.0.5. The replica refs are
 // `{name, vsn}` tuples (per Phoenix.Tracker.Replica.ref/1), so the `not_in/2`
 // guard's `{rep}` constant becomes the OTP `{{name, vsn}}` constant-tuple
 // constructor in guard Expr position.
 //
-// OTP verification harness (the spike escript, run against pinned OTP 29.0.1):
+// OTP verification harness (the spike escript, run against pinned OTP 29.0.5):
 //   tracked_values_result=[{k2,m2}]
 //   online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
 //   batch1=[{1,10},{2,20}]  batch2=[{3,30},{4,40}]  batch3={[{5,50}],'$end_of_table'}
@@ -3244,7 +3244,7 @@ fn oracle_select3_tracker_online_list_not_in_guard() {
     //   :ets.select(values, [{{:_, :_, {:"$1", :_}}, not_in(:"$1", replicas), [:"$_"]}])
     // with not_in('$1', [RepA]) == [{'not', {'=:=', '$1', {RepA}}}] and
     // RepA = {nodea, 111} (a {name, vsn} replica ref).
-    // Verified against OTP 29.0.1: online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
+    // Verified against OTP 29.0.5: online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
@@ -3290,7 +3290,7 @@ fn oracle_select_tracker_tracked_values_or_guard_and_body_tuple() {
     //   {{{topic, :_, :"$1"}, :"$2", {:"$3", :_}}, not_in(:"$3", down), [{{:"$1", :"$2"}}]}
     // not_in('$3', [RepA, RepB]) == [{'not', {'or', {'=:=','$3',{RepA}}, {'=:=','$3',{RepB}}}}]
     // body [{{'$1','$2'}}] builds the {key, meta} pair.
-    // Verified against OTP 29.0.1: tracked_values_result=[{k2,m2}].
+    // Verified against OTP 29.0.5: tracked_values_result=[{k2,m2}].
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
@@ -3348,7 +3348,7 @@ fn oracle_select_tracker_tracked_values_or_guard_and_body_tuple() {
 fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
     // OTP (state.ex:571): 1 = :ets.select_delete(values,
     //   [{{{topic, pid, key}, :_, :_}, [], [true]}]).
-    // Verified against OTP 29.0.1: select_delete_count=1, the matched row gone.
+    // Verified against OTP 29.0.5: select_delete_count=1, the matched row gone.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "values");
@@ -3399,7 +3399,7 @@ fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
 #[test]
 fn oracle_select_delete_false_body_deletes_nothing() {
     // OTP: a body that yields a non-`true` value deletes nothing (count 0).
-    // Verified against OTP 29.0.1: select_delete_false_body_count=0.
+    // Verified against OTP 29.0.5: select_delete_false_body_count=0.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = ordered_set_table(&mut reg, &owner, "v");
@@ -3425,7 +3425,7 @@ fn oracle_select_delete_false_body_deletes_nothing() {
 fn oracle_select_delete_pids_spec_duplicate_bag() {
     // OTP (state.ex:572): 1 = :ets.select_delete(pids,
     //   [{{pid, topic, key}, [], [true]}]) on the duplicate_bag pids table.
-    // Verified against OTP 29.0.1: pids_remaining=[{pidB,topicY,keyY}].
+    // Verified against OTP 29.0.5: pids_remaining=[{pidB,topicY,keyY}].
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
@@ -3467,7 +3467,7 @@ fn oracle_select_delete_pids_spec_duplicate_bag() {
 fn oracle_match_delete_tracker_pids_pattern_duplicate_bag() {
     // OTP (state.ex:358,516): :ets.match_delete(pids, Pattern) deletes all
     //   objects matching Pattern, returns true.
-    // Verified against OTP 29.0.1: match_delete_remaining=[{pidB,t3,k3}].
+    // Verified against OTP 29.0.5: match_delete_remaining=[{pidB,t3,k3}].
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "pids");
@@ -3522,7 +3522,7 @@ fn oracle_match_delete_whole_pid_pattern() {
 // Guard equality: == arithmetic vs =:= exact; cross-type term order; strict
 // expr position (bare tuple rejected, {{...}} ctor accepted).
 //
-// All verified against OTP 29.0.1 via `cargo xtask gen-ets-oracle` spot-checks
+// All verified against OTP 29.0.5 via `cargo xtask gen-ets-oracle` spot-checks
 // 10-12 and the matching ets_oracle.toml entries.
 // ---------------------------------------------------------------------------
 
@@ -3614,7 +3614,7 @@ fn oracle_guard_cross_type_atom_lt_tuple() {
 // false and `1 =< 1.0` is true -- previously a silent wrong result under
 // `Term: Ord`. Cross-type ordering (number < atom) is preserved (see the
 // oracle_guard_cross_type_* tests above). Every expected value probed live on
-// OTP 29.0.1 via ets:match_spec_run; see the ets_oracle.toml entries
+// OTP 29.0.5 via ets:match_spec_run; see the ets_oracle.toml entries
 // guard_{lt,le,gt,ge}_int_vs_equal_float_*.
 // ---------------------------------------------------------------------------
 
@@ -3639,7 +3639,7 @@ fn select_cmp_row(op: &str, rhs: Term) -> bool {
 
 #[test]
 fn oracle_guard_comparators_int_vs_equal_float_are_arithmetic() {
-    // OTP 29.0.1, row {1}: 1 and 1.0 are arithmetically equal, so the strict
+    // OTP 29.0.5, row {1}: 1 and 1.0 are arithmetically equal, so the strict
     // comparators are false and the non-strict ones are true.
     let float_one = Term::float(1.0);
     assert!(
@@ -3662,7 +3662,7 @@ fn oracle_guard_comparators_int_vs_equal_float_are_arithmetic() {
 
 #[test]
 fn oracle_guard_comparators_unequal_float_order_by_value() {
-    // OTP 29.0.1: unequal numeric values order by arithmetic value across
+    // OTP 29.0.5: unequal numeric values order by arithmetic value across
     // int/float; the tie handling does not disturb this.
     assert!(
         select_cmp_row("<", Term::float(2.0)),
@@ -3676,7 +3676,7 @@ fn oracle_guard_comparators_unequal_float_order_by_value() {
 
 #[test]
 fn oracle_guard_comparators_cross_type_term_order_preserved() {
-    // OTP 29.0.1: the arithmetic tie applies only between two NUMBERS. A
+    // OTP 29.0.5: the arithmetic tie applies only between two NUMBERS. A
     // number vs an atom still orders by the standard term-type rank
     // (number < atom), so `1 < a` is true and `1 >= a` is false.
     assert!(
@@ -3736,7 +3736,7 @@ fn oracle_double_brace_tuple_ctor_in_expr_position_builds_tuple() {
 #[test]
 fn oracle_select3_empty_table_returns_end_of_table() {
     // OTP: ets:select(EmptyTable, MS, 10) = '$end_of_table'.
-    // Verified against OTP 29.0.1: select3_empty='$end_of_table'.
+    // Verified against OTP 29.0.5: select3_empty='$end_of_table'.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
@@ -3765,7 +3765,7 @@ fn oracle_select_count_returns_matching_count() {
     // OTP: T = ets:new(t,[]), ets:insert(T,{1,a}), ets:insert(T,{2,b}),
     //       ets:insert(T,{3,a}),
     //       2 = ets:select_count(T, [{{'_',a},[],[true]}]).
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
@@ -3836,7 +3836,7 @@ fn oracle_select_count_false_body_counts_nothing() {
 fn oracle_rename_named_table_changes_lookup() {
     // OTP: T = ets:new(old, [named_table]), new = ets:rename(old, new),
     //       undefined = ets:whereis(old), new = ets:info(new, name).
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let opts = TableOptions {
@@ -3898,7 +3898,7 @@ fn oracle_rename_to_duplicate_name_raises_error() {
 fn oracle_take_removes_and_returns_objects() {
     // OTP: T = ets:new(t,[]), ets:insert(T,{k,1}),
     //       [{k,1}] = ets:take(T,k), [] = ets:lookup(T,k).
-    // Verified against OTP 29.0.1.
+    // Verified against OTP 29.0.5.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = reg
@@ -4083,7 +4083,7 @@ fn oracle_setopts_by_non_owner_raises_error() {
 
 #[test]
 fn oracle_match_spec_compile_returns_reference() {
-    // OTP 29.0.1: CMS = ets:match_spec_compile([{{'_','$1'},[],[foo]}]),
+    // OTP 29.0.5: CMS = ets:match_spec_compile([{{'_','$1'},[],[foo]}]),
     //   is_reference(CMS) =:= true.
     // N5: DREAM mints an opaque reference (was {'$dream_ms', Spec}).
     let mut reg = new_registry();
@@ -4115,7 +4115,7 @@ fn oracle_match_spec_run_resolves_reference_handle() {
     // The minted reference must round-trip through match_spec_run/2 exactly
     // as before -- N5 changes the handle repr (tuple -> ref), not the
     // run semantics.
-    // OTP 29.0.1: CMS = ets:match_spec_compile([{{'$1','_'},[],['$1']}]),
+    // OTP 29.0.5: CMS = ets:match_spec_compile([{{'$1','_'},[],['$1']}]),
     //   [a] = ets:match_spec_run([{a,1}], CMS).
     let mut reg = new_registry();
     let caller = make_pid(1);
@@ -4161,7 +4161,7 @@ fn oracle_is_compiled_ms_false_for_fabricated_reference() {
 
 #[test]
 fn oracle_new_anonymous_tid_is_a_reference() {
-    // OTP 29.0.1: is_reference(ets:new(t, [])) =:= true,
+    // OTP 29.0.5: is_reference(ets:new(t, [])) =:= true,
     //   is_integer(ets:new(t, [])) =:= false.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4181,7 +4181,7 @@ fn oracle_new_anonymous_tid_is_a_reference() {
 
 #[test]
 fn oracle_named_table_tid_is_the_atom_name_in_all_and_returns() {
-    // OTP 29.0.1: a named_table's `ets:new/2` return and its `ets:all/0`
+    // OTP 29.0.5: a named_table's `ets:new/2` return and its `ets:all/0`
     // listing are the atom NAME (not the tid). Only the underlying
     // ets:whereis/1 surfaces the reference. This pins the named/anonymous
     // asymmetry N5 must preserve.
@@ -4259,7 +4259,7 @@ fn oracle_distinct_tables_get_distinct_reference_tids() {
 fn oracle_match_spec_run_applies_compiled_ms() {
     // OTP: CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
     //       [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
-    // Verified against OTP 29.0.1:
+    // Verified against OTP 29.0.5:
     //   CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
     //   [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
     let mut reg = new_registry();
@@ -4391,7 +4391,7 @@ fn oracle_repair_continuation_bad_cont_raises_badarg() {
 // evaluated, and an OTP-illegal element (bare tuple, unbound var) fails to
 // compile -> badarg. Proper lists nest cons cells down to a literal `[]`;
 // improper lists end in a non-nil tail expression. All expected values probed
-// live on OTP 29.0.1 -- see the otp_verification scripts in the matching
+// live on OTP 29.0.5 -- see the otp_verification scripts in the matching
 // ets_oracle.toml entries.
 // ---------------------------------------------------------------------------
 
@@ -4429,7 +4429,7 @@ fn head3() -> Term {
 
 #[test]
 fn oracle_select_body_list_substitutes_bound_vars() {
-    // OTP 29.0.1 (escript probe, row {a,1,2}):
+    // OTP 29.0.5 (escript probe, row {a,1,2}):
     //   [[1,2]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$2','$3']]}]),
     //   [[a,1]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$1','$2']]}]),
     //   [[1,foo]] = ets:select(T, [{{'$1','$2','$3'}, [], [['$2',foo]]}]),
@@ -4465,7 +4465,7 @@ fn oracle_select_body_list_substitutes_bound_vars() {
 
 #[test]
 fn oracle_select_body_improper_list_substitutes_both_ends() {
-    // OTP 29.0.1 (row {a,1,2}):
+    // OTP 29.0.5 (row {a,1,2}):
     //   [[1|2]]   = ets:select(T, [{{'$1','$2','$3'}, [], [['$2'|'$3']]}]),
     //   [[1|foo]] = ets:select(T, [{{'$1','$2','$3'}, [], [['$2'|foo]]}]).
     let mut reg = new_registry();
@@ -4487,7 +4487,7 @@ fn oracle_select_body_improper_list_substitutes_both_ends() {
 
 #[test]
 fn oracle_select_body_list_element_evaluates_calls() {
-    // OTP 29.0.1 (row {a,1,2}):
+    // OTP 29.0.5 (row {a,1,2}):
     //   [[2]]     = ets:select(T, [{{'$1','$2','$3'}, [], [[{'+','$2',1}]]}]),
     //   [[{1,2}]] = ets:select(T, [{{'$1','$2','$3'}, [], [[{{'$2','$3'}}]]}]),
     //   [[{x,y}]] = ets:select(T, [{{'$1','$2','$3'}, [], [[{const,{x,y}}]]}]).
@@ -4524,7 +4524,7 @@ fn oracle_select_body_list_element_evaluates_calls() {
 
 #[test]
 fn oracle_select_guard_list_construction_compares_values() {
-    // OTP 29.0.1 (row {a,1,2}):
+    // OTP 29.0.5 (row {a,1,2}):
     //   [a] = ets:select(T, [{{'$1','$2','$3'}, [{'==',['$2'],[1]}], ['$1']}]).
     // The guard builds [1] from ['$2'] and compares to the literal [1].
     let mut reg = new_registry();
@@ -4547,7 +4547,7 @@ fn oracle_select_guard_list_construction_compares_values() {
 
 #[test]
 fn oracle_select_body_list_with_bare_tuple_element_raises_badarg() {
-    // OTP 29.0.1: body [[{'$1','$2'}]] -> error:badarg. The bare tuple inside
+    // OTP 29.0.5: body [[{'$1','$2'}]] -> error:badarg. The bare tuple inside
     // the list is rejected by dmc_list's recursive dmc_expr (tuples are
     // written {{ ... }}). DREAM must raise from select, not silently accept.
     let mut reg = new_registry();
@@ -4564,7 +4564,7 @@ fn oracle_select_body_list_with_bare_tuple_element_raises_badarg() {
 
 #[test]
 fn oracle_select_body_list_with_unbound_var_raises_badarg() {
-    // OTP 29.0.1: body [['$5']] over a head binding $1..$3 -> error:badarg.
+    // OTP 29.0.5: body [['$5']] over a head binding $1..$3 -> error:badarg.
     // The unbound-var check must recurse into list elements.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4581,7 +4581,7 @@ fn oracle_select_body_list_with_unbound_var_raises_badarg() {
 // ---------------------------------------------------------------------------
 // ets:match/3 + match/1 + match_object/3,1 -- paginated pattern match
 //
-// OTP 29.0.1 probe matrix (live-verified):
+// OTP 29.0.5 probe matrix (live-verified):
 //   match/3(Tab, Pattern, Limit) -> {[Match], Cont} | '$end_of_table'
 //   match/1(Cont)                -> next page | '$end_of_table'
 //   Short last page embeds '$end_of_table' directly in the cont slot:
@@ -4637,7 +4637,7 @@ fn drain_match(reg: &EtsRegistry, first: Term) -> Vec<Term> {
 
 #[test]
 fn oracle_match3_paginates_ordered_set_short_last_page() {
-    // OTP 29.0.1, ordered_set, 5 rows, Pattern {'$1','$2'}, Limit 2:
+    // OTP 29.0.5, ordered_set, 5 rows, Pattern {'$1','$2'}, Limit 2:
     //   {[[1,10],[2,20]], C1} = ets:match(T, {'$1','$2'}, 2),
     //   {[[3,30],[4,40]], C2} = ets:match(C1),
     //   {[[5,50]], '$end_of_table'} = ets:match(C2).
@@ -4691,7 +4691,7 @@ fn oracle_match3_paginates_ordered_set_short_last_page() {
 
 #[test]
 fn oracle_match3_full_last_page_then_end_of_table() {
-    // OTP 29.0.1, size 4, Limit 2 (even split): the second page is FULL, so it
+    // OTP 29.0.5, size 4, Limit 2 (even split): the second page is FULL, so it
     // carries a real continuation; match/1 on it then yields '$end_of_table'.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4728,7 +4728,7 @@ fn oracle_match3_full_last_page_then_end_of_table() {
 
 #[test]
 fn oracle_match3_limit_ge_size_one_page() {
-    // OTP 29.0.1: Limit >= size returns the whole table in one (short) page,
+    // OTP 29.0.5: Limit >= size returns the whole table in one (short) page,
     // with '$end_of_table' in the cont slot.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4752,7 +4752,7 @@ fn oracle_match3_limit_ge_size_one_page() {
 
 #[test]
 fn oracle_match3_no_match_returns_end_of_table() {
-    // OTP 29.0.1: a pattern that matches nothing returns '$end_of_table'.
+    // OTP 29.0.5: a pattern that matches nothing returns '$end_of_table'.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "mnm");
@@ -4767,7 +4767,7 @@ fn oracle_match3_no_match_returns_end_of_table() {
 
 #[test]
 fn oracle_match_object3_paginates_full_objects() {
-    // OTP 29.0.1: match_object/3 pages full objects (not binding lists), same
+    // OTP 29.0.5: match_object/3 pages full objects (not binding lists), same
     // continuation contract as match/3.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4805,7 +4805,7 @@ fn oracle_match_object3_paginates_full_objects() {
 // ---------------------------------------------------------------------------
 // ets:select_replace/2 -- atomic match-and-replace
 //
-// OTP 29.0.1 probe matrix (live-verified):
+// OTP 29.0.5 probe matrix (live-verified):
 //   - Replace non-key field -> count of matched, objects updated.
 //   - Change key            -> badarg, table UNCHANGED (atomic). The check is
 //     static (db_match_keeps_key), so it fires even on an empty table.
@@ -4821,7 +4821,7 @@ fn oracle_match_object3_paginates_full_objects() {
 
 #[test]
 fn oracle_select_replace_doubles_non_key_field() {
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //   T=set, insert {1,10,name}..{5,50,name},
     //   MS=[{{'$1','$2','$3'},[],[{{'$1',{'*','$2',2}, '$3'}}]}],
     //   5 = ets:select_replace(T, MS),
@@ -4863,7 +4863,7 @@ fn oracle_select_replace_doubles_non_key_field() {
 
 #[test]
 fn oracle_select_replace_change_key_raises_badarg_and_leaves_table() {
-    // OTP 29.0.1: a body that changes the key raises badarg WITHOUT updating
+    // OTP 29.0.5: a body that changes the key raises badarg WITHOUT updating
     // any object. Spec: [{{'$1','$2'},[],[{{ {'+','$1',100}, '$2'}}]}].
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4898,7 +4898,7 @@ fn oracle_select_replace_change_key_raises_badarg_and_leaves_table() {
 
 #[test]
 fn oracle_select_replace_key_change_badarg_on_empty_table() {
-    // OTP 29.0.1: the key-preservation check is STATIC (db_match_keeps_key), so
+    // OTP 29.0.5: the key-preservation check is STATIC (db_match_keeps_key), so
     // a key-changing spec raises badarg even against an empty table.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4915,12 +4915,12 @@ fn oracle_select_replace_key_change_badarg_on_empty_table() {
 
 #[test]
 fn oracle_select_replace_key_change_by_float_representation_raises_badarg() {
-    // OTP 29.0.1: select_replace's key-preservation check (db_match_keeps_key)
+    // OTP 29.0.5: select_replace's key-preservation check (db_match_keeps_key)
     // compares the body key against the head key EXACTLY (=:=, no numeric
     // coercion). A body that re-emits the key as a float literal `1.0` where
     // the head bound the integer `1` is therefore a key CHANGE (1 =/= 1.0),
     // even though `1 == 1.0` arithmetically -- so it raises badarg, and on a
-    // set table too. Probed live on OTP 29.0.1:
+    // set table too. Probed live on OTP 29.0.5:
     //   T=ets:new(t,[set]), ets:insert(T,{1,a}),
     //   catch ets:select_replace(T,[{{'$1','$2'},[],[{{1.0,'$2'}}]}]) -> badarg,
     //   ets:tab2list(T) -> [{1,a}].
@@ -4946,7 +4946,7 @@ fn oracle_select_replace_key_change_by_float_representation_raises_badarg() {
 
 #[test]
 fn oracle_select_replace_key_preserving_empty_table_returns_zero() {
-    // OTP 29.0.1: a key-preserving spec on an empty table returns 0.
+    // OTP 29.0.5: a key-preserving spec on an empty table returns 0.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srz");
@@ -4958,7 +4958,7 @@ fn oracle_select_replace_key_preserving_empty_table_returns_zero() {
 
 #[test]
 fn oracle_select_replace_guard_filters_count() {
-    // OTP 29.0.1: only rows passing the guard are replaced; count = matched.
+    // OTP 29.0.5: only rows passing the guard are replaced; count = matched.
     //   [{{'$1','$2'},[{'>','$1',3}],[{{'$1',999}}]}] over keys 1..5 -> count 2.
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -4984,7 +4984,7 @@ fn oracle_select_replace_guard_filters_count() {
 
 #[test]
 fn oracle_select_replace_different_arity_allowed() {
-    // OTP 29.0.1: the replacement need NOT keep the arity -- only the key.
+    // OTP 29.0.5: the replacement need NOT keep the arity -- only the key.
     //   {1,a,b} -> {1,a} is allowed (count 1).
     let mut reg = new_registry();
     let owner = make_pid(1);
@@ -5007,7 +5007,7 @@ fn oracle_select_replace_different_arity_allowed() {
 
 #[test]
 fn oracle_select_replace_whole_object_body_allowed() {
-    // OTP 29.0.1: a '$_' body (return the whole object unchanged) keeps the key.
+    // OTP 29.0.5: a '$_' body (return the whole object unchanged) keeps the key.
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = set_pub_table(&mut reg, &owner, "srw");
@@ -5024,7 +5024,7 @@ fn oracle_select_replace_whole_object_body_allowed() {
 
 #[test]
 fn oracle_select_replace_bag_raises_badarg() {
-    // OTP 29.0.1: bag tables are unsupported -> badarg (cause => table_type).
+    // OTP 29.0.5: bag tables are unsupported -> badarg (cause => table_type).
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = bag_table(&mut reg, &owner, "srb");
@@ -5041,7 +5041,7 @@ fn oracle_select_replace_bag_raises_badarg() {
 
 #[test]
 fn oracle_select_replace_duplicate_bag_allowed() {
-    // OTP 29.0.1: duplicate_bag IS supported (only `bag` is rejected).
+    // OTP 29.0.5: duplicate_bag IS supported (only `bag` is rejected).
     let mut reg = new_registry();
     let owner = make_pid(1);
     let tid = dup_bag_table(&mut reg, &owner, "srd");
@@ -5059,7 +5059,7 @@ fn oracle_select_replace_duplicate_bag_allowed() {
 
 #[test]
 fn oracle_select_replace_exact_key_check_rejects_float_promotion() {
-    // OTP 29.0.1: the key is compared EXACTLY, not arithmetically. A body that
+    // OTP 29.0.5: the key is compared EXACTLY, not arithmetically. A body that
     // re-emits the key as 1.0 where the head bound 1 raises badarg, because the
     // literal 1.0 is not syntactically equal to the bound '$1' (it is a
     // constant key that does not match). Spec:
@@ -5080,7 +5080,7 @@ fn oracle_select_replace_exact_key_check_rejects_float_promotion() {
 
 #[test]
 fn oracle_select_replace_multi_clause_sums_counts() {
-    // OTP 29.0.1: a multi-clause spec replaces per matching clause; the count
+    // OTP 29.0.5: a multi-clause spec replaces per matching clause; the count
     // is the total replaced. Each clause must keep the key.
     //   [{{1,'$2'},[],[{{1,a}}]}, {{3,'$2'},[],[{{3,c}}]}] over keys 1..3 -> 2.
     let mut reg = new_registry();
@@ -5106,7 +5106,7 @@ fn oracle_select_replace_multi_clause_sums_counts() {
 
 #[test]
 fn oracle_select_replace_const_body_same_key_allowed_diff_key_badarg() {
-    // OTP 29.0.1: the {const, NewObj} body form keeps the key when NewObj's key
+    // OTP 29.0.5: the {const, NewObj} body form keeps the key when NewObj's key
     // matches the head's, and is badarg otherwise.
     //   [{{1,'$2'},[],[{const,{1,new}}]}] -> count 1 ({1,new}).
     //   [{{1,'$2'},[],[{const,{2,new}}]}] -> badarg.
@@ -5147,7 +5147,7 @@ fn oracle_select_replace_const_body_same_key_allowed_diff_key_badarg() {
 
 #[test]
 fn oracle_select_replace_element_keypos_dollar_underscore_keeps_key() {
-    // OTP 29.0.1: a body key of {element, KeyPos, '$_'} extracts the original
+    // OTP 29.0.5: a body key of {element, KeyPos, '$_'} extracts the original
     // object's key, so the key is preserved.
     //   [{{'$1','$2'},[],[{{ {element,1,'$_'}, changed}}]}] -> count 1.
     let mut reg = new_registry();
@@ -5168,7 +5168,7 @@ fn oracle_select_replace_element_keypos_dollar_underscore_keeps_key() {
 
 #[test]
 fn oracle_select_replace_nested_tuple_key_preserved() {
-    // OTP 29.0.1: a compound key (a tuple) is preserved when re-emitted via the
+    // OTP 29.0.5: a compound key (a tuple) is preserved when re-emitted via the
     // bound head variable.
     //   T={{a,b},v}, [{{'$1','$2'},[],[{{'$1',changed}}]}] -> count 1.
     let mut reg = new_registry();
@@ -5224,7 +5224,7 @@ fn ets_oracle_artifact_matches() {
     // Pin the OTP version: a silent toolchain bump must fail loudly so the
     // oracle gets regenerated deliberately (ADR 0008, ecosystem-citizenship).
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "ets oracle provenance otp_version drifted from the pinned OTP"
     );
 
@@ -5250,10 +5250,10 @@ fn ets_oracle_artifact_matches() {
 // EEP-54 error_info `cause` sub-key differential tests
 // ===========================================================================
 //
-// OTP 29.0.1 attaches `#{cause => <Cause>, module => erl_stdlib_errors}` to the
+// OTP 29.0.5 attaches `#{cause => <Cause>, module => erl_stdlib_errors}` to the
 // top stacktrace frame of a faulting `ets:*` BIF (where a cause applies), or
 // `#{module => erl_stdlib_errors}` where no cause applies. The exact cause atom
-// per condition was captured against the live OTP 29.0.1 oracle via
+// per condition was captured against the live OTP 29.0.5 oracle via
 // `escript`-driven `try ... catch error:R:S` inspection of the top frame's
 // 4th element; the OTP C source is `erts/emulator/beam/erl_db.c` (the `EXI_*`
 // cause macros, lines 53-62).
@@ -5263,7 +5263,7 @@ fn ets_oracle_artifact_matches() {
 // The interpreter's BIF intercept honours that map verbatim, so the map built
 // here is what a faulting ETS BIF ultimately surfaces.
 //
-// Cause table (verified against OTP 29.0.1):
+// Cause table (verified against OTP 29.0.5):
 //   bad/nonexistent table id          -> cause `id`
 //   protected/private access violation -> cause `access`
 //   named_table duplicate              -> cause `already_exists`

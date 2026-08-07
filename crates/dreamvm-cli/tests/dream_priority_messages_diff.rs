@@ -1,4 +1,4 @@
-//! Differential for OTP 28+ priority message reception, DREAM vs OTP 29.0.1.
+//! Differential for OTP 28+ priority message reception, DREAM vs OTP 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -73,7 +73,7 @@ flush() -> receive _ -> flush() after 0 -> ok end.
 
 /// OTP 28+ priority message reception -- a priority-alias + `priority`-option
 /// send jumping ahead of ordinary messages, and the requirement that both the
-/// alias and the option be present -- must match OTP 29.0.1 on queue order.
+/// alias and the option be present -- must match OTP 29.0.5 on queue order.
 #[test]
 fn priority_messages_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -92,13 +92,13 @@ fn priority_messages_match_otp() {
             "prio_order|[p1,p2,o1,o2,o3]",
             "prio_alias_needs_opt|[x3,x1,x2]",
         ],
-        "sanity: OTP 29.0.1 priority-message baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 priority-message baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM priority-message queue ordering diverged from OTP 29.0.1",
+        "DREAM priority-message queue ordering diverged from OTP 29.0.5",
     );
 }

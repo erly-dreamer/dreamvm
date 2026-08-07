@@ -2,7 +2,7 @@
 //! lists BIFs.
 //!
 //! These constructed-input tests pin the `==`/`=:=` distinction directly,
-//! verified against live OTP 29.0.1:
+//! verified against live OTP 29.0.5:
 //! ```text
 //! lists:member(1, [1.0])    -> false   (=:= : int /= float)
 //! lists:member(1.0, [1])    -> false

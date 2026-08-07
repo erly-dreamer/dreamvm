@@ -11,20 +11,6 @@ note: found an item that was configured out
   |       ----------------------- the item is gated behind the `big_integer` feature
   | pub use num_bigint::BigInt;
   |                     ^^^^^^
-help: consider importing one of these items instead
-  |
-1 - use rustler::BigInt as RootBigInt;
-1 + use dreamvm_nif::BigInt as RootBigInt;
-  |
-1 - use rustler::BigInt as RootBigInt;
-1 + use dreamvm_term::ReprOwned::BigInt as RootBigInt;
-  |
-1 - use rustler::BigInt as RootBigInt;
-1 + use dreamvm_term::ReprView::BigInt as RootBigInt;
-  |
-1 - use rustler::BigInt as RootBigInt;
-1 + use dreamvm_term::ReprViewMut::BigInt as RootBigInt;
-  |
 
 error[E0432]: unresolved import `rustler::types::BigInt`
  --> tests/ui/codec/bigint_feature_paths.rs:2:5
@@ -39,20 +25,6 @@ note: found an item that was configured out
   |       ----------------------- the item is gated behind the `big_integer` feature
   | pub use crate::BigInt;
   |                ^^^^^^
-help: consider importing one of these items instead
-  |
-2 - use rustler::types::BigInt as TypesBigInt;
-2 + use dreamvm_nif::BigInt as TypesBigInt;
-  |
-2 - use rustler::types::BigInt as TypesBigInt;
-2 + use dreamvm_term::ReprOwned::BigInt as TypesBigInt;
-  |
-2 - use rustler::types::BigInt as TypesBigInt;
-2 + use dreamvm_term::ReprView::BigInt as TypesBigInt;
-  |
-2 - use rustler::types::BigInt as TypesBigInt;
-2 + use dreamvm_term::ReprViewMut::BigInt as TypesBigInt;
-  |
 
 error[E0432]: unresolved import `rustler::types::big_int`
  --> tests/ui/codec/bigint_feature_paths.rs:4:5

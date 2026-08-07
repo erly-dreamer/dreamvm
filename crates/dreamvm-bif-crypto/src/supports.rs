@@ -89,7 +89,7 @@ fn hash_atoms() -> Vec<Term> {
     // Mirrors the algorithms wired in `hash::bif_hash_2_inner` + streaming.
     // v0.6: blake2b, blake2s, md4, shake128, shake256 added.
     //
-    // shake128/shake256: OTP 29.0.1 includes both in crypto:supports(hashs).
+    // shake128/shake256: OTP 29.0.5 includes both in crypto:supports(hashs).
     // They are also accepted by crypto:hash/2 (returning 16 / 32-byte defaults)
     // and by crypto:hash_xof/3 (caller-specified length). Probed live; see
     // hash.rs `digest_fixed` for the implementation.
@@ -157,7 +157,7 @@ fn cipher_atoms() -> Vec<Term> {
     //   aes_{128,192,256}_ccm, aes_ccm, sm4_ccm: CCM
     // Generic key-length aliases: aes_{cbc,ctr,ecb,cfb8,cfb128,gcm,ccm}. The
     // `aes_ofb` alias is a DREAM extension (ADR 0037), appended below only under
-    // the `dream_extensions` capability -- OTP 29.0.1 has no generic OFB alias.
+    // the `dream_extensions` capability -- OTP 29.0.5 has no generic OFB alias.
     // TLS-1.3 gate atom: `aes_gcm` (tls_record:sufficient_crypto_support).
     //
     // This list is built directly (no per-atom OnceLock): `supports` is a cold
@@ -200,7 +200,7 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_cfb128",
         // NOTE: the generic `aes_ofb` length-alias is a DREAM extension (ADR
         // 0037), appended below only when `dream_extensions` is enabled. OTP
-        // 29.0.1 omits it from `supports(ciphers)` (it provides only the keyed
+        // 29.0.5 omits it from `supports(ciphers)` (it provides only the keyed
         // `aes_{128,192,256}_ofb` above), so a default VM omits it too.
         "rc4",
         "des_ede3_cbc",
@@ -227,7 +227,7 @@ fn cipher_atoms() -> Vec<Term> {
         .map(|n| Term::atom(Atom::from_utf8(n.as_bytes()).expect("ascii atom")))
         .collect();
     // The generic `aes_ofb` alias is a DREAM extension (ADR 0037): advertised
-    // only on a VM that enabled `dream_extensions`. OTP 29.0.1 omits it, so a
+    // only on a VM that enabled `dream_extensions`. OTP 29.0.5 omits it, so a
     // default VM omits it too -- byte-identical `supports(ciphers)`.
     if crate::extensions::dream_extensions_enabled() {
         atoms.push(Term::atom(Atom::from_utf8(b"aes_ofb").expect("ascii atom")));
@@ -375,7 +375,7 @@ fn curve_atoms() -> Vec<Term> {
 }
 
 fn rsa_opt_atoms() -> Vec<Term> {
-    // OTP 29.0.1 (probed live, mise-pinned) returns:
+    // OTP 29.0.5 (probed live, mise-pinned) returns:
     //   [rsa_pkcs1_pss_padding, rsa_pss_saltlen, rsa_mgf1_md,
     //    rsa_pkcs1_oaep_padding, rsa_oaep_label, rsa_oaep_md,
     //    signature_md, rsa_pkcs1_padding, rsa_x931_padding, rsa_no_padding]
@@ -433,7 +433,7 @@ fn rsa_opt_atoms() -> Vec<Term> {
 fn kem_atoms() -> Vec<Term> {
     // ML-KEM (FIPS 203 post-quantum KEM), backed by `crypto:generate_key(mlkem*,
     // [])` + `crypto:encapsulate_key/2` + `crypto:decapsulate_key/3` in
-    // `mlkem.rs` (RustCrypto `ml-kem`, byte-exact with OTP 29.0.1 -- see the
+    // `mlkem.rs` (RustCrypto `ml-kem`, byte-exact with OTP 29.0.5 -- see the
     // differential KAT in `tests/mlkem_kat.rs`). Matches the three atoms OTP
     // advertises in `crypto:supports(kems)`: mlkem512, mlkem768, mlkem1024.
     //

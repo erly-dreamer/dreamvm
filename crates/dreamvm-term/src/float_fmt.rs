@@ -53,7 +53,7 @@
 //! - hence `ryu_exponent = sci_exp - (olength - 1)`.
 
 /// Formats an `f64` exactly as OTP's `io_lib:format("~w", [F])` would
-/// (verified against the mise-pinned OTP 29.0.1; see the golden tests).
+/// (verified against the mise-pinned OTP 29.0.5; see the golden tests).
 ///
 /// NaN and the infinities are not representable as Erlang floats and cannot occur
 /// in a `Repr::Float` carrying a value produced by BEAM bytecode. We still format
@@ -304,7 +304,7 @@ fn format_scientific(out: &mut String, digits: &str, olength: i32, scientific_ex
 /// decimal point; Rust's `{:.Ne}` omits the `+` sign and the two-digit
 /// minimum exponent width, so this function applies the same fix-up.
 ///
-/// Examples (OTP 29.0.1 verified):
+/// Examples (OTP 29.0.5 verified):
 /// - `format_float_scientific(1.0, 20)` -> `"1.00000000000000000000e+00"`
 /// - `format_float_scientific(-0.25, 20)` -> `"-2.50000000000000000000e-01"`
 /// - `format_float_scientific(1.5, 4)` -> `"1.5000e+00"`
@@ -347,7 +347,7 @@ pub fn format_float_scientific(f: f64, decimals: usize) -> String {
 mod tests {
     use super::{format_float, format_float_scientific};
 
-    /// Golden values captured from the mise-pinned OTP 29.0.1 via
+    /// Golden values captured from the mise-pinned OTP 29.0.5 via
     /// `erl -noshell -eval 'io:format("~w~n",[F]), halt().'`.
     ///
     /// Each pair is `(input f64, exact OTP string)`. These pin the
@@ -416,7 +416,7 @@ mod tests {
             let got = format_float(*input);
             assert_eq!(
                 &got, expected,
-                "format_float({input:?}) = {got:?}, OTP 29.0.1 expects {expected:?}"
+                "format_float({input:?}) = {got:?}, OTP 29.0.5 expects {expected:?}"
             );
         }
     }
@@ -464,7 +464,7 @@ mod tests {
 
     // Characterisation tests for `format_float_scientific`.
     //
-    // All expected values captured from the mise-pinned OTP 29.0.1 via
+    // All expected values captured from the mise-pinned OTP 29.0.5 via
     // `erl -noshell -eval 'io:format("~s~n",[float_to_list(F,[{scientific,N}])]),halt().'`.
     //
     // OTP source: `erts/emulator/sys/unix/sys_float.c::sys_double_to_chars_ext`
@@ -475,7 +475,7 @@ mod tests {
     // been caught here.
 
     /// `decimals = 20` -- the legacy `float_to_list/1` path and
-    /// `lists:concat/1` float element path. All from OTP 29.0.1.
+    /// `lists:concat/1` float element path. All from OTP 29.0.5.
     const SCIENTIFIC_20: &[(f64, &str)] = &[
         (1.0, "1.00000000000000000000e+00"),
         (-0.25, "-2.50000000000000000000e-01"),
@@ -519,7 +519,7 @@ mod tests {
             let got = format_float_scientific(*input, 20);
             assert_eq!(
                 &got, expected,
-                "format_float_scientific({input:?}, 20) = {got:?}, OTP 29.0.1 expects {expected:?}"
+                "format_float_scientific({input:?}, 20) = {got:?}, OTP 29.0.5 expects {expected:?}"
             );
         }
     }
@@ -530,7 +530,7 @@ mod tests {
             let got = format_float_scientific(*input, 4);
             assert_eq!(
                 &got, expected,
-                "format_float_scientific({input:?}, 4) = {got:?}, OTP 29.0.1 expects {expected:?}"
+                "format_float_scientific({input:?}, 4) = {got:?}, OTP 29.0.5 expects {expected:?}"
             );
         }
     }
@@ -541,7 +541,7 @@ mod tests {
             let got = format_float_scientific(*input, 0);
             assert_eq!(
                 &got, expected,
-                "format_float_scientific({input:?}, 0) = {got:?}, OTP 29.0.1 expects {expected:?}"
+                "format_float_scientific({input:?}, 0) = {got:?}, OTP 29.0.5 expects {expected:?}"
             );
         }
     }
@@ -571,7 +571,7 @@ mod tests {
     /// sits exactly halfway between two N-digit decimals; OTP keeps the even
     /// last digit, Rust rounds half-away to the odd neighbour. Each `(bits, otp)`
     /// is keyed by raw IEEE-754 bits so the exact value is unambiguous; the
-    /// strings are golden output from OTP 29.0.1 `float_to_list(F, [short])`.
+    /// strings are golden output from OTP 29.0.5 `float_to_list(F, [short])`.
     /// Pre-fix, `format_float` emitted the odd-last-digit form for all of these.
     #[test]
     fn round_half_to_even_ties_match_otp() {

@@ -1,6 +1,6 @@
 //! Differential probe: OTP's `ftp` client in *active* mode (the PORT command),
 //! driven against a controlled RFC 959 responder in the same VM over `gen_tcp`
-//! -- byte-identical to OTP 29.0.1.
+//! -- byte-identical to OTP 29.0.5.
 //!
 //! ## What this proves (the inverse of `ftp_transfer_diff.rs`)
 //!
@@ -20,7 +20,7 @@
 //! listen/accept-from-a-BEAM-process path carries the active-mode data
 //! connection byte-for-byte like C BEAM.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/ftp/src/ftp_internal.erl:1895-1920` -- the active-mode data listener
 //!   (`gen_tcp:listen(0, ...)`) + `PORT`/`EPRT` command encoding.
@@ -156,7 +156,7 @@ recv_all(Sock, Acc) ->
     end.
 "#;
 
-// OTP 29.0.1 reference: the `~p` rendering of `ftp_active_probe:run/0`. Captured
+// OTP 29.0.5 reference: the `~p` rendering of `ftp_active_probe:run/0`. Captured
 // by running the identical driver under `mise exec -- erl`. login/type/send
 // return `ok`; recv_bin round-trips byte-for-byte (`{recv,ok,true}`).
 const REFERENCE: &str = "[{login,ok},{type,ok},{send,ok},{recv,ok,true}]";
@@ -267,7 +267,7 @@ fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Resu
 }
 
 /// `ftp` drives an active-mode (PORT) data transfer over `gen_tcp` end-to-end,
-/// byte-identical to OTP 29.0.1.
+/// byte-identical to OTP 29.0.5.
 #[test]
 fn ftp_active_mode_transfer_over_gen_tcp_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -332,6 +332,6 @@ fn ftp_active_mode_transfer_over_gen_tcp_byte_identical_to_otp() {
 
     assert_eq!(
         rendered, REFERENCE,
-        "ftp active-mode transfer over gen_tcp diverged from OTP 29.0.1"
+        "ftp active-mode transfer over gen_tcp diverged from OTP 29.0.5"
     );
 }

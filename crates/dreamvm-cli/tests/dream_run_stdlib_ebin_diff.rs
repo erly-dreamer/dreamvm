@@ -24,7 +24,7 @@
 //!
 //! ## Live OTP is the oracle
 //!
-//! Expected output is taken live from the `mise`-pinned OTP 29.0.1; DREAM must
+//! Expected output is taken live from the `mise`-pinned OTP 29.0.5; DREAM must
 //! match byte-for-byte. Skips (does not fail) when the pinned OTP is absent.
 
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -148,7 +148,7 @@ fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
 #[test]
 fn dream_run_resolves_stdlib_without_pa() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_run_resolves_stdlib_without_pa requires mise OTP 29.0.1");
+        eprintln!("skip: dream_run_resolves_stdlib_without_pa requires mise OTP 29.0.5");
         return;
     };
     let fx = compile_fixture(&otp_root);
@@ -158,7 +158,7 @@ fn dream_run_resolves_stdlib_without_pa() {
         let dream = dream_run(&fx, mfa, arg, &[]);
         assert_eq!(
             dream, otp,
-            "case {mfa}({arg}): `dreamvm run` (no --pa) diverged from OTP 29.0.1 -- \
+            "case {mfa}({arg}): `dreamvm run` (no --pa) diverged from OTP 29.0.5 -- \
              stdlib ebin not auto-discovered on the default code path\n\
              DREAM:\n{dream}\n--- OTP:\n{otp}"
         );
@@ -174,7 +174,7 @@ fn dream_run_resolves_stdlib_without_pa() {
 #[test]
 fn dream_run_explicit_pa_stdlib_still_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_run_explicit_pa_stdlib_still_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_run_explicit_pa_stdlib_still_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let fx = compile_fixture(&otp_root);
@@ -198,7 +198,7 @@ fn dream_run_explicit_pa_stdlib_still_matches_otp() {
     let dream = dream_run(&fx, mfa, arg, &["--pa", pa]);
     assert_eq!(
         dream, otp,
-        "explicit --pa {pa}: `dreamvm run` diverged from OTP 29.0.1\n\
+        "explicit --pa {pa}: `dreamvm run` diverged from OTP 29.0.5\n\
          DREAM:\n{dream}\n--- OTP:\n{otp}"
     );
 }

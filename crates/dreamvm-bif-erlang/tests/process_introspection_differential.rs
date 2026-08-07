@@ -1,5 +1,5 @@
 //! Differential sweep of the process / spawn / fun introspection BIFs against
-//! OTP 29.0.1 (`mise exec erlang -- escript`, the `mise.toml`-pinned oracle).
+//! OTP 29.0.5 (`mise exec erlang -- escript`, the `mise.toml`-pinned oracle).
 //!
 //! The runtime VALUES of these BIFs are environment-dependent (heap sizes,
 //! reduction counts, pids), so this battery pins the SHAPES and INVARIANTS the
@@ -149,7 +149,7 @@ fn external_fun() -> Term {
 // erlang:fun_info/1 -- key set + order per fun type
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe (local fun, no resolvable md5):
+// OTP 29.0.5 probe (local fun, no resolvable md5):
 //   erlang:fun_info(fun(X) -> X+1 end) ->
 //     [{pid,<0.0.0>},{module,_},{new_index,0},{new_uniq,<<...>>},
 //      {index,0},{uniq,_},{name,_},{arity,1},{env,[]},{type,local}]
@@ -210,7 +210,7 @@ fn fun_info_1_local_key_order_drops_undefined() {
     );
 }
 
-// OTP 29.0.1 probe (external `fun lists:map/2`):
+// OTP 29.0.5 probe (external `fun lists:map/2`):
 //   erlang:fun_info(fun lists:map/2) ->
 //     [{module,lists},{name,map},{arity,2},{env,[]},{type,external}]
 //
@@ -243,7 +243,7 @@ fn fun_info_1_non_fun_is_badarg() {
 // erlang:fun_info/2 pid -- OTP always returns <0.0.0> for local funs
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   F = fun() -> ok end,
 //   erlang:fun_info(F, pid) -> {pid, <0.0.0>}
 //
@@ -307,7 +307,7 @@ fn fun_info_2_pid_is_undefined_for_external_funs() {
 // erlang:process_flag/2 -- PRIOR value return contract
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_flag(trap_exit, true)  -> false   (default)
 //   process_flag(trap_exit, false) -> true    (the value just set)
 // The BIF returns the PRIOR value, never the new one.
@@ -344,7 +344,7 @@ fn process_flag_trap_exit_returns_prior() {
     );
 }
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_flag(priority, high)   -> normal  (default)
 //   process_flag(priority, normal) -> high
 #[test]
@@ -376,7 +376,7 @@ fn process_flag_priority_returns_prior() {
     assert_eq!(prior2, atom_term("high"));
 }
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_flag(message_queue_data, off_heap) -> on_heap   (default)
 //   process_flag(message_queue_data, on_heap)  -> off_heap
 #[test]
@@ -412,7 +412,7 @@ fn process_flag_message_queue_data_returns_prior() {
     assert_eq!(prior2, atom_term("off_heap"));
 }
 
-// OTP 29.0.1 probe (async_dist is OTP 26+; a valid flag must STORE + return the
+// OTP 29.0.5 probe (async_dist is OTP 26+; a valid flag must STORE + return the
 // prior bool, never raise):
 //   process_flag(async_dist, true)  -> false   (default)
 //   process_flag(async_dist, false) -> true
@@ -445,7 +445,7 @@ fn process_flag_async_dist_returns_prior() {
     assert_eq!(prior2, atom_term("true"));
 }
 
-// OTP 29.0.1 probe: process_flag(fullsweep_after, 5) -> 65535 (default MAX_GEN_GCS).
+// OTP 29.0.5 probe: process_flag(fullsweep_after, 5) -> 65535 (default MAX_GEN_GCS).
 #[test]
 fn process_flag_fullsweep_after_default_is_65535() {
     let bt = ProcessBifTable::new();
@@ -540,7 +540,7 @@ fn map_pairs(term: &Term) -> Vec<(String, Term)> {
     }
 }
 
-// OTP 29.0.1 probe: the PRIOR value of max_heap_size is ALWAYS the 4-key map
+// OTP 29.0.5 probe: the PRIOR value of max_heap_size is ALWAYS the 4-key map
 //   #{error_logger => true, include_shared_binaries => false,
 //     kill => true, size => 0}
 // even when the flag was set / is being set via the integer form.
@@ -592,7 +592,7 @@ fn process_flag_max_heap_size_integer_form_prior_is_4key_map() {
     );
 }
 
-// OTP 29.0.1 probe (map form round-trip):
+// OTP 29.0.5 probe (map form round-trip):
 //   process_flag(max_heap_size, #{size=>2000, kill=>false, error_logger=>true})
 //     -> #{... kill => true, size => 1000}   (the previously-set int form)
 //   process_flag(max_heap_size, 0)
@@ -700,7 +700,7 @@ fn zero_arity_fun() -> Term {
     })
 }
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   spawn_opt(F, [])         -> <0.84.0>            (bare pid)
 //   spawn_opt(F, [monitor])  -> {<0.85.0>, #Ref<>}  (pid+ref pair)
 #[test]
@@ -738,7 +738,7 @@ fn spawn_opt_2_return_shape_bare_pid_vs_monitor_pair() {
 // `process_info(Child, initial_call)` for a fun spawn must be `{erlang,
 // apply, 2}` -- NOT the closure's own `{Mod, '-fun-name-', 0}`.
 //
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   P = spawn(fun() -> receive stop -> ok end end),
 //   process_info(P, initial_call) -> {initial_call, {erlang, apply, 2}}
 //
@@ -793,7 +793,7 @@ fn process_info_initial_call_for_fun_spawn_is_erlang_apply_2() {
     }
 }
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   spawn_opt(F, [{monitor, [{alias, demonitor}]}]) -> {<0.87.0>, #Ref<>}
 //   spawn_opt(F, [{monitor, []}])                   -> {Pid, Ref}
 // The `{monitor, List}` tuple form must ALSO flip the return to {Pid, Ref}.
@@ -841,7 +841,7 @@ fn spawn_opt_2_monitor_tuple_form_returns_pid_ref() {
     assert_pid_ref_pair(&r2);
 }
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   spawn_opt(erlang, apply, [F, []], [monitor]) -> {<0.89.0>, #Ref<>}
 //   spawn_opt(M, F, A, [])                       -> bare pid
 //   spawn_opt(M, F, A, [{monitor, []}])          -> {Pid, Ref}
@@ -888,7 +888,7 @@ fn spawn_opt_4_return_shape() {
 // erlang:process_info(Pid, garbage_collection) -- proplist key ORDER
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_info(self(), garbage_collection) ->
 //     {garbage_collection,
 //      [{max_heap_size, #{...}}, {min_bin_vheap_size, _}, {min_heap_size, _},
@@ -955,7 +955,7 @@ fn process_info_garbage_collection_key_order() {
 /// `observer_cli` read this key; an atom value would mis-render every process
 /// row in those tools.
 ///
-/// OTP 29.0.1 probe (`erl -noshell -eval 'process_info(self(),
+/// OTP 29.0.5 probe (`erl -noshell -eval 'process_info(self(),
 /// garbage_collection_info)'`):
 ///
 /// ```text
@@ -1162,7 +1162,7 @@ fn process_info_deep_key_sweep_never_badargs_or_hangs() {
 // Hibernated process: current_function must be {erlang, hibernate, 3}
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   Pid = spawn(fun() -> receive go -> hibernate(erlang, id, [ok]) end end),
 //   Pid ! go,
 //   timer:sleep(50),
@@ -1213,7 +1213,7 @@ fn process_info_hibernated_current_function_is_hibernate_3() {
 // spawn_opt heap options: message_queue_data, max_heap_size, fullsweep_after
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   Pid = spawn_opt(fun() -> receive after infinity -> ok end end,
 //                   [{message_queue_data, off_heap}]),
 //   {message_queue_data, off_heap} = process_info(Pid, message_queue_data).
@@ -1423,10 +1423,10 @@ fn proplist_from_map(map: &Term) -> Vec<(String, Term)> {
 }
 
 // ---------------------------------------------------------------------------
-// min_bin_vheap_size default + floor clamp (OTP 29.0.1 probe)
+// min_bin_vheap_size default + floor clamp (OTP 29.0.5 probe)
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1: the default `min_bin_vheap_size` for a fresh process is 46422
+// OTP 29.0.5: the default `min_bin_vheap_size` for a fresh process is 46422
 // (`BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE, 0)` where
 // `VH_DEFAULT_SIZE = 32768`, giving 46422 on 64-bit OTP 29).
 //
@@ -1465,7 +1465,7 @@ fn process_info_min_bin_vheap_size_default_is_otp_bin_vh_min_size() {
     match res.into_repr_owned() {
         dreamvm_term::ReprOwned::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(elems[0], atom_term("min_bin_vheap_size"));
-            // OTP 29.0.1 probe: the default is 46422 (BIN_VH_MIN_SIZE).
+            // OTP 29.0.5 probe: the default is 46422 (BIN_VH_MIN_SIZE).
             // DREAM was returning 233 (INITIAL_HEAP_SIZE) -- divergence.
             assert_eq!(
                 elems[1],
@@ -1481,7 +1481,7 @@ fn process_info_min_bin_vheap_size_default_is_otp_bin_vh_min_size() {
 
 /// `process_flag(min_bin_vheap_size, N)` prior value is the current value (46422 default).
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   process_flag(min_bin_vheap_size, 0) -> 46422   (the default prior)
 #[test]
 fn process_flag_min_bin_vheap_size_returns_prior_starting_from_default() {
@@ -1510,7 +1510,7 @@ fn process_flag_min_bin_vheap_size_returns_prior_starting_from_default() {
 
 /// Setting `min_bin_vheap_size` below `BIN_VH_MIN_SIZE` clamps to the floor.
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   process_flag(min_bin_vheap_size, 100) -> prior (46422 here)
 ///   process_info(self(), min_bin_vheap_size) -> {min_bin_vheap_size, 46422}
 ///
@@ -1561,7 +1561,7 @@ fn process_flag_min_bin_vheap_size_below_floor_clamps_to_bin_vh_min_size() {
 /// Setting `min_bin_vheap_size` above the floor rounds UP to the next heap-size
 /// table entry (OTP's `erts_next_heap_size`), it does NOT store the raw value.
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   process_flag(min_bin_vheap_size, 50000)         (50000 > 46422 floor)
 ///   process_info(self(), min_bin_vheap_size) -> {min_bin_vheap_size, 75113}
 ///
@@ -1612,7 +1612,7 @@ fn process_flag_min_bin_vheap_size_above_floor_rounds_up_to_next_heap_size() {
 
 /// `garbage_collection` proplist `min_bin_vheap_size` entry must equal BIN_VH_MIN_SIZE.
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   {garbage_collection, [{..., {min_bin_vheap_size, 46422}, ...}]}
 ///
 /// DREAM was returning 233 (INITIAL_HEAP_SIZE default), diverging from OTP.
@@ -1653,7 +1653,7 @@ fn process_info_garbage_collection_min_bin_vheap_size_is_bin_vh_min_size() {
 
 /// `garbage_collection_info` `bin_vheap_block_size` must equal `BIN_VH_MIN_SIZE`.
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   {garbage_collection_info, [{..., {bin_vheap_block_size, 46422}, ...}]}
 ///
 /// DREAM maps `bin_vheap_block_size` to `flags.min_bin_vheap_size`. Fixing the
@@ -1697,7 +1697,7 @@ fn process_info_garbage_collection_info_bin_vheap_block_size_is_bin_vh_min_size(
 // erlang:process_info(Pid, monitors) -- name-target monitor shape
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   erlang:monitor(process, init),
 //   erlang:process_info(self(), monitors)
 //   -> {monitors, [{process, {init, nonode@nohost}}]}
@@ -1800,7 +1800,7 @@ fn process_info_monitors_named_returns_name_node_tuple() {
                 }
                 other => panic!(
                     "monitor inner must be {{Name, Node}} tuple, not a pid; got {other:?}; \
-                     OTP 29.0.1 probe: process_info(self(), monitors) -> \
+                     OTP 29.0.5 probe: process_info(self(), monitors) -> \
                      {{monitors,[{{process,{{init,nonode@nohost}}}}]}}"
                 ),
             }
@@ -1813,7 +1813,7 @@ fn process_info_monitors_named_returns_name_node_tuple() {
 // erlang:process_info(DeadPid, Key) -> undefined
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   Pid = spawn(fun() -> ok end),
 //   timer:sleep(100),
 //   process_info(Pid, status) -> undefined
@@ -1887,7 +1887,7 @@ fn process_info_dead_pid_returns_undefined() {
 // erlang:process_info(Pid, [K1, K2, K3]) -- returns items in REQUESTED order
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_info(self(), [status, priority, heap_size]) ->
 //     [{status,running},{priority,normal},{heap_size,_}]
 //   process_info(self(), [heap_size, status, priority]) ->
@@ -1971,7 +1971,7 @@ fn process_info_list_form_returns_items_in_requested_order() {
 // erlang:process_info(Pid, monitored_by) -- list of pids
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   Pid = self(),
 //   spawn(fun() -> monitor(process, Pid), receive stop -> ok end end),
 //   timer:sleep(10),
@@ -2046,7 +2046,7 @@ fn process_info_monitored_by_shape_is_pid_list() {
 // erlang:process_info(Pid, memory) -- integer bytes
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_info(self(), memory) -> {memory, 55096}
 //
 // `memory` must be a non-negative INTEGER (byte count), not an atom or tuple.
@@ -2091,7 +2091,7 @@ fn process_info_memory_is_non_negative_integer() {
 // erlang:process_info(Pid, message_queue_data) -- on_heap | off_heap atom
 // ---------------------------------------------------------------------------
 
-// OTP 29.0.1 probe:
+// OTP 29.0.5 probe:
 //   process_info(self(), message_queue_data) -> {message_queue_data, on_heap}
 //
 // Default is `on_heap`; after `process_flag(message_queue_data, off_heap)` it
@@ -2166,7 +2166,7 @@ fn process_info_message_queue_data_default_is_on_heap() {
 // (= `element(2, process_info(self(), sequential_trace_token))`) and
 // `seq_trace:set_token/1`.
 //
-// OTP 29.0.1 oracle, captured with NO interleaved I/O so the serial counters
+// OTP 29.0.5 oracle, captured with NO interleaved I/O so the serial counters
 // are not perturbed by io:format's group-leader sends (which mutate the live
 // token mid-probe):
 //

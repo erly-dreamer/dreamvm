@@ -182,7 +182,7 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 //     arg_bitsz(_)         -> erlang:error(bad_windowbits).
 //     arg_mem(_)           -> erlang:error(bad_memlevel).
 //
-// All seven probed on the pinned OTP 29.0.1, with both an unrecognised atom
+// All seven probed on the pinned OTP 29.0.5, with both an unrecognised atom
 // and a non-atom for each.
 // ---------------------------------------------------------------------------
 
@@ -245,7 +245,7 @@ fn arg_bitsz(bits: &Term) -> Result<c_int, Exception> {
 /// `arg_mem/1`: `1 =< Level =< 9`.
 ///
 /// `MemLevel` is not cosmetic: it selects zlib's internal hash-table size and
-/// therefore changes the compressed bytes. Probed on the pinned OTP 29.0.1,
+/// therefore changes the compressed bytes. Probed on the pinned OTP 29.0.5,
 /// compressing the same 88,000-byte input at `MemLevel` 1 and 9 produces 286
 /// and 259 bytes respectively -- so hardcoding 8 broke the byte-identity this
 /// module exists to hold.
@@ -669,7 +669,7 @@ pub fn bif_zlib_open() -> Result<Term, Exception> {
 /// on first close, so the second call cannot resolve the handle and the wrapper
 /// surfaces `not_initialized`.
 ///
-/// OTP probe (OTP 29.0.1): `Z = zlib:open(), zlib:close(Z), zlib:close(Z)` ->
+/// OTP probe (OTP 29.0.5): `Z = zlib:open(), zlib:close(Z), zlib:close(Z)` ->
 /// `error:not_initialized`.
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `close/1` -> `close_nif/1`.
@@ -809,7 +809,7 @@ pub fn bif_zlib_deflate_init_6(
 /// `safeInflate`.
 ///
 /// OTP source: `erts/emulator/nifs/common/zlib_nif.c` `zlib_deflateSetDictionary`
-/// (OTP 29.0.1, lines 655-664):
+/// (OTP 29.0.5, lines 655-664):
 ///
 /// ```c
 /// if((res = deflateSetDictionary(&d->s, bin.data, bin.size)) == Z_OK) {
@@ -831,7 +831,7 @@ pub fn bif_zlib_deflate_init_6(
 /// - **raw** mode (`WindowBits < 0`): zlib does NOT maintain `z_stream.adler`,
 ///   so the NIF recomputes it as `adler32(0, dict, len)` -- seed 0, NOT seed 1.
 ///
-/// Differential against OTP 29.0.1 with `Dict =
+/// Differential against OTP 29.0.5 with `Dict =
 /// <<"the quick brown fox dictionary preset words">>`:
 /// - zlib stream: `1718096012` == `erlang:adler32(Dict)` (seed 1)
 /// - raw stream:  `1715277963` == `adler32(0, Dict)`     (seed 0)
@@ -1170,7 +1170,7 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
 /// Evaluation order follows the wrapper's, which matters because both steps
 /// can fail: `Data` is enqueued and inflated first, and `Opts` is read only
 /// afterwards. A stream error therefore wins over a malformed option list.
-/// Probed on the pinned OTP 29.0.1:
+/// Probed on the pinned OTP 29.0.5:
 /// `zlib:inflate(Z, <<1,2,3,4,5,6>>, 42)` is `data_error`, not
 /// `function_clause`.
 ///
@@ -1196,7 +1196,7 @@ pub fn bif_zlib_inflate_3(z: Term, data: Term, opts: Term) -> Result<Term, Excep
         // signal is raised out of the stream header, before any payload byte
         // has been expanded, so that output is always empty -- the same shape
         // `safeInflate/2` already returns here. Probed on the pinned OTP
-        // 29.0.1: the tuple is `{need_dictionary, 147915399, []}`.
+        // 29.0.5: the tuple is `{need_dictionary, 147915399, []}`.
         Some(adler) => Ok(Term::tuple(vec![
             Term::atom(
                 erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom"),
@@ -1234,7 +1234,7 @@ fn need_dictionary_adler(e: &Exception) -> Option<u32> {
 /// non-list `Opts` -- or an improper tail -- raises `function_clause`, and a
 /// list entry that is not a matching pair is skipped whatever its shape. The
 /// enclosing `case` has only `true` and `false` arms, so any other bound value
-/// raises `{case_clause, Value}`. Probed on the pinned OTP 29.0.1:
+/// raises `{case_clause, Value}`. Probed on the pinned OTP 29.0.5:
 /// `[bogus]` decompresses normally, `[a|b]` and `foo` raise `function_clause`,
 /// and `[{exception_on_need_dict, 42}]` raises `{case_clause, 42}`.
 ///
@@ -1481,7 +1481,7 @@ pub fn bif_zlib_inflate_end(z: Term) -> Result<Term, Exception> {
 /// and compression level. Raises `error:not_initialized` when Z was not
 /// initialised for deflate.
 ///
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 /// ```text
 /// Z = zlib:open(), zlib:deflateInit(Z, default),
 /// _ = zlib:deflate(Z, <<"hello">>, sync),
@@ -1524,7 +1524,7 @@ pub fn bif_zlib_deflate_reset(z: Term) -> Result<Term, Exception> {
 /// `z_stream`. Raises `error:not_initialized` when Z was not initialised for
 /// inflate.
 ///
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 /// ```text
 /// Z = zlib:open(), zlib:inflateInit(Z),
 /// Out1 = zlib:inflate(Z, Compressed1),   %% inflate first stream
@@ -1622,7 +1622,7 @@ pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<T
 /// `inflateSetDictionary_nif/2`; NIF calls `inflateSetDictionary` on the
 /// underlying `z_stream`.
 ///
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 /// ```text
 /// ok = zlib:inflateSetDictionary(Z, Dict),
 /// <<"hello world">> = iolist_to_binary(zlib:inflate(Z, <<>>)).
@@ -1658,7 +1658,7 @@ pub fn bif_zlib_inflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
 /// `inflateGetDictionary_nif/1`; NIF calls `inflateGetDictionary` on the
 /// underlying `z_stream`. Returns `<<>>` when no dictionary is active.
 ///
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 /// ```text
 /// %% With no dict set:
 /// <<>> = zlib:inflateGetDictionary(Z).          %% returns <<>>
@@ -1698,7 +1698,7 @@ pub fn bif_zlib_inflate_get_dictionary(z: Term) -> Result<Term, Exception> {
 /// at the public `zlib:set_controlling_process/2` level so the `nif_error(undef)`
 /// stub path is never reached.
 ///
-/// OTP probe (29.0.1) -- verified against the pinned build:
+/// OTP probe (29.0.5) -- verified against the pinned build:
 /// ```erlang
 /// Z = zlib:open(),
 /// ok = zlib:set_controlling_process(Z, self()),         %% -> ok
@@ -1956,7 +1956,7 @@ mod tests {
     /// The XFL byte (offset 8) is `0` at default compression in both (best→2,
     /// fast→4, default→0; OTP `deflate.c` and flate2 agree).
     ///
-    /// OTP 29.0.1 oracle (`mise exec -- escript`, `zlib:gzip(Input)`), with a
+    /// OTP 29.0.5 oracle (`mise exec -- escript`, `zlib:gzip(Input)`), with a
     /// space marking the OS byte:
     /// - `<<>>` -> `1f8b08000000000000 03 03000000000000000000`
     /// - `<<"a">>` -> `1f8b08000000000000 03 4b040043beb7e801000000`
@@ -1991,7 +1991,7 @@ mod tests {
             };
             assert_eq!(
                 got, golden,
-                "zlib:gzip({input:?}) bytes diverge from OTP 29.0.1 (OS byte / body)"
+                "zlib:gzip({input:?}) bytes diverge from OTP 29.0.5 (OS byte / body)"
             );
         }
     }
@@ -2000,7 +2000,7 @@ mod tests {
     /// `deflate/3` with `finish`) must also emit OTP's gzip header. Same OS-byte
     /// concern as the one-shot `gzip/1` path -- both go through `gz_encoder`.
     ///
-    /// OTP 29.0.1 oracle: `deflateInit(Z,default,deflated,31,8,default)` +
+    /// OTP 29.0.5 oracle: `deflateInit(Z,default,deflated,31,8,default)` +
     /// `deflate(Z,<<"hello, world">>,finish)` ==
     ///   1f8b08000000000000 03 cb48cdc9c9d75128cf2fca4901003a72abff0c000000
     /// (byte-identical to `gzip/1` at default level).
@@ -2032,7 +2032,7 @@ mod tests {
         };
         assert_eq!(
             got, golden,
-            "streaming gzip bytes diverge from OTP 29.0.1 (OS byte)"
+            "streaming gzip bytes diverge from OTP 29.0.5 (OS byte)"
         );
     }
 
@@ -2290,7 +2290,7 @@ mod tests {
 
     /// `deflateReset/1` produces an independent fresh stream after reset.
     ///
-    /// OTP probe (OTP 29.0.1): deflateInit -> deflate(sync) -> deflateReset ->
+    /// OTP probe (OTP 29.0.5): deflateInit -> deflate(sync) -> deflateReset ->
     /// deflate(finish) -> uncompress -> matches "second message".
     ///
     /// The key property: the compressed output after reset is a complete,
@@ -2345,7 +2345,7 @@ mod tests {
 
     /// `deflateReset/1` on an uninitialised stream raises `not_initialized`.
     ///
-    /// OTP probe (OTP 29.0.1): `deflateReset` on a fresh open() raises
+    /// OTP probe (OTP 29.0.5): `deflateReset` on a fresh open() raises
     /// `error:not_initialized`.
     #[test]
     fn deflate_reset_on_uninit_raises_not_initialized() {
@@ -2364,7 +2364,7 @@ mod tests {
 
     /// `inflateReset/1` allows decompressing an independent second stream.
     ///
-    /// OTP probe (OTP 29.0.1): inflateInit -> inflate(stream1) ->
+    /// OTP probe (OTP 29.0.5): inflateInit -> inflate(stream1) ->
     /// inflateReset -> inflate(stream2) -> "second stream".
     #[test]
     fn inflate_reset_decompresses_independent_streams() {
@@ -2534,7 +2534,7 @@ mod tests {
     // `inflate/3` reads its option list through `proplist_get_value/3`, whose
     // clause heads match only `[]` and `[_|_]`, and feeds the result to a
     // `case` with only `true` and `false` arms. All three failure shapes below
-    // were probed on the pinned OTP 29.0.1.
+    // were probed on the pinned OTP 29.0.5.
 
     fn atom_of(name: &[u8]) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid atom"))
@@ -2557,7 +2557,7 @@ mod tests {
 
     /// A non-list `Options` matches no `proplist_get_value/3` clause.
     ///
-    /// OTP 29.0.1: `zlib:inflate(Z, Data, 42)` and `zlib:inflate(Z, Data, foo)`
+    /// OTP 29.0.5: `zlib:inflate(Z, Data, 42)` and `zlib:inflate(Z, Data, foo)`
     /// both raise `function_clause`. The previous body ignored the argument
     /// entirely and decompressed anyway.
     #[test]
@@ -2571,7 +2571,7 @@ mod tests {
 
     /// An improper tail fails the same way.
     ///
-    /// OTP 29.0.1: `zlib:inflate(Z, Data, [a|b])` raises `function_clause`.
+    /// OTP 29.0.5: `zlib:inflate(Z, Data, [a|b])` raises `function_clause`.
     #[test]
     fn inflate_3_improper_options_is_function_clause() {
         let (z, data) = inflate_stream_and_payload();
@@ -2583,7 +2583,7 @@ mod tests {
     /// Entries that are not the looked-for pair are skipped, whatever shape
     /// they have.
     ///
-    /// OTP 29.0.1: `zlib:inflate(Z, Data, [bogus])` decompresses normally.
+    /// OTP 29.0.5: `zlib:inflate(Z, Data, [bogus])` decompresses normally.
     #[test]
     fn inflate_3_unknown_options_are_ignored() {
         let (z, data) = inflate_stream_and_payload();
@@ -2594,7 +2594,7 @@ mod tests {
 
     /// A non-boolean option value reaches the enclosing `case` unchanged.
     ///
-    /// OTP 29.0.1: `zlib:inflate(Z, Data, [{exception_on_need_dict, 42}])`
+    /// OTP 29.0.5: `zlib:inflate(Z, Data, [{exception_on_need_dict, 42}])`
     /// raises `{case_clause, 42}`.
     #[test]
     fn inflate_3_non_boolean_option_is_case_clause() {
@@ -2615,7 +2615,7 @@ mod tests {
     /// value form. The output is empty because `Z_NEED_DICT` fires out of the
     /// stream header, before any payload byte is expanded.
     ///
-    /// OTP 29.0.1 over a dictionary-compressed stream: the default raises
+    /// OTP 29.0.5 over a dictionary-compressed stream: the default raises
     /// `error:{need_dictionary, 147915399}` and the option returns
     /// `{need_dictionary, 147915399, []}`.
     #[test]
@@ -2666,7 +2666,7 @@ mod tests {
     /// A stream error wins over a malformed option list: OTP inflates before
     /// it reads `Options`.
     ///
-    /// OTP 29.0.1: `zlib:inflate(Z, <<1,2,3,4,5,6>>, 42)` is `data_error`,
+    /// OTP 29.0.5: `zlib:inflate(Z, <<1,2,3,4,5,6>>, 42)` is `data_error`,
     /// not `function_clause`.
     #[test]
     fn inflate_3_stream_error_precedes_option_validation() {
@@ -2686,7 +2686,7 @@ mod tests {
     /// inflate (raises need_dictionary) ->
     /// inflateSetDictionary -> inflate(<<>>) -> matches original input.
     ///
-    /// OTP probe (OTP 29.0.1): exact flow verified.
+    /// OTP probe (OTP 29.0.5): exact flow verified.
     #[test]
     fn inflate_set_dictionary_roundtrip() {
         let dict = b"Content-Type: application/json\r\n";
@@ -2901,7 +2901,7 @@ mod tests {
     /// `inflateGetDictionary/1` on an initialised stream with no dict set
     /// returns `<<>>`.
     ///
-    /// OTP probe (OTP 29.0.1): fresh inflateInit -> inflateGetDictionary -> `<<>>`.
+    /// OTP probe (OTP 29.0.5): fresh inflateInit -> inflateGetDictionary -> `<<>>`.
     #[test]
     fn inflate_get_dictionary_no_dict_returns_empty_binary() {
         let z = bif_zlib_open_inner().unwrap();
@@ -2926,7 +2926,7 @@ mod tests {
     /// `inflateGetDictionary/1` on an uninitialised stream raises
     /// `not_initialized`.
     ///
-    /// OTP probe (OTP 29.0.1): open() -> inflateGetDictionary -> error:not_initialized.
+    /// OTP probe (OTP 29.0.5): open() -> inflateGetDictionary -> error:not_initialized.
     #[test]
     fn inflate_get_dictionary_on_uninit_raises_not_initialized() {
         let z = bif_zlib_open_inner().unwrap();
@@ -2951,7 +2951,7 @@ mod tests {
 
     /// `inflateInit/3` with EoSBehavior `cut` (the default) returns `ok`.
     ///
-    /// OTP probe (OTP 29.0.1): `inflateInit(Z, 15, cut)` -> `ok`.
+    /// OTP probe (OTP 29.0.5): `inflateInit(Z, 15, cut)` -> `ok`.
     /// OTP source: `erts/preloaded/src/zlib.erl` `inflateInit/3` -> `inflateInit_nif/3`.
     #[test]
     fn inflate_init_3_cut_returns_ok() {
@@ -2967,7 +2967,7 @@ mod tests {
 
     /// `inflateInit/3` with EoSBehavior `reset` returns `ok`.
     ///
-    /// OTP probe (OTP 29.0.1): `inflateInit(Z, 16+15, reset)` -> `ok`
+    /// OTP probe (OTP 29.0.5): `inflateInit(Z, 16+15, reset)` -> `ok`
     /// (used by `zlib.erl`'s `gunzip/1` body).
     #[test]
     fn inflate_init_3_reset_returns_ok() {
@@ -2983,7 +2983,7 @@ mod tests {
 
     /// `inflateInit/3` with EoSBehavior `error` returns `ok`.
     ///
-    /// OTP probe (OTP 29.0.1): `inflateInit(Z, 15, error)` -> `ok`.
+    /// OTP probe (OTP 29.0.5): `inflateInit(Z, 15, error)` -> `ok`.
     #[test]
     fn inflate_init_3_error_returns_ok() {
         let z = bif_zlib_open_inner().unwrap();
@@ -3020,7 +3020,7 @@ mod tests {
 
     /// `inflateInit/3` initialises the stream; inflate works normally after it.
     ///
-    /// OTP probe (OTP 29.0.1): inflateInit(Z, 15, cut) -> inflate -> original bytes.
+    /// OTP probe (OTP 29.0.5): inflateInit(Z, 15, cut) -> inflate -> original bytes.
     #[test]
     fn inflate_init_3_allows_inflate_after_init() {
         let input = b"inflate_init_3 test";
@@ -3039,7 +3039,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // zlib:inflate must not truncate output at the working-buffer
-    // boundary (~4096 bytes). Differential against OTP 29.0.1.
+    // boundary (~4096 bytes). Differential against OTP 29.0.5.
     //
     // The bug: the inflate loop broke on `offset >=
     // input.len()` (all INPUT consumed), but zlib's inflate buffers
@@ -3093,7 +3093,7 @@ mod tests {
     /// decompressed bytes -- byte-for-byte equal to the OTP original -- for
     /// every boundary size, NOT a 4096-byte truncation.
     ///
-    /// OTP 29.0.1 oracle: raw deflate via `deflateInit(Z,default,deflated,-15,
+    /// OTP 29.0.5 oracle: raw deflate via `deflateInit(Z,default,deflated,-15,
     /// 8,default)`. Sizes 19/4095/4096/4097/5400/100000/1048576.
     ///
     /// Pre-fix: every size > 4096 (5400, 100000, 1048576) FAILED, truncated to
@@ -3232,7 +3232,7 @@ mod tests {
     /// panic and must match OTP byte-for-byte. This is the `prim_zip`
     /// multi-member archive shape that `rebar3 new` exercises.
     ///
-    /// Two sub-shapes, both from a real OTP 29.0.1 oracle
+    /// Two sub-shapes, both from a real OTP 29.0.5 oracle
     /// (`tests/oracles/zlib_inflate_reuse.txt`):
     ///
     /// 1. SPLIT -- one raw-deflate member fed in two `inflate/2` halves. On the

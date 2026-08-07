@@ -1,4 +1,4 @@
-//! Edge-gap differential battery for the `zlib` / checksum surface vs OTP 29.0.1.
+//! Edge-gap differential battery for the `zlib` / checksum surface vs OTP 29.0.5.
 //!
 //! Complements `zlib_oracle.rs` (the byte-exact one-shot oracle) and the unit
 //! tests in `zlib_mod.rs`. This file targets the remaining differential edge
@@ -71,7 +71,7 @@
 //!     The BIF-table dispatch path returns the OTP-golden integers for
 //!     `crc32_combine` and `adler32_combine` on a short fixture.
 //!
-//! All golden values were produced under `mise x erlang@29.0.1 -- escript`.
+//! All golden values were produced under `mise x erlang@29.0.5 -- escript`.
 //! See `tests/oracles/zlib_edge_gaps.txt` for the committed OTP byte streams.
 
 use dreamvm_bif_erlang::BifTable;
@@ -177,7 +177,7 @@ fn oracle() -> std::collections::HashMap<String, Vec<u8>> {
 /// (seed 0), while a zlib stream's returns `adler32(1, Dict)` (seed 1). These
 /// differ for every non-empty dictionary by the Adler-32 seed offset.
 ///
-/// OTP 29.0.1 golden (Dict = "the quick brown fox dictionary preset words"):
+/// OTP 29.0.5 golden (Dict = "the quick brown fox dictionary preset words"):
 ///   raw stream  -> 1715277963  (adler32(0, Dict))
 ///   zlib stream -> 1718096012  (adler32(1, Dict) == erlang:adler32(Dict))
 ///
@@ -309,7 +309,7 @@ fn cross_vm_large_oneshot_roundtrips_no_truncation() {
 /// deterministic integers. The split is 40000/30000 over the same >64KB input,
 /// so the continuation form is exercised across the buffer boundary.
 ///
-/// OTP 29.0.1 golden over `big_orig`:
+/// OTP 29.0.5 golden over `big_orig`:
 ///   crc32   = 2563239793, adler32 = 1980237423 (one-shot == split-continuation)
 #[test]
 fn checksum_continuation_forms_match_otp_exactly() {
@@ -368,7 +368,7 @@ fn checksum_continuation_forms_match_otp_exactly() {
 /// `error:not_initialized`, not `ok`. OTP destroys the NIF resource on first
 /// close, so the second call cannot resolve the handle.
 ///
-/// OTP probe (OTP 29.0.1): `Z = zlib:open(), zlib:close(Z), zlib:close(Z)` ->
+/// OTP probe (OTP 29.0.5): `Z = zlib:open(), zlib:close(Z), zlib:close(Z)` ->
 /// `error:not_initialized`.
 #[test]
 fn close_twice_raises_not_initialized() {
@@ -587,7 +587,7 @@ fn deflate_end_with_buffered_input_raises_data_error() {
 /// consumed by `inflate()` are gone. `zlib.erl` `inflate/2` propagates the
 /// `error:{need_dictionary, Adler32}` exception.
 ///
-/// OTP golden (29.0.1): deflateSetDictionary returns adler32 3561296261 for
+/// OTP golden (29.0.5): deflateSetDictionary returns adler32 3561296261 for
 /// the HTTP-header dictionary below.
 #[test]
 fn dictionary_inflate2_roundtrip() {
@@ -625,7 +625,7 @@ fn dictionary_inflate2_roundtrip() {
         deflate_setdict_ref,
         &[z.clone(), Term::binary(dict.clone())],
     ))) as u32;
-    // OTP 29.0.1 golden for this specific dictionary.
+    // OTP 29.0.5 golden for this specific dictionary.
     assert_eq!(adler, 3561296261, "deflateSetDictionary adler golden");
 
     let compressed = as_binary(&ok_term(bif.dispatch(
@@ -691,7 +691,7 @@ fn dictionary_inflate2_roundtrip() {
 /// `safeInflate(Z, <<>>)` must return `{finished, [Data]}` with the original
 /// plaintext bytes.
 ///
-/// OTP 29.0.1 golden: same dictionary and input as test 7 above.
+/// OTP 29.0.5 golden: same dictionary and input as test 7 above.
 #[test]
 fn dictionary_safe_inflate_roundtrip() {
     let bif = BifTable::new();
@@ -800,7 +800,7 @@ fn dictionary_safe_inflate_roundtrip() {
 /// chunk must NOT close the stream (that would make the concatenation a broken
 /// multi-stream), so the inflater sees one valid stream.
 ///
-/// OTP 29.0.1 oracle: deflate(default) of three 10-byte chunks with sync flush
+/// OTP 29.0.5 oracle: deflate(default) of three 10-byte chunks with sync flush
 /// then finish produces ~42 bytes; inflate recovers the 30-byte plaintext.
 #[test]
 fn multi_chunk_deflate_inflate_roundtrip() {
@@ -886,7 +886,7 @@ fn multi_chunk_deflate_inflate_roundtrip() {
 /// `inflateReset` similarly resets without needing to call `inflateEnd` and
 /// `inflateInit` again -- the follow-up inflate recovers a different stream.
 ///
-/// OTP 29.0.1 probe: both calls return `ok`.
+/// OTP 29.0.5 probe: both calls return `ok`.
 #[test]
 fn deflate_reset_and_inflate_reset_produce_independent_streams() {
     let bif = BifTable::new();
@@ -1023,7 +1023,7 @@ fn deflate_reset_and_inflate_reset_produce_independent_streams() {
 ///     back to `data1 ++ data2`
 ///   - `deflateEnd` accepts the stream after the sequence
 ///
-/// OTP 29.0.1 probe: `deflateParams` returns `ok`; the concatenation inflates as
+/// OTP 29.0.5 probe: `deflateParams` returns `ok`; the concatenation inflates as
 /// one stream.
 #[test]
 fn deflate_params_mid_stream() {
@@ -1114,7 +1114,7 @@ fn deflate_params_mid_stream() {
 /// `deflateInit/6` with `window_bits = -15` (raw deflate, no header) round-
 /// trips through `inflateInit/2` with `window_bits = -15`.
 ///
-/// OTP 29.0.1 oracle: gzip magic bytes are 0x1F 0x8B; raw deflate has no header.
+/// OTP 29.0.5 oracle: gzip magic bytes are 0x1F 0x8B; raw deflate has no header.
 #[test]
 fn windowbits_raw_deflate_inflate_roundtrip() {
     let bif = BifTable::new();
@@ -1262,7 +1262,7 @@ fn windowbits_gzip_streaming_roundtrip() {
 /// `erlang:crc32_combine/3` via BIF-table dispatch returns the OTP-golden
 /// integer. Both the split continuation and the combine paths must agree.
 ///
-/// OTP 29.0.1 golden (<<"hello">> ++ <<" world">>):
+/// OTP 29.0.5 golden (<<"hello">> ++ <<" world">>):
 ///   crc32(<<"hello world">>) = 222957957
 ///   crc32_combine(crc32(A), crc32(B), byte_size(B)) = 222957957
 #[test]
@@ -1339,7 +1339,7 @@ fn collect_iolist(term: &Term, out: &mut Vec<u8>) {
 /// Erlang-bytecode stub (which calls `erlang:nif_error(undef)`) is never
 /// reached. Before the fix, DREAM raised `error:undef` on every call.
 ///
-/// OTP probe (29.0.1):
+/// OTP probe (29.0.5):
 /// ```erlang
 /// Z = zlib:open(),
 /// ok = zlib:set_controlling_process(Z, self()),       %% -> ok
@@ -1489,7 +1489,7 @@ fn assert_not_on_controlling_process(outcome: NativeOutcome, ctx: &str) {
 }
 
 /// The zlib controlling-process contract, differentially verified against OTP
-/// 29.0.1 (`zprobe.erl`): the owner recorded at `open/0` gates every stream op;
+/// 29.0.5 (`zprobe.erl`): the owner recorded at `open/0` gates every stream op;
 /// a non-owner raises `error:not_on_controlling_process`;
 /// `set_controlling_process/2` transfers the right, after which the original
 /// owner loses access; a bad second arg is `badarg`; and the transfer works even

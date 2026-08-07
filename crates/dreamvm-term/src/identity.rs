@@ -319,7 +319,7 @@ impl PartialOrd for Pid {
 /// `Relaxed` ordering is sufficient: uniqueness depends only on the atomic
 /// modification order, not on publishing any accompanying memory.
 ///
-/// Pinned OTP 29.0.1 increments the underlying 64-bit source without a
+/// Pinned OTP 29.0.5 increments the underlying 64-bit source without a
 /// separate exhaustion branch, so it cycles only at mathematical exhaustion.
 /// The stored value is the last issued counter, rather than the next counter.
 /// That leaves `u64::MAX` available as the final identity while allowing the

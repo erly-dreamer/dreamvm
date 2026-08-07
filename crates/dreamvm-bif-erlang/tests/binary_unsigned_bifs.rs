@@ -6,7 +6,7 @@
 //! `erlang:nif_error(undef)`. DREAM reimplements them natively in
 //! `src/binary_mod.rs`, so a divergence here is a BIF bug, not bytecode.
 //!
-//! Golden values were captured from the `mise.toml`-pinned OTP (29.0.1) via
+//! Golden values were captured from the `mise.toml`-pinned OTP (29.0.5) via
 //! `escript`, running the identical call on the reference VM:
 //!
 //! ```erlang

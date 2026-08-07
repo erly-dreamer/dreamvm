@@ -1,4 +1,4 @@
-//! Byte-level differential battery for the BER TLV codec, OTP 29.0.1.
+//! Byte-level differential battery for the BER TLV codec, OTP 29.0.5.
 //!
 //! These vectors target the asn1 runtime primitives directly -- the per-type
 //! shapes the asn1-compiler-generated codecs emit when encoding X.509,
@@ -9,7 +9,7 @@
 //! context/application/private tags (incl. long-form multibyte tags), and the
 //! short/long length forms (incl. indefinite-length BER on decode).
 //!
-//! Each expected hex string is the byte-exact output of OTP 29.0.1's
+//! Each expected hex string is the byte-exact output of OTP 29.0.5's
 //! `asn1rt_nif:encode_ber_tlv/1` (encode battery) or the term shape from
 //! `asn1rt_nif:decode_ber_tlv/1` (decode battery), captured under
 //! `mise exec erlang -- escript`. The driving spec values were also routed
@@ -78,9 +78,9 @@ fn encode(table: &BifTable, tlv: Term) -> String {
 // Encode battery
 // ---------------------------------------------------------------------------
 
-/// Every per-type TLV in the battery encodes byte-identically to OTP 29.0.1.
+/// Every per-type TLV in the battery encodes byte-identically to OTP 29.0.5.
 ///
-/// Reference bytes captured from `asn1rt_nif:encode_ber_tlv/1` on OTP 29.0.1;
+/// Reference bytes captured from `asn1rt_nif:encode_ber_tlv/1` on OTP 29.0.5;
 /// the spec-level values (SET OF sort, OID arcs, BIT STRING unused byte,
 /// minimal/negative INTEGER) were produced through an asn1ct DER codec first.
 #[test]
@@ -190,7 +190,7 @@ fn encode_ber_tlv_byte_identical_to_otp() {
 
     assert!(
         failures.is_empty(),
-        "encode_ber_tlv diverged from OTP 29.0.1:\n{}",
+        "encode_ber_tlv diverged from OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }
@@ -243,7 +243,7 @@ fn child_tags(value: &Term) -> Vec<i64> {
 }
 
 /// Decode-direction parity: tag uint, value shape, and rest bytes match OTP
-/// 29.0.1's `asn1rt_nif:decode_ber_tlv/1` -- including the long-form tag,
+/// 29.0.5's `asn1rt_nif:decode_ber_tlv/1` -- including the long-form tag,
 /// long-form length, trailing-byte rest, application-class tag, and the
 /// indefinite-length BER constructed form (decode-only; not valid DER).
 #[test]

@@ -1,6 +1,6 @@
 //! Tests for `prim_file:position/2` seek semantics.
 //!
-//! ## OTP contract (probed on OTP 29.0.1)
+//! ## OTP contract (probed on OTP 29.0.5)
 //!
 //! `prim_file:position(Fd, Location)` maps `Location` to an `lseek(2)` call:
 //! - `{bof, N}` / bare `N`  -> `lseek(fd, N, SEEK_SET)`
@@ -17,7 +17,7 @@
 //! (`seek_nif_impl`, `enif_get_int64`) -> `unix_prim_file.c:508`
 //! (`efile_seek`: `lseek(u->fd, offset, whence)`; negative SEEK_SET -> EINVAL).
 //!
-//! Differential evidence (OTP 29.0.1, fresh fd per probe):
+//! Differential evidence (OTP 29.0.5, fresh fd per probe):
 //! ```text
 //! {cur,-100} -> {error,einval}
 //! {eof,-100} -> {error,einval}

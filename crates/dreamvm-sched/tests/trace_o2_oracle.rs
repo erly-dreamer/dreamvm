@@ -14,14 +14,14 @@
 //!
 //! The tracee is the committed `trace_o2_events.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/trace_o2_events.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1 (`cargo xtask gen-fixtures` +
+//! `mise.toml`-pinned OTP 29.0.5 (`cargo xtask gen-fixtures` +
 //! `check-fixture-provenance`). The interpreter runs the real bytecode; the
 //! real `register` / `link` / `unlink` / `unregister` BIFs fire the real procs
 //! trace hooks; the real scheduler slot boundary fires the real `running`
 //! events; and we assert on the actual trace tuples delivered to a tracer
 //! process's mailbox.
 //!
-//! ## Expected sequences (probed against OTP 29.0.1)
+//! ## Expected sequences (probed against OTP 29.0.5)
 //!
 //! For `[procs]` on the tracee running `trace_o2_events:run(Other)`:
 //!

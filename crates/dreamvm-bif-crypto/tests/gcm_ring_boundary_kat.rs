@@ -1,4 +1,4 @@
-//! AES-GCM ring/RustCrypto routing boundary -- differential KAT vs OTP 29.0.1.
+//! AES-GCM ring/RustCrypto routing boundary -- differential KAT vs OTP 29.0.5.
 //!
 //! `crypto:crypto_one_time_aead` routes the common AES-128/256-GCM shape
 //! (96-bit IV, 16-byte tag) through `ring::aead` (BoringSSL asm, OTP-class),
@@ -13,14 +13,14 @@
 //!     x {default 16-byte tag, truncated 12-byte tag}
 //!     x {with AAD, empty AAD}
 //!     x {encrypt, decrypt round-trip, decrypt-with-corrupted-tag}
-//! is byte-matched against OTP 29.0.1 (the `mise.toml`-pinned reference). The
+//! is byte-matched against OTP 29.0.5 (the `mise.toml`-pinned reference). The
 //! `Ring` rows (128/256-GCM, IV=12, tag=16) exercise the fast path; the
 //! `RustCrypto` rows exercise the fallback. AES-GCM is deterministic, so a
 //! backend that diverged from OTP on any row would flip a vector loud.
 //!
 //! ## Reference
 //!
-//! Every ciphertext/tag below was captured from OTP 29.0.1 and round-tripped on
+//! Every ciphertext/tag below was captured from OTP 29.0.5 and round-tripped on
 //! the OTP side before capture. Fixed inputs:
 //!
 //!   Key128 = <<0,1,...,15>>   Key192 = <<0,1,...,23>>   Key256 = <<0,1,...,31>>
@@ -224,7 +224,7 @@ const CT_192_IV16: &str = "D89E802144528430229E2D74D57C2657192AF00D11B8E955E9A3F
 const CT_256_IV12: &str = "57852FA189B49DE725CC0F2E7E76CA690710CCB9D42070B1C92D9651F9DE56B7ED8AFC";
 const CT_256_IV16: &str = "B5EAE1A2B86C03CBF8B9532F73D11C51670C500C0F72C2BA2697A6CB457CC9C453898F";
 
-/// The 24-row OTP 29.0.1 boundary matrix.
+/// The 24-row OTP 29.0.5 boundary matrix.
 const ROWS: &[Row] = &[
     // aes_128_gcm, IV=12 (ring for tag=16, RustCrypto for the truncated tag)
     Row {
@@ -488,7 +488,7 @@ fn row_ctx(r: &Row) -> String {
 // The boundary matrix
 // ---------------------------------------------------------------------------
 
-/// Encrypt every row and byte-match ciphertext+tag against OTP 29.0.1.
+/// Encrypt every row and byte-match ciphertext+tag against OTP 29.0.5.
 /// The `Ring` rows exercise the ring::aead fast path; the `RustCrypto` rows the
 /// fallback. Identical bytes on every row = the reroute is invisible.
 #[test]
@@ -502,9 +502,9 @@ fn boundary_matrix_encrypt_byte_matches_otp() {
         assert_eq!(
             hex(&ct),
             r.ct_hex,
-            "{ctx}: ciphertext mismatch vs OTP 29.0.1"
+            "{ctx}: ciphertext mismatch vs OTP 29.0.5"
         );
-        assert_eq!(hex(&tag), r.tag_hex, "{ctx}: tag mismatch vs OTP 29.0.1");
+        assert_eq!(hex(&tag), r.tag_hex, "{ctx}: tag mismatch vs OTP 29.0.5");
         assert_eq!(tag.len(), r.tag_len, "{ctx}: tag length");
     }
 }

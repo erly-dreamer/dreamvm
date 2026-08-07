@@ -1,5 +1,5 @@
 //! Differential sweep of mnesia FRAGMENTED TABLES (`mnesia_frag` /
-//! `mnesia_frag_hash`, single-node) vs OTP 29.0.1.
+//! `mnesia_frag_hash`, single-node) vs OTP 29.0.5.
 //!
 //! This is the third leg of the mnesia differential battery. Where
 //! `dream_mnesia_advanced_diff` covers transactions / dirty ops / select over a
@@ -49,7 +49,7 @@
 //! ## Findings
 //!
 //! Every fragmented-table operation is byte-identical between DREAM and OTP
-//! 29.0.1. The key -> fragment hashing matches exactly across all key shapes
+//! 29.0.5. The key -> fragment hashing matches exactly across all key shapes
 //! (DREAM's `phash2` is bit-compatible, and the `mnesia_frag_hash` dynamic-hash
 //! arithmetic runs as plain bytecode), so a given key lands in the same physical
 //! fragment on both VMs; the cross-fragment `select` / `match_object` / `foldl`
@@ -78,7 +78,7 @@ use support::{TempDir, TempFile, executable_tempfile, tempdir};
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -308,7 +308,7 @@ fn run_driver(
 
 /// Every fragmented-table operation in the driver produces a byte-identical
 /// result on DREAM (`dreamvm escript` -- real `mnesia_frag.beam` over DREAM's ETS +
-/// dets + phash2 + file BIFs) and OTP 29.0.1 (`escript`). OTP runs live as a
+/// dets + phash2 + file BIFs) and OTP 29.0.5 (`escript`). OTP runs live as a
 /// sanity gate; a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// The load-bearing probes are `key_frags` / `placement_mismatches` (the
@@ -321,12 +321,12 @@ fn run_driver(
 #[test]
 fn dream_mnesia_frag_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_mnesia_frag_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_mnesia_frag_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_script("mnesia-frag", DRIVER);
 
-    // Sanity gate: OTP 29.0.1 must run the whole driver and emit a non-trivial
+    // Sanity gate: OTP 29.0.5 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
     let otp_dir = fresh_mnesia_dir("frag-otp");
     let (otp_lines, _otp_stderr) = run_driver(
@@ -338,7 +338,7 @@ fn dream_mnesia_frag_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 40,
-        "sanity: OTP 29.0.1 mnesia-frag driver emitted too few lines ({}); the driver \
+        "sanity: OTP 29.0.5 mnesia-frag driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")

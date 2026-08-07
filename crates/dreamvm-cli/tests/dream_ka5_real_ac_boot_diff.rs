@@ -38,7 +38,7 @@
 //! ## Gating
 //!
 //! `#[ignore]` (spawns the heavyweight daemon); run with `--ignored`.
-//! Skipped (clean) when the `mise`-pinned OTP 29.0.1 is not installed.
+//! Skipped (clean) when the `mise`-pinned OTP 29.0.5 is not installed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,7 +46,7 @@ use std::process::Command;
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -115,7 +115,7 @@ fn run_dream(otp_root: &Path) -> String {
 fn dream_erl_scripted_boots_real_application_controller() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_erl_scripted_boots_real_application_controller needs mise OTP 29.0.1"
+            "skip: dream_erl_scripted_boots_real_application_controller needs mise OTP 29.0.5"
         );
         return;
     };

@@ -74,7 +74,7 @@
 //! global registry over dist -- they do not implement global itself.
 //!
 //! OTP citation: `~/github/erlang/otp/lib/kernel/src/global.erl`.
-//! OTP version: 29.0.1, kernel-11.0.1.
+//! OTP version: 29.0.5, kernel-11.0.1.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -232,7 +232,7 @@ fn drive(
 // Part A: structural -- global.beam loads and lowers to IR
 // ---------------------------------------------------------------------------
 
-/// `global.beam` from OTP 29.0.1 kernel ebin must parse and lower to IR
+/// `global.beam` from OTP 29.0.5 kernel ebin must parse and lower to IR
 /// without error.  If this fails, there is a loader or IR-lowering bug,
 /// not just a missing BIF.
 ///
@@ -242,7 +242,7 @@ fn global_beam_loads_and_lowers_to_ir() {
     let global_beam = kernel_ebin().join("global.beam");
     if !global_beam.is_file() {
         eprintln!(
-            "SKIP: OTP 29.0.1 kernel ebin not found at {}",
+            "SKIP: OTP 29.0.5 kernel ebin not found at {}",
             global_beam.display()
         );
         return;
@@ -291,7 +291,7 @@ fn global_start_link_single_node() {
     let erlc = match erlc_path() {
         Some(e) => e,
         None => {
-            eprintln!("SKIP: erlc not found at OTP 29.0.1 path");
+            eprintln!("SKIP: erlc not found at OTP 29.0.5 path");
             return;
         }
     };
@@ -345,7 +345,7 @@ fn global_register_and_whereis_single_node() {
     let erlc = match erlc_path() {
         Some(e) => e,
         None => {
-            eprintln!("SKIP: erlc not found at OTP 29.0.1 path");
+            eprintln!("SKIP: erlc not found at OTP 29.0.5 path");
             return;
         }
     };

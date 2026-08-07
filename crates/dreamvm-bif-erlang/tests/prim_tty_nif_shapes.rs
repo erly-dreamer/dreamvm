@@ -16,7 +16,7 @@
 //! | `tigetstr_nif/1`        | `tigetstr_nif([Char, 0])`           | `{ok, Binary} \| false` (atom)          |
 //! | `wcwidth/1`             | `wcwidth(Codepoint)`                | bare `int` or `{error, not_printable}`  |
 //!
-//! ## OTP 29.0.1 live probes
+//! ## OTP 29.0.5 live probes
 //!
 //! ```text
 //! prim_tty:tigetnum("co")          -> 80      (bare int; tgetnum("co\0"))
@@ -97,7 +97,7 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
 //   - present cap: the numeric value (e.g. 80 for "co" on a standard terminal)
 //   - absent cap:  -1 (tgetnum's "not present" sentinel)
 //
-// OTP 29.0.1 probe: prim_tty:tigetnum("co") -> 80 (bare int)
+// OTP 29.0.5 probe: prim_tty:tigetnum("co") -> 80 (bare int)
 //                   prim_tty:tigetnum("nonexistent") -> -1
 // ---------------------------------------------------------------------------
 
@@ -107,7 +107,7 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
 /// The C NIF uses `enif_inspect_iolist_as_binary` to flatten it and calls
 /// `tgetnum(name)`. The return is a BARE integer -- not `{ok, N}`.
 ///
-/// OTP 29.0.1: `prim_tty:tigetnum("co")` returns `80` (bare integer on a
+/// OTP 29.0.5: `prim_tty:tigetnum("co")` returns `80` (bare integer on a
 /// standard 80-column terminal), not `{ok, 80}`.
 #[test]
 fn tigetnum_nif_returns_bare_integer_on_known_cap() {
@@ -146,7 +146,7 @@ fn tigetnum_nif_returns_bare_integer_on_known_cap() {
 /// OTP C NIF: `tgetnum` returns -1 for an unknown/absent capability name.
 /// DREAM must return bare `-1`, not `{error, undefined}` or similar.
 ///
-/// OTP 29.0.1: `prim_tty:tigetnum("xyz_no_such_cap")` returns `-1`.
+/// OTP 29.0.5: `prim_tty:tigetnum("xyz_no_such_cap")` returns `-1`.
 #[test]
 fn tigetnum_nif_returns_minus_one_for_absent_cap() {
     let t = BifTable::new();
@@ -180,7 +180,7 @@ fn tigetnum_nif_returns_minus_one_for_absent_cap() {
 // Return shape: `true` or `false` atom. Already correct in DREAM.
 // Pinning here to guard against regression.
 //
-// OTP 29.0.1 probe: prim_tty:tigetflag("xn") -> true
+// OTP 29.0.5 probe: prim_tty:tigetflag("xn") -> true
 //                   prim_tty:tigetflag("nonexistent") -> false
 // ---------------------------------------------------------------------------
 
@@ -240,7 +240,7 @@ fn tigetflag_nif_absent_flag_returns_false_with_wrapper_shape() {
 // Return shape: `{ok, Binary} | false`. Already correct in DREAM.
 // Pinning here to guard against regression.
 //
-// OTP 29.0.1 probe: prim_tty:tigetstr("sgr0") -> {ok, <<...>>} (reset string)
+// OTP 29.0.5 probe: prim_tty:tigetstr("sgr0") -> {ok, <<...>>} (reset string)
 //                   prim_tty:tigetstr("nonexistent") -> false
 // ---------------------------------------------------------------------------
 
@@ -307,7 +307,7 @@ fn tigetstr_nif_result_shape_is_ok_binary_or_false() {
 // The C NIF takes an int codepoint: `enif_get_int(env, argv[0], &i)`.
 // DREAM takes an `Repr::Int`. Already correct (fixed in the prim_tty arc).
 //
-// OTP 29.0.1 probe: prim_tty:wcwidth($A) -> 1 (bare int, not {ok,1})
+// OTP 29.0.5 probe: prim_tty:wcwidth($A) -> 1 (bare int, not {ok,1})
 // ---------------------------------------------------------------------------
 
 /// `wcwidth($A)` returns bare integer `1`.

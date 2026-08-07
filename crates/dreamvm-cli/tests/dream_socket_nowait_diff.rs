@@ -1,5 +1,5 @@
 //! Differential probe for the modern `socket` module's asynchronous
-//! (`nowait` / `select`) mode against OTP 29.0.1.
+//! (`nowait` / `select`) mode against OTP 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -22,7 +22,7 @@
 //! `recv(A, 0, nowait)`, each asserting the `{select, {select_info, Tag,
 //! Handle}}` shape and then waiting for the matching `{'$socket', Socket,
 //! select, Handle}` message before retrying -- and byte-compares the delivered
-//! payload against OTP 29.0.1. Any shape divergence makes the in-script pattern
+//! payload against OTP 29.0.5. Any shape divergence makes the in-script pattern
 //! matches fail, producing a `{caught, ...}` line that differs from OTP's
 //! `<<"nowait-hi">>`.
 
@@ -35,7 +35,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -171,11 +171,11 @@ fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
 
 /// The native `socket:*` `nowait`/`select` handshake (accept + connect + recv)
 /// must produce the OTP-shaped select messages and deliver the sent bytes
-/// identically on DREAM and OTP 29.0.1.
+/// identically on DREAM and OTP 29.0.5.
 #[test]
 fn dream_socket_nowait_select_roundtrip_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+        eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe("dream-socket-nowait", NOWAIT_PROBE);
@@ -185,22 +185,22 @@ fn dream_socket_nowait_select_roundtrip_matches_otp() {
     assert_eq!(
         otp.as_deref(),
         Some("nowait_roundtrip=<<\"nowait-hi\">>"),
-        "sanity: OTP 29.0.1 socket:* nowait/select handshake baseline changed"
+        "sanity: OTP 29.0.5 socket:* nowait/select handshake baseline changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:* nowait/select handshake diverged from OTP 29.0.1:\n  \
+        "DREAM socket:* nowait/select handshake diverged from OTP 29.0.5:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
 
 /// The `recvmmsg` nowait/select handshake must arm on an empty datagram socket,
 /// deliver the readiness message, and drain both queued datagrams on retry,
-/// byte-identical on DREAM and OTP 29.0.1.
+/// byte-identical on DREAM and OTP 29.0.5.
 #[test]
 fn dream_socket_recvmmsg_nowait_select_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+        eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
     let script = write_probe("dream-socket-recvmmsg-nowait", RECVMMSG_NOWAIT_PROBE);
@@ -210,11 +210,11 @@ fn dream_socket_recvmmsg_nowait_select_matches_otp() {
     assert_eq!(
         otp.as_deref(),
         Some("recvmmsg_nowait=[<<\"aa\">>,<<\"bb\">>]"),
-        "sanity: OTP 29.0.1 recvmmsg nowait/select handshake baseline changed"
+        "sanity: OTP 29.0.5 recvmmsg nowait/select handshake baseline changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM recvmmsg nowait/select handshake diverged from OTP 29.0.1:\n  \
+        "DREAM recvmmsg nowait/select handshake diverged from OTP 29.0.5:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

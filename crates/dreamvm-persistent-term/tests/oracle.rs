@@ -237,7 +237,7 @@ fn persistent_term_oracle_passes() {
     let toml_text = std::fs::read_to_string(oracle_path).unwrap_or_else(|e| panic!("{e}"));
     let oracle: PersistentTermOracleFile =
         toml::from_str(&toml_text).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
 
     let table = Arc::new(PersistentTermTable::new());
     let mut dispatched = 0usize;
@@ -290,7 +290,7 @@ fn persistent_term_oracle_file_loads_cleanly() {
     );
     let oracle = load_oracle(oracle_path).unwrap_or_else(|e| panic!("{e}"));
     assert!(!oracle.entries.is_empty());
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
 }
 
 // --- Unit tests ---
@@ -593,7 +593,7 @@ fn no_ctx_put_new_2_returns_badarg() {
 // nested structures).  The new implementation walks each stored term and sums
 // per-variant word counts, proportional to real content.
 //
-// OTP probe (OTP 29.0.1, `mise exec -- erl -noshell`):
+// OTP probe (OTP 29.0.5, `mise exec -- erl -noshell`):
 //   persistent_term:put(k, {a, <<1,2,3,4,5>>, [1,2,3]})
 //   persistent_term:info()  =>  #{count => N, memory => Bytes}
 //   (map shape confirmed: exactly the keys `count` and `memory`)
@@ -669,7 +669,7 @@ fn info0_memory_is_content_proportional_not_flat() {
 
 #[test]
 fn info0_map_shape_is_count_and_memory() {
-    // OTP probe (OTP 29.0.1):
+    // OTP probe (OTP 29.0.5):
     //   persistent_term:info() => #{count => N, memory => Bytes}
     // Both keys must be present; no other keys.
     let t = Arc::new(PersistentTermTable::new());

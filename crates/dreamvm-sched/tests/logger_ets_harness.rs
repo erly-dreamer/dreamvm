@@ -225,7 +225,7 @@ fn proc_lib_crash_report_surfaces_real_reason() {
     let erlc = match erlc_path() {
         Some(e) => e,
         None => {
-            eprintln!("SKIP: erlc not found at OTP 29.0.1 path");
+            eprintln!("SKIP: erlc not found at OTP 29.0.5 path");
             return;
         }
     };
@@ -355,11 +355,10 @@ fn proc_lib_crash_report_surfaces_real_reason() {
 fn is_badarg_from_logger_ets(err: &dreamvm_interp::InterpError) -> bool {
     use dreamvm_interp::InterpError;
     match err {
-        InterpError::Exception(exc)
-            if exc.class == dreamvm_error::Class::Error => {
-                let reason_str = format!("{:?}", exc.value);
-                reason_str.contains("badarg") && !reason_str.contains("test_init_crash_reason")
-            }
+        InterpError::Exception(exc) if exc.class == dreamvm_error::Class::Error => {
+            let reason_str = format!("{:?}", exc.value);
+            reason_str.contains("badarg") && !reason_str.contains("test_init_crash_reason")
+        }
         _ => false,
     }
 }

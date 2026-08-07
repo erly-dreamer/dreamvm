@@ -659,13 +659,13 @@ impl YieldingBifContinuation for Crc32Continuation {
 /// All three arguments go through `term_to_Uint` plus a
 /// `((u >> 16) >> 16) != 0` rejection, so each must fit in 32 unsigned bits;
 /// `erlang:crc32_combine(100, 200, 4294967296)` is `badarg` on the pinned OTP
-/// 29.0.1.
+/// 29.0.5.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c` `crc32_combine_3` calls
 /// zlib's `crc32_combine`. DREAM transcribes that zlib GF(2) algorithm in
 /// [`crc32_combine`] (below) rather than using `crc32fast::Hasher::combine`,
 /// whose zero-length semantics diverge from zlib (it returns CRC1 unchanged
-/// where zlib returns `CRC1 ^ CRC2`; OTP 29.0.1 gives `172` for
+/// where zlib returns `CRC1 ^ CRC2`; OTP 29.0.5 gives `172` for
 /// `crc32_combine(100, 200, 0)`, which is `100 bxor 200`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
 pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
@@ -811,7 +811,7 @@ pub fn bif_adler32_2(prev_adler: Term, data: Term) -> Result<Term, Exception> {
 /// ```
 ///
 /// Without it `erlang:adler32_combine(100, 200, 0)` is 299 rather than 100 --
-/// a silently wrong checksum, not an error. Probed on the pinned OTP 29.0.1:
+/// a silently wrong checksum, not an error. Probed on the pinned OTP 29.0.5:
 /// `adler32_combine(100, 200, 0)` is `100`,
 /// `adler32_combine(100, 200, 4294967295)` is `1453326635`, and
 /// `adler32_combine(100, 200, 4294967296)` is `badarg`.
@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn crc32_combine_zero_len_is_xor() {
-        // OTP (29.0.1): crc32_combine(crc1, crc2, 0) == crc1 ^ crc2.
+        // OTP (29.0.5): crc32_combine(crc1, crc2, 0) == crc1 ^ crc2.
         // crc32("hello")=907060870, crc32("world")=980881731, combine(_,_,0)=208123845.
         let c1 = 907060870u32;
         let c2 = 980881731u32;

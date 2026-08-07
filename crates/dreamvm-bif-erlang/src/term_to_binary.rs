@@ -372,7 +372,7 @@ pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, En
 /// for tiny terms.
 ///
 /// Note: `term_to_binary/1,2` is deliberately NOT charged proportionally.
-/// Measured against OTP 29.0.1, `term_to_binary` charges a FLAT ~1 reduction
+/// Measured against OTP 29.0.5, `term_to_binary` charges a FLAT ~1 reduction
 /// even for a 1,000,000-node term (deep or flat) -- its trapping size/encode
 /// passes only decrement the reduction budget when a magic-bin trap context is
 /// in play, which the common in-one-pass path does not create. Charging it
@@ -641,7 +641,7 @@ pub fn bif_binary_to_term_1(
 ///   A DREAM extension, and therefore gated behind the `dream_extensions`
 ///   capability (ADR 0037): OTP's option list is exactly `safe | used`, and
 ///   `erlang:binary_to_term(B, [{max_term_depth, 10}])` is `error:badarg` on
-///   the pinned OTP 29.0.1. On a default VM DREAM rejects it the same way, so
+///   the pinned OTP 29.0.5. On a default VM DREAM rejects it the same way, so
 ///   code written against DREAM cannot silently "work" here and crash on
 ///   production OTP.
 ///
@@ -1825,7 +1825,7 @@ mod tests {
     }
 
     /// `term_to_binary/2` with `[deterministic]` must emit canonical term-sorted
-    /// map keys, byte-identical to OTP 29.0.1's `[deterministic]` output -- and,
+    /// map keys, byte-identical to OTP 29.0.5's `[deterministic]` output -- and,
     /// because DREAM's default map encoding is *already* canonical (the
     /// `dreamvm-term` sorted-map invariant), identical to the no-option form too.
     ///
@@ -1835,7 +1835,7 @@ mod tests {
     /// restarts), so the only order a caller can rely on across a DREAM/OTP
     /// boundary is `[deterministic]`. DREAM matches it exactly.
     ///
-    /// OTP 29.0.1: `term_to_binary(#{a=>1,b=>2,c=>3}, [deterministic])`
+    /// OTP 29.0.5: `term_to_binary(#{a=>1,b=>2,c=>3}, [deterministic])`
     ///   => [131,116,0,0,0,3, 119,1,97,97,1, 119,1,98,97,2, 119,1,99,97,3]
     #[test]
     fn t2b_2_deterministic_matches_otp_canonical_map_order() {
@@ -1875,7 +1875,7 @@ mod tests {
 
     /// The Rust-callable [`term_to_external`] with `deterministic` must produce
     /// the SAME bytes as the `term_to_binary/2 [deterministic]` BIF -- it shares
-    /// the encoder -- so it byte-matches OTP 29.0.1's canonical map order (the
+    /// the encoder -- so it byte-matches OTP 29.0.5's canonical map order (the
     /// golden pinned in `t2b_2_deterministic_matches_otp_canonical_map_order`).
     #[test]
     fn term_to_external_deterministic_matches_the_bif_and_otp() {
@@ -2016,7 +2016,7 @@ mod tests {
     /// reports that the zstd *library* is linked into the emulator; it is not a
     /// term_to_binary format.
     ///
-    /// Live oracle (OTP 29.0.1): `term_to_binary(lists:seq(1,1000),
+    /// Live oracle (OTP 29.0.5): `term_to_binary(lists:seq(1,1000),
     /// [{compressed,zstd}])` => `error:badarg` (also `zstd`, `{zstd,3}`,
     /// `{compressed,{zstd,3}}` -- all badarg). DREAM must reject it too, and
     /// must NOT invent a non-portable zstd wire framing that no other BEAM node
@@ -2142,7 +2142,7 @@ mod tests {
     }
 
     /// `[used]` returns `{Term, BytesUsed}`. For `term_to_binary({hello, 1})`
-    /// OTP 29.0.1 reports 12 bytes used; trailing padding does not inflate the
+    /// OTP 29.0.5 reports 12 bytes used; trailing padding does not inflate the
     /// count.
     ///
     /// OTP probe: `binary_to_term(<<(term_to_binary({hello,1}))/binary,0,0,0>>,
@@ -2155,7 +2155,7 @@ mod tests {
             panic!("term_to_binary must return a binary");
         };
         let plain_len = plain.len() as i64;
-        assert_eq!(plain_len, 12, "OTP 29.0.1 golden: {{hello,1}} is 12 bytes");
+        assert_eq!(plain_len, 12, "OTP 29.0.5 golden: {{hello,1}} is 12 bytes");
 
         // Append trailing padding; `used` must report only the term's bytes.
         let mut padded = plain.to_vec();
@@ -2314,7 +2314,7 @@ mod tests {
     //   `lists:reverse/1`     -- a loaded export.        `[safe]` -> decodes.
     //   `lists:module_info/3` -- atoms exist, absent from DREAM's registry.
 
-    /// EXPORT_EXT for `fun lists:reverse/1` -- a loaded export. OTP 29.0.1:
+    /// EXPORT_EXT for `fun lists:reverse/1` -- a loaded export. OTP 29.0.5:
     /// `term_to_binary(fun lists:reverse/1)`.
     const EXPORT_EXT_LISTS_REVERSE_1: &[u8] = &[
         131, 113, 119, 5, 108, 105, 115, 116, 115, 119, 7, 114, 101, 118, 101, 114, 115, 101, 97, 1,
@@ -2789,7 +2789,7 @@ mod tests {
     /// A default VM is OTP-faithful: OTP's `binary_to_term/2` option list is
     /// exactly `safe | used`, and anything else is `badarg` (`external.c`
     /// `binary_to_term_2`, whose loop ends `else { goto error; }`). Probed on
-    /// the pinned OTP 29.0.1:
+    /// the pinned OTP 29.0.5:
     /// `erlang:binary_to_term(term_to_binary(hello), [{max_term_depth, 10}])`
     /// is `error:badarg`.
     #[test]
@@ -2919,7 +2919,7 @@ mod tests {
 
     /// A Port (e.g. from `open_port/2`) must survive the BIF round-trip.
     /// OTP: `V4_PORT_EXT` tag (120) in erl_ext_dist -- node atom + u64 id +
-    /// u32 creation. Golden bytes are the OTP-29.0.1 differential for a port
+    /// u32 creation. Golden bytes are the OTP-29.0.5 differential for a port
     /// `#Port<0.7>` on `nonode@nohost` (id=7, creation=0), probed via
     /// `term_to_binary(Port)` against the pinned OTP.
     #[test]
@@ -2929,7 +2929,7 @@ mod tests {
         let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
-        // OTP-29.0.1 golden for #Port<0.7> on nonode@nohost (creation 0).
+        // OTP-29.0.5 golden for #Port<0.7> on nonode@nohost (creation 0).
         // Layout: VERSION_MAGIC(131) | V4_PORT_EXT(120) | node atom
         // (SMALL_ATOM_UTF8_EXT 119, len 13, "nonode@nohost") | u64-BE id |
         // u32-BE creation.
@@ -3059,7 +3059,7 @@ mod tests {
     /// `term_to_binary/2` with `deterministic` is valid (OTP 26+; the `beam_asm`
     /// literal-table pass uses `term_to_binary(Lit, [{minor_version,2},
     /// deterministic])`, so rejecting it broke `dreamvm erlc` end-to-end compiles).
-    /// Verified against OTP 29.0.1: `term_to_binary(T,[{minor_version,2},
+    /// Verified against OTP 29.0.5: `term_to_binary(T,[{minor_version,2},
     /// deterministic])` returns a binary; the flag does not change DREAM's
     /// already-deterministic output. OTP source: `external.c::parse_t2b_opts`.
     #[test]
@@ -3110,7 +3110,7 @@ mod tests {
 
     /// `term_to_binary/2` with both `deterministic` and `local` is `badarg`
     /// (OTP's post-parse mutual-exclusion: `if (deterministic && local) return
-    /// 0;`). Verified against OTP 29.0.1.
+    /// 0;`). Verified against OTP 29.0.5.
     #[test]
     fn term_to_binary_2_deterministic_and_local_is_badarg() {
         let r = bif_term_to_binary_2_inner(

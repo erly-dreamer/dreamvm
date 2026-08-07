@@ -1,7 +1,7 @@
 //! Differential oracle test for `dreamvm-bif-zstd`.
 //!
 //! Replays `tests/oracles/zstd_oracle.toml` -- authored by
-//! `cargo xtask gen-zstd-oracle` driving the pinned OTP 29.0.1's own `zstd`
+//! `cargo xtask gen-zstd-oracle` driving the pinned OTP 29.0.5's own `zstd`
 //! module -- through the registered `zstd:*` NIF surface.
 //!
 //! Every call here goes through [`BIF_REGISTRY`], resolved by the same
@@ -372,7 +372,7 @@ fn check_dict(e: &Entry) {
 fn every_oracle_entry_matches_otp() {
     let oracle = load_oracle();
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "the oracle was authored against a different OTP than this test expects"
     );
     assert!(!oracle.entries.is_empty(), "the oracle has no entries");

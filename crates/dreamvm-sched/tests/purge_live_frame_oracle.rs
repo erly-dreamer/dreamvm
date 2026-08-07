@@ -6,7 +6,7 @@
 //! After a hot reload demotes a module's current generation to `old`, a process
 //! still parked WITH a live frame in the OLD instance must keep
 //! `code:soft_purge/1` from succeeding. OTP's contract (verified against the
-//! `mise.toml`-pinned OTP 29.0.1, and against `beam_bif_load.c::check_process_code`)
+//! `mise.toml`-pinned OTP 29.0.5, and against `beam_bif_load.c::check_process_code`)
 //! is:
 //!
 //! ```text
@@ -369,7 +369,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
         atom_str(&verdict_refuse).as_deref(),
         Some("false"),
         "soft_purge MUST return false while a parked process holds a live old \
-         frame (OTP 29.0.1 contract; the Phoenix-rolling-reload correctness fix)"
+         frame (OTP 29.0.5 contract; the Phoenix-rolling-reload correctness fix)"
     );
     // The old generation must be RETAINED on a refused soft_purge.
     assert!(
@@ -428,7 +428,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
 /// pre-flight surface). Returning `false` unconditionally would silently
 /// diverge from BEAM behavior.
 ///
-/// OTP 29.0.1 contract (`beam_bif_load.c::erts_check_process_code`):
+/// OTP 29.0.5 contract (`beam_bif_load.c::erts_check_process_code`):
 /// - a process WITH a live old-instance frame -> `true`
 /// - once it returns out of the old frames and exits -> `false`
 /// - the calling process itself (no old frame) -> `false`
@@ -449,7 +449,7 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
         atom_str(&verdict_old).as_deref(),
         Some("true"),
         "check_process_code MUST return true while the target holds a live frame \
-         in the OLD instance (OTP 29.0.1; the relup pre-flight contract)"
+         in the OLD instance (OTP 29.0.5; the relup pre-flight contract)"
     );
     let after_scan = sched
         .process_table()
@@ -479,7 +479,7 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
 /// `code:purge(Module)` must kill processes still running old code and
 /// drop the old generation, returning `true` iff a process was killed.
 ///
-/// OTP 29.0.1 contract (`code.erl::purge/1`): "Returns true if successful and
+/// OTP 29.0.5 contract (`code.erl::purge/1`): "Returns true if successful and
 /// any process is needed to be killed, otherwise false." The brutal purge is
 /// the relup `remove` / `purge` instruction's teeth -- distinct from
 /// `soft_purge`, which refuses rather than kills.

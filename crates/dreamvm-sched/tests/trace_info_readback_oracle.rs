@@ -4,13 +4,13 @@
 //!
 //! The `trace_info_readback.beam` fixture (compiled from
 //! `crates/dreamvm-test-fixtures/sources/trace_info_readback.erl` against the
-//! `mise.toml`-pinned OTP 29.0.1) plays the role a profiler / `:dbg` front end
+//! `mise.toml`-pinned OTP 29.0.5) plays the role a profiler / `:dbg` front end
 //! plays: it calls `erlang:trace/3` with malformed flag lists (expecting
 //! `badarg`), installs `global` / `local` / match-spec patterns on its own
 //! `target/1`, reads the patterns back with `erlang:trace_info/2`, and returns
 //! a structured result. This oracle runs the SAME fixture through DREAM's real
 //! interpreter + BIF dispatch and asserts the result canonicalises to the
-//! IDENTICAL form OTP 29.0.1 produces.
+//! IDENTICAL form OTP 29.0.5 produces.
 //!
 //! ## Why this is a real-`.beam` oracle, not a mock
 //!
@@ -19,7 +19,7 @@
 //! poked `trace_info_body` directly would be asserting on the function, not on
 //! the VM as a BEAM-compatible whole. This drives the public surface.
 //!
-//! ## OTP 29.0.1 ground truth (captured verbatim by escript on the fixture)
+//! ## OTP 29.0.5 ground truth (captured verbatim by escript on the fixture)
 //!
 //! ```text
 //! {[caught_badarg,caught_badarg,caught_badarg,caught_badarg,caught_badarg,
@@ -142,7 +142,7 @@ fn list_elems(t: &Term) -> Vec<Term> {
     out
 }
 
-/// The whole `run/0` result canonicalises to OTP 29.0.1's exact output.
+/// The whole `run/0` result canonicalises to OTP 29.0.5's exact output.
 #[test]
 fn trace_info_readback_matches_otp_29() {
     // The OTP capture above, rendered in the same spaceless canonical form.
@@ -167,6 +167,6 @@ fn trace_info_readback_matches_otp_29() {
     let got = render(&run_fixture());
     assert_eq!(
         got, OTP,
-        "DREAM's trace/3 validation + trace_info/2 read-back diverges from OTP 29.0.1"
+        "DREAM's trace/3 validation + trace_info/2 read-back diverges from OTP 29.0.5"
     );
 }

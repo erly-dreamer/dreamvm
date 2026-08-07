@@ -15,7 +15,7 @@
 //! spawned `PgHostHandle` the `host_bif_dispatch` integration tests use -- no
 //! mocking of the host) and asserts the outcome. The `otp_verification` snippet
 //! in each TOML entry is the exact `erl` expression the expected value was read
-//! from against the mise-pinned OTP 29.0.1.
+//! from against the mise-pinned OTP 29.0.5.
 //!
 //! # Two dispatch surfaces
 //!
@@ -420,7 +420,7 @@ fn load() -> PgOracleFile {
 fn pg_oracle_passes() {
     let oracle = load();
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "oracle provenance otp_version mismatch"
     );
     assert!(!oracle.entries.is_empty(), "oracle must have entries");
@@ -471,6 +471,6 @@ fn pg_oracle_passes() {
 fn pg_oracle_file_loads_cleanly() {
     let oracle = load();
     assert!(!oracle.entries.is_empty());
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
     assert_eq!(oracle.provenance.xtask_command, "cargo xtask gen-pg-oracle");
 }

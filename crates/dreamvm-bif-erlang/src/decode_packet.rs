@@ -76,7 +76,7 @@ pub fn bif_decode_packet_3(
     // `Bin` must be a whole-byte binary. OTP guards `is_bitstring(BIF_ARG_2)`
     // and then requires byte alignment to extract the bytes, so `[]` -- which
     // is not a bitstring -- and a partial-byte bitstring are both `badarg`.
-    // Probed on the pinned OTP 29.0.1: `erlang:decode_packet(raw, [], [])` and
+    // Probed on the pinned OTP 29.0.5: `erlang:decode_packet(raw, [], [])` and
     // `erlang:decode_packet(raw, <<1:4>>, [])` are both `error:badarg`.
     // Accepting `[]` as an empty buffer meant a caller who reached for the
     // charlist form got `{ok, <<>>, <<>>}` on DREAM and a crash on OTP.

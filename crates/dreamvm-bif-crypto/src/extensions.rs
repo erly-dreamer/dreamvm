@@ -1,7 +1,7 @@
 //! The `dream_extensions` capability read path for crypto.
 //!
 //! Some BEAM-visible crypto surface exceeds the pinned OTP, the generic
-//! `aes_ofb` cipher alias, which OTP 29.0.1 has no provider for. Such surface is
+//! `aes_ofb` cipher alias, which OTP 29.0.5 has no provider for. Such surface is
 //! a DREAM extension: off by default so a default VM is OTP-faithful, on only
 //! when the VM was constructed with the `dream_extensions` capability.
 //!

@@ -1,5 +1,5 @@
 //! Differential sweep of auto-generated exceptions, their reason terms, and
-//! the TOP stacktrace frame vs OTP 29.0.1.
+//! the TOP stacktrace frame vs OTP 29.0.5.
 //!
 //! Each `c_*/0` function in the `exc_sweep` fixture triggers exactly one
 //! auto-generated exception, catches it with `C:R:Stk`, and returns
@@ -9,7 +9,7 @@
 //! term, and top-frame M:F:A against the values OTP produces -- a wrong reason
 //! atom or a mis-shaped top frame breaks error reporting and supervisor logs.
 //!
-//! ## OTP 29.0.1 oracle (captured live; `mise exec erlang -- escript`)
+//! ## OTP 29.0.5 oracle (captured live; `mise exec erlang -- escript`)
 //!
 //! ```text
 //! c_badarg_abs            => {error,badarg,{erlang,abs,[x]}}
@@ -87,7 +87,7 @@ fn assert_triple(function: &str, expected: Term) {
     let got = run(function);
     assert_eq!(
         got, expected,
-        "{function}: DREAM exception triple diverges from OTP 29.0.1"
+        "{function}: DREAM exception triple diverges from OTP 29.0.5"
     );
 }
 

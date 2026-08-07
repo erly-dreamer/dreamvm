@@ -526,7 +526,7 @@ mod tests {
 
     // MS-1: statistics(run_queues) -- MISSING key; OTP returns a tuple.
     //
-    // OTP 29.0.1 probe: erlang:statistics(run_queues) ->
+    // OTP 29.0.5 probe: erlang:statistics(run_queues) ->
     //   {1,0,0,...} -- a tuple with one element per run queue.
     // OTP source: statistics_1:4301 (ERTS_IS_ATOM_STR "run_queues").
     // DISTINCT from run_queue (scalar integer) and run_queue_lengths (list).

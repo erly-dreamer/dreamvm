@@ -615,7 +615,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // DER test vectors
     //
-    // All decode/roundtrip vectors are verified against OTP 29.0.1
+    // All decode/roundtrip vectors are verified against OTP 29.0.5
     // `asn1rt_nif:decode_ber_tlv/1` and `asn1rt_nif:encode_ber_tlv/1` and
     // committed to the oracle TOML. See `tests/oracles/asn1_ber_oracle.toml`.
     // -----------------------------------------------------------------------
@@ -942,7 +942,7 @@ mod tests {
     /// Recursion-bound nesting maps to OTP's `unknown` reason atom.
     ///
     /// OTP's stack-depth guard returns a bare `ASN1_ERROR` (-1), which
-    /// `make_ber_error_term` maps to `unknown`. Observed against OTP 29.0.1:
+    /// `make_ber_error_term` maps to `unknown`. Observed against OTP 29.0.5:
     /// 2048 nested `<<16#A0,16#80,...>>` indefinite wrappers yield
     /// `exit({error,{asn1,{unknown,_Pos}}})`. The byte position is
     /// implementation-defined (OTP's stack layout), so this only pins the
@@ -982,7 +982,7 @@ mod tests {
     /// A tag integer above `u32::MAX` is rejected with `{error, -1}`, matching
     /// OTP's `enif_get_uint` in `ber_encode_tag`.
     ///
-    /// OTP 29.0.1: `encode_ber_tlv({4294967296, <<>>})` -> `{error,-1}`;
+    /// OTP 29.0.5: `encode_ber_tlv({4294967296, <<>>})` -> `{error,-1}`;
     /// `encode_ber_tlv({4294967295, <<>>})` -> `<<223,131,255,127,0>>`.
     #[test]
     fn encode_oversized_tag_returns_error_tuple() {
@@ -999,7 +999,7 @@ mod tests {
     }
 
     /// The maximum `u32` tag (`4294967295`) still encodes; the boundary is
-    /// exact. OTP 29.0.1: `encode_ber_tlv({4294967295, <<>>})` ->
+    /// exact. OTP 29.0.5: `encode_ber_tlv({4294967295, <<>>})` ->
     /// `<<223,131,255,127,0>>`.
     #[test]
     fn encode_max_u32_tag_succeeds() {

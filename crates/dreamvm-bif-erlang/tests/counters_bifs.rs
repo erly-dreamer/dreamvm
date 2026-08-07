@@ -5,7 +5,7 @@
 //! passed back into `get`/`add`/`sub`/`put`/`info`. No mocking -- the resource
 //! is a real `Repr::Resource` backed by `Vec<AtomicI64>`.
 //!
-//! The expected values are pinned against OTP 29.0.1 (captured live):
+//! The expected values are pinned against OTP 29.0.5 (captured live):
 //!   1> R = counters:new(3,[atomics]),
 //!      counters:add(R,1,10), counters:add(R,1,5), counters:get(R,1).  -> 15
 //!   2> counters:sub(R,2,7), counters:get(R,2).                        -> -7
@@ -150,7 +150,7 @@ fn new_rejects_bad_options() {
 }
 
 // ---------------------------------------------------------------------------
-// add / get / sub / put -- value semantics pinned to OTP 29.0.1
+// add / get / sub / put -- value semantics pinned to OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -370,7 +370,7 @@ fn all_counters_bifs_registered_with_cost_one() {
 //
 // OTP `get_incr` accepts the full `term_to_Sint64 || term_to_Uint64` range
 // (`-2^63 .. 2^64-1`); `put` is signed-only (`term_to_Sint64`,
-// `-2^63 .. 2^63-1`). Pinned against OTP 29.0.1:
+// `-2^63 .. 2^63-1`). Pinned against OTP 29.0.5:
 //   C=counters:new(1,[]), counters:put(C,1,10),
 //   counters:add(C,1,16#FFFFFFFFFFFFFFFF), counters:get(C,1)  -> 9
 //   counters:add(C,1,16#10000000000000000)                   -> badarg

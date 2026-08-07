@@ -9,7 +9,7 @@
 //!      decode of each cert (shape pinned by `pki.rs` unit tests), and
 //!   2. `crypto:verify/{5,6}` -- the per-link signature check.
 //!
-//! Tracing OTP 29.0.1 (`public_key:pkix_path_validation/3` ->
+//! Tracing OTP 29.0.5 (`public_key:pkix_path_validation/3` ->
 //! `pubkey_cert:validate_signature/6` -> `verify_signature/4` ->
 //! `pubkey_cert:verify_data/1` -> `crypto:verify/6`) the per-certificate
 //! signature check OTP runs is exactly:
@@ -77,13 +77,13 @@
 //! ```
 //!
 //! `openssl verify -CAfile root.pem -untrusted int.pem leaf.pem` => `leaf.pem: OK`,
-//! and OTP 29.0.1 `public_key:pkix_path_validation(RootDer, [IntDer, LeafDer], [])`
+//! and OTP 29.0.5 `public_key:pkix_path_validation(RootDer, [IntDer, LeafDer], [])`
 //! => `{ok, {...}}`.
 //!
 //! ## Per-link oracle provenance
 //!
 //! The `(TBS, Signature, IssuerPoint)` triples below are captured from OTP
-//! 29.0.1 by replicating `pubkey_cert:verify_data/1` over each cert and pulling
+//! 29.0.5 by replicating `pubkey_cert:verify_data/1` over each cert and pulling
 //! the issuer's `#'ECPoint'{}` from `pkix_decode_cert(_, otp)`. Each triple was
 //! confirmed against OTP `crypto:verify/5` on the producing node before capture:
 //! `leaf_vs_int=true`, `int_vs_root=true`, `root_self=true`, `leaf_vs_root=false`,

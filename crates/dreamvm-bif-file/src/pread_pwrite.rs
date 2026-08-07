@@ -59,7 +59,7 @@ pub(crate) fn pread3(
     // A malformed Offset/Size is the VALUE {error, badarg}, not a raise -- OTP's
     // prim_file:pread/3 catches badarg (see badarg_value). A *negative* integer
     // offset is NOT badarg: it casts to a large u64 and the pread(2) syscall
-    // returns EINVAL -> {error, einval}, matching position/2 (probed OTP 29.0.1:
+    // returns EINVAL -> {error, einval}, matching position/2 (probed OTP 29.0.5:
     // prim_file:pread(Fd, -1, 2) -> {error, einval}).
     let Some(offset) = crate::signed_offset_arg(offset_term) else {
         return Ok(NativeOutcome::Return(badarg_value()));
@@ -252,7 +252,7 @@ pub(crate) fn pwrite3(
     // A malformed Offset/Data is the VALUE {error, badarg}, not a raise -- OTP's
     // prim_file:pwrite/3 catches badarg (see badarg_value). A *negative* integer
     // offset is NOT badarg: it casts to a large u64 and the pwrite(2) syscall
-    // returns EINVAL -> {error, einval} (probed OTP 29.0.1:
+    // returns EINVAL -> {error, einval} (probed OTP 29.0.5:
     // prim_file:pwrite(Fd, -1, <<"x">>) -> {error, einval}).
     let Some(offset) = crate::signed_offset_arg(offset_term) else {
         return Ok(NativeOutcome::Return(badarg_value()));
@@ -775,7 +775,7 @@ mod tests {
     fn pwrite3_negative_offset_is_einval_value_not_raise() {
         // A negative integer offset is NOT badarg: it casts to a large u64 and
         // the pwrite(2) syscall returns EINVAL -> {error, einval} as a VALUE
-        // (probed OTP 29.0.1: prim_file:pwrite(Fd, -1, <<"x">>) -> {error,
+        // (probed OTP 29.0.5: prim_file:pwrite(Fd, -1, <<"x">>) -> {error,
         // einval}). It must NOT raise -- raising would crash the file_io_server.
         let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();

@@ -1541,7 +1541,7 @@ mod tests {
     /// The 3-bit value `<<5:3>>` stores its significant bits MSB-first in the
     /// single backing byte: bits `101` left-aligned = `0b1010_0000` = 160. The
     /// ETF wire form carries `(bytes=[160], bits_in_last_byte=3)`. OTP probed
-    /// (29.0.1): `term_to_binary(<<5:3>>)` = `<<131,77,0,0,0,1,3,160>>`.
+    /// (29.0.5): `term_to_binary(<<5:3>>)` = `<<131,77,0,0,0,1,3,160>>`.
     ///
     /// OTP source: `erts/emulator/beam/external.c` BIT_BINARY_EXT enc/dec;
     /// `external.h` `BIT_BINARY_EXT` (tag 77).

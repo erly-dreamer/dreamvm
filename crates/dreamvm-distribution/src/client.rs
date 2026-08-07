@@ -4347,7 +4347,7 @@ mod tests {
         let flags = default_dflags(false);
         assert!(
             flags.contains(DFlag::V4Nc),
-            "DFLAG_V4_NC is mandatory in OTP 26+; the pinned OTP 29.0.1 node \
+            "DFLAG_V4_NC is mandatory in OTP 26+; the pinned OTP 29.0.5 node \
              rejects an initiator that omits it"
         );
         assert!(

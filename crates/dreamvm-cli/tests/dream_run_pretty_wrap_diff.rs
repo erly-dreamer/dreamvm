@@ -1,4 +1,4 @@
-//! Differential test for the `dreamvm run` result printer vs OTP 29.0.1.
+//! Differential test for the `dreamvm run` result printer vs OTP 29.0.5.
 //!
 //! ## The gap this locks down
 //!
@@ -20,7 +20,7 @@
 //!
 //! ## Live OTP is the oracle
 //!
-//! The expected output is taken live from OTP 29.0.1; DREAM must match it
+//! The expected output is taken live from OTP 29.0.5; DREAM must match it
 //! byte-for-byte. The fixture is compiled once with the pinned `erlc`. Skips
 //! (does not fail) when the pinned OTP is not installed.
 
@@ -31,7 +31,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -106,7 +106,7 @@ const CASES: &[&str] = &[
 #[test]
 fn dream_run_result_pretty_print_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_run_result_pretty_print_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_run_result_pretty_print_matches_otp requires mise OTP 29.0.5");
         return;
     };
 
@@ -154,7 +154,7 @@ fn dream_run_result_pretty_print_matches_otp() {
 
         assert_eq!(
             dream_out, otp_out,
-            "case {case}: `dreamvm run` result pretty-print diverged from OTP 29.0.1\n\
+            "case {case}: `dreamvm run` result pretty-print diverged from OTP 29.0.5\n\
              DREAM:\n{dream_out}\n--- OTP:\n{otp_out}"
         );
     }

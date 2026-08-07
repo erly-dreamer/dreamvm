@@ -189,7 +189,7 @@ impl VerifyPeerVerifierCache {
 /// does **not** transparently reuse received tickets on a later connect. The
 /// user is meant to capture the ticket out of band (OTP delivers it as
 /// `{ssl, session_ticket, Ticket}`) and opt in to resumption per-connect via
-/// `{use_ticket, [Ticket]}`. Empirically (OTP 29.0.1 loopback): a second
+/// `{use_ticket, [Ticket]}`. Empirically (OTP 29.0.5 loopback): a second
 /// `manual` connect *without* `use_ticket` reports
 /// `{session_resumption, false}` -- i.e. tickets received under `manual` are
 /// never silently offered.
@@ -1572,7 +1572,7 @@ fn load_certified_key(
 
 /// Parsed `ssl:listen/2` peer-verification options for the server side.
 ///
-/// OTP semantics (verified against OTP 29.0.1 `lib/ssl/src/ssl_config.erl`
+/// OTP semantics (verified against OTP 29.0.5 `lib/ssl/src/ssl_config.erl`
 /// `opt_verification/3` and a live `ssl:listen`/`ssl:connect` probe):
 ///
 /// - The server default is `{verify, verify_none}` -- no client cert is
@@ -1608,7 +1608,7 @@ struct ServerVerifyInput {
     /// Note: OTP rejects `fail_if_no_peer_cert=true` for *any* verify_none --
     /// explicit *or* default (the server default verify is verify_none). So the
     /// incompatibility check below keys on `verify_peer == false`, not on
-    /// whether verify_none was passed explicitly. Verified against OTP 29.0.1.
+    /// whether verify_none was passed explicitly. Verified against OTP 29.0.5.
     fail_if_no_peer_cert: Option<bool>,
 }
 
@@ -1740,7 +1740,7 @@ fn extract_der_cert(t: &Term) -> Option<Vec<u8>> {
 /// - `Err(error_term)` -- an OTP option-incompatibility `{error, {options,
 ///   incompatible, [...]}}`.
 ///
-/// Mapping (verified against OTP 29.0.1):
+/// Mapping (verified against OTP 29.0.5):
 /// - `verify_peer` + roots + `fail_if_no_peer_cert != false` ->
 ///   `WebPkiClientVerifier::builder(roots).build()` (mandatory: a client
 ///   that sends no cert is rejected with a TLS alert).
@@ -2655,7 +2655,7 @@ fn finish_listen(config: Result<ServerConfig, ListenConfigError>, resume: Listen
 /// the server certificate and options) is supported: the listener captures `F`
 /// and drives it through a rustls `LazyConfigAcceptor` (pause at the ClientHello,
 /// apply `F` on the VM via the native-callback handle, build a per-SNI
-/// `ServerConfig`, resume). OTP's verified contract (OTP 29.0.1):
+/// `ServerConfig`, resume). OTP's verified contract (OTP 29.0.5):
 /// - `F` has arity 1 and is called with the SNI `ServerName` as a `string()`
 ///   charlist.
 /// - `F(ServerName)` returns `[server_option() | common_option()]` (merged over
@@ -2738,7 +2738,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, E
                 // (`lib/ssl/src/ssl_config.erl:1072` + `option_incompatible/1` at
                 // `ssl_config.erl:1742`) -- a 3-tuple with a two-atom LIST tail,
                 // NOT `{options, {mutually_exclusive, ...}}`. Verified against the
-                // OTP 29.0.1 source.
+                // OTP 29.0.5 source.
                 return Ok(NativeOutcome::Return(options_incompatible(vec![
                     Term::atom(atom_sni_fun()),
                     Term::atom(atom_sni_hosts()),
@@ -4687,7 +4687,7 @@ fn bif_connect_inner(
     // un-encodable fun), fall back to OTP's honest `{error, {options,
     // verify_fun}}`: silently running the DEFAULT WebPki verifier while the
     // caller believes their predicate is in force is a security-relevant
-    // divergence (verified vs OTP 29.0.1: a `{fail,_}` fun ignored -> DREAM
+    // divergence (verified vs OTP 29.0.5: a `{fail,_}` fun ignored -> DREAM
     // connects where OTP rejects; a `{valid,_}` override ignored -> DREAM
     // rejects where OTP accepts). This mirrors the `sni_fun` precedent.
     // OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl` `verify_fun`.
@@ -5025,7 +5025,7 @@ struct TlsConnectOpts {
 /// - `{session_tickets, manual}` (TLS 1.3) installs the shared store wrapped by
 ///   `ManualTicketStore`: received tickets are stored but **never auto-taken**,
 ///   so a later `manual` connect does *not* silently resume (matching OTP --
-///   empirically, OTP 29.0.1 reports `{session_resumption, false}` on a second
+///   empirically, OTP 29.0.5 reports `{session_resumption, false}` on a second
 ///   `manual` connect without `{use_ticket, _}`). The functional
 ///   `{use_ticket, _}` opt-in resume and the `{ssl, session_ticket, _}` receive
 ///   message are scoped out -- see the rustls limitation on `ManualTicketStore`.
@@ -5750,7 +5750,7 @@ fn extract_host_string(host: &Term) -> Result<String, Exception> {
 /// `ssl:connection_information(SslSocket) -> {ok, PropList} | {error, Reason}`
 ///
 /// Return information about the negotiated TLS session.  Items returned by `/1`
-/// (matching OTP 29.0.1's `connection_info/1`, verified against a loopback
+/// (matching OTP 29.0.5's `connection_info/1`, verified against a loopback
 /// probe):
 ///
 /// - `{protocol, Atom}` -- TLS version: `tlsv1.2` or `tlsv1.3`.
@@ -5868,7 +5868,7 @@ fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
     //
     // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`,
     // `connection_info()` type `lib/ssl/src/ssl.erl:2124-2130`.
-    // Default `/1` key set, matching OTP 29.0.1's `connection_info/1` (verified
+    // Default `/1` key set, matching OTP 29.0.5's `connection_info/1` (verified
     // against a loopback probe). `conn_info_item` filters the SNI keys by role:
     // the server side keeps `sni_hostname`, the client side keeps
     // `server_name_indication` (OTP's per-role split).
@@ -5972,7 +5972,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
         // *charlist* (the option's `inet:hostname()` form), not a binary, and
         // the key is role-specific: the server side carries `sni_hostname`, the
         // client side echoes it as `server_name_indication` and omits
-        // `sni_hostname`. Verified against an OTP 29.0.1 loopback probe.
+        // `sni_hostname`. Verified against an OTP 29.0.5 loopback probe.
         // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1` (server-side
         // `{sni_hostname, SNIHostname}`); the client `server_name_indication`
         // echo comes from `ssl_options_list/1`.
@@ -5999,7 +5999,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
         // an empty id.
         //
         // There is no TLS version under which OTP's default answer is `<<>>`. A
-        // loopback probe against OTP 29.0.1 returns 32 bytes from BOTH
+        // loopback probe against OTP 29.0.5 returns 32 bytes from BOTH
         // `connection_information/1` and `/2`, on BOTH 'tlsv1.2' AND 'tlsv1.3':
         // TLS 1.3 did retire the session id as a resumption handle (RFC 8446
         // appendix D.4), but it keeps sending a random 32-byte legacy id for
@@ -6021,7 +6021,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
         // OTP does NOT include `peer_cert` in `connection_information/1,2` --
         // the peer cert is reached only via `ssl:peercert/1`. A
         // `connection_information(S, [peer_cert])` therefore returns `{ok, []}`
-        // (the item is unrecognised and filtered out), matching OTP 29.0.1.
+        // (the item is unrecognised and filtered out), matching OTP 29.0.5.
         // Verified against a loopback probe. Use `ssl:peercert/1` instead.
         // `client_random` / `server_random` are in OTP's `security_info/1` set
         // (returned when `ssl:connection_information/2` is called with those
@@ -6177,7 +6177,7 @@ pub fn bif_filter_cipher_suites_2_inner(
 /// Applies each user-supplied filter fun to the corresponding component of
 /// every suite. Suites for which ALL filters return `true` are retained.
 ///
-/// ## Filter semantics (OTP 29.0.1 `lib/ssl/src/ssl.erl:filter_cipher_suites/2`)
+/// ## Filter semantics (OTP 29.0.5 `lib/ssl/src/ssl.erl:filter_cipher_suites/2`)
 ///
 /// - `{key_exchange, Fun}` -- `Fun(KeyExchangeAtom) -> boolean()`
 /// - `{cipher, Fun}` -- `Fun(CipherAtom) -> boolean()`
@@ -7030,7 +7030,7 @@ pub fn bif_append_cipher_suites_2(
 // subset. Divergences from OTP's contents are rustls limitations, flagged
 // loud here and in `docs/crates/dreamvm-bif-ssl.md` (never silent).
 //
-// PQ status (verified against OTP 29.0.1, `mise exec -- erl`):
+// PQ status (verified against OTP 29.0.5, `mise exec -- erl`):
 //   ssl:groups(default) = [x25519mlkem768, x25519, x448, secp521r1,
 //                          secp384r1, secp256r1, brainpoolP512r1tls13,
 //                          brainpoolP384r1tls13, brainpoolP256r1tls13]
@@ -7879,7 +7879,7 @@ pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<NativeOut
 /// returns `{error, enotconn}`; a non-socket term raises `function_clause`.
 ///
 /// Return-shape parity with OTP is version-dependent (verified against OTP
-/// 29.0.1 and its source):
+/// 29.0.5 and its source):
 /// - **TLS-1.3** (`tls_gen_connection_1_3.erl`): `{ok, [Binary, ...]}` -- one
 ///   binary per requested triple, any count.
 /// - **TLS-1.2** (`tls_dtls_gen_connection.erl:389`): the handler matches only a
@@ -7950,7 +7950,7 @@ pub fn bif_export_key_materials_4(
 /// OTP deprecates `prf/5` in favour of `export_key_materials/4`. The canonical
 /// form `prf(Socket, master_secret, Label, [client_random, server_random], N)`
 /// delegates to `export_key_materials/4` internally and returns `{ok, Bytes}` on
-/// both TLS 1.2 and TLS 1.3 (OTP 29.0.1, verified by loopback probe). A
+/// both TLS 1.2 and TLS 1.3 (OTP 29.0.5, verified by loopback probe). A
 /// non-canonical secret or seed form falls through to a legacy clause that
 /// attempts a `connection_information` lookup and raises `error:badarg` when the
 /// pattern fails. A listener returns `{error, enotconn}`.
@@ -9686,7 +9686,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Server-side `{versions, [...]}` enforcement.
     //
-    // Differential against OTP 29.0.1 (real-TLS loopback): a server created with
+    // Differential against OTP 29.0.5 (real-TLS loopback): a server created with
     // `ssl:listen(0, [{versions, ['tlsv1.3']}, ...])` rejects a TLS-1.2-only
     // ClientHello with a `protocol_version` fatal alert; a server pinned to
     // `['tlsv1.2']` rejects a TLS-1.3-only client likewise. DREAM's listener
@@ -9780,7 +9780,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Payload mode: `{mode, list | binary}` / `binary` / `list`
     //
-    // Differential against OTP 29.0.1 (real-TLS loopback): OTP's `ssl` (and
+    // Differential against OTP 29.0.5 (real-TLS loopback): OTP's `ssl` (and
     // `gen_tcp`) deliver received bytes as an Erlang *charlist* by default
     // (`{ssl, S, "hello"}` / `ssl:recv` -> `{ok, "hello"}`); `binary` /
     // `{mode, binary}` switches them to binaries. Probed empirically:
@@ -10314,7 +10314,7 @@ mod tests {
     /// `ssl_gen_statem:get_socket_opts/7` (`lib/ssl/src/ssl_gen_statem.erl:1989`),
     /// accumulates each result via `[Opt | Acc]` and returns `{ok, Acc}` at the
     /// empty-list base case with no final `lists:reverse`, so the reply list is
-    /// the request reversed. Verified against OTP 29.0.1:
+    /// the request reversed. Verified against OTP 29.0.5:
     ///   getopts([recbuf,sndbuf,nodelay]) -> [{nodelay,_},{sndbuf,_},{recbuf,_}]
     ///   getopts([recbuf,active,sndbuf])  -> [{sndbuf,_},{active,_},{recbuf,_}]
     /// (the mix of emulated `active` and socket-level keys still comes back as a
@@ -10401,7 +10401,7 @@ mod tests {
     /// listen-time emulated-option tracker (`mode`, `active`) plus the listen
     /// fd's socket-level options (`recbuf`/`sndbuf`/`nodelay`/`keepalive`).
     ///
-    /// Ground truth captured from OTP 29.0.1 (`ssl:listen(0, [.., binary,
+    /// Ground truth captured from OTP 29.0.5 (`ssl:listen(0, [.., binary,
     /// {active, false}])` then `ssl:getopts/2`):
     /// ```text
     /// [recbuf,active,sndbuf,mode,nodelay]
@@ -12005,7 +12005,7 @@ mod tests {
     // the handshake. The authoritative outcome is DREAM's accept/handshake
     // result.
     //
-    // OTP 29.0.1 behaviour matrix (verified against a live ssl:listen/connect
+    // OTP 29.0.5 behaviour matrix (verified against a live ssl:listen/connect
     // probe and `lib/ssl/src/ssl_config.erl` opt_verification/3):
     //
     //   verify_peer + roots + trusted client cert       -> {ok, Socket}
@@ -12302,7 +12302,7 @@ mod tests {
     /// `{verify, verify_none}` + `{fail_if_no_peer_cert, true}` is an incompatible
     /// option combination -> `{error, {options, incompatible, [...]}}`.
     ///
-    /// OTP 29.0.1: `{error, {options, incompatible,
+    /// OTP 29.0.5: `{error, {options, incompatible,
     /// [{verify, verify_none}, {fail_if_no_peer_cert, true}]}}`
     /// (`ssl_config.erl:711`).
     #[test]
@@ -12327,7 +12327,7 @@ mod tests {
     /// `{verify, verify_peer}` with no CA roots -> `{error, {options,
     /// incompatible, [{verify, verify_peer}, {cacerts, undefined}]}}`.
     ///
-    /// OTP 29.0.1 (`ssl_config.erl` opt_cacerts).
+    /// OTP 29.0.5 (`ssl_config.erl` opt_cacerts).
     #[test]
     fn listen_verify_peer_without_cacerts_is_incompatible() {
         let rt = rt();
@@ -13560,7 +13560,7 @@ mod tests {
     /// `ssl:filter_cipher_suites/2` (HO path) with `{cipher, aes_256_gcm_only}`
     /// returns only suites whose cipher component is `aes_256_gcm`.
     ///
-    /// OTP verified (29.0.1): TLS 1.3 rustls-ring has one aes_256_gcm suite
+    /// OTP verified (29.0.5): TLS 1.3 rustls-ring has one aes_256_gcm suite
     /// (`TLS_AES_256_GCM_SHA384`, key_exchange=any, mac=aead, prf=sha384).
     /// OTP: `ssl.erl:filter_cipher_suites/2` -> `ssl_cipher:filter_suites/2`.
     #[test]
@@ -13613,7 +13613,7 @@ mod tests {
     ///
     /// OTP: `ssl_cipher:filter_suite/2` applies `lists:all` over all
     /// `{Value, Filters}` pairs -- every filter must return `true`.
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     /// ```text
     /// All = ssl:cipher_suites(all, 'tlsv1.3'),
     /// F = [{cipher, fun(aes_256_gcm) -> true; (_) -> false end},
@@ -13851,7 +13851,7 @@ mod tests {
     /// `ssl:connection_information/2` with the legacy `[cipher_suite]` item
     /// returns `{ok, []}` -- OTP removed that item in OTP 23
     /// (`lib/ssl/src/ssl.erl:2769`); a request for it is unrecognised and
-    /// filtered out. Probed against OTP 29.0.1:
+    /// filtered out. Probed against OTP 29.0.5:
     /// `connection_information(S, [cipher_suite]) -> {ok, []}`.
     ///
     /// Failing-first: before the fix, DREAM mapped `cipher_suite` to the
@@ -14020,7 +14020,7 @@ mod tests {
         (port, rx)
     }
 
-    /// Differential vs OTP 29.0.1: the *server* side of `connection_information`
+    /// Differential vs OTP 29.0.5: the *server* side of `connection_information`
     /// reports the SNI the client sent as `{sni_hostname, Charlist}` -- a
     /// charlist, NOT a binary, and under the `sni_hostname` key (not
     /// `server_name_indication`, which is client-only). Verified against an
@@ -14068,7 +14068,7 @@ mod tests {
         let _ = t_close_1(listener_rref);
     }
 
-    /// Differential vs OTP 29.0.1: the *client* side of `connection_information`
+    /// Differential vs OTP 29.0.5: the *client* side of `connection_information`
     /// echoes the SNI it sent as `{server_name_indication, Charlist}` and does
     /// NOT carry `sni_hostname` (that key is server-only). Verified against an
     /// OTP loopback probe.
@@ -14457,7 +14457,7 @@ mod tests {
     /// [sni_fun, sni_hosts])` (`ssl_config.erl:1072`), which throws
     /// `{options, incompatible, [sni_fun, sni_hosts]}` via `option_incompatible/1`
     /// (`ssl_config.erl:1742`) -- a 4-arity `{options, incompatible, List}` tuple
-    /// with a two-atom LIST tail, verified against the OTP 29.0.1 source. (The
+    /// with a two-atom LIST tail, verified against the OTP 29.0.5 source. (The
     /// prior DREAM shape `{options, {mutually_exclusive, sni_fun, sni_hosts}}`
     /// was a fabricated shape that no OTP build produces.)
     #[test]
@@ -14553,7 +14553,7 @@ mod tests {
     /// handle is installed on a multi-thread runtime (wired in
     /// `VerifyFunServerVerifier` + `build_verify_fun_driver`). In this unit test
     /// there is no tokio runtime, so the seam is unavailable and DREAM keeps the
-    /// honest option error: OTP 29.0.1 (verified) has `{fail,_}` REJECT a
+    /// honest option error: OTP 29.0.5 (verified) has `{fail,_}` REJECT a
     /// CA-valid server cert and `{valid,_}` ACCEPT an untrusted one, so silently
     /// ignoring the fun diverges in both directions. The error surfaces BEFORE
     /// any TCP/TLS connect. The on-VM path is proven end-to-end in
@@ -14968,10 +14968,10 @@ mod tests {
 
     /// Client `ssl:connect` with `{verify, verify_peer}` and NO CA roots must
     /// fail fast with `{error, {options, incompatible, [{verify, verify_peer},
-    /// {cacerts, undefined}]}}` -- the OTP 29.0.1 config-validation error raised
+    /// {cacerts, undefined}]}}` -- the OTP 29.0.5 config-validation error raised
     /// BEFORE any TCP/TLS connect -- NOT a TLS `unknown_ca` alert from a
     /// handshake against an empty trust store. Verified against a live OTP
-    /// 29.0.1 loopback `httpc:request(get, _, [{ssl, [{verify, verify_peer}]}], [])`.
+    /// 29.0.5 loopback `httpc:request(get, _, [{ssl, [{verify, verify_peer}]}], [])`.
     #[test]
     fn build_client_config_verify_peer_without_roots_is_incompatible() {
         let opts = parse_connect_opts(&list(vec![Term::tuple(vec![
@@ -14987,7 +14987,7 @@ mod tests {
     /// the same incompatibility: the OTP-26 client default is `verify_peer`,
     /// so an option list with neither a verify override nor any trust anchor is
     /// `{verify, verify_peer}` + `{cacerts, undefined}`. Verified against OTP
-    /// 29.0.1 (BARE and explicit-verify_peer-no-roots yield the identical
+    /// 29.0.5 (BARE and explicit-verify_peer-no-roots yield the identical
     /// `{options, incompatible, _}` reason).
     #[test]
     fn build_client_config_bare_without_roots_is_incompatible() {
@@ -15079,7 +15079,7 @@ mod tests {
             "ssl:peercert/1 on the server must return the client's presented cert DER"
         );
 
-        // OTP 29.0.1 does NOT carry `peer_cert` in `connection_information/1,2`
+        // OTP 29.0.5 does NOT carry `peer_cert` in `connection_information/1,2`
         // (verified against a loopback probe -- the peer cert is reached only
         // via `ssl:peercert/1`). DREAM must match: `peer_cert` is absent from
         // the proplist, and `connection_information(S, [peer_cert])` returns
@@ -15115,7 +15115,7 @@ mod tests {
 
     /// `parse_connect_opts` records `{depth, N}` for non-negative integers and
     /// leaves it `None` (OTP default 1 applies) when absent. Differential:
-    /// OTP 29.0.1 `ssl:connect` accepts `{depth, integer()}`, default 1
+    /// OTP 29.0.5 `ssl:connect` accepts `{depth, integer()}`, default 1
     /// (`lib/ssl/src/ssl.erl` `common_option/0`).
     #[test]
     fn parse_connect_opts_depth_is_recorded() {
@@ -15137,7 +15137,7 @@ mod tests {
     /// `{depth, N}`, a presented chain with MORE than `N` intermediate
     /// certificates must be REJECTED -- DREAM must not accept where OTP rejects.
     ///
-    /// OTP 29.0.1 loopback (verified): a 2-cert chain (leaf <- intermediate <-
+    /// OTP 29.0.5 loopback (verified): a 2-cert chain (leaf <- intermediate <-
     /// CA) presented to a client with `{depth, 0}` fails the handshake with
     /// `{error, {tls_alert, {handshake_failure, "... {bad_cert,
     /// max_path_length_reached}"}}}`; the same chain with `{depth, 1}` succeeds.
@@ -16012,7 +16012,7 @@ mod tests {
     ///
     /// This is the OTP-faithful distinction between `manual` and `auto`:
     /// `manual` mode receives tickets but never silently offers them on a later
-    /// connect. Empirically, OTP 29.0.1 reports `{session_resumption, false}`
+    /// connect. Empirically, OTP 29.0.5 reports `{session_resumption, false}`
     /// on a second `manual` connect without `{use_ticket, _}` (whereas `auto`
     /// reports `true` -- see `..._auto_resumes_second_connection`).
     ///
@@ -16026,7 +16026,7 @@ mod tests {
     /// makes the opaque ticket + PSK unreachable -- see `ManualTicketStore`).
     ///
     /// OTP: `{session_tickets, manual}` (`ssl.erl:1631`); no-auto-resume proven
-    /// against OTP 29.0.1 loopback.
+    /// against OTP 29.0.5 loopback.
     #[test]
     fn tls13_client_session_tickets_manual_does_not_auto_resume() {
         let rt = rt();
@@ -16241,7 +16241,7 @@ mod tests {
 
     // =======================================================================
     // Session / handshake-continue / capability sweep (lane:
-    // ssl-session-handshake-sweep). Differential against OTP 29.0.1 (probed via
+    // ssl-session-handshake-sweep). Differential against OTP 29.0.5 (probed via
     // `mise exec erlang -- escript`). Each test pins a DREAM result against the
     // captured OTP shape.
     // =======================================================================
@@ -16268,7 +16268,7 @@ mod tests {
 
     // ---- ssl:format_error/1 -------------------------------------------------
 
-    /// OTP 29.0.1 `ssl:format_error/1` shapes (probed):
+    /// OTP 29.0.5 `ssl:format_error/1` shapes (probed):
     ///   closed                          -> "TLS connection is closed"
     ///   {error, closed}                 -> "TLS connection is closed"
     ///   einval                          -> "invalid argument"
@@ -16319,7 +16319,7 @@ mod tests {
 
     // ---- ssl:signature_algs/2 ----------------------------------------------
 
-    /// OTP 29.0.1 `signature_algs(default, 'tlsv1.3')` is a list of
+    /// OTP 29.0.5 `signature_algs(default, 'tlsv1.3')` is a list of
     /// `sign_scheme()` atoms. DREAM returns the honest rustls-backed subset; the
     /// SHAPE (a proper list of atoms) and the membership of the schemes rustls
     /// supports must hold. We assert the subset is exactly DREAM's pinned set
@@ -16387,7 +16387,7 @@ mod tests {
 
     // ---- ssl:tls_version/1 --------------------------------------------------
 
-    /// OTP 29.0.1: `tls_version({3,4}) -> {3,4}`, `tls_version({3,3}) -> {3,3}`;
+    /// OTP 29.0.5: `tls_version({3,4}) -> {3,4}`, `tls_version({3,3}) -> {3,3}`;
     /// `tls_version('tlsv1.3')` raises `function_clause` (it takes the record,
     /// not the atom).
     #[test]
@@ -16420,7 +16420,7 @@ mod tests {
 
     // ---- ssl:clear_pem_cache/0 ---------------------------------------------
 
-    /// OTP 29.0.1: `ssl:clear_pem_cache() -> ok`. DREAM has no PEM cache, so
+    /// OTP 29.0.5: `ssl:clear_pem_cache() -> ok`. DREAM has no PEM cache, so
     /// `ok` is the honest answer.
     #[test]
     fn clear_pem_cache_returns_ok() {
@@ -16716,7 +16716,7 @@ mod tests {
         assert!(bif_handshake_cancel_1_inner(atom_term("x")).is_err());
     }
 
-    /// OTP 29.0.1: `ssl:getopts(CS, [binary])` returns
+    /// OTP 29.0.5: `ssl:getopts(CS, [binary])` returns
     /// `{error, {options, {socket_options, [binary], einval}}}`.
     ///
     /// `binary` is a setopts-only alias for `{mode, binary}`.  It is NOT a
@@ -16724,7 +16724,7 @@ mod tests {
     /// `tls_socket:getopts/3` -> error path when inet option unrecognised.
     /// DREAM was incorrectly returning `{ok, [{binary, true}]}`.
     ///
-    /// OTP 29.0.1 probe (abridged -- full probe ran during differential sweep):
+    /// OTP 29.0.5 probe (abridged -- full probe ran during differential sweep):
     ///   ssl:getopts(CS, [binary]) ->
     ///   {error,{options,{socket_options,[binary],einval}}}
     #[test]

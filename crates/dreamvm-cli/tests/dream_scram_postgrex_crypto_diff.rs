@@ -1,7 +1,7 @@
 //! Differential: the SCRAM-SHA-256 authentication computation `postgrex`
 //! (and any `pgscram` / SASL client) runs during a Postgres `AuthenticationSASL`
 //! handshake -- PBKDF2-HMAC-SHA256, HMAC-SHA256, SHA-256, and XOR -- vs OTP
-//! 29.0.1 AND the published RFC 7677 test vector.
+//! 29.0.5 AND the published RFC 7677 test vector.
 //!
 //! postgrex's SCRAM auth is pure Elixir/Erlang over `:crypto`: it derives
 //! `SaltedPassword = PBKDF2(password, salt, i)`, then `ClientKey =
@@ -67,7 +67,7 @@ const RFC7677_SERVER_SIG: &str =
     "scram_serversig|eabae24d1062db75a9451ff0b6ea7e98c8546549ff741e672d3251b2397de46e";
 
 /// The SCRAM-SHA-256 client-proof / server-signature chain byte-matches OTP
-/// 29.0.1 AND the published RFC 7677 vector. This is the `postgrex` SASL
+/// 29.0.5 AND the published RFC 7677 vector. This is the `postgrex` SASL
 /// handshake crypto; a divergence would route into DREAM's crypto BIF surface.
 /// The live-DB path (a real `AuthenticationSASL` exchange against a running
 /// Postgres) is exercised in `dream_hex_nif_packages_e2e`'s ignored leg.
@@ -86,19 +86,19 @@ fn dream_scram_crypto_matches_otp_and_rfc7677() {
     // agreeing on a self-invented value.
     assert!(
         otp.iter().any(|l| l == RFC7677_CLIENT_PROOF),
-        "OTP 29.0.1 SCRAM ClientProof did not match the RFC 7677 vector:\n{}",
+        "OTP 29.0.5 SCRAM ClientProof did not match the RFC 7677 vector:\n{}",
         otp.join("\n")
     );
     assert!(
         otp.iter().any(|l| l == RFC7677_SERVER_SIG),
-        "OTP 29.0.1 SCRAM ServerSignature did not match the RFC 7677 vector:\n{}",
+        "OTP 29.0.5 SCRAM ServerSignature did not match the RFC 7677 vector:\n{}",
         otp.join("\n")
     );
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
     assert_eq!(
         dream, otp,
-        "DREAM SCRAM-SHA-256 computation diverged from OTP 29.0.1 -- a divergence \
+        "DREAM SCRAM-SHA-256 computation diverged from OTP 29.0.5 -- a divergence \
          routes into DREAM's crypto (pbkdf2/mac/hash/exor) BIF surface"
     );
 }

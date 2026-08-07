@@ -1,5 +1,5 @@
 //! Probe: `eldap`'s LDAP request PDUs BER-encode byte-identically on DREAM vs
-//! C BEAM (OTP 29.0.1), exercising the asn1 BER encoder over the full LDAP
+//! C BEAM (OTP 29.0.5), exercising the asn1 BER encoder over the full LDAP
 //! ASN.1 spec end-to-end through the real `ELDAPv3` codec `.beam`.
 //!
 //! ## What this proves
@@ -28,15 +28,15 @@
 //! record constructors are copied verbatim from the bind/search/add/del code
 //! paths), runs `'ELDAPv3':encode('LDAPMessage', _)` *on DREAM* through the
 //! real codec `.beam`, and asserts the `iolist_to_binary`'d output is
-//! byte-for-byte equal to the bytes OTP 29.0.1 produces for the identical
+//! byte-for-byte equal to the bytes OTP 29.0.5 produces for the identical
 //! records. If the bytes match, the asn1-over-the-LDAP-spec encode path is
 //! sound and `eldap`'s wire output is BEAM-faithful.
 //!
-//! The expected hex strings are the OTP 29.0.1 reference, produced by driving
+//! The expected hex strings are the OTP 29.0.5 reference, produced by driving
 //! `'ELDAPv3':encode('LDAPMessage', _)` under `mise exec -- escript` against
 //! the same records (see the module docstring's `OTP reference` section).
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/eldap/src/eldap.erl:1515-1520` -- `send_the_LDAPMessage` /
 //!   `'ELDAPv3':encode('LDAPMessage', _)` (the single encode choke point).
@@ -150,7 +150,7 @@ del() ->
     #'LDAPMessage'{messageID=7, protocolOp={delRequest,"cn=jdoe,dc=example,dc=com"}}.
 "#;
 
-// OTP 29.0.1 reference bytes (lowercase hex), generated as described in the
+// OTP 29.0.5 reference bytes (lowercase hex), generated as described in the
 // module docstring. Keyed by the `run/1` selector atom.
 const REFERENCE: &[(&str, &str)] = &[
     (
@@ -344,7 +344,7 @@ fn hex(bytes: &[u8]) -> String {
 // Test
 // ---------------------------------------------------------------------------
 
-/// Every probed eldap request PDU BER-encodes byte-identically to OTP 29.0.1
+/// Every probed eldap request PDU BER-encodes byte-identically to OTP 29.0.5
 /// through the real `ELDAPv3` codec running on DREAM.
 #[test]
 fn eldap_request_pdus_ber_encode_byte_identical_to_otp() {
@@ -418,7 +418,7 @@ fn eldap_request_pdus_ber_encode_byte_identical_to_otp() {
 
     assert!(
         failures.is_empty(),
-        "eldap LDAPMessage BER encode diverged from OTP 29.0.1:\n{}",
+        "eldap LDAPMessage BER encode diverged from OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }
@@ -435,7 +435,7 @@ fn eldap_request_pdus_ber_encode_byte_identical_to_otp() {
 // `{error,"connect failed"}` (`eldap.erl:208-239`, `recv/1` at 1638).
 //
 // This probe drives the real eldap worker on DREAM against a closed loopback
-// port and asserts the `~p`-rendered result equals OTP 29.0.1's
+// port and asserts the `~p`-rendered result equals OTP 29.0.5's
 // `{error,"connect failed"}` -- proving eldap's gen_tcp connect path (with the
 // `{packet, asn1}` option) reaches the refusal and reports it BEAM-faithfully.
 // ===========================================================================
@@ -486,7 +486,7 @@ fn closed_loopback_port() -> u16 {
 }
 
 /// `eldap:open/2` to a closed loopback port returns `{error,"connect failed"}`
-/// on DREAM, byte-identical to OTP 29.0.1 -- exercising eldap's gen_tcp connect
+/// on DREAM, byte-identical to OTP 29.0.5 -- exercising eldap's gen_tcp connect
 /// path (with `{packet, asn1}`) end-to-end.
 #[test]
 fn eldap_open_to_closed_port_matches_otp() {
@@ -557,11 +557,11 @@ fn eldap_open_to_closed_port_matches_otp() {
         other => panic!("eldap_open_probe:run/1 must return a binary; got {other:?}"),
     };
 
-    // OTP 29.0.1: eldap:open(["127.0.0.1"], [{port,Closed},{timeout,500}])
+    // OTP 29.0.5: eldap:open(["127.0.0.1"], [{port,Closed},{timeout,500}])
     // -> {error,"connect failed"} (eldap.erl:1004-1005).
     assert_eq!(
         rendered, "{error,\"connect failed\"}",
-        "eldap:open/2 to a closed loopback port diverged from OTP 29.0.1"
+        "eldap:open/2 to a closed loopback port diverged from OTP 29.0.5"
     );
 }
 
@@ -577,7 +577,7 @@ fn eldap_open_to_closed_port_matches_otp() {
 //      eldap encoded and sent. The responder asserts the first request byte is
 //      0x30 (SEQUENCE), proving a well-formed BER PDU arrived intact.
 //   2. The responder sends back a canned BindResponse(success) BER PDU
-//      (`300c02010161070a010004000400`, the OTP 29.0.1 reference for
+//      (`300c02010161070a010004000400`, the OTP 29.0.5 reference for
 //      messageID=1).
 //   3. `eldap:simple_bind/3` `recv_response`s the reply, asn1-*decodes* it
 //      (`'ELDAPv3':decode('LDAPMessage', _)`, eldap.erl:1535), maps
@@ -593,7 +593,7 @@ const ROUNDTRIP_DRIVER_SRC: &str = r#"-module(eldap_bind_probe).
 -export([run/0]).
 -compile(nowarn_deprecated_catch).
 
-%% Canned BindResponse(success), messageID=1 (OTP 29.0.1 reference).
+%% Canned BindResponse(success), messageID=1 (OTP 29.0.5 reference).
 -define(BIND_RESP, <<16#30,16#0c,16#02,16#01,16#01,16#61,16#07,
                      16#0a,16#01,16#00,16#04,16#00,16#04,16#00>>).
 

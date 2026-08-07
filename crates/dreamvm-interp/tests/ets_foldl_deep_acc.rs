@@ -16,7 +16,7 @@
 //! scheduler (`run_scheduled`) so the slot-boundary GC fires between each
 //! callback invocation.
 //!
-//! OTP 29.0.1 oracle (verified live):
+//! OTP 29.0.5 oracle (verified live):
 //!   ets_deep()    -> [{5,50},{4,40},{3,30},{2,20},{1,10}]
 //!   lists_deep()  -> [{5,50},{4,40},{3,30},{2,20},{1,10}]
 //!   direct_deep() -> [{2,20},{1,10}]
@@ -62,7 +62,7 @@ fn ets_foldl_deep_callback_threads_record_accumulator() {
     assert_eq!(
         run("ets_deep"),
         expected,
-        "ets:foldl deep-callback accumulator must thread exactly as OTP 29.0.1"
+        "ets:foldl deep-callback accumulator must thread exactly as OTP 29.0.5"
     );
 }
 
@@ -91,7 +91,7 @@ fn ets_foldl_dict_store_callback_matches_otp() {
     assert_eq!(
         run_with_dict("ets_dict"),
         expected,
-        "ets:foldl+dict:store (the dialyzer codeserver conversion) must equal OTP 29.0.1"
+        "ets:foldl+dict:store (the dialyzer codeserver conversion) must equal OTP 29.0.5"
     );
 }
 

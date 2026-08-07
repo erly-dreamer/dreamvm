@@ -7,7 +7,7 @@
 # `code:` expression -- see each entry + the module doc in
 # crates/xtask/src/oracle/code_server.rs).
 #
-# Values verified against OTP 29.0.1 per ADR 0008.
+# Values verified against OTP 29.0.5 per ADR 0008.
 #
 # Boot-script oracle entries verify DREAM's ETF parser produces the same
 # instruction structure that OTP's init.erl would process. We use
@@ -31,9 +31,9 @@
 #   emu_load.c:1474-1478); the compiler strips it from the Attr chunk
 
 [provenance]
-otp_version = "29.0.1"
+otp_version = "29.0.5"
 generated_by = "partial-regenerator"
-note = "code: BIF subset authored from OTP 29.0.1; mechanism entries curated"
+note = "code: BIF subset authored from OTP 29.0.5; mechanism entries curated"
 
 # ---------------------------------------------------------------------------
 # Driveable `code:` BIF subset (otp_expr; authored from OTP)

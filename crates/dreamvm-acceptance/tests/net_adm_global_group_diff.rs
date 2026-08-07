@@ -40,7 +40,7 @@
 //! # Self-skip convention
 //!
 //! Returns green (with a printed reason) when [`ClusterLab::boot`] reports the
-//! mise OTP 29.0.1 install or the `dreamvm-cli` binary unavailable, or when
+//! mise OTP 29.0.5 install or the `dreamvm-cli` binary unavailable, or when
 //! neither daemon forms a cluster (sandboxed-loopback environments). A
 //! reachable-but-wrong result does fail.
 //!

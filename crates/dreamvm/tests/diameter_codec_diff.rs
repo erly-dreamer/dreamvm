@@ -1,5 +1,5 @@
 //! Probe: `diameter`'s message codec encodes byte-identically on DREAM vs C
-//! BEAM (OTP 29.0.1), exercising `diameter_codec` over the Base (RFC 6733)
+//! BEAM (OTP 29.0.5), exercising `diameter_codec` over the Base (RFC 6733)
 //! dictionary end-to-end through the real `diameter_codec.beam` +
 //! `diameter_gen_base_rfc6733.beam`.
 //!
@@ -17,7 +17,7 @@
 //! The probe builds the same `#diameter_packet{header, msg}` the diameter
 //! transport builds, runs `diameter_codec:encode(diameter_gen_base_rfc6733,
 //! Pkt)` *on DREAM*, and asserts the resulting wire `bin` is byte-for-byte
-//! equal to OTP 29.0.1. Hop-by-hop / end-to-end ids are fixed in the header
+//! equal to OTP 29.0.5. Hop-by-hop / end-to-end ids are fixed in the header
 //! (otherwise diameter randomises them) so the bytes are deterministic.
 //! Covered Base messages:
 //!
@@ -31,7 +31,7 @@
 //! and asserts the decoded `msg` record matches the input (a `=` match in the
 //! driver that crashes on mismatch), so the decode path is covered too.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/diameter/src/base/diameter_codec.erl` -- `encode/2`, `decode/2`,
 //!   the `#diameter_header{}` / `#diameter_packet{}` records.
@@ -100,7 +100,7 @@ run(dpr) ->
     encode(282, Msg).
 "#;
 
-// OTP 29.0.1 reference bytes (lowercase hex). Generated with the identical
+// OTP 29.0.5 reference bytes (lowercase hex). Generated with the identical
 // driver under `mise exec -- escript` (see module docstring).
 const REFERENCE: &[(&str, &str)] = &[
     (
@@ -117,7 +117,7 @@ const REFERENCE: &[(&str, &str)] = &[
     ),
 ];
 
-/// Every probed Diameter Base message encodes byte-identically to OTP 29.0.1
+/// Every probed Diameter Base message encodes byte-identically to OTP 29.0.5
 /// through the real `diameter_codec` running on DREAM (and decodes back).
 #[test]
 fn diameter_base_messages_encode_byte_identical_to_otp() {

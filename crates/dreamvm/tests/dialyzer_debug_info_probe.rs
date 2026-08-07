@@ -42,7 +42,7 @@
 //! noisy to assert verbatim; the compact projection is the deterministic
 //! surface dialyzer actually keys off.)
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/dialyzer/src/dialyzer_utils.erl:141-152` -- `get_core_from_beam/2`.
 //! - `lib/stdlib/src/erl_abstract_code.erl:27-40` -- `debug_info/4`
@@ -434,11 +434,11 @@ fn debug_info_chunk_lowers_to_core_matching_c_beam() {
          DREAM={dream_core:?} C-BEAM={oracle:?}"
     );
     // Lock the concrete shape too, so a future regression that makes both sides
-    // wrong the same way is still caught against the OTP-29.0.1 ground truth.
+    // wrong the same way is still caught against the OTP-29.0.5 ground truth.
     // dbgi_subject exports identity/1 and pair/2 plus the auto module_info/0,1.
     assert_eq!(
         dream_core, "{ok,dbgi_subject,erl_abstract_code,7,dbgi_subject,[0,1,1,2]}",
-        "the compact debug_info -> Core projection must match the OTP-29.0.1 ground truth"
+        "the compact debug_info -> Core projection must match the OTP-29.0.5 ground truth"
     );
 
     // 2. abstract_code chunk shape (beam_lib resolves it internally via
@@ -456,7 +456,7 @@ fn debug_info_chunk_lowers_to_core_matching_c_beam() {
     );
     assert_eq!(
         dream_abstract, "{ok,dbgi_subject,raw_abstract_v1,7}",
-        "the abstract_code projection must match the OTP-29.0.1 ground truth"
+        "the abstract_code projection must match the OTP-29.0.5 ground truth"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

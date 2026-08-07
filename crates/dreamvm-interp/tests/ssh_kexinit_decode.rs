@@ -3,7 +3,7 @@
 //!
 //! Reproduces OTP's `ssh_message:decode/1` -> `decode_kex_init/3`
 //! (lib/ssh/src/ssh_message.erl, macros from lib/ssh/src/ssh.hrl) verbatim on a
-//! real OTP 29.0.1 `ssh:daemon` first-KEXINIT payload captured off a loopback
+//! real OTP 29.0.5 `ssh:daemon` first-KEXINIT payload captured off a loopback
 //! socket. The original report attributed an `error:badarg` to
 //! `ssh_transport:handle_packet_part` when a DREAM ssh CLIENT parsed an OTP
 //! server's KEXINIT (DREAM<->DREAM agreed). That handler wraps both
@@ -26,7 +26,7 @@
 //! ssh client actually uses -- populates it.
 //!
 //! The fixture (`ssh_kexinit_decode.beam`, compiled from
-//! `sources/ssh_kexinit_decode.erl` against the mise-pinned OTP 29.0.1) is a
+//! `sources/ssh_kexinit_decode.erl` against the mise-pinned OTP 29.0.5) is a
 //! real `.beam` per ADR 0008.
 
 use dreamvm_term::{ReprView, Term};
@@ -45,7 +45,7 @@ fn harness() -> Harness {
 }
 
 /// The decode must not raise; it must return the 14-element kexinit tuple
-/// shaped exactly as OTP 29.0.1 returns it.
+/// shaped exactly as OTP 29.0.5 returns it.
 #[test]
 fn otp_kexinit_decodes_to_otp_shaped_14_tuple() {
     let h = harness();
@@ -53,7 +53,7 @@ fn otp_kexinit_decodes_to_otp_shaped_14_tuple() {
     let term = match result.result {
         Ok(t) => t,
         Err(e) => panic!(
-            "decode_otp_kexinit raised {e:?}; OTP 29.0.1 decodes these exact \
+            "decode_otp_kexinit raised {e:?}; OTP 29.0.5 decodes these exact \
              KEXINIT bytes to a 14-tuple without error"
         ),
     };

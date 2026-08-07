@@ -1,4 +1,4 @@
-//! OTP 29.0.1 differentials for SM4-GCM and SM4-CCM.
+//! OTP 29.0.5 differentials for SM4-GCM and SM4-CCM.
 //!
 //! OTP discovers both ciphers through its OpenSSL 3 provider. The expected
 //! bytes and structured errors below were captured from the `mise.toml`-pinned

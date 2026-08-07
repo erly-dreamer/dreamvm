@@ -1364,7 +1364,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
 /// - `erts/emulator/drivers/common/inet_drv.c` `tcp_inet_async_accept`
 /// - `erts/emulator/drivers/common/inet_drv.c` `async_reply`
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
 ///   prim_inet:async_accept(L,0) -> {ok,1}  (increments per call)
 #[dreamvm_bif_macro::bif(module = "prim_inet", name = "async_accept", arity = 2, cost = 10)]
@@ -2007,7 +2007,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
     // their framing is a read-side concern -- so only `LenPrefix` prepends here.
     // OTP truncates the length to the header width rather than erroring on
     // overflow (a 300-byte `{packet, 1}` payload writes length byte `300 & 0xFF`
-    // = 44; probed against OTP 29.0.1), so we take the low N bytes of the
+    // = 44; probed against OTP 29.0.5), so we take the low N bytes of the
     // big-endian length.
     //
     // OTP source: `erts/emulator/drivers/common/inet_drv.c` `tcp_send` ->
@@ -2866,7 +2866,7 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
             // / `lookup_socket` once and gates `{connected, Pid} when Pid =/=
             // self() -> {error, not_owner}` regardless of socket kind. A
             // non-owner transferring a live listener gets `{error, not_owner}`
-            // (verified against OTP 29.0.1). Skip the gate only when the owner
+            // (verified against OTP 29.0.5). Skip the gate only when the owner
             // or caller is unknown, matching the connected-socket stance below.
             if let Some(listener) = lookup_listener(&rref) {
                 if let (Some(current_owner), Some(caller)) = (
@@ -3044,7 +3044,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     // OTP source: `erts/preloaded/src/prim_inet.erl` `setopts/2` ->
     // `prim_inet:ctl/3` -> driver -> `INET_REQ_SETOPTS`; when the inet
     // driver is closed the port is gone and `{error, einval}` is returned.
-    // Probed against OTP 29.0.1:
+    // Probed against OTP 29.0.5:
     //   TCP listener (closed): setopts -> {error, einval}
     //   TCP connected+closed:  setopts -> {error, einval}
     //   UDP closed:            setopts -> {error, einval}
@@ -3594,7 +3594,7 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
         // atom via the `enc_opt_val([_|_], _) -> throw(einval)` clause
         // (`erts/preloaded/src/prim_inet.erl:2407-2417`). So bare `inet`,
         // `inet6`, `reuseaddr`, `nodelay`, ... all yield `{error, einval}` on
-        // `setopts` (verified against OTP 29.0.1) -- they are address-family or
+        // `setopts` (verified against OTP 29.0.5) -- they are address-family or
         // tuple-only options that are never valid as bare setopts atoms.
         ReprView::Atom(a) => Ok(match a.atom().as_str() {
             "binary" => SetoptsEntry::Soft(SoftOptSet::BinaryMode(true)),
@@ -3607,7 +3607,7 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
                 // A `{NonAtom, Val}` option name is rejected: OTP's
                 // `enc_opt_val(_, _, Opt, _)` guards `when is_atom(Opt)` and the
                 // fallthrough clause `throw(einval)`s (prim_inet.erl:2419-2429).
-                // Verified vs OTP 29.0.1: `{123, foo}` / `{"str", foo}` ->
+                // Verified vs OTP 29.0.5: `{123, foo}` / `{"str", foo}` ->
                 // `{error, einval}`.
                 _ => return Ok(SetoptsEntry::Reject),
             };
@@ -3623,7 +3623,7 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
                     // yields a count of 3, not 2. Routing positive N through the
                     // absolute `Mode` path (the prior behaviour) lost the
                     // accumulation and diverged from OTP. Verified against OTP
-                    // 29.0.1: set 1 -> {active,1}; set 2 -> {active,3}; set -1 ->
+                    // 29.0.5: set 1 -> {active,1}; set 2 -> {active,3}; set -1 ->
                     // {active,2}.
                     Some(ActiveSetValue::Delta(n)) => {
                         SetoptsEntry::Active(ParsedActiveOpt::Delta(n))
@@ -4039,7 +4039,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     // (TCP socket, TCP listener, UDP socket) is a stale handle after close.
     // OTP returns `{error, einval}` in that case.
     //
-    // OTP 29.0.1 probe:
+    // OTP 29.0.5 probe:
     //   TCP listener (closed): getopts -> {error, einval}
     //   TCP connected+closed:  getopts -> {error, einval}
     //   UDP closed:            getopts -> {error, einval}
@@ -4529,7 +4529,7 @@ fn getopts_pair(
         // the read is not applicable to this socket's family (an IPv6 option on an
         // IPv4 socket) OTP OMITS the name. Both VMs share the kernel, so the live
         // read matches OTP's value exactly. `None` in the snapshot means the read
-        // was not applicable -> `Omit`. Verified against OTP 29.0.1 (a connected
+        // was not applicable -> `Omit`. Verified against OTP 29.0.5 (a connected
         // loopback TCP socket): `ttl` -> `{ok,[{ttl,64}]}`, `keepidle` -> 7200,
         // `tclass`/`ipv6_v6only` on IPv4 -> `{ok,[]}` (omitted).
         //
@@ -4550,7 +4550,7 @@ fn getopts_pair(
         // OTP reports `pktoptions` as the (usually empty) list of received
         // packet options. DREAM does not retain that separate snapshot. UDP
         // control messages are delivered with their datagram instead, so they
-        // do not populate this value. The empty list matches OTP 29.0.1 when no
+        // do not populate this value. The empty list matches OTP 29.0.5 when no
         // packet options are queued.
         "pktoptions" => Term::nil(),
         _ => return GetoptOutcome::Unknown,
@@ -5756,7 +5756,7 @@ mod tests {
     /// (`erts/preloaded/src/prim_inet.erl:2419-2429`). Two shapes reject:
     /// an unrecognised `{Key, Val}` tuple (`type_opt_1(Key) -> undefined`), and
     /// any bare atom other than `binary`/`list` (the `enc_opt_val([_|_], _) ->
-    /// throw(einval)` clause). Verified against OTP 29.0.1:
+    /// throw(einval)` clause). Verified against OTP 29.0.5:
     ///   inet:setopts(S, [{bogus, 1}]) -> {error, einval}
     ///   inet:setopts(S, [inet])       -> {error, einval}
     ///   inet:setopts(S, [reuseaddr])  -> {error, einval}
@@ -5850,7 +5850,7 @@ mod tests {
     /// `inet_fill_opts` walks the request buffer front-to-back (`while(len--)`)
     /// and appends each result to the reply in the same order, and
     /// `prim_inet:dec_opt_val/1` conses head-first, so the decoded list is
-    /// request order. Verified against OTP 29.0.1 on both `inet` and `socket`
+    /// request order. Verified against OTP 29.0.5 on both `inet` and `socket`
     /// backends, connected and listen sockets:
     ///   getopts([recbuf,sndbuf,nodelay]) -> [{recbuf,_},{sndbuf,_},{nodelay,_}]
     /// This is a regression lock: the ssl-side getopts-order fix must NOT be
@@ -6061,7 +6061,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // header / deliver / high_watermark / low_watermark
     //
-    // Differential against OTP 29.0.1 (loopback escript oracle):
+    // Differential against OTP 29.0.5 (loopback escript oracle):
     //   - getopts defaults: {header,0}, {deliver,term}, {high_watermark,8192},
     //     {low_watermark,4096}.
     //   - setopts round-trips every one of them via getopts.
@@ -6157,7 +6157,7 @@ mod tests {
     }
 
     /// `{header, N}` in binary mode, data longer than N: the first N bytes become
-    /// a byte-integer list prefix and the rest a binary tail. OTP 29.0.1:
+    /// a byte-integer list prefix and the rest a binary tail. OTP 29.0.5:
     /// `gen_tcp:recv` with `{header,3}` + binary on `<<"abcdefgh">>` ->
     /// `[97,98,99|<<"defgh">>]`.
     #[test]
@@ -6335,7 +6335,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // {packet, _} framing on the passive recv path
     //
-    // Differential against OTP 29.0.1 (loopback escript oracle): a non-raw
+    // Differential against OTP 29.0.5 (loopback escript oracle): a non-raw
     // {packet, _} mode reframes the `recv` return -- {packet, line} splits on
     // \n (delimiter included), {packet, N} strips an N-byte big-endian length
     // prefix. A positive recv length outside raw mode is {error, einval}, and a
@@ -6477,7 +6477,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // {packet, http | http_bin} -- differential against OTP 29.0.1
+    // {packet, http | http_bin} -- differential against OTP 29.0.5
     //
     // The expected tuples below were captured from a live OTP loopback
     // gen_tcp pair in {packet, http} / {packet, http_bin} mode (see the
@@ -6615,7 +6615,7 @@ mod tests {
     }
 
     /// `{packet, http}` parses a full request into charlist-string tuples
-    /// matching OTP 29.0.1 exactly (request line, headers, http_eoh).
+    /// matching OTP 29.0.5 exactly (request line, headers, http_eoh).
     #[test]
     fn recv_packet_http_request_charlists() {
         http_request_sequence(false);
@@ -6778,7 +6778,7 @@ mod tests {
 
     /// After `http_eoh`, the parser resets to the start-line state: the next
     /// `recv` parses a fresh request line (NOT raw body bytes). Verified
-    /// against OTP 29.0.1.
+    /// against OTP 29.0.5.
     #[test]
     fn recv_packet_http_eoh_resets_to_start_line() {
         let rt = rt();
@@ -6913,7 +6913,7 @@ mod tests {
 
     /// The Thousand Island *runtime* option list (the ones it sets per-socket via
     /// `inet:setopts`) is accepted in one call without error. `backlog` is NOT in
-    /// this list: it is a `gen_tcp:listen` listen-option, and OTP 29.0.1
+    /// this list: it is a `gen_tcp:listen` listen-option, and OTP 29.0.5
     /// *rejects* `{backlog, _}` via `inet:setopts` with `{error, einval}` (its
     /// name is absent from `prim_inet:type_opt`). Asserted as a companion below
     /// so the accept/reject boundary matches OTP rather than DREAM's prior
@@ -6938,7 +6938,7 @@ mod tests {
         assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
 
         // `{backlog, _}` via setopts rejects with {error, einval}, matching OTP
-        // 29.0.1 (verified live: `inet:setopts(C, [{backlog,1024}]) ->
+        // 29.0.5 (verified live: `inet:setopts(C, [{backlog,1024}]) ->
         // {error,einval}` on both connected and listen sockets).
         let backlog = list(vec![Term::tuple(vec![atom_term("backlog"), int(1024)])]);
         let rb = bif_setopts_2_inner(sock.clone(), backlog).expect("setopts must not raise");
@@ -6953,7 +6953,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Closed-socket strictness: setopts/getopts on a closed socket (OTP 29.0.1)
+    // Closed-socket strictness: setopts/getopts on a closed socket (OTP 29.0.5)
     //
     // OTP probe results:
     //   TCP listener (closed): setopts -> {error,einval}, getopts -> {error,einval}
@@ -6979,7 +6979,7 @@ mod tests {
 
     /// `inet:setopts/2` on a closed TCP listener returns `{error, einval}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), gen_tcp:close(L),
     ///   inet:setopts(L,[{active,true}]) -> {error,einval}
     #[test]
@@ -7004,7 +7004,7 @@ mod tests {
 
     /// `inet:getopts/2` on a closed TCP listener returns `{error, einval}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), gen_tcp:close(L),
     ///   inet:getopts(L,[active]) -> {error,einval}
     #[test]
@@ -7026,7 +7026,7 @@ mod tests {
 
     /// `inet:setopts/2` on a closed TCP connected socket returns `{error, einval}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
     ///   gen_tcp:close(C), inet:setopts(C,[{active,true}]) -> {error,einval}
     #[test]
@@ -7058,7 +7058,7 @@ mod tests {
 
     /// `inet:getopts/2` on a closed TCP connected socket returns `{error, einval}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
     ///   gen_tcp:close(C), inet:getopts(C,[active]) -> {error,einval}
     #[test]
@@ -7649,7 +7649,7 @@ mod tests {
     /// OTP's wrapper (gen_tcp.erl:1031) calls `inet_db:lookup_socket(S)` first;
     /// a listening socket is open, so the lookup succeeds and the transfer is a
     /// no-op `ok` (there is no active-mode owner state to re-target on a
-    /// listener). Verified against OTP 29.0.1:
+    /// listener). Verified against OTP 29.0.5:
     ///   {ok,L}=gen_tcp:listen(0,[]), gen_tcp:controlling_process(L, Pid) -> ok
     ///
     /// (The earlier revision of this test asserted `{error, einval}` on the
@@ -7672,7 +7672,7 @@ mod tests {
     /// socket: a non-owner attempting to transfer a listening socket gets
     /// `{error, not_owner}`, and the listener's owner is unchanged.
     ///
-    /// OTP 29.0.1 differential:
+    /// OTP 29.0.5 differential:
     ///   {ok,L} = gen_tcp:listen(0, []),
     ///   spawn(fun() -> Self ! gen_tcp:controlling_process(L, self()) end)
     ///   -> {error, not_owner}
@@ -7730,7 +7730,7 @@ mod tests {
 
     /// `gen_tcp:controlling_process/2` on a *closed* handle returns
     /// `{error, closed}` (gen_tcp.erl:1031 `inet_db:lookup_socket/1` miss), not a
-    /// raised `badarg`. OTP 29.0.1 differential.
+    /// raised `badarg`. OTP 29.0.5 differential.
     #[test]
     fn controlling_process_closed_handle_returns_closed() {
         let rt = rt();
@@ -8920,7 +8920,7 @@ mod tests {
     /// A *positive* `{active, N}` accumulates onto the existing count -- it is a
     /// delta, not an absolute set. OTP `inet_drv.c:6959` does
     /// `active_count += nval` for every integer N (encoded as `INET_MULTI` by
-    /// `prim_inet:enc_opt_val`). Verified against OTP 29.0.1: `{active,1}` then
+    /// `prim_inet:enc_opt_val`). Verified against OTP 29.0.5: `{active,1}` then
     /// `{active,2}` yields `{active,3}` (not 2). Before the fix DREAM routed
     /// non-negative N through an absolute set, losing the accumulation.
     #[test]
@@ -9140,7 +9140,7 @@ mod tests {
     /// counter, NOT an Erlang reference.  The same integer appears in the later
     /// `{inet_async, ListenSocket, Integer, Result}` message.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
     ///
     /// OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`:
@@ -9197,7 +9197,7 @@ mod tests {
     /// so the caller can distinguish which `{inet_async, ...}` message corresponds
     /// to which `async_accept/2` call.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]),
     ///   prim_inet:async_accept(L,0) -> {ok,0},
     ///   prim_inet:async_accept(L,0) -> {ok,1}
@@ -9259,7 +9259,7 @@ mod tests {
     /// (e.g. A: 0,1 then B: 2) -- here both listeners' first refs are 0 and each
     /// increments on its own.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,A}=gen_tcp:listen(0,[]), {ok,B}=gen_tcp:listen(0,[]),
     ///   prim_inet:async_accept(A,0) -> {ok,0},
     ///   prim_inet:async_accept(A,0) -> {ok,1},
@@ -10177,7 +10177,7 @@ mod tests {
     //
     // The tests below pin the EXACT return shape of each priority BIF at the
     // registered-BIF level (called via _inner with the wrapper's literal arg
-    // shape).  They document the OTP 29.0.1 probe result for each BIF and
+    // shape).  They document the OTP 29.0.5 probe result for each BIF and
     // explicitly assert the structural decomposition of the return term so that
     // a future shape regression cannot slip past with green tests.
     //
@@ -10188,7 +10188,7 @@ mod tests {
 
     /// `gen_tcp:listen/2` returns `{ok, Resource}`.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:listen(0, []) -> {ok, #Port<0.N>}`
+    /// OTP 29.0.5 probe: `gen_tcp:listen(0, []) -> {ok, #Port<0.N>}`
     /// DREAM returns a Resource handle instead of a Port (intentional; see scope
     /// doc).  The second element must be `Repr::Resource(_)`.
     ///
@@ -10216,7 +10216,7 @@ mod tests {
 
     /// `gen_tcp:close/1` returns the bare atom `ok`, not a tuple.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:close(S) -> ok`
+    /// OTP 29.0.5 probe: `gen_tcp:close(S) -> ok`
     /// OTP source: `lib/kernel/src/gen_tcp.erl` `close/1`.
     #[test]
     fn shape_close_returns_bare_ok_atom() {
@@ -10235,7 +10235,7 @@ mod tests {
 
     /// `gen_tcp:shutdown/2` returns the bare atom `ok` for a live socket.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:shutdown(S, write) -> ok`
+    /// OTP 29.0.5 probe: `gen_tcp:shutdown(S, write) -> ok`
     /// OTP source: `lib/kernel/src/gen_tcp.erl` `shutdown/2` ->
     ///   `prim_inet:shutdown(S, write)`.
     #[test]
@@ -10266,7 +10266,7 @@ mod tests {
 
     /// `gen_tcp:shutdown/2` on a listening socket returns `{error, enotconn}`.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:shutdown(L, write) -> {error,enotconn}`.
+    /// OTP 29.0.5 probe: `gen_tcp:shutdown(L, write) -> {error,enotconn}`.
     #[test]
     fn shutdown_listener_returns_enotconn() {
         let rt = rt();
@@ -10296,7 +10296,7 @@ mod tests {
 
     /// Invalid shutdown mode matches no OTP `prim_inet:shutdown/2` clause.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:shutdown(S, bogus)` raises
+    /// OTP 29.0.5 probe: `gen_tcp:shutdown(S, bogus)` raises
     /// `error:function_clause`.
     #[test]
     fn shutdown_invalid_how_raises_function_clause() {
@@ -10327,7 +10327,7 @@ mod tests {
 
     /// `gen_tcp:send/2` returns the bare atom `ok`, not `{ok, N}`.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:send(S, <<"hi">>) -> ok`
+    /// OTP 29.0.5 probe: `gen_tcp:send(S, <<"hi">>) -> ok`
     /// OTP source: `lib/kernel/src/gen_tcp.erl` `send/2` ->
     ///   `prim_inet:send(S, Data) -> ok | {error, Reason}`.
     #[test]
@@ -10361,7 +10361,7 @@ mod tests {
     /// `passive_recv_list_mode_returns_charlist`). This pins the binary-mode arm
     /// so the common case (cowboy/ranch/Bandit all pass `binary`) never regresses.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}` (binary mode).
+    /// OTP 29.0.5 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}` (binary mode).
     /// OTP source: `lib/kernel/src/gen_tcp.erl` `recv/2` ->
     ///   `prim_inet:recv(S, 0, infinity) -> {ok, Data}`.
     #[test]
@@ -10473,7 +10473,7 @@ mod tests {
     /// (list of byte integers), NOT a binary. Before the fix the passive path
     /// always returned a binary regardless of mode, so this failed.
     ///
-    /// OTP 29.0.1 probe (loopback, `{active,false},{mode,list}`):
+    /// OTP 29.0.5 probe (loopback, `{active,false},{mode,list}`):
     ///   `gen_tcp:recv(S, 0) -> {ok, "Hello"}` (== `{ok, [72,101,108,108,111]}`).
     /// OTP source: `erts/preloaded/src/prim_inet.erl` `recv0` ->
     ///   `tcp_reply_data` -> `inet_async_data` builds a list payload when
@@ -10504,7 +10504,7 @@ mod tests {
     /// still returns a binary -- the common case (cowboy/ranch/Bandit). Guards
     /// against the list-mode fix regressing the binary path.
     ///
-    /// OTP 29.0.1 probe (loopback, `{active,false},binary`):
+    /// OTP 29.0.5 probe (loopback, `{active,false},binary`):
     ///   `gen_tcp:recv(S, 0) -> {ok, <<"Hello">>}`.
     #[test]
     fn passive_recv_binary_mode_returns_binary() {
@@ -10520,7 +10520,7 @@ mod tests {
     /// `{packet, line}` line, delimiter included) comes back as a charlist, not a
     /// binary. `recv(S, 0)` is the only valid length in framed mode.
     ///
-    /// OTP 29.0.1 probe (loopback, `{active,false},{mode,list},{packet,line}`,
+    /// OTP 29.0.5 probe (loopback, `{active,false},{mode,list},{packet,line}`,
     /// peer sends `<<"hello\nworld\n">>`):
     ///   `gen_tcp:recv(S, 0) -> {ok, "hello\n"}`.
     #[test]
@@ -10550,7 +10550,7 @@ mod tests {
     /// A framed passive recv with `{packet, 2}` + `{mode, list}`: the 2-byte
     /// length prefix is stripped and the payload returned as a charlist.
     ///
-    /// OTP 29.0.1 probe (loopback, `{active,false},{mode,list},{packet,2}`,
+    /// OTP 29.0.5 probe (loopback, `{active,false},{mode,list},{packet,2}`,
     /// peer sends `<<0,3,"abc">>`): `gen_tcp:recv(S, 0) -> {ok, "abc"}`.
     #[test]
     fn passive_recv_packet2_list_mode_returns_charlist_frame() {
@@ -10663,7 +10663,7 @@ mod tests {
     /// `inet:peername/1` returns `{ok, {{A,B,C,D}, Port}}` -- a nested
     /// 2-tuple whose second element is a 4-tuple IP address and a port integer.
     ///
-    /// OTP 29.0.1 probe: `inet:peername(S) -> {ok, {{127,0,0,1}, N}}`
+    /// OTP 29.0.5 probe: `inet:peername(S) -> {ok, {{127,0,0,1}, N}}`
     /// OTP source: `lib/kernel/src/inet.erl` `peername/1`.
     #[test]
     fn shape_peername_returns_ok_addr_port_tuple() {
@@ -10720,7 +10720,7 @@ mod tests {
     /// `inet:sockname/1` returns `{ok, {{A,B,C,D}, Port}}` -- same structure as
     /// `peername/1` but for the local end of the socket.
     ///
-    /// OTP 29.0.1 probe: `inet:sockname(S) -> {ok, {{0,0,0,0}, N}}`
+    /// OTP 29.0.5 probe: `inet:sockname(S) -> {ok, {{0,0,0,0}, N}}`
     ///   (or `{127,0,0,1}` depending on bind address).
     /// OTP source: `lib/kernel/src/inet.erl` `sockname/1`.
     #[test]
@@ -10779,7 +10779,7 @@ mod tests {
     /// `{inet_async, LSock, _Ref, Result}` completion message uses the same
     /// integer as the correlation id.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
     ///
     /// OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`.
@@ -10830,7 +10830,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Closed-socket / closed-listener query contract (OTP 29.0.1 differential)
+    // Closed-socket / closed-listener query contract (OTP 29.0.5 differential)
     // -----------------------------------------------------------------------
     //
     // A handle DREAM created and has since closed must yield an *error value*,
@@ -10939,7 +10939,7 @@ mod tests {
 
     /// A connected TCP socket that has been closed reports its inspection BIFs as
     /// `{error, einval}` and its data-path BIFs as `{error, closed}` -- never a
-    /// raised `badarg`. OTP 29.0.1 differential.
+    /// raised `badarg`. OTP 29.0.5 differential.
     #[test]
     fn closed_connected_socket_queries_return_error_values_not_badarg() {
         let rt = rt();
@@ -10977,7 +10977,7 @@ mod tests {
 
     /// A closed TCP listener reports the same closed-handle contract as a closed
     /// connected socket, and `accept` on it returns `{error, closed}` (not a
-    /// raised `badarg`). OTP 29.0.1 differential.
+    /// raised `badarg`). OTP 29.0.5 differential.
     #[test]
     fn closed_listener_queries_return_error_values_not_badarg() {
         let rt = rt();
@@ -11009,7 +11009,7 @@ mod tests {
 
     /// A *live* listener has no peer: `inet:peername` is `{error, enotconn}`, and
     /// the data-path BIFs (`send`/`recv`) are `{error, enotconn}` as well -- OTP
-    /// rejects a data request on a socket with no connected peer. OTP 29.0.1.
+    /// rejects a data request on a socket with no connected peer. OTP 29.0.5.
     #[test]
     fn live_listener_peer_and_data_path_return_enotconn() {
         let rt = rt();
@@ -11098,7 +11098,7 @@ mod tests {
     // Active-mode framing (item 1). A socket in `{active, _}` mode must deliver
     // the SAME framed payloads as a passive `recv` under the same `{packet, _}`
     // mode, just pushed as `{tcp, S, Frame}` / `{http, S, Parsed}` messages.
-    // The expected payload bytes are the OTP 29.0.1 differential captures.
+    // The expected payload bytes are the OTP 29.0.5 differential captures.
     // -----------------------------------------------------------------------
 
     /// Set `{packet, Mode}` then arm `{active, true}` on a real accepted socket,
@@ -11400,7 +11400,7 @@ mod tests {
     // =======================================================================
     // gen_tcp connection-lifecycle + error-semantics battery.
     //
-    // Real loopback sockets, differential against OTP 29.0.1 (the
+    // Real loopback sockets, differential against OTP 29.0.5 (the
     // `gen_tcp_oracle.escript` probe run on the mise-pinned erl). Each
     // assertion below pins the exact term OTP produced on the same path:
     //
@@ -12000,7 +12000,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Item 2: `{raw, Protocol, OptNum, ValueBin}` setsockopt/getsockopt
     //
-    // OTP 29.0.1 probe (Linux, SOL_SOCKET=1, SO_RCVBUF=8):
+    // OTP 29.0.5 probe (Linux, SOL_SOCKET=1, SO_RCVBUF=8):
     //   {ok,S}=gen_tcp:listen(0,[{reuseaddr,true}]),
     //   {ok,P}=inet:port(S),
     //   {ok,C}=gen_tcp:connect("127.0.0.1",P,[]),
@@ -12012,7 +12012,7 @@ mod tests {
     /// `inet:setopts/2` with a `{raw, Protocol, OptNum, ValueBin}` 4-tuple
     /// applies the option via `setsockopt(2)` and returns `ok`.
     ///
-    /// OTP 29.0.1 probe: `inet:setopts(S, [{raw,1,8,<<8192:32/native>>}]) -> ok`
+    /// OTP 29.0.5 probe: `inet:setopts(S, [{raw,1,8,<<8192:32/native>>}]) -> ok`
     /// (SOL_SOCKET=1, SO_RCVBUF=8).
     #[test]
     fn setopts_raw_4tuple_returns_ok() {
@@ -12043,7 +12043,7 @@ mod tests {
     /// `inet:getopts/2` with a `{raw, Protocol, OptNum, BufSize}` 4-tuple reads
     /// the option back from the fd and returns `{ok, [{raw, P, O, <<...>>}]}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   inet:getopts(S,[{raw,1,8,4}]) -> {ok,[{raw,1,8,<<ValBytes>>}]}
     #[test]
     fn getopts_raw_4tuple_reads_back_bytes() {
@@ -12114,7 +12114,7 @@ mod tests {
         let _ = bif_close_1_inner(listener);
     }
 
-    /// OTP 29.0.1: `inet:getopts(S, [binary])` returns `{error, einval}`.
+    /// OTP 29.0.5: `inet:getopts(S, [binary])` returns `{error, einval}`.
     ///
     /// `binary` is a setopts-only alias for `{mode, binary}`.  It is NOT a
     /// valid getopts key.  OTP source: `prim_inet:dec_opt(binary) ->
@@ -12122,7 +12122,7 @@ mod tests {
     /// `{error, einval}`.  DREAM was incorrectly returning
     /// `{ok, [{binary, Bool}]}`.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), {ok,S}=gen_tcp:accept(L) -- skipped,
     ///   {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
     ///   inet:getopts(C,[binary]) -> {error,einval}
@@ -12142,13 +12142,13 @@ mod tests {
         let _ = bif_close_1_inner(listener);
     }
 
-    /// OTP 29.0.1: `inet:getopts(S, [unknown_opt])` returns `{error, einval}`.
+    /// OTP 29.0.5: `inet:getopts(S, [unknown_opt])` returns `{error, einval}`.
     ///
     /// Any key not recognised by `prim_inet:dec_opt/1` causes
     /// `prim_inet:getopts/2` to return `{error, einval}`.  DREAM was silently
     /// omitting unknown keys and returning `{ok, []}` instead.
     ///
-    /// OTP 29.0.1 probe:
+    /// OTP 29.0.5 probe:
     ///   {ok,L}=gen_tcp:listen(0,[]), {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
     ///   inet:getopts(C,[totally_unknown_opt]) -> {error,einval}
     #[test]
@@ -12177,7 +12177,7 @@ mod tests {
     /// names onto the same einval path -- a HARD divergence (einval breaks the
     /// whole call) where OTP returns a value.
     ///
-    /// OTP 29.0.1 probe on a connected loopback TCP socket:
+    /// OTP 29.0.5 probe on a connected loopback TCP socket:
     /// ```text
     ///   inet:getopts(C,[ttl])        -> {ok,[{ttl,64}]}
     ///   inet:getopts(C,[reuseport])  -> {ok,[{reuseport,false}]}
@@ -12352,7 +12352,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `inet:peernames(ConnectedSocket)` -> `{ok, [{{127,0,0,1},Port}]}`
-    /// A single-element list wrapping the peer address, matching OTP 29.0.1.
+    /// A single-element list wrapping the peer address, matching OTP 29.0.5.
     /// OTP: `lib/kernel/src/inet.erl:peernames/1` -> `prim_inet:peernames/1`.
     #[test]
     fn peernames_connected_socket_returns_ok_single_elem_list() {
@@ -12397,7 +12397,7 @@ mod tests {
         let _ = bif_close_1_inner(lref);
     }
 
-    /// `inet:peernames(Listener)` -> `{error, enotconn}`. OTP 29.0.1.
+    /// `inet:peernames(Listener)` -> `{error, enotconn}`. OTP 29.0.5.
     #[test]
     fn peernames_listener_returns_enotconn() {
         let rt = rt();
@@ -12423,7 +12423,7 @@ mod tests {
     }
 
     /// `inet:socknames(ConnectedSocket)` -> `{ok, [{{127,0,0,1},Port}]}`.
-    /// OTP 29.0.1: a single-element list wrapping the socket's local address.
+    /// OTP 29.0.5: a single-element list wrapping the socket's local address.
     #[test]
     fn socknames_connected_socket_returns_ok_single_elem_list() {
         let rt = rt();
@@ -12502,7 +12502,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// After `setopts({line_delimiter, $|})`, `{packet, line}` framing splits on
-    /// `|` not `\n`. OTP 29.0.1: verified above.
+    /// `|` not `\n`. OTP 29.0.5: verified above.
     /// `try_extract_line` must be parameterised by delimiter.
     #[test]
     fn packet_line_custom_delimiter_splits_on_setopts_char() {
@@ -12570,7 +12570,7 @@ mod tests {
     /// `emit_passive = true` when the counter hits zero. The scheduler then
     /// builds and delivers `{tcp_passive, Socket}` to the owner.
     ///
-    /// Mirrors OTP 29.0.1: after N messages the `emit_passive` flag in
+    /// Mirrors OTP 29.0.5: after N messages the `emit_passive` flag in
     /// `PendingDelivery` tells the scheduler to send `{tcp_passive, S}`.
     ///
     /// Uses `{packet, line}` framing so each `\n`-terminated send is one frame

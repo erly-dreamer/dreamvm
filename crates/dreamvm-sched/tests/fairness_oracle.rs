@@ -18,7 +18,7 @@
 //!
 //! # OTP source references (ADR 0008)
 //!
-//! All invariants are derived from OTP 29.0.1 sources.  Exact line numbers
+//! All invariants are derived from OTP 29.0.5 sources.  Exact line numbers
 //! cited below are from `~/github/erlang/otp/` as of 2026-06-06.
 //!
 //! - `erl_process.h:124-127`  -- `PRIORITY_MAX=0`, `PRIORITY_HIGH=1`,

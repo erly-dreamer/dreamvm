@@ -1,6 +1,6 @@
 //! Differential: the JWT signature primitives real hex packages (`jose`,
 //! `joken`) stand on -- HS256 / RS256 / ES256 sign+verify over `:crypto` and
-//! `:public_key` -- vs OTP 29.0.1.
+//! `:public_key` -- vs OTP 29.0.5.
 //!
 //! `jose` and `joken` are pure Erlang/Elixir: a JWS is base64url(header) `.`
 //! base64url(payload) `.` base64url(signature), where the signature is
@@ -85,7 +85,7 @@ es256() ->
 "##;
 
 /// HS256 / RS256 / ES256 sign+verify produce a byte-identical projection on
-/// DREAM (native `crypto` / `public_key` BIFs) and OTP 29.0.1. This is the JWT
+/// DREAM (native `crypto` / `public_key` BIFs) and OTP 29.0.5. This is the JWT
 /// signature surface every `jose` / `joken` token round-trip depends on; a
 /// divergence would route straight into DREAM's crypto BIF layer.
 #[test]
@@ -101,7 +101,7 @@ fn dream_jwt_crypto_matches_otp() {
     // Sanity gate: the oracle must complete the whole battery.
     assert!(
         otp.len() >= 11,
-        "OTP 29.0.1 JWT battery emitted too few lines ({}); driver likely broke:\n{}",
+        "OTP 29.0.5 JWT battery emitted too few lines ({}); driver likely broke:\n{}",
         otp.len(),
         otp.join("\n")
     );
@@ -121,7 +121,7 @@ fn dream_jwt_crypto_matches_otp() {
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
     assert_eq!(
         dream, otp,
-        "DREAM JWT (HS256/RS256/ES256) diverged from OTP 29.0.1 -- a divergence \
+        "DREAM JWT (HS256/RS256/ES256) diverged from OTP 29.0.5 -- a divergence \
          routes into DREAM's crypto / public_key BIF layer"
     );
 }

@@ -70,7 +70,7 @@ impl AtomLowerer for TableLowerer<'_> {
 #[test]
 fn demonitor_flush_scrubs_already_fired_monitor() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("fired");

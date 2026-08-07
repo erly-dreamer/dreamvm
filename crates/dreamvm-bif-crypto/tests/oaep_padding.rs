@@ -1,20 +1,20 @@
 //! `crypto:public_encrypt/4` + `private_decrypt/4` (and the legacy
 //! `private_encrypt/4` + `public_decrypt/4`) RSA padding-mode differential
-//! battery, pinned against OTP 29.0.1 (`mise.toml`-pinned).
+//! battery, pinned against OTP 29.0.5 (`mise.toml`-pinned).
 //!
 //! ## What these tests pin
 //!
 //! 1. **OTP-cross-verify OAEP (the load-bearing KAT).** OAEP encryption is
 //!    randomised, so the ciphertext bytes cannot be a fixed vector for the
 //!    *encrypt* direction. Decryption is deterministic, so we embed a fixed RSA
-//!    key and OAEP ciphertexts *produced by OTP 29.0.1* and assert DREAM's
+//!    key and OAEP ciphertexts *produced by OTP 29.0.5* and assert DREAM's
 //!    `private_decrypt/4` recovers the plaintext byte-for-byte. This proves
 //!    DREAM's OAEP encoding (OAEP digest, MGF1 digest, label hashing, EME-OAEP
 //!    layout) matches OTP: an OTP ciphertext only decrypts if every parameter
 //!    agrees.
 //!
 //!    Pinned for the OAEP-digest sweep (`sha`, `sha256`, `sha384`, `sha512` --
-//!    OTP 29.0.1 accepts any built digest; DREAM previously accepted only
+//!    OTP 29.0.5 accepts any built digest; DREAM previously accepted only
 //!    `sha`), an OAEP **label**, and an OAEP run with a distinct MGF1 digest
 //!    (`rsa_oaep_md = sha256`, `rsa_mgf1_md = sha`).
 //!
@@ -28,7 +28,7 @@
 //!    the encrypt direction is internally consistent (and, combined with (1),
 //!    bidirectionally OTP-compatible).
 //!
-//! Vectors generated with OTP 29.0.1:
+//! Vectors generated with OTP 29.0.5:
 //! ```erlang
 //! {[E,N],[E,N,D,P1,P2|_]} = crypto:generate_key(rsa, {2048, 65537}),
 //! Msg = <<"DREAM OAEP cross-verify vector">>,
@@ -116,7 +116,7 @@ fn err_reason(r: Result<NativeOutcome, Exception>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Fixed RSA-2048 key + OTP-29.0.1-produced ciphertexts.
+// Fixed RSA-2048 key + OTP-29.0.5-produced ciphertexts.
 // ---------------------------------------------------------------------------
 
 const E_HEX: &str = "010001";

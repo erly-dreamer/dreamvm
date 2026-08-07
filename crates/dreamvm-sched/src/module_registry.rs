@@ -182,7 +182,7 @@ impl ModuleRegistry {
     /// `Arc<DreamModule>` and runs to completion (OTP's "old code keeps running"
     /// contract). The export registry is updated in lockstep: removing the
     /// module's current code makes its exports invisible to
-    /// `erlang:function_exported/3` (OTP 29.0.1 flips the answer `false` on
+    /// `erlang:function_exported/3` (OTP 29.0.5 flips the answer `false` on
     /// `code:delete`, before `code:purge`); a subsequent reload re-asserts the
     /// same exports via [`Self::register`].
     ///

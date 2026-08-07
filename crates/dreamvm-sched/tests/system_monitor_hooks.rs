@@ -139,7 +139,7 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 //
 // The fixture keeps the allocated list LIVE across the `garbage_collect/0`
 // call (it is consumed by `sum_tags/1` afterwards), so the retained-heap size
-// is what fires the hook -- matching OTP 29.0.1, where the same .erl shape
+// is what fires the hook -- matching OTP 29.0.5, where the same .erl shape
 // fires `large_heap` only when the data is live across the GC (a dead `_Big`
 // does NOT fire, verified against real `erl`).
 #[test]
@@ -201,7 +201,7 @@ fn system_monitor_long_message_queue_edges_fire() {
     // `await_edge/1` raises a fixture exception on a missing/out-of-order edge,
     // so a divergence surfaces as a test panic, never a silent pass.
     //
-    // OTP probe (29.0.1): driving the identical .erl logic in real `erl`
+    // OTP probe (29.0.5): driving the identical .erl logic in real `erl`
     // produces exactly `[true, false]` for one up/down cycle (see
     // `system_monitor_long_message_queue.erl` header).
     //
@@ -225,7 +225,7 @@ fn system_monitor_long_message_queue_edges_fire() {
 // `busy_dist_port` trigger stays unwired (distribution-port back-pressure is
 // chunks 4-5). What is pinned here with constructed-input tests is (a) the
 // option surface (`system_monitor/2` round-tripping both flags without badarg)
-// and (b) the TUPLE4 message shape both arms emit, against the OTP-29.0.1-probed
+// and (b) the TUPLE4 message shape both arms emit, against the OTP-29.0.5-probed
 // shapes. The `busy_port` recording half is covered end-to-end by
 // `dreamvm-port`'s `busy_port_command_records_suspend_event`; a full non-draining
 // `.beam` differential (a child that fills the OS pipe so the port stays busy
@@ -234,7 +234,7 @@ fn system_monitor_long_message_queue_edges_fire() {
 #[test]
 fn busy_port_options_round_trip_without_badarg() {
     // `system_monitor(Self, [busy_port, busy_dist_port, {long_message_queue,
-    // {2,5}}])` must succeed and parse into the snapshot. OTP 29.0.1 accepts
+    // {2,5}}])` must succeed and parse into the snapshot. OTP 29.0.5 accepts
     // the same option list (probed: read-back is
     // `[busy_dist_port, busy_port, {long_message_queue, {2,5}}]`).
     use dreamvm_bif_erlang::trace::{
@@ -276,7 +276,7 @@ fn busy_port_options_round_trip_without_badarg() {
 
 #[test]
 fn long_message_queue_invalid_watermark_pair_is_badarg() {
-    // OTP 29.0.1 (probed): `{long_message_queue, {5, 5}}` (Off >= On) is badarg;
+    // OTP 29.0.5 (probed): `{long_message_queue, {5, 5}}` (Off >= On) is badarg;
     // `{long_message_queue, false}` is valid (disables).
     use dreamvm_bif_erlang::trace::canonicalize_system_monitor_opts;
 
@@ -305,7 +305,7 @@ fn long_message_queue_invalid_watermark_pair_is_badarg() {
 #[test]
 fn busy_port_monitor_message_shape_matches_otp() {
     // The future-trigger message shape: `{monitor, SusPid, busy_port, Port}`
-    // and `{monitor, SusPid, busy_dist_port, Port}` (TUPLE4). OTP 29.0.1:
+    // and `{monitor, SusPid, busy_dist_port, Port}` (TUPLE4). OTP 29.0.5:
     // `monitor_generic(p, am_busy_port|am_busy_dist_port, spec)` ->
     // `TUPLE4(am_monitor, p->common.id, tag, Port)` (`erl_trace.c:1747-1761`).
     use dreamvm_sched::test_support::build_busy_port_monitor_msg_for_test;

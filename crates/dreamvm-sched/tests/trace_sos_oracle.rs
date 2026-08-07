@@ -3,7 +3,7 @@
 //!
 //! The design's section-1 flag rows listed `set_on_spawn` / `set_on_first_spawn`
 //! / `set_on_link` / `set_on_first_link` as "parsed; inheritance partial." This
-//! oracle pins the completed inheritance against OTP 29.0.1:
+//! oracle pins the completed inheritance against OTP 29.0.5:
 //!
 //!   * `set_on_spawn` (SOS): a parent traced with SOS propagates its trace
 //!     flags + tracer to EVERY child it spawns.
@@ -18,13 +18,13 @@
 //!
 //! The tracees are the committed `trace_sos_events.beam` / `trace_sol_events.beam`
 //! fixtures, compiled from `crates/dreamvm-test-fixtures/sources/*.erl` against
-//! the `mise.toml`-pinned OTP 29.0.1 (`cargo xtask gen-fixtures` +
+//! the `mise.toml`-pinned OTP 29.0.5 (`cargo xtask gen-fixtures` +
 //! `check-fixture-provenance`). The real `spawn` / `link` BIFs fire the real
 //! inheritance path; each inheriting child/target then runs the real
 //! `register` / `unregister` BIFs, firing the real procs hooks; and we assert on
 //! the actual trace tuples delivered to a tracer process's mailbox.
 //!
-//! ## Ground truth (probed against OTP 29.0.1, `escript` trace probe)
+//! ## Ground truth (probed against OTP 29.0.5, `escript` trace probe)
 //!
 //! The parent/linker is traced with `[procs, <Flag>]` + a dedicated tracer.
 //! Each inheriting child/target emits a `register` / `unregister` pair ON
@@ -301,7 +301,7 @@ fn render_term(t: &Term) -> String {
 // OTP delivers BOTH a parent `spawn` event AND a child `spawned` event when a
 // child inherits tracing via set_on_spawn. The child-side `spawned` event was
 // missing in DREAM (only the parent `spawn` was emitted). Probed against OTP
-// 29.0.1:
+// 29.0.5:
 //   {trace, Child, spawned, ParentPid, {trace_sos_events, child, [Name]}}
 // ---------------------------------------------------------------------------
 

@@ -532,7 +532,7 @@ mod tests {
         };
         assert_eq!(
             digest.to_string(),
-            "55725fbe96239865cfc7b2cfc92130e3203cc3d77a403b7e93bf702d47073e1c"
+            "28ba8494c35a3e9d9be93ddc2d2ef6e1ea5f6444e3f6999ff1235ebfe6e24dbe"
         );
         assert_eq!(
             RawBeamSha256::new(digest.into_bytes()),

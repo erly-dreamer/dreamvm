@@ -184,7 +184,7 @@ pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
 /// exactly on sub-byte values -- which is the correct OTP behaviour.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1` (line 209).
-/// Probed on OTP 29.0.1: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
+/// Probed on OTP 29.0.5: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
 pub fn bif_is_bitstring(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_bitstring()))
@@ -319,7 +319,7 @@ pub fn bif_is_record_1(term: Term) -> Result<Term, Exception> {
 /// makes this registration load-bearing for the interactive shell.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_2` (line 293).
-/// Verified against OTP 29.0.1 via `apply(erlang, is_record, [...])`:
+/// Verified against OTP 29.0.5 via `apply(erlang, is_record, [...])`:
 ///   {foo,1,2}/foo -> true; {foo}/foo -> true; {bar,1}/foo -> false;
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
@@ -357,7 +357,7 @@ pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
 /// - anything else (float, bignum, ...): `badarg`.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_3` (line 325).
-/// Verified against OTP 29.0.1 via `apply(erlang, is_record, [...])`:
+/// Verified against OTP 29.0.5 via `apply(erlang, is_record, [...])`:
 ///   {foo,1,2}/foo/3 -> true; {foo,1,2}/foo/2 -> false; {foo}/foo/1 -> true;
 ///   {foo,1}/foo/some_atom -> false; {foo,1}/foo/-1 -> false;
 ///   {foo,1}/foo/1.0 -> badarg; {foo,1}/foo/<bignum> -> badarg;
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn is_function_2_nonmatching_arity_is_false() {
-        // OTP 29.0.1: is_function(F/1, 0) -> false.
+        // OTP 29.0.5: is_function(F/1, 0) -> false.
         assert!(!is_true(
             &bif_is_function_2_inner(fun_of_arity(1), Term::int(0)).unwrap()
         ));
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn is_function_2_arity_256_is_false_not_badarg() {
-        // OTP 29.0.1: is_function(F/0, 256) -> false (NOT badarg). 256 is a
+        // OTP 29.0.5: is_function(F/0, 256) -> false (NOT badarg). 256 is a
         // valid non-negative arity argument; it just exceeds the fun-arity
         // ceiling so nothing matches.
         let r = bif_is_function_2_inner(fun_of_arity(0), Term::int(256)).unwrap();
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn is_function_2_positive_bignum_is_false_not_badarg() {
-        // OTP 29.0.1: is_function(F/0, <positive bignum>) -> false. A
+        // OTP 29.0.5: is_function(F/0, <positive bignum>) -> false. A
         // positive bignum is "OK, but can't possibly match".
         let huge = Term::bigint(BigInt::from(1u64) << 100);
         let r = bif_is_function_2_inner(fun_of_arity(0), huge).unwrap();
@@ -481,27 +481,27 @@ mod tests {
 
     #[test]
     fn is_function_2_negative_arity_is_badarg() {
-        // OTP 29.0.1: is_function(F/0, -1) -> badarg.
+        // OTP 29.0.5: is_function(F/0, -1) -> badarg.
         assert!(bif_is_function_2_inner(fun_of_arity(0), Term::int(-1)).is_err());
     }
 
     #[test]
     fn is_function_2_negative_bignum_is_badarg() {
-        // OTP 29.0.1: a negative bignum -> badarg.
+        // OTP 29.0.5: a negative bignum -> badarg.
         let neg = Term::bigint(-(BigInt::from(1u64) << 100i32));
         assert!(bif_is_function_2_inner(fun_of_arity(0), neg).is_err());
     }
 
     #[test]
     fn is_function_2_non_integer_arity_is_badarg() {
-        // OTP 29.0.1: is_function(F/0, a) -> badarg.
+        // OTP 29.0.5: is_function(F/0, a) -> badarg.
         let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
         assert!(bif_is_function_2_inner(fun_of_arity(0), a).is_err());
     }
 
     #[test]
     fn is_function_2_non_fun_first_arg_is_false() {
-        // OTP 29.0.1: is_function(x, 0) -> false.
+        // OTP 29.0.5: is_function(x, 0) -> false.
         let x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
         let r = bif_is_function_2_inner(x, Term::int(0)).unwrap();
         assert!(!is_true(&r));

@@ -2256,7 +2256,7 @@ mod tests {
     fn stderr_to_stdout_merges_child_stderr_into_data_stream() {
         // OTP's `stderr_to_stdout` option routes the child's stderr into the
         // same stream the owner receives as port data.  Validated against OTP
-        // 29.0.1: `open_port({spawn, "echo err 1>&2"}, [stderr_to_stdout])`
+        // 29.0.5: `open_port({spawn, "echo err 1>&2"}, [stderr_to_stdout])`
         // delivers `{P, {data, <<"err\n">>}}`.
         //
         // OTP: `erts/preloaded/src/erlang.erl` `stderr_to_stdout` option.
@@ -2523,7 +2523,7 @@ mod tests {
 
     #[test]
     fn line_mode_wraps_complete_line_as_eol() {
-        // OTP 29.0.1: open_port({spawn, "printf 'hello\\n'"}, [{line,80},binary])
+        // OTP 29.0.5: open_port({spawn, "printf 'hello\\n'"}, [{line,80},binary])
         // delivers {P, {data, {eol, <<"hello">>}}}.
         let handle = local_handle();
         let cfg = PortConfig {
@@ -2582,7 +2582,7 @@ mod tests {
 
     #[test]
     fn line_mode_splits_overlong_line_into_noeol_chunks() {
-        // OTP 29.0.1: open_port({spawn, "printf 'abcdefXY\\nZ'"}, [{line,3},...])
+        // OTP 29.0.5: open_port({spawn, "printf 'abcdefXY\\nZ'"}, [{line,3},...])
         // delivers [{noeol,<<"abc">>},{noeol,<<"def">>},{eol,<<"XY">>}] then the
         // trailing "Z" as {noeol,<<"Z">>} at EOF.
         let handle = local_handle();
@@ -2645,7 +2645,7 @@ mod tests {
     #[test]
     fn frame_packet_output_prepends_be_length_header() {
         // OTP `outputv` prepends a `pb`-byte big-endian length header.
-        // Verified against OTP 29.0.1: a {packet,2} `port_command(P, <<"hi">>)`
+        // Verified against OTP 29.0.5: a {packet,2} `port_command(P, <<"hi">>)`
         // puts `00 02 68 69` on the child's stdin (captured via `od`).
         // OTP: `erts/emulator/sys/unix/sys_drivers.c` line 1055.
         assert_eq!(
@@ -2750,7 +2750,7 @@ mod tests {
 
     #[test]
     fn line_mode_strips_crlf_but_keeps_lone_cr() {
-        // OTP 29.0.1: line mode drops the CR in a CRLF (only `\n` is the
+        // OTP 29.0.5: line mode drops the CR in a CRLF (only `\n` is the
         // delimiter) but keeps a lone CR not followed by `\n`.
         //   printf 'a\r\nx\ry\n' => [{eol,<<"a">>}, {eol,<<"x\ry">>}].
         // OTP: `erts/emulator/beam/io.c` `read_linebuf` CR-hold states.
@@ -2824,7 +2824,7 @@ mod tests {
         // newline at the top of `read_linebuf` before the FULL->NOEOL transition,
         // so the cap-length split lands one byte late.
         //
-        // OTP 29.0.1: open_port({spawn,"printf 'abc\\ndef\\n'"}, [{line,3},...])
+        // OTP 29.0.5: open_port({spawn,"printf 'abc\\ndef\\n'"}, [{line,3},...])
         // => [{eol,<<"abc">>}, {eol,<<"def">>}].
         let handle = local_handle();
         let cfg = PortConfig {
@@ -2854,7 +2854,7 @@ mod tests {
     fn exit_status_still_followed_by_port_exit_signal() {
         // With `exit_status` but no `eof`: OTP delivers `{Port, {exit_status,
         // N}}` AND then the `{'EXIT', Port, normal}` signal. The status message
-        // does not replace the exit signal. Probed against OTP 29.0.1.
+        // does not replace the exit signal. Probed against OTP 29.0.5.
         let handle = local_handle();
         let cfg = PortConfig {
             program: "/bin/true".to_string(),

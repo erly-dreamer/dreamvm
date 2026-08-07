@@ -1,5 +1,5 @@
 //! Differential test: `ets:last/1` and `ets:prev/2` on hash-backed tables
-//! (`set` and `bag`) must match OTP 29.0.1 semantics.
+//! (`set` and `bag`) must match OTP 29.0.5 semantics.
 //!
 //! ## The contract
 //!
@@ -49,7 +49,7 @@ use support::{TempFile, executable_tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -184,7 +184,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 fn dream_ets_hash_last_prev_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_ets_hash_last_prev_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_ets_hash_last_prev_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_driver();
@@ -192,7 +192,7 @@ fn dream_ets_hash_last_prev_matches_otp() {
     let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 10,
-        "sanity: OTP 29.0.1 ets-hash-last-prev driver emitted too few lines ({}); \
+        "sanity: OTP 29.0.5 ets-hash-last-prev driver emitted too few lines ({}); \
          driver likely failed:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -202,7 +202,7 @@ fn dream_ets_hash_last_prev_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM ets last/prev hash-table contract diverged from OTP 29.0.1.\n\
+        "DREAM ets last/prev hash-table contract diverged from OTP 29.0.5.\n\
          Root cause surface: dreamvm-ets::Table::last and ::prev for Hash backend.\n\
          OTP contract: last==first and prev==next for set/bag (erl_db_hash.c dispatch table)."
     );

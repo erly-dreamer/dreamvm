@@ -1,4 +1,4 @@
-//! ML-KEM (FIPS 203) -- differential KAT against OTP 29.0.1.
+//! ML-KEM (FIPS 203) -- differential KAT against OTP 29.0.5.
 //!
 //! These are the load-bearing cross-implementation tests required by ADR 0008:
 //! DREAM's RustCrypto `ml-kem` backend must reproduce, byte-for-byte, the
@@ -18,7 +18,7 @@
 //! ## Vector provenance
 //!
 //! Each `(EK, DK, CT, SS)` quad was generated on the `mise.toml`-pinned OTP
-//! 29.0.1 and verified reproducible there before capture:
+//! 29.0.5 and verified reproducible there before capture:
 //!
 //! ```erlang
 //! {Pub, Priv} = crypto:generate_key(mlkem768, []),
@@ -69,7 +69,7 @@ fn bytes_of(t: Term) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// OTP 29.0.1 golden vectors (the load-bearing KAT).
+// OTP 29.0.5 golden vectors (the load-bearing KAT).
 // ---------------------------------------------------------------------------
 
 const EK_512: &str = "CC150984DC2AA2637DB04138AFB13260A25DF0267749FC1C7017061E4C3C2CF1\
@@ -544,7 +544,7 @@ fn assert_decap_matches_otp(variant: &str, dk_hex: &str, ct_hex: &str, ss_hex: &
     assert_eq!(
         bytes_of(out),
         unhex(ss_hex),
-        "{variant}: DREAM decapsulate must reproduce OTP 29.0.1's shared secret byte-for-byte",
+        "{variant}: DREAM decapsulate must reproduce OTP 29.0.5's shared secret byte-for-byte",
     );
 }
 

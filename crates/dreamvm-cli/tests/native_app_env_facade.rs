@@ -58,7 +58,7 @@ fn atom(name: &str) -> Atom {
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -97,7 +97,7 @@ fn drive_entry(scheduler: &mut Scheduler, entry: &dreamvm_term::Pid) -> dreamvm_
 #[test]
 fn generated_accessor_reads_changes_from_the_live_application_controller() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: native app-env facade test needs mise OTP 29.0.1");
+        eprintln!("skip: native app-env facade test needs mise OTP 29.0.5");
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);

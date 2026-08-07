@@ -20,7 +20,7 @@
 //! authored by `cargo xtask gen-maps-oracle`, which drives the entry's
 //! `otp_expr` -- a complete Erlang expression that constructs the same canonical
 //! input, calls `maps:F(...)`, and applies the same projection -- through the
-//! pinned OTP 29.0.1 and captures OTP's actual output. This test's per-tag
+//! pinned OTP 29.0.5 and captures OTP's actual output. This test's per-tag
 //! projection must mirror that `otp_expr`, so DREAM and OTP are driven over
 //! identical inputs (the provenance pin is enforced below). See
 //! `crates/xtask/src/oracle/maps.rs` for the regenerator.
@@ -694,7 +694,7 @@ fn maps_oracle_passes() {
         .unwrap_or_else(|e| panic!("failed to parse oracle file {oracle_path}: {e}"));
 
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "oracle provenance otp_version mismatch"
     );
 
@@ -811,5 +811,5 @@ fn maps_oracle_file_loads_cleanly() {
         !oracle.entries.is_empty(),
         "oracle must contain at least one entry"
     );
-    assert_eq!(oracle.provenance.otp_version, "29.0.1");
+    assert_eq!(oracle.provenance.otp_version, "29.0.5");
 }

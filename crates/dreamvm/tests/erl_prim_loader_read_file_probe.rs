@@ -26,7 +26,7 @@
 //! to disk, and we assert the returned `{ok, Bin}` binary equals the bytes on
 //! disk (and that a missing path returns the bare `error` atom).
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `erts/preloaded/src/erl_prim_loader.erl:295-299` -- `read_file/1` ->
 //!   `check_file_result(read_file, File, client_or_request(read_file, File))`.

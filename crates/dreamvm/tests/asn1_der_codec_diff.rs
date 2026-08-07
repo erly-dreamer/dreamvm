@@ -1,5 +1,5 @@
 //! End-to-end probe: an asn1ct-compiled DER codec encodes a battery of
-//! edge-case ASN.1 types byte-identically on DREAM vs C BEAM (OTP 29.0.1),
+//! edge-case ASN.1 types byte-identically on DREAM vs C BEAM (OTP 29.0.5),
 //! exercising the asn1 runtime + DER canonicalization the whole way down to
 //! `dreamvm-bif-asn1`'s `encode_ber_tlv` primitive.
 //!
@@ -34,7 +34,7 @@
 //! Captured under `mise exec erlang -- escript` driving `DeepCodec:encode/2`
 //! over the identical values (see `REFERENCE`). The spec is compiled fresh
 //! here with the same pinned `erlc`, so the codec `.beam` DREAM runs is the
-//! one OTP 29.0.1 emits.
+//! one OTP 29.0.5 emits.
 //!
 //! ## Skips when OTP is unavailable
 //!
@@ -252,7 +252,7 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// The asn1ct DER codec encodes every edge-case type byte-identically to
-/// OTP 29.0.1 while running on DREAM.
+/// OTP 29.0.5 while running on DREAM.
 #[test]
 fn deep_der_codec_encodes_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -352,7 +352,7 @@ fn deep_der_codec_encodes_byte_identical_to_otp() {
 
     assert!(
         failures.is_empty(),
-        "DeepCodec DER encode diverged from OTP 29.0.1:\n{}",
+        "DeepCodec DER encode diverged from OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }

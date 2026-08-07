@@ -28,7 +28,7 @@
 //!
 //! # OTP reference (informational, documented in gc_accounting_oracle.toml)
 //!
-//! OTP 29.0.1 observes:
+//! OTP 29.0.5 observes:
 //! - `gc_stress(500)` result = 377250 (exact).
 //! - `process_info(minor_gcs)` delta ~= 60 (top-level) or ~= 177 (spawned).
 //! - `process_info(reductions)` delta ~= 176000.
@@ -202,7 +202,7 @@ fn gc_stats_probe_reductions_increase_during_computation() {
 /// mechanism (SLOT_BUDGET=4000 per slot) ensures at least one instruction
 /// per slot contributes to the counter.
 ///
-/// OTP 29.0.1 observes: `reductions_after - reductions_before ~= 176000`
+/// OTP 29.0.5 observes: `reductions_after - reductions_before ~= 176000`
 /// (each gc_stress step exercises ~352 reduction-equivalent instructions
 /// at the OTP counting granularity). DREAM's value is expected to be
 /// comparable; this lower bound (500) just ensures the counter is live.
@@ -220,7 +220,7 @@ fn gc_stats_probe_reductions_delta_exceeds_minimum() {
     assert!(
         delta >= 500,
         "reductions delta for gc_stress(500) must be >= 500: got delta={delta} \
-         (before={reds_before}, after={reds_after}); OTP 29.0.1 reference delta ~= 176000"
+         (before={reds_before}, after={reds_after}); OTP 29.0.5 reference delta ~= 176000"
     );
 }
 
@@ -307,7 +307,7 @@ fn process_heap_minor_gc_count_resets_after_major_gc() {
 /// This pins the formula constants independently of K3 implementation.
 /// If B1 or B3 accidentally changes the formula divisors, this fails.
 ///
-/// Verified against OTP 29.0.1:
+/// Verified against OTP 29.0.5:
 ///   `GcCost = fun(L, R) -> Reds = L div 10 + R div 100, if Reds < 1 -> 1; true -> Reds end end`
 ///   GcCost(0, 0)   = 1, GcCost(10, 0) = 1, GcCost(100, 0) = 10,
 ///   GcCost(50, 50) = 5, GcCost(9, 0)  = 1, GcCost(0, 99)  = 1.
@@ -317,7 +317,7 @@ fn otp_gc_cost(live_words: usize, resize_words: usize) -> usize {
 
 #[test]
 fn gc_cost_formula_constants_are_stable() {
-    // Verified against OTP 29.0.1 (erl_gc.c:219-234).
+    // Verified against OTP 29.0.5 (erl_gc.c:219-234).
     assert_eq!(otp_gc_cost(0, 0), 1, "floor: min cost is 1");
     assert_eq!(otp_gc_cost(9, 0), 1, "9/10=0, floor to 1");
     assert_eq!(otp_gc_cost(10, 0), 1, "10/10=1");

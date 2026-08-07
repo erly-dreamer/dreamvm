@@ -21,7 +21,7 @@
 //!      must-fix (a process must not monopolise a scheduler unboundedly longer
 //!      than C BEAM). Modelled on `ho_bif_preempt.rs::long_sort_interleaves`.
 //!
-//! OTP 29.0.1 reference shape (captured from the same fixture, for context --
+//! OTP 29.0.5 reference shape (captured from the same fixture, for context --
 //! NOT asserted as equality):
 //!   length: small ~25204  large ~250204  (ratio ~9.9; n/16)
 //!   append: small ~27606  large ~210183  (ratio ~7.6; n/32)
@@ -29,7 +29,7 @@
 //!   l2b:    small ~100025 large ~1000000 (ratio ~10.0; n/8)
 //!   interleave markers: ~17M (plenty)
 //!
-//! ADR 0008: real `.beam` fixture compiled against OTP 29.0.1.
+//! ADR 0008: real `.beam` fixture compiled against OTP 29.0.5.
 
 use dreamvm::Vm;
 use dreamvm_term::ReprView;
@@ -1090,13 +1090,13 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
 ///      a deep-walk-derived charge does.
 ///
 ///   2. FLAT-GUARD -- `term_to_binary/1` stays FLAT even on a 10x-larger deep
-///      term, matching OTP 29.0.1 (measured: small=34, large=34, ratio 1.0).
+///      term, matching OTP 29.0.5 (measured: small=34, large=34, ratio 1.0).
 ///      OTP charges `term_to_binary` ~1 reduction regardless of term size;
 ///      charging it proportionally would DIVERGE from C BEAM (BEAM-compat is
 ///      non-negotiable). This guard fails if a future change wrongly makes
 ///      `term_to_binary` size-proportional.
 ///
-/// OTP 29.0.1 reference (same fixture, NOT asserted equal):
+/// OTP 29.0.5 reference (same fixture, NOT asserted equal):
 ///   phash2:         small ~1444  large ~14105 (ratio ~9.8)
 ///   binary_to_term: small ~6551  large ~14608 (ratio ~2.2)
 ///   term_to_binary: small ~34    large ~34    (ratio ~1.0  -- FLAT)
@@ -1136,7 +1136,7 @@ fn reductions_grow_with_deep_term_size_for_walk_bifs() {
     assert!(
         t2b_large < t2b_small * 3 / 2 + 4,
         "term_to_binary/1 must stay FLAT across a 10x-larger deep term to match \
-         OTP 29.0.1 (small={t2b_small}, large={t2b_large}, ratio={:.2}). A \
+         OTP 29.0.5 (small={t2b_small}, large={t2b_large}, ratio={:.2}). A \
          materially larger LARGE delta means it was wrongly made \
          size-proportional -- OTP charges ~1 reduction regardless of term size, \
          so a proportional charge here DIVERGES from C BEAM.",

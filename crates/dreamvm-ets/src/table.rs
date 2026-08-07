@@ -1358,7 +1358,7 @@ pub struct Table {
     ///
     /// OTP source: `erl_db.c::make_tid` / `ets_info_2` `am_id` case:
     ///   `RETVAL(tb->common.id)` where `tb->common.id` is the magic-ref.
-    /// Verified on OTP 29.0.1:
+    /// Verified on OTP 29.0.5:
     ///   T = ets:new(t,[]), T =:= ets:info(T, id), is_reference(ets:info(T, id)).
     ///
     /// `None` only for tables created directly in unit tests (before the
@@ -2950,7 +2950,7 @@ impl Table {
     ) -> Result<bool, EtsError> {
         // Restriction: only set / ordered_set. OTP `ets:update_element/3` on a
         // bag raises a plain `badarg` with NO `cause` sub-key (verified against
-        // OTP 29.0.1 -- unlike `update_counter`, which uses `table_type` here).
+        // OTP 29.0.5 -- unlike `update_counter`, which uses `table_type` here).
         if self.options.table_type.is_bag() {
             return Err(EtsError::BadArg);
         }
@@ -4207,7 +4207,7 @@ mod tests {
     //   prev = next   (db_next_hash,  /* prev == next  */)
     //
     // These tests prove DREAM matches that contract on set/bag tables.
-    // Probed live against OTP 29.0.1 via escript to confirm the expected
+    // Probed live against OTP 29.0.5 via escript to confirm the expected
     // behaviour (ets:first == ets:last on a two-key set; ets:prev returns
     // the same key as ets:next for a given key).
     // -----------------------------------------------------------------------
@@ -4269,10 +4269,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ordered_set canonical-term-order differential battery (vs OTP 29.0.1)
+    // ordered_set canonical-term-order differential battery (vs OTP 29.0.5)
     //
     // ordered_set iteration follows the BEAM canonical term order EXACTLY.
-    // Each assertion below was probed live against the pinned OTP 29.0.1
+    // Each assertion below was probed live against the pinned OTP 29.0.5
     // (via `escript`); the expected key ordering is OTP's actual output, not
     // a guess. These exercise the corners the numeric-tie tests do not: the
     // cross-type rank ladder, tuple-arity-first ordering, map-size-first
@@ -4309,7 +4309,7 @@ mod tests {
             .collect()
     }
 
-    // The cross-type rank ladder. Live OTP 29.0.1:
+    // The cross-type rank ladder. Live OTP 29.0.5:
     //   number < atom < tuple < map < nil < list < bitstring
     // (reference/fun/port/pid sit between atom and tuple but need identity
     // terms a unit Table cannot mint deterministically, so they are covered
@@ -4349,7 +4349,7 @@ mod tests {
         );
     }
 
-    // Tuples sort by ARITY first, then element-wise. Live OTP 29.0.1 over
+    // Tuples sort by ARITY first, then element-wise. Live OTP 29.0.5 over
     // keys [{2},{1,1},{1},{1,0},{3}] -> [{1},{2},{3},{1,0},{1,1}].
     #[test]
     fn ordered_set_tuple_arity_first_order_matches_otp() {
@@ -4372,7 +4372,7 @@ mod tests {
         assert_eq!(keys, expected, "tuples sort by arity first, then elements");
     }
 
-    // Maps sort by SIZE first, then by keys, then by values. Live OTP 29.0.1
+    // Maps sort by SIZE first, then by keys, then by values. Live OTP 29.0.5
     // over [#{a=>2},#{a=>1},#{a=>1,b=>1},#{}] ->
     //   [#{}, #{a=>1}, #{a=>2}, #{a=>1,b=>1}].
     #[test]
@@ -4398,7 +4398,7 @@ mod tests {
     }
 
     // Big and small integers, including negative, sort by numeric value with
-    // no type split. Live OTP 29.0.1 over [-(1 bsl 70), 1 bsl 70, 0, -1, 1] ->
+    // no type split. Live OTP 29.0.5 over [-(1 bsl 70), 1 bsl 70, 0, -1, 1] ->
     //   [-1180591620717411303424, -1, 0, 1, 1180591620717411303424].
     #[test]
     fn ordered_set_bignum_sign_order_matches_otp() {
@@ -4436,7 +4436,7 @@ mod tests {
     }
 
     fn ordered_numeric_alias_boundary_cases() -> Vec<(&'static str, Term, Term)> {
-        // Pinned OTP 29.0.1 keeps one row and returns the same replacement
+        // Pinned OTP 29.0.5 keeps one row and returns the same replacement
         // through either representation for each boundary below. Its ordered
         // table compares keys through erl_db_tree.c::cmp_key_eq and CMP(...).
         let two_pow_63 = NumBigInt::from(1u8) << 63;
@@ -4474,7 +4474,7 @@ mod tests {
     // an integer that are numerically equal alias to the SAME key, exactly as
     // OTP's AVL tree does (`erl_db_tree.c::cmp_key_eq`: `CMP(key, obj_key) == 0`).
     // Inserting `{1, _}` then `{1.0, _}` must overwrite, leaving one row whose
-    // stored key follows the most recent insert.  Live OTP 29.0.1:
+    // stored key follows the most recent insert.  Live OTP 29.0.5:
     //   ets:insert(O, {1, int}), ets:insert(O, {1.0, float}) -> [{1.0, float}].
     #[test]
     fn ordered_set_int_and_float_keys_alias() {
@@ -4629,7 +4629,7 @@ mod tests {
     }
 
     // Distinct numeric keys (int and float) must still interleave by numeric
-    // value in iteration order, not segregate by type.  Live OTP 29.0.1:
+    // value in iteration order, not segregate by type.  Live OTP 29.0.5:
     //   [{1,_},{2,_},{2.5,_},{3,_}] for keys 3, 1, 2, 2.5.
     #[test]
     fn ordered_set_mixed_numeric_keys_sort_by_value() {
@@ -4674,7 +4674,7 @@ mod tests {
         }
     }
 
-    /// Pinned OTP 29.0.1 keeps its physical ETS AVL topology when an internal
+    /// Pinned OTP 29.0.5 keeps its physical ETS AVL topology when an internal
     /// identity's visible node changes, then searches that topology using the
     /// current comparison. The reusable traversal stack is observable across
     /// consecutive `prev/2` calls. This pins every ETS field in the committed

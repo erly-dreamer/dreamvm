@@ -18,7 +18,7 @@
 //! BEAM-compat divergence: a force-killed child would refuse to die, hanging
 //! supervisor shutdown.
 //!
-//! OTP 29.0.1 oracle (verified live, `erlc` + `mise exec erlang -- escript`):
+//! OTP 29.0.5 oracle (verified live, `erlc` + `mise exec erlang -- escript`):
 //!   probe_after_infinity/0 -> killed
 //!   probe_after_timeout/0  -> killed
 //!   probe_plain_receive/0  -> killed

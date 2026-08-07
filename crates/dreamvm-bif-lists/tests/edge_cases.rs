@@ -199,7 +199,7 @@ fn seq_3_normal_small_range_unaffected() {
 // immediate range is a boxed bignum (ReprView::BigInt), so the seq guards
 // must accept it -- the small/big boundary is non-observable. Pre-fix the
 // First/Last/Inc match arms saw only ReprView::Int and wrongly badarg'd.
-// Probed on OTP 29.0.1:
+// Probed on OTP 29.0.5:
 //   lists:seq(1 bsl 61, (1 bsl 61) + 3)
 //     -> [2305843009213693952, ..., 2305843009213693955]
 //   lists:seq(1 bsl 61, (1 bsl 61) + 10, 5)

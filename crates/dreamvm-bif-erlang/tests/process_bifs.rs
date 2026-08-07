@@ -1394,7 +1394,7 @@ fn spawn_monitor_3_non_list_args_raises_badarg() {
 // ---------------------------------------------------------------------------
 // erlang:start_timer/send_after -- the OTP upper time-bound (ERTS_MONOTONIC_END)
 //
-// OTP 29.0.1 rejects a relative `Time` (or an absolute deadline) that would
+// OTP 29.0.5 rejects a relative `Time` (or an absolute deadline) that would
 // place the timer past `ERTS_MONOTONIC_END` with `error:badarg`
 // (`fvalue = am_time`), NOT a silently-saturated never-firing timer. Verified
 // against the mise-pinned OTP: `erlang:system_info(end_time)` converted to
@@ -1605,14 +1605,14 @@ fn start_timer_3_small_time_still_succeeds() {
 }
 
 // ---------------------------------------------------------------------------
-// Timer BIF contract battery (differential vs OTP 29.0.1)
+// Timer BIF contract battery (differential vs OTP 29.0.5)
 //
 // These assert the OBSERVABLE CONTRACTS -- message SHAPES, return-value forms,
 // cancel/read remaining-ms-or-false, and the `{abs, true}` option -- never an
 // exact elapsed time. The real timer wheel + `ProcessTable::expire_timers` are
 // driven with an explicit `now` so expiry is deterministic (no sleep, no
 // flakiness), matching the wheel's time-source-agnostic design. Contracts were
-// captured live from `mise exec erlang -- escript` on OTP 29.0.1; each test
+// captured live from `mise exec erlang -- escript` on OTP 29.0.5; each test
 // names the verified shape.
 // ---------------------------------------------------------------------------
 
@@ -2230,7 +2230,7 @@ fn start_timer_abs_true_zero_deadline_fires_immediately() {
 /// DIVERGENCE FIX: OTP rejects an `{abs, true}` deadline BELOW
 /// `ERTS_MONOTONIC_BEGIN` with `badarg` -- it does NOT clamp. DREAM's monotonic
 /// epoch starts at 0, so a NEGATIVE absolute deadline is below BEGIN and must
-/// raise `badarg`. Verified live against OTP 29.0.1:
+/// raise `badarg`. Verified live against OTP 29.0.5:
 ///   erlang:start_timer(NegBelowBegin, self(), m, [{abs, true}]) -> {error, badarg}
 /// (the pre-fix DREAM clamped a negative abs deadline to 0 and armed a
 /// fires-immediately timer -- a silent divergence).

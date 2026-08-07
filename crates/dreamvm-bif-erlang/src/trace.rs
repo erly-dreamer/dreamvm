@@ -1505,7 +1505,7 @@ fn apply_trace_pattern_body_with_exports(
     // enumerates the target module's code-info function table (the exported
     // subset for the default `global` scope; ALL functions for `[local]` and
     // for the `[call_count]`/`[call_time]`/`[call_memory]` breakpoint flags --
-    // confirmed against OTP 29.0.1: `trace_pattern({ordsets,'_','_'}, true, [])`
+    // confirmed against OTP 29.0.5: `trace_pattern({ordsets,'_','_'}, true, [])`
     // -> 23 exported, `[local]` and `[call_count]` -> 25 all) and applies the
     // breakpoint to each match. DREAM stores the wildcard once (the per-call
     // dispatch matches it correctly at every covered call site) and derives the
@@ -2117,7 +2117,7 @@ pub(crate) fn trace_info_body(
             // `true` for an unconditional pattern (Enable), `false` for
             // uninstalled, or the match-spec list for a custom MS.
             //
-            // Proved against OTP 29.0.1:
+            // Proved against OTP 29.0.5:
             //   trace_info(send, match_spec) -> {match_spec,true}   (after true)
             //   trace_info(send, match_spec) -> {match_spec,false}  (uninstalled)
             if item_name != "match_spec" {
@@ -2278,7 +2278,7 @@ fn trace_info_mfa_item_with_key(
             // Return the per-pid call-time accumulators for the given MFA.
             //
             // OTP semantics (`trace_info({M,F,A}, call_time)`, verified against
-            // escript on OTP 29.0.1):
+            // escript on OTP 29.0.5):
             //   - `{call_time, [{Pid, Count, Sec, USec}, ...]}` when timing is
             //     enabled for this MFA and at least one call was recorded.
             //   - `{call_time, []}` when timing is enabled but no calls have
@@ -3271,7 +3271,7 @@ pub fn bif_system_monitor_0() -> Result<Term, Exception> {
 /// `NIL` before the validation loop, neither the receiver nor the options are
 /// checked once clearing is selected.
 ///
-/// Probed on the pinned OTP 29.0.1, each after arming
+/// Probed on the pinned OTP 29.0.5, each after arming
 /// `{self(), [{long_gc, 100}]}`:
 ///
 /// ```erlang
@@ -4592,7 +4592,7 @@ pub fn emit_exit_event(
 /// maps to OTP's `wordsize` metric: passed to `trace_gc` as `size`,
 /// which is prepended as `{wordsize, size}` -- `erl_trace.c:1462`).
 ///
-/// `Info` is a 12-key proplist matching OTP 29.0.1's exact key order and
+/// `Info` is a 12-key proplist matching OTP 29.0.5's exact key order and
 /// names (`erts_process_gc_info` output, with `{wordsize, heap_words}`
 /// prepended). Keys whose values DREAM does not yet account for are emitted
 /// as 0 so that tooling pattern-matching on the key names never receives a
@@ -4608,7 +4608,7 @@ pub fn emit_exit_event(
 ///   `bin_vheap_size`, `bin_vheap_block_size`, `bin_old_vheap_size`,
 ///   `bin_old_vheap_block_size`.
 ///
-/// Verified against OTP 29.0.1:
+/// Verified against OTP 29.0.5:
 ///   key order = `[wordsize, old_heap_block_size, heap_block_size, mbuf_size,
 ///                 recent_size, stack_size, old_heap_size, heap_size,
 ///                 bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
@@ -4626,7 +4626,7 @@ pub fn emit_gc_event(
     let kv = |k: &str, v: i64| Term::tuple(vec![atom_named(k), Term::int(v)]);
     let n = heap_words as i64;
     // Build the list tail-first (rightmost cons is the innermost).
-    // OTP key order (verified against 29.0.1):
+    // OTP key order (verified against 29.0.5):
     //   wordsize, old_heap_block_size, heap_block_size, mbuf_size,
     //   recent_size, stack_size, old_heap_size, heap_size,
     //   bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
@@ -5413,7 +5413,7 @@ mod tests {
     }
 
     /// The GC info proplist must contain all 12 OTP-verified keys in the
-    /// correct order, matching the OTP 29.0.1 `trace_gc` output exactly.
+    /// correct order, matching the OTP 29.0.5 `trace_gc` output exactly.
     ///
     /// OTP: `erts_process_gc_info` prepended with `{wordsize, size}` produces:
     ///   `[{wordsize,N}, {old_heap_block_size,_}, {heap_block_size,_},
@@ -5421,7 +5421,7 @@ mod tests {
     ///     {heap_size,N}, {bin_vheap_size,_}, {bin_vheap_block_size,_},
     ///     {bin_old_vheap_size,_}, {bin_old_vheap_block_size,_}]`
     ///
-    /// Verified against OTP 29.0.1 (gc_info_check.erl).
+    /// Verified against OTP 29.0.5 (gc_info_check.erl).
     #[test]
     fn emit_gc_event_info_proplist_has_otp_keys() {
         let _vm = VmGuard::new();
@@ -5474,7 +5474,7 @@ mod tests {
         assert_eq!(
             pairs.len(),
             expected_keys.len(),
-            "GC proplist must have {} keys (OTP 29.0.1 shape), got {:?}",
+            "GC proplist must have {} keys (OTP 29.0.5 shape), got {:?}",
             expected_keys.len(),
             pairs
         );
@@ -5816,7 +5816,7 @@ mod tests {
     /// list (`[]`), distinct from `false` (not enabled).
     ///
     /// OTP: a matched function with no recorded samples reads back as
-    /// `{call_time, []}` (verified against escript on OTP 29.0.1); only a
+    /// `{call_time, []}` (verified against escript on OTP 29.0.5); only a
     /// not-traced function reads `{call_time, false}`. `eprof.erl:668` /
     /// `:678` branch on exactly this `[]` vs `false` distinction.
     #[test]
@@ -6542,7 +6542,7 @@ mod tests {
     /// reports each matching session as `{Name, Index}`, where `Index` is the
     /// 0-based rank of the session in the live custom-session list (not the
     /// allocation id, which the global allocator never resets). Pins the three
-    /// target forms against the OTP 29.0.1 contract captured in
+    /// target forms against the OTP 29.0.5 contract captured in
     /// `trace_session_smoke.erl::session_info_probe/0`.
     #[test]
     fn session_info_enumerates_matching_sessions() {
@@ -7118,7 +7118,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // system_monitor / system_profile canonicalisation (vs OTP 29.0.1)
+    // system_monitor / system_profile canonicalisation (vs OTP 29.0.5)
     // -----------------------------------------------------------------------
 
     /// Render a canonicalised option list as the `~p`-style atom/tuple tokens so
@@ -7154,7 +7154,7 @@ mod tests {
 
     /// `system_monitor` settings come back in OTP's FIXED order (not the
     /// caller's), with `large_heap` clamped to a minimum of `16384` and
-    /// `long_gc` / `long_schedule` to `1`. Proved against OTP 29.0.1
+    /// `long_gc` / `long_schedule` to `1`. Proved against OTP 29.0.5
     /// (`system_monitor(Self, [{long_gc,100},{large_heap,1000},busy_port,
     /// busy_dist_port])` reads back
     /// `[busy_dist_port,busy_port,{large_heap,16384},{long_gc,100}]`).
@@ -7182,7 +7182,7 @@ mod tests {
     }
 
     /// A `false` threshold value removes the option; `{long_gc, 0}` clamps to
-    /// `1`. Proved against OTP 29.0.1 (`{large_heap, false}` -> `[]`,
+    /// `1`. Proved against OTP 29.0.5 (`{large_heap, false}` -> `[]`,
     /// `{long_gc, 0}` -> `[{long_gc, 1}]`).
     #[test]
     fn system_monitor_false_removes_and_zero_clamps() {
@@ -7201,7 +7201,7 @@ mod tests {
     }
 
     /// An unrecognised `system_monitor` option is `badarg`. Proved against OTP
-    /// 29.0.1 (`system_monitor(Self, [bogus])` -> `error:badarg`).
+    /// 29.0.5 (`system_monitor(Self, [bogus])` -> `error:badarg`).
     #[test]
     fn system_monitor_unknown_option_is_badarg() {
         let bad = Term::cons(atom("bogus"), nil());
@@ -7255,7 +7255,7 @@ mod tests {
 
     /// `system_profile` settings come back in OTP's FIXED order
     /// `[exclusive, scheduler, runnable_procs, runnable_ports]` and DROP the
-    /// timestamp options from the read-back. Proved against OTP 29.0.1.
+    /// timestamp options from the read-back. Proved against OTP 29.0.5.
     #[test]
     fn system_profile_canonical_order_drops_timestamp() {
         // [runnable_procs, scheduler, runnable_ports, exclusive, timestamp]
@@ -7278,7 +7278,7 @@ mod tests {
     }
 
     /// An unrecognised `system_profile` option is `badarg`. Proved against OTP
-    /// 29.0.1 (`system_profile(Self, [bogus])` -> `error:badarg`).
+    /// 29.0.5 (`system_profile(Self, [bogus])` -> `error:badarg`).
     #[test]
     fn system_profile_unknown_option_is_badarg() {
         let bad = Term::cons(atom("bogus_opt"), nil());
@@ -7286,13 +7286,13 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // trace_info(send|receive, match_spec) -- OTP 29.0.1 shape verification
+    // trace_info(send|receive, match_spec) -- OTP 29.0.5 shape verification
     //
     // OTP: erlang:trace_info(send, match_spec) -> {match_spec, false} when no
     // pattern installed; -> {match_spec, true} when trace_pattern(send, true, []);
     // -> {match_spec, [MS]} when trace_pattern(send, [{...}], []).
     //
-    // Proved against OTP 29.0.1:
+    // Proved against OTP 29.0.5:
     //   erlang:trace_info(send, match_spec) -> {match_spec,true}   (after true)
     //   erlang:trace_info(send, match_spec) -> {match_spec,false}  (not installed)
     // (erl_bif_trace.c:2500 trace_info_event -- only match_spec is a valid item)
@@ -7300,7 +7300,7 @@ mod tests {
 
     /// Before any pattern: `trace_info(send, match_spec)` -> `{match_spec, false}`.
     ///
-    /// OTP 29.0.1: `erlang:trace_info(send, match_spec)` on a node with no
+    /// OTP 29.0.5: `erlang:trace_info(send, match_spec)` on a node with no
     /// send pattern set returns `{match_spec, false}`.
     #[test]
     fn trace_info_send_match_spec_returns_false_when_unset() {
@@ -7328,7 +7328,7 @@ mod tests {
     /// After `trace_pattern(send, true, [])`: `trace_info(send, match_spec)` ->
     /// `{match_spec, true}`.
     ///
-    /// OTP 29.0.1: `erlang:trace_pattern(send, true, [])`,
+    /// OTP 29.0.5: `erlang:trace_pattern(send, true, [])`,
     /// `erlang:trace_info(send, match_spec)` -> `{match_spec, true}`.
     #[test]
     fn trace_info_send_match_spec_returns_true_after_pattern_true() {
@@ -7392,7 +7392,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // system_monitor/1,2 -- the clearing paths
     //
-    // Expected results probed on the pinned OTP 29.0.1; see the doc comment on
+    // Expected results probed on the pinned OTP 29.0.5; see the doc comment on
     // `apply_system_monitor` for the transcript.
     // -----------------------------------------------------------------------
 

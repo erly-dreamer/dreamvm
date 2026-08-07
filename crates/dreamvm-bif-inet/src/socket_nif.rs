@@ -876,7 +876,7 @@ impl PrimSocketRegistry {
             match slot.domain {
                 SockDomain::Inet => counters.num_dinet += 1,
                 SockDomain::Inet6 => counters.num_dinet6 += 1,
-                // OTP 29.0.1 increments its AF_LOCAL descriptors under the
+                // OTP 29.0.5 increments its AF_LOCAL descriptors under the
                 // IPv6 counter and leaves `num_dlocal` at zero. This is an
                 // upstream typo, but these counters are observable and the
                 // pinned behavior is the compatibility contract.
@@ -8094,7 +8094,7 @@ mod tests {
         assert!(protocol_number(&atom("not_a_protocol")).is_err());
     }
 
-    /// OTP 29.0.1 differential, captured with the `mise.toml`-pinned `erl`:
+    /// OTP 29.0.5 differential, captured with the `mise.toml`-pinned `erl`:
     /// `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay` each set to
     /// `true` and immediately read back as `{ok,true}`.
     #[test]
@@ -8155,7 +8155,7 @@ mod tests {
             ok_tuple(atom("true"))
         );
 
-        // OTP 29.0.1 exposes the host's protocol-specific failures rather than
+        // OTP 29.0.5 exposes the host's protocol-specific failures rather than
         // treating a supported option as applicable to every socket type.
         let nodelay = socket_option("tcp", "nodelay");
         assert_eq!(
@@ -8640,7 +8640,7 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
-    /// OTP 29.0.1 returns these structured `invalid` values. In particular,
+    /// OTP 29.0.5 returns these structured `invalid` values. In particular,
     /// an atom-pair is not sufficient reason for `setopt` to report `ok`.
     #[test]
     fn modern_socket_setopt_rejects_read_only_unknown_and_bad_values() {

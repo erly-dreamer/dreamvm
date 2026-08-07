@@ -1,4 +1,4 @@
-//! SRP key generation and agreement parity with OTP 29.0.1.
+//! SRP key generation and agreement parity with OTP 29.0.5.
 //!
 //! The known-answer values come from `lib/crypto/test/crypto_SUITE.erl`
 //! (`srp6a_smaller_prime/0`). The small SRP-3 and SRP-6 cases were also

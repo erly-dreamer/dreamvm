@@ -1,4 +1,4 @@
-//! ML-DSA (FIPS 204) -- differential cross-verification against OTP 29.0.1.
+//! ML-DSA (FIPS 204) -- differential cross-verification against OTP 29.0.5.
 //!
 //! These are the load-bearing cross-implementation tests required by ADR 0008:
 //! two *independent* FIPS 204 implementations must agree, not DREAM with itself.
@@ -18,7 +18,7 @@
 //! ## Vector provenance
 //!
 //! Each `(pk, sk, sig)` triple in `tests/fixtures/mldsa/` was generated on the
-//! `mise.toml`-pinned OTP 29.0.1 over the message in `msg.txt`:
+//! `mise.toml`-pinned OTP 29.0.5 over the message in `msg.txt`:
 //!
 //! ```erlang
 //! {Pub, Priv} = crypto:generate_key(mldsa65, []),
@@ -134,7 +134,7 @@ fn run_set(set: &str, pk_len: usize, sk_len: usize, sig_len: usize) {
     let otp_sig = fixture(&format!("{set}_sig.hex"));
     let m = msg();
 
-    // FIPS 204 encoded sizes match OTP 29.0.1 byte-for-byte.
+    // FIPS 204 encoded sizes match OTP 29.0.5 byte-for-byte.
     assert_eq!(pk.len(), pk_len, "{set} pub key size");
     assert_eq!(sk.len(), sk_len, "{set} priv key size");
     assert_eq!(otp_sig.len(), sig_len, "{set} signature size");

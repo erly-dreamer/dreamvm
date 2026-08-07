@@ -24,7 +24,7 @@
 //!   process returns the real result.
 //!
 //! Both tests use real `.beam` files compiled by the `mise`-pinned OTP `erlc`
-//! (29.0.1). The tests skip cleanly if `erlc` is not installed.
+//! (29.0.5). The tests skip cleanly if `erlc` is not installed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,7 +41,7 @@ use dreamvm_term::{ReprView, Term};
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 29.0.1).
+/// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 29.0.5).
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
@@ -157,7 +157,7 @@ fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Outcome {
 #[test]
 fn embedded_missing_module_raises_undef() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("emb-undef");
@@ -224,7 +224,7 @@ fn embedded_missing_module_raises_undef() {
 #[test]
 fn interactive_missing_module_lazy_loads() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("int-lazy");

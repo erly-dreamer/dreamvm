@@ -53,7 +53,7 @@ fn fixture() -> tempfile::TempDir {
               {primLoad,[gamma]}]}.
 "#,
     );
-    write(&root.join("releases/29/OTP_VERSION"), b"29.0.1\n");
+    write(&root.join("releases/29/OTP_VERSION"), b"29.0.5\n");
     write(&root.join("releases/29/no_dot_erlang.boot"), b"boot");
     write(&root.join("bin/no_dot_erlang.boot"), b"named boot");
     write(
@@ -158,8 +158,8 @@ fn policies_are_strict_default_to_the_measured_boot_set_and_keep_a_compact_opt_o
 #[test]
 fn stamp_identity_includes_the_policy() {
     let root = PathBuf::from("/otp/root");
-    let deflated = archive_stamp(7, &root, "29.0.1", 11, OtpZipPolicy::Deflated);
-    let hybrid = archive_stamp(7, &root, "29.0.1", 11, OtpZipPolicy::BootBeamsStored);
+    let deflated = archive_stamp(7, &root, "29.0.5", 11, OtpZipPolicy::Deflated);
+    let hybrid = archive_stamp(7, &root, "29.0.5", 11, OtpZipPolicy::BootBeamsStored);
     assert_ne!(deflated, hybrid);
     assert!(deflated.ends_with("deflated\n"));
     assert!(hybrid.ends_with("boot-beams-stored\n"));
@@ -357,7 +357,7 @@ fn real_boot_archive(script_modules: &[&str], files: &[(&str, &[u8])]) -> Vec<u8
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write(&root.join("releases/start_erl.data"), b"14.0 29\n");
-    write(&root.join("releases/29/OTP_VERSION"), b"29.0.1\n");
+    write(&root.join("releases/29/OTP_VERSION"), b"29.0.5\n");
     let script = format!(
         "{{script,{{\"Erlang/OTP\",\"29\"}},[{{path,[\"$ROOT/lib/kernel-1/ebin\"]}},{{primLoad,[{}]}}]}}.\n",
         script_modules.join(",")
@@ -390,7 +390,7 @@ fn boot_image_selector_derives_the_sorted_exact_primload_set() {
         &[("factorial", factorial), ("arith", arith)],
     );
     let selected = build_support::select_otp_boot_image_source(&archive).unwrap();
-    assert_eq!(selected.otp_release, "29.0.1");
+    assert_eq!(selected.otp_release, "29.0.5");
     assert_eq!(
         selected
             .modules
@@ -426,7 +426,7 @@ fn boot_image_generation_is_deterministic_and_records_exact_source_identity() {
 
     let image = BootImage::decode(first.clone(), DecodeLimits::default()).unwrap();
     assert_eq!(image.header().schemas, SchemaVersions::CURRENT);
-    assert_eq!(image.header().otp_release, "29.0.1");
+    assert_eq!(image.header().otp_release, "29.0.5");
     assert_eq!(image.sources().len(), 1);
     assert_eq!(
         image.sources()[0].archive_sha256(),

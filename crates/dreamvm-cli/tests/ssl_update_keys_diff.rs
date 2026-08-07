@@ -30,7 +30,7 @@ use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType}
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -265,7 +265,7 @@ fn script() -> TempFile {
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn update_keys_tls13_rekeys_and_data_flows() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: update_keys_tls13_rekeys_and_data_flows requires mise OTP 29.0.1");
+        eprintln!("skip: update_keys_tls13_rekeys_and_data_flows requires mise OTP 29.0.5");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -317,7 +317,7 @@ fn update_keys_tls13_rekeys_and_data_flows() {
 /// DELIBERATE, DOCUMENTED deviation from OTP, justified by DREAM's resilience
 /// discipline (a clean typed error beats crashing the caller):
 ///
-/// - **OTP 29.0.1** does not version-guard `update_keys/2` (its docs call it a
+/// - **OTP 29.0.5** does not version-guard `update_keys/2` (its docs call it a
 ///   "TLS-1.3 Only API" but the code matches `connection_cb = tls_gen_connection`,
 ///   which TLS-1.2 also uses). On a TLS-1.2 socket it forwards
 ///   `{key_update, update_not_requested}` to `tls_sender`, which rejects it and
@@ -334,7 +334,7 @@ fn update_keys_tls13_rekeys_and_data_flows() {
 fn update_keys_tls12_dream_declines_gracefully_where_otp_crashes() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: update_keys_tls12_dream_declines_gracefully_where_otp_crashes requires mise OTP 29.0.1"
+            "skip: update_keys_tls12_dream_declines_gracefully_where_otp_crashes requires mise OTP 29.0.5"
         );
         return;
     };

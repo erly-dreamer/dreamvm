@@ -24,7 +24,7 @@
 //! intercept. This test drives that missing-module case directly against a
 //! custom handler module (`custom_eh.beam`, `tests/fixtures/
 //! custom_error_handler/custom_eh.erl`, compiled with the `mise.toml`-pinned
-//! OTP 29.0.1) and confirms DREAM byte-matches OTP.
+//! OTP 29.0.5) and confirms DREAM byte-matches OTP.
 
 mod support;
 

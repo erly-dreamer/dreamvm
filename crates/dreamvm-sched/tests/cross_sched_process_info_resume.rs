@@ -405,7 +405,7 @@ fn process_info_list_form_of_sibling_resolves() {
 }
 
 /// `process_info(SiblingPid, links)` -- a LAYER-6 list key. A freshly-parked
-/// receiver with no links reports `{links, []}` (OTP 29.0.1: `{links,[]}`).
+/// receiver with no links reports `{links, []}` (OTP 29.0.5: `{links,[]}`).
 #[test]
 fn process_info_links_of_sibling_resolves() {
     let (mut scheds, placement) = two_scheds();
@@ -427,7 +427,7 @@ fn process_info_links_of_sibling_resolves() {
 
 /// `process_info(SiblingPid, registered_name)` for an UNREGISTERED process is the
 /// BARE empty list `[]` (the single-key absence sentinel), NOT `{registered_name,
-/// []}` -- OTP 29.0.1 returns `[]`. Proves the single-key shape (no ALWAYS_WRAP)
+/// []}` -- OTP 29.0.5 returns `[]`. Proves the single-key shape (no ALWAYS_WRAP)
 /// survives the cross-scheduler round-trip.
 #[test]
 fn process_info_registered_name_of_unregistered_sibling_is_bare_nil() {

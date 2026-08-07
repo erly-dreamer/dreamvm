@@ -61,7 +61,7 @@ impl SchemaVersions {
 pub struct BootImageHeader {
     /// Component schema versions.
     pub schemas: SchemaVersions,
-    /// Exact supported OTP release, such as `29.0.1`.
+    /// Exact supported OTP release, such as `29.0.5`.
     pub otp_release: String,
 }
 

@@ -221,7 +221,7 @@ pub(crate) fn dispatch_memory_1(args: &[Term], ctx: &mut ProcessBifCtx<'_>) -> M
 }
 
 // ---------------------------------------------------------------------------
-// erlang:memory differential battery (vs OTP 29.0.1).
+// erlang:memory differential battery (vs OTP 29.0.5).
 //
 // Memory byte counts are runtime/host-dependent and DREAM-specific (there is
 // no ERTS allocator), so these assert the key set, value types, and the
@@ -280,7 +280,7 @@ mod tests {
         out
     }
 
-    /// `erlang:memory/0`'s key set must match OTP 29.0.1 exactly:
+    /// `erlang:memory/0`'s key set must match OTP 29.0.5 exactly:
     ///   `[total, processes, processes_used, system, atom, atom_used,
     ///     binary, code, ets]`.
     /// A missing or extra key is a BEAM-compat divergence.
@@ -296,7 +296,7 @@ mod tests {
             // atom_used, binary, code, ets.
             assert_eq!(
                 keys, MEMORY_CATEGORIES,
-                "memory/0 key set/order must match OTP 29.0.1"
+                "memory/0 key set/order must match OTP 29.0.5"
             );
         });
     }

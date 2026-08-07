@@ -222,7 +222,7 @@ fn integer_to_list_cost_is_1() {
 // ---------------------------------------------------------------------------
 // erlang:integer_to_list/2 (base form)
 //
-// Differential against OTP 29.0.1 `erlang:integer_to_list/2`:
+// Differential against OTP 29.0.5 `erlang:integer_to_list/2`:
 //   integer_to_list(130, 16)  -> "82"
 //   integer_to_list(255, 16)  -> "FF"   (uppercase digits)
 //   integer_to_list(-255, 16) -> "-FF"

@@ -127,7 +127,7 @@ fn distinct_refs_are_not_equal() {
 /// `CMP_NODES`. `CMP_NODES` compares node `ErlNode*` *entries* keyed by
 /// `(sysname, creation)`: two refs naming the same node NAME but from different
 /// incarnations point to different entries and compare NOT equal, ordered by
-/// creation (verified live against OTP 29.0.1). The copy path stays robust not
+/// creation (verified live against OTP 29.0.5). The copy path stays robust not
 /// because comparison ignores creation, but because `copy_into` is an EXACT
 /// clone (creation preserved, never re-stamped) and every reachable this-node
 /// ref carries creation 0 (mint + dist collect-boundary internalization) -- so

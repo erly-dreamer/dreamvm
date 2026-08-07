@@ -12,7 +12,7 @@
 //! dev-dep back would be a cycle), which is why the execution assertion lives
 //! here in a crate that can reach `Vm`.
 //!
-//! OTP 29.0.1 oracle (verified live against the committed fixture):
+//! OTP 29.0.5 oracle (verified live against the committed fixture):
 //!   factorial_no_type_opt:fact(0)  -> 1
 //!   factorial_no_type_opt:fact(5)  -> 120
 //!   factorial_no_type_opt:fact(10) -> 3628800

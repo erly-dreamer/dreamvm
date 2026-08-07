@@ -3362,7 +3362,7 @@ fn args_list_from_slice(regs: &[Term]) -> Term {
 /// This mirrors exactly what [`Interpreter::inject_erlang_bif_fault`] stamps
 /// onto a faulting `erlang:send/2` BIF call (synthetic `{erlang, send, Args}`
 /// frame + `erl_erts_errors` `error_info`), so neither path diverges. Verified
-/// differentially vs OTP 29.0.1:
+/// differentially vs OTP 29.0.5:
 /// ```text
 /// catch (some_unregistered_atom ! hi) ->
 ///   {error, badarg, [{erlang, send, [some_unregistered_atom, hi],
@@ -3383,7 +3383,7 @@ fn send_badarg(to_term: &Term, msg_term: &Term) -> dreamvm_error::Exception {
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
 /// into the faulting BIF frame's `error_info` (`#{module => FormatModule}`).
 ///
-/// Verbatim from `beam_common.c` (OTP 29.0.1). The
+/// Verbatim from `beam_common.c` (OTP 29.0.5). The
 /// `format_module` is the EEP-54 module whose `format_error/2` callback
 /// `erl_error:format_exception/3` invokes to print the `*** argument N: ...`
 /// hint. A module NOT in this list hits OTP's `default:` arm -- the BIF frame is
@@ -3407,7 +3407,7 @@ fn bif_format_module(module: &str) -> Option<&'static str> {
 }
 
 /// Genuine C BIFs in the non-`erlang` `format_module` modules
-/// (`erts/emulator/beam/bif.tab`, OTP 29.0.1), sorted by `(module, function,
+/// (`erts/emulator/beam/bif.tab`, OTP 29.0.5), sorted by `(module, function,
 /// arity)` for binary search.
 ///
 /// OTP's `save_stacktrace` only synthesises the `{Mod, F, Args, [{error_info,
@@ -5878,7 +5878,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //
         // OTP source: `lib/kernel/src/code.erl:load_file/1` ->
         // `code_server.erl::do_load_binary/4` (after reading the file).
-        // Verified OTP 29.0.1: a second `code:load_file(M)` on an already-
+        // Verified OTP 29.0.5: a second `code:load_file(M)` on an already-
         // loaded module succeeds and installs the new bytes as current.
         ("load_file", 1) => {
             let Some(m) = module_atom(&args[0]) else {
@@ -5888,7 +5888,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // Sticky-directory guard: OTP rejects a reload of a sticky module.
             // `is_sticky` is `module_loaded andalso flagged`; a first load of a
             // sticky-flagged-but-unloaded module is still allowed
-            // (differential-verified OTP 29.0.1). Checked before the lock.
+            // (differential-verified OTP 29.0.5). Checked before the lock.
             if module_is_sticky(ctx, &m) {
                 return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
             }
@@ -6067,7 +6067,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // through to the code-path search (and `non_existing` on a miss).
             // DREAM's old `which` skipped the loaded check and went straight to
             // the path search, so a `load_binary`'d or preloaded module wrongly
-            // reported `non_existing`. Differential-verified on OTP 29.0.1:
+            // reported `non_existing`. Differential-verified on OTP 29.0.5:
             //   code:which(erlang) => preloaded
             //   code:which(<load_binary'd Mod>) => its recorded filename.
             {
@@ -6273,7 +6273,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // optional cache value to `cache | nocache`, then
         // `code_server:add_path/4` checks that the directory actually exists on
         // the filesystem before appending: a missing directory returns
-        // `{error, bad_directory}` (verified OTP 29.0.1:
+        // `{error, bad_directory}` (verified OTP 29.0.5:
         //   `code:add_path("/no_such_dir") => {error, bad_directory}`).
         // DREAM's normalized code service performs that check on its blocking
         // worker before this compatibility dispatcher can run.
@@ -6356,7 +6356,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // Prepend each in list order, so the LAST element ends up
                 // first. `code_server:add_paths(first, [D1,D2], Path)` folds
                 // `add_path(first, ...)` left to right, giving `[D2,D1|Path]`
-                // (verified on OTP 29.0.1: `code:add_pathsa(["d1","d2"])` over
+                // (verified on OTP 29.0.5: `code:add_pathsa(["d1","d2"])` over
                 // `["."]` yields `["d2","d1","."]`). Inserting in reverse
                 // preserved the argument order instead, which is the opposite.
                 for d in dirs {
@@ -6652,7 +6652,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //   - `Binary` must be a binary. A non-binary hits `is_binary(Bin)` guard
         //     -> `function_clause`.
         //
-        //   Differential-verified OTP 29.0.1:
+        //   Differential-verified OTP 29.0.5:
         //     `code:load_binary(123, "t", <<>>)` -> `function_clause`
         //     `code:load_binary(foo, "t", not_a_binary)` -> `function_clause`
         //
@@ -6668,7 +6668,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // `code:which/1` report it unchanged; a `load_binary`'d module is
             // therefore NOT `preloaded`. OTP source: `code_server.erl`
             // `do_load_binary/4` stores `File` in the `?moddb` table. Verified on
-            // OTP 29.0.1: a charlist `File` => `code:which(M)` returns `"<File>"`;
+            // OTP 29.0.5: a charlist `File` => `code:which(M)` returns `"<File>"`;
             // an atom `File` (the `cover` tool's `cover_compiled`) =>
             // `code:which(M)` returns the atom `cover_compiled`.
             let recorded_filename = match args[1].view() {
@@ -6703,7 +6703,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // value to `am_badfile` (`beam_load.c:129`). The `code.erl:333`
             // doc spells it out: badfile means "incorrect format OR the module
             // name in object code is different from the name of the requested
-            // module". Differential-verified on OTP 29.0.1.
+            // module". Differential-verified on OTP 29.0.5.
             if repr.name.as_str() != m.as_str() {
                 return Some(Ok(tuple(vec![atom("error"), atom("badfile")])));
             }
@@ -6747,7 +6747,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // init) or any module a user stuck with `code:stick_dir/1` /
             // `code:stick_mod/1`. `is_sticky` is `module_loaded andalso flagged`,
             // so the FIRST load of a sticky-flagged-but-unloaded module is still
-            // allowed (differential-verified on OTP 29.0.1). Without this guard
+            // allowed (differential-verified on OTP 29.0.5). Without this guard
             // DREAM silently reloaded sticky modules (`{module, M}` where OTP
             // returns `{error, sticky_directory}`). Checked before the lock:
             // `module_is_sticky` takes the same code-server lock internally.
@@ -7107,7 +7107,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // every coverage query against a module that carries no coverage mode,
         // which for DREAM is EVERY module (DREAM never instruments). The former
         // synthetic `[]`/`ok`/`none` returns matched no real OTP build; these
-        // arms now byte-match the mise-pinned OTP 29.0.1 host oracle for every
+        // arms now byte-match the mise-pinned OTP 29.0.5 host oracle for every
         // input DREAM can reach:
         //
         //   - `coverage_support/0` -> `false`. The one forced, principled
@@ -7285,7 +7285,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP: returns a list of 3-tuples for every module visible on the code
         // path plus every currently-loaded module, in unspecified order.
         //
-        // Tuple format (verified OTP 29.0.1):
+        // Tuple format (verified OTP 29.0.5):
         //   element(1): module name as a STRING (charlist), NOT an atom
         //   element(2): absolute path as a charlist, OR the atom `preloaded`
         //               when the module has no on-disk source
@@ -7486,7 +7486,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // inserts (`stick_dir`) or deletes (`unstick_dir`) a `{sticky, M}` record
         // per module. On a `list_dir` failure (e.g. the dir does not exist) it
         // returns the raw `erl_prim_loader:list_dir/1` error, which for a missing
-        // dir is the bare atom `error` (differential-verified on OTP 29.0.1:
+        // dir is the bare atom `error` (differential-verified on OTP 29.0.5:
         // `code:stick_dir("/nonexist") => error`).
         //
         // OTP source: `lib/kernel/src/code_server.erl::stick_dir/3` +
@@ -7567,7 +7567,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // `code_server:set_path/5` then runs `check_path/1` over the whole
         // proposed path and answers `{error, bad_directory}` -- leaving the
         // active path untouched -- when any entry is not a directory (verified
-        // on OTP 29.0.1: `code:set_path(["/definitely/not/here"])` returns
+        // on OTP 29.0.5: `code:set_path(["/definitely/not/here"])` returns
         // `{error, bad_directory}`). The OTP 26 2-arity form carries a cache
         // flag, ignored here.
         //
@@ -7920,7 +7920,7 @@ fn code_module_status(
     // Rule 5: OTP first probes file metadata. A file that exists but cannot be
     // read is `modified`, not `removed`: `beam_file_md5/2` yields `undefined`,
     // which differs from every loaded binary MD5. Verified against pinned OTP
-    // 29.0.1 with a loaded `.beam` changed to mode 000 (the prim loader logged
+    // 29.0.5 with a loaded `.beam` changed to mode 000 (the prim loader logged
     // `eacces`; `code:module_status/1` returned `modified`).
     if path.which(name).is_none() {
         return "removed";
@@ -9736,10 +9736,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // dests up front exactly as the `!` operator's site does -- the
         // known-issues register's env.send silent-Ok divergence.
         match to.view() {
-            ReprView::Atom(name_idx)
-                if ctx.table.whereis_name(name_idx).is_none() => {
-                    return Err(Exception::badarg_no_interner());
-                }
+            ReprView::Atom(name_idx) if ctx.table.whereis_name(name_idx).is_none() => {
+                return Err(Exception::badarg_no_interner());
+            }
             ReprView::Tuple(fields) if fields.len() == 2 => {
                 if let (ReprView::Atom(name_idx), ReprView::Atom(node_idx)) =
                     (fields[0].view(), fields[1].view())
@@ -32970,7 +32969,7 @@ fn serve_introspect_items_hibernate_aware(
 /// The OTP hibernate override for the function/location/stacktrace keys, or
 /// `None` for any other key (which reads from the collapsed snapshot unchanged).
 ///
-/// OTP contract (verified live against OTP 29.0.1): a truly-hibernated process
+/// OTP contract (verified live against OTP 29.0.5): a truly-hibernated process
 /// reports `current_function = {erlang, hibernate, 3}`, `current_location =
 /// {erlang, hibernate, 3, []}`, and `current_stacktrace = []`.
 fn hibernated_introspect_override(
@@ -38026,7 +38025,7 @@ mod tests {
         );
         assert_eq!(
             release, "29",
-            "init:script_id/0 OTP release must be \"29\" (pinned OTP 29.0.1)"
+            "init:script_id/0 OTP release must be \"29\" (pinned OTP 29.0.5)"
         );
     }
 
@@ -42394,7 +42393,7 @@ mod tests {
     /// raise-site (running-`ip`) frame is dropped; without it, the frame
     /// stays (the body-call case, where the caller's CP is live).
     ///
-    /// Differentially verified on OTP 29.0.1: `fun() -> nonexistent:foo() end`
+    /// Differentially verified on OTP 29.0.5: `fun() -> nonexistent:foo() end`
     /// in tail position yields `[{nonexistent,foo,[],[]}, {Caller,...}]` with
     /// the tail-caller absent; in body position the tail-caller is present.
     #[test]
@@ -42834,11 +42833,11 @@ mod tests {
         assert_eq!(extra[1], expected_info);
     }
 
-    /// Finding 1 (differential vs OTP 29.0.1): a native `erlang`-module BIF
+    /// Finding 1 (differential vs OTP 29.0.5): a native `erlang`-module BIF
     /// fault names the BIF itself as the stacktrace top frame, with the actual
     /// args and an `erl_erts_errors` `error_info` tag -- NOT the caller.
     ///
-    /// OTP 29.0.1 oracle (`try 1 div 0 catch C:_:S -> {C, S} end`):
+    /// OTP 29.0.5 oracle (`try 1 div 0 catch C:_:S -> {C, S} end`):
     /// ```erlang
     /// {error, [{erlang, 'div', [1, 0],
     ///           [{error_info, #{module => erl_erts_errors}}]},
@@ -42975,11 +42974,11 @@ mod tests {
         );
     }
 
-    /// Differential vs OTP 29.0.1: a faulting STDLIB BIF (`binary:part/2` on a
+    /// Differential vs OTP 29.0.5: a faulting STDLIB BIF (`binary:part/2` on a
     /// bad range) names the BIF as the top frame with the `erl_stdlib_errors`
     /// `format_module` -- NOT `erl_erts_errors`, and NOT the caller's frame.
     ///
-    /// OTP 29.0.1 oracle (`try binary:part(<<"abc">>, {0,9}) catch C:_:S -> {C,S} end`):
+    /// OTP 29.0.5 oracle (`try binary:part(<<"abc">>, {0,9}) catch C:_:S -> {C,S} end`):
     /// ```erlang
     /// {error, [{binary, part, [<<"abc">>, {0,9}],
     ///           [{error_info, #{module => erl_stdlib_errors}}]},
@@ -43204,11 +43203,11 @@ mod tests {
         assert!(!is_genuine_otp_bif("erlang", "div", 2));
     }
 
-    /// Finding 2 (differential vs OTP 29.0.1): the PROPAGATED exit reason a
+    /// Finding 2 (differential vs OTP 29.0.5): the PROPAGATED exit reason a
     /// linker/monitor sees must NOT carry DREAM's internal `{ip, N}` diagnostic
     /// in any frame's location list.
     ///
-    /// OTP 29.0.1 oracle (`spawn_link(fun() -> erlang:error(badarith) end)`,
+    /// OTP 29.0.5 oracle (`spawn_link(fun() -> erlang:error(badarith) end)`,
     /// `trap_exit`, `receive {'EXIT', _, Reason}`):
     /// ```erlang
     /// {badarith, [{caller_mod, '-fun-0-', 0,
@@ -45318,7 +45317,7 @@ mod tests {
     // catch_local_error/0: `try boom() catch C:R:S -> {C,R,S} end` where
     // `boom() -> error(deliberate)`.  Asserts each frame's Loc slot carries
     // `[{file, "stacktrace_fidelity.erl"}, {line, N}]` with the line numbers
-    // the OTP 29.0.1 oracle reports for the same source: boom/0 raises at
+    // the OTP 29.0.5 oracle reports for the same source: boom/0 raises at
     // line 32, catch_local_error/0 calls boom at line 27.  This pins the
     // loader Line chunk -> IR LineMap -> StackFrame location wiring.
     //
@@ -46399,13 +46398,13 @@ mod tests {
         );
     }
 
-    /// Stacktrace-fidelity (differential vs OTP 29.0.1): the `!` operator
+    /// Stacktrace-fidelity (differential vs OTP 29.0.5): the `!` operator
     /// (`Instruction::Send` -> `op_send`) on an unregistered atom target must
     /// synthesise OTP's `{erlang, send, [Name, Msg], [{error_info, #{module =>
     /// erl_erts_errors}}]}` top frame, NOT attribute the badarg to the calling
     /// function.
     ///
-    /// OTP 29.0.1 oracle (`erlc` + `erl -noshell`, `try (atom ! hi) catch
+    /// OTP 29.0.5 oracle (`erlc` + `erl -noshell`, `try (atom ! hi) catch
     /// C:E:S -> {C, E, S} end`):
     /// ```erlang
     /// {error, badarg,
@@ -46477,7 +46476,7 @@ mod tests {
     /// Drive BOTH through the full interpreter (`Instruction::Send` for the op,
     /// `CallExt erlang:send/2` for the BIF), each wrapped in `catch`, then assert
     /// the materialised top stack frames are equal -- and equal to the OTP
-    /// 29.0.1 oracle `{erlang, send, [Name, Msg], [{error_info, #{module =>
+    /// 29.0.5 oracle `{erlang, send, [Name, Msg], [{error_info, #{module =>
     /// erl_erts_errors}}]}`.
     #[test]
     fn send_op_and_bif_badarg_materialised_frames_are_identical() {
@@ -46612,7 +46611,7 @@ mod tests {
             "`!` op and erlang:send/2 must produce identical badarg top frames"
         );
 
-        // ...and equal to the OTP 29.0.1 oracle:
+        // ...and equal to the OTP 29.0.5 oracle:
         // {erlang, send, [no_such_name, 1], [{error_info, #{module => erl_erts_errors}}]}.
         let atom =
             |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("valid ASCII atom"));
@@ -46633,7 +46632,7 @@ mod tests {
         ]);
         assert_eq!(
             op_frame, expected,
-            "top frame must match the OTP 29.0.1 send-badarg oracle"
+            "top frame must match the OTP 29.0.5 send-badarg oracle"
         );
     }
 
@@ -47385,7 +47384,7 @@ mod tests {
     /// when its monitor fires the DOWN. After the DOWN, a send to the alias ref is
     /// silently dropped -- the alias is gone from the node-global table.
     ///
-    /// OTP 29.0.1 oracle: `monitor(process, P, [{alias, demonitor}])`, kill P, on
+    /// OTP 29.0.5 oracle: `monitor(process, P, [{alias, demonitor}])`, kill P, on
     /// the DOWN a subsequent `Ref ! Msg` is DROPPED
     /// (`erl_proc_sig_queue.c:6476-6483`, the ALIAS_DEMONITOR / ALIAS_ONCE arm
     /// deletes the monitor together with its alias). Pre-fix DREAM left the alias
@@ -47452,7 +47451,7 @@ mod tests {
     /// #173 control -- an `{alias, explicit_unalias}` alias SURVIVES its monitor's
     /// DOWN. It stays active (deliverable) until an explicit `unalias/1`.
     ///
-    /// OTP 29.0.1 oracle: `monitor(process, P, [{alias, explicit_unalias}])`, kill
+    /// OTP 29.0.5 oracle: `monitor(process, P, [{alias, explicit_unalias}])`, kill
     /// P, on the DOWN a subsequent `Ref ! Msg` is still DELIVERED
     /// (`erl_proc_sig_queue.c:6459-6474` replaces the monitor with a standalone
     /// `ERTS_MON_TYPE_ALIAS` monitor -- the alias persists). An explicit_unalias
@@ -47673,7 +47672,7 @@ mod tests {
     /// cleared so no later DOWN can fire. Contrast `demonitor` mode, which
     /// delivers both (`alias_reply_before_down_delivers_the_reply`).
     ///
-    /// OTP 29.0.1 oracle: `monitor(process, S, [{alias, reply_demonitor}])`, the
+    /// OTP 29.0.5 oracle: `monitor(process, S, [{alias, reply_demonitor}])`, the
     /// server sends two replies via the alias back-to-back; the client receives
     /// only the first and killing the server afterwards yields no DOWN.
     #[test]
@@ -50064,7 +50063,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Chain T: large-map HAMT representation + bounded iteration fixtures.
-    // Real .beam fixtures compiled against OTP 29.0.1.
+    // Real .beam fixtures compiled against OTP 29.0.5.
     // -----------------------------------------------------------------------
 
     /// Chain T: 1,200-entry traversal preserves completeness and iterator modes.
@@ -51137,7 +51136,7 @@ mod tests {
     // The requested module atom differs from the module name baked into the
     // `.beam`. OTP returns `{error, badfile}` (the loader's default failure
     // value; `beam_load.c:129,186` + `code.erl:333` doc), NOT `{error,
-    // badarg}`. Differential-verified on OTP 29.0.1:
+    // badarg}`. Differential-verified on OTP 29.0.5:
     //   `code:load_binary(wrong_name, "tv.beam", <validBeamForTv>)`
     //   => `{error, badfile}`.
     //
@@ -51193,7 +51192,7 @@ mod tests {
         assert_eq!(
             reason.atom().as_str(),
             "badfile",
-            "module-name mismatch must be {{error, badfile}} (OTP 29.0.1), not badarg"
+            "module-name mismatch must be {{error, badfile}} (OTP 29.0.5), not badarg"
         );
 
         // The wrong-named module must NOT have been registered.
@@ -51213,7 +51212,7 @@ mod tests {
     // in-memory module); only a NOT-loaded module falls through to the code-path
     // search returning `non_existing`. DREAM's old `which` skipped the loaded
     // check, so a `load_binary`'d module (recorded file, never on the code path)
-    // wrongly reported `non_existing`. Differential-verified on OTP 29.0.1:
+    // wrongly reported `non_existing`. Differential-verified on OTP 29.0.5:
     //   code:which(<load_binary'd Mod>) => its recorded filename.
     //
     // Driven through a REAL OTP-compiled fixture (`factorial.beam`) loaded via
@@ -51694,7 +51693,7 @@ mod tests {
 
     // F2: file:copy(Path, {Path, Modes}) -> falls through (None) so file.beam's
     // copy_int routes the `{Name, Opts}` form through the file_server. Probed
-    // OTP 29.0.1: `:file.copy(Src, {Dst, [:exclusive]})` returns `{ok, N}`,
+    // OTP 29.0.5: `:file.copy(Src, {Dst, [:exclusive]})` returns `{ok, N}`,
     // never `{error, badarg}`. The intercept previously fed the tuple straight
     // into prim_file:read_file, which yields `{error, badarg}` -- a silent
     // BEAM divergence that broke Elixir's `File.cp/cp!/cp_r`.
@@ -51853,14 +51852,14 @@ mod tests {
         ))
     }
 
-    // Copy-onto-self: file:copy(F, F) must match OTP 29.0.1 -- the dest is
+    // Copy-onto-self: file:copy(F, F) must match OTP 29.0.5 -- the dest is
     // opened `[write]` (truncating) before the source is read, so the file is
     // EMPTIED and the result is {ok, 0}. DREAM's former read-first path used to
     // preserve the content + return {ok, N} (silent BEAM divergence). This is
     // the failing-first differential: it fails on the pre-fix intercept and
     // passes once the same-file truncate branch lands.
     //
-    // OTP oracle (escript, OTP 29.0.1):
+    // OTP oracle (escript, OTP 29.0.5):
     //   write "abcdefgh"; file:copy(F, F) -> {ok, 0}; file:read_file(F) = {ok, <<>>}
     #[test]
     fn dispatch_file_bif_copy2_onto_self_truncates_to_zero_like_otp() {
@@ -51901,7 +51900,7 @@ mod tests {
 
     // Copy-onto-self via /3 with a byte limit: OTP still returns {ok, 0} and
     // empties the file (the dest-write truncation happens regardless of the
-    // ByteCount). Probed OTP 29.0.1: file:copy(F, F, 3) -> {ok, 0}, file empty.
+    // ByteCount). Probed OTP 29.0.5: file:copy(F, F, 3) -> {ok, 0}, file empty.
     #[test]
     fn dispatch_file_bif_copy3_onto_self_truncates_to_zero_like_otp() {
         let bif_table = BifTable::new();
@@ -51973,15 +51972,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // dispatch_file_bif -- path-op error-atom parity vs OTP 29.0.1.
+    // dispatch_file_bif -- path-op error-atom parity vs OTP 29.0.5.
     //
     // The `file:*` module intercept delegates path ops straight to the
     // `prim_file:*` BIFs. These cases pin the posix error atom each op returns
-    // against a direct OTP 29.0.1 probe over a real temp dir, so a future
+    // against a direct OTP 29.0.5 probe over a real temp dir, so a future
     // change to the erly posix mapping (or the intercept wiring) that drifts
     // off C BEAM is caught here, not in a downstream Phoenix boot.
     //
-    // OTP oracle (escript, OTP 29.0.1, real /tmp dir):
+    // OTP oracle (escript, OTP 29.0.5, real /tmp dir):
     //   file:read_file(Missing)      -> {error, enoent}
     //   file:read_file(Dir)          -> {error, eisdir}
     //   file:read_file_info(Missing) -> {error, enoent}
@@ -52031,7 +52030,7 @@ mod tests {
             );
             assert!(
                 matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == want),
-                "file:{fname}/{arity}: error atom must be `{want}` (OTP 29.0.1), got {:?}",
+                "file:{fname}/{arity}: error atom must be `{want}` (OTP 29.0.5), got {:?}",
                 elems[1]
             );
         };
@@ -52113,10 +52112,10 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // dispatch_file_bif -- copy/2 + copy/3 directory + byte-cap edge cases vs
-    // OTP 29.0.1. The path-to-path helper opens and transfers both files in one
+    // OTP 29.0.5. The path-to-path helper opens and transfers both files in one
     // dirty-I/O operation; these pin the error atoms and byte-count contract.
     //
-    // OTP oracle (escript, OTP 29.0.1):
+    // OTP oracle (escript, OTP 29.0.5):
     //   file:copy(Dir, Out)          -> {error, eisdir}  (source is a dir)
     //   file:copy(File, Dir)         -> {error, eisdir}  (dest is a dir)
     //   file:copy(Missing, Out)      -> {error, enoent}
@@ -52191,7 +52190,7 @@ mod tests {
         assert!(
             matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
                 && matches!(elems[1].view(), ReprView::Int(0)),
-            "copy/3 with byte cap 0 must be {{ok, 0}} (OTP 29.0.1), got {term:?}"
+            "copy/3 with byte cap 0 must be {{ok, 0}} (OTP 29.0.5), got {term:?}"
         );
         assert_eq!(
             std::fs::read(d.join("o3")).unwrap(),
@@ -52384,7 +52383,7 @@ mod tests {
     //   - `seed_default/0` calls `rand:seed(exsss, 42)` for deterministic state.
     //
     // OTP discipline: tests use the committed `.beam` bytes produced by `erlc`
-    // against the mise-pinned OTP 29.0.1.  No synthetic instruction streams.
+    // against the mise-pinned OTP 29.0.5.  No synthetic instruction streams.
     // -----------------------------------------------------------------------
 
     /// `rand:uniform/0` called via a tail-call (`op_call_ext_only`) must
@@ -53058,7 +53057,7 @@ mod tests {
     // `false`. After fix: `CodeServer::register_preloaded` marks them; the
     // `is_loaded` dispatch returns `{file, preloaded}`.
     //
-    // OTP reference (verified against OTP 29.0.1):
+    // OTP reference (verified against OTP 29.0.5):
     //   `code:is_loaded(erlang)` => `{file, preloaded}`
     //   `code:all_loaded/0` includes `{erlang, preloaded}`.
     // -----------------------------------------------------------------------
@@ -53135,7 +53134,7 @@ mod tests {
     // `is_list ; is_atom` (`load_abs/1`, `del_path/1`); and `module_status/1`
     // reaches `function_clause` via its unguarded scalar clause delegating to
     // `is_loaded/1`. All of these raise `function_clause` on a malformed
-    // argument. Differential-verified on OTP 29.0.1:
+    // argument. Differential-verified on OTP 29.0.5:
     //   code:which(123)                  => function_clause
     //   code:ensure_loaded(123)          => function_clause
     //   code:ensure_modules_loaded(123)  => function_clause
@@ -53230,7 +53229,7 @@ mod tests {
     // coverage. That is NOT "return a happy value for everything" -- OTP raises
     // `badarg` for every coverage query against a module that carries no
     // coverage mode (which, for DREAM, is every module). The expected values
-    // below are the exact OTP 29.0.1 host outputs (mise-pinned, BEAMASM),
+    // below are the exact OTP 29.0.5 host outputs (mise-pinned, BEAMASM),
     // captured via:
     //
     //   code:coverage_support()              => true    (BEAMASM; DREAM: false, no substrate)
@@ -53536,7 +53535,7 @@ mod tests {
 
     // code:module_status/1 accepts a LIST of modules as well as a single atom.
     //
-    // OTP 29.0.1 `lib/kernel/src/code.erl`:
+    // OTP 29.0.5 `lib/kernel/src/code.erl`:
     //   module_status(Modules) when is_list(Modules) ->
     //       PathFiles = path_files(),
     //       [{M, module_status(M, PathFiles)} || M <- Modules];

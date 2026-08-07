@@ -523,7 +523,7 @@ pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
 /// `get_fd_data/1`, whose only clause heads on `#file_descriptor{}`
 /// (`erts/preloaded/src/prim_file.erl`), and the surrounding
 /// `catch error:badarg` does not swallow a `function_clause`. Probed on OTP
-/// 29.0.1: `prim_file:read(foo, 10)`, `position/2`, `truncate/1`, `close/1`,
+/// 29.0.5: `prim_file:read(foo, 10)`, `position/2`, `truncate/1`, `close/1`,
 /// `read_line/1`, `sync/1`, `advise/4`, `allocate/3`, `pread/3`, `pwrite/3`,
 /// `write/2` and `sendfile/8` all raise `error:function_clause` on a
 /// non-descriptor argument. `{error, badarg}` is the `file` module's own

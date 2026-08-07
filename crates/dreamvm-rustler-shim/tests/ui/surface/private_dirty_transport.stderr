@@ -5,11 +5,6 @@ error[E0432]: unresolved imports `rustler::types::CaughtDispatch`, `rustler::typ
   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `OwnedTerm` in `types`
   |                      |
   |                      no `CaughtDispatch` in `types`
-  |
-  = help: consider importing this struct instead:
-          dreamvm_resources::CaughtDispatch
-  = help: consider importing this struct instead:
-          dreamvm_nif::OwnedTerm
 
 error[E0432]: unresolved imports `rustler::CaughtDispatch`, `rustler::OwnedTerm`
  --> tests/ui/surface/private_dirty_transport.rs:2:15
@@ -18,8 +13,3 @@ error[E0432]: unresolved imports `rustler::CaughtDispatch`, `rustler::OwnedTerm`
   |               ^^^^^^^^^^^^^^  ^^^^^^^^^ no `OwnedTerm` in the root
   |               |
   |               no `CaughtDispatch` in the root
-  |
-  = help: consider importing this struct instead:
-          dreamvm_resources::CaughtDispatch
-  = help: consider importing this struct instead:
-          dreamvm_nif::OwnedTerm

@@ -41,7 +41,7 @@ fn cmp_equiv(a: &Term, b: &Term) -> Ordering {
 /// `sort/1` is pure-Erlang with head clauses (`[X,Y|L]`, `[_]`, `[]`) and no
 /// `badarg` fall-through: an improper or non-list input pattern-fails the inner
 /// split recursion and raises `function_clause`, not `badarg` (verified against
-/// OTP 29.0.1).
+/// OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "sort", arity = 1, cost = 5)]
 pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -59,7 +59,7 @@ pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
 ///
 /// # Errors
 ///
-/// Error classes mirror the pure-Erlang shape (verified against OTP 29.0.1):
+/// Error classes mirror the pure-Erlang shape (verified against OTP 29.0.5):
 ///
 /// - `N` not a positive integer fails the head guard `is_integer(I), I > 0`,
 ///   so no clause matches and the call raises `function_clause`.
@@ -78,7 +78,7 @@ pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
 ///   verbatim, and a list of two or more raises `badarg` from `element/2`.
 ///   Every DREAM small integer is i61-bounded, so a `BigInt` position is
 ///   necessarily wider than BEAM's 2^24-1 tuple arity ceiling; `usize::MAX`
-///   models that exactly. Probed on the pinned OTP 29.0.1 with `N = 1 bsl 70`:
+///   models that exactly. Probed on the pinned OTP 29.0.5 with `N = 1 bsl 70`:
 ///   `lists:keysort(N, [{a,1}])` is `[{a,1}]` and
 ///   `lists:keysort(N, [{a,1},{b,2}])` is `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keysort", arity = 2, cost = 5)]
@@ -135,7 +135,7 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
 /// Like `sort/1` but removes elements that compare equal, retaining the first
 /// occurrence. Pure-Erlang head clauses with no `badarg` fall-through: an
 /// improper or non-list input raises `function_clause`, not `badarg` (verified
-/// against OTP 29.0.1).
+/// against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "usort", arity = 1, cost = 5)]
 pub fn bif_usort_1(list: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
@@ -162,7 +162,7 @@ pub fn bif_usort_1(list: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Pure-Erlang head clauses with no `badarg` fall-through: an improper or
-/// non-list argument raises `function_clause` (verified against OTP 29.0.1).
+/// non-list argument raises `function_clause` (verified against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "merge", arity = 2, cost = 5)]
 pub fn bif_merge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let a = term_to_vec(&list1).ok_or_else(Exception::function_clause_no_interner)?;
@@ -183,7 +183,7 @@ pub fn bif_merge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Pure-Erlang head clauses with no `badarg` fall-through: an improper or
-/// non-list argument raises `function_clause` (verified against OTP 29.0.1).
+/// non-list argument raises `function_clause` (verified against OTP 29.0.5).
 #[dreamvm_bif_macro::bif(module = "lists", name = "umerge", arity = 2, cost = 5)]
 pub fn bif_umerge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let a = term_to_vec(&list1).ok_or_else(Exception::function_clause_no_interner)?;

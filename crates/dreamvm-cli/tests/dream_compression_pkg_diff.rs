@@ -1,6 +1,6 @@
 //! Differential: the compression surfaces real workloads lean on -- `zstd`
 //! (OTP 28+ stdlib module; DREAM ships a native Rust kernel) and `zlib`
-//! (deflate / gzip) -- vs OTP 29.0.1.
+//! (deflate / gzip) -- vs OTP 29.0.5.
 //!
 //! DREAM serves the `zstd` module's `compress` / `decompress` from
 //! `dreamvm-bif-zstd` (the same native kernel that shadows the `ezstd` hex
@@ -54,7 +54,7 @@ zlib_gzip(Data) ->
 "##;
 
 /// `zstd` and `zlib` (deflate + gzip) round-trip cleanly AND produce
-/// byte-identical compressed output on DREAM (native kernels) and OTP 29.0.1.
+/// byte-identical compressed output on DREAM (native kernels) and OTP 29.0.5.
 /// A divergence routes into `dreamvm-bif-zstd` / DREAM's native zlib.
 #[test]
 fn dream_compression_matches_otp() {
@@ -73,14 +73,14 @@ fn dream_compression_matches_otp() {
             && otp.iter().any(|l| l == "zlib_roundtrip|true")
             && otp.iter().any(|l| l == "gzip_roundtrip|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
-        "OTP 29.0.1 compression oracle did not round-trip cleanly:\n{}",
+        "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")
     );
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
     assert_eq!(
         dream, otp,
-        "DREAM compression diverged from OTP 29.0.1 -- a compressed-SHA mismatch \
+        "DREAM compression diverged from OTP 29.0.5 -- a compressed-SHA mismatch \
          means DREAM's native zstd/zlib kernel emits a different stream than \
          OTP's at the same level"
     );

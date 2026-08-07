@@ -16,7 +16,7 @@
 //! The one-shot path is the OTP-differential anchor (KAT-pinned in
 //! `cipher_oracle.rs` / `cipher_mode_kat.rs` / `legacy_ciphers.rs`), so
 //! chunked == one-shot here transitively pins chunked == OTP. The buffering
-//! semantics were also probed live against OTP 29.0.1 (chunked iolist byte-eq
+//! semantics were also probed live against OTP 29.0.5 (chunked iolist byte-eq
 //! one-shot for all these modes, both directions).
 
 use dreamvm_bif_crypto::BifTable;

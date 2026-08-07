@@ -118,7 +118,7 @@
 //!   - `gen-jiffy-oracle`     (jiffy_oracle.toml) -- FULL regenerator. jiffy is
 //!     a community NIF, NOT OTP-bundled, so the pinned *reference toolchain* is
 //!     the real jiffy NIF built from source at tag `2.0.1` (SHA
-//!     `b74c78357478237b6eae2c60df3938c71e0cee3e`), driven under OTP 29.0.1.
+//!     `b74c78357478237b6eae2c60df3938c71e0cee3e`), driven under OTP 29.0.5.
 //!     Each driveable entry carries a self-contained `jiffy_expr` (a
 //!     `jiffy:encode/1` / `jiffy:decode/1` call on a literal); the generator
 //!     authors `expected_value` from the NIF -- encode entries author the raw

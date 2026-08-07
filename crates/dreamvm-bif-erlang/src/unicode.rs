@@ -207,7 +207,7 @@ fn walk(term: &Term, enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
         // the bignum at the head of `Rest`. Every DREAM small integer is
         // i61-bounded and 0x10FFFF fits that, so a boxed integer here is always
         // out of range and needs no further check. Probed on the pinned OTP
-        // 29.0.1: `unicode:characters_to_binary([1 bsl 62])` is
+        // 29.0.5: `unicode:characters_to_binary([1 bsl 62])` is
         // `{error, <<>>, [4611686018427387904]}`, and the same for `-(1 bsl 62)`.
         ReprView::BigInt(_) => Err(Stop {
             is_error: true,
@@ -569,7 +569,7 @@ pub(crate) fn chardata_to_unicode_utf8(data: &Term) -> Option<Vec<u8>> {
 /// `Binary :: binary()` but the implementation is permissive.  DREAM matches
 /// the observable NIF behaviour: non-binaries return `false`.
 ///
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 /// - `unicode:bin_is_7bit(<<1,2,127>>)` -> `true`
 /// - `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`
 /// - `unicode:bin_is_7bit(<<>>)` -> `true`
@@ -771,7 +771,7 @@ mod tests {
     /// An invalid byte sequence in a binary is returned as `{error, [], Rest}`
     /// (errors-as-values), NOT raised as `badarg`.
     ///
-    /// OTP 29.0.1: `unicode:characters_to_list(<<255,254>>, utf8)`
+    /// OTP 29.0.5: `unicode:characters_to_list(<<255,254>>, utf8)`
     /// -> `{error, [], <<255,254>>}`.
     #[test]
     fn characters_to_list_1_invalid_utf8_binary_returns_error_tuple() {
@@ -832,7 +832,7 @@ mod tests {
     /// A surrogate-range codepoint in a list is an `{error, ..}` value, not a
     /// `badarg`.
     ///
-    /// OTP 29.0.1: `unicode:characters_to_binary([16#D800], utf8)`
+    /// OTP 29.0.5: `unicode:characters_to_binary([16#D800], utf8)`
     /// -> `{error, <<>>, [55296]}`. The list form yields `{error, [], [55296]}`.
     #[test]
     fn characters_to_list_1_surrogate_codepoint_returns_error_tuple() {
@@ -849,7 +849,7 @@ mod tests {
     /// lists, and binaries -> `badarg`) from a valid-typed-but-invalid VALUE (an
     /// out-of-range codepoint or malformed UTF-8 byte -> `{error, ..}`).
     ///
-    /// OTP 29.0.1:
+    /// OTP 29.0.5:
     ///   `unicode:characters_to_binary([$a, {x}, $b])` -> raises `badarg`
     ///   `unicode:characters_to_binary([$a, foo, $b])` -> raises `badarg`
     ///   `unicode:characters_to_binary([$a, 1.5, $b])` -> raises `badarg`
@@ -919,7 +919,7 @@ mod tests {
     /// errors-as-values (`{error, ..}`), NOT badarg. Guards against the
     /// type-error fix over-reaching into the value-error path.
     ///
-    /// OTP 29.0.1: `unicode:characters_to_binary([$a, 16#110000, $b])`
+    /// OTP 29.0.5: `unicode:characters_to_binary([$a, 16#110000, $b])`
     /// -> `{error, <<"a">>, [16#110000, $b]}`.
     #[test]
     fn characters_to_binary_out_of_range_codepoint_stays_error_value() {
@@ -954,7 +954,7 @@ mod tests {
     /// see. Every DREAM small integer is i61-bounded and 0x10FFFF fits that,
     /// so a boxed codepoint is always out of range.
     ///
-    /// OTP 29.0.1: `unicode:characters_to_binary([$a, 1 bsl 62, $b])`
+    /// OTP 29.0.5: `unicode:characters_to_binary([$a, 1 bsl 62, $b])`
     /// -> `{error, <<"a">>, [4611686018427387904, $b]}`.
     #[test]
     fn characters_to_binary_bignum_codepoint_stays_error_value() {
@@ -977,7 +977,7 @@ mod tests {
 
     /// The negative side of the same guard: still a value error.
     ///
-    /// OTP 29.0.1: `unicode:characters_to_binary([-(1 bsl 62)])`
+    /// OTP 29.0.5: `unicode:characters_to_binary([-(1 bsl 62)])`
     /// -> `{error, <<>>, [-4611686018427387904]}`.
     #[test]
     fn characters_to_binary_negative_bignum_codepoint_stays_error_value() {
@@ -997,7 +997,7 @@ mod tests {
 
     /// `characters_to_list/1` takes the same path.
     ///
-    /// OTP 29.0.1: `unicode:characters_to_list([1 bsl 62])`
+    /// OTP 29.0.5: `unicode:characters_to_list([1 bsl 62])`
     /// -> `{error, [], [4611686018427387904]}`.
     #[test]
     fn characters_to_list_bignum_codepoint_stays_error_value() {
@@ -1020,7 +1020,7 @@ mod tests {
 
     /// `bin_is_7bit/1` returns `true` for a binary with all bytes < 128.
     ///
-    /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<1,2,127>>)` -> `true`.
+    /// OTP probe (OTP 29.0.5): `unicode:bin_is_7bit(<<1,2,127>>)` -> `true`.
     /// OTP C source: `erts/emulator/beam/erl_unicode.c:unicode_bin_is_7bit_1`.
     #[test]
     fn bin_is_7bit_true_for_all_low_bytes() {
@@ -1035,7 +1035,7 @@ mod tests {
 
     /// `bin_is_7bit/1` returns `false` when any byte >= 128.
     ///
-    /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`.
+    /// OTP probe (OTP 29.0.5): `unicode:bin_is_7bit(<<1,2,128>>)` -> `false`.
     #[test]
     fn bin_is_7bit_false_for_high_byte() {
         let bin = Term::binary(vec![1u8, 2, 128]);
@@ -1049,7 +1049,7 @@ mod tests {
 
     /// `bin_is_7bit/1` returns `true` for an empty binary.
     ///
-    /// OTP probe (OTP 29.0.1): `unicode:bin_is_7bit(<<>>)` -> `true`.
+    /// OTP probe (OTP 29.0.5): `unicode:bin_is_7bit(<<>>)` -> `true`.
     #[test]
     fn bin_is_7bit_true_for_empty_binary() {
         let bin = Term::binary(Vec::new());
@@ -1063,7 +1063,7 @@ mod tests {
 
     /// `bin_is_7bit/1` returns `false` for a non-binary argument.
     ///
-    /// OTP probe (OTP 29.0.1, `erl_unicode.c:unicode_bin_is_7bit_1`):
+    /// OTP probe (OTP 29.0.5, `erl_unicode.c:unicode_bin_is_7bit_1`):
     /// `erts_get_aligned_binary_bytes` returns NULL for non-binaries, and
     /// the C BIF returns `am_false` -- not badarg.
     #[test]
@@ -1104,7 +1104,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // characters_to_binary / characters_to_list -- errors-as-values
     //
-    // Every expected value below is the literal OTP 29.0.1 output, captured
+    // Every expected value below is the literal OTP 29.0.5 output, captured
     // via `mise exec -- erl`. See `erl_unicode.c` `build_utf8_return` /
     // `finalize_list_to_list` for the tuple shapes.
     // -----------------------------------------------------------------------

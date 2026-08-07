@@ -1,5 +1,5 @@
 //! Byte-level differential battery for the OTP 27+ native `json` module
-//! (`stdlib:json`), run as real OTP 29.0.1 bytecode on the DREAM scheduler.
+//! (`stdlib:json`), run as real OTP 29.0.5 bytecode on the DREAM scheduler.
 //!
 //! DREAM ships OTP's `json.beam` as a committed fixture and auto-loads it from
 //! the stdlib ebin. The module's behaviour therefore exercises DREAM's own
@@ -11,7 +11,7 @@
 //!
 //! ## How the differential contract works
 //!
-//! Each case carries an *expected* value captured from OTP 29.0.1 (via
+//! Each case carries an *expected* value captured from OTP 29.0.5 (via
 //! `escript` against the same `json.beam` DREAM loads). The Erlang fixture
 //! runs `json:encode`/`decode`/`format`/`decode_continue` on DREAM and
 //! compares the result against the hardcoded OTP-captured constant *in
@@ -24,7 +24,7 @@
 //! re-run of `json:encode` on the same VM -- a DREAM divergence cannot hide:
 //! the comparison is against the oracle, not against DREAM itself.
 //!
-//! OTP reference: OTP 29.0.1 stdlib-8.0 `json` (exports `encode/1,2`,
+//! OTP reference: OTP 29.0.5 stdlib-8.0 `json` (exports `encode/1,2`,
 //! `decode/1,3`, `decode_start/3`, `decode_continue/2`, `format/1,2,3`,
 //! `encode_binary_escape_all/1`). Note: this OTP version exposes no
 //! `decode/2` and no `format_value/1`; the battery covers the real surface.
@@ -151,7 +151,7 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
     panic!("json battery did not exit within {max_slots} slots");
 }
 
-/// The Erlang battery. Every expected value is an OTP 29.0.1-captured
+/// The Erlang battery. Every expected value is an OTP 29.0.5-captured
 /// constant; `run/0` returns `[]` iff DREAM matches the oracle on every case.
 ///
 /// Categories: `enc` (encode/1 bytes), `dec` (decode/1 term), `decerr`
@@ -402,12 +402,12 @@ deep() ->
 "##;
 
 /// The full byte-level json differential battery. Skips cleanly if the
-/// `mise`-pinned OTP 29.0.1 `erlc` is not installed (the fixture must be
+/// `mise`-pinned OTP 29.0.5 `erlc` is not installed (the fixture must be
 /// compiled against the same OTP that produced the oracle constants).
 #[test]
 fn json_module_differential_battery() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("battery");
@@ -419,7 +419,7 @@ fn json_module_differential_battery() {
 
     assert!(
         result.is_nil(),
-        "json differential battery found divergences vs OTP 29.0.1 \
+        "json differential battery found divergences vs OTP 29.0.5 \
          (list of {{Category, Label, Got, Expected}}):\n{result}"
     );
 }

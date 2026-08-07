@@ -26,7 +26,7 @@
 //! entries from both sets when `code:delete/1` removes its current code
 //! generation, so `erlang:function_exported/3` returns `false` post-delete,
 //! matching OTP, where a deleted module's current code is gone (verified
-//! against OTP 29.0.1: `function_exported/3` flips `false` on `code:delete`,
+//! against OTP 29.0.5: `function_exported/3` flips `false` on `code:delete`,
 //! before `code:purge`). Both sets key on the module atom, so removal is
 //! naturally module-scoped (see `unregister_module`). A subsequent reload
 //! re-asserts the exports via the registration path.

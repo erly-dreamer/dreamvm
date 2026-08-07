@@ -22,7 +22,7 @@
 //! ## Golden provenance
 //!
 //! The vectors below are extracted from REAL `ssh-keygen`-generated keys
-//! (`ssh-keygen -t ed25519` / `-t ecdsa -b 256`), decoded by OTP 29.0.1's
+//! (`ssh-keygen -t ed25519` / `-t ecdsa -b 256`), decoded by OTP 29.0.5's
 //! `ssh_file:decode(Bin, openssh_key_v1)`, and the public key re-derived from
 //! the stored private half by OTP's own `crypto:generate_key/3`. OTP confirmed
 //! the derived public key equals the public half OpenSSH stored in the key
@@ -243,7 +243,7 @@ fn generate_key_ecdsa_nistp521_from_ssh_keygen_priv_matches_otp() {
 /// Boundary guard: an over-width scalar whose *significant* bytes exceed the
 /// field order is still a bad key. OTP raises `{badarg, "Couldn't get peer priv
 /// key bytes"}` (ec.c:489); DREAM must raise `badarg`, not silently reduce it.
-/// Verified against OTP 29.0.1: a 49-byte secp384r1 scalar with a nonzero high
+/// Verified against OTP 29.0.5: a 49-byte secp384r1 scalar with a nonzero high
 /// byte (`<<16#FF, ...48 bytes...>>`) is rejected, while leading-zero padding is
 /// accepted.
 #[test]

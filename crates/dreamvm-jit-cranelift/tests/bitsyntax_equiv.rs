@@ -343,7 +343,7 @@ fn jit_bitsyntax_matches_interpreter() {
     // The 34-bit subject carries a two-bit BitBinary through the self-tail
     // backedge. The next native bs_match must fail without rounding the tail
     // up to a byte. The fixture's partial_tail_case/0 wrapper pins the same
-    // call to OTP 29.0.1 in the committed interpreter oracle.
+    // call to OTP 29.0.5 in the committed interpreter oracle.
     assert_eq!(
         assert_equiv(
             &module,

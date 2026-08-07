@@ -141,7 +141,7 @@ fn httpc_client_deep_matches_c_beam() {
     if let Err(e) = outcome {
         panic!(
             "httpc_client_deep_matches_c_beam: an httpc behaviour diverged from C BEAM.\n\
-             The fixture asserts every result against the exact value OTP 29.0.1 \
+             The fixture asserts every result against the exact value OTP 29.0.5 \
              produces; the first mismatch crashed run/0.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace; the fixture \

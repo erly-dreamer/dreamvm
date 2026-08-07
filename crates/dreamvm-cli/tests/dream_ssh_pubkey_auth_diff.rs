@@ -1,4 +1,4 @@
-//! `dreamvm escript` SSH publickey-auth differential: DREAM vs C BEAM (OTP 29.0.1).
+//! `dreamvm escript` SSH publickey-auth differential: DREAM vs C BEAM (OTP 29.0.5).
 //!
 //! The standing gate for SSH *publickey* authentication across the three key
 //! types an OTP `ssh:daemon` / `ssh:connect` pair negotiates: `ssh-ed25519`,
@@ -45,7 +45,7 @@
 //! ships no `inet_gethost_native` port; OTP honours it identically), keeping
 //! the differential valid.
 //!
-//! OTP source authority (OTP 29.0.1 / ssh-6.0): `lib/ssh/src/ssh.erl`
+//! OTP source authority (OTP 29.0.5 / ssh-6.0): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_transport.erl` (the ecdsa
 //! sign/verify `'ECDSA-Sig-Value'` round-trip at lines 1691/1719),
 //! `lib/ssh/src/ssh_file.erl` (the `authorized_keys` / private-key callbacks),
@@ -62,7 +62,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -207,7 +207,7 @@ fn run_probe(mut cmd: Command, script: &Path, sys: &Path, user: &Path, tag: &str
 /// be identical under DREAM and C BEAM (and, for a working setup, `connected`).
 fn assert_pubkey_auth_matches(ktype: &str) {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: ssh publickey {ktype} diff requires mise OTP 29.0.1 (run `mise install`)");
+        eprintln!("skip: ssh publickey {ktype} diff requires mise OTP 29.0.5 (run `mise install`)");
         return;
     };
     let Some(keygen_tool) = ssh_keygen() else {

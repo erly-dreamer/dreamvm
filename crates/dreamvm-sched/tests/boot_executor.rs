@@ -87,7 +87,7 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 #[test]
 fn executor_drives_prim_load_and_apply_end_to_end() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply");
@@ -159,7 +159,7 @@ fn executor_surfaces_primload_nofile() {
 #[test]
 fn executor_preserves_apply_exception() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-crash");
@@ -217,7 +217,7 @@ fn executor_preserves_apply_exception() {
 #[test]
 fn executor_resolves_cross_module_closure_after_autoload() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("xmod-closure-autoload");
@@ -283,7 +283,7 @@ fn executor_resolves_cross_module_closure_after_autoload() {
 #[test]
 fn executor_discards_apply_returning_error_tuple() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-returns-error");
@@ -325,7 +325,7 @@ fn executor_discards_apply_returning_error_tuple() {
 #[test]
 fn executor_surfaces_undef_from_apply_entry() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-undef");
@@ -420,7 +420,7 @@ fn kernel_process_failure_stops_subsequent_instructions() {
 #[test]
 fn kernel_process_accepts_a_self_registered_child() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("kproc");

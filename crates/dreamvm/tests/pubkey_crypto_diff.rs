@@ -1,5 +1,5 @@
 //! End-to-end differential sweep: `public_key` PEM/DER/sign/verify/pkix + `crypto`
-//! hash/mac/sign/verify/generate_key/cipher surfaces -- DREAM vs OTP 29.0.1.
+//! hash/mac/sign/verify/generate_key/cipher surfaces -- DREAM vs OTP 29.0.5.
 //!
 //! ## What this proves
 //!
@@ -7,7 +7,7 @@
 //! etc.); DREAM runs it directly. This probe loads it onto the DREAM scheduler and
 //! drives the full PEM/DER/sign/verify/pkix cycle against real committed PEM
 //! fixtures (RSA 2048, EC P-256, X.509 cert, PKCS#8), verifying that DREAM's
-//! output matches C BEAM OTP 29.0.1 on the same inputs.
+//! output matches C BEAM OTP 29.0.5 on the same inputs.
 //!
 //! The `crypto` surface (hash/mac/sign/verify/generate_key/cipher) is exercised
 //! as well: deterministic KATs verify byte equality (hash, MAC, RSA PKCS1v1.5
@@ -18,7 +18,7 @@
 //! ## Fixtures + provenance
 //!
 //! `crates/dreamvm-bif-crypto/tests/fixtures/pubkey_sweep/` holds committed PEM
-//! files generated once with OTP 29.0.1 + openssl and verified:
+//! files generated once with OTP 29.0.5 + openssl and verified:
 //!
 //! - `rsa_private_2048.pem`  -- RSA 2048-bit private key (PKCS#8 / PrivateKeyInfo)
 //! - `rsa_public_spki.pem`   -- RSA 2048-bit public key (SubjectPublicKeyInfo)
@@ -28,7 +28,7 @@
 //!
 //! Keys are stable across test runs; signatures + keys from `generate_key` are
 //! cross-validated (not byte-compared). Hash/MAC KATs are byte-compared to OTP
-//! 29.0.1 golden values captured below.
+//! 29.0.5 golden values captured below.
 //!
 //! ## Skips when OTP is unavailable.
 
@@ -51,7 +51,7 @@ use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Expected: (selector, golden_value)
-// Deterministic operations must be byte-equal to the captured OTP 29.0.1 value.
+// Deterministic operations must be byte-equal to the captured OTP 29.0.5 value.
 // Round-trip / cross-validation operations must return "true".
 // ---------------------------------------------------------------------------
 
@@ -89,7 +89,7 @@ fn expected() -> Vec<(&'static str, &'static str)> {
         ("pkix_verify_self_cert", "true"),
         ("pkix_decode_cert_type", "OTPCertificate"),
         ("pkix_normalize_name_issuer", "rdnSequence"),
-        // ---- crypto hash KATs (byte-exact vs OTP 29.0.1) ----
+        // ---- crypto hash KATs (byte-exact vs OTP 29.0.5) ----
         (
             "crypto_hash_sha256",
             "5cac4f980fedc3d3f1f99b4be3472c9b30d56523e632d151237ec9309048bda9",
@@ -115,7 +115,7 @@ fn expected() -> Vec<(&'static str, &'static str)> {
             "crypto_hash_blake2s",
             "d91e3f27d04ad78e7395da9f800a349a046f60c5047c576faf02df63c5ce1e4b",
         ),
-        // ---- crypto MAC KATs (byte-exact vs OTP 29.0.1) ----
+        // ---- crypto MAC KATs (byte-exact vs OTP 29.0.5) ----
         (
             "crypto_hmac_sha256",
             "fb8626bea6af7aca505231f3fa99c27995e34bf32128625aac73ac2a67d8b409",
@@ -137,7 +137,7 @@ fn expected() -> Vec<(&'static str, &'static str)> {
         ("crypto_aes_gcm_roundtrip", "true"),
         ("crypto_aes_cbc_roundtrip", "true"),
         // ---- negative key_integer wrapper conversion ----
-        // Exact ETF from the committed public-MFA fixture on OTP 29.0.1.
+        // Exact ETF from the committed public-MFA fixture on OTP 29.0.5.
         (
             "crypto_negative_key_integer",
             "8368076c000000096d00000001ff6d00000001806d00000002ff7f6d00000002ff016d00000002ff006d0000000280006d00000003ff7fff6d0000000880000000000000006d00000009ff7fffffffffffffff6a68026d0000004104f44b39759a2e6db723a6f90249972dfd08e95380f1fca470eacd1d03e5edf214befafccf223ca065f0a0db4eea93ff06a2116fca81f7a4a9436a8d917a02dede6d0000002000000000000000000000000000000000000000000000000000000000000000ff6d000000203dabe0c9d2184e797c2657698ade55312d42895f799d62b16935e347ba25e8cb7704747275657704747275656804770862616461726974687706626164617267770862616461726974687706626164617267680277066261646172677706626164617267",
@@ -148,9 +148,9 @@ fn expected() -> Vec<(&'static str, &'static str)> {
         // ---- error shapes ----
         ("crypto_hash_sha1_atom_is_badarg", "badarg"),
         ("pk_verify_wrong_sig_is_false_not_exception", "false_ok"),
-        // ---- public_key edge functions (OTP 29.0.1 contract) ----
+        // ---- public_key edge functions (OTP 29.0.5 contract) ----
         // short_name_hash: SHA-1 based 8-hex-char hash of an rdnSequence name.
-        // Captured from OTP 29.0.1: public_key:short_name_hash(cert_issuer) =:= "90e8f2f0".
+        // Captured from OTP 29.0.5: public_key:short_name_hash(cert_issuer) =:= "90e8f2f0".
         ("pkix_short_name_hash", "90e8f2f0"),
         // pkix_dist_points: cert has no CDP extension -> empty list.
         ("pkix_dist_points_empty", "0"),
@@ -417,7 +417,7 @@ do(crypto_wrapper_rand_bound, _Dir) ->
 
 %% ---- error shapes ----
 do(crypto_hash_sha1_atom_is_badarg, _Dir) ->
-    %% OTP 29.0.1: crypto:hash(sha1, _) raises {badarg, {...}, "Bad digest type"}.
+    %% OTP 29.0.5: crypto:hash(sha1, _) raises {badarg, {...}, "Bad digest type"}.
     %% The canonical SHA-1 atom is 'sha'; 'sha1' is rejected.
     try
         _ = crypto:hash(sha1, <<"x">>),
@@ -443,7 +443,7 @@ do(pk_verify_wrong_sig_is_false_not_exception, Dir) ->
 
 %% public_key:short_name_hash/1 -- OpenSSL-style 8-char lowercase hex hash of
 %% an rdnSequence name. Uses SHA-1 of the canonical DER encoding.
-%% OTP 29.0.1 probed: short_name_hash(cert_issuer) = "90e8f2f0" for cert_rsa.pem.
+%% OTP 29.0.5 probed: short_name_hash(cert_issuer) = "90e8f2f0" for cert_rsa.pem.
 do(pkix_short_name_hash, Dir) ->
     Cert = load_otp_cert(Dir),
     TBS = Cert#'OTPCertificate'.tbsCertificate,
@@ -451,7 +451,7 @@ do(pkix_short_name_hash, Dir) ->
     list_to_binary(public_key:short_name_hash(Issuer));
 
 %% public_key:pkix_dist_points/1 -- cert with no CDP extension -> empty list.
-%% OTP 29.0.1 probed: pkix_dist_points(cert_rsa_der) =:= [].
+%% OTP 29.0.5 probed: pkix_dist_points(cert_rsa_der) =:= [].
 do(pkix_dist_points_empty, Dir) ->
     [CertEntry] = public_key:pem_decode(read_pem(Dir, "cert_rsa")),
     {_, DerCert, not_encrypted} = CertEntry,
@@ -690,7 +690,7 @@ fn run_case(
 
 /// Sweep the `public_key` PEM/DER/sign/verify/pkix surface and the `crypto`
 /// hash/mac/sign/verify/generate_key/cipher surface. DREAM must produce the
-/// same results as OTP 29.0.1 on every deterministic selector, and round-trip
+/// same results as OTP 29.0.5 on every deterministic selector, and round-trip
 /// correctly on every randomized selector.
 #[test]
 fn pubkey_crypto_surface_matches_otp() {
@@ -795,7 +795,7 @@ fn pubkey_crypto_surface_matches_otp() {
 
     assert!(
         failures.is_empty(),
-        "public_key/crypto surface diverged from OTP 29.0.1:\n{}",
+        "public_key/crypto surface diverged from OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }

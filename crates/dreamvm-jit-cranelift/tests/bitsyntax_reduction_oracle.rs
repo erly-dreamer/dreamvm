@@ -1,7 +1,7 @@
 //! Exact DREAM reduction and OTP-value oracle for the real bit-match fixture.
 //!
 //! The result anchors in this file come from executing the committed
-//! `jit_bitmatch.beam` with the `mise.toml`-pinned OTP 29.0.1. Reductions have
+//! `jit_bitmatch.beam` with the `mise.toml`-pinned OTP 29.0.5. Reductions have
 //! a narrower comparison boundary: DREAM's interpreter and native JIT share
 //! `StandardCost`, so they must charge exactly the same amount for the same
 //! lowered path. OTP's reduction counter belongs to OTP's own instruction and
@@ -146,12 +146,12 @@ fn bitmatch_paths_match_otp_values_and_charge_exact_tier_reductions() {
 
         assert_eq!(
             interpreter_value, case.otp_value,
-            "{} interpreter result must match OTP 29.0.1",
+            "{} interpreter result must match OTP 29.0.5",
             case.name
         );
         assert_eq!(
             native_value, case.otp_value,
-            "{} native result must match OTP 29.0.1",
+            "{} native result must match OTP 29.0.5",
             case.name
         );
         assert_eq!(

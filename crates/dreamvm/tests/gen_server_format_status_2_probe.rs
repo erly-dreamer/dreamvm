@@ -1,4 +1,4 @@
-//! Legacy `format_status/2` (arity-2) `sys:get_status` probe (vs OTP 29.0.1).
+//! Legacy `format_status/2` (arity-2) `sys:get_status` probe (vs OTP 29.0.5).
 //!
 //! ## What this proves
 //!
@@ -21,7 +21,7 @@
 //!
 //! ## Differential oracle (ADR 0008)
 //!
-//! `gss_fs2_driver:run/0` was run on the pinned C BEAM (OTP 29.0.1) first; its
+//! `gss_fs2_driver:run/0` was run on the pinned C BEAM (OTP 29.0.5) first; its
 //! `sys:get_state` / `sys:replace_state` values and the `format_status/2`-
 //! scrubbed `sys:get_status` state (`secret => 'GONE'`, `n => 2`) are frozen as
 //! self-assertions. OTP ground truth (escript oracle):
@@ -100,7 +100,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("driver did not reach a terminal state in 5000000 slots".into())
 }
 
-/// A gen_server exporting ONLY `format_status/2` reproduces OTP 29.0.1's
+/// A gen_server exporting ONLY `format_status/2` reproduces OTP 29.0.5's
 /// `format_status/2`-customized `sys:get_status`, so the driver returns `pass`.
 #[test]
 fn gen_server_legacy_format_status_2_customizes_get_status() {
@@ -161,7 +161,7 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
             panic!(
                 "gen_server_format_status_2_probe: the driver did not return cleanly.\n\
              It crashes with a badmatch naming the failed step on ANY divergence \
-             from OTP 29.0.1: the legacy format_status/2 callback not invoked, a \
+             from OTP 29.0.5: the legacy format_status/2 callback not invoked, a \
              wrong sys:get_status status-tuple shape, or an unscrubbed secret in \
              the reported state.\n\
              First failure:\n  {e}"
@@ -173,7 +173,7 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
         ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
         other => panic!(
             "driver must return `pass` (format_status/2 customized get_status to \
-             match OTP 29.0.1); got {other:?}"
+             match OTP 29.0.5); got {other:?}"
         ),
     }
 }

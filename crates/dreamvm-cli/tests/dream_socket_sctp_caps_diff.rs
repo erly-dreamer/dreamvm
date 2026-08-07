@@ -1,8 +1,8 @@
 //! Differential coverage of the modern `socket` SCTP *capability shape* vs
-//! OTP 29.0.1.
+//! OTP 29.0.5.
 //!
 //! OTP's answers are an esock NIF build capability, not a version-only
-//! contract: OTP 29.0.1 reports `true` when built with `HAVE_SCTP` and `false`
+//! contract: OTP 29.0.5 reports `true` when built with `HAVE_SCTP` and `false`
 //! otherwise. Pinning the OTP version therefore does not pin this answer.
 //! DREAM must report `false` until its native socket host actually implements
 //! SCTP. This probe requires OTP's two public queries to agree, locks exact
@@ -18,7 +18,7 @@
 //! type plus SCTP protocol semantics). An SCTP-enabled OTP build also exposes
 //! that same missing implementation through the capability answers.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.1 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
 //! kernel. Host-build capability is classified explicitly rather than mistaken
 //! for an OTP-version semantic or normalized away.
 
@@ -93,7 +93,7 @@ fn dream_socket_sctp_caps_are_truthful_for_each_runtime() {
             true
         }
         _ => panic!(
-            "sanity: OTP 29.0.1 SCTP capability queries must return one coherent \
+            "sanity: OTP 29.0.5 SCTP capability queries must return one coherent \
              boolean pair; output:\n{}",
             otp_lines.join("\n")
         ),

@@ -3,7 +3,7 @@
 //! Each probe compiles a small Erlang driver with the pinned `erlc`, boots a
 //! minimal kernel on DREAM, loads the driver `.beam`, calls `Module:run/1`
 //! with a selector atom *on DREAM* (so the real codec `.beam` runs on DREAM),
-//! and asserts the returned binary's hex equals the committed OTP 29.0.1
+//! and asserts the returned binary's hex equals the committed OTP 29.0.5
 //! reference bytes. This mirrors the eldap probe
 //! (`eldap_ber_encode_probe.rs::eldap_request_pdus_ber_encode_byte_identical_to_otp`),
 //! generalised over the codec app and selectors.
@@ -205,7 +205,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Run a `Probe`: compile + boot + load + run each selector on DREAM, assert
-/// every encode is byte-identical to its OTP 29.0.1 reference. Skips clean when
+/// every encode is byte-identical to its OTP 29.0.5 reference. Skips clean when
 /// the pinned toolchain / app is absent.
 pub fn run_probe_hex(probe: Probe) {
     let Some(otp_root) = otp_root() else {
@@ -276,7 +276,7 @@ pub fn run_probe_hex(probe: Probe) {
 
     assert!(
         failures.is_empty(),
-        "{} diverged from OTP 29.0.1:\n{}",
+        "{} diverged from OTP 29.0.5:\n{}",
         probe.diverge_label,
         failures.join("\n")
     );

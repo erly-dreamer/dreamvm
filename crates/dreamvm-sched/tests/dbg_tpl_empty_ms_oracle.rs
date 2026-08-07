@@ -23,7 +23,7 @@
 //! shortcut: trace unconditionally, no match program. A NON-empty list stays a
 //! real per-call match-spec.
 //!
-//! ## Expected sequence (probed against OTP 29.0.1)
+//! ## Expected sequence (probed against OTP 29.0.5)
 //!
 //! `dbg_tpl_empty_ms:run/0` returns the tracer's collected messages in order.
 //! With the empty match-spec `[]` there is no `{message,_}` / `{return_trace}`
@@ -33,14 +33,14 @@
 //! | - | ---------------------------------------------------- |
 //! | 0 | `{trace, W, call, {dbg_tpl_empty_ms, step, [7]}}`    |
 //!
-//! Captured live from OTP 29.0.1 by running the committed fixture under
+//! Captured live from OTP 29.0.5 by running the committed fixture under
 //! `escript`. DREAM must reproduce it.
 //!
 //! ## Failing-first
 //!
 //! Before the `parse_match_spec` fix this test FAILS: `run/0` returns `[]`
 //! (the tracer received no `call` message) instead of the single-element
-//! sequence. The same fixture run under OTP 29.0.1 returns the one-element
+//! sequence. The same fixture run under OTP 29.0.5 returns the one-element
 //! list, so the divergence is real, not a harness artefact.
 //!
 //! OTP source: `lib/runtime_tools/src/dbg.erl` (tpl/4 -> trace:function ->
@@ -174,7 +174,7 @@ fn assert_call(t: &Term, expected_arg: i64) {
 /// `dbg:tpl(M, F, [])` -- the empty match-spec -- driven end-to-end through the
 /// public `erlang:trace_pattern/3` + `erlang:trace/3` BIFs from BEAM bytecode
 /// must deliver to the dedicated tracer the SINGLE unconditional `call` message
-/// OTP 29.0.1 delivers for the same fixture. Fails on main (tracer gets `[]`);
+/// OTP 29.0.5 delivers for the same fixture. Fails on main (tracer gets `[]`);
 /// passes after `parse_match_spec` maps `[]` to `Enable`.
 #[test]
 fn dbg_tpl_empty_ms_matches_otp_29() {
@@ -183,7 +183,7 @@ fn dbg_tpl_empty_ms_matches_otp_29() {
         msgs.len(),
         1,
         "empty match-spec `[]` must trace unconditionally: expected ONE \
-         call message (OTP 29.0.1), got {msgs:?}"
+         call message (OTP 29.0.5), got {msgs:?}"
     );
     assert_call(&msgs[0], 7);
 }

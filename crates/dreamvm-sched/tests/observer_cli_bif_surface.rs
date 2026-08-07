@@ -27,7 +27,7 @@
 //! ## How this test works
 //!
 //! An Erlang fixture module (`observer_cli_bif_probe`) is compiled at test
-//! time by the `mise`-pinned OTP 29.0.1 `erlc` into a unique tmp dir.  The
+//! time by the `mise`-pinned OTP 29.0.5 `erlc` into a unique tmp dir.  The
 //! fixture exercises each fixed BIF with a pattern-match assertion: a
 //! match failure propagates as an exception, which the Rust harness catches
 //! and turns into a `panic!`. The fixture returns `ok` on success.
@@ -43,7 +43,7 @@
 //! updated by the scheduler loop at v0.6.  Backlog entry exists; out of scope
 //! for this fix batch.
 //!
-//! OTP citation: OTP 29.0.1.
+//! OTP citation: OTP 29.0.5.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,7 +60,7 @@ use dreamvm_term::{ReprView, Term};
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Locate the `mise`-pinned OTP 29.0.1 `erlc`.
+/// Locate the `mise`-pinned OTP 29.0.5 `erlc`.
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
@@ -183,7 +183,7 @@ fn assert_ok(v: Term, label: &str) {
 #[test]
 fn b1_io_rows_returns_error_enotsup() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("b1-io-rows");
@@ -230,7 +230,7 @@ fn b1_io_rows_returns_error_enotsup() {
 #[test]
 fn b2_ets_info_nonexistent_table_returns_undefined() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("b2-ets-info");
@@ -271,7 +271,7 @@ fn b2_ets_info_nonexistent_table_returns_undefined() {
 #[test]
 fn b3_system_info_wordsize_tuple_key() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("b3-wordsize");
@@ -321,7 +321,7 @@ fn b3_system_info_wordsize_tuple_key() {
 #[test]
 fn b4_system_info_missing_atom_keys() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("b4-sysinfo");
@@ -378,7 +378,7 @@ fn b4_system_info_missing_atom_keys() {
 #[test]
 fn observer_cli_startup_surface_b1_b4() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("observer-cli-startup");
@@ -435,13 +435,13 @@ fn observer_cli_startup_surface_b1_b4() {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` -- the
 /// `is_nil(part_res[ix])` -> `continue` arm, plus the `ERTS_PI_FLAG_ALWAYS_WRAP`
-/// rationale comment. OTP 29.0.1 differential: an unregistered process's
+/// rationale comment. OTP 29.0.5 differential: an unregistered process's
 /// `process_info/1` key list begins with `current_function`; a registered one
 /// begins with `registered_name`.
 #[test]
 fn process_info_1_registered_name_shape_matches_otp() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("pi1-regname");

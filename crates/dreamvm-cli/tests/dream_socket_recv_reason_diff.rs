@@ -1,5 +1,5 @@
 //! Differential coverage of modern `socket:recv/3` failure *reasons* vs
-//! OTP 29.0.1.
+//! OTP 29.0.5.
 //!
 //! OTP's `socket` NIF distinguishes the ways a stream receive can fail: an
 //! orderly peer shutdown (`recv(2)` returns 0) is `{error, closed}`, while a
@@ -30,7 +30,7 @@
 //!     partial-data path deterministically (a RST-after-data race is not); it
 //!     failed as a bare `{error, closed}` before the fix.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.1 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -120,7 +120,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Modern `socket:recv/3` reports the same failure *reason* on DREAM
-/// (`dreamvm escript`) and OTP 29.0.1 (`escript`): `closed` for an orderly FIN,
+/// (`dreamvm escript`) and OTP 29.0.5 (`escript`): `closed` for an orderly FIN,
 /// and the `{closed, Data}` partial-data shape when bytes arrived before the
 /// FIN. A divergence means DREAM collapsed a partial receive back to a bare
 /// `closed`. (The distinct-errno case -- `econnreset` -- is locked by the
@@ -137,7 +137,7 @@ fn dream_socket_recv_reason_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         2,
-        "sanity: OTP 29.0.1 socket-recv-reason driver emitted {} lines (want 2); \
+        "sanity: OTP 29.0.5 socket-recv-reason driver emitted {} lines (want 2); \
          the driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -146,7 +146,7 @@ fn dream_socket_recv_reason_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM modern socket:recv/3 failure reasons diverged from OTP 29.0.1 (a \
+        "DREAM modern socket:recv/3 failure reasons diverged from OTP 29.0.5 (a \
          divergence means DREAM collapsed a distinct receive errno -- econnreset \
          -- or a partial-data receive back to a bare `closed`)"
     );

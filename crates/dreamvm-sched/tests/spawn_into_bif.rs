@@ -17,7 +17,7 @@
 //! path. This mirrors OTP's `spawn_init({M,F,A}) -> apply(M, F, A)` path instead
 //! of entering the `nif_error` stub stored in a preloaded module's `.beam` body.
 //!
-//! ## Differential anchor (OTP 29.0.1, verified live)
+//! ## Differential anchor (OTP 29.0.5, verified live)
 //!
 //! ```text
 //! % spawn(erlang, send, [Self, hello]) -- process-context BIF:
@@ -35,7 +35,7 @@
 //! {'DOWN', Ref3, process, _, {undef, [{no_mod, no_fun, [], []}]}}
 //! ```
 //!
-//! Skips cleanly when the `mise`-pinned OTP 29.0.1 `erlc` is absent.
+//! Skips cleanly when the `mise`-pinned OTP 29.0.5 `erlc` is absent.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -239,7 +239,7 @@ fn otp_oracle_etf(escript: &Path, dir: &Path, module: &str) -> Vec<u8> {
 #[test]
 fn spawn_into_process_bif_send_delivers_message_and_exits_normal() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("send");
@@ -305,7 +305,7 @@ fn spawn_into_process_bif_send_delivers_message_and_exits_normal() {
 #[test]
 fn spawn_into_context_free_bif_exits_normal() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("is_atom");
@@ -344,7 +344,7 @@ fn spawn_into_context_free_bif_exits_normal() {
 #[test]
 fn spawn_into_trapping_bif_resumes_before_child_exit() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("trap");
@@ -377,7 +377,7 @@ fn spawn_into_trapping_bif_resumes_before_child_exit() {
 #[test]
 fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("await");
@@ -413,7 +413,7 @@ fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
 #[test]
 fn spawn_into_higher_order_bif_matches_otp() {
     let (Some(erlc), Some(escript)) = (erlc_path(), escript_path()) else {
-        eprintln!("skipping: mise OTP 29.0.1 erlc/escript not installed");
+        eprintln!("skipping: mise OTP 29.0.5 erlc/escript not installed");
         return;
     };
     let dir = unique_tmpdir("higher_order");
@@ -456,7 +456,7 @@ fn spawn_into_higher_order_bif_matches_otp() {
 #[test]
 fn spawn_into_genuine_undef_still_exits_undef() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("undef");
@@ -501,7 +501,7 @@ fn spawn_into_genuine_undef_still_exits_undef() {
 #[test]
 fn spawn_into_user_bytecode_function_still_works() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("user_fn");

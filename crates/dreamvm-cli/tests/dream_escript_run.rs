@@ -42,7 +42,7 @@ use std::process::Command;
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -158,7 +158,7 @@ fn create_escript(otp_root: &Path, beam: &Path, out: &Path, create_opts: &str) {
 #[test]
 fn dream_escript_runs_source_script_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_escript_runs_source_script_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_escript_runs_source_script_like_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -183,7 +183,7 @@ fn dream_escript_runs_source_script_like_otp() {
 fn dream_escript_propagates_halt_exit_code_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_escript_propagates_halt_exit_code_like_otp requires mise OTP 29.0.1"
+            "skip: dream_escript_propagates_halt_exit_code_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -211,7 +211,7 @@ fn dream_escript_propagates_halt_exit_code_like_otp() {
 fn dream_escript_halt_stops_before_later_output_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_escript_halt_stops_before_later_output_like_otp requires mise OTP 29.0.1"
+            "skip: dream_escript_halt_stops_before_later_output_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -241,12 +241,12 @@ fn dream_escript_halt_stops_before_later_output_like_otp() {
 /// `apply_fun_requested_halt` and bails). Nothing else in the tree covers a
 /// captured `fun erlang:halt/N` driven by a native HO BIF, and the wiring
 /// (halt_caller propagation back up through the HO-BIF driver) is subtle
-/// enough to warrant a pin. Verified live against OTP 29.0.1: flush + suppress
+/// enough to warrant a pin. Verified live against OTP 29.0.5: flush + suppress
 /// + exit-code all match.
 #[test]
 fn dream_halt_via_higher_order_fun_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_halt_via_higher_order_fun_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_halt_via_higher_order_fun_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -269,7 +269,7 @@ fn dream_halt_via_higher_order_fun_matches_otp() {
 #[test]
 fn dream_escript_runs_beam_script_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_escript_runs_beam_script_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_escript_runs_beam_script_like_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -294,7 +294,7 @@ fn dream_escript_runs_beam_script_like_otp() {
 fn dream_escript_runs_archive_script_basename_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_escript_runs_archive_script_basename_like_otp requires mise OTP 29.0.1"
+            "skip: dream_escript_runs_archive_script_basename_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -327,7 +327,7 @@ fn dream_escript_runs_archive_script_basename_like_otp() {
 fn dream_escript_runs_archive_script_escript_main_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_escript_runs_archive_script_escript_main_like_otp requires mise OTP 29.0.1"
+            "skip: dream_escript_runs_archive_script_escript_main_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -355,7 +355,7 @@ fn dream_escript_runs_archive_script_escript_main_like_otp() {
 #[test]
 fn dream_escript_script_name_resolves_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_escript_script_name_resolves_like_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_escript_script_name_resolves_like_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -389,7 +389,7 @@ fn dream_escript_root_initial_call_is_erlang_apply_2_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_escript_root_initial_call_is_erlang_apply_2_like_otp \
-             requires mise OTP 29.0.1"
+             requires mise OTP 29.0.5"
         );
         return;
     };
@@ -428,7 +428,7 @@ fn dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp \
-             requires mise OTP 29.0.1"
+             requires mise OTP 29.0.5"
         );
         return;
     };
@@ -472,7 +472,7 @@ fn dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp() {
 #[test]
 fn dream_escript_boot_tail_stacktrace_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_escript_boot_tail_stacktrace_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_escript_boot_tail_stacktrace_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();
@@ -519,13 +519,13 @@ fn dream_escript_boot_tail_stacktrace_matches_otp() {
 ///
 /// Asserted differentially against OTP's own escript -- the oracle for the
 /// exact result lines (`crypto_start=ok`, `code_get_mode=interactive`,
-/// `init_mode=error`, `crypto_stop=ok` on OTP 29.0.1).
+/// `init_mode=error`, `crypto_stop=ok` on OTP 29.0.5).
 #[test]
 fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_escript_interactive_boot_and_crypto_start_match_otp \
-             requires mise OTP 29.0.1"
+             requires mise OTP 29.0.5"
         );
         return;
     };
@@ -575,7 +575,7 @@ fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
             "RES:init_mode=error".to_string(),
             "RES:crypto_stop=ok".to_string(),
         ],
-        "OTP 29.0.1 oracle drifted -- regenerate the expected result lines"
+        "OTP 29.0.5 oracle drifted -- regenerate the expected result lines"
     );
     assert_eq!(
         dream_lines, otp_lines,
@@ -593,7 +593,7 @@ fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
 
 /// `erlang:function_exported/3` must flip `false` once a module is deleted, and
 /// flip back `true` when it is reloaded -- matching OTP, which reflects the
-/// CURRENT export set (verified against OTP 29.0.1: the answer goes `false` on
+/// CURRENT export set (verified against OTP 29.0.5: the answer goes `false` on
 /// `code:delete`, before any `code:purge`).
 ///
 /// DREAM populates a per-Scheduler export registry at module-load time so
@@ -619,7 +619,7 @@ fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
 fn dream_function_exported_flips_false_on_delete_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_function_exported_flips_false_on_delete_like_otp requires mise OTP 29.0.1"
+            "skip: dream_function_exported_flips_false_on_delete_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -694,7 +694,7 @@ fn dream_function_exported_flips_false_on_delete_like_otp() {
             "RES:b_after_a_delete=true".to_string(),
             "RES:a_after_reload=true".to_string(),
         ],
-        "OTP 29.0.1 oracle drifted -- regenerate the expected result lines"
+        "OTP 29.0.5 oracle drifted -- regenerate the expected result lines"
     );
     assert_eq!(
         dream_lines, otp_lines,
@@ -734,7 +734,7 @@ fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_escript_boot_resident_set_matches_otp_lazy_loading \
-             requires mise OTP 29.0.1"
+             requires mise OTP 29.0.5"
         );
         return;
     };
@@ -787,7 +787,7 @@ fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
             "RES:is_loaded_dict=false".to_string(),
             "RES:loaded_after_use=true".to_string(),
         ],
-        "OTP 29.0.1 oracle drifted -- regenerate the expected result lines"
+        "OTP 29.0.5 oracle drifted -- regenerate the expected result lines"
     );
     assert_eq!(
         dream_lines, otp_lines,
@@ -805,7 +805,7 @@ fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
 
 /// `code:module_status/1` accepts EITHER a single module atom (returns one
 /// status atom) OR a *list* of modules (returns `[{Module, Status}]`). OTP
-/// 29.0.1 `lib/kernel/src/code.erl`:
+/// 29.0.5 `lib/kernel/src/code.erl`:
 ///
 /// ```erlang
 /// module_status(Modules) when is_list(Modules) ->
@@ -830,7 +830,7 @@ fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
 fn dream_escript_code_module_status_list_form_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_escript_code_module_status_list_form_like_otp requires mise OTP 29.0.1"
+            "skip: dream_escript_code_module_status_list_form_like_otp requires mise OTP 29.0.5"
         );
         return;
     };
@@ -886,7 +886,7 @@ fn dream_escript_code_module_status_list_form_like_otp() {
 #[test]
 fn dream_escript_undef_stacktrace_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_escript_undef_stacktrace_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_escript_undef_stacktrace_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let dir = tempdir();

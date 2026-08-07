@@ -312,7 +312,13 @@ fn drive_entries(
     fmt_dir: &Path,
     parsed: &JiffyFile,
 ) -> Result<std::collections::HashMap<usize, String>, String> {
-    let mut prog = String::new();
+    // Force latin1 stdout so `~s` writes raw bytes verbatim. With the default
+    // unicode encoding the IO layer transcodes high bytes (treating them as
+    // latin1 code points and re-encoding to UTF-8), which double-encodes
+    // non-ASCII JSON output (e.g. `<<"café"/utf8>>` -> `"cafÃ©"`) and is
+    // locale/host-dependent. latin1 keeps the capture byte-stable across
+    // hosts and OTP builds; the generator reads the bytes back as UTF-8.
+    let mut prog = String::from("io:setopts(standard_io, [{encoding, latin1}]), ");
     for (idx, e) in parsed.entries.iter().enumerate() {
         if e.curated() {
             continue;

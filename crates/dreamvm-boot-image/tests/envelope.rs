@@ -45,7 +45,7 @@ fn module(source: &SourceIdentity, entry: &str, name: &str, payload: &[u8]) -> M
 fn header() -> BootImageHeader {
     BootImageHeader {
         schemas: SchemaVersions::CURRENT,
-        otp_release: "29.0.1".to_owned(),
+        otp_release: "29.0.5".to_owned(),
     }
 }
 
@@ -197,7 +197,7 @@ fn source_wires(bytes: &[u8]) -> Vec<(usize, std::ops::Range<usize>)> {
 fn requirements() -> ImageRequirements {
     ImageRequirements {
         schemas: SchemaVersions::CURRENT,
-        otp_release: "29.0.1".to_owned(),
+        otp_release: "29.0.5".to_owned(),
     }
 }
 
@@ -219,8 +219,8 @@ fn canonical_permutations_match_golden_and_lookup_is_bounded() {
     assert_eq!(
         digest,
         [
-            73, 213, 59, 235, 57, 171, 59, 167, 181, 236, 50, 255, 78, 207, 175, 37, 209, 92, 137,
-            41, 28, 129, 188, 19, 70, 194, 82, 159, 64, 87, 133, 201,
+            69, 106, 239, 226, 80, 11, 171, 202, 19, 24, 52, 92, 207, 64, 74, 126, 147, 125, 176,
+            45, 26, 98, 13, 59, 221, 64, 152, 50, 57, 157, 47, 57,
         ],
         "schema-v2 canonical bytes changed"
     );

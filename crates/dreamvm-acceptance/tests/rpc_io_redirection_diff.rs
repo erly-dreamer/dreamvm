@@ -341,7 +341,7 @@ fn rpc_group_leader_redirection_matches_c_beam() {
     );
 
     println!(
-        "rpc group-leader redirection: 3/3 probes match C BEAM (OTP 29.0.1) -- \
+        "rpc group-leader redirection: 3/3 probes match C BEAM (OTP 29.0.5) -- \
          run_gl/peer_gl/local_gl all caller-relative."
     );
 }

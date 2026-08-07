@@ -491,7 +491,7 @@ pub fn bif_external_size_1(term: Term) -> Result<Term, Exception> {
 /// the `level` out of the option list (via `parse_t2b_opts`) for validation
 /// only, then calls `erts_encode_ext_size_2(term, flags, &size)`, which sizes
 /// the *uncompressed* encoding. The `level` is never applied to `size`.
-/// Verified empirically (29.0.1): for a highly compressible 1000-element list,
+/// Verified empirically (29.0.5): for a highly compressible 1000-element list,
 /// `external_size(T, [{compressed,6}])` returns the same value as
 /// `external_size(T)`, while `byte_size(term_to_binary(T, [{compressed,6}]))`
 /// is far smaller.
@@ -1352,7 +1352,7 @@ pub fn bif_system_flag_2(
                 // processes) and returns the PRIOR value as the 4-key map via
                 // `erts_max_heap_size_map` (erl_gc.c:3776).
                 //
-                // Verified live vs OTP 29.0.1: default prior
+                // Verified live vs OTP 29.0.5: default prior
                 // `#{error_logger => true, include_shared_binaries => false,
                 //    kill => true, size => 0}`; `size` below the current
                 // min_heap_size floor (and nonzero) -> badarg; a map with no
@@ -1445,7 +1445,7 @@ pub fn bif_system_flag_2(
                 // ERTS_MAX_PROCESSES = (1 << 27) - 1 = 134_217_727 (erl_ptab.h);
                 // the default limit is 64.
                 //
-                // Verified live vs OTP 29.0.1: default prior = 64; 0 / -1 /
+                // Verified live vs OTP 29.0.5: default prior = 64; 0 / -1 /
                 // 134_217_728 -> badarg; 134_217_727 accepted.
                 //
                 // Self-contained store: no read side exists yet
@@ -1473,7 +1473,7 @@ pub fn bif_system_flag_2(
                 // parks/unparks the delta of scheduler threads, and returns the
                 // PREVIOUS online count as a small integer.
                 //
-                // Validation (verified live vs the mise-pinned OTP 29.0.1 at
+                // Validation (verified live vs the mise-pinned OTP 29.0.5 at
                 // `+S 4`): `erts_set_schedulers_online` (erl_process.c:8241-8246)
                 // returns ERTS_SCHDLR_SSPND_EINVAL (-> badarg) for `N < 1` and
                 // for `N > erts_no_schedulers`. A non-integer / negative value is
@@ -1573,7 +1573,7 @@ pub fn bif_system_flag_2(
                 // The bind order is a stored configuration value with no
                 // observable CPU-placement effect at N=1: OTP's own
                 // `system_info(scheduler_bindings)` reads `{unbound}` at N=1
-                // regardless of the bind type (verified live vs OTP 29.0.1). So
+                // regardless of the bind type (verified live vs OTP 29.0.5). So
                 // DREAM -- single-scheduler, no OS-affinity binding -- reproduces
                 // the full N=1 observable (store / return-prior / read-back)
                 // WITHOUT needing real affinity binding, which is not observable
@@ -1758,7 +1758,7 @@ pub fn bif_system_flag_2(
                 // `dreamvm_process::trace_control_word()`. That read side is
                 // owned by the interp match-spec lane (SEAM).
                 //
-                // Verified live vs OTP 29.0.1: fresh prior = 0; after set(5),
+                // Verified live vs OTP 29.0.5: fresh prior = 0; after set(5),
                 // system_info(trace_control_word) = 5; 2^32 and negatives ->
                 // badarg; 2^32-1 accepted.
                 // ----------------------------------------------------------
@@ -1785,7 +1785,7 @@ pub fn bif_system_flag_2(
                 // DREAM runs in `multi_time_warp` mode (see
                 // system_info(time_warp_mode)), so finalize reports `volatile`
                 // with no finalization substrate required. Verified live vs OTP
-                // 29.0.1 (multi_time_warp) = volatile.
+                // 29.0.5 (multi_time_warp) = volatile.
                 //
                 // Only the `finalize` value is defined; any other value falls
                 // through to badarg (OTP's `else if` requires the atom
@@ -1998,7 +1998,7 @@ pub fn bif_make_ref_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
 // 1. **`erlang:is_builtin/3` + `erlang:function_exported/3` BEAM compat.**
 //    OTP returns `true` for all seven MFAs; both BIFs consult
 //    `BIF_REGISTRY`, so every entry must exist (verified against the
-//    pinned OTP 29.0.1).
+//    pinned OTP 29.0.5).
 // 2. **IR lowering.** The OTP compiler emits a `bif` opcode for
 //    `erlang:get/1`; resolving it to a `BifRef` requires an entry or
 //    lowering fails with `IrError::UnknownBif`.
@@ -3051,7 +3051,7 @@ fn fun_info_value(
 /// observable proplist is `[pid, module, new_index, new_uniq, index, uniq,
 /// name, arity, env, type]` for a local fun and `[module, name, arity, env,
 /// type]` for an external `fun M:F/A` (the local-only keys drop out as
-/// `undefined`). Verified differentially against OTP 29.0.1.
+/// `undefined`). Verified differentially against OTP 29.0.5.
 ///
 /// `refc` is deliberately NOT in OTP's `/1` key list, so it never appears here
 /// even though `fun_info/2` answers it.
@@ -3387,7 +3387,7 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
 /// superseded by `tuple_size/1` and `byte_size/1` but still required by OTP
 /// stdlib code.
 ///
-/// OTP probed on 29.0.1: `size(<<5:3>>) = 0`, `size(<<0:9>>) = 1`,
+/// OTP probed on 29.0.5: `size(<<5:3>>) = 0`, `size(<<0:9>>) = 1`,
 /// `byte_size(<<5:3>>) = 1`, `byte_size(<<0:9>>) = 2`.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c` `size_1`
@@ -3416,7 +3416,7 @@ pub fn bif_size(term: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c` `byte_size_1`
 /// (`NBYTES(bitstring_size(...))` where `NBYTES(x) = (x+7) >> 3`).
-/// Probed on OTP 29.0.1: `byte_size(<<5:3>>) = 1`, `byte_size(<<0:9>>) = 2`,
+/// Probed on OTP 29.0.5: `byte_size(<<5:3>>) = 1`, `byte_size(<<0:9>>) = 2`,
 /// `byte_size(<<255:8>>) = 1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
 pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
@@ -3452,7 +3452,7 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c` `bit_size_1`
 /// (`bitstring_size(BIF_ARG_1)` returns bits directly).
-/// Probed on OTP 29.0.1: `bit_size(<<5:3>>) = 3`, `bit_size(<<0:9>>) = 9`,
+/// Probed on OTP 29.0.5: `bit_size(<<5:3>>) = 3`, `bit_size(<<0:9>>) = 9`,
 /// `bit_size(<<255:8>>) = 8`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
 pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
@@ -3857,7 +3857,7 @@ fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
 /// `erts_snprintf(..., "%.*e", N, value)`. glibc's `printf` treats a negative
 /// precision as "use default" (6), so `{scientific, -1}` and any other
 /// negative N produce 6-digit scientific output identical to `{scientific, 6}`.
-/// Verified against OTP 29.0.1:
+/// Verified against OTP 29.0.5:
 ///   `float_to_list(1.0, [{scientific, -1}])` -> `"1.000000e+00"` (len=12).
 ///
 /// `{decimals, N}` with N < 0 is a different path (`sys_double_to_chars_fast`)
@@ -3949,7 +3949,7 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
     // But the output we compute here does not include the NUL, so we check
     // `>= OTP_BUF_SIZE` (>= 256) on the content-only length.
     //
-    // Empirically (OTP 29.0.1):
+    // Empirically (OTP 29.0.5):
     //   {decimals, 253} -> ok (output len = 255)  -- fits in 256-byte buf
     //   {decimals, 254} -> badarg (output len = 256) -- overflow
     //   {scientific, 249} -> ok (output len = 255 for 2-digit exp)
@@ -4791,7 +4791,7 @@ fn push_bitbinary(acc: &mut BitAccumulator, canon: &[u8], tail_bits: u8) {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `list_to_bitstring_1`
 /// (`erl_iolist.c` `erts_iolist_to_buf` with the bit-granular sink). Probed on
-/// OTP 29.0.1: `list_to_bitstring([1,<<2:4>>,<<3:4>>])` -> `<<1,35>>`;
+/// OTP 29.0.5: `list_to_bitstring([1,<<2:4>>,<<3:4>>])` -> `<<1,35>>`;
 /// `list_to_bitstring([<<1:4>>,<<2:4>>])` -> `<<18>>`;
 /// `list_to_bitstring([1|<<3:4>>])` -> `<<1,3:4>>`;
 /// `list_to_bitstring(<<1,2>>)` -> `badarg`.
@@ -4828,7 +4828,7 @@ pub fn bif_list_to_bitstring(list: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/binary.c` `bitstring_to_list_1`: walks the
 /// whole bytes building integer conses, then appends a sub-bitstring tail
 /// element when `bit_offset + bit_size` is not byte-aligned. Probed on OTP
-/// 29.0.1: `bitstring_to_list(<<1,2,3:4>>)` -> `[1,2,<<3:4>>]`;
+/// 29.0.5: `bitstring_to_list(<<1,2,3:4>>)` -> `[1,2,<<3:4>>]`;
 /// `bitstring_to_list(<<5:4>>)` -> `[<<5:4>>]`;
 /// `bitstring_to_list(<<0:9>>)` -> `[0,<<0:1>>]`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bitstring_to_list", arity = 1, cost = 1)]
@@ -5499,7 +5499,7 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 /// fallback) also consult the list.
 ///
 /// DREAM treats the small set of "intercepted always-present" modules as
-/// The full OTP 29.0.1 preloaded-module set -- all modules baked into the
+/// The full OTP 29.0.5 preloaded-module set -- all modules baked into the
 /// ERTS emulator image that are present before any `.beam` file is read from
 /// disk.
 ///
@@ -5510,14 +5510,14 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 /// `lists:member(M, erlang:pre_loaded())` (e.g. `code:add_path` validation,
 /// `init` boot loops) get the right answer.
 ///
-/// Verified against OTP 29.0.1: `lists:sort(erlang:pre_loaded())` yields
+/// Verified against OTP 29.0.5: `lists:sort(erlang:pre_loaded())` yields
 /// exactly these 22 atoms.
 ///
 /// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`,
 /// `erts/preloaded/src/erlang.erl::pre_loaded/0`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
 pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
-    // Alphabetical order matches `lists:sort/1` output (verified OTP 29.0.1).
+    // Alphabetical order matches `lists:sort/1` output (verified OTP 29.0.5).
     const PRELOADED: &[&str] = &[
         "atomics",
         "counters",
@@ -6935,7 +6935,7 @@ fn atom_named(s: &str) -> Term {
 ///     first non-sign/digit character, missing fractional digits, etc.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::string_list_to_float_1`.
-/// OTP probe (OTP 29.0.1):
+/// OTP probe (OTP 29.0.5):
 ///
 /// ```text
 /// string:list_to_float("3.14 rest")  -> {3.14," rest"}
@@ -8144,7 +8144,7 @@ mod phase4_iter_tests {
     /// fractional part and applies C `round()` / `lround()` on the absolute
     /// value. Rust's `format!("{:.N}")` rounds half-to-even, which diverged on
     /// every exact-half case (`2.5 -> "2"` instead of `"3"`). Each expected
-    /// value below is the OTP 29.0.1 result.
+    /// value below is the OTP 29.0.5 result.
     #[test]
     fn float_to_binary_2_decimals_rounds_half_away_from_zero() {
         let cases: &[(f64, i64, &str)] = &[
@@ -8224,7 +8224,7 @@ mod phase4_iter_tests {
     #[test]
     fn float_to_list_2_short_round_half_to_even_tie() {
         // 0x42be97328014bd50 is exactly 33634736149693.3125 -- a shortest-repr
-        // tie. OTP 29.0.1 `float_to_list(F, [short])` rounds the last digit to
+        // tie. OTP 29.0.5 `float_to_list(F, [short])` rounds the last digit to
         // even, yielding "33634736149693.312"; Rust's shortest `{:e}` rounds
         // half-away to "...313". The BIF must surface OTP's even form (the
         // `format_float` tie correction must reach the public surface).
@@ -8240,7 +8240,7 @@ mod phase4_iter_tests {
 
     /// OTP accepts `{scientific, -1}` (and any other negative N): glibc's
     /// `printf("%.*e", -1, x)` treats a negative precision as the default (6),
-    /// so the output is identical to `{scientific, 6}`. Verified OTP 29.0.1:
+    /// so the output is identical to `{scientific, 6}`. Verified OTP 29.0.5:
     /// `float_to_list(1.0, [{scientific, -1}])` -> `"1.000000e+00"` (len=12).
     /// DREAM was incorrectly raising badarg for negative scientific precision.
     #[test]
@@ -8267,7 +8267,7 @@ mod phase4_iter_tests {
     }
 
     /// OTP raises badarg for `{decimals, N}` where N >= 254 because the 256-byte
-    /// fixed output buffer in `do_float_to_charbuf` overflows. Verified OTP 29.0.1:
+    /// fixed output buffer in `do_float_to_charbuf` overflows. Verified OTP 29.0.5:
     /// `float_to_list(1.0, [{decimals, 253}])` -> ok (255 chars);
     /// `float_to_list(1.0, [{decimals, 254}])` -> badarg.
     #[test]
@@ -8300,7 +8300,7 @@ mod phase4_iter_tests {
         );
     }
 
-    /// OTP raises badarg for `{scientific, N}` where N >= 250. Verified OTP 29.0.1:
+    /// OTP raises badarg for `{scientific, N}` where N >= 250. Verified OTP 29.0.5:
     /// `float_to_list(1.0, [{scientific, 249}])` -> ok (255 chars);
     /// `float_to_list(1.0, [{scientific, 250}])` -> badarg.
     #[test]
@@ -8797,7 +8797,7 @@ mod phase4_iter_tests {
 
     // -- max_heap_size --
     //
-    // Differential contract captured live from OTP 29.0.1
+    // Differential contract captured live from OTP 29.0.5
     // (`erlang:system_flag(max_heap_size, V)`):
     //   default prior = #{error_logger => true, include_shared_binaries =>
     //                     false, kill => true, size => 0}
@@ -8833,7 +8833,7 @@ mod phase4_iter_tests {
         let a = atom("max_heap_size");
 
         // Integer form: prior is the VM default map (size 0, kill+log on, incl
-        // off), byte-matching OTP 29.0.1's default prior value.
+        // off), byte-matching OTP 29.0.5's default prior value.
         let prior =
             sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(10_000)).unwrap();
         assert_eq!(
@@ -8902,7 +8902,7 @@ mod phase4_iter_tests {
 
     // -- outstanding_system_requests_limit --
     //
-    // Live OTP 29.0.1: default prior = 64; range 1..=134_217_727
+    // Live OTP 29.0.5: default prior = 64; range 1..=134_217_727
     // (ERTS_MAX_PROCESSES); 0 / -1 / 134_217_728 -> badarg.
 
     #[test]
@@ -9011,7 +9011,7 @@ mod phase4_iter_tests {
 
     // -- trace_control_word --
     //
-    // Live OTP 29.0.1: fresh prior = 0; stores + reflected via
+    // Live OTP 29.0.5: fresh prior = 0; stores + reflected via
     // system_info(trace_control_word); 2^32 and negatives -> badarg;
     // 2^32-1 accepted.
 
@@ -9054,7 +9054,7 @@ mod phase4_iter_tests {
     // -- time_offset finalize --
     //
     // DREAM runs in multi_time_warp mode -> finalize reports `volatile`
-    // (live OTP 29.0.1 in multi_time_warp = volatile).
+    // (live OTP 29.0.5 in multi_time_warp = volatile).
 
     #[test]
     fn system_flag_time_offset_finalize_returns_volatile() {
@@ -9076,7 +9076,7 @@ mod phase4_iter_tests {
 
     // -- scheduler_bind_type --
     //
-    // Live OTP 29.0.1 at +S1 (DREAM's operating point -- single-scheduler, no
+    // Live OTP 29.0.5 at +S1 (DREAM's operating point -- single-scheduler, no
     // OS-affinity binding): every valid bind-type atom is accepted, stored, and
     // the PRIOR order is returned; `system_info(scheduler_bind_type)` reflects
     // the stored value; `default_bind` reads back as
@@ -9253,7 +9253,7 @@ mod phase4_iter_tests {
         vm.dirty_cpu_schedulers_online.store(4, Ordering::Relaxed);
         crate::vm_registries::set_current_vm(Arc::clone(&vm));
 
-        // Live OTP 29.0.1 @ +S 4: set 2 -> prior 4; set 1 -> prior 2.
+        // Live OTP 29.0.5 @ +S 4: set 2 -> prior 4; set 1 -> prior 2.
         let prior = sysflag(atom("schedulers_online"), Term::int(2)).unwrap();
         assert_eq!(int_of(prior), 4, "set 2 must return prior 4");
         assert_eq!(
@@ -10007,7 +10007,7 @@ mod phase4_iter_tests {
     // affect the result. OTP's `external.c::external_size_2` parses the
     // compression `level` for validation only and then sizes the UNCOMPRESSED
     // encoding via `erts_encode_ext_size_2`; `level` is never applied to the
-    // returned size. Verified empirically against OTP 29.0.1: for a highly
+    // returned size. Verified empirically against OTP 29.0.5: for a highly
     // compressible term, `external_size(T, [{compressed,9}])` equals
     // `external_size(T)`, while `byte_size(term_to_binary(T, [{compressed,9}]))`
     // is far smaller.
@@ -10226,7 +10226,7 @@ mod phase4_iter_tests {
 
     // ---- string:list_to_float/1 ----
     // OTP source: erts/emulator/beam/bif.c::string_list_to_float_1.
-    // OTP probe (OTP 29.0.1):
+    // OTP probe (OTP 29.0.5):
     //   string:list_to_float("3.14 rest") -> {3.14," rest"}
     //   string:list_to_float("abc")       -> {error,no_float}
     //   string:list_to_float("")           -> {error,no_float}
@@ -10515,7 +10515,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn subtract_float_not_equal_to_int() {
-        // OTP 29.0.1: `[1.0] -- [1]` -> `[1.0]` (1.0 =/= 1 under =:=).
+        // OTP 29.0.5: `[1.0] -- [1]` -> `[1.0]` (1.0 =/= 1 under =:=).
         let r =
             bif_subtract_op_inner(list_of(&[Term::float(1.0)]), list_of(&[Term::int(1)])).unwrap();
         assert_eq!(r, list_of(&[Term::float(1.0)]));
@@ -10523,7 +10523,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn subtract_int_not_equal_to_float() {
-        // OTP 29.0.1: `[1,1.0,1] -- [1.0]` -> `[1,1]` (only the 1.0 is
+        // OTP 29.0.5: `[1,1.0,1] -- [1.0]` -> `[1,1]` (only the 1.0 is
         // removed; the integer 1s do not match the float 1.0).
         let r = bif_subtract_op_inner(
             list_of(&[Term::int(1), Term::float(1.0), Term::int(1)]),
@@ -10535,7 +10535,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn subtract_exact_int_match_still_works() {
-        // OTP 29.0.1: `[1,2,1] -- [1]` -> `[2,1]` (first occurrence removed).
+        // OTP 29.0.5: `[1,2,1] -- [1]` -> `[2,1]` (first occurrence removed).
         let r = bif_subtract_op_inner(
             list_of(&[Term::int(1), Term::int(2), Term::int(1)]),
             list_of(&[Term::int(1)]),
@@ -10546,14 +10546,14 @@ mod phase4_iter_tests {
 
     #[test]
     fn subtract_improper_list1_is_badarg() {
-        // OTP 29.0.1: `[1|2] -- [1]` -> badarg (improper first list).
+        // OTP 29.0.5: `[1|2] -- [1]` -> badarg (improper first list).
         let improper = Term::cons(Term::int(1), Term::int(2));
         assert!(bif_subtract_op_inner(improper, list_of(&[Term::int(1)])).is_err());
     }
 
     #[test]
     fn subtract_improper_list2_is_badarg() {
-        // OTP 29.0.1: `[1,2] -- [2|3]` -> badarg (improper second list).
+        // OTP 29.0.5: `[1,2] -- [2|3]` -> badarg (improper second list).
         let improper = Term::cons(Term::int(2), Term::int(3));
         assert!(bif_subtract_op_inner(list_of(&[Term::int(1), Term::int(2)]), improper).is_err());
     }
@@ -10574,7 +10574,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn universaltime_to_localtime_below_1902_is_badarg() {
-        // OTP 29.0.1: universaltime_to_localtime({{1901,12,31},{23,59,59}})
+        // OTP 29.0.5: universaltime_to_localtime({{1901,12,31},{23,59,59}})
         // -> badarg.
         let dt = datetime(1901, 12, 31, 23, 59, 59);
         assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
@@ -10582,14 +10582,14 @@ mod phase4_iter_tests {
 
     #[test]
     fn universaltime_to_localtime_year_1900_is_badarg() {
-        // OTP 29.0.1: universaltime_to_localtime({{1900,1,1},{0,0,0}}) -> badarg.
+        // OTP 29.0.5: universaltime_to_localtime({{1900,1,1},{0,0,0}}) -> badarg.
         let dt = datetime(1900, 1, 1, 0, 0, 0);
         assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
     }
 
     #[test]
     fn universaltime_to_localtime_1902_is_accepted() {
-        // OTP 29.0.1: the year-1902 floor is inclusive -- {{1902,1,1},{0,0,0}}
+        // OTP 29.0.5: the year-1902 floor is inclusive -- {{1902,1,1},{0,0,0}}
         // converts successfully (returns a {{Y,Mo,D},{H,Mi,S}} tuple).
         let dt = datetime(1902, 1, 1, 0, 0, 0);
         let r = super::bif_erlang_universaltime_to_localtime_1_inner(dt).unwrap();
@@ -10618,7 +10618,7 @@ mod bitstring_size_bif_tests {
     #[test]
     fn bit_size_sub_byte_3() {
         // bit_size(<<5:3>>) = 3.
-        // OTP 29.0.1 probed: bit_size(<<5:3>>) = 3.
+        // OTP 29.0.5 probed: bit_size(<<5:3>>) = 3.
         let t = sub_byte(&[0xA0], 0, 3);
         assert_eq!(super::bif_bit_size_inner(t).unwrap(), Term::int(3));
     }
@@ -10626,7 +10626,7 @@ mod bitstring_size_bif_tests {
     #[test]
     fn bit_size_sub_byte_9() {
         // bit_size(<<0:9>>) = 9.
-        // OTP 29.0.1 probed: bit_size(<<0:9>>) = 9.
+        // OTP 29.0.5 probed: bit_size(<<0:9>>) = 9.
         let t = sub_byte(&[0x00, 0x00], 0, 9);
         assert_eq!(super::bif_bit_size_inner(t).unwrap(), Term::int(9));
     }
@@ -10651,7 +10651,7 @@ mod bitstring_size_bif_tests {
     #[test]
     fn byte_size_sub_byte_3_ceiling() {
         // byte_size(<<5:3>>) = 1 (ceil(3/8) = 1).
-        // OTP 29.0.1 probed: byte_size(<<5:3>>) = 1.
+        // OTP 29.0.5 probed: byte_size(<<5:3>>) = 1.
         let t = sub_byte(&[0xA0], 0, 3);
         assert_eq!(super::bif_byte_size_inner(t).unwrap(), Term::int(1));
     }
@@ -10659,7 +10659,7 @@ mod bitstring_size_bif_tests {
     #[test]
     fn byte_size_sub_byte_9_ceiling() {
         // byte_size(<<0:9>>) = 2 (ceil(9/8) = 2).
-        // OTP 29.0.1 probed: byte_size(<<0:9>>) = 2.
+        // OTP 29.0.5 probed: byte_size(<<0:9>>) = 2.
         let t = sub_byte(&[0x00, 0x00], 0, 9);
         assert_eq!(super::bif_byte_size_inner(t).unwrap(), Term::int(2));
     }
@@ -10684,7 +10684,7 @@ mod bitstring_size_bif_tests {
     #[test]
     fn size_sub_byte_3_floor() {
         // size(<<5:3>>) = 0 (floor(3/8) = 0).
-        // OTP 29.0.1 probed: size(<<5:3>>) = 0.
+        // OTP 29.0.5 probed: size(<<5:3>>) = 0.
         let t = sub_byte(&[0xA0], 0, 3);
         assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(0));
     }
@@ -10692,7 +10692,7 @@ mod bitstring_size_bif_tests {
     #[test]
     fn size_sub_byte_9_floor() {
         // size(<<0:9>>) = 1 (floor(9/8) = 1).
-        // OTP 29.0.1 probed: size(<<0:9>>) = 1.
+        // OTP 29.0.5 probed: size(<<0:9>>) = 1.
         let t = sub_byte(&[0x00, 0x00], 0, 9);
         assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(1));
     }
@@ -10724,7 +10724,7 @@ mod bitstring_size_bif_tests {
 
     #[test]
     fn split_sub_byte_at_zero_returns_empty_and_tail() {
-        // OTP 29.0.1 probed: split_binary(<<5:4>>, 0) = {<<>>, <<5:4>>}.
+        // OTP 29.0.5 probed: split_binary(<<5:4>>, 0) = {<<>>, <<5:4>>}.
         // <<5:4>>: nibble 0b0101 stored MSB-first = 0x50.
         let s = sub_byte(&[0x50], 0, 4);
         let (first, second) =
@@ -10737,7 +10737,7 @@ mod bitstring_size_bif_tests {
 
     #[test]
     fn split_sub_byte_past_whole_bytes_is_badarg() {
-        // OTP 29.0.1 probed: split_binary(<<5:4>>, 1) = badarg
+        // OTP 29.0.5 probed: split_binary(<<5:4>>, 1) = badarg
         // (bit_size 4, floor(4/8) = 0, so Pos=1 is out of range).
         let s = sub_byte(&[0x50], 0, 4);
         assert!(super::bif_split_binary_2_inner(s, Term::int(1)).is_err());
@@ -10745,7 +10745,7 @@ mod bitstring_size_bif_tests {
 
     #[test]
     fn split_full_byte_plus_nibble_at_one() {
-        // OTP 29.0.1 probed: split_binary(<<255,3:4>>, 1) = {<<255>>, <<3:4>>}.
+        // OTP 29.0.5 probed: split_binary(<<255,3:4>>, 1) = {<<255>>, <<3:4>>}.
         // <<255,3:4>>: 12 bits = 0xFF then nibble 0b0011 MSB-first = 0x30.
         let s = sub_byte(&[0xFF, 0x30], 0, 12);
         let (first, second) =
@@ -10758,7 +10758,7 @@ mod bitstring_size_bif_tests {
 
     #[test]
     fn split_full_byte_plus_nibble_past_range_is_badarg() {
-        // OTP 29.0.1 probed: split_binary(<<255,3:4>>, 2) = badarg
+        // OTP 29.0.5 probed: split_binary(<<255,3:4>>, 2) = badarg
         // (bit_size 12, floor(12/8) = 1, so Pos=2 is out of range).
         let s = sub_byte(&[0xFF, 0x30], 0, 12);
         assert!(super::bif_split_binary_2_inner(s, Term::int(2)).is_err());

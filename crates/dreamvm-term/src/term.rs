@@ -297,7 +297,7 @@ impl HamtIterationSnapshotBuilder {
 /// `big_to_double`'s overflow result. Signed callers apply the sign only after
 /// this complete magnitude conversion.
 ///
-/// The 64-bit path is differentially pinned against OTP 29.0.1. The 32-bit
+/// The 64-bit path is differentially pinned against OTP 29.0.5. The 32-bit
 /// path mirrors OTP's `D_EXP == 32` source branch, but needs a 32-bit OTP
 /// oracle before it is release-qualified.
 #[must_use]
@@ -2352,7 +2352,7 @@ impl Term {
     /// that a numerically-equal integer and float compare `Equal`.
     ///
     /// The operators use ARITHMETIC comparison for numbers, so `1 < 1.0` is
-    /// `false` and `1 >= 1.0` is `true` (verified against OTP 29.0.1). The
+    /// `false` and `1 >= 1.0` is `true` (verified against OTP 29.0.5). The
     /// total term order ([`Ord::cmp`]) instead applies an integer-before-float
     /// tie-break, which is the correct behaviour for map key ordering and the
     /// `term_to_binary` canonical form but WRONG for the comparison operators.
@@ -3240,7 +3240,7 @@ impl std::fmt::Display for Term {
 /// `ERST_INTERNAL_CHANNEL_NO` == `0` regardless of the node's creation
 /// (`erl_node_container_utils.h:114`, `erl_node_tables.h:71`). A distributed
 /// node keeps a non-zero creation (`erts_this_node->creation`) yet its own
-/// local terms still print channel `0` -- confirmed against OTP 29.0.1:
+/// local terms still print channel `0` -- confirmed against OTP 29.0.5:
 /// `make_ref()` on `name@host` (creation != 0) prints `#Ref<0....>`.
 ///
 /// The earlier code printed `creation` here on the false premise
@@ -3925,7 +3925,7 @@ mod display_tests {
     fn cmp_arith_treats_equal_int_and_float_as_equal() {
         // Operators (`<`, `>`, `=<`, `>=`) use arithmetic comparison: a
         // numerically-equal integer and float are Equal, NO tie-break. OTP
-        // 29.0.1: `1 < 1.0` is false, `1 >= 1.0` is true.
+        // 29.0.5: `1 < 1.0` is false, `1 >= 1.0` is true.
         assert_eq!(int(1).cmp_arith(&float(1.0)), Ordering::Equal);
         assert_eq!(float(1.0).cmp_arith(&int(1)), Ordering::Equal);
         // Different values still order by magnitude.
@@ -4474,7 +4474,7 @@ mod display_tests {
         // An interleaved walk would stop at the first value pair (0 vs 9 at
         // idx0) and wrongly conclude A < B.
         //
-        // OTP oracle (erl 29.0.1):
+        // OTP oracle (erl 29.0.5):
         //   A < B -> false, A > B -> true, lists:sort([A,B]) -> [B, A]
         // OTP source: utils.c compare_terms flatmap case, comment lines
         // 2010-2011 ("two phases, first only keys and then values").
@@ -4498,7 +4498,7 @@ mod display_tests {
         // A = #{1 => 5, 2 => 0}   B = #{1 => 0, 2 => 9}
         // Keys identical [1,2]. Values: idx0 5 vs 0 -> A > B (idx1 ignored).
         //
-        // OTP oracle (erl 29.0.1): A < B -> false, A > B -> true.
+        // OTP oracle (erl 29.0.5): A < B -> false, A > B -> true.
         let map_a = Term::map_from_pairs(vec![(int(1), int(5)), (int(2), int(0))]);
         let map_b = Term::map_from_pairs(vec![(int(1), int(0)), (int(2), int(9))]);
 
@@ -4615,7 +4615,7 @@ mod display_tests {
     // `erl_node_tables.h:71`. The earlier code printed `creation` in the channel
     // slot, so a non-zero-creation local term would diverge.
     //
-    // Differential vs live OTP 29.0.1 (`make_ref()` on a distributed node with
+    // Differential vs live OTP 29.0.5 (`make_ref()` on a distributed node with
     // creation != 0):
     //   1> R = make_ref().  %% node 'name@host', creation 1781336009
     //   #Ref<0.584969421.3428581377.228622>   %% channel 0, NOT the creation
@@ -6479,7 +6479,7 @@ fn compare_float_terms(a: f64, b: f64) -> Ordering {
 ///
 ///    So two refs that name the SAME node but come from different incarnations
 ///    (different creation) are NOT equal, and order by creation. Verified live
-///    against OTP 29.0.1: two `NEWER_REFERENCE_EXT` refs with identical node
+///    against OTP 29.0.5: two `NEWER_REFERENCE_EXT` refs with identical node
 ///    atom + id words but creation 1 vs 2 give `R1 =:= R2 -> false`, `R1 < R2`
 ///    (they even print identically as `#Ref<...>`).
 /// 2. Length-normalize: strip trailing zero words from the longer ref until
@@ -7072,7 +7072,7 @@ mod tests {
 
     #[test]
     fn signed_zero_map_keys_are_distinct_and_to_list_ordered_like_otp() {
-        // Pinned OTP 29.0.1:
+        // Pinned OTP 29.0.5:
         // maps:to_list(#{-0.0 => neg, 0.0 => pos})
         //   -> [{-0.0,neg},{0.0,pos}]
         // `erts_internal:cmp_term(-0.0, 0.0) -> -1`.
@@ -7163,7 +7163,7 @@ mod tests {
 
     #[test]
     fn pid_ordering_creation_follows_equal_node_name() {
-        // Hand-crafted NEW_PID_EXT values decoded by pinned OTP 29.0.1:
+        // Hand-crafted NEW_PID_EXT values decoded by pinned OTP 29.0.5:
         // same node/id/serial, creation 1 vs 2 => =:= false and cmp_term -1.
         let p1 = make_pid("a@b", 7, 0, 1);
         let p2 = make_pid("a@b", 7, 0, 2);
@@ -7228,7 +7228,7 @@ mod tests {
     // it returns the creation comparison. ref_common (2262-2287) runs CMP_NODES
     // before the id-word loop, so creation dominates the id words.
     //
-    // Differential oracle (OTP 29.0.1, hand-crafted NEWER_REFERENCE_EXT refs
+    // Differential oracle (OTP 29.0.5, hand-crafted NEWER_REFERENCE_EXT refs
     // decoded via binary_to_term):
     //   node "a@b", creation 1, id 7  =:=  node "a@b", creation 2, id 7  -> false
     //   (< -> true; both print identically as #Ref<15558.7>)
@@ -7346,7 +7346,7 @@ mod tests {
 
     #[test]
     fn port_ordering_creation_follows_equal_node_name() {
-        // Hand-crafted NEW_PORT_EXT values decoded by pinned OTP 29.0.1:
+        // Hand-crafted NEW_PORT_EXT values decoded by pinned OTP 29.0.5:
         // same node/id, creation 1 vs 2 => =:= false and cmp_term -1.
         let p1 = make_port("a@b", 7, 1);
         let p2 = make_port("a@b", 7, 2);
@@ -8205,7 +8205,7 @@ mod tests {
     // any negative integer compare as Greater than a negative float in the
     // exact range. The fix folds the float's sign into a signed big integer.
     //
-    // OTP oracle (erl 29.0.1): -(1 bsl 64)-1 < float(-(1 bsl 64)) -> true;
+    // OTP oracle (erl 29.0.5): -(1 bsl 64)-1 < float(-(1 bsl 64)) -> true;
     // lists:sort keeps the bignum first.
     #[test]
     fn cmp_negative_bigint_vs_negative_float_exact() {
@@ -8241,7 +8241,7 @@ mod tests {
     // `+0.0` and `-0.0`: ARITHMETIC equal (`==`, `=<`, `>=`, `<`, `>`) but
     // EXACT distinct (`=:=`, map keys, term_to_binary, total term order).
     //
-    // OTP oracle (erl 29.0.1):
+    // OTP oracle (erl 29.0.5):
     //   +0.0 == -0.0  -> true     +0.0 =:= -0.0 -> false
     //   +0.0 =< -0.0  -> true     +0.0 <   -0.0 -> false
     #[test]
@@ -9190,12 +9190,12 @@ mod tests {
         let t2 = Term::bitstring(Arc::from([0xFF, 0b1100_0000].as_slice()), 0, 10);
         assert_eq!(format!("{t2}"), "<<255,3:2>>");
 
-        // A 4-bit nibble. OTP 29.0.1: io_lib:format("~p", [<<5:4>>]) = "<<5:4>>".
+        // A 4-bit nibble. OTP 29.0.5: io_lib:format("~p", [<<5:4>>]) = "<<5:4>>".
         // Value 5 = 0b0101 stored MSB-first in the nibble = 0b0101_0000 = 0x50.
         let t3 = Term::bitstring(Arc::from([0b0101_0000].as_slice()), 0, 4);
         assert_eq!(format!("{t3}"), "<<5:4>>");
 
-        // A 9-bit value with a non-zero leading byte. OTP 29.0.1:
+        // A 9-bit value with a non-zero leading byte. OTP 29.0.5:
         // io_lib:format("~p", [<<300:9>>]) = "<<150,0:1>>" (300 = 0b1_0010_1100;
         // top 8 bits = 0b1001_0110 = 150, trailing bit 0).
         let t4 = Term::bitstring(Arc::from([0b1001_0110, 0b0000_0000].as_slice()), 0, 9);
@@ -9231,7 +9231,7 @@ mod tests {
     #[test]
     fn bit_size_helper_sub_byte() {
         // bit_size of a 3-bit BitBinary = 3; of a 9-bit BitBinary = 9.
-        // OTP 29.0.1: bit_size(<<5:3>>) = 3, bit_size(<<0:9>>) = 9.
+        // OTP 29.0.5: bit_size(<<5:3>>) = 3, bit_size(<<0:9>>) = 9.
         let t3 = Term::bitstring(Arc::from([0xA0].as_slice()), 0, 3);
         assert_eq!(t3.bit_size(), Some(3));
         let t9 = Term::bitstring(Arc::from([0x00, 0x00].as_slice()), 0, 9);
@@ -9254,7 +9254,7 @@ mod tests {
     #[test]
     fn byte_size_helper_sub_byte_ceiling() {
         // byte_size uses ceiling: ceil(3/8)=1, ceil(9/8)=2.
-        // OTP 29.0.1: byte_size(<<5:3>>) = 1, byte_size(<<0:9>>) = 2.
+        // OTP 29.0.5: byte_size(<<5:3>>) = 1, byte_size(<<0:9>>) = 2.
         let t3 = Term::bitstring(Arc::from([0xA0].as_slice()), 0, 3);
         assert_eq!(t3.byte_size(), Some(1));
         let t9 = Term::bitstring(Arc::from([0x00, 0x00].as_slice()), 0, 9);
@@ -9340,7 +9340,7 @@ mod tests {
             })
         }
 
-        // Pinned OTP 29.0.1 RECORD_EXT differential:
+        // Pinned OTP 29.0.5 RECORD_EXT differential:
         // #m:r{z=0} cmp #m:r{a=255,b=255} -> -1. The record arity is
         // compared before any field key, so one field sorts before two even
         // though z sorts after a.
@@ -9364,7 +9364,7 @@ mod tests {
             })
         }
 
-        // Pinned OTP 29.0.1 RECORD_EXT differential:
+        // Pinned OTP 29.0.5 RECORD_EXT differential:
         // #m:r{a=100,b=0} cmp #m:r{a=0,c=0} -> -1. The later key b<c
         // decides before the earlier value 100>0 can be considered.
         let lower_later_key = record(vec![("a", 100), ("b", 0)]);

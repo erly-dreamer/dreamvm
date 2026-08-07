@@ -44,7 +44,7 @@
 //! instruction would silently no-op. A real `file_server_2` entry is the proof
 //! the trap is closed.
 //!
-//! OTP source (pinned 29.0.1):
+//! OTP source (pinned 29.0.5):
 //! - `lib/sasl/src/release_handler_1.erl:583` -- `get_supervised_procs/0`
 //!   (exported "because used in a test case", `:28`).
 //! - `lib/kernel/src/kernel.erl:117` -- the `file_server_2` `kernel_sup` child.

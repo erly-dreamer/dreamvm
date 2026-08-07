@@ -44,7 +44,7 @@
 //! eligible digest type"). The `sha1` alias is also rejected: OTP's C digest
 //! decoder only registers the atom `sha`, so `sha1` raises `error:badarg`
 //! "Bad digest type". DREAM is restricted to OTP's eligible set, probed
-//! live against OTP 29.0.1.
+//! live against OTP 29.0.5.
 //!
 //! ## Pass and Salt are binaries, not iodata
 //!

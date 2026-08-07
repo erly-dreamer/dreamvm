@@ -36,7 +36,7 @@
 //! inherently non-deterministic. The probe masks those integer values before
 //! comparison; every other byte must match.
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `lib/snmp/src/agent/snmpa.erl`, `snmpa_net_if.erl` -- the master agent.
 //! - `lib/snmp/src/manager/snmpm.erl` -- the manager sync API.
@@ -54,7 +54,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -327,7 +327,7 @@ fn mask_uptime(line: &str) -> String {
 fn dream_snmp_agent_get_getnext_getbulk_set_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: dream_snmp_agent_get_getnext_getbulk_set_matches_otp requires mise OTP 29.0.1"
+            "skip: dream_snmp_agent_get_getnext_getbulk_set_matches_otp requires mise OTP 29.0.5"
         );
         return;
     };

@@ -10,7 +10,7 @@
 //! and `validate_ipv6_address/1` call the *strict* variants, and
 //! `classify_host/1` routes `encode_host/1` through them.
 //!
-//! # Strict vs non-strict (OTP semantics, verified against OTP 29.0.1)
+//! # Strict vs non-strict (OTP semantics, verified against OTP 29.0.5)
 //!
 //! - **strict** (`*strict_address`): canonical dotted-decimal / RFC 5952 only.
 //!   Rejects leading zeros (`01.2.3.4`), short forms (`1.2.3`), out-of-range
@@ -54,7 +54,7 @@ fn function_clause() -> Exception {
 /// `inet_parse` reacts. OTP accepts only `string()` (a charlist) here; the
 /// outcome for everything else is determined by the argument's shape, NOT by
 /// whether it could decode to bytes, so a `binary` is rejected exactly like a
-/// tuple/atom/integer (it is not a list). Verified against live OTP 29.0.1.
+/// tuple/atom/integer (it is not a list). Verified against live OTP 29.0.5.
 enum ArgShape {
     /// A proper charlist of byte-valued integers: the only accepted shape.
     /// Carries the decoded UTF-8 string to feed the address grammar.
@@ -174,7 +174,7 @@ fn ipv6_tuple(addr: Ipv6Addr) -> Term {
 /// address rather than a rejection. `"09.0.0.1"` has no valid octal reading and
 /// is `{error, einval}`.
 ///
-/// Probed on OTP 29.0.1 via `inet:parse_ipv4_address/1`.
+/// Probed on OTP 29.0.5 via `inet:parse_ipv4_address/1`.
 fn parse_ipv4_relaxed(s: &str) -> Option<Ipv4Addr> {
     // Fields in source order. OTP accumulates them reversed; the arms below
     // name them the way `ipv4_addr/1`'s clause heads do after un-reversing.
@@ -278,7 +278,7 @@ fn strip_hex_prefix(cs: &[u8]) -> Option<&[u8]> {
 /// `V < 0 -> badarg` check.
 ///
 /// The sign handling is not decoration: `list_to_integer/2` accepts a leading
-/// `+` or `-`, so `"0x+f.1.2.3"` really is `{15,1,2,3}` on OTP 29.0.1, and a
+/// `+` or `-`, so `"0x+f.1.2.3"` really is `{15,1,2,3}` on OTP 29.0.5, and a
 /// negative field really is the `V < 0` rejection rather than a parse failure.
 fn list_to_integer(digits: &[u8], base: u32) -> Option<i64> {
     let (negative, body) = match digits.split_first() {
@@ -541,7 +541,7 @@ fn string_to_charlist(s: &str) -> Term {
 
 #[cfg(test)]
 mod tests {
-    //! Every expected value here was captured live from OTP 29.0.1
+    //! Every expected value here was captured live from OTP 29.0.5
     //! (`mise exec -- escript`, `inet:parse_*` / `inet:ntoa`). The parsers are
     //! pure, so the unit test is a true differential against C BEAM.
     use super::*;
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn ipv4_strict_matches_otp() {
-        // OTP 29.0.1: {ok,{1,2,3,4}}; leading zero / short form / out-of-range
+        // OTP 29.0.5: {ok,{1,2,3,4}}; leading zero / short form / out-of-range
         // / non-digit all -> {error,einval}.
         assert_eq!(ipv4_strict(&cl("1.2.3.4")), vec![1, 2, 3, 4]);
         assert_eq!(ipv4_strict(&cl("0.0.0.0")), vec![0, 0, 0, 0]);
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn ipv6_strict_matches_otp() {
-        // OTP 29.0.1: "::1" -> {0,0,0,0,0,0,0,1}; "::ffff:1.2.3.4" embeds IPv4.
+        // OTP 29.0.5: "::1" -> {0,0,0,0,0,0,0,1}; "::ffff:1.2.3.4" embeds IPv4.
         assert_eq!(
             ok_ints(&bif_parse_ipv6strict_address_1_inner(cl("::1")).unwrap()),
             vec![0, 0, 0, 0, 0, 0, 0, 1]
@@ -638,7 +638,7 @@ mod tests {
 
     #[test]
     fn ipv6_relaxed_maps_bare_ipv4_like_otp() {
-        // OTP 29.0.1: the *non-strict* `inet:parse_ipv6_address/1` tries the
+        // OTP 29.0.5: the *non-strict* `inet:parse_ipv6_address/1` tries the
         // relaxed IPv4 grammar first and, on a hit, returns the v4-mapped IPv6
         // address `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}` -- including the
         // abbreviated forms. (The strict variant rejects all of these.)
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(f("::1"), vec![0, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(f("::ffff:1.2.3.4"), vec![0, 0, 0, 0, 0, 65535, 258, 772]);
         // An out-of-range v4 string fails the relaxed grammar AND the v6
-        // grammar -> einval (OTP 29.0.1).
+        // grammar -> einval (OTP 29.0.5).
         assert!(is_einval(
             &bif_parse_ipv6_address_1_inner(cl("256.1.1.1")).unwrap()
         ));
@@ -659,7 +659,7 @@ mod tests {
 
     #[test]
     fn ipv4_relaxed_short_forms_match_otp() {
-        // OTP 29.0.1 abbreviated forms. The trailing field is not one octet:
+        // OTP 29.0.5 abbreviated forms. The trailing field is not one octet:
         // it expands to fill every octet the leading fields did not claim.
         let f = |s: &str| ok_ints(&bif_parse_ipv4_address_1_inner(cl(s)).unwrap());
         assert_eq!(f("1.2.3.4"), vec![1, 2, 3, 4]);
@@ -675,7 +675,7 @@ mod tests {
         ));
     }
 
-    /// The full `inet_parse:ipv4_addr/1` grammar, captured from OTP 29.0.1 by
+    /// The full `inet_parse:ipv4_addr/1` grammar, captured from OTP 29.0.5 by
     /// feeding each string to `inet:parse_ipv4_address/1`.
     ///
     /// The interesting rows are the ones DREAM used to get wrong. `"010.0.0.1"`
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn ntoa_round_trips_otp_canonical_forms() {
-        // OTP 29.0.1: inet:ntoa({1,2,3,4}) = "1.2.3.4"; ntoa(v6-loopback) = "::1".
+        // OTP 29.0.5: inet:ntoa({1,2,3,4}) = "1.2.3.4"; ntoa(v6-loopback) = "::1".
         let v4 = bif_ntoa_1_inner(Term::tuple(vec![
             Term::from(1i64),
             Term::from(2i64),
@@ -830,7 +830,7 @@ mod tests {
         }
     }
 
-    /// The full non-address-argument contract, captured live from OTP 29.0.1
+    /// The full non-address-argument contract, captured live from OTP 29.0.5
     /// across all six parse BIFs x the shape classes. OTP accepts only a
     /// `string()` (charlist); the rejection outcome is determined by the
     /// argument's **shape**, and it is NOT uniform:
@@ -845,7 +845,7 @@ mod tests {
     /// (* non-list = binary / tuple / atom / integer -- a binary is NOT a
     /// `string()`, so OTP rejects it exactly like a tuple.)
     ///
-    /// The split traces to `inet_parse` (OTP 29.0.1 `lib/kernel/src/inet_parse.erl`):
+    /// The split traces to `inet_parse` (OTP 29.0.5 `lib/kernel/src/inet_parse.erl`):
     /// `strict_address/1` and `address/1` have a catch-all `f(_) -> {error,einval}`
     /// (non-list -> einval) but their list recursion raises `function_clause` on an
     /// improper tail; `ipv6strict_address/1` wraps `ipv6_addr` in

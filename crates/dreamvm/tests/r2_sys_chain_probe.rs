@@ -10,7 +10,7 @@
 //! pattern-matches `sys:get_status(Pid)` as EXACTLY
 //!   `{status, _, {module, _}, [_, State, _, _, _]}`
 //! with `State :: running | suspended`
-//! (`lib/sasl/src/release_handler_1.erl:661-671`, pinned OTP 29.0.1).
+//! (`lib/sasl/src/release_handler_1.erl:661-671`, pinned OTP 29.0.5).
 //!
 //! A one-element-off status list, or a wrong SysState atom, fails the relup
 //! past `point_of_no_return` and leaves a node half-upgraded -- the §5.1
@@ -40,7 +40,7 @@
 //! ## Differential oracle (ADR 0008)
 //!
 //! The identical driver (`r2_sys_chain_driver:run/0`) was run on the pinned
-//! C BEAM (OTP 29.0.1) and returns `{pass, [...]}` with each leg's
+//! C BEAM (OTP 29.0.5) and returns `{pass, [...]}` with each leg's
 //! `sys:get_status/1` reply in the exact 5-element shape this probe asserts.
 //! The driver crashes with a `badmatch` (-> abnormal exit captured here) on
 //! any shape / state / callback-arg divergence. DREAM matching `{pass, ...}`

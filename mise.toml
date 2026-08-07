@@ -25,11 +25,11 @@
 [tools]
 # Canonical BEAM reference. DREAM differential tests run against this
 # version. See ADR 0008.
-erlang = "29.0.1"
+erlang = "29.0.5"
 
 # Elixir release compiled for the pinned OTP. The version string's
 # `-otp-NN` suffix must match the major OTP above.
-elixir = "1.20.2-otp-29"
+elixir = "1.20.3-otp-29"
 
 # Erlang project producer. `dreamvm build` imports this exact version into its
 # content-addressed build-tool cache when an omitted rebar3 tool is first used.

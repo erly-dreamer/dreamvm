@@ -1,5 +1,5 @@
 //! Differential for process monitors and DOWN-vs-reply ordering, DREAM vs OTP
-//! 29.0.1.
+//! 29.0.5.
 //!
 //! ## What this guards
 //!
@@ -82,7 +82,7 @@ collect(M) ->
     after 5000 -> timeout end.
 "#;
 
-/// Monitor DOWN reasons and DOWN-vs-reply ordering must match OTP 29.0.1: a
+/// Monitor DOWN reasons and DOWN-vs-reply ordering must match OTP 29.0.5: a
 /// callee dying before replying surfaces as a DOWN with the exit reason (no
 /// phantom reply), a reply sent before a normal exit precedes the DOWN, and
 /// monitoring a dead pid yields an immediate `noproc`.
@@ -107,13 +107,13 @@ fn monitor_down_before_reply_matches_otp() {
             "first_exit|normal",
             "monitor_dead|noproc",
         ],
-        "sanity: OTP 29.0.1 monitor DOWN baseline changed:\n{otp:#?}"
+        "sanity: OTP 29.0.5 monitor DOWN baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM monitor DOWN / reply ordering diverged from OTP 29.0.1",
+        "DREAM monitor DOWN / reply ordering diverged from OTP 29.0.5",
     );
 }

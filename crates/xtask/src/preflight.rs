@@ -761,7 +761,7 @@ mod tests {
         let path = directory.path().join("mise.toml");
         fs::write(
             &path,
-            "[tools]\nerlang = \"29.0.1\"\nelixir = \"1.20.2-otp-29\"\n",
+            "[tools]\nerlang = \"29.0.5\"\nelixir = \"1.20.2-otp-29\"\n",
         )
         .unwrap();
 
@@ -775,7 +775,7 @@ mod tests {
         let path = directory.path().join("mise.toml");
         fs::write(
             &path,
-            "[tools]\nerlang = \"29.0.1\"\nelixir = \"1.20.2-otp-29\"\ngleam = \"1.16.0\"\n",
+            "[tools]\nerlang = \"29.0.5\"\nelixir = \"1.20.2-otp-29\"\ngleam = \"1.16.0\"\n",
         )
         .unwrap();
 

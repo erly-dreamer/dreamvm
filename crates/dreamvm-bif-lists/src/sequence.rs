@@ -16,7 +16,7 @@ const SEQ_LOOP_CALLS_PER_SLICE: u32 = 4_000;
 /// which are true for bignums, and the body arithmetic is arbitrary precision
 /// throughout. `lists:seq(1 bsl 70, (1 bsl 70) + 2)` is therefore a perfectly
 /// ordinary three-element sequence of bignums, not an error -- probed on the
-/// pinned OTP 29.0.1. What bounds a sequence is the element *count*, not the
+/// pinned OTP 29.0.5. What bounds a sequence is the element *count*, not the
 /// magnitude of its endpoints.
 ///
 /// The small/big boundary is likewise non-observable, so an `i64` outside
@@ -39,7 +39,7 @@ fn seq_int_arg(t: &Term) -> Option<NumBigInt> {
 /// OTP's only clause guards `is_integer(First), is_integer(Last),
 /// First-1 =< Last`, with no `error(badarg, ...)` fall-through. A non-integer
 /// argument or a `First-1 > Last` range fails the guard and raises
-/// `function_clause`, not `badarg` (verified against OTP 29.0.1).
+/// `function_clause`, not `badarg` (verified against OTP 29.0.5).
 /// `lists:seq(1, 0)` returns `[]` (the `First-1 =< Last` guard holds).
 ///
 /// Contrast `seq/3`, which OTP terminates with an explicit

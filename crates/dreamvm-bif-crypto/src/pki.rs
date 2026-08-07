@@ -205,7 +205,7 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     // PUBLIC KEY` / `PKCS7` / `DSA PRIVATE KEY` section is a full entry just
     // like a cert or key. The earlier rustls_pemfile-based pass silently
     // dropped every label it had no typed `Item` variant for -- a divergence
-    // from OTP (probed against OTP 29.0.1: a multi-entry cert + EC-key +
+    // from OTP (probed against OTP 29.0.5: a multi-entry cert + EC-key +
     // EC-params PEM yields three entries on OTP, but only two on the old DREAM
     // path). The generic scan also preserves PEM appearance order in a single
     // pass.
@@ -470,7 +470,7 @@ fn pem_label_to_tag(label: &[u8]) -> Option<&'static str> {
         // (`lib/public_key/src/pubkey_pem.erl`). `pem_decode/1` keeps the raw
         // base64-decoded DER for EVERY recognised label; it does not validate
         // the inner ASN.1, so the parameter/public-key/PKCS7 labels are entries
-        // too (probed against OTP 29.0.1: a `EC PARAMETERS` section in a
+        // too (probed against OTP 29.0.5: a `EC PARAMETERS` section in a
         // multi-entry PEM decodes to `{'EcpkParameters', Der, not_encrypted}`).
         b"CERTIFICATE" => "Certificate",
         b"RSA PRIVATE KEY" => "RSAPrivateKey",
@@ -624,7 +624,7 @@ struct Pbes2DecryptParams {
 
 /// Parse an `EncryptedPrivateKeyInfo` DER blob.
 ///
-/// On success returns a PEM entry Term matching OTP 29.0.1's `pem_decode/1`
+/// On success returns a PEM entry Term matching OTP 29.0.5's `pem_decode/1`
 /// output shape:
 ///
 ///   `{'PrivateKeyInfo', <<encryptedData>>, {CipherName, #'PBES2-params'{}}}`
@@ -674,9 +674,9 @@ fn parse_encrypted_private_key_info(der: &[u8]) -> Result<Term, ()> {
 
 /// Build the OTP-compatible cipher-info tuple for a PBES2-encrypted entry.
 ///
-/// Returns `{CipherName_charlist, #'PBES2-params'{...}}` matching OTP 29.0.1.
+/// Returns `{CipherName_charlist, #'PBES2-params'{...}}` matching OTP 29.0.5.
 ///
-/// OTP 29.0.1 probe:
+/// OTP 29.0.5 probe:
 ///   - `CipherName` is a **charlist** ("AES-256-CBC"), not a binary or atom.
 ///   - The PBES2-params record is decoded from ASN.1 by OTP's ASN.1 compiler.
 ///   - The PRF parameters field is `{asn1_OPENTYPE, <<5,0>>}` (DER NULL).
@@ -845,7 +845,7 @@ fn parse_pbes1_der(der: &[u8]) -> Option<Pbes1Params> {
 /// Build the OTP-compatible cipher-info tuple for a PBES1-encrypted entry.
 ///
 /// Returns `{CipherName_charlist, {{'PBEParameter', <<Salt>>, Count}, Hash}}`,
-/// matching OTP 29.0.1's `pem_decode/1` output for a PKCS#5 v1.5 encrypted
+/// matching OTP 29.0.5's `pem_decode/1` output for a PKCS#5 v1.5 encrypted
 /// PKCS#8 key (probed live):
 ///   `{"DES-CBC", {{'PBEParameter', <<8 bytes>>, 2048}, md5}}`.
 ///
@@ -1272,7 +1272,7 @@ fn decode_rsa_pub_key(der: &[u8]) -> Result<Term, Exception> {
 ///
 /// The `version` field is the atom `'two-prime'` (not integer 0).
 /// OTP's ASN.1 compiler maps `PKCS1-Version ::= INTEGER { two-prime(0), multi(1) }`
-/// to named-integer atoms. OTP probe (OTP 29.0.1):
+/// to named-integer atoms. OTP probe (OTP 29.0.5):
 ///   `element(2, public_key:generate_key({rsa, 2048, 65537})) -> 'two-prime'`
 /// Source: `~/github/erlang/otp/lib/public_key/asn1/PKCS-1.asn1` line 320.
 fn decode_rsa_priv_key(der: &[u8]) -> Result<Term, Exception> {
@@ -1344,7 +1344,7 @@ fn decode_rsa_priv_key(der: &[u8]) -> Result<Term, Exception> {
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:der_decode/2` (the generic
 /// `'public_key':decode/2` path) and the `#'SubjectPublicKeyInfo'{}` record in
-/// `lib/public_key/include/public_key.hrl`. Live probe (OTP 29.0.1):
+/// `lib/public_key/include/public_key.hrl`. Live probe (OTP 29.0.5):
 ///   - RSA:  `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', {1,2,840,113549,1,1,1}, 'NULL'}, <<KeyDer>>}`
 ///   - EC:   `{'SubjectPublicKeyInfo', {'AlgorithmIdentifier', {1,2,840,10045,2,1}, {namedCurve, {1,2,840,10045,3,1,7}}}, <<Point>>}`
 ///
@@ -1370,10 +1370,10 @@ fn decode_spki_raw(der: &[u8]) -> Result<Term, Exception> {
 ///   - `'RSAPublicKey'` -> `der_decode('RSAPublicKey', Key0)` -> `{'RSAPublicKey', N, E}`
 ///   - `'ECPoint'`      -> `{#'ECPoint'{point = Key0}, ECCParams}`
 ///
-/// Live probe (OTP 29.0.1) confirmed both shapes (see [`decode_spki_raw`] doc).
+/// Live probe (OTP 29.0.5) confirmed both shapes (see [`decode_spki_raw`] doc).
 ///
 /// Extended (gap #243b) to the post-quantum / DSA key types OTP 29 deep-decodes,
-/// all verified byte-exact against OTP 29.0.1 `public_key:pem_entry_decode/1`:
+/// all verified byte-exact against OTP 29.0.5 `public_key:pem_entry_decode/1`:
 ///
 /// - ML-DSA  -> `{'ML-DSAPublicKey', mldsa44|65|87, <<RawKey>>}`
 /// - ML-KEM  -> `{'ML-KEMPublicKey', mlkem512|768|1024, <<RawKey>>}`
@@ -1390,7 +1390,7 @@ fn decode_spki_deep(der: &[u8]) -> Result<Term, Exception> {
 
     // ML-DSA / ML-KEM: the deep-decode record wraps the raw BIT STRING content
     // (the SPKI subjectPublicKey) under a parameter-set atom. Probed against OTP
-    // 29.0.1: the key bytes are copied verbatim from the SPKI.
+    // 29.0.5: the key bytes are copied verbatim from the SPKI.
     if let Some(param_set) = mldsa_oid_to_param_set(alg_oid) {
         return Ok(record(
             "ML-DSAPublicKey",
@@ -1436,7 +1436,7 @@ fn decode_spki_deep(der: &[u8]) -> Result<Term, Exception> {
 /// parameter-set atom string. OIDs: 2.16.840.1.101.3.4.3.{17,18,19}.
 ///
 /// OTP source: `lib/public_key/asn1/PKCS-8.asn1` / the NIST FIPS-204 OID
-/// assignments; atoms probed live against OTP 29.0.1.
+/// assignments; atoms probed live against OTP 29.0.5.
 fn mldsa_oid_to_param_set(oid: &[u8]) -> Option<&'static str> {
     // Prefix 2.16.840.1.101.3.4.3 = 0x60 0x86 0x48 0x01 0x65 0x03 0x04 0x03.
     let prefix: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
@@ -1454,7 +1454,7 @@ fn mldsa_oid_to_param_set(oid: &[u8]) -> Option<&'static str> {
 /// Map an ML-KEM SPKI algorithm OID (raw sub-identifier bytes) to its OTP
 /// parameter-set atom string. OIDs: 2.16.840.1.101.3.4.4.{1,2,3}.
 ///
-/// OTP source: NIST FIPS-203 OID assignments; atoms probed live against OTP 29.0.1.
+/// OTP source: NIST FIPS-203 OID assignments; atoms probed live against OTP 29.0.5.
 fn mlkem_oid_to_param_set(oid: &[u8]) -> Option<&'static str> {
     // Prefix 2.16.840.1.101.3.4.4 = 0x60 0x86 0x48 0x01 0x65 0x03 0x04 0x04.
     let prefix: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04];
@@ -1477,7 +1477,7 @@ fn mlkem_oid_to_param_set(oid: &[u8]) -> Option<&'static str> {
 ///   subjectPublicKey BIT STRING { INTEGER Y } }
 /// ```
 ///
-/// Verified byte-exact against OTP 29.0.1 `public_key:pem_entry_decode/1`:
+/// Verified byte-exact against OTP 29.0.5 `public_key:pem_entry_decode/1`:
 /// `{Y :: integer(), {'Dss-Parms', P, Q, G}}`. Pure ASN.1 (big-integer) decode;
 /// no DSA primitive is required.
 ///
@@ -1531,7 +1531,7 @@ fn decode_dsa_spki_deep(der: &[u8]) -> Result<Term, Exception> {
 /// The `parameters` field of an SPKI `AlgorithmIdentifier`, decoded the way
 /// OTP's ASN.1 compiler renders it.
 ///
-/// Live probe (OTP 29.0.1): RSA SPKI params decode to the atom `'NULL'`
+/// Live probe (OTP 29.0.5): RSA SPKI params decode to the atom `'NULL'`
 /// (explicit DER NULL), EC SPKI params decode to `{namedCurve, OidTuple}`.
 /// OTP source: `lib/public_key/src/public_key.erl` (`ec_decode_params/2`) and
 /// the `#'AlgorithmIdentifier'{}` record.
@@ -1580,7 +1580,7 @@ fn atom_two_prime() -> &'static Atom {
     static A: OnceLock<Atom> = OnceLock::new();
     // PKCS-1.asn1: PKCS1-Version ::= INTEGER { two-prime(0), multi(1) }
     // OTP's ASN.1 compiler decodes value 0 as the atom 'two-prime'.
-    // OTP probe (OTP 29.0.1): element(2, public_key:generate_key({rsa,2048,65537})) -> 'two-prime'
+    // OTP probe (OTP 29.0.5): element(2, public_key:generate_key({rsa,2048,65537})) -> 'two-prime'
     A.get_or_init(|| Atom::from_utf8(b"two-prime").expect("ascii"))
 }
 
@@ -1718,7 +1718,7 @@ fn decode_private_key_info(der: &[u8]) -> Result<Term, Exception> {
     // OTP's `der_priv_key_decode/1` returns this as an `#'ECPrivateKey'{}` with
     // `version = 1` (the integer, NOT the `ecPrivkeyVer1` atom the SEC1 path
     // yields), `parameters = {namedCurve, OID}`, and both `publicKey` and
-    // `attributes` = `asn1_NOVALUE`. Verified byte-exact against OTP 29.0.1:
+    // `attributes` = `asn1_NOVALUE`. Verified byte-exact against OTP 29.0.5:
     //   der_decode('PrivateKeyInfo', <ed25519 pkcs8>) =>
     //   {'ECPrivateKey',1,<<32 bytes>>,{namedCurve,{1,3,101,112}},
     //    asn1_NOVALUE,asn1_NOVALUE}
@@ -1931,7 +1931,7 @@ pub(crate) fn der_tlv(buf: &[u8]) -> Result<DerTlv<'_>, DerErr> {
 // of a `'Certificate'` entry return the PLAIN `#'Certificate'{}` record (NOT
 // the `'OTPCertificate'` shape produced by `der_decode('OTPCertificate', _)`).
 //
-// Probed against OTP 29.0.1; the plain shape is:
+// Probed against OTP 29.0.5; the plain shape is:
 //
 // ```erlang
 // {'Certificate',
@@ -1999,7 +1999,7 @@ fn charlist(bytes: &[u8]) -> Term {
 /// `domainComponent` and `emailAddress` (both `IA5String`). Every other
 /// supported attribute (commonName, organizationName, ...) is a
 /// `DirectoryString` CHOICE and keeps the `{Type, Value}` wrapper. Probed live
-/// against OTP 29.0.1: a `C=US` value decodes to the bare charlist `"US"`, a
+/// against OTP 29.0.5: a `C=US` value decodes to the bare charlist `"US"`, a
 /// `serialNumber`/`DC`/`emailAddress` value likewise, while `CN`/`O`/`OU`/`L`/
 /// `ST` keep `{utf8String, <<_>>}` / `{printableString, _}`.
 ///
@@ -2019,7 +2019,7 @@ fn atav_oid_is_bare_string(oid_content: &[u8]) -> bool {
 /// Decode an `AttributeTypeAndValue` value into OTP's CHOICE shape, dispatching
 /// on the attribute `oid_content` (the DER OID content bytes).
 ///
-/// OTP 29.0.1 probe: `DirectoryString`-typed attributes (commonName,
+/// OTP 29.0.5 probe: `DirectoryString`-typed attributes (commonName,
 /// organizationName, ...) render as `{StringType, Value}` -- `printableString`
 /// / `ia5String` / `teletexString` carry a charlist (Erlang string), and
 /// `utf8String` carries a binary. The *bare* string attributes
@@ -2183,7 +2183,7 @@ fn extensions_term(seq_body: &[u8], deep: bool) -> Result<Term, DerErr> {
 /// bytes. Returns `None` for an extension outside the modelled set (caller
 /// keeps the raw `<<DER>>` binary) or on a malformed value.
 ///
-/// Modelled (probed byte-exact against OTP 29.0.1):
+/// Modelled (probed byte-exact against OTP 29.0.5):
 /// - `2.5.29.15` keyUsage -> named-flag list (`[digitalSignature, ...]`).
 /// - `2.5.29.19` basicConstraints -> `{'BasicConstraints', Bool, Int|asn1_NOVALUE}`.
 /// - `2.5.29.37` extKeyUsage -> `[Oid, ...]`.
@@ -2198,7 +2198,7 @@ fn extensions_term(seq_body: &[u8], deep: bool) -> Result<Term, DerErr> {
 /// OTP's `pkix_decode_cert(_, otp)` path calls `decode_extensions(_, crl_later)`
 /// (`pubkey_cert_records:dec_transform/1`), whose `crl_later` workaround leaves
 /// cRLDistributionPoints as the raw `<<DER>>` open type. Matching means keeping
-/// it raw here too (the `None` fallback). Probed against OTP 29.0.1.
+/// it raw here too (the `None` fallback). Probed against OTP 29.0.5.
 fn deep_extension_value(oid_content: &[u8], raw: &[u8]) -> Option<Term> {
     match oid_content {
         [0x55, 0x1d, 0x0f] => decode_key_usage(raw),
@@ -2216,7 +2216,7 @@ fn deep_extension_value(oid_content: &[u8], raw: &[u8]) -> Option<Term> {
 /// keyUsage bit names, indexed by bit position (MSB-first), from OTP's
 /// `KeyUsage ::= BIT STRING { digitalSignature(0), ... decipherOnly(8) }`.
 /// Verified against `public_key:der_decode('KeyUsage', <<3,3,7,255,128>>)`
-/// (OTP 29.0.1) which lists all nine names in this order.
+/// (OTP 29.0.5) which lists all nine names in this order.
 const KEY_USAGE_NAMES: [&str; 9] = [
     "digitalSignature",
     "nonRepudiation",
@@ -2322,7 +2322,7 @@ fn general_name_tuple(alt: &'static str, value: Term) -> Term {
 /// the caller then keeps the whole extension raw.
 ///
 /// OTP source: `GeneralName ::= CHOICE {...}` in
-/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.5.
 fn general_name_term(tlv: &DerTlv<'_>) -> Option<Term> {
     match tlv.tag {
         0x81 => Some(general_name_tuple("rfc822Name", charlist(tlv.content))),
@@ -2367,7 +2367,7 @@ fn general_names_list(body: &[u8]) -> Option<Term> {
 }
 
 /// `subjectAltName` extnValue (`GeneralNames ::= SEQUENCE OF GeneralName`) ->
-/// the OTP list of GeneralName tuples. Probed byte-exact against OTP 29.0.1.
+/// the OTP list of GeneralName tuples. Probed byte-exact against OTP 29.0.5.
 fn decode_subject_alt_name(raw: &[u8]) -> Option<Term> {
     let body = der_seq(raw).ok()?;
     general_names_list(body)
@@ -2389,7 +2389,7 @@ fn decode_subject_key_id(raw: &[u8]) -> Option<Term> {
 /// authorityCertSerialNumber [2] CertificateSerialNumber OPTIONAL }` (IMPLICIT
 /// tags: `[0]` = 0x80 OCTET STRING -> binary; `[1]` = 0xa1 GeneralNames -> the
 /// GeneralName list; `[2]` = 0x82 INTEGER -> integer). OTP source:
-/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.5.
 fn decode_authority_key_id(raw: &[u8]) -> Option<Term> {
     let body = der_seq(raw).ok()?;
     let mut key_id = Term::atom(atom_novalue().clone());
@@ -2418,7 +2418,7 @@ fn decode_authority_key_id(raw: &[u8]) -> Option<Term> {
 ///
 /// `AccessDescription ::= SEQUENCE { accessMethod OBJECT IDENTIFIER,
 /// accessLocation GeneralName }`. OTP source:
-/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.5.
 fn decode_authority_info_access(raw: &[u8]) -> Option<Term> {
     let body = der_seq(raw).ok()?;
     let mut items = Vec::new();
@@ -2447,7 +2447,7 @@ fn decode_authority_info_access(raw: &[u8]) -> Option<Term> {
 ///
 /// `PolicyInformation ::= SEQUENCE { policyIdentifier CertPolicyId,
 /// policyQualifiers SEQUENCE OF PolicyQualifierInfo OPTIONAL }`. OTP source:
-/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.5.
 ///
 /// RESIDUAL: a `PolicyQualifierInfo` whose qualifier is anything but the CPS
 /// `IA5String` URI (i.e. an `id-qt-unotice` `UserNotice` -- a nested
@@ -2491,7 +2491,7 @@ fn decode_certificate_policies(raw: &[u8]) -> Option<Term> {
 /// OTP renders it as the bare URI charlist. A `UserNotice` qualifier
 /// (`id-qt-unotice` = ...2.2) is a nested record we do not reproduce; returning
 /// `None` keeps the parent extension raw (documented residual). Probed against
-/// OTP 29.0.1.
+/// OTP 29.0.5.
 fn decode_policy_qualifiers(body: &[u8]) -> Option<Term> {
     // id-qt-cps 1.3.6.1.5.5.7.2.1 (OID content bytes).
     const CPS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x02, 0x01];
@@ -2546,7 +2546,7 @@ fn otp_spki_deep_term(spki_der: &[u8]) -> Option<Term> {
 ///
 /// `ECParameters` (the `EC PARAMETERS` PEM body) is a CHOICE; for a named curve
 /// it is a bare OID and OTP renders it as `{namedCurve, OidTuple}`. Probed
-/// against OTP 29.0.1: `der_decode('EcpkParameters', <<6,8,42,...>>) ->
+/// against OTP 29.0.5: `der_decode('EcpkParameters', <<6,8,42,...>>) ->
 /// {namedCurve, {1,2,840,10045,3,1,7}}`. Explicit (`specifiedCurve`) parameters
 /// are an unsupported ASN.1 SEQUENCE form and raise `badarg` rather than
 /// fabricating a record. OTP decodes them to a large `#'ECParameters'{}` tuple.
@@ -2572,7 +2572,7 @@ fn decode_ecpk_parameters(der: &[u8]) -> Result<Term, Exception> {
 /// `DHParameter ::= SEQUENCE { prime INTEGER, base INTEGER,
 /// privateValueLength INTEGER OPTIONAL }` (PKCS-3). OTP record:
 /// `{'DHParameter', Prime, Base, PrivateValueLength}` with
-/// `privateValueLength = asn1_NOVALUE` when absent. Probed against OTP 29.0.1.
+/// `privateValueLength = asn1_NOVALUE` when absent. Probed against OTP 29.0.5.
 /// OTP source: `lib/public_key/asn1/PKCS-3.asn1`,
 /// `lib/public_key/include/public_key.hrl` (`#'DHParameter'{}`).
 fn decode_dh_parameter(der: &[u8]) -> Result<Term, Exception> {
@@ -2608,7 +2608,7 @@ fn decode_dh_parameter(der: &[u8]) -> Result<Term, Exception> {
 /// The record-tag set that distinguishes OTP's `der_decode('Certificate', _)`
 /// (plain) shape from its `der_decode('OTPCertificate', _)` shape.
 ///
-/// Probed against OTP 29.0.1: the two decodes are byte-for-byte identical
+/// Probed against OTP 29.0.5: the two decodes are byte-for-byte identical
 /// EXCEPT for these four outer record tags. Every inner field (the SPKI raw
 /// key, the `'AlgorithmIdentifier'` / `'AttributeTypeAndValue'` / `'Validity'`
 /// records, the time strings, the open-type params) is the same.
@@ -2656,7 +2656,7 @@ fn decode_cert_plain(der: &[u8]) -> Result<Term, Exception> {
 /// `public_key:pkix_decode_cert(Der, otp)` (which renders SPKI as
 /// `'OTPSubjectPublicKeyInfo'` / `'PublicKeyAlgorithm'` with a deep-decoded
 /// key). The bare ASN.1 `der_decode('OTPCertificate', _)` keeps the raw SPKI
-/// BIT STRING -- probed against OTP 29.0.1, it differs from the plain
+/// BIT STRING -- probed against OTP 29.0.5, it differs from the plain
 /// `'Certificate'` decode only in the four outer record tags.
 fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
     decode_cert_with_tags(der, &OTP_CERT_TAGS, DecodeDepth::Bare)
@@ -2667,7 +2667,7 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
 ///
 /// Differs from the bare [`decode_cert`] (`der_decode('OTPCertificate', _)`) in
 /// exactly the fields OTP's `OTP-PKIX` ASN.1 grammar + `dec_transform`
-/// deep-decode (probed against OTP 29.0.1):
+/// deep-decode (probed against OTP 29.0.5):
 ///
 /// - The `signature` and outer `signatureAlgorithm` records normalise their
 ///   generated tags (`'OTPTBSCertificate_signature'` /
@@ -2931,7 +2931,7 @@ fn decode_cert_with_tags(
 /// `'PKIX1Explicit-2009':decode_TBSCertList_exclusive/1` -- so this decode only
 /// needs the record-shape fields the revocation logic reads (`signature`,
 /// `algorithmIdentifier`, `toBeSigned.{issuer,revokedCertificates}`).
-/// Cross-verified against OTP 29.0.1.
+/// Cross-verified against OTP 29.0.5.
 ///
 /// OTP source: `lib/public_key/asn1/PKIX1Explicit-2009.asn1`
 /// (`CertificateList` / `TBSCertList`), the generated `PKIX1Explicit-2009`
@@ -3356,7 +3356,7 @@ fn encode_ec_priv_key(rec: &Term) -> Result<Vec<u8>, Exception> {
 /// the OneAsymmetricKey envelope:
 /// `SEQUENCE { version INTEGER(0), AlgorithmIdentifier { curveOID },
 ///             privateKey OCTET STRING(CurvePrivateKey OCTET STRING(raw)) }`.
-/// Byte-exact with OTP 29.0.1's `der_encode('PrivateKeyInfo', EdKey)`
+/// Byte-exact with OTP 29.0.5's `der_encode('PrivateKeyInfo', EdKey)`
 /// (public_key.erl, the Edwards `der_encode('CurvePrivateKey', _)` +
 /// `der_encode('OneAsymmetricKey', _)` path). The version is always 0 here:
 /// OTP emits `OneAsymmetricKey` version 0 unless a publicKey field is present,
@@ -4254,7 +4254,7 @@ fn decode_csr_alg_identifier(record_name: &str, body: &[u8]) -> Result<Term, Der
 ///
 /// The inverse of [`bif_der_decode_2`]. Supported types:
 /// `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
-/// `'SubjectPublicKeyInfo'`. Round-trips byte-exact with OTP 29.0.1 for
+/// `'SubjectPublicKeyInfo'`. Round-trips byte-exact with OTP 29.0.5 for
 /// records DREAM's `der_decode/2` produced.
 ///
 /// OTP source: `lib/public_key/src/public_key.erl:der_encode/2`.
@@ -4776,7 +4776,7 @@ struct Pbes2EncodeParams {
 }
 
 /// Parse an OTP `#'PBES2-params'{}` record tuple into the fields DREAM needs to
-/// derive the key and re-emit the DER. The record shape (OTP 29.0.1):
+/// derive the key and re-emit the DER. The record shape (OTP 29.0.5):
 ///
 /// ```erlang
 /// {'PBES2-params',
@@ -5377,7 +5377,7 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
     match type_str.as_str() {
         // `der_decode('Certificate', _)` returns the PLAIN `#'Certificate'{}`
         // record; only `der_decode('OTPCertificate', _)` returns the OTP shape.
-        // Probed against OTP 29.0.1 (the two are distinct ASN.1 modules).
+        // Probed against OTP 29.0.5 (the two are distinct ASN.1 modules).
         "Certificate" => decode_cert_plain(&der),
         "OTPCertificate" => decode_cert(&der),
         // `der_decode('CertificateList', _)` -- the CRL decode leaf that
@@ -5433,7 +5433,7 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
 /// third element and DEEP-decodes the inner key into the concrete record
 /// (`{'RSAPublicKey', N, E}` / `{#'ECPoint'{}, Curve}`). This is the asymmetry
 /// vs `/2`, which returns the RAW `#'SubjectPublicKeyInfo'{}` record (verified
-/// against OTP 29.0.1: `pem_entry_decode/1 =:= /2` is `false` for an SPKI
+/// against OTP 29.0.5: `pem_entry_decode/1 =:= /2` is `false` for an SPKI
 /// entry). Non-SPKI entries fall through to the same `not_encrypted` body as
 /// `/2`, so we delegate those to the shared `/2` inner.
 ///
@@ -5490,7 +5490,7 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
     // OTP's `pem_entry_decode/2` is a set of guarded clauses with NO catch-all
     // (`lib/public_key/src/public_key.erl:497-520`); any input that matches no
     // clause head raises `error:function_clause`, not `badarg`. There is no
-    // already-decoded passthrough -- probed against OTP 29.0.1: passing an
+    // already-decoded passthrough -- probed against OTP 29.0.5: passing an
     // already-decoded record (e.g. an 11-tuple `#'RSAPrivateKey'{}`), a
     // non-tuple, a tuple with a non-atom tag, or a tuple whose Der is not a
     // binary all raise `function_clause`. We mirror OTP: the clause-head shape
@@ -5542,7 +5542,7 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
             ReprView::Tuple(ci) if ci.len() == 2 => match (ci[0].view(), ci[1].view()) {
                 // OTP-compatible PBES2: cipher is a charlist, second element is the
                 // PBES2-params record tuple (`{'PBES2-params', KdfFunc, EncScheme}`).
-                // OTP 29.0.1 `pem_decode/1` always emits this shape for PKCS#8
+                // OTP 29.0.5 `pem_decode/1` always emits this shape for PKCS#8
                 // ENCRYPTED PRIVATE KEY entries; DREAM now matches it.
                 (ReprView::Cons(_, _) | ReprView::Nil, ReprView::Tuple(p2))
                     if is_pbes2_params(p2) =>
@@ -5623,7 +5623,7 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
 
     match tag_str.as_str() {
         // `pem_entry_decode` of a `'Certificate'` entry returns the PLAIN
-        // `#'Certificate'{}` record (OTP 29.0.1 probe); `'OTPCertificate'`
+        // `#'Certificate'{}` record (OTP 29.0.5 probe); `'OTPCertificate'`
         // keeps the OTP shape.
         "Certificate" => decode_cert_plain(&der),
         "OTPCertificate" => decode_cert(&der),
@@ -5844,7 +5844,7 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
             } else if arcs == [1, 3, 132, 0, 34] {
                 "secp384r1"
             } else if arcs == [1, 3, 132, 0, 35] {
-                // SEC 2 v2.0 secp521r1 (P-521). OTP 29.0.1 probe:
+                // SEC 2 v2.0 secp521r1 (P-521). OTP 29.0.5 probe:
                 // element(4, public_key:generate_key({namedCurve,secp521r1}))
                 // -> {namedCurve,{1,3,132,0,35}}
                 "secp521r1"
@@ -5882,7 +5882,7 @@ mod tests {
 
     const OTP_EXTCERT_HEX: &str = "30820307308201efa00302010202145ba434db166177b2c953468635997f5cfbe0e8f8300d06092a864886f70d01010b050030133111300f06035504030c08447265616d457874301e170d3236303631393037313134365a170d3336303631363037313134365a30133111300f06035504030c08447265616d45787430820122300d06092a864886f70d01010105000382010f003082010a0282010100b810dc27ad89a0736939cf97b6fdb7dbe7ac2dd69d47ac5bfcd93d3e079bd49b14fc50ba6d100a7936553b3ab4e78a1abf82d65c2301766f42fee5cdbe474726314d02f00d59b9783c18fa64ebe01a9f70cdfd5a3c3687b4e1f2cfaa88aa93e601a852115681d8397997f4b9807043652da6c878d48b28c8b26d9767962786e912b42fcd886035b854930cc84f90ceed697ebe2bac5eac1640ec0cceff1dc5288a92d3a66db394fb4c5dd5ebf0bee4068879daa99fdf4d74ba721a7771e151222b55c408e6dd0cf4bf9862cf742dbf7b2143949ccb74103b18e38ec2bb4ee65215c84a9d1b6aef8c350a3a5b328d80fc03896142a6d7e10628e5cadba11e0b450203010001a3533051301d0603551d0e041604148a5b6abe560c8d22418f4136c9077ef917a36f36301f0603551d230418301680148a5b6abe560c8d22418f4136c9077ef917a36f36300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101007235fb34f3a7041d2c5718f0bd3b3d709ab493041c73f7c799a5a4d8810c1f8447185cadf670138d1c01a457b4feb73ad981899ff3f46cf29d4dd94a34546e71c11672f6ec9700d43add304b51b47296c49dc461b5916a0316d7f3613df239602a28349c012df4a9ef8c85ef164d41f4635b1feaf70090913a42e64b9b0879cab7c76a6dd7aca77cbb48d087b0596d8bb392311e1615db5f1c6755cd5331104e44c0b8afb1d20bcfc540dbef3c097ad900e701a2882e353075443fdca140f29ed789e0b4d53333c5abf5d7ccfc063f199087abb59562000707c4d286422fb9473813cab29eb3f33f83bc93ec811977767c7792f6cc6dbd85dc2e1b827aefcb21";
 
-    /// OTP 29.0.1 golden: `io_lib:format("~0p", [public_key:der_decode(
+    /// OTP 29.0.5 golden: `io_lib:format("~0p", [public_key:der_decode(
     /// 'Certificate', Der)])` over [`OTP_CERT_HEX`]. DREAM's `Term` `Display`
     /// matches OTP `~p`, so the decoded record must format byte-for-byte equal.
     /// Provenance: self-signed cert via `public_key:pkix_sign/2` over the fixed
@@ -5910,7 +5910,7 @@ mod tests {
 
     /// `der_decode('OTPCertificate', Der)` is byte-for-byte the plain decode
     /// with four outer record tags swapped to the `OTP*` variants. Probed
-    /// against OTP 29.0.1: the bare `der_decode('OTPCertificate', _)` keeps the
+    /// against OTP 29.0.5: the bare `der_decode('OTPCertificate', _)` keeps the
     /// raw SPKI BIT STRING (NOT the deep-decoded `pkix_decode_cert(_, otp)`
     /// shape) and differs from the `'Certificate'` decode only in these tags.
     #[test]
@@ -5937,7 +5937,7 @@ mod tests {
 
     // -- Certificate / OTPCertificate re-encode round-trip fixtures --------
     //
-    // Real self-signed certs (openssl 3.6.3). OTP 29.0.1 round-trips each one
+    // Real self-signed certs (openssl 3.6.3). OTP 29.0.5 round-trips each one
     // byte-exact through `der_encode(_, der_decode(_, Der))` for BOTH the plain
     // `'Certificate'` and the `'OTPCertificate'` shapes (verified on the
     // mise-pinned node before committing). DREAM's `der_decode` already matches
@@ -5996,13 +5996,13 @@ mod tests {
     /// An EC P-256 `SubjectPublicKeyInfo` DER (openssl `ec -pubout`, prime256v1).
     const EC_SPKI_HEX: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200048c84e8dcb309b9245b9038f33fcecd044281cf6b5fd0dd263310c80238f51036fb237481256b7a955813b54d0e95e0cf2ea484bb644b1ce36e8c9dcabdb48cef";
 
-    /// OTP 29.0.1 goldens for the EC SPKI above (`io_lib:format("~0p", [...])`).
+    /// OTP 29.0.5 goldens for the EC SPKI above (`io_lib:format("~0p", [...])`).
     const EC_SPKI_DEEP_GOLDEN: &str = "{{'ECPoint',<<4,140,132,232,220,179,9,185,36,91,144,56,243,63,206,205,4,66,129,207,107,95,208,221,38,51,16,200,2,56,245,16,54,251,35,116,129,37,107,122,149,88,19,181,77,14,149,224,207,46,164,132,187,100,75,28,227,110,140,157,202,189,180,140,239>>},{namedCurve,{1,2,840,10045,3,1,7}}}";
     const EC_SPKI_RAW_GOLDEN: &str = "{'SubjectPublicKeyInfo',{'AlgorithmIdentifier',{1,2,840,10045,2,1},{namedCurve,{1,2,840,10045,3,1,7}}},<<4,140,132,232,220,179,9,185,36,91,144,56,243,63,206,205,4,66,129,207,107,95,208,221,38,51,16,200,2,56,245,16,54,251,35,116,129,37,107,122,149,88,19,181,77,14,149,224,207,46,164,132,187,100,75,28,227,110,140,157,202,189,180,140,239>>}";
 
     /// `pem_entry_decode/1` DEEP-decodes an EC SPKI to `{#'ECPoint'{}, Curve}`;
     /// `pem_entry_decode/2` and `der_decode/2` keep the RAW
-    /// `#'SubjectPublicKeyInfo'{}` record. Byte-exact vs OTP 29.0.1.
+    /// `#'SubjectPublicKeyInfo'{}` record. Byte-exact vs OTP 29.0.5.
     #[test]
     fn ec_spki_decode_matches_otp() {
         let der = hex_to_bytes(EC_SPKI_HEX);
@@ -6023,14 +6023,14 @@ mod tests {
         assert_eq!(format!("{raw_der}"), EC_SPKI_RAW_GOLDEN);
     }
 
-    /// OTP 29.0.1 `~0p` golden for the EC P-256 fixture's deep SPKI, from
+    /// OTP 29.0.5 `~0p` golden for the EC P-256 fixture's deep SPKI, from
     /// `element(7, TBS)` of `pkix_decode_cert(Der, otp)`.
     const EC_CERT_DEEP_SPKI_GOLDEN: &str = "{'OTPSubjectPublicKeyInfo',{'PublicKeyAlgorithm',{1,2,840,10045,2,1},{namedCurve,{1,2,840,10045,3,1,7}}},{'ECPoint',<<4,155,51,5,236,151,89,246,245,81,111,83,216,241,138,73,105,234,230,193,215,210,9,56,49,220,138,9,106,234,105,96,248,193,26,102,200,71,173,3,222,147,88,201,158,245,22,94,196,44,228,255,81,104,71,141,143,83,61,194,179,115,89,161,91>>}}";
 
     /// `decode_otp_certificate_deep` produces the `pkix_decode_cert(Der, otp)`
     /// shape verify_fun receives: normalised `'SignatureAlgorithm'` tags, a deep
     /// `'OTPSubjectPublicKeyInfo'` SPKI, and deep `keyUsage`/`basicConstraints`
-    /// extension values -- all byte-exact vs OTP 29.0.1. `subjectAltName` and the
+    /// extension values -- all byte-exact vs OTP 29.0.5. `subjectAltName` and the
     /// key-identifier extensions now deep-decode too (see
     /// `deep_otp_certificate_san_ski_aki_match_otp`).
     #[test]
@@ -6059,7 +6059,7 @@ mod tests {
             "{'BasicConstraints',false,asn1_NOVALUE}"
         );
         // subjectAltName (2.5.29.17) deep-decodes to the GeneralName list.
-        // OTP 29.0.1: [{dNSName,"ministry.example.org"}].
+        // OTP 29.0.5: [{dNSName,"ministry.example.org"}].
         assert_eq!(
             format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x11])),
             "[{dNSName,\"ministry.example.org\"}]"
@@ -6115,7 +6115,7 @@ mod tests {
     /// `decode_otp_certificate_deep` deep-decodes the `subjectAltName`,
     /// `subjectKeyIdentifier`, and `authorityKeyIdentifier` extensions to the
     /// exact `pkix_decode_cert(Der, otp)` shape verify_fun / a chain validator
-    /// inspects. Goldens probed live against OTP 29.0.1 on the committed
+    /// inspects. Goldens probed live against OTP 29.0.5 on the committed
     /// `DN_LEAF_HEX` fixture (SAN with two `dNSName` + an `iPAddress`, plus a
     /// key-identifier SKI and a bare-keyid AKI):
     ///
@@ -6175,7 +6175,7 @@ mod tests {
     /// nested `{directoryName, {rdnSequence, [...]}}` shape, and an
     /// `authorityKeyIdentifier` carrying `authorityCertIssuer` +
     /// `authorityCertSerialNumber` fills those fields (issuer as a GeneralName
-    /// list, serial as an integer). Goldens probed against OTP 29.0.1 on a
+    /// list, serial as an integer). Goldens probed against OTP 29.0.5 on a
     /// constructed leaf cert (an openssl `dirName` SAN + `keyid,issuer` AKI):
     ///
     /// ```erlang
@@ -6210,7 +6210,7 @@ mod tests {
     }
 
     /// `authorityInfoAccess` decodes to the `#'AccessDescription'{}` list. Golden
-    /// probed against OTP 29.0.1 via `'PKIX1Implicit-2009':decode(
+    /// probed against OTP 29.0.5 via `'PKIX1Implicit-2009':decode(
     /// 'AuthorityInfoAccessSyntax', _)` (the same shape `pkix_decode_cert`
     /// produces): one OCSP access method with a `uniformResourceIdentifier`.
     #[test]
@@ -6233,7 +6233,7 @@ mod tests {
 
     /// `certificatePolicies` decodes to the `#'PolicyInformation'{}` list. Both
     /// the no-qualifier (`asn1_NOVALUE`) and CPS-URI (`#'PolicyQualifierInfo'{}`)
-    /// forms are probed against OTP 29.0.1 via `'PKIX1Implicit-2009':decode(
+    /// forms are probed against OTP 29.0.5 via `'PKIX1Implicit-2009':decode(
     /// 'CertificatePolicies', _)`. A `UserNotice` qualifier is the documented
     /// residual (kept raw -- see `decode_policy_qualifiers`).
     #[test]
@@ -6301,7 +6301,7 @@ mod tests {
     }
 
     /// `pem_entry_decode/1` and `/2` of a `'Certificate'` entry must also return
-    /// the PLAIN `#'Certificate'{}` record (OTP 29.0.1: both yield tag
+    /// the PLAIN `#'Certificate'{}` record (OTP 29.0.5: both yield tag
     /// `'Certificate'`).
     #[test]
     fn pem_entry_decode_certificate_is_plain_record() {
@@ -6367,7 +6367,7 @@ mod tests {
     /// DNs mix a `countryName` (`C=US`) with `organizationName` /
     /// `commonName` (DirectoryString) attributes.
     ///
-    /// Provenance: generated against the mise-pinned OTP 29.0.1 / system
+    /// Provenance: generated against the mise-pinned OTP 29.0.5 / system
     /// openssl 3.x as the leaf of a root -> intermediate -> leaf ECDSA chain
     /// (`tests/fixtures/pkix_chain_dn.pem`). Subject `C=US/O=DREAM
     /// Test/CN=leaf.dream.test`, issuer `C=US/O=DREAM Test CA/CN=DREAM
@@ -6382,8 +6382,8 @@ mod tests {
     ///
     /// Red-before-green: the pre-fix `atav_value_term` wrapped EVERY value in a
     /// `{Type, _}` CHOICE, so `countryName` decoded to `{printableString, "US"}`
-    /// -- a silent divergence from OTP 29.0.1, which renders it bare. Probed
-    /// live against OTP 29.0.1:
+    /// -- a silent divergence from OTP 29.0.5, which renders it bare. Probed
+    /// live against OTP 29.0.5:
     ///   `[[{'AttributeTypeAndValue',{2,5,4,6},"US"}], ...]`.
     #[test]
     fn der_decode_certificate_country_name_is_bare_charlist() {
@@ -6465,7 +6465,7 @@ mod tests {
     /// A multi-entry PEM: an ECDSA P-256 leaf cert followed by an
     /// `EC PARAMETERS` (named-curve) section.
     ///
-    /// Provenance: `cat leaf.crt ecparams.pem` from the same OTP 29.0.1 / system
+    /// Provenance: `cat leaf.crt ecparams.pem` from the same OTP 29.0.5 / system
     /// openssl chain as [`DN_LEAF_HEX`] (`openssl ecparam -name prime256v1`).
     const MULTI_ENTRY_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIICFzCCAb2gAwIBAgIUAdmWF9HdbTOGQBdB+Uj98R0kz5EwCgYIKoZIzj0EAwIw\nRTELMAkGA1UEBhMCVVMxFjAUBgNVBAoMDURSRUFNIFRlc3QgQ0ExHjAcBgNVBAMM\nFURSRUFNIEludGVybWVkaWF0ZSBDQTAeFw0yNjA2MjAwMTQ5MTVaFw0yNzA2MjAw\nMTQ5MTVaMDwxCzAJBgNVBAYTAlVTMRMwEQYDVQQKDApEUkVBTSBUZXN0MRgwFgYD\nVQQDDA9sZWFmLmRyZWFtLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQV\nGZsesjz2159qmFESrWbghOkvFmOAgFzQaEhQA9H54gHdYQbxDLerDZFffjGZG/6X\nZgMNvMBXl0XvTyeW3spqo4GTMIGQMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgeA\nMDMGA1UdEQQsMCqCD2xlYWYuZHJlYW0udGVzdIIRKi53aWxkLmRyZWFtLnRlc3SH\nBH8AAAEwHQYDVR0OBBYEFJuQ3HsFBn482Z+URN9QQL1sP5N/MB8GA1UdIwQYMBaA\nFKdGLzXj0Vf+UHSAPI4+QPEWhNudMAoGCCqGSM49BAMCA0gAMEUCIGaS0bqCe9QQ\neju+zS61D9ujRDsn4ItRtI27Fux5Z+GoAiEAuzdhWBt1EoSsz0/6k+XVgRs8kR+j\nR5SPH3WGnj014Do=\n-----END CERTIFICATE-----\n-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
 
@@ -6475,7 +6475,7 @@ mod tests {
     ///
     /// Red-before-green: the pre-fix rustls_pemfile pass had no `Item` variant
     /// for `EC PARAMETERS`, so it silently dropped the section and returned only
-    /// the cert -- diverging from OTP 29.0.1, which returns BOTH entries:
+    /// the cert -- diverging from OTP 29.0.5, which returns BOTH entries:
     ///   `[{'Certificate', _, not_encrypted},
     ///     {'EcpkParameters', <<6,8,42,134,72,206,61,3,1,7>>, not_encrypted}]`.
     #[test]
@@ -6511,7 +6511,7 @@ mod tests {
             vec!["Certificate".to_string(), "EcpkParameters".to_string()],
             "pem_decode must keep both entries in PEM order"
         );
-        // OTP 29.0.1: the EC PARAMETERS body is the bare named-curve OID DER for
+        // OTP 29.0.5: the EC PARAMETERS body is the bare named-curve OID DER for
         // prime256v1 ({1,2,840,10045,3,1,7}).
         assert_eq!(
             ecpk_der.expect("EcpkParameters entry missing"),
@@ -6519,7 +6519,7 @@ mod tests {
         );
     }
 
-    /// `der_decode('CertificateList', _)` of a real OTP 29.0.1 CRL produces the
+    /// `der_decode('CertificateList', _)` of a real OTP 29.0.5 CRL produces the
     /// `#'CertificateList'{}` record byte-exact with OTP's
     /// `'PKIX1Explicit-2009'` decoder. This is the native leaf the CRL
     /// revocation API (`pkix_crl_verify/2`, `pkix_crls_validate/3`) bottoms out
@@ -6528,7 +6528,7 @@ mod tests {
     /// was unusable on DREAM (a BEAM-compat + revocation-security gap).
     ///
     /// The DER is the committed `tests/fixtures/pkix_constraints/crl_revoked.der`
-    /// (an ECDSA-P256/SHA-256 CRL revoking serial 3, generated by OTP 29.0.1 --
+    /// (an ECDSA-P256/SHA-256 CRL revoking serial 3, generated by OTP 29.0.5 --
     /// see that dir's PROVENANCE.md). The golden is the OTP `~p` render of
     /// `public_key:der_decode('CertificateList', Der)` captured on the pinned
     /// node.
@@ -6546,7 +6546,7 @@ mod tests {
     }
 
     /// `der_decode('EcpkParameters', _)` of a named-curve EC PARAMETERS body
-    /// returns `{namedCurve, OidTuple}` (OTP 29.0.1:
+    /// returns `{namedCurve, OidTuple}` (OTP 29.0.5:
     /// `{namedCurve, {1,2,840,10045,3,1,7}}` for prime256v1).
     #[test]
     fn der_decode_ecpk_parameters_named_curve() {
@@ -6578,7 +6578,7 @@ mod tests {
     /// `der_decode('DHParameter', _)` returns
     /// `{'DHParameter', Prime, Base, PrivateValueLength}`. This 512-bit DH group
     /// (prime, base=2, no privateValueLength) is the RFC-7919-style shape
-    /// `openssl dhparam` emits. OTP 29.0.1 renders the absent optional field as
+    /// `openssl dhparam` emits. OTP 29.0.5 renders the absent optional field as
     /// `asn1_NOVALUE`.
     ///
     /// Provenance: `openssl dhparam 512` body, captured as raw DER.
@@ -6668,7 +6668,7 @@ mod tests {
 
     #[test]
     fn der_decode_rsa_priv_key_round_trip() {
-        // OTP probe (OTP 29.0.1):
+        // OTP probe (OTP 29.0.5):
         //   public_key:generate_key({rsa, 2048, 65537}),
         //   element(2, Key) -> 'two-prime'  (not integer 0)
         // PKCS-1.asn1: PKCS1-Version ::= INTEGER { two-prime(0), multi(1) }
@@ -6806,7 +6806,7 @@ mod tests {
         .unwrap();
         // Must decode to the inner RSAPrivateKey:
         // {'RSAPrivateKey', 'two-prime', N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}
-        // OTP probe (OTP 29.0.1): version field is atom 'two-prime' (PKCS1-Version named integer 0).
+        // OTP probe (OTP 29.0.5): version field is atom 'two-prime' (PKCS1-Version named integer 0).
         let ReprView::Tuple(f) = result.view() else {
             panic!("expected tuple, got {:?}", result)
         };
@@ -6832,7 +6832,7 @@ mod tests {
 
     #[test]
     fn der_decode_private_key_info_ecdsa_returns_ec_private_key_record() {
-        // OTP probe (OTP 29.0.1):
+        // OTP probe (OTP 29.0.5):
         //   public_key:der_decode('PrivateKeyInfo', Der) for a P-256 PKCS#8 key returns:
         //   {'ECPrivateKey', ecPrivkeyVer1, <<PrivKeyBytes>>,
         //    {namedCurve, {1,2,840,10045,3,1,7}}, <<PubKeyBytes>>, asn1_NOVALUE}
@@ -6907,7 +6907,7 @@ mod tests {
         );
     }
 
-    /// A golden ed25519 PKCS#8 / OneAsymmetricKey DER, captured from OTP 29.0.1:
+    /// A golden ed25519 PKCS#8 / OneAsymmetricKey DER, captured from OTP 29.0.5:
     ///   public_key:pem_decode of an `ssh_host_ed25519_key` PEM (or
     ///   `public_key:der_encode('PrivateKeyInfo', EdKey)`) yields these bytes.
     /// Structure: SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 },
@@ -6931,7 +6931,7 @@ mod tests {
 
     #[test]
     fn der_decode_private_key_info_ed25519_returns_curve_private_key_record() {
-        // OTP probe (OTP 29.0.1):
+        // OTP probe (OTP 29.0.5):
         //   public_key:der_decode('PrivateKeyInfo', <ed25519 pkcs8>) returns
         //   {'ECPrivateKey', 1, <<32 raw bytes>>, {namedCurve, {1,3,101,112}},
         //    asn1_NOVALUE, asn1_NOVALUE}
@@ -7049,7 +7049,7 @@ mod tests {
 
     #[test]
     fn der_decode_ec_private_key_sec1_has_otp_shape() {
-        // OTP probe (OTP 29.0.1):
+        // OTP probe (OTP 29.0.5):
         //   ECKey = public_key:generate_key({namedCurve, secp256r1}),
         //   Der = public_key:der_encode('ECPrivateKey', ECKey),
         //   Decoded = public_key:der_decode('ECPrivateKey', Der),
@@ -7115,7 +7115,7 @@ mod tests {
     }
 
     // Fixed RSA SubjectPublicKeyInfo DER, generated deterministically against
-    // OTP 29.0.1:
+    // OTP 29.0.5:
     //
     //   Big = list_to_integer("2547...3487"),  %% the N constant below
     //   Pub = {'RSAPublicKey', Big, 65537},
@@ -7131,7 +7131,7 @@ mod tests {
 
     // The raw inner key DER that der_decode('SubjectPublicKeyInfo', Der) -- and
     // therefore pem_entry_decode/2 -- places in the third element of the
-    // #'SubjectPublicKeyInfo'{} record (OTP 29.0.1 probe: D2_KEYDER_HEX).
+    // #'SubjectPublicKeyInfo'{} record (OTP 29.0.5 probe: D2_KEYDER_HEX).
     const RSA_SPKI_INNER_KEY_DER_HEX: &str = "3081a302819b2273d1202084b9c819328c96544522dfb1c\
 29907f3efd97b27b9c91485938256d2b9e30345802bc1dbe0648cb7f0b95da6fba417f0ae85b970eae45dee01cbf79\
 48ba846bfd62881a2ba1c2b095726966e14bc73f51cd19d6b5e0eb4861b44eeb0af6e8204dfced18ccb8da20b6cd8f\
@@ -7139,7 +7139,7 @@ mod tests {
 001";
 
     // The exact modulus OTP's pem_entry_decode/1 returns (D1 from the probe).
-    // Cross-verified: decoding RSA_SPKI_DER_HEX with OTP 29.0.1's
+    // Cross-verified: decoding RSA_SPKI_DER_HEX with OTP 29.0.5's
     // pem_entry_decode/1 yields this value byte-for-byte.
     const RSA_SPKI_MODULUS_DEC: &str = "2547852379847502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487502934875029348750293487";
 
@@ -7158,7 +7158,7 @@ mod tests {
         ])
     }
 
-    /// Differential vs OTP 29.0.1: `pem_entry_decode/1` on a `not_encrypted`
+    /// Differential vs OTP 29.0.5: `pem_entry_decode/1` on a `not_encrypted`
     /// SubjectPublicKeyInfo entry DEEP-decodes to `{'RSAPublicKey', N, E}`,
     /// while `pem_entry_decode/2` returns the RAW `#'SubjectPublicKeyInfo'{}`
     /// record. OTP source: `lib/public_key/src/public_key.erl:460` (the special
@@ -7294,7 +7294,7 @@ mod tests {
     //   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.pem
     //   openssl pkcs8 -topk8 -passout pass:secretpassword -v2 aes-256-cbc \
     //           -in rsa.pem -out encrypted.p8
-    // OTP probe (OTP 29.0.1):
+    // OTP probe (OTP 29.0.5):
     //   PemBin = element(2, file:read_file("encrypted.p8")),
     //   [Entry] = public_key:pem_decode(PemBin),
     //   element(1, Entry) -> 'PrivateKeyInfo'
@@ -7303,7 +7303,7 @@ mod tests {
     //     -> {'RSAPrivateKey', 'two-prime', N, E, D, P, Q, ...}
     fn encrypted_rsa_aes256_pem() -> &'static str {
         // Real encrypted PKCS#8 PEM generated by openssl as described above.
-        // OTP 29.0.1 probe confirmed: pem_decode gives tag='PrivateKeyInfo',
+        // OTP 29.0.5 probe confirmed: pem_decode gives tag='PrivateKeyInfo',
         // cipher="AES-256-CBC"; pem_entry_decode with "secretpassword" yields
         // an RSAPrivateKey 11-tuple with version='two-prime'.
         "-----BEGIN ENCRYPTED PRIVATE KEY-----\n\
@@ -7341,7 +7341,7 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
     /// FAILING TEST: pem_decode of an EncryptedPrivateKeyInfo PEM must return
     /// a `{'PrivateKeyInfo', EncData, CipherInfo}` entry (not an empty list).
     ///
-    /// OTP probe (OTP 29.0.1): `public_key:pem_decode(PemBin)` for an
+    /// OTP probe (OTP 29.0.5): `public_key:pem_decode(PemBin)` for an
     /// `-----BEGIN ENCRYPTED PRIVATE KEY-----` entry returns a 1-element list
     /// containing `{'PrivateKeyInfo', <<encryptedData>>, {CipherStr, PBES2Params}}`.
     /// The tag is `'PrivateKeyInfo'` (not `'EncryptedPrivateKeyInfo'`).
@@ -7383,11 +7383,11 @@ Aqze+rvdLNu/yyPYTdnYhOaDRiheiDk3Wbj5ngFRWAdCgPw4VYQU1S8=\n\
 
     // The PEM below is a 2048-bit RSA key encrypted with AES-128-CBC /
     // PBKDF2-HMAC-SHA256, 2048 iterations, password = "secretpassword".
-    // Generated against the mise-pinned OTP 29.0.1 toolchain's openssl 3.x:
+    // Generated against the mise-pinned OTP 29.0.5 toolchain's openssl 3.x:
     //   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.pem
     //   openssl pkcs8 -topk8 -passout pass:secretpassword -v2 aes-128-cbc \
     //           -in rsa.pem -out enc128.p8
-    // OTP probe (OTP 29.0.1):
+    // OTP probe (OTP 29.0.5):
     //   [Entry] = public_key:pem_decode(PemBin),
     //   element(3, Entry) -> {"AES-128-CBC", #'PBES2-params'{...}}
     //   #'RSAPrivateKey'{version=V, modulus=N, publicExponent=E} =
@@ -7427,7 +7427,7 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
 -----END ENCRYPTED PRIVATE KEY-----\n"
     }
 
-    /// The RSA modulus (big-endian hex) OTP 29.0.1 decodes from
+    /// The RSA modulus (big-endian hex) OTP 29.0.5 decodes from
     /// `encrypted_rsa_aes128_pem()` with password "secretpassword". The
     /// differential anchor: DREAM's AES-128-CBC PBES2 decrypt must recover the
     /// SAME key bytes OTP recovers.
@@ -7457,9 +7457,9 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
     /// This exercises the AES-128-CBC arm of `enc_oid_to_cipher` (16-byte key)
     /// through the PBES2 PBKDF2-HMAC-SHA256 derive + AES-128-CBC decrypt +
     /// PKCS#7 unpad path. The committed fixture and the expected modulus were
-    /// generated against OTP 29.0.1 (see `encrypted_rsa_aes128_pem` comment).
+    /// generated against OTP 29.0.5 (see `encrypted_rsa_aes128_pem` comment).
     ///
-    /// OTP probe (OTP 29.0.1):
+    /// OTP probe (OTP 29.0.5):
     ///   #'RSAPrivateKey'{version='two-prime', modulus=N, publicExponent=65537}
     ///     = public_key:pem_entry_decode(Entry, "secretpassword").
     #[test]
@@ -7472,7 +7472,7 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
         let (entry, _) = (cell_h, cell_t);
 
         // Confirm pem_decode classified the cipher as AES-128-CBC (OTP format:
-        // cipher-info is {Charlist, #'PBES2-params'{}} matching OTP 29.0.1).
+        // cipher-info is {Charlist, #'PBES2-params'{}} matching OTP 29.0.5).
         let ReprView::Tuple(ef) = entry.view() else {
             panic!("expected 3-tuple entry")
         };
@@ -7549,7 +7549,7 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
     /// FAILING TEST: pem_entry_decode/2 of an encrypted PrivateKeyInfo entry
     /// with correct password must yield the inner RSAPrivateKey record.
     ///
-    /// OTP probe (OTP 29.0.1):
+    /// OTP probe (OTP 29.0.5):
     ///   Entry = hd(public_key:pem_decode(EncryptedPem)),
     ///   public_key:pem_entry_decode(Entry, "secretpassword")
     ///     -> {'RSAPrivateKey', 'two-prime', N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}
@@ -7611,10 +7611,10 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
     // (legacy provider), password "secret", for each of the four MD5/SHA-1
     // DES/RC2 PBES1 algorithms OTP 29 decrypts. All four decode to the SAME EC
     // key; the differential anchor is the exact 32-byte private scalar OTP
-    // recovers (probed against OTP 29.0.1 `public_key:pem_entry_decode/2`).
+    // recovers (probed against OTP 29.0.5 `public_key:pem_entry_decode/2`).
     // ---------------------------------------------------------------------------
 
-    /// The private scalar OTP 29.0.1 recovers from every PBES1 fixture below.
+    /// The private scalar OTP 29.0.5 recovers from every PBES1 fixture below.
     const PBES1_EC_PRIV_HEX: &str =
         "AA972960CB9311AFBB16F9D3FE0051EEC2C8AF79B4BE09304960F02BA90D8501";
 
@@ -7733,7 +7733,7 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
     // SPKI deep-decode (pem_entry_decode/1) -- gap #243b
     //
     // ML-DSA / ML-KEM copy the raw SPKI key verbatim under a param-set atom; DSA
-    // decodes to {Y, #'Dss-Parms'{P,Q,G}}. Anchors probed against OTP 29.0.1.
+    // decodes to {Y, #'Dss-Parms'{P,Q,G}}. Anchors probed against OTP 29.0.5.
     // ---------------------------------------------------------------------------
 
     fn spki_deep(pem: &str) -> Term {
@@ -7970,7 +7970,7 @@ TPItBW4w2ADCqsgL/raANqpzdsg3HBGSwQWv
     /// has clause heads only for `{Asn1Type, Der, not_encrypted}` and the
     /// three encrypted cipher-info shapes; there is no catch-all clause, so any
     /// other input falls off the end and raises `function_clause`. There is
-    /// NO already-decoded passthrough -- probed against OTP 29.0.1:
+    /// NO already-decoded passthrough -- probed against OTP 29.0.5:
     ///   public_key:pem_entry_decode({'RSAPrivateKey',0,1,2,3,4,5,6,7,8,9}, "")
     ///     => error:function_clause
     ///   public_key:pem_entry_decode(an_atom, "") => error:function_clause
@@ -8038,18 +8038,18 @@ TPItBW4w2ADCqsgL/raANqpzdsg3HBGSwQWv
 
     // ========================================================================
     // ENCODE + SIGN tests (der_encode/2, pem_entry_encode/2, pem_encode/1,
-    // sign/3,4). All goldens captured against the mise-pinned OTP 29.0.1.
+    // sign/3,4). All goldens captured against the mise-pinned OTP 29.0.5.
     //
     // Test key material (committed as fixtures, provenance noted): a throwaway
     // RSA-2048 key (PKCS#8 PEM) and a throwaway P-256 EC key (SEC1 PEM), both
-    // generated once via openssl 3.x and run through OTP 29.0.1's public_key
+    // generated once via openssl 3.x and run through OTP 29.0.5's public_key
     // to produce the golden DER / PEM / signature bytes below. The keys carry
     // no production secrets -- they exist solely to anchor these round-trip and
     // byte-exact differential tests.
     // ========================================================================
 
     /// Throwaway RSA-2048 PKCS#8 private key (provenance: generated by
-    /// `openssl genrsa 2048` then run through OTP 29.0.1). Fixture only.
+    /// `openssl genrsa 2048` then run through OTP 29.0.5). Fixture only.
     const FIXTURE_RSA_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCbDWr3URHyBvo6\n\
 kcFEIbfVdNHOtDFIkfASEWtu9DkMKYQNuL7+0uhs90lUk/ARuT4BTE68I1NlrMxK\n\
@@ -8090,11 +8090,11 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     /// The message used for all signing goldens.
     const SIGN_MSG: &[u8] = b"the quick brown fox jumps over the lazy dog";
 
-    /// OTP 29.0.1 golden: `public_key:sign(SIGN_MSG, sha256, RsaRec)` over the
+    /// OTP 29.0.5 golden: `public_key:sign(SIGN_MSG, sha256, RsaRec)` over the
     /// RSA fixture key (RSA PKCS#1 v1.5 is deterministic).
     const GOLDEN_RSA_SIGN_SHA256: &str = "7966c5f9fb68753a0e1d7c3f50567bbffbfa32c6041c5cfc226075a078989c236b27cc68ca5898bdf3a147108265422e1deabaf72d33240cb7c01058060ed705aa0a1f1d63ac5a84f48682e5551b22ac97152b1bd57691294d5e76b870a5984baf2a9e2915006cbbd2a77f7d659731263f5a5aeb7f0183c8087eaf099433566f45ea712bb195bdda3117c1cc1a3498462cd60ad95cbbd754db561b8859cadad9ab53cf9d30bfa29bcbf3081163a2a59ab20ae1c42c9a04deb699952c22569a46198538d033d28de2b30569c78cc9e24bdf58fdff13c63db62a1c3d9bbc71088691f75dfbbf9fb9604bdbfa7c185b741d19302527c28e99d6a258fa68d17140ff";
 
-    /// OTP 29.0.1 golden: `public_key:sign(SIGN_MSG, sha512, RsaRec)`.
+    /// OTP 29.0.5 golden: `public_key:sign(SIGN_MSG, sha512, RsaRec)`.
     const GOLDEN_RSA_SIGN_SHA512: &str = "64be25e4d1c722f6d2601623b8004a14af38f99c445be771275d90f889a91ded8a14d9300ba5fb550188f5ca3dd6a1ffe29a7c0a9110c5323ac07fb631ee4154082dc37888daefa177ed1d6c3c56f342be71bbf5dafa0eebe028ab1a3d06546fc74d32ee3f35cdef3d468acb74a3ef0dcad11d6fc2b5ef303920bc220c517cd20de87d4e28fbdd4060c4b98d48724725445089c8016d2a65552d9a45f66521aadffc390a5e64ac7b3ea3737b7b734273e162fbcbee189d398817ba2afb2b4d7b765463d9f67d1ea5f5c966854640769f16e91e8c832e321e53aa435d60375b007419c1116fd70e4e049e7771fc012add7efd3ee895481f284f13417e5418328f";
 
     /// Build a Term atom from a static ASCII tag.
@@ -8159,7 +8159,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     }
 
     /// `der_encode('RSAPrivateKey', der_decode('RSAPrivateKey', Der)) == Der`
-    /// for an OTP-produced PKCS#1 DER. Byte-exact round-trip vs OTP 29.0.1.
+    /// for an OTP-produced PKCS#1 DER. Byte-exact round-trip vs OTP 29.0.5.
     #[test]
     fn der_encode_rsa_priv_key_round_trips_otp() {
         let der = fixture_rsa_priv_der();
@@ -8259,7 +8259,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
 
     /// `der_encode('ECDSA-Sig-Value', {'ECDSA-Sig-Value', R, S})` -- the DER
     /// signature blob the SSH ecdsa sign path produces (ssh_transport.erl:1719).
-    /// Golden DER captured from OTP 29.0.1 `public_key:der_encode/2` for several
+    /// Golden DER captured from OTP 29.0.5 `public_key:der_encode/2` for several
     /// `{R, S}` pairs, including the sign-byte boundary (`0xFF`/`0x80` top byte
     /// forces a `0x00` prefix) and a full-width bignum scalar.
     #[test]
@@ -8412,7 +8412,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     }
 
     /// `pem_encode([{'RSAPrivateKey', Der, not_encrypted}])` must match OTP
-    /// 29.0.1's PEM output byte-for-byte (header strings, 64-col wrapping, LF
+    /// 29.0.5's PEM output byte-for-byte (header strings, 64-col wrapping, LF
     /// line endings, trailing blank line).
     #[test]
     fn pem_encode_rsa_priv_key_byte_exact_otp() {
@@ -8423,7 +8423,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
             t_atom("not_encrypted"),
         ]);
         let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        // OTP golden PEM bytes captured against 29.0.1.
+        // OTP golden PEM bytes captured against 29.0.5.
         let golden = mise_golden_pem_rsa();
         match out.view() {
             ReprView::Binary(b) => assert_eq!(
@@ -8520,7 +8520,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     }
 
     /// `public_key:sign(Msg, sha256, RSAPrivateKeyRecord)` must produce the
-    /// exact RSA PKCS#1 v1.5 signature OTP 29.0.1 produces (deterministic).
+    /// exact RSA PKCS#1 v1.5 signature OTP 29.0.5 produces (deterministic).
     #[test]
     fn pk_sign_rsa_sha256_byte_exact_otp() {
         let der = fixture_rsa_priv_der();
@@ -8624,7 +8624,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
-    // OTP 29.0.1 golden PEM outputs (hex of the exact bytes pem_encode/1
+    // OTP 29.0.5 golden PEM outputs (hex of the exact bytes pem_encode/1
     // produced), decoded back to bytes for the byte-exact comparisons above.
     fn mise_golden_pem_rsa() -> Vec<u8> {
         hex_to_bytes(GOLDEN_PEM_RSA_HEX)
@@ -8642,18 +8642,18 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
 
     // ========================================================================
     // #pk: EC-public SPKI encode + pem_entry_encode/3 (legacy DEK-Info).
-    // Goldens captured against the mise-pinned OTP 29.0.1 over the throwaway
+    // Goldens captured against the mise-pinned OTP 29.0.5 over the throwaway
     // P-256 fixture key (FIXTURE_EC_SEC1_PEM). Provenance: /tmp/golden2.escript
     // run on `mise exec erlang -- escript`.
     // ========================================================================
 
-    /// OTP 29.0.1 golden: the `SubjectPublicKeyInfo` DER for the EC fixture
+    /// OTP 29.0.5 golden: the `SubjectPublicKeyInfo` DER for the EC fixture
     /// key's public point, produced by
     /// `public_key:pem_entry_encode('SubjectPublicKeyInfo',
     ///   {#'ECPoint'{point=Pub}, {namedCurve, secp256r1}})`.
     const EC_FIXTURE_SPKI_DER_HEX: &str = "3059301306072a8648ce3d020106082a8648ce3d0301070342000449a03ed3bef8363e0058a0a77cbae4a29d3b6cea6f2288257100f2e2fd8a67f1f0186fbbaf1aad21e291e60a9176f037fc97e70f44b34d8026e36a32a283c74b";
 
-    /// OTP 29.0.1 golden: `pem_encode([pem_entry_encode('SubjectPublicKeyInfo',
+    /// OTP 29.0.5 golden: `pem_encode([pem_entry_encode('SubjectPublicKeyInfo',
     /// PubEntity)])` over the same EC fixture public key.
     const EC_FIXTURE_SPKI_PEM_HEX: &str = "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a304441516344516741455361412b303737344e6a3441574b436e664c726b6f703037624f70760a496f676c635144793476324b5a2f487747472b377278717449654b5235677152647641332f4a666e4430537a5459416d34326f796f6f504853773d3d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a";
 
@@ -8664,11 +8664,11 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     ];
     const ENC_PASSWORD: &str = "hunter2";
 
-    /// OTP 29.0.1 golden: `pem_encode([pem_entry_encode('ECPrivateKey', Rec,
+    /// OTP 29.0.5 golden: `pem_encode([pem_entry_encode('ECPrivateKey', Rec,
     /// {{"AES-256-CBC", ENC_SALT16}, "hunter2"})])` over the EC fixture key.
     const ENC_PEM_AES256_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a50726f632d547970653a20342c454e435259505445440a44454b2d496e666f3a204145532d3235362d4342432c30303131323233333434353536363737383839394141424243434444454546460a0a586d594b6b33734e6d2f79624b68574d58382b794b3834344d434e65312b6f48484152335a5a566a67496b7731706449344a65344c3633323054516a586854550a4e3843614c6863372f4c6c3474645a47685a6f694761486c464a4b634f4946744861306d777737324c4c5a4138636e782b4a467744374e584876654271346f6a0a792f692f7450526a366b6b7730594d566451597047704c53494f657968616f326e58624672647a574344773d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
 
-    /// OTP 29.0.1 golden: the same with `"AES-128-CBC"`.
+    /// OTP 29.0.5 golden: the same with `"AES-128-CBC"`.
     const ENC_PEM_AES128_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a50726f632d547970653a20342c454e435259505445440a44454b2d496e666f3a204145532d3132382d4342432c30303131323233333434353536363737383839394141424243434444454546460a0a45706877636d48506f6b30614b64646e304b564b7a674e68726656736e637a6e6c4b6c4a494f7843474e6e364259517a7731466d3545713848304b38444f43380a6634756e51306c4d66467a484f6f4978336f6f4c3645386f714e51624366593944624671706c3855614646583032386b6137302b52626e775745424570324e410a6f4d6335556748564c512f69445a7476726e436d62745976577a475a714234326a647532715453586352383d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
 
     /// Build the EC fixture's `#'ECPrivateKey'{}` record (the encode-test
@@ -8743,7 +8743,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     // EC-public SPKI encode -- P-256/P-384/P-521 differential goldens.
     //
     // The fixture-key tests above pin P-256 only. These pin all three NIST
-    // prime curves byte-for-byte against OTP 29.0.1, covering the residual (b)
+    // prime curves byte-for-byte against OTP 29.0.5, covering the residual (b)
     // in the `public_key` encode-direction backlog entry (EC-public-key SPKI
     // encode). The encoder is curve-generic -- it threads the `{namedCurve, OID}`
     // tuple straight into the AlgorithmIdentifier and emits the raw uncompressed
@@ -8752,7 +8752,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     // bytes land exactly like OTP.
     //
     // Provenance: each (point, OID, SPKI DER, PEM) quad was produced on the
-    // mise-pinned OTP 29.0.1 (`mise exec erlang -- escript`) via
+    // mise-pinned OTP 29.0.5 (`mise exec erlang -- escript`) via
     //   Priv   = public_key:generate_key({namedCurve, NamedCurveOID}),
     //   Entity = {#'ECPoint'{point = Pub}, {namedCurve, OID}},
     //   {_, Der, not_encrypted} =
@@ -8763,7 +8763,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     // raw-record round-trip below is a true byte-for-byte OTP equivalence.
     // ========================================================================
 
-    /// OTP 29.0.1 EC-public-key SPKI golden: the uncompressed point, the
+    /// OTP 29.0.5 EC-public-key SPKI golden: the uncompressed point, the
     /// namedCurve OID arcs, the SPKI DER, and the wrapped PEM, for one curve.
     struct EcSpkiGolden {
         oid_arcs: &'static [i64],
@@ -8856,19 +8856,19 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         );
     }
 
-    /// EC-public SPKI encode is byte-exact with OTP 29.0.1 for P-256.
+    /// EC-public SPKI encode is byte-exact with OTP 29.0.5 for P-256.
     #[test]
     fn ec_spki_encode_p256_byte_exact_otp() {
         assert_ec_spki_golden(&EC_SPKI_GOLDEN_P256);
     }
 
-    /// EC-public SPKI encode is byte-exact with OTP 29.0.1 for P-384.
+    /// EC-public SPKI encode is byte-exact with OTP 29.0.5 for P-384.
     #[test]
     fn ec_spki_encode_p384_byte_exact_otp() {
         assert_ec_spki_golden(&EC_SPKI_GOLDEN_P384);
     }
 
-    /// EC-public SPKI encode is byte-exact with OTP 29.0.1 for P-521.
+    /// EC-public SPKI encode is byte-exact with OTP 29.0.5 for P-521.
     #[test]
     fn ec_spki_encode_p521_byte_exact_otp() {
         assert_ec_spki_golden(&EC_SPKI_GOLDEN_P521);
@@ -8992,7 +8992,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
 
     // -- PBES2 (PKCS#8 EncryptedPrivateKeyInfo, RFC 8018) encode goldens ------
     //
-    // Captured from OTP 29.0.1 (mise-pinned) via `mise exec erlang -- escript`.
+    // Captured from OTP 29.0.5 (mise-pinned) via `mise exec erlang -- escript`.
     // The inputs are fully pinned (fixed PKCS#8 DER, salt, IV, iteration count,
     // PRF, cipher, password) so the encrypted blob and the EncryptedPrivateKey-
     // Info DER are deterministic and can be compared byte-for-byte.
@@ -9008,7 +9008,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     const PBES2_ITER: i64 = 2048;
     const PBES2_PASSWORD: &str = "secretpassword";
 
-    /// OTP 29.0.1 golden `EncryptedPrivateKeyInfo` DER for the pinned inputs
+    /// OTP 29.0.5 golden `EncryptedPrivateKeyInfo` DER for the pinned inputs
     /// (AES-256-CBC + PBKDF2-HMAC-SHA256, iter 2048).
     const PBES2_EPKI_HEX: &str = "30820104305f06092a864886f70d01050d3052303106092a864886f70d01050c302404100102030405060708090a0b0c0d0e0f1002020800300c06082a864886f70d02090500301d060960864801650304012a0410100f0e0d0c0b0a0908070605040302010481a09353a81c46ed3e31b39fa3dfb54639ecd69ab2a8e5cc48ee23e02faddb7b9f9195204c6aa7f83ee9af3b21740e6ce3fda7040a7f843e6bcd6a58c366bd0982cefa3faca369d8b3aff74adebfc620455ccb5253e09dd20368c3a82a8f8a381e62818a9aac24fe71fe0daf2ff7aa27ca6f1318385a2a5108ee8f49d45fcd4c9411a1173d6936ac8aba4f2ba4ee304fb94ceaafe23b86ccdfe7d8454527efc4709a";
 
@@ -9126,7 +9126,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
             "PBES2 PEM must use the ENCRYPTED PRIVATE KEY label, got:\n{pem_str}"
         );
         assert!(pem_str.contains("-----END ENCRYPTED PRIVATE KEY-----\n"));
-        // Decode the body back and confirm cipher-info matches OTP 29.0.1 shape:
+        // Decode the body back and confirm cipher-info matches OTP 29.0.5 shape:
         //   {'PrivateKeyInfo', EncData, {Charlist, #'PBES2-params'{...}}}
         // (OTP-compatible: cipher name is a charlist; second element is the
         // decoded PBES2-params ASN.1 record, not the raw DER blob).
@@ -9360,7 +9360,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     // DREAM's `ec_curve_atom/1` maps OID tuples to curve-name atoms before
     // calling `crypto:sign/4`. `{1,3,132,0,35}` (secp521r1) was missing, so
     // `public_key:sign/3` with a P-521 ECPrivateKey raised `notsup`. Probed
-    // against OTP 29.0.1: sign -> verify round-trips for sha256 and sha512.
+    // against OTP 29.0.5: sign -> verify round-trips for sha256 and sha512.
     // =========================================================================
 
     /// Build a `{namedCurve, {1,3,132,0,35}}` Term for the P-521 OID.
@@ -9375,7 +9375,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     }
 
     /// Build an ECPrivateKey record with OID-form curve params for P-521,
-    /// using the KAT key bytes from `ecdsa_secp521r1.rs` (pinned OTP 29.0.1).
+    /// using the KAT key bytes from `ecdsa_secp521r1.rs` (pinned OTP 29.0.5).
     fn p521_ec_priv_key_rec() -> Term {
         let priv_hex = "009949b711e4355e94561eece8c6416200c75a1e8732ec6f08f96e26b6f71ce5bc9767c3de2d85097081c220738d0899cbf08d3cf36c12f10d182d1076a4f3288595";
         let pub_hex = "0400348671367435fbf116abaac3bfc34d1f2c8d5370ed83a48f795822ee466d600d9ae0b6bb39f3ba0b942439a5d72c8eebbe8baa6e17f4bf929fed955ffc67038a8a00970ed55db538853208afc1542bd18c18a6fa3ef37db338ba26226363454d4d3e41ffda853e577d300f53e641afd564d59d27ac7230b4fb441ffa04d6ccaa46b5c0";
@@ -9399,7 +9399,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     /// `public_key:sign/3` with a P-521 ECPrivateKey whose curve field is the
     /// OID tuple `{namedCurve, {1,3,132,0,35}}` must succeed.
     /// Previously `ec_curve_atom` did not map that OID and raised `notsup`.
-    /// Probed: OTP 29.0.1 `public_key:sign(Msg, sha512, P521Rec)` succeeds.
+    /// Probed: OTP 29.0.5 `public_key:sign(Msg, sha512, P521Rec)` succeeds.
     #[test]
     fn pk_sign_p521_oid_curve_params_round_trips_sha512() {
         let priv_rec = p521_ec_priv_key_rec();
@@ -9419,7 +9419,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     }
 
     /// Same as above with sha256 (digest is independent of curve for P-521).
-    /// Probed: OTP 29.0.1 allows any built digest with any NIST curve.
+    /// Probed: OTP 29.0.5 allows any built digest with any NIST curve.
     #[test]
     fn pk_sign_p521_oid_curve_params_round_trips_sha256() {
         let priv_rec = p521_ec_priv_key_rec();
@@ -9441,12 +9441,12 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     // OTP exports `public_key:verify/5` alongside `verify/4`; the `/5` form
     // accepts `Options :: crypto:pk_sign_verify_opts()` (e.g. PSS padding).
     // DREAM previously only registered `verify/4` in the BIF table, so any
-    // caller using `/5` would hit `undef`. Probed: OTP 29.0.1 round-trips
+    // caller using `/5` would hit `undef`. Probed: OTP 29.0.5 round-trips
     // `sign/4 + verify/5` with PSS and `verify/5 []` == `verify/4`.
     // =========================================================================
 
     /// `public_key:verify/5` with `[]` must behave identically to `verify/4`.
-    /// Probed: OTP 29.0.1 returns `true` in both cases for a valid RSA sig.
+    /// Probed: OTP 29.0.5 returns `true` in both cases for a valid RSA sig.
     #[test]
     fn pk_verify_5_empty_opts_matches_verify_4() {
         use crate::BifTable;
@@ -9492,7 +9492,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
 
     /// `public_key:verify/5` with PSS options must verify a PSS signature from
     /// `sign/4`. Without the fix the BIF was unregistered (lookup returns None).
-    /// Probed: OTP 29.0.1 round-trips sign/4 + verify/5 with PSS padding.
+    /// Probed: OTP 29.0.5 round-trips sign/4 + verify/5 with PSS padding.
     #[test]
     fn pk_verify_5_pss_round_trips() {
         use crate::BifTable;

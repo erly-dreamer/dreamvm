@@ -2,7 +2,7 @@
 //! whose bytes are not valid in the active filename encoding (`+fnl` / `+fnu` /
 //! `+fna`), driven through the real `BIF_REGISTRY` surface.
 //!
-//! Ground truth is OTP 29.0.1, differentially probed over a directory holding a
+//! Ground truth is OTP 29.0.5, differentially probed over a directory holding a
 //! name with a `0xFF` byte (invalid UTF-8). `list_dir/1` is process-aware so it
 //! can emit the `+fnuw` logger event; these return-shape tests use its detached
 //! adapter, while runtime coverage checks the event itself.
@@ -218,7 +218,7 @@ fn list_dir_honours_the_filename_encoding_for_undecodable_names() {
 
     // +fnue: the 0xFF name is undecodable, so list_dir fails the WHOLE call with
     // {error, {no_translation, <<"bad_\xff_name">>}} instead of skipping. OTP
-    // 29.0.1 `prim_file:list_dir_convert/3` `{error, _}` catch-all arm.
+    // 29.0.5 `prim_file:list_dir_convert/3` `{error, _}` catch-all arm.
     set_filename_warning_mode(Some(FilenameWarningMode::Error));
     assert_eq!(
         list_dir_no_translation(&dir),

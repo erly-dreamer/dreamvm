@@ -1,5 +1,5 @@
 //! Differential sweep of `Inspect.Algebra` + `Code.Formatter` on DREAM vs the
-//! pinned OTP 29.0.1 + Elixir 1.20.2.
+//! pinned OTP 29.0.5 + Elixir 1.20.2.
 //!
 //! `Inspect.Algebra` is the document-algebra engine behind every `inspect/2`
 //! line-wrap. `Code.Formatter` is the engine `mix format` uses, driven through

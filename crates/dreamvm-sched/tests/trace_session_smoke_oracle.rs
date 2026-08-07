@@ -20,14 +20,14 @@
 //!   6. `erts_internal:trace_session_destroy(S)` -- tears the session down.
 //!
 //! `run/0` returns `{Traced, Flags, Destroyed, Msgs}`. The expected values,
-//! captured live from OTP 29.0.1 driving the SAME `erts_internal:*` surface on
+//! captured live from OTP 29.0.5 driving the SAME `erts_internal:*` surface on
 //! the SAME fixture, are:
 //!   - `Traced    = {traced, local}`
 //!   - `Flags     = {flags, [call, 'receive', send]}`
 //!   - `Destroyed = true`
 //!   - `Msgs`     = the 3-event session-tracer sequence below.
 //!
-//! Expected tracer mailbox (OTP 29.0.1, arrival order):
+//! Expected tracer mailbox (OTP 29.0.5, arrival order):
 //!   | # | message                                                          |
 //!   | - | ---------------------------------------------------------------- |
 //!   | 0 | `{trace, W, 'receive', {do, 3, Owner}}`                          |
@@ -232,7 +232,7 @@ fn assert_send_event(t: &Term) {
 /// `trace_info/3` + `trace_session_destroy/1` BIFs from BEAM bytecode, must:
 ///   - read back `{traced, local}` / `{flags, [call,'receive',send]}`,
 ///   - deliver the exact 3-event `receive` / `call` / `send` sequence OTP
-///     29.0.1 delivers to the SESSION's tracer, and
+///     29.0.5 delivers to the SESSION's tracer, and
 ///   - return `true` from session_destroy.
 #[test]
 fn trace_session_smoke_matches_otp_29() {
@@ -281,7 +281,7 @@ fn trace_session_smoke_matches_otp_29() {
     assert_eq!(
         msgs.len(),
         3,
-        "expected receive + call + send to the session tracer (OTP 29.0.1); got {msgs:?}"
+        "expected receive + call + send to the session tracer (OTP 29.0.5); got {msgs:?}"
     );
     assert_receive_event(&msgs[0]);
     assert_call_event(&msgs[1]);
@@ -306,7 +306,7 @@ fn assert_session_pair(t: &Term, name: &str, index: i64) {
 
 /// `trace:session_info/1` (-> `erts_internal:trace_info(any, _, session)`) must
 /// enumerate the sessions matching the target as `{Name, Index}`, matching OTP
-/// 29.0.1. This pins the session-name read-back (the name is preserved from
+/// 29.0.5. This pins the session-name read-back (the name is preserved from
 /// `session_create`) and the three target forms:
 ///   - by-pid:  `[{sess_a, 0}]`            (sessions tracing the worker)
 ///   - by-MFA:  `[{sess_a, 0}]`            (sessions with that call pattern)
@@ -367,7 +367,7 @@ fn trace_session_handle_validation_matches_otp_29() {
     for (index, outcome) in outcomes[..13].iter().enumerate() {
         assert!(
             matches!(outcome.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-            "session handle probe {index} diverged from OTP 29.0.1: {outcome:?}"
+            "session handle probe {index} diverged from OTP 29.0.5: {outcome:?}"
         );
     }
     assert_atom(&outcomes[13], "false");
@@ -395,7 +395,7 @@ fn trace_pattern_option_validation_matches_otp_29() {
         for (index, outcome) in outcomes.iter().enumerate() {
             assert!(
                 matches!(outcome.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-                "{name} option probe {index} diverged from OTP 29.0.1: {outcome:?}"
+                "{name} option probe {index} diverged from OTP 29.0.5: {outcome:?}"
             );
         }
     }

@@ -27,7 +27,7 @@
 //! session must retain its dedicated tracer even when later calls omit an
 //! explicit `{tracer, Pid}` option. The second test below exercises both.
 //! `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` separately compares the
-//! delivered event sequence with OTP 29.0.1.
+//! delivered event sequence with OTP 29.0.5.
 //!
 //! ## OTP citation
 //!
@@ -199,7 +199,7 @@ fn dbg_tracer_and_p_work() {
 /// `trace:function/4` pattern install, and the `trace:process/4` flag set.
 ///
 /// The exact trace-message *sequence* delivered to a dedicated tracer is pinned
-/// against OTP 29.0.1 by `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` (a
+/// against OTP 29.0.5 by `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` (a
 /// self-contained `.beam` driving the same `erlang:trace_pattern/3` +
 /// `erlang:trace/3` surface); this probe proves the OTP `dbg.beam` front-end
 /// drives that surface end-to-end without error.

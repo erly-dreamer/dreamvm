@@ -43,7 +43,7 @@
 //! # Self-skip convention
 //!
 //! Returns green (with a printed reason) when [`ClusterLab::boot`] reports the
-//! mise OTP 29.0.1 install or the `dreamvm-cli` binary unavailable, or when
+//! mise OTP 29.0.5 install or the `dreamvm-cli` binary unavailable, or when
 //! neither daemon forms a cluster (a sandboxed-loopback box). A headless box
 //! without the toolchain must not fail the suite. A reachable-but-CRASHED daemon
 //! DOES fail.
@@ -215,7 +215,7 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
 /// `global_name_server`) under a per-round name. OTP `global` returns `no` when
 /// the same pid is registered under a second name while the first is still live
 /// (`global: <pid> registered under several names: [...]`) -- verified against
-/// OTP 29.0.1. So overlapping probes legitimately collide and most return `no`;
+/// OTP 29.0.5. So overlapping probes legitimately collide and most return `no`;
 /// that is OTP-faithful behaviour, not a DREAM defect. Asserting per-round
 /// convergence under concurrency would test the probe's shared-pid contention,
 /// not DREAM's churn survival. The count is reported for visibility only.
@@ -367,7 +367,7 @@ fn global_cluster_survives_concurrent_dist_churn() {
     // shared `global_name_server` pid under per-round names and -- when a probe
     // is severed mid-round before its `unregister_name` completes -- legitimately
     // leak a name onto that still-alive pid, after which OTP `global` returns
-    // `no` for any further name on the SAME pid (verified vs OTP 29.0.1). That
+    // `no` for any further name on the SAME pid (verified vs OTP 29.0.5). That
     // leak is the probe's, not DREAM's; a register-based health check would
     // falsely flag it. Ping + read-only RPC are immune to it.
     //

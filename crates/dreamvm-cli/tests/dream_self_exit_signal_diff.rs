@@ -1,5 +1,5 @@
 //! Differential sweep of `exit(self(), Reason)` self-exit semantics on DREAM
-//! vs the pinned OTP 29.0.1 + Elixir 1.20.2.
+//! vs the pinned OTP 29.0.5 + Elixir 1.20.2.
 //!
 //! OTP applies a self-targeted exit signal SYNCHRONOUSLY inside the `exit/2`
 //! BIF (`erl_proc_sig_send_exit` forces the process exiting for an `op == EXIT`

@@ -26,7 +26,7 @@
 //! | `atomics:compare_exchange/4`     | `atomics.erl` NIF                          | --                          |
 //! | `atomics:info/1`                 | `atomics.erl` NIF                          | --                          |
 //!
-//! OTP 29.0.1 probes used to pin expected values (run via `mise exec -- erl -noshell`):
+//! OTP 29.0.5 probes used to pin expected values (run via `mise exec -- erl -noshell`):
 //!
 //! ```text
 //! erts_internal:term_type(foo)        -> atom
@@ -114,7 +114,7 @@ fn ei_call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_
 
 /// Atom inputs -> `atom`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type(foo) -> atom`.
+/// OTP 29.0.5: `erts_internal:term_type(foo) -> atom`.
 #[test]
 fn term_type_atom_returns_atom() {
     let t = BifTable::new();
@@ -128,7 +128,7 @@ fn term_type_atom_returns_atom() {
 
 /// Small integer inputs -> `fixnum`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type(42) -> fixnum`.
+/// OTP 29.0.5: `erts_internal:term_type(42) -> fixnum`.
 #[test]
 fn term_type_integer_returns_fixnum() {
     let t = BifTable::new();
@@ -142,7 +142,7 @@ fn term_type_integer_returns_fixnum() {
 
 /// Float inputs -> `hfloat`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type(1.0) -> hfloat`.
+/// OTP 29.0.5: `erts_internal:term_type(1.0) -> hfloat`.
 #[test]
 fn term_type_float_returns_hfloat() {
     let t = BifTable::new();
@@ -156,7 +156,7 @@ fn term_type_float_returns_hfloat() {
 
 /// Nil `[]` -> `nil`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type([]) -> nil`.
+/// OTP 29.0.5: `erts_internal:term_type([]) -> nil`.
 #[test]
 fn term_type_nil_returns_nil() {
     let t = BifTable::new();
@@ -166,7 +166,7 @@ fn term_type_nil_returns_nil() {
 
 /// Non-empty list -> `list`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type([1,2]) -> list`.
+/// OTP 29.0.5: `erts_internal:term_type([1,2]) -> list`.
 #[test]
 fn term_type_list_returns_list() {
     let t = BifTable::new();
@@ -181,7 +181,7 @@ fn term_type_list_returns_list() {
 
 /// Tuple -> `tuple`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type({a,b}) -> tuple`.
+/// OTP 29.0.5: `erts_internal:term_type({a,b}) -> tuple`.
 #[test]
 fn term_type_tuple_returns_tuple() {
     let t = BifTable::new();
@@ -196,7 +196,7 @@ fn term_type_tuple_returns_tuple() {
 
 /// Small map (<=32 entries) -> `flatmap`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type(#{a=>1}) -> flatmap`.
+/// OTP 29.0.5: `erts_internal:term_type(#{a=>1}) -> flatmap`.
 #[test]
 fn term_type_small_map_returns_flatmap() {
     let t = BifTable::new();
@@ -211,7 +211,7 @@ fn term_type_small_map_returns_flatmap() {
 
 /// Large map (>32 entries) -> `hashmap`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type(large_map) -> hashmap`.
+/// OTP 29.0.5: `erts_internal:term_type(large_map) -> hashmap`.
 #[test]
 fn term_type_large_map_returns_hashmap() {
     let t = BifTable::new();
@@ -227,7 +227,7 @@ fn term_type_large_map_returns_hashmap() {
 
 /// Binary -> `sub_binary`.
 ///
-/// OTP 29.0.1: `erts_internal:term_type(<<"bin">>) -> sub_binary`.
+/// OTP 29.0.5: `erts_internal:term_type(<<"bin">>) -> sub_binary`.
 #[test]
 fn term_type_binary_returns_sub_binary() {
     let t = BifTable::new();
@@ -249,7 +249,7 @@ fn term_type_binary_returns_sub_binary() {
 
 /// Base-10 integer from binary.
 ///
-/// OTP 29.0.1: `erts_internal:binary_to_integer(<<"42">>, 10) -> 42`.
+/// OTP 29.0.5: `erts_internal:binary_to_integer(<<"42">>, 10) -> 42`.
 #[test]
 fn binary_to_integer_base10_otp_wrapper_shape() {
     let t = BifTable::new();
@@ -261,7 +261,7 @@ fn binary_to_integer_base10_otp_wrapper_shape() {
 
 /// Base-16 integer from binary.
 ///
-/// OTP 29.0.1: `erts_internal:binary_to_integer(<<"FF">>, 16) -> 255`.
+/// OTP 29.0.5: `erts_internal:binary_to_integer(<<"FF">>, 16) -> 255`.
 #[test]
 fn binary_to_integer_base16_otp_wrapper_shape() {
     let t = BifTable::new();
@@ -281,12 +281,12 @@ fn binary_to_integer_bad_binary_is_badarg() {
 // erts_internal:time_unit/0 and perf_counter_unit/0
 //
 // OTP source: time.c + erts_internal.erl NIF stubs.
-// OTP 29.0.1 probe: both return 1000000000 (nanoseconds Hz).
+// OTP 29.0.5 probe: both return 1000000000 (nanoseconds Hz).
 // ---------------------------------------------------------------------------
 
 /// `time_unit/0` returns the native clock Hz (1_000_000_000 nanoseconds).
 ///
-/// OTP 29.0.1: `erts_internal:time_unit() -> 1000000000`.
+/// OTP 29.0.5: `erts_internal:time_unit() -> 1000000000`.
 #[test]
 fn time_unit_returns_nanosecond_hz() {
     let t = BifTable::new();
@@ -300,7 +300,7 @@ fn time_unit_returns_nanosecond_hz() {
 
 /// `perf_counter_unit/0` returns the perf-counter Hz (same as time_unit on Linux).
 ///
-/// OTP 29.0.1: `erts_internal:perf_counter_unit() -> 1000000000`.
+/// OTP 29.0.5: `erts_internal:perf_counter_unit() -> 1000000000`.
 #[test]
 fn perf_counter_unit_returns_nanosecond_hz() {
     let t = BifTable::new();
@@ -317,12 +317,12 @@ fn perf_counter_unit_returns_nanosecond_hz() {
 //
 // OTP source: bif.c:4146 (erts_internal_term_to_string_2).
 // Return type: charlist (proper list of integer codepoints), NOT a binary.
-// OTP 29.0.1: erts_internal:term_to_string(hello) -> "hello"   (list, hd=104)
+// OTP 29.0.5: erts_internal:term_to_string(hello) -> "hello"   (list, hd=104)
 // ---------------------------------------------------------------------------
 
 /// `term_to_string/1` returns a charlist (list of codepoint integers).
 ///
-/// OTP 29.0.1: `erts_internal:term_to_string(hello)` returns `"hello"` as
+/// OTP 29.0.5: `erts_internal:term_to_string(hello)` returns `"hello"` as
 /// a charlist -- `is_list/1` is `true`, first element is `104` (`$h`).
 ///
 /// OTP C source: `bif.c:4146` `erts_internal_term_to_string_2` uses
@@ -352,7 +352,7 @@ fn term_to_string_1_returns_charlist() {
 
 /// `term_to_string/2` with integer limit truncates and returns a charlist.
 ///
-/// OTP 29.0.1: `erts_internal:term_to_string(hello, 10) -> "hello"` (fits limit).
+/// OTP 29.0.5: `erts_internal:term_to_string(hello, 10) -> "hello"` (fits limit).
 #[test]
 fn term_to_string_2_with_limit_returns_charlist() {
     let t = BifTable::new();
@@ -367,7 +367,7 @@ fn term_to_string_2_with_limit_returns_charlist() {
 
 /// `term_to_string/2` with `undefined` limit (no-limit form).
 ///
-/// OTP 29.0.1: `erts_internal:term_to_string(hello, undefined) -> "hello"`.
+/// OTP 29.0.5: `erts_internal:term_to_string(hello, undefined) -> "hello"`.
 #[test]
 fn term_to_string_2_undefined_limit() {
     let t = BifTable::new();
@@ -388,12 +388,12 @@ fn term_to_string_2_undefined_limit() {
 //
 // OTP source: bif.c::cmp_term_2.  Returns a negative integer, 0, or positive
 // integer (not necessarily -1/0/1 in all OTP versions, but DREAM returns exactly
-// those).  OTP 29.0.1 probes: cmp_term(1,2)=-1, cmp_term(2,1)=1, cmp_term(1,1)=0.
+// those).  OTP 29.0.5 probes: cmp_term(1,2)=-1, cmp_term(2,1)=1, cmp_term(1,1)=0.
 // ---------------------------------------------------------------------------
 
 /// `cmp_term(1, 2)` returns a negative integer.
 ///
-/// OTP 29.0.1: `erts_internal:cmp_term(1, 2) -> -1`.
+/// OTP 29.0.5: `erts_internal:cmp_term(1, 2) -> -1`.
 #[test]
 fn cmp_term_less_than() {
     let t = BifTable::new();
@@ -406,7 +406,7 @@ fn cmp_term_less_than() {
 
 /// `cmp_term(2, 1)` returns a positive integer.
 ///
-/// OTP 29.0.1: `erts_internal:cmp_term(2, 1) -> 1`.
+/// OTP 29.0.5: `erts_internal:cmp_term(2, 1) -> 1`.
 #[test]
 fn cmp_term_greater_than() {
     let t = BifTable::new();
@@ -419,7 +419,7 @@ fn cmp_term_greater_than() {
 
 /// `cmp_term(1, 1)` returns 0.
 ///
-/// OTP 29.0.1: `erts_internal:cmp_term(1, 1) -> 0`.
+/// OTP 29.0.5: `erts_internal:cmp_term(1, 1) -> 0`.
 #[test]
 fn cmp_term_equal() {
     let t = BifTable::new();
@@ -442,7 +442,7 @@ fn cmp_term_equal() {
 
 /// `get_creation/0` on a non-distributed DREAM node returns `undefined`.
 ///
-/// OTP 29.0.1: `erts_internal_get_creation_0` in `dist.c:5570` returns
+/// OTP 29.0.5: `erts_internal_get_creation_0` in `dist.c:5570` returns
 /// `am_undefined` when `erts_this_dist_entry->creation == 0` (non-distributed
 /// node).  DREAM matches this exactly.
 #[test]
@@ -467,12 +467,12 @@ fn get_creation_returns_integer_on_non_distributed_node() {
 // where EncodedOpts is an integer bitmask: bit 0 set = signed (OPT_SIGNED = 1 bsl 0).
 //
 // Return type: an opaque reference (NIF resource in OTP, Repr::Resource in DREAM).
-// OTP 29.0.1: is_reference(erts_internal:atomics_new(3, 1)) -> true
+// OTP 29.0.5: is_reference(erts_internal:atomics_new(3, 1)) -> true
 // ---------------------------------------------------------------------------
 
 /// `atomics_new(3, 1)` -- the exact call shape from `atomics.erl:new/2 [signed]`.
 ///
-/// OTP 29.0.1: returns a reference (NIF resource).
+/// OTP 29.0.5: returns a reference (NIF resource).
 /// DREAM returns a `Repr::Resource`.
 #[test]
 fn erts_internal_atomics_new_signed_opts_bitmask() {
@@ -517,12 +517,12 @@ fn erts_internal_atomics_new_unknown_opts_bit_is_badarg() {
 // DREAM registers atomics:new/2 natively (bypasses preloaded atomics.erl).
 // The Erlang wrapper accepts [{signed, Bool}] opts list; default is signed.
 //
-// OTP 29.0.1: is_reference(atomics:new(3, [{signed, true}])) -> true
+// OTP 29.0.5: is_reference(atomics:new(3, [{signed, true}])) -> true
 // ---------------------------------------------------------------------------
 
 /// `atomics:new/2` with `[{signed, true}]` (the OTP wrapper's default call shape).
 ///
-/// OTP 29.0.1: `atomics:new(3, [{signed,true}])` returns a reference.
+/// OTP 29.0.5: `atomics:new(3, [{signed,true}])` returns a reference.
 #[test]
 fn atomics_new_signed_opts_list() {
     let t = BifTable::new();
@@ -553,7 +553,7 @@ fn atomics_new_unsigned_opts_list() {
 // atomics:get/2, put/3, add/3, add_get/3, exchange/3, compare_exchange/4
 //
 // All NIF-implemented in atomics.erl.
-// OTP 29.0.1 probes (atomics:new(3,[{signed,true}]), put(1,42), add(1,10)):
+// OTP 29.0.5 probes (atomics:new(3,[{signed,true}]), put(1,42), add(1,10)):
 //   get(1) -> 52
 //   add_get(1, 5) -> 57
 //   compare_exchange(1, 57, 0) -> ok   (CAS success)
@@ -568,7 +568,7 @@ fn new_atomics_ref(t: &BifTable) -> Term {
 
 /// `atomics:get/2` after put returns the stored value.
 ///
-/// OTP 29.0.1: `atomics:get(Ref, 1) -> 0` (initial); after `put(1,42)` -> `42`.
+/// OTP 29.0.5: `atomics:get(Ref, 1) -> 0` (initial); after `put(1,42)` -> `42`.
 #[test]
 fn atomics_get_after_put_returns_stored_value() {
     let t = BifTable::new();
@@ -580,7 +580,7 @@ fn atomics_get_after_put_returns_stored_value() {
 
 /// `atomics:add/3` returns `ok` (not a value).
 ///
-/// OTP 29.0.1: `atomics:add(Ref, 1, 10) -> ok`.
+/// OTP 29.0.5: `atomics:add(Ref, 1, 10) -> ok`.
 #[test]
 fn atomics_add_returns_ok() {
     let t = BifTable::new();
@@ -591,7 +591,7 @@ fn atomics_add_returns_ok() {
 
 /// `atomics:add_get/3` returns the new value after adding.
 ///
-/// OTP 29.0.1: `put(1,42), add(1,10), add_get(1,5) -> 57`.
+/// OTP 29.0.5: `put(1,42), add(1,10), add_get(1,5) -> 57`.
 #[test]
 fn atomics_add_get_returns_new_value() {
     let t = BifTable::new();
@@ -608,7 +608,7 @@ fn atomics_add_get_returns_new_value() {
 
 /// `atomics:compare_exchange/4` returns `ok` on CAS success.
 ///
-/// OTP 29.0.1: `compare_exchange(Ref, 1, 52, 0) -> ok` when current is 52.
+/// OTP 29.0.5: `compare_exchange(Ref, 1, 52, 0) -> ok` when current is 52.
 #[test]
 fn atomics_compare_exchange_success_returns_ok() {
     let t = BifTable::new();
@@ -630,7 +630,7 @@ fn atomics_compare_exchange_success_returns_ok() {
 
 /// `atomics:compare_exchange/4` returns the actual value on CAS failure.
 ///
-/// OTP 29.0.1: `compare_exchange(Ref, 1, 52, 100) -> 0` when current is 0
+/// OTP 29.0.5: `compare_exchange(Ref, 1, 52, 100) -> 0` when current is 0
 /// (wrong expected -> returns actual).
 #[test]
 fn atomics_compare_exchange_failure_returns_actual_value() {
@@ -654,7 +654,7 @@ fn atomics_compare_exchange_failure_returns_actual_value() {
 // ---------------------------------------------------------------------------
 // atomics:info/1
 //
-// OTP 29.0.1: atomics:info(atomics:new(5,[{signed,true}]))
+// OTP 29.0.5: atomics:info(atomics:new(5,[{signed,true}]))
 //   -> #{max=>9223372036854775807, memory=>80, min=>-9223372036854775808, size=>5}
 //
 // NOTE: For unsigned mode, OTP returns max=>18446744073709551615 (2^64-1, bignum).
@@ -673,7 +673,7 @@ fn map_get_key<'a>(m: &'a Term, key: &str) -> Option<&'a Term> {
 
 /// `atomics:info/1` for a signed array returns the OTP-shaped map.
 ///
-/// OTP 29.0.1: `atomics:info(atomics:new(5,[{signed,true}]))`
+/// OTP 29.0.5: `atomics:info(atomics:new(5,[{signed,true}]))`
 /// -> `#{max=>9223372036854775807, memory=>80, min=>-9223372036854775808, size=>5}`.
 #[test]
 fn atomics_info_signed_returns_correct_map_shape() {

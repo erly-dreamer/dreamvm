@@ -41,7 +41,7 @@
 //! ## Differential oracle (ADR 0008)
 //!
 //! `sources/r4_make_oracle.escript` runs the IDENTICAL lifecycle on the pinned
-//! C BEAM (OTP 29.0.1) and captures the three RELEASES byte snapshots, committed
+//! C BEAM (OTP 29.0.5) and captures the three RELEASES byte snapshots, committed
 //! as `fixtures/r4/RELEASES.{set_unpacked,make_permanent,fallback}`. This probe
 //! asserts DREAM's written bytes equal each oracle snapshot byte-for-byte. A
 //! raw-byte match (not a term-level fallback) IS achievable here precisely
@@ -234,7 +234,7 @@ fn assert_bytes_match(step: &str, dream: &[u8], oracle: &[u8]) {
     panic!(
         "R4 byte-differential FAILED at the `{step}` transition: DREAM's \
          release_handler:do_write_release/3 output differs from C BEAM's \
-         (OTP 29.0.1).\n\
+         (OTP 29.0.5).\n\
          This is a DREAM io_lib `~tp` formatting divergence -- the writer is \
          OTP's own code on both sides.\n\
          --- DREAM ({} bytes) ---\n{}\n\

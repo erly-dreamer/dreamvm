@@ -1,6 +1,6 @@
 //! Differential oracle for `dreamvm-bif-crypto` symmetric ciphers.
 //!
-//! Every known-answer vector here was captured from OTP 29.0.1 (the
+//! Every known-answer vector here was captured from OTP 29.0.5 (the
 //! `mise.toml`-pinned reference) via `escript` calling `crypto:*`, with
 //! binaries hex-encoded through `binary:encode_hex/1`. Crypto must be
 //! byte-exact: a single wrong ciphertext, tag, or MAC byte is a silent
@@ -91,7 +91,7 @@ const IV16: &[u8] = b"abcdef0123456789";
 const PT32: &[u8] = b"0123456789abcdef0123456789abcdef"; // block-aligned
 
 // ---------------------------------------------------------------------------
-// crypto_one_time/5 -- block + stream ciphers, KAT vs OTP 29.0.1
+// crypto_one_time/5 -- block + stream ciphers, KAT vs OTP 29.0.5
 // ---------------------------------------------------------------------------
 
 /// `(cipher_atom, key, iv, expected_ciphertext_hex)` captured from OTP.
@@ -162,7 +162,7 @@ fn crypto_one_time_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&ct)),
             expected,
-            "crypto_one_time({cipher}) ciphertext must match OTP 29.0.1"
+            "crypto_one_time({cipher}) ciphertext must match OTP 29.0.5"
         );
 
         // Decrypt must round-trip back to the plaintext.
@@ -195,7 +195,7 @@ fn crypto_one_time_matches_otp() {
 // des_ede3_cbc -- 3-key Triple DES, the cipher beam_lib uses to encrypt and
 // decrypt debug_info (`crypto:crypto_one_time(des_ede3_cbc, Key, IVec, Bin, _)`,
 // lib/stdlib/src/beam_lib.erl:1412 + compile.erl's encrypt path). 24-byte key,
-// 8-byte IV, 8-byte block. KAT captured from OTP 29.0.1 via escript.
+// 8-byte IV, 8-byte block. KAT captured from OTP 29.0.5 via escript.
 // ---------------------------------------------------------------------------
 
 const DES3_KEY: &[u8] = &[
@@ -207,7 +207,7 @@ const DES3_IV: &[u8] = &[0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef];
 #[test]
 fn des_ede3_cbc_matches_otp() {
     let table = BifTable::new();
-    // (plaintext, expected_ciphertext_hex) captured from OTP 29.0.1.
+    // (plaintext, expected_ciphertext_hex) captured from OTP 29.0.5.
     let vectors: &[(&[u8], &str)] = &[
         (b"ABCDEFGH01234567", "a5f872e615b629958172fe33122468b9"),
         (b"12345678", "0ef4c6ee956e0863"),
@@ -228,7 +228,7 @@ fn des_ede3_cbc_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&ct)),
             *expected,
-            "des_ede3_cbc ciphertext must match OTP 29.0.1"
+            "des_ede3_cbc ciphertext must match OTP 29.0.5"
         );
 
         // Decrypt must round-trip.
@@ -397,12 +397,12 @@ fn crypto_one_time_aead_matches_otp() {
         assert_eq!(
             hex(&term_bytes(&parts[0])),
             expected_ct,
-            "aead({cipher}) ciphertext must match OTP 29.0.1"
+            "aead({cipher}) ciphertext must match OTP 29.0.5"
         );
         assert_eq!(
             hex(&term_bytes(&parts[1])),
             expected_tag,
-            "aead({cipher}) tag must match OTP 29.0.1"
+            "aead({cipher}) tag must match OTP 29.0.5"
         );
 
         // Decrypt: arity-7 with the tag binary must round-trip.
@@ -427,7 +427,7 @@ fn crypto_one_time_aead_matches_otp() {
         );
 
         // Bad tag returns the atom `error` as a *value*, not an exception.
-        // OTP 29.0.1 contract: `DecryptResult :: OutPlainText | error`
+        // OTP 29.0.5 contract: `DecryptResult :: OutPlainText | error`
         // (crypto.erl:1817). Verified live: a corrupted tag yields `error`.
         let mut bad_tag = from_hex(expected_tag);
         bad_tag[0] ^= 0xff;
@@ -518,7 +518,7 @@ fn cbc_non_block_aligned_input_returns_block_aligned_prefix() {
     // 15 bytes is not a multiple of the 16-byte AES block. OTP runs OpenSSL EVP
     // with padding disabled, so a sub-block input returns the block-aligned
     // prefix -- here `<<>>` (zero whole blocks) -- NOT `badarg`. Probed live
-    // against OTP 29.0.1. See tests/aes_unaligned_oracle.rs for the full sweep.
+    // against OTP 29.0.5. See tests/aes_unaligned_oracle.rs for the full sweep.
     let ct = call(
         &table,
         "crypto_one_time",

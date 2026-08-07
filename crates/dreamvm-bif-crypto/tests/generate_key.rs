@@ -354,7 +354,7 @@ fn generate_key_rsa_2048_round_trip() {
         "RSA OAEP (SHA-1 default) round-trip must recover the plaintext"
     );
 
-    // OAEP with a non-default digest: OTP 29.0.1 accepts any built digest for
+    // OAEP with a non-default digest: OTP 29.0.5 accepts any built digest for
     // rsa_oaep_md (probed live -- sha/sha224/sha256/sha384/sha512 all round-trip).
     // The full cross-VM KAT for the digest sweep lives in tests/oaep_padding.rs;
     // here we assert the self round-trip succeeds (was previously a wrong
@@ -462,7 +462,7 @@ fn generate_key_rsa_2048_round_trip() {
 }
 
 /// Pin the Erlang wrapper clause and OpenSSL 3 NIF validation order observed
-/// on the mise-pinned OTP 29.0.1:
+/// on the mise-pinned OTP 29.0.5:
 ///
 /// - a non-`{Bits, Exponent}` RSA parameter is `function_clause`;
 /// - `Bits` must fit an unsigned C integer and be at least 256, and that error
@@ -572,7 +572,7 @@ fn generate_key_dh_small_prime_verify_pub() {
 /// NOTE -- documented divergence from OTP 29: OTP links OpenSSL 3.0, whose
 /// `EVP_PKEY_keygen` ignores a caller-supplied DH private key and randomises,
 /// so OTP's `generate_key(dh, [P,G], PrivKey)` is non-deterministic and does
-/// not honour `PrivKey` (verified live against OTP 29.0.1). DREAM keeps the more
+/// not honour `PrivKey` (verified live against OTP 29.0.5). DREAM keeps the more
 /// useful deterministic re-derive (`Pub = G^PrivKey mod P`); the divergence is
 /// confined to this explicit-private-key path and never reaches the wire. See
 /// the `generate_key.rs` module-level "DH" doc. The byte-faithful, deterministic
@@ -806,7 +806,7 @@ fn generate_key_x448_uses_safe_rust_backend() {
 
 // ---------------------------------------------------------------------------
 // ECDH X25519 (RFC 7748 known-answer vectors, cross-checked live against
-// OTP 29.0.1: byte order matches OTP's raw 32-byte little-endian encoding).
+// OTP 29.0.5: byte order matches OTP's raw 32-byte little-endian encoding).
 // ---------------------------------------------------------------------------
 
 /// Decode a lowercase-hex string into bytes (test-local; the crate proper does
@@ -824,7 +824,7 @@ fn unhex(s: &str) -> Vec<u8> {
 
 #[test]
 fn generate_key_x25519_derives_rfc7748_public_key() {
-    // RFC 7748 6.1: Alice's private scalar -> her public key. OTP 29.0.1 returns
+    // RFC 7748 6.1: Alice's private scalar -> her public key. OTP 29.0.5 returns
     // exactly this public key for generate_key(ecdh, x25519, AlicePriv).
     let alice_priv = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
     let alice_pub_expected =
@@ -979,7 +979,7 @@ fn compute_key_x25519_round_trip_random() {
 fn compute_key_ecdh_secp256r1_round_trip() {
     // P-256 ECDH: generate two keypairs, both sides derive the same 32-byte
     // X-coordinate shared secret. (OTP compute_key(ecdh, Pub, Priv, secp256r1)
-    // returns the 32-byte X-coordinate, verified live against OTP 29.0.1.)
+    // returns the 32-byte X-coordinate, verified live against OTP 29.0.5.)
     let tbl = BifTable::new();
     let gen2 = tbl.lookup("crypto", "generate_key", 2).unwrap();
     let compute = tbl.lookup("crypto", "compute_key", 4).unwrap();
@@ -1082,7 +1082,7 @@ fn generate_key_ecdh_brainpool_without_openssl_returns_notsup() {
 /// raises `function_clause`. DREAM must not silently ignore the argument and
 /// generate a fresh key.
 ///
-/// Verified against OTP 29.0.1:
+/// Verified against OTP 29.0.5:
 ///   catch crypto:generate_key(rsa, {256, 65537}, 7)
 ///     -> {'EXIT', {function_clause, ...}}
 ///

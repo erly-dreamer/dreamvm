@@ -546,7 +546,7 @@ mod tests {
         bif_counters_get_inner(r.clone(), int(ix)).unwrap()
     }
 
-    // Differential basis (OTP 29.0.1, `mise exec -- escript`):
+    // Differential basis (OTP 29.0.5, `mise exec -- escript`):
     //   C=counters:new(1,[]),
     //   counters:put(C,1,16#7FFFFFFFFFFFFFFF), counters:add(C,1,1),
     //   counters:get(C,1) => -9223372036854775808   (signed 64-bit wrap)

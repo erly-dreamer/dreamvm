@@ -14,7 +14,7 @@
 //! Plus spot-checks that COMMON patterns still match through the feature build
 //! (they route to the unchanged fancy path, so this guards the routing).
 //!
-//! Provenance: expected values probed directly against OTP 29.0.1. Regenerate by
+//! Provenance: expected values probed directly against OTP 29.0.5. Regenerate by
 //! re-running the equivalent `re:run/replace/split` calls under `mise exec -- erl`
 //! and transcribing the `~w` output. Do not hand-edit to make DREAM pass -- fix
 //! DREAM (ADR 0008).
@@ -126,7 +126,7 @@ fn check(t: &BifTable, label: &str, got: Term, expected_otp: &str) {
     let rendered = render(&got);
     assert_eq!(
         rendered, expected_otp,
-        "{label}: DREAM c-pcre2 diverged from OTP 29.0.1"
+        "{label}: DREAM c-pcre2 diverged from OTP 29.0.5"
     );
     let _ = t;
 }

@@ -1074,7 +1074,7 @@ impl ExitStatusReason {
 /// so it could not tell `#{connection_id => true}` + `#{node_type => all}` apart
 /// from one subscription carrying both keys).
 ///
-/// Empirically pinned against OTP 29.0.1:
+/// Empirically pinned against OTP 29.0.5:
 ///   * two subscriptions with the *same* opts -> two messages (one per call);
 ///   * `monitor_nodes(false, Opts)` removes exactly one matching subscription;
 ///   * delivery order follows subscription order within a process.
@@ -1088,7 +1088,7 @@ impl ExitStatusReason {
 /// map) while an EMPTY list subscription (`monitor_nodes(true, [])`, which
 /// net_kernel normalises to `#{list => true}`, a marker that only clears
 /// `INFO_MAP` and sets no opts bit) collapses to opts=0 and yields the bare
-/// 2-tuple. This is verified differentially against OTP 29.0.1.
+/// 2-tuple. This is verified differentially against OTP 29.0.5.
 ///
 /// `info_map` is the `INFO_MAP` bit (flat-map Info vs legacy proplist Info).
 /// When `info_map` is clear and any other key is set, Info is a proplist.
@@ -1311,7 +1311,7 @@ pub struct ProcessFlags {
     /// nodes-monitor and emits ONE message per live subscription on each
     /// nodeup/nodedown (`send_nodes_mon_msgs`). OTP delivers two distinct Info
     /// shapes when a process holds two subscriptions with *different* option
-    /// maps (verified differentially against OTP 29.0.1); an aggregate counter
+    /// maps (verified differentially against OTP 29.0.5); an aggregate counter
     /// cannot distinguish one subscription wanting both keys from two
     /// subscriptions wanting one key each.
     ///
@@ -2523,7 +2523,7 @@ pub fn set_trace_control_word(value: u32) -> u32 {
 // DREAM is single-scheduler with no OS-affinity binding, so the bind order is a
 // stored configuration value with no observable CPU-placement effect at N=1:
 // OTP's own `system_info(scheduler_bindings)` reads `{unbound}` at N=1
-// regardless of the bind type (verified live vs the mise-pinned OTP 29.0.1).
+// regardless of the bind type (verified live vs the mise-pinned OTP 29.0.5).
 // What IS observable -- and what this cell reproduces exactly -- is the
 // store / return-prior / read-back of the bind-type atom.
 //
@@ -2702,7 +2702,7 @@ pub fn clear_scheduler_bindings() {
 // `erl_init.c::set_default_time_adj` sets
 // `*time_warp_mode_p = ERTS_MULTI_TIME_WARP_MODE` on every platform where
 // `erts_check_time_adj_support` passes (Linux/macOS do). Verified live vs the
-// mise-pinned OTP 29.0.1: `erl` with no `+C` reports `multi_time_warp`. The
+// mise-pinned OTP 29.0.5: `erl` with no `+C` reports `multi_time_warp`. The
 // cell defaults to `multi_time_warp` to match a stock node.
 //
 // DREAM's actual time substrate is a stable-offset node (monotonic via
@@ -2803,7 +2803,7 @@ pub enum SpawnIntent {
     /// raises `error:{badfun, {M,F}}`. The scheduler dispatches the child
     /// to exit with `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` on its
     /// first slot (the OTP-exact reason + stacktrace, verified live against
-    /// OTP 29.0.1); the parent has already observed a real pid synchronously.
+    /// OTP 29.0.5); the parent has already observed a real pid synchronously.
     ///
     /// Recording the intent here -- rather than dispatching `{M, F}` as a
     /// direct `M:F/0` call -- is what keeps a malformed legacy-spawn from

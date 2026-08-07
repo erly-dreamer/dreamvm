@@ -1,5 +1,5 @@
 //! Deep differential battery: every `eldap` write op, filter, search option,
-//! and control BER-encodes byte-identically on DREAM vs C BEAM (OTP 29.0.1)
+//! and control BER-encodes byte-identically on DREAM vs C BEAM (OTP 29.0.5)
 //! through the real `ELDAPv3` codec `.beam`.
 //!
 //! ## Relationship to `eldap_ber_encode_probe.rs`
@@ -32,7 +32,7 @@
 //! public constructors produce (`eldap:mod_*`, `eldap:present`,
 //! `eldap:equalityMatch`, `eldap:substrings`, `eldap:extensibleMatch`,
 //! `eldap:'and'`/`'or'`/`'not'`). It runs the encode *on DREAM* through the real
-//! codec `.beam` and asserts the bytes are byte-for-byte equal to OTP 29.0.1's.
+//! codec `.beam` and asserts the bytes are byte-for-byte equal to OTP 29.0.5's.
 //!
 //! The likeliest real divergences this battery would surface are the
 //! ModifyRequest modification-list encoding (nested SET OF + the enumerated
@@ -40,7 +40,7 @@
 //! context-tagged optional fields ([1] matchingRule, [2] type, [3] matchValue,
 //! [4] dnAttributes).
 //!
-//! ## OTP source (pinned 29.0.1)
+//! ## OTP source (pinned 29.0.5)
 //!
 //! - `eldap.erl:1501-1518` -- `send_request/4` assembles the `LDAPMessage`
 //!   (protocolOp tuple + the `#'Control'{}` list) and encodes it.
@@ -234,7 +234,7 @@ msg_for(search_ctrl_noncrit)   -> search(49, eldap:present("objectClass"),
                                                     asn1_NOVALUE}]}]).
 "#;
 
-// OTP 29.0.1 reference bytes (lowercase hex), captured by driving the identical
+// OTP 29.0.5 reference bytes (lowercase hex), captured by driving the identical
 // `msg/2` + case bodies on the pinned OTP. Keyed by the `run/1` selector atom.
 const REFERENCE: &[(&str, &str)] = &[
     (
@@ -545,7 +545,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Every probed eldap write op / filter / search option / control BER-encodes
-/// byte-identically to OTP 29.0.1 through the real `ELDAPv3` codec on DREAM.
+/// byte-identically to OTP 29.0.5 through the real `ELDAPv3` codec on DREAM.
 #[test]
 fn eldap_write_ops_and_filters_ber_encode_byte_identical_to_otp() {
     let Some(otp_root) = otp_root() else {
@@ -613,7 +613,7 @@ fn eldap_write_ops_and_filters_ber_encode_byte_identical_to_otp() {
 
     assert!(
         failures.is_empty(),
-        "eldap write-op / filter / control BER encode diverged from OTP 29.0.1:\n{}",
+        "eldap write-op / filter / control BER encode diverged from OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }

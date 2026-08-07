@@ -11,7 +11,7 @@
 //! ## Why this shape (vs vendoring the full ranch lib)
 //!
 //! The real ranch 2.2.0 library (compiled from the pinned hex tarball against
-//! mise OTP 29.0.1) runs green end-to-end on DREAM: `ranch_app:start/2`
+//! mise OTP 29.0.5) runs green end-to-end on DREAM: `ranch_app:start/2`
 //! (ranch_server ETS + ranch_sup) -> `ranch:start_listener/5` (ranch_listener_sup
 //! -> ranch_acceptors_sup -> ranch_acceptor loop -> ranch_conns_sup) -> the
 //! `ranch_echo_protocol` handshake + recv/send echo -> a client gen_tcp
@@ -27,7 +27,7 @@
 //! BEAM-compat (ADR 0008): the `gen_tcp:listen/accept/recv/send/close`,
 //! `gen_tcp:controlling_process/2`, `gen_tcp:connect/4`, and `inet:port/1` /
 //! `inet:setopts/2` semantics here match C BEAM. The fixture was verified PASS
-//! under OTP 29.0.1 before committing.
+//! under OTP 29.0.5 before committing.
 
 use std::sync::Arc;
 

@@ -36,7 +36,7 @@ use std::process::Command;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -155,7 +155,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_sasl_reports_route_through_supervised_logger_like_otp requires \
-             mise-pinned OTP 29.0.1 (run `mise install`)"
+             mise-pinned OTP 29.0.5 (run `mise install`)"
         );
         return;
     };
@@ -269,7 +269,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp \
-             requires mise-pinned OTP 29.0.1 (run `mise install`)"
+             requires mise-pinned OTP 29.0.5 (run `mise install`)"
         );
         return;
     };
@@ -492,7 +492,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skip: dream_supervisor_progress_report_field_set_matches_otp requires \
-             mise-pinned OTP 29.0.1 (run `mise install`)"
+             mise-pinned OTP 29.0.5 (run `mise install`)"
         );
         return;
     };

@@ -27,7 +27,7 @@
 //! back to HTTP/1.1 (or fail the connection). Getting a real HTTP/2 200 here
 //! means the whole chain works the same as C BEAM.
 //!
-//! On C BEAM (OTP 29.0.1) the identical app produces an HTTP/2 200 for the
+//! On C BEAM (OTP 29.0.5) the identical app produces an HTTP/2 200 for the
 //! same request; this test asserts DREAM matches.
 //!
 //! ## Gating

@@ -143,7 +143,7 @@ impl CbcState {
         // Whole blocks only; a trailing partial block is dropped (OTP's
         // no-padding EVP semantics: `crypto_one_time(aes_128_cbc, K, IV, D, _)`
         // returns the block-aligned prefix -- `<<>>` for a sub-block input --
-        // never `badarg`). Probed live against OTP 29.0.1.
+        // never `badarg`). Probed live against OTP 29.0.5.
         if self.encrypt {
             cbc_encrypt(&self.key, &mut self.iv, data)
         } else {
@@ -195,7 +195,7 @@ impl Des3CbcState {
         use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
         // Whole blocks only; a trailing partial block is dropped (OTP no-padding
         // EVP: a sub-block input yields the block-aligned prefix, `<<>>` when
-        // shorter than a block). Probed live against OTP 29.0.1.
+        // shorter than a block). Probed live against OTP 29.0.5.
         let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
         let cipher = des::TdesEde3::new_from_slice(&self.key).map_err(|_| badarg())?;
         let mut out = vec![0u8; data.len() / 8 * 8];
@@ -236,7 +236,7 @@ struct EcbState {
 impl EcbState {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
         // Whole blocks only; a trailing partial block is dropped (OTP no-padding
-        // EVP prefix, `<<>>` for a sub-block input). Probed live vs OTP 29.0.1.
+        // EVP prefix, `<<>>` for a sub-block input). Probed live vs OTP 29.0.5.
         if self.encrypt {
             ecb_encrypt(&self.key, data)
         } else {
@@ -347,7 +347,7 @@ impl Cfb8State {
 /// is the feedback register (init = IV), `ks` the enciphered keystream block,
 /// and `num` the offset consumed within it -- a fresh block is enciphered every
 /// 16 bytes. For a block-aligned input this coincides with full-block CFB.
-/// Probed live vs OTP 29.0.1 (`crypto_one_time(aes_128_cfb128, K, IV, <<"abc">>,
+/// Probed live vs OTP 29.0.5 (`crypto_one_time(aes_128_cfb128, K, IV, <<"abc">>,
 /// true)` returns 3 bytes, not `badarg`).
 #[derive(Clone)]
 struct Cfb128State {
@@ -385,7 +385,7 @@ impl Cfb128State {
 /// keystream. OTP's EVP_aes_*_ofb is a **byte-stream** (any length, offset
 /// carried across calls), so `reg` doubles as feedback and keystream --
 /// re-enciphered in place every 16 bytes -- and `num` is the offset within it.
-/// Probed live vs OTP 29.0.1 (sub-block input returns that many bytes).
+/// Probed live vs OTP 29.0.5 (sub-block input returns that many bytes).
 #[derive(Clone)]
 struct OfbState {
     key: Vec<u8>,
@@ -470,7 +470,7 @@ impl Rc4State {
 // The CBC/ECB block loops process only whole blocks and drop a trailing partial
 // block -- this matches OTP's `crypto_one_time`, which runs OpenSSL EVP with
 // padding disabled: a sub-block tail yields the block-aligned prefix (`<<>>` for
-// a partial-only input), never an error. Probed live against OTP 29.0.1
+// a partial-only input), never an error. Probed live against OTP 29.0.5
 // (`crypto:crypto_one_time(des_cbc, K8, IV8, <<"abc">>, true) =:= <<>>`).
 //
 // CFB is OpenSSL's cfb64 (8-byte block) / cfb128 (SM4, 16-byte block) segment,
@@ -478,7 +478,7 @@ impl Rc4State {
 // accepted, the feedback register fills byte-by-byte, and a fresh keystream
 // block is enciphered every `bs` bytes (`num` tracks the offset). For a
 // block-aligned input this coincides with full-block CFB. OFB and CTR are the
-// analogous byte-streams. Verified against OTP 29.0.1 for sub-block, block, and
+// analogous byte-streams. Verified against OTP 29.0.5 for sub-block, block, and
 // multi-block inputs.
 
 #[derive(Clone, Copy)]
@@ -1397,7 +1397,7 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
         "aes_192_ofb" => Ok(CipherKind::Aes192Ofb),
         "aes_256_ofb" => Ok(CipherKind::Aes256Ofb),
         // Generic `aes_ofb` length-alias: a DREAM extension (ADR 0037). OTP
-        // 29.0.1 has no such provider, so a default VM rejects it exactly as OTP
+        // 29.0.5 has no such provider, so a default VM rejects it exactly as OTP
         // does -- `{badarg,{"api_ng.c",244},"Unknown cipher"}` (the
         // `one_time_impl` path propagates this directly; the `crypto_init` path
         // remaps any resolve error to the same tuple). Enabled -> resolve by key
@@ -1492,7 +1492,7 @@ fn cipher_key_len_is_valid(name: &str, key_len: usize) -> Option<bool> {
         "aes_cbc" | "aes_ctr" | "aes_ecb" | "aes_cfb8" | "aes_cfb128" | "aes_gcm" | "aes_ccm" => {
             matches!(key_len, 16 | 24 | 32)
         }
-        // `aes_ofb` is the one generic AES length-alias OTP 29.0.1 does NOT
+        // `aes_ofb` is the one generic AES length-alias OTP 29.0.5 does NOT
         // provide (it exposes only keyed `aes_{128,192,256}_ofb`). It is a DREAM
         // extension (ADR 0037): off by default, so the provider lookup returns
         // `None` and the caller raises `{badarg,{"api_ng.c",244},"Unknown
@@ -2495,10 +2495,10 @@ fn aead_impl(
 /// The atom `error`, returned (as a *value*, not an exception) when an AEAD
 /// decrypt fails its authentication-tag check.
 ///
-/// OTP 29.0.1 contract (`lib/crypto/src/crypto.erl:1817`): the spec for
+/// OTP 29.0.5 contract (`lib/crypto/src/crypto.erl:1817`): the spec for
 /// `crypto_one_time_aead/7` is `DecryptResult :: OutPlainText | error`. A tag
 /// mismatch returns the bare atom `error` -- it does NOT raise. Verified live
-/// against OTP 29.0.1: `crypto_one_time_aead(aes_128_gcm, ..., BadTag, false)`
+/// against OTP 29.0.5: `crypto_one_time_aead(aes_128_gcm, ..., BadTag, false)`
 /// evaluates to `error` for GCM and ChaCha20-Poly1305 alike, for both a
 /// right-length-but-wrong tag and a short tag. Pure-BEAM code matches on this
 /// value (`case crypto_one_time_aead(...) of error -> ...`), so raising an

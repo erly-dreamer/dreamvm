@@ -30,7 +30,7 @@
 //! them and even a hypothetical re-stamped creation could not break the match
 //! here. This test is the executable proof of that end to end.
 //!
-//! # OTP 29.0.1 oracle (verified live, `erlc` + `mise exec -- erl`)
+//! # OTP 29.0.5 oracle (verified live, `erlc` + `mise exec -- erl`)
 //!
 //!   ref_reply_match:probe_plain/0     -> ok
 //!   ref_reply_match:probe_alias_tag/0 -> done

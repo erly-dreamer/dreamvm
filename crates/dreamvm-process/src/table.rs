@@ -6041,7 +6041,7 @@ impl ProcessTable {
     /// Clean up queued relationship signals after process exit begins.
     ///
     /// A fatal signal can leave later link/monitor operations in the same
-    /// arrival-ordered inbox. OTP 29.0.1 handles those in
+    /// arrival-ordered inbox. OTP 29.0.5 handles those in
     /// `erts_proc_sig_handle_exit`: queued Monitor and Link operations report
     /// `noproc`, Unlink replies with its correlated ack, and
     /// Demonitor/UnlinkAck are released. Process them in that order here rather

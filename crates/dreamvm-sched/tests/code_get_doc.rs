@@ -18,7 +18,7 @@
 //!   * module WITHOUT a Docs chunk -> `{error, missing}`
 //!   * non-existent module         -> `{error, non_existing}`
 //!
-//! Skips when the `mise`-pinned OTP 29.0.1 `erlc` is absent.
+//! Skips when the `mise`-pinned OTP 29.0.5 `erlc` is absent.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -107,7 +107,7 @@ fn drive_caller(dir: &Path, caller: &str) -> (Scheduler, Term) {
 #[test]
 fn code_get_doc_matches_otp_three_cases() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
     let dir = unique_tmpdir("cases");

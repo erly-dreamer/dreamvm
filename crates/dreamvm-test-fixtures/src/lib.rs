@@ -68,7 +68,7 @@ static FPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/fprof_driver.beam"
 static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam");
 // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
-// and round-trip identity against OTP 29.0.1.
+// and round-trip identity against OTP 29.0.5.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
 // Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
 static BOUNDED_IO_PARITY_BEAM: &[u8] = include_bytes!("../fixtures/bounded_io_parity.beam");
@@ -112,7 +112,7 @@ static PASSWORD_BCRYPT_STUB_BEAM: &[u8] = include_bytes!("../fixtures/password_b
 static PASSWORD_ARGON2_STUB_BEAM: &[u8] = include_bytes!("../fixtures/password_argon2_stub.beam");
 // Exception-surface differential sweep: every auto-generated exception class
 // caught with C:R:Stk, returning {Class, Reason, {M, F, ArgsOrArity}} so the
-// reason term and top stacktrace frame can be diffed against OTP 29.0.1.
+// reason term and top stacktrace frame can be diffed against OTP 29.0.5.
 // Source: sources/exc_sweep.erl.
 static EXC_SWEEP_BEAM: &[u8] = include_bytes!("../fixtures/exc_sweep.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
@@ -127,7 +127,7 @@ static EXPORT_TABLE_GATE_BEAM: &[u8] = include_bytes!("../fixtures/export_table_
 // default) so the Line chunk threads through to the frame locations.
 static STACKTRACE_FIDELITY_BEAM: &[u8] = include_bytes!("../fixtures/stacktrace_fidelity.beam");
 // SSH KEXINIT decode regression: replays OTP's `ssh_message:decode/1`
-// (`decode_kex_init/3`) on an OTP 29.0.1 `ssh:daemon` payload captured from the
+// (`decode_kex_init/3`) on an OTP 29.0.5 `ssh:daemon` payload captured from the
 // wire. It covers the post-quantum and strict-kex name lists, the 128-bit
 // cookie, and the empty trailing language lists.
 static SSH_KEXINIT_DECODE_BEAM: &[u8] = include_bytes!("../fixtures/ssh_kexinit_decode.beam");
@@ -355,7 +355,7 @@ static FAIRNESS_SPAWN_BURST_BEAM: &[u8] = include_bytes!("../fixtures/fairness_s
 
 // ---------------------------------------------------------------------------
 // User-written OTP callback modules (compiled from sources/g1_*.erl).
-// OTP 29.0.1, stdlib-8.0.
+// OTP 29.0.5, stdlib-8.0.
 // ---------------------------------------------------------------------------
 
 static G1_COUNTER_BEAM: &[u8] = include_bytes!("../fixtures/g1_counter.beam");
@@ -613,7 +613,7 @@ static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.b
 // fail label, then bs_get_tail rebinds the original binary. This behavior is
 // required by failable sub-byte clauses such as hpax/HPACK HTTP/2 header
 // decoding. Oracle values are
-// pinned against OTP 29.0.1 in interp_oracle.toml.
+// pinned against OTP 29.0.5 in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Bit-syntax float matching and non-finite-value rejection.
@@ -621,7 +621,7 @@ static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.b
 // clause (OTP's erts_bs_get_float_2 ERTS_FP_ERROR_THOROUGH -> THE_NON_VALUE,
 // erl_bits.c:574-592), not bind the non-finite float. Construction of a
 // non-finite float is allowed; only the match side rejects it. Pinned against
-// OTP 29.0.1 in interp_oracle.toml.
+// OTP 29.0.5 in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 static BS_FLOAT_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bs_float_match.beam");
 
@@ -636,7 +636,7 @@ static BS_U64_FASTPATH_BEAM: &[u8] = include_bytes!("../fixtures/bs_u64_fastpath
 // Sub-byte tails are extracted via bs_match / bs_get_tail from byte-aligned
 // binary inputs; the tail crosses a function boundary to prevent compile-time
 // constant folding. The BIF behavior is verified
-// against the expected OTP 29.0.1 values in interp_oracle.toml.
+// against the expected OTP 29.0.5 values in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 static BITSTRING_PREDICATES_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_predicates.beam");
 
@@ -647,7 +647,7 @@ static BITSTRING_PREDICATES_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_
 // split_binary/2 path that ACCEPTS a sub-byte bitstring (second half may be
 // sub-byte), and the binary:decode_hex CONSTRUCT mechanism end-to-end
 // (`<<Acc/binary-unit:4, N:4>>` builds an intermediate sub-byte bitstring and
-// lands a byte-aligned result). Oracle values pinned against OTP 29.0.1 in
+// lands a byte-aligned result). Oracle values pinned against OTP 29.0.5 in
 // interp_oracle.toml.
 // ---------------------------------------------------------------------------
 static BITSTRING_BADARG_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_badarg.beam");
@@ -660,7 +660,7 @@ static BITSTRING_BADARG_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_bada
 // pair decoding (U+1F600 via D83D/DE00), array of unicode strings, map decode
 // with unicode key (extracted by known key bytes), and encode/decode round-trips
 // for 2-, 3-, and 4-byte UTF-8 binaries. Expected values are pinned against
-// OTP 29.0.1 in interp_oracle.toml.
+// OTP 29.0.5 in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 static JSON_DECODE_UNICODE_BEAM: &[u8] = include_bytes!("../fixtures/json_decode_unicode.beam");
 
@@ -671,7 +671,7 @@ static JSON_DECODE_UNICODE_BEAM: &[u8] = include_bytes!("../fixtures/json_decode
 // escaping (quote/backslash/control/raw-unicode), decode int-vs-float, surrogate
 // pairs, whitespace tolerance, duplicate keys, and the decode error reason
 // shapes (error:unexpected_end / error:{invalid_byte, B}). All values pinned
-// against OTP 29.0.1 in interp_oracle.toml. Requires otp/json on the path.
+// against OTP 29.0.5 in interp_oracle.toml. Requires otp/json on the path.
 // ---------------------------------------------------------------------------
 static JSON_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/json_differential.beam");
 // ---------------------------------------------------------------------------
@@ -680,7 +680,7 @@ static JSON_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/json_differen
 // custom atom / null encoding via encode/2, encode_key_value_list/2, and the
 // decode/3 decoder-map callbacks (object_push/3, object_finish/2,
 // array_push/2, array_finish/2, custom null/float/string). All values pinned
-// against OTP 29.0.1 in interp_oracle.toml. Requires otp/json on the path.
+// against OTP 29.0.5 in interp_oracle.toml. Requires otp/json on the path.
 // ---------------------------------------------------------------------------
 static JSON_ENCODE2_DECODE3_BEAM: &[u8] = include_bytes!("../fixtures/json_encode2_decode3.beam");
 // ---------------------------------------------------------------------------
@@ -688,7 +688,7 @@ static JSON_ENCODE2_DECODE3_BEAM: &[u8] = include_bytes!("../fixtures/json_encod
 // Sweeps encode/1,2 (urlsafe + padding options), decode/1,2, mime_decode/1,
 // encode_to_string/1, decode_to_string/1, mime_decode_to_string/1,
 // round-trip identity, and the four distinct error shapes (badarg / badarith /
-// function_clause / missing_padding). All values pinned against OTP 29.0.1
+// function_clause / missing_padding). All values pinned against OTP 29.0.5
 // in interp_oracle.toml. Requires otp/base64 on the path.
 // ---------------------------------------------------------------------------
 static BASE64_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/base64_differential.beam");
@@ -697,7 +697,7 @@ static BASE64_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/base64_diff
 // OTP uri_string (RFC 3986) parse/recompose/normalize/percent-coding
 // differential. Drives the committed otp/uri_string.beam (+ its pure-Erlang
 // deps string/unicode/binary/proplists) and asserts byte/structural equality
-// with OTP 29.0.1 -- including the error-VALUE tuple shapes (uri_string never
+// with OTP 29.0.5 -- including the error-VALUE tuple shapes (uri_string never
 // raises) and the absent-component contract (parse omits missing components).
 // All values pinned in interp_oracle.toml.
 // ---------------------------------------------------------------------------
@@ -708,7 +708,7 @@ static URI_STRING_DIFFERENTIAL_BEAM: &[u8] =
 // string_differential fixture: OTP `string` (Unicode-aware grapheme API)
 // differential surface. Drives the committed otp/string.beam (+ its
 // pure-Erlang deps unicode_util/unicode/binary/lists) on DREAM and asserts
-// byte/structural equality with the OTP 29.0.1 oracle. The only native
+// byte/structural equality with the OTP 29.0.5 oracle. The only native
 // surface under `string` is `unicode:characters_to_*` (a DREAM BIF); a
 // divergence here roots there or in the interpreter, never in a DREAM
 // reimplementation of `string`. All values pinned in the dedicated oracle
@@ -770,7 +770,7 @@ static MAPS_ITERATOR_FUN_BEAM: &[u8] = include_bytes!("../fixtures/maps_iterator
 // (groups_from_list/2,3, intersect/2, intersect_with/3, merge_with/3,
 // update_with/3,4, filter/2, filtermap/2, map/2, fold/3, foreach/2, with/2,
 // without/2, take/2, keys/values/to_list mutual-order consistency,
-// iterator/2 ordered/reversed) vs OTP 29.0.1. Driven by the harness in
+// iterator/2 ordered/reversed) vs OTP 29.0.5. Driven by the harness in
 // crates/dreamvm-bif-maps/tests/maps_advanced_diff.rs.
 // ---------------------------------------------------------------------------
 static MAPS_ADVANCED_DIFF_BEAM: &[u8] = include_bytes!("../fixtures/maps_advanced_diff.beam");
@@ -787,7 +787,7 @@ static MAPS_ADVANCED_DIFF_BEAM: &[u8] = include_bytes!("../fixtures/maps_advance
 // OTP source: `erts/emulator/beam/erl_record.c`
 //   `erl_create_local_native_record`, `erl_update_native_record`;
 //   `lib/compiler/src/genop.tab` opcode 189.
-// Compiled against OTP 29.0.1 (mise-pinned).
+// Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static PUT_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/put_record_test.beam");
 
@@ -934,7 +934,7 @@ static G6_STATEM_ADV_FORMAT_STATUS_BEAM: &[u8] =
 /// Phoenix-Channel-like gen_statem composed stress probe: drives a single
 /// interleaved event sequence (postponed pushes + postponed await CALLS, a
 /// transition that carries a next_event, state_enter callbacks, and a generic
-/// heartbeat timeout) and checks the OTP-29.0.1 callback,
+/// heartbeat timeout) and checks the OTP-29.0.5 callback,
 /// transition / timeout trace. Pins the postpone-vs-next_event-vs-state_enter
 /// ordering and reply-from-a-different-state contract that Phoenix Channels
 /// lean on. Any divergence routes into DREAM's timer / message-ordering /
@@ -954,7 +954,7 @@ static STATEM_CALL_TIMEOUT_ASYNC_BEAM: &[u8] =
 /// immediate next_event vs three zero-deadline generic timeouts, and
 /// hibernate-then-timeout wakeup. Verifies that monitor/hibernate
 /// interaction wakes the process for a real-deadline timeout while hibernating.
-/// Self-asserts the OTP-29.0.1 trace; divergence routes into DREAM's timer /
+/// Self-asserts the OTP-29.0.5 trace; divergence routes into DREAM's timer /
 /// message-ordering / selective-receive BIFs.
 static STATEM_HIBERNATE_SLOTS_BEAM: &[u8] =
     include_bytes!("../fixtures/statem_hibernate_slots.beam");
@@ -1065,7 +1065,7 @@ static PROCESS_INFO_SELF_LIST_DICT_BEAM: &[u8] =
 /// Cross-process `process_info/2` over hibernated, suspended, and waiting
 /// states. A hibernated or suspended target never reaches a
 /// dispatch slot, so its snapshot keys are served from saved task state; this
-/// fixture pins the OTP 29.0.1 values (hibernate -> `{erlang, hibernate, 3}` +
+/// fixture pins the OTP 29.0.5 values (hibernate -> `{erlang, hibernate, 3}` +
 /// `{status, waiting}`; suspend -> `{status, suspended}` + the parked frame).
 /// See `sources/process_info_blocked_states.erl`.
 static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
@@ -1168,7 +1168,7 @@ static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_even
 // Exercises the full gen_event lifecycle: start, add_handler, which_handlers,
 // notify, sync_notify, call, swap_handler, delete_handler, stop.
 // Source: sources/gen_event_probe.erl.
-// Compiled against OTP 29.0.1 (mise-pinned).
+// Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
 
@@ -1177,7 +1177,7 @@ static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe
 // Checks that add_sup_handler delivers {gen_event_EXIT, Handler, Reason} on handler
 // crash, handler-crash isolation (a sibling plain handler survives + the
 // manager stays alive), and the remove_handler return form.
-// Source: sources/ge_sup_driver.erl. Compiled against OTP 29.0.1 (mise-pinned).
+// Source: sources/ge_sup_driver.erl. Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static GE_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/ge_sup_driver.beam");
 
@@ -1193,7 +1193,7 @@ static GE_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/ge_sup_driver.bea
 //
 // Used by crates/dreamvm/tests/os_mon_callback_probe.rs.
 // Source: sources/os_mon_callback_probe.erl.
-// Compiled against OTP 29.0.1 (mise-pinned).
+// Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_callback_probe.beam");
 
@@ -1205,13 +1205,13 @@ static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_ca
 //
 // Used by crates/dreamvm/tests/dets_probe.rs.
 // Source: sources/dets_probe.erl.
-// Compiled against OTP 29.0.1 (mise-pinned).
+// Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke.beam");
 // :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke. Drives the
 // EMPTY match-spec `[]` path -- which OTP treats as the unconditional
 // `[{'_', [], []}]` shortway -- through the real trace BIFs from bytecode.
-// Source: sources/dbg_tpl_empty_ms.erl. Compiled against OTP 29.0.1.
+// Source: sources/dbg_tpl_empty_ms.erl. Compiled against OTP 29.0.5.
 static DBG_TPL_EMPTY_MS_BEAM: &[u8] = include_bytes!("../fixtures/dbg_tpl_empty_ms.beam");
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
@@ -1233,26 +1233,26 @@ static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 //
 // Used by crates/dreamvm/tests/ct_util_probe.rs.
 // Source: sources/ct_util_probe.erl.
-// Compiled against OTP 29.0.1 (mise-pinned).
+// Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.beam");
 static TRIVIAL_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/trivial_SUITE.beam");
 // Common Test deep-surface suite: exercises groups, an explicit `{skip,_}`
 // return, `ct:fail/1`, `ct:comment/1`, init/end callback ordering (asserted
-// in-band), `ct:get_config`, and `ct:pal`/`ct:log`. OTP 29.0.1 oracle:
+// in-band), `ct:get_config`, and `ct:pal`/`ct:log`. OTP 29.0.5 oracle:
 // `ct:run_test/1 -> {5,2,{1,0}}` (5 ok, 2 failed, 1 user-skip of 8 cases).
 // Source: sources/deep_SUITE.erl + the deep_SUITE.cfg require-config file.
 static DEEP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/deep_SUITE.beam");
 static DEEP_SUITE_CFG: &[u8] = include_bytes!("../fixtures/deep_SUITE.cfg");
 // Common Test timetrap suite: one in-budget case + one that exceeds a 2s
 // timetrap. The over-budget case must be killed by the parked timetrap
-// watchdog and counted Failed. OTP 29.0.1
+// watchdog and counted Failed. OTP 29.0.5
 // oracle: `ct:run_test/1 -> {1,1,{0,0}}`. Source: sources/timetrap_SUITE.erl.
 static TIMETRAP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/timetrap_SUITE.beam");
 // Common Test framework-feature suites (ct/eunit differential sweep).
 // `hooks_SUITE` exercises the full ct_hooks (CTH) callback sequence via a
 // `{ct_hooks, [ct_hooks_cth]}` in suite/0; the 23-callback order + the
-// `{2,1,{0,0}}` result tuple are the OTP 29.0.1 oracle. `groups_SUITE`
+// `{2,1,{0,0}}` result tuple are the OTP 29.0.5 oracle. `groups_SUITE`
 // exercises nested groups, a `[parallel]` inner group, and
 // `{save_config,_}`/`saved_config` threading (oracle `{7,0,{0,0}}`).
 // `skip_split_SUITE` exercises the UserSkip-vs-AutoSkip split in the
@@ -1265,7 +1265,7 @@ static SKIP_SPLIT_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/skip_split_SUI
 // Common Test comprehensive discovery suite: covers all/0, suite/0, groups/0,
 // init/end_per_{suite,group,testcase}, require'd config, ct:pal/ct:log,
 // ct:comment, ct:fail, erlang:error crash, explicit {skip,_} return, a two-case
-// group, and a per-testcase timetrap override + over-budget case. OTP 29.0.1
+// group, and a per-testcase timetrap override + over-budget case. OTP 29.0.5
 // oracle: `ct:run_test/1 -> {5,3,{1,0}}` (5 ok, 3 failed, 1 user-skip of 9
 // cases, exit 1). Source: sources/discovery_SUITE.erl + discovery_SUITE.cfg.
 static DISCOVERY_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/discovery_SUITE.beam");
@@ -1273,7 +1273,7 @@ static DISCOVERY_SUITE_CFG: &[u8] = include_bytes!("../fixtures/discovery_SUITE.
 // eunit framework-feature driver: runs eunit:test/2 over generators + setup/
 // foreach fixtures and self-asserts the ok|error result contract plus the
 // ?assert* macro failure-term shapes ({assertEqual,[...]}, {assert,[...]},
-// {assertMatch,[...]}, {assertException,[...]}) against the OTP 29.0.1 oracle.
+// {assertMatch,[...]}, {assertException,[...]}) against the OTP 29.0.5 oracle.
 static EUNIT_FRAMEWORK_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/eunit_framework_driver.beam");
 
@@ -1287,7 +1287,7 @@ static EUNIT_FRAMEWORK_DRIVER_BEAM: &[u8] =
 //
 // Used by crates/dreamvm/tests/inets_probe.rs.
 // Source: sources/inets_probe.erl.
-// Compiled against OTP 29.0.1 (mise-pinned).
+// Compiled against OTP 29.0.5 (mise-pinned).
 // ---------------------------------------------------------------------------
 static INETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/inets_probe.beam");
 
@@ -1305,7 +1305,7 @@ static INETS_WITH_ACTIVE_CHECK_BEAM: &[u8] =
 // string/binary, full_result, the async {sync,false} form, content-length +
 // chunked bodies, the 404 body, and the connection-refused error shape -- all
 // against a hand-rolled in-process gen_tcp HTTP/1.1 responder. Every assertion
-// matches C BEAM on OTP 29.0.1.
+// matches C BEAM on OTP 29.0.5.
 // Source: sources/httpc_surface.erl.
 // ---------------------------------------------------------------------------
 static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.beam");
@@ -1317,7 +1317,7 @@ static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.bea
 // resend, the {stream,self} and {stream,{self,once}} async message shapes,
 // async cancel_request, keep-alive connection reuse, named profiles,
 // get_options defaults, and gzip-is-not-decompressed. Every assertion matches
-// C BEAM (OTP 29.0.1 / inets-9.7). Source: sources/httpc_client_deep.erl.
+// C BEAM (OTP 29.0.5 / inets-9.7). Source: sources/httpc_client_deep.erl.
 // ---------------------------------------------------------------------------
 static HTTPC_CLIENT_DEEP_BEAM: &[u8] = include_bytes!("../fixtures/httpc_client_deep.beam");
 
@@ -1458,7 +1458,7 @@ static TCP_ACTIVE_WITH_TRAP_WAITING_BEAM: &[u8] =
 // #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
 // detection depends on (process_info mql, monotonic_time, persistent_term
 // mode storage, process_flag priority/message_queue_data).
-// Compiled from sources/logger_olp_probe.erl against OTP 29.0.1.
+// Compiled from sources/logger_olp_probe.erl against OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_probe.beam");
 
@@ -1472,7 +1472,7 @@ static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_pro
 //
 // Requires otp/lists.beam and otp/maps.beam to be preloaded.
 //
-// OTP version: 29.0.1.
+// OTP version: 29.0.5.
 // Source: sources/ho_bif_oracle.erl.
 // ---------------------------------------------------------------------------
 static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.beam");
@@ -1484,21 +1484,21 @@ static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.bea
 // wrong shape (OTP-transformed reasons), the empty case, a large collection
 // (forces preemption / yield mid-fold via trap/resume), and ordering
 // (foldl/foldr, sort/usort stability, mapfoldl/r). Requires otp/lists.beam and
-// otp/maps.beam preloaded. Source: sources/ho_bif_oracle_ext.erl. OTP 29.0.1.
+// otp/maps.beam preloaded. Source: sources/ho_bif_oracle_ext.erl. OTP 29.0.5.
 static HO_BIF_ORACLE_EXT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle_ext.beam");
 
 // Exact closure fixture for every `ho_only` row in
 // dreamvm-bif-lists/tests/oracles/lists_oracle.toml. The test-harness replay
 // dispatches each export through the scheduler and applies the shared exact
-// value/exception assertion. Source: sources/lists_ho_oracle.erl. OTP 29.0.1.
+// value/exception assertion. Source: sources/lists_ho_oracle.erl. OTP 29.0.5.
 static LISTS_HO_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/lists_ho_oracle.beam");
 
 // Preemption and park-survival coverage for yieldable native higher-order BIFs.
-// Source: sources/ho_bif_preempt.erl. OTP version: 29.0.1.
+// Source: sources/ho_bif_preempt.erl. OTP version: 29.0.5.
 static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
 
 // Size-proportional BIF reduction-cost differential probe.
-// Source: sources/bif_reduction_cost.erl. OTP version: 29.0.1.
+// Source: sources/bif_reduction_cost.erl. OTP version: 29.0.5.
 static BIF_REDUCTION_COST_BEAM: &[u8] = include_bytes!("../fixtures/bif_reduction_cost.beam");
 
 /// system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
@@ -1537,7 +1537,7 @@ static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_te
 //   - `get_seed/0` reads `erlang:get(rand_seed)`.
 //   - `seed_default/0` calls `rand:seed(exsss, 42)` for deterministic seeding.
 //
-// Compiled from sources/rand_pdict_drain.erl against OTP 29.0.1.
+// Compiled from sources/rand_pdict_drain.erl against OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static RAND_PDICT_DRAIN_BEAM: &[u8] = include_bytes!("../fixtures/rand_pdict_drain.beam");
 
@@ -1549,7 +1549,7 @@ static RAND_PDICT_DRAIN_BEAM: &[u8] = include_bytes!("../fixtures/rand_pdict_dra
 // pattern-matches), the running->suspended->running SysState transition, and
 // the behaviour-correct code_change routing (gen_server code_change/3 vs
 // gen_statem code_change/4 vs supervisor:code_change/3).
-// Compiled from sources/r2_sys_*.erl against OTP 29.0.1.
+// Compiled from sources/r2_sys_*.erl against OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static R2_SYS_CHAIN_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_chain_driver.beam");
 static R2_SYS_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_gen_server.beam");
@@ -1560,7 +1560,7 @@ static R2_SYS_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_superv
 // `sys` introspection differential: replace_state / statistics / log /
 // get_state-2 / get_status-2 / no_debug over a real gen_server. Driver and
 // callback module.
-// Compiled from sources/sys_adv_*.erl against OTP 29.0.1.
+// Compiled from sources/sys_adv_*.erl against OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static SYS_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_driver.beam");
 static SYS_ADV_SRV_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_srv.beam");
@@ -1569,28 +1569,28 @@ static SYS_ADV_SRV_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_srv.beam");
 // `proc_lib` differential: $ancestors / $initial_call seeding,
 // initial_call/1, translate_initial_call/1 (incl. gen_server -> user module),
 // the init_ack handshake, and proc_lib:format/1 on a crash report (the suspect
-// VM-crash path). Source: sources/proc_lib_adv_driver.erl, OTP 29.0.1.
+// VM-crash path). Source: sources/proc_lib_adv_driver.erl, OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static PROC_LIB_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_adv_driver.beam");
 
 // ---------------------------------------------------------------------------
 // Additional `proc_lib` coverage: start/3 init-failure, start/4 timeout,
 // set_label/get_label (self + cross-process), hibernate/3, stop/1.
-// Source: sources/proc_lib_ext_driver.erl + proc_lib_ext_gs.erl, OTP 29.0.1.
+// Source: sources/proc_lib_ext_driver.erl + proc_lib_ext_gs.erl, OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static PROC_LIB_EXT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_ext_driver.beam");
 static PROC_LIB_EXT_GS_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_ext_gs.beam");
 
 // ---------------------------------------------------------------------------
 // gen:call/4 error-shape differential: noproc and timeout exit reasons.
-// Source: sources/gen_call_error_driver.erl, OTP 29.0.1.
+// Source: sources/gen_call_error_driver.erl, OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static GEN_CALL_ERROR_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gen_call_error_driver.beam");
 
 // ---------------------------------------------------------------------------
 // supervisor_bridge:start_link/2 differential: bridge a non-OTP process under
 // a supervisor. Source: sources/sb_bridge_cb.erl + supervisor_bridge_driver.erl,
-// OTP 29.0.1.
+// OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static SB_BRIDGE_CB_BEAM: &[u8] = include_bytes!("../fixtures/sb_bridge_cb.beam");
 static SUPERVISOR_BRIDGE_DRIVER_BEAM: &[u8] =
@@ -1614,7 +1614,7 @@ static SUPERVISOR_BRIDGE_DRIVER_BEAM: &[u8] =
 //
 // The relup + RELEASES data files live under fixtures/r3/ and are generated by
 // the reproducible sources/r3_make_relup.escript.
-// Compiled from sources/r3_relup_*.erl against OTP 29.0.1.
+// Compiled from sources/r3_relup_*.erl against OTP 29.0.5.
 // ---------------------------------------------------------------------------
 static R3_INSTALL_RELEASE_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/r3_install_release_driver.beam");
@@ -1691,7 +1691,7 @@ static R3_RELEASES_DATA: &[u8] = include_bytes!("../fixtures/r3/RELEASES");
 // records and serialises each step with release_handler:do_write_release/3 --
 // OTP's own writer running unmodified on DREAM. The three RELEASES.* byte
 // snapshots are the C BEAM differential oracle (generated by
-// sources/r4_make_oracle.escript on pinned OTP 29.0.1, running the same
+// sources/r4_make_oracle.escript on pinned OTP 29.0.5, running the same
 // lifecycle); the probe asserts DREAM's written bytes equal these.
 // ---------------------------------------------------------------------------
 static R4_RELEASES_LIFECYCLE_DRIVER_BEAM: &[u8] =
@@ -1760,7 +1760,7 @@ static G5_SIMPLE_ONE_FOR_ONE_DRIVER_BEAM: &[u8] =
 
 // Additional supervisor semantics: restart-type matrix
 // (transient/temporary), auto_shutdown, and introspection-API shapes.
-// All four drivers are differential against OTP 29.0.1 (each returns
+// All four drivers are differential against OTP 29.0.5 (each returns
 // `pass` only when DREAM's observable behaviour matches the OTP oracle).
 static G7_EXIT_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/g7_exit_worker.beam");
 static G7_TRANSIENT_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_transient_sup.beam");
@@ -1793,7 +1793,7 @@ static SUP_INFINITY_ACCEPT_DRIVER_BEAM: &[u8] =
 // Composed gen_server, sys, and proc_lib stress sequence. A feature-rich
 // worker (gss_worker), its supervised+registered variant (gss_worker_named),
 // a one_for_one supervisor (gss_sup), and the interleaved-sequence driver
-// (gss_composed_driver) that self-checks every leg against OTP 29.0.1.
+// (gss_composed_driver) that self-checks every leg against OTP 29.0.5.
 static GSS_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/gss_worker.beam");
 static GSS_WORKER_NAMED_BEAM: &[u8] = include_bytes!("../fixtures/gss_worker_named.beam");
 static GSS_SUP_BEAM: &[u8] = include_bytes!("../fixtures/gss_sup.beam");
@@ -1804,13 +1804,13 @@ static GSS_COMPOSED_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gss_compose
 // branch of gen:format_status/4 -- Mod:format_status(Opt, [PDict, State]) is
 // invoked and its return spliced into sys:get_status's Misc as '$status'. The
 // callback scrubs a secret key to 'GONE'. gss_fs2_driver drives get_state /
-// replace_state / get_status and self-checks against OTP 29.0.1.
+// replace_state / get_status and self-checks against OTP 29.0.5.
 static GSS_FS2_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/gss_fs2_worker.beam");
 static GSS_FS2_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gss_fs2_driver.beam");
 
 // ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
-// Source: OTP 29.0.1, stdlib-8.0, kernel-11.0.1.
+// Source: OTP 29.0.5, stdlib-8.0, kernel-11.0.1.
 // These are the canonical .beam files DREAM must be compatible with.
 // ---------------------------------------------------------------------------
 
@@ -2319,7 +2319,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "tcp_two_active_sockets_probe" => TCP_TWO_ACTIVE_SOCKETS_PROBE_BEAM,
         // Active-mode delivery with background TrapWaiting process.
         "tcp_active_with_trap_waiting" => TCP_ACTIVE_WITH_TRAP_WAITING_BEAM,
-        // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
+        // OTP behaviour modules (OTP 29.0.5, stdlib-8.0, kernel-11.0.1).
         "seq_trace_events" => SEQ_TRACE_EVENTS_BEAM,
         "trace_events" => TRACE_EVENTS_BEAM,
         "trace_pattern_count" => TRACE_PATTERN_COUNT_BEAM,
@@ -2416,7 +2416,7 @@ pub fn r3_releases_bytes() -> &'static [u8] {
 /// differential. Each variant maps to one `RELEASES` write transition the
 /// `release_handler` state machine produces, captured by
 /// `sources/r4_make_oracle.escript` running the identical lifecycle on the
-/// pinned OTP 29.0.1.
+/// pinned OTP 29.0.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum R4ReleasesStep {
     /// `[v2 unpacked, v1 permanent]` -- the post-`set_unpacked` / pre-install

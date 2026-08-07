@@ -317,7 +317,7 @@ fn putenv_empty_value_is_accepted() {
 #[test]
 fn putenv_value_with_equals_round_trips() {
     // Only the *key* rejects '='; a value may contain any number of them.
-    // Verified against OTP 29.0.1: os:putenv("K", "a=b=c") then os:getenv("K")
+    // Verified against OTP 29.0.5: os:putenv("K", "a=b=c") then os:getenv("K")
     // returns "a=b=c".
     let t = BifTable::new();
     let key = "DREAMVM_TEST_PUTENV_EQVAL_77";
@@ -529,9 +529,9 @@ fn putenv_accepts_binary_key_and_value() {
 // same test file already wires the BifTable + atom helpers, and adding a
 // dedicated tests/erlang_pre_loaded.rs for one assertion would be busywork.
 //
-// Pins the full OTP 29.0.1 pre_loaded set (22 modules). The old assertion
+// Pins the full OTP 29.0.5 pre_loaded set (22 modules). The old assertion
 // checked only the 4 modules DREAM dispatches natively; the corrected version
-// matches `lists:sort(erlang:pre_loaded())` on OTP 29.0.1.
+// matches `lists:sort(erlang:pre_loaded())` on OTP 29.0.5.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -565,8 +565,8 @@ fn pre_loaded_returns_full_otp_29_preloaded_set() {
     }
     names.sort();
 
-    // Full OTP 29.0.1 preloaded set: verified with
-    //   `lists:sort(erlang:pre_loaded())` against OTP 29.0.1.
+    // Full OTP 29.0.5 preloaded set: verified with
+    //   `lists:sort(erlang:pre_loaded())` against OTP 29.0.5.
     let mut expected: Vec<String> = [
         "atomics",
         "counters",
@@ -597,6 +597,6 @@ fn pre_loaded_returns_full_otp_29_preloaded_set() {
     expected.sort();
     assert_eq!(
         names, expected,
-        "erlang:pre_loaded/0 must return the full OTP 29.0.1 preloaded-module set (22 entries)"
+        "erlang:pre_loaded/0 must return the full OTP 29.0.5 preloaded-module set (22 entries)"
     );
 }

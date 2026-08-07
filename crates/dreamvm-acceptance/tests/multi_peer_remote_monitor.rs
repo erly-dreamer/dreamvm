@@ -908,7 +908,7 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
 
     // Mark the VM as distributed. `erlang:monitor(process, RemotePid)` runs the
     // OTP `erts_dsig_prepare` NOT_ALIVE gate: on a non-distributed node it raises
-    // `error:badarg` rather than queuing a dist monitor (verified vs OTP 29.0.1;
+    // `error:badarg` rather than queuing a dist monitor (verified vs OTP 29.0.5;
     // see `bif_monitor_2` in dreamvm-bif-erlang). This test drives a real 2-node
     // cluster, so the watcher's VM IS alive -- seed the off-slot fallback
     // registry the BIF consults via `current_or_fallback`.

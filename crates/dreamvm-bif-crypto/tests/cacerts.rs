@@ -6,11 +6,11 @@
 //! `ssl`'s `{cacerts, public_key:cacerts_get()}` (and the OTP-25 `verify_peer`
 //! defaults) depend on `public_key:cacerts_get/0` returning the OS trust store
 //! as a list of `combined_cert()` records (`{cert, Der, OtpCert}`). These tests
-//! pin DREAM's return shape + load semantics against OTP 29.0.1 (mise-pinned).
+//! pin DREAM's return shape + load semantics against OTP 29.0.5 (mise-pinned).
 //!
 //! ## Method (ADR 0008 differential)
 //!
-//! The expected values below are probed from OTP 29.0.1:
+//! The expected values below are probed from OTP 29.0.5:
 //!
 //! ```erlang
 //! public_key:cacerts_clear(),

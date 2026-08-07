@@ -32,7 +32,7 @@ fn every_ho_only_entry_matches_the_pinned_otp_oracle() {
     ))
     .expect("committed lists oracle must parse");
     assert_eq!(
-        oracle.provenance.otp_version, "29.0.1",
+        oracle.provenance.otp_version, "29.0.5",
         "lists oracle must retain the pinned OTP provenance"
     );
 

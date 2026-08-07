@@ -1,4 +1,4 @@
-//! VERIFY differential: `inets` / `httpc` HTTP client vs pinned OTP 29.0.1.
+//! VERIFY differential: `inets` / `httpc` HTTP client vs pinned OTP 29.0.5.
 //!
 //! `httpc` is a very common fallback HTTP client. It is pure Erlang layered over
 //! `gen_tcp` (and `ssl` for https): the `inets` application starts, `httpc`
@@ -175,12 +175,12 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 
 /// The `inets`/`httpc` plain-http client produces byte-identical reduced results
 /// on DREAM (`dreamvm escript` -- real `inets`/`httpc` `.beam` over DREAM's
-/// native `gen_tcp`) and OTP 29.0.1 (`escript`). OTP runs live as a sanity gate.
+/// native `gen_tcp`) and OTP 29.0.5 (`escript`). OTP runs live as a sanity gate.
 #[test]
 #[ignore = "OTP-oracle subprocess; opens a local TCP listener; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_inets_httpc_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_inets_httpc_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_inets_httpc_matches_otp requires mise OTP 29.0.5");
         return;
     };
     let script = write_driver();
@@ -194,20 +194,20 @@ fn dream_inets_httpc_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         3,
-        "sanity: OTP 29.0.1 inets/httpc driver emitted {} lines, expected 3 -- output:\n{}",
+        "sanity: OTP 29.0.5 inets/httpc driver emitted {} lines, expected 3 -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
     assert!(
         otp_lines.iter().all(|l| l.contains("|ok ")),
-        "sanity: OTP 29.0.1 inets/httpc driver had a non-ok result:\n{}",
+        "sanity: OTP 29.0.5 inets/httpc driver had a non-ok result:\n{}",
         otp_lines.join("\n")
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inets/httpc result diverged from OTP 29.0.1 (a divergence routes \
+        "DREAM inets/httpc result diverged from OTP 29.0.5 (a divergence routes \
          into DREAM's gen_tcp / inet substrate or the inets auto-load path, never httpc.beam)"
     );
 }

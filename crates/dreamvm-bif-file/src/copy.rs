@@ -134,7 +134,7 @@ pub(crate) fn copy(
     // `u64::MAX` is used internally as the "copy to EOF" sentinel.
     //
     // Length caps the bytes copied, so a value past the i61 immediate range
-    // (boxed bignum) is valid -- OTP just copies to EOF. Probed on OTP 29.0.1:
+    // (boxed bignum) is valid -- OTP just copies to EOF. Probed on OTP 29.0.5:
     // `file:copy(Src, Dst, 1 bsl 61)` returns `{ok, 11}` for an 11-byte file,
     // not badarg. Accept the i64-fitting bignum (ADR 0013); a bignum beyond
     // i64 saturates to the EOF sentinel (it is far larger than any file).

@@ -2,7 +2,7 @@
 //!
 //! This is the differential anchor (ADR 0008) the `node-substrate-over-process-
 //! table` design names as "the C4 guard": a committed `file_diff_oracle.erl`
-//! fixture, compiled against the `mise.toml`-pinned OTP 29.0.1, is run on BOTH
+//! fixture, compiled against the `mise.toml`-pinned OTP 29.0.5, is run on BOTH
 //! real OTP `erl` (the oracle) and the full DREAM VM, against the SAME on-disk
 //! sandbox, and the returned term is asserted STRUCTURALLY EQUAL across the two.
 //!
@@ -30,7 +30,7 @@
 //! # Why a live differential and not a hand-written expected term
 //!
 //! ADR 0008: the oracle is C BEAM, not a value typed from memory. We run the
-//! identical `.beam` on OTP 29.0.1, capture `term_to_binary(Result)`, decode it
+//! identical `.beam` on OTP 29.0.5, capture `term_to_binary(Result)`, decode it
 //! to a DREAM term, and compare it to DREAM's own result term. Comparing decoded
 //! DREAM terms (not raw ETF bytes) is encoding-agnostic: OTP's and DREAM's
 //! encoders may pick different-but-equal ETF tags (SMALL_INTEGER vs INTEGER,
@@ -331,7 +331,7 @@ fn charlist(s: &str) -> Term {
 // The differential
 // ---------------------------------------------------------------------------
 
-/// DREAM's `file:*` results must be structurally identical to OTP 29.0.1's on
+/// DREAM's `file:*` results must be structurally identical to OTP 29.0.5's on
 /// the same on-disk inputs (ADR 0008). Any divergence in the boot-path-critical
 /// shapes (read_file bytes, the three read_file_info time modes, list_dir,
 /// get_cwd, open-unlinked handle metadata, the enoent-vs-badarg error ordering,
@@ -356,7 +356,7 @@ fn dream_file_surface_matches_otp_29() {
 
     assert_eq!(
         dream, otp,
-        "DREAM file:* surface diverged from OTP 29.0.1.\n  DREAM: {dream:?}\n  OTP:   {otp:?}"
+        "DREAM file:* surface diverged from OTP 29.0.5.\n  DREAM: {dream:?}\n  OTP:   {otp:?}"
     );
 
     let _ = std::fs::remove_dir_all(&sandbox);

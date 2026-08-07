@@ -1,8 +1,8 @@
 //! Cross-node `{alias, demonitor}` 2-node differential against a real C BEAM
-//! peer (OTP 29.0.1), over the [`ClusterLab`] [`NodeKind::CBeam`] path.
+//! peer (OTP 29.0.5), over the [`ClusterLab`] [`NodeKind::CBeam`] path.
 //!
 //! One real `dreamvm-cli daemon` (DREAM) and one real `erl -name` C BEAM node
-//! (the pinned mise OTP 29.0.1 `erl`) boot on a shared embedded EPMD: the DREAM
+//! (the pinned mise OTP 29.0.5 `erl`) boot on a shared embedded EPMD: the DREAM
 //! daemon binds it, the `erl` node registers against it (`ERL_EPMD_PORT` +
 //! `-start_epmd false`). `cluster rpc` then drives a driver module
 //! (`alias_demonitor_driver.erl`, on both nodes' code paths) on either node over
@@ -18,7 +18,7 @@
 //!   node -- the active alias send is delivered to the C owner and, after the C
 //!   owner `unalias/1`es, DREAM's second send is dropped at the (C) receiver.
 //!   This is new coverage beyond `dreamvm-distribution/tests/cbeam_peer.rs`
-//!   (which pins `DOP_REG_SEND`, not `DOP_ALIAS_SEND`). OTP 29.0.1:
+//!   (which pins `DOP_REG_SEND`, not `DOP_ALIAS_SEND`). OTP 29.0.5:
 //!   `{alias_probe, first, dropped}`.
 //!
 //! - [`cross_node_alias_demonitor_matches_cbeam`] (gated via `just acceptance`):
@@ -202,7 +202,7 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
 /// oracle observes: the active alias send is delivered (`first`) and, after the
 /// C owner `unalias/1`es, DREAM's second send is dropped (`dropped`).
 ///
-/// OTP 29.0.1 oracle: `{alias_probe, first, dropped}`.
+/// OTP 29.0.5 oracle: `{alias_probe, first, dropped}`.
 #[test]
 #[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn cross_node_alias_send_dream_to_cbeam_matches_otp() {
@@ -217,12 +217,12 @@ fn cross_node_alias_send_dream_to_cbeam_matches_otp() {
     assert!(
         result.contains("alias_probe") && result.contains("first") && result.contains("dropped"),
         "DREAM's outbound cross-node alias send to a real C BEAM owner must yield the OTP \
-         29.0.1 oracle {{alias_probe, first, dropped}} (active send delivered, post-unalias \
+         29.0.5 oracle {{alias_probe, first, dropped}} (active send delivered, post-unalias \
          send dropped at the C receiver); got {result:?}"
     );
 
     println!(
-        "cross_node_alias_send_dream_to_cbeam: DREAM -> real C BEAM DOP_ALIAS_SEND matches OTP 29.0.1 -- {result}"
+        "cross_node_alias_send_dream_to_cbeam: DREAM -> real C BEAM DOP_ALIAS_SEND matches OTP 29.0.5 -- {result}"
     );
 
     drop(lab);

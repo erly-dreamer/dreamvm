@@ -1,5 +1,5 @@
 //! Differential sweep of the runtime EVAL surface -- `erl_scan` -> `erl_parse`
-//! -> `erl_eval` -- vs OTP 29.0.1.
+//! -> `erl_eval` -- vs OTP 29.0.5.
 //!
 //! This is the pipeline `escript` (source mode), the `erl`/`iex` shell,
 //! `file:script/1`, config evaluation, and `dbg`/match-spec parsing all sit on:
@@ -258,7 +258,7 @@ const VALUE_CASES: &[&str] = &[
 ];
 
 /// Every scan -> parse -> eval VALUE renders identically on DREAM (`dream
-/// escript`, the real bytecode + BIF path) and OTP 29.0.1 (`escript`). Locks in
+/// escript`, the real bytecode + BIF path) and OTP 29.0.5 (`escript`). Locks in
 /// the runtime eval surface against regression: comprehensions, closures,
 /// try/catch, maps, binaries, calls, and the error-class/reason tuples.
 #[test]
@@ -284,7 +284,7 @@ fn dream_erl_eval_values_match_otp() {
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM erl_eval value flow diverged from OTP 29.0.1"
+        "DREAM erl_eval value flow diverged from OTP 29.0.5"
     );
 }
 
@@ -307,7 +307,7 @@ const REASON_BIF_CASES: &[&str] = &[
 /// in order. `{erl_eval, do_apply, 7}` is the caller frame (the reason BIF is
 /// elided); `{erl_eval, do_apply, [a,b]}` is the `error/2` arglist substituted
 /// into that caller frame; `{erlang, 'div'/hd, Args}` is a genuine BIF fault
-/// keeping its own frame. Verified against OTP 29.0.1 (see module docs).
+/// keeping its own frame. Verified against OTP 29.0.5 (see module docs).
 const REASON_BIF_EXPECTED_TOP: &[&str] = &[
     "{erl_eval,do_apply,7}",
     "{erl_eval,do_apply,[a,b]}",
@@ -326,7 +326,7 @@ const REASON_BIF_EXPECTED_TOP: &[&str] = &[
 /// failing BIF (`1 div 0`, `hd([])`) keeps the BIF frame as the trace top.
 ///
 /// The harness drops each top frame's file/line `Loc` (per-run escript-name
-/// noise) and pins the normalised `{M, F, A}` against OTP 29.0.1 live.
+/// noise) and pins the normalised `{M, F, A}` against OTP 29.0.5 live.
 #[test]
 fn dream_erl_eval_reason_bif_stacktrace_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -360,17 +360,17 @@ fn dream_erl_eval_reason_bif_stacktrace_matches_otp() {
         .map(|(i, top)| format!("{i}|{top}"))
         .collect();
 
-    // Sanity gate: OTP 29.0.1 must produce the pinned baseline.
+    // Sanity gate: OTP 29.0.5 must produce the pinned baseline.
     let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(
         otp_lines, want,
-        "sanity: OTP 29.0.1 reason-BIF stacktrace baseline drifted from pinned"
+        "sanity: OTP 29.0.5 reason-BIF stacktrace baseline drifted from pinned"
     );
 
     // The contract: DREAM matches OTP -- no spurious reason-BIF frame.
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM reason-BIF stacktrace top frame diverged from OTP 29.0.1"
+        "DREAM reason-BIF stacktrace top frame diverged from OTP 29.0.5"
     );
 }

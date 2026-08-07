@@ -1,4 +1,4 @@
-//! Differential sweep for two close-and-enumerate surfaces vs OTP 29.0.1.
+//! Differential sweep for two close-and-enumerate surfaces vs OTP 29.0.5.
 //!
 //! Both probes boot DREAM's full OTP runtime via `dreamvm escript` and the pinned
 //! OTP `escript`, then assert line-exact equality on every `tag=value` probe.
@@ -81,7 +81,7 @@ use support::{TempFile, assert_result_lines_match, tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
     root.is_dir().then_some(root)
 }
 
@@ -547,8 +547,8 @@ fn grouped_address_facts_reject_swapped_netmasks() {
 fn port_exit_and_getifaddrs_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
-            "skip: port_exit_and_getifaddrs_match_otp requires mise OTP 29.0.1 at \
-             ~/.local/share/mise/installs/erlang/29.0.1"
+            "skip: port_exit_and_getifaddrs_match_otp requires mise OTP 29.0.5 at \
+             ~/.local/share/mise/installs/erlang/29.0.5"
         );
         return;
     };
