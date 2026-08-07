@@ -40,7 +40,7 @@ scope.
 Several VMs can run in one OS process with independent state. That makes pid
 collisions across VMs possible, so a `ProcessHandle` carries which VM created
 it and refuses to route anywhere else. `pid()` preserves that provenance;
-`erly_pid()` is the deliberate projection to a canonical pid, for protocol and
+`beam_pid()` is the deliberate projection to a canonical pid, for protocol and
 diagnostic boundaries that need one.
 
 Independent VM state is not isolation. VMs in one process share an allocator,
@@ -89,7 +89,7 @@ its scheduler thread and unwinds normally. DREAM cannot interrupt an arbitrary
 blocking call, so a thread body stuck inside FFI runs until that call returns.
 
 The exact commit boundary for each operation family is a contract rather than a
-principle. [Failures and cancellation](../rust-interop/05-lifecycle.md) lists
+principle. [Failures and cancellation](../reference/rust-sdk/lifecycle.md) lists
 them per operation.
 
 ## What follows from this

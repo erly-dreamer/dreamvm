@@ -7,7 +7,7 @@ shim was revisited on adoption evidence. DREAM now ships a high-level,
 source-compatible Rustler 0.37 shim and intends to complete that surface up to
 the permanent semantic boundaries recorded in the
 [shim scope](../crates/dreamvm-rustler-shim.md) and
-[completion roadmap](../rust-interop/18-rustler-shim-roadmap.md). This does
+[completion roadmap](../plans/rustler-shim-ledger.md). This does
 not authorize process-independent `OwnedEnv::new()`, arbitrary-thread
 handleless `enif_send`, or worker APIs coupled to those semantics: DREAM
 supports multiple explicit VMs per OS process, so their migration remains
@@ -26,7 +26,7 @@ surface), ADR 0008 (differential oracle), ADR 0013 (narrow `Term`), ADR 0014
 (trap/resume as the async substrate), and ADR 0021 (necessary-FFI carve-out).
 Constrained by the roadmap's one-boundary rule: v0.7's NIF native-call ABI and
 v0.8's Erlang<->Rust interop are ONE native-call + native-process boundary,
-built once, with v0.8 as the known consumer (`docs/design/02-roadmap.md`).
+built once, with v0.8 as the known consumer (`docs/design/roadmap.md`).
 
 ## Context
 

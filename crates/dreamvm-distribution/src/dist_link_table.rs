@@ -168,7 +168,7 @@ impl DistLinkTable {
     /// link (`erl_process.c:14030` and `erl_process.c:14131`), and that emitter
     /// selects the `_TT` opcode under `have_seqtrace(token)`. Monitor death and
     /// `exit/2` are deliberately tokenless -- see `monitors_to_notify` and
-    /// `docs/upstream-footguns.md`.
+    /// `docs/process/upstream-footguns.md`.
     ///
     /// `reason` is borrowed: each message owns its own copy, so a by-value
     /// parameter would make the caller clone the whole exit-reason tree once

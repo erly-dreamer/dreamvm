@@ -15,7 +15,7 @@ observe the same behavior on DREAM and the pinned OTP release unless a feature
 is explicitly documented as an additive DREAM extension.
 
 `v0.7.0` is the latest tagged internal milestone. v0.8 Rust and BEAM
-interoperability is the current program. [The roadmap](../design/02-roadmap.md)
+interoperability is the current program. [The roadmap](../design/roadmap.md)
 maps milestone outcomes; [plan.md](plan.md) and [backlog.md](backlog.md) own
 current priorities and unfinished work.
 
@@ -84,15 +84,15 @@ session log in the plan.
 ## Find the right documentation
 
 - [Documentation index](../README.md): task and audience routes.
-- [Architecture](../design/01-architecture.md): crate layers and ownership.
-- [Roadmap](../design/02-roadmap.md): milestone direction.
+- [Architecture](../design/architecture.md): crate layers and ownership.
+- [Roadmap](../design/roadmap.md): milestone direction.
 - [Maintainer plans](../plans/): active and intentionally paused focused arcs.
-- [Rust interop](../rust-interop/README.md): native SDK and Rust/BEAM boundary.
+- [Rust interop](../reference/rust-sdk/README.md): native SDK and Rust/BEAM boundary.
 - [Working loop](loop.md): implement, verify, route findings, and commit.
 - [Orchestration](orchestration.md): parallel worktree and integration rules.
-- [Upstream issues](../upstream-issues.md): findings to report or follow
+- [Upstream issues](upstream-issues.md): findings to report or follow
   upstream.
-- [Upstream footguns](../upstream-footguns.md): surprising ecosystem behavior
+- [Upstream footguns](upstream-footguns.md): surprising ecosystem behavior
   to audit when touching the same surface.
 
 When context becomes uncertain, re-read the owning source, scope document, or

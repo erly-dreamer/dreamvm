@@ -31,9 +31,9 @@ different temporary result.
 
 Two project-wide registers keep these findings discoverable:
 
-- [Upstream issues](../upstream-issues.md) tracks findings worth reporting,
+- [Upstream issues](../process/upstream-issues.md) tracks findings worth reporting,
   public issue links, and the first supported release containing a fix.
-- [Upstream footguns](../upstream-footguns.md) is the inward-facing checklist
+- [Upstream footguns](../process/upstream-footguns.md) is the inward-facing checklist
   for ecosystem behavior likely to surprise another implementer.
 
 Some findings belong in both. Keep the owning scope document and regression

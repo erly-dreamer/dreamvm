@@ -40,11 +40,11 @@ cannot be bounded at all should leave the scheduler instead: a dirty BIF
 
 ## Process home tradeoffs
 
-| Home | Spawn cost | Scales to | Blocking |
+| Home | Spawn cost | Scales to | If you block |
 | --- | --- | --- | --- |
-| Async | Cheapest | Many thousands | Not allowed |
-| Thread | One OS thread each | Bounded by `thread_ceiling` | Safe |
-| Fiber | Fixed stack | Moderate | Blocks the scheduler thread |
+| Async | Cheapest | Many thousands | Stalls a Tokio worker |
+| Thread | One OS thread each | Bounded by `thread_ceiling` | Safe, the thread is its own |
+| Fiber | Fixed stack | Moderate | Stalls the whole scheduler thread |
 
 - **Async** multiplexes efficiently across cores and is the default for good
   reason. Use it unless something prevents you.
@@ -114,9 +114,9 @@ DREAM measures itself, including which claims have hardware-counter backing.
 
 For tuning and profiling a real workload:
 
-- [VM tuning reference](../vm-tuning-guide.md) — the `vm.args` flags and
+- [VM tuning reference](../reference/operations/vm-tuning.md) — the `vm.args` flags and
   `dream.toml` settings that affect scheduling, memory, and distribution.
-- [Profiling on DREAM](../profilers-guide.md) — which OTP profiling modules
+- [Profiling on DREAM](../reference/operations/profiling.md) — which OTP profiling modules
   work and how to use them here.
 
 For the decisions upstream of tuning:

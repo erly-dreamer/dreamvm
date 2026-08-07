@@ -3,7 +3,7 @@
 //!
 //! ## What this checks
 //!
-//! The compat matrix (`docs/beam-compat-matrix.md`) documents per-module
+//! The compat matrix (`docs/reference/beam-compat-matrix.md`) documents per-module
 //! coverage status for operators deploying DREAM.  When BIFs land or get
 //! removed, the matrix can drift without anyone noticing -- a module gets
 //! native BIFs but still shows "auto-loaded", or a module ships BIFs with no
@@ -54,7 +54,7 @@
 //!
 //! On success: a one-line summary.
 //! On failure: one line per finding in the form
-//! `docs/beam-compat-matrix.md:LINE: <TYPE> -- <detail>`.
+//! `docs/reference/beam-compat-matrix.md:LINE: <TYPE> -- <detail>`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,7 +69,10 @@ use crate::check_bif_duplicates::extract_interp_intercept_mfas;
 /// Entry point for `cargo xtask check-compat-matrix`.
 pub fn cmd_check_compat_matrix() -> Result<(), String> {
     let workspace_root = workspace_root()?;
-    let matrix_path = workspace_root.join("docs").join("beam-compat-matrix.md");
+    let matrix_path = workspace_root
+        .join("docs")
+        .join("reference")
+        .join("beam-compat-matrix.md");
 
     if !matrix_path.exists() {
         return Err(format!(
@@ -120,7 +123,7 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
             eprintln!("{f}");
         }
         Err(format!(
-            "{} compat-matrix finding(s) -- update docs/beam-compat-matrix.md",
+            "{} compat-matrix finding(s) -- update docs/reference/beam-compat-matrix.md",
             findings.len()
         ))
     }
@@ -1005,7 +1008,7 @@ mod tests {
         check_missing_matrix_rows(
             &impl_modules,
             &matrix_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1027,7 +1030,7 @@ mod tests {
         check_missing_matrix_rows(
             &impl_modules,
             &matrix_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1060,7 +1063,7 @@ mod tests {
         check_stale_matrix_rows(
             &matrix_modules,
             &impl_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1089,7 +1092,7 @@ mod tests {
         check_stale_matrix_rows(
             &matrix_modules,
             &impl_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1123,7 +1126,7 @@ mod tests {
         check_status_mismatch(
             &matrix_modules,
             &impl_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1153,7 +1156,7 @@ mod tests {
         check_status_mismatch(
             &matrix_modules,
             &impl_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1183,7 +1186,7 @@ mod tests {
         check_status_mismatch(
             &matrix_modules,
             &impl_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1213,7 +1216,7 @@ mod tests {
         check_status_mismatch(
             &matrix_modules,
             &impl_modules,
-            "docs/beam-compat-matrix.md",
+            "docs/reference/beam-compat-matrix.md",
             &mut findings,
         );
 
@@ -1288,7 +1291,7 @@ mod tests {
             },
         );
 
-        let path = "docs/beam-compat-matrix.md";
+        let path = "docs/reference/beam-compat-matrix.md";
         let mut findings = Vec::new();
 
         check_missing_matrix_rows(&impl_modules, &matrix_modules, path, &mut findings);

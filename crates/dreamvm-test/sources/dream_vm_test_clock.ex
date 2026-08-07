@@ -1,7 +1,7 @@
 # The DREAM-shipped Elixir companion for testing-experience pillar 3 (virtual
 # time). `DreamVM.Test.Clock` is the ExUnit-idiomatic door onto the
 # `dreamvm_test` native module (Rust `#[bif]`s; see
-# docs/design/beam-test-veneer.md). Each verb delegates to `:dreamvm_test`,
+# docs/design/testing/beam-test-veneer.md). Each verb delegates to `:dreamvm_test`,
 # whose functions are present only on a VM constructed with the `clock` test
 # capability (ADR 0036) -- absent, raising `undef`, on a production VM.
 #

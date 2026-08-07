@@ -38,7 +38,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
    interpreter to a JIT, and are structurally unreachable by any
    v0.6-scoped interpreter lever: switch->threaded dispatch is a measured
    NO-GO / regression on DREAM's pointer-resident `Dispatcher` shape
-   (`docs/design/threaded-dispatch-feasibility.md`), and DREAM's own
+   (`docs/design/jit/threaded-dispatch-feasibility.md`), and DREAM's own
    eventual JIT's ~2x-4x ceiling cannot close a ~26x-46x gap (ADR 0018
    Ground 2). This is not new pessimism; it is the same conclusion ADRs
    0013/0017/0018 and the feasibility doc reached, now with the
@@ -129,7 +129,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 ## Cross-references
 
 ADR 0013 (narrow Term), ADR 0017 (JIT Tier 2 scope), ADR 0018 (trigger
-re-evaluation); `docs/design/threaded-dispatch-feasibility.md`;
+re-evaluation); `docs/design/jit/threaded-dispatch-feasibility.md`;
 `docs/perf/status.md`;
 `docs/stewardship/performance-bar.md`;
 `docs/crates/dreamvm-interp.md` "Gate-2 dispatch performance";

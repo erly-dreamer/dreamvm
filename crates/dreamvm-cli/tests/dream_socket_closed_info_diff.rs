@@ -14,7 +14,7 @@
 //! owning process exits. A pure-BEAM program observes the same `info/1` map; the
 //! only divergence is the internal retention duration (retain-until-owner-exit
 //! vs OTP's term-GC reclaim), recorded as an additive difference in the crate
-//! scope doc and docs/rust-interop/known-issues.md.
+//! scope doc and docs/process/rust-interop-known-issues.md.
 //!
 //! BEAM-compat (ADR 0008): the closed map is compared through `canon/1` (recursive
 //! key sort) because DREAM and OTP print map keys in different orders; the

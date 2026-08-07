@@ -6451,7 +6451,7 @@ impl Scheduler {
         // `erlang:trace(Pid, true, [{tracer, Module, State}])`). Running the
         // module's `enabled/3` + `trace/5` callbacks means applying loaded
         // bytecode on a scheduled process -- the native-callback-into-BEAM
-        // transient applier (`docs/design/native-callback-into-beam.md`). Spawn
+        // transient applier (`docs/design/native/native-callback-into-beam.md`). Spawn
         // the `enabled/3` stage here; its outcome (via the `ModuleTraceEnabled`
         // route) spawns the follow-on `trace/5` stage or honors `remove`.
         //

@@ -13,7 +13,7 @@ observed `{error, closed}`, and it closed before sending the final chunk.
 Relates to: ADR 0029 (the v0.8 interop architecture: this is
 companion ADR 3 of its four), ADR 0025 (the native-call boundary that
 owns the trap seam). Amends the exit-during-trap behavior described under
-"Exit signals while trapped" in `docs/design/native-boundary-substrate.md`.
+"Exit signals while trapped" in `docs/design/native/native-boundary-substrate.md`.
 
 ## Context
 

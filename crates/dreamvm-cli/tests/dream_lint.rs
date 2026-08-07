@@ -1,4 +1,4 @@
-//! End-to-end `dreamvm lint` behavior (E6, docs/rust-interop/13-lints.md):
+//! End-to-end `dreamvm lint` behavior (E6, docs/reference/native-lints.md):
 //! the catalog queries (`--explain` / `--list`) and the warn-vs-deny exit
 //! contract, driven through the real binary.
 
@@ -20,7 +20,7 @@ fn explain_renders_the_page_for_a_known_lint() {
         .success()
         .stdout(predicate::str::contains("DVM-L010"))
         .stdout(predicate::str::contains("panic-in-drop"))
-        .stdout(predicate::str::contains("05-lifecycle.md"))
+        .stdout(predicate::str::contains("lifecycle.md"))
         .stdout(predicate::str::contains("#[allow(dreamvm::l010)]"));
 }
 

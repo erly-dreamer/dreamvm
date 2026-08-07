@@ -85,7 +85,6 @@ runtime under test stays the one you deploy.
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --locked \
   --output build/bin/erlang-interop
 ```

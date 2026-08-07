@@ -5,7 +5,7 @@ owns what, and where each guarantee stops. You don't need them to get started �
 the [guides](../guides/README.md) are the better first stop — but they answer
 the questions the guides assume.
 
-Unfamiliar terms are defined in the [glossary](../glossary.md).
+Unfamiliar terms are defined in the [glossary](../reference/glossary.md).
 
 ## Read in order
 
@@ -27,11 +27,11 @@ Each page stands alone, but they build:
 
 ## Coming from one side or the other
 
-- [Coming from Rust](../rust-interop/11-coming-from-rust.md) — a walkthrough of
+- [Coming from Rust](../guides/coming-from-rust.md) — a walkthrough of
   the SDK from startup to testing, in Rust terms.
-- [Coming from Erlang or Elixir](../rust-interop/12-coming-from-erlang.md) —
+- [Coming from Erlang or Elixir](../guides/coming-from-beam.md) —
   the same ground in BEAM terms.
-- [Why DREAM](../why-dream.md) — the problem DREAM solves, and when another
+- [Why DREAM](why-dream.md) — the problem DREAM solves, and when another
   design is simpler.
 
 ## Full contracts
@@ -41,25 +41,25 @@ per-operation semantics, each subsystem has a contract page:
 
 | Subsystem | Walkthrough | Full contract |
 | --- | --- | --- |
-| Process homes | [Guide](../guides/process-homes.md) | [Contract](../rust-interop/01-tiers.md) |
-| Terms and the codec | [Guide](../guides/messages-and-terms.md) | [Contract](../rust-interop/02-terms-and-codec.md) |
-| Environment and suspension | [Guide](../guides/env-and-suspend.md) | [Contract](../rust-interop/03-env-and-suspend.md) |
-| Messaging | [Guide](../guides/messaging.md) | [Contract](../rust-interop/04-messaging.md) |
-| Failures and cancellation | [Guide](../guides/errors-and-lifecycle.md) | [Contract](../rust-interop/05-lifecycle.md) |
-| Typed imports | [Guide](../guides/imports.md) | [Contract](../rust-interop/06-imports.md) |
-| Native functions | [Guide](../guides/native-functions.md) | [Contract](../rust-interop/19-native-functions.md) |
-| Assembly | [Guide](../guides/assembly.md) | [Contract](../rust-interop/07-assembly.md) |
-| Embedding | [Guide](../guides/embedding.md) | [Contract](../rust-interop/14-embedding.md) |
-| Observability | [Guide](../guides/observability.md) | [Contract](../rust-interop/08-observability.md) |
-| Performance | [Guide](../guides/performance.md) | [Contract](../rust-interop/15-performance.md) |
+| Process homes | [Guide](../guides/process-homes.md) | [Contract](../reference/rust-sdk/process-homes.md) |
+| Terms and the codec | [Guide](../guides/messages-and-terms.md) | [Contract](../reference/rust-sdk/terms-and-codec.md) |
+| Environment and suspension | [Guide](../guides/env-and-suspend.md) | [Contract](../reference/rust-sdk/env-and-suspend.md) |
+| Messaging | [Guide](../guides/messaging.md) | [Contract](../reference/rust-sdk/messaging.md) |
+| Failures and cancellation | [Guide](../guides/errors-and-lifecycle.md) | [Contract](../reference/rust-sdk/lifecycle.md) |
+| Typed imports | [Guide](../guides/imports.md) | [Contract](../reference/rust-sdk/imports.md) |
+| Native functions | [Guide](../guides/native-functions.md) | [Contract](../reference/rust-sdk/native-functions.md) |
+| Assembly | [Guide](../guides/assembly.md) | [Contract](../reference/rust-sdk/assembly.md) |
+| Embedding | [Guide](../guides/embedding.md) | [Contract](../reference/rust-sdk/embedding.md) |
+| Observability | [Guide](../guides/observability.md) | [Contract](../reference/rust-sdk/observability.md) |
+| Performance | [Guide](../guides/performance.md) | [Contract](../reference/rust-sdk/performance.md) |
 
 - [Rustler or DREAM-native?](../guides/rustler-vs-native.md) — choosing a
   native surface.
-- [Rust process recipes](../rust-interop/cookbook.md) — focused process,
+- [Rust process recipes](../guides/cookbook.md) — focused process,
   messaging, and embedding patterns.
 
 ## Deeper reading
 
-The [architecture overview](../design/01-architecture.md) and
+The [architecture overview](../design/architecture.md) and
 [architecture decisions](../decisions/README.md) explain DREAM's internals.
 They are useful once the concepts above are clear.

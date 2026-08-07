@@ -1,5 +1,5 @@
 //! Loom concurrency test for the cross-process introspection reply round-trip
-//! (ADR 0016 and `docs/design/observability-o4-introspection.md`).
+//! (ADR 0016 and `docs/design/observability/observability-o4-introspection.md`).
 //!
 //! Activated by `cfg(loom)`; not compiled or run during a normal `cargo test`.
 //! To run:

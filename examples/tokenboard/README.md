@@ -49,5 +49,5 @@ Run a focused scenario from the repository root:
 just acceptance-test tokenboard_native_gen_server
 ```
 
-See the [Rust interop acceptance guide](../../docs/rust-interop/09-acceptance.md)
+See the [Rust interop acceptance guide](../../docs/reference/rust-sdk/acceptance.md)
 for the complete scenario map.

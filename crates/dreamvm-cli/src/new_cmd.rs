@@ -407,6 +407,11 @@ fn native_cargo(name: &str) -> String {
          rust-version = \"1.85\"\n\
          publish = false\n\
          \n\
+         # `dreamvm build` injects a [patch.crates-io] pointing this at the SDK\n\
+         # sources carried by your `dreamvm` executable. DREAM is not published\n\
+         # to crates.io, so `cargo` commands run directly in this directory\n\
+         # cannot resolve it; build through `dreamvm build` from the project\n\
+         # root instead.\n\
          [dependencies]\n\
          dreamvm-native = \"={version}\"\n"
     )
@@ -545,7 +550,17 @@ fn mixed_readme(name: &str, language: &str) -> String {
          `dream.build.toml` selects the runtime and project producer. The code under\n\
          `native/service` is linked into the executable and registered as\n\
          `dreamvm_counter`; the {language} module calls it through the ordinary\n\
-         `gen_server` protocol.\n"
+         `gen_server` protocol.\n\
+         \n\
+         ## About `native/service`\n\
+         \n\
+         Build it through `dreamvm build`, not with `cargo` directly. DREAM's\n\
+         crates are not published to crates.io yet, so the `dreamvm-native`\n\
+         dependency resolves through a `[patch.crates-io]` that `dreamvm build`\n\
+         injects from the SDK sources inside your `dreamvm` executable. Running\n\
+         `cargo check` inside `native/service` fails to resolve it, and editors\n\
+         relying on `cargo` metadata will report the same until the crates are\n\
+         published.\n"
     )
 }
 

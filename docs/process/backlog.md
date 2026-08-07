@@ -1,7 +1,7 @@
 # DREAM backlog
 
 This is the durable queue for unfinished DREAM work. [plan.md](plan.md) names
-the current direction, and the [roadmap](../design/02-roadmap.md) describes the
+the current direction, and the [roadmap](../design/roadmap.md) describes the
 milestone outcomes. Remove an entry when it is complete; Git history and the
 owning design or scope document preserve the result.
 
@@ -45,15 +45,15 @@ v0.8 finishes Rust and BEAM interoperability, correctness at runtime
 boundaries, the performance-parity program, and the test infrastructure needed
 to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
-[Rust interop release scenario](../rust-interop/09-acceptance.md#what-the-release-scenario-checks).
+[Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
 <a id="1-the-interop-buildout"></a>
 
 ### The interop buildout
 
 ADR 0029 owns the architecture. Task guides live in
-[`docs/rust-interop/`](../rust-interop/), and detailed known limitations live in
-[`known-issues.md`](../rust-interop/known-issues.md).
+[`docs/reference/rust-sdk/`](../reference/rust-sdk/README.md), and detailed known limitations live in
+[`known-issues.md`](../process/rust-interop-known-issues.md).
 
 - **Network compatibility.** Close the standard-OTP successes recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
@@ -130,7 +130,7 @@ ADR 0029 owns the architecture. Task guides live in
   capabilities (hermetic in-process clusters, dist fault injection, virtual
   time, per-VM code overlays, cross-boundary test hooks, deterministic
   simulation seams) is
-  [`testing-experience.md`](../design/testing-experience.md). First
+  [`testing-experience.md`](../design/testing/testing-experience.md). First
   increments per its sequencing: the per-link fault-injection hook on the
   distribution transport (co-designed with the API contract review's
   transport trait), a per-test cluster wrapper over `LocalClusterConfig`,
@@ -168,9 +168,9 @@ alone.
 
 - **Gate-2 JIT.** Continue the module-level coverage program built around
   code-index-versioned per-MFA dispatch slots. The design is in
-  [`gate2-jit-program.md`](../design/gate2-jit-program.md), with background in
-  [`beamasm-architecture-study.md`](../design/beamasm-architecture-study.md)
-  and [`gate2-capability-map.md`](../design/gate2-capability-map.md). The
+  [`gate2-jit-program.md`](../design/archive/gate2-jit-program.md), with background in
+  [`beamasm-architecture-study.md`](../design/jit/beamasm-architecture-study.md)
+  and [`gate2-capability-map.md`](../design/archive/gate2-capability-map.md). The
   continuation stack remains; BeamAsm does not use stack maps. A0 (the slot
   foundation) is landed and measurement-gated PROCEED
   ([run record](../perf/runs/a0-dispatch-slot-2026-07-17.md)). A1 is landed on
@@ -198,7 +198,7 @@ alone.
   tolerate both capability shapes or the differential should snapshot the
   oracle's capabilities at runtime.
 - **Process-row end state.** Follow
-  [`process-row-endstate.md`](../design/process-row-endstate.md). Both a boxed
+  [`process-row-endstate.md`](../design/scheduler/process-row-endstate.md). Both a boxed
   table and safe by-value checkout/check-in were rejected by matched message
   workloads; ring instructions rose 15.9% with checkout. Continue with small
   slot snapshots and fewer table calls, or measure a dense/indexed ownership
@@ -206,7 +206,7 @@ alone.
   the existing `VecDeque` mailbox and fresh monitor references.
   `AwaitMailbox` and `AliasTarget::Channel` remain Rust-interop constraints.
 - **Term-build arena.** Sequence the arena with the native-boundary payload
-  copy work under [`term-build-arena.md`](../design/term-build-arena.md) and
+  copy work under [`term-build-arena.md`](../design/term/term-build-arena.md) and
   ADR 0028. The intended users include ETF, jiffy, message copy,
   `binary_to_term`, and other term-building BIFs. `OwnedTerm` and detached,
   `Send` ownership remain constraints.
@@ -224,7 +224,7 @@ alone.
 #### Measured lanes
 
 - Reopen the bounded CRIU/Firecracker checkpoint experiment only under the
-  [checkpoint and restore research contract](../design/checkpoint-restore.md).
+  [checkpoint and restore research contract](../design/future/checkpoint-restore.md).
   It requires a checkpoint-aware application, lifecycle-hook ownership, stable
   artifact provenance, and an agreed host environment. Do not build a
   test-only or VM-native snapshot mechanism from an OS-image spike.
@@ -335,7 +335,7 @@ alone.
     `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
   - close the remaining match-spec action and multi-session flag-union edge
     semantics described in
-    [`beam-observability-surface.md`](../design/beam-observability-surface.md).
+    [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md).
   `lcnt` remains out because DREAM has no OTP-shaped locks to count.
 - Measure the implemented `compile_pattern/1` Aho-Corasick path against the
   current bar.
@@ -343,7 +343,7 @@ alone.
   `PAYLOAD_LARGE >= 65536` to validate the large leg across fragmentation.
 - On a quiet, memory-bounded host, run the Phoenix ping-pong, fanout, presence,
   HAMT, and X-register-scale measurements described in
-  [`remaining-perf-rigs.md`](../design/remaining-perf-rigs.md). Use
+  [`remaining-perf-rigs.md`](../design/testing/remaining-perf-rigs.md). Use
   `systemd-run MemoryMax` and bounded counts. Add a `--payload-size` option to
   `ws-load-client` for large-payload fanout; add cross-node and browser-render
   coverage separately.
@@ -719,7 +719,7 @@ A dependency/workload/measurement trigger is legitimate **only for performance
 work**; it is never a valid deferral for OTP-parity surface. ADR 0005 bans
 consumer-gating: "No internal consumer yet" and "we'll get to it later" are not
 valid deferral reasons. Parity gaps against the pinned OTP belong in
-`docs/otp-parity-gaps.md` (as ADDRESS or VERIFY), not here -- do not file a
+`docs/reference/otp-parity-gaps.md` (as ADDRESS or VERIFY), not here -- do not file a
 missing OTP behaviour under this section behind a "when a workload needs it"
 trigger.
 
@@ -736,7 +736,7 @@ trigger.
 - **IR specialization.** Count interpreter type tests provable by type-chunk
   facts in a Mix compile. Build nothing without at least a 2% ceiling.
 - **Boot snapshots.** Reopen only through the
-  [checkpoint and restore research contract](../design/checkpoint-restore.md),
+  [checkpoint and restore research contract](../design/future/checkpoint-restore.md),
   after the OS-image ladder proves a concrete workload and lifecycle. Tooling,
   serverless/unikernel, and fork-per-test consumers must share that contract;
   do not create a separate test-only format.
@@ -782,7 +782,7 @@ trigger.
   `two_node_mnesia_add_table_copy_set_master_partition_matching_otp` test must
   run on this host. The non-heal two-node and fragmented-table path
   `two_node_mnesia_frag_distributes_matching_otp` are covered; see
-  [`mnesia.md`](../design/mnesia.md).
+  [`mnesia.md`](../design/otp-surface/mnesia.md).
 - **Common Test distributed/event breadth.** Core and deep/discovery suites,
   hooks, nested parallel groups, `save_config`, skip behavior, and cover are
   differential-tested. Add `ct_peer`/`ct_master`, broader event-handler,
@@ -806,7 +806,7 @@ trigger.
 - **Dispatch encoding.** Do not retry superinstructions or threaded dispatch
   without new evidence; both regressed under the experiments recorded in the
   interpreter scope and
-  [`threaded-dispatch-feasibility.md`](../design/threaded-dispatch-feasibility.md).
+  [`threaded-dispatch-feasibility.md`](../design/jit/threaded-dispatch-feasibility.md).
 - **X-register scale.** Reopen for spawn-time evidence, not current memory use;
   the measured per-process footprint is below the memory trigger.
 - **ETS backends.** Consider CATree only under measured concurrent ETS
@@ -1098,7 +1098,7 @@ Changing these boundaries requires a fresh ADR and a real trigger.
 
 The remaining items share the current `DistEvent::SpawnRequest` /
 `PendingDistSpawnRequest` option-list representation and the behavior notes in
-`docs/upstream-footguns.md`.
+`docs/process/upstream-footguns.md`.
 
 - **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
   `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
@@ -1128,31 +1128,31 @@ The remaining items share the current `DistEvent::SpawnRequest` /
 
 ## Recurring maintenance and research
 
-- Dissolve `docs/rust-interop/` into the public four-layer split (`guides/`,
-  `concepts/`, `reference/`, internals). The directory is an artifact of the
-  interop buildout arc rather than an intended structure, so the end state is
-  no `rust-interop/` at all.
-
-  The work is editorial, not `git mv`: each numbered page carries one
-  subsystem end to end, fusing all three layers. `04-messaging.md` runs from
-  "Define a request once" (guide) through "Understand `Delivery<T>`" (concept)
-  to "Choose the right destination type" and "Trap OS signals" (reference).
-  Splitting those layers is what produces the concept pages; twelve pages pair
-  1:1 with an existing guide, and `concepts/README.md` documents each pairing
-  as the working arrangement until then.
-
-  Destinations: `11-coming-from-rust` and `12-coming-from-erlang` are
-  tutorials, so they belong in `guides/`; `cookbook.md` likewise. `13-lints`
-  is reference. `16-surface-inventory`, `17-contract-review-2026-07`,
-  `18-rustler-shim-roadmap`, and `known-issues.md` are maintainer records and
-  move to internals.
-
-  Code touchpoints, small and mechanical: the `surface_inventory.rs` xtask
-  hard-codes `docs/rust-interop/16-surface-inventory.md` as a constant, and
-  `crates/dreamvm-cli/src/lint_cmd/catalog.rs` prints `docs/rust-interop/{doc}`
-  to users at runtime. Roughly 150 further in-tree references are prose links
-  in ADRs, design docs, and crate rustdoc. Land the moves and the reference
-  updates together so no window has a dangling path.
+- `crates/dreamvm-liveview/tests/bif_string_allocations.rs` now accepts two
+  allocation counts (5 with safe cons cells, 6 with
+  `dreamvm-term/unsafe-arena`) because workspace feature unification turns that
+  feature on and no single pinned count holds in both builds. The per-static
+  encoding cost differs too (3/segment vs 4/segment), so a delta-based pin does
+  not help either. The stronger fix is to assert the invariant directly rather
+  than by counting: check that the `&str` handed to `template/1` points into
+  the caller's term bytes, and that the returned statics are the template's own
+  `&'static` pointers. That proves borrowing regardless of allocator
+  configuration. Same reasoning applies to the sibling
+  `change_tracking_allocations` and `view_ctx_message_allocations` suites,
+  which pin counts the same way and are only passing because nothing has
+  shifted their baseline yet.
+- Fold `docs/design/scheduler/sched-decomposition.md` and
+  `scheduler-environment-decomposition.md` into `multi-scheduler-runtime.md`.
+  Both are ~100 lines with no inbound references and open by deferring to it;
+  they are appendices, not documents. Left in place during the docs refactor
+  because merging prose is content work, not a move.
+- Backfill `Status:` headers on the `docs/design/` pages that lack one (26 of
+  43). The vocabulary is in `docs/stewardship/documentation.md`; `archive/` and
+  `future/` are already done. Consider a checker rule once the backfill lands.
+- Add the reachability half of `cargo xtask check-doc-links`: every tracked
+  `docs/**.md` should be reachable from `docs/README.md`. Roughly 130 files
+  fail today, mostly generated or evidence pages that want a generated index
+  rather than hand-written links. The code-reference half is already gated.
 - `examples/interop-testing/fixtures/factorial-oracle.toml` still records
   `otp_version = "29.0.1"`; it was not regenerated when the pin moved to
   29.0.5. The values are patch-stable so no test is wrong, but the provenance

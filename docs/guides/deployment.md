@@ -8,7 +8,7 @@ directory, and no shared objects to locate at startup.
 This guide covers running that executable as a long-lived node, the alternative
 path for an existing Mix release, and how to check an installation.
 
-Read [known limitations](../known-limitations.md) before committing to a
+Read [known limitations](../reference/known-limitations.md) before committing to a
 deployment.
 
 ## Running a node
@@ -57,7 +57,7 @@ This parses the configuration and application metadata and exits. Worth wiring
 into CI, since a configuration error found at deploy time is found during an
 outage window.
 
-The [`dream.toml` reference](../dream-toml-schema.md) documents the fields.
+The [`dream.toml` reference](../reference/dream-toml-schema.md) documents the fields.
 
 ## Running an existing Mix release
 
@@ -106,20 +106,20 @@ DREAM boots and runs, verified by the acceptance suite:
   trees, crashing and restarting correctly.
 - **Cross-language calls** — Rust, Erlang, Elixir, and Gleam in one executable.
 
-[What works end-to-end today](../what-works.md) names the test or example
+[What works end-to-end today](../reference/what-works.md) names the test or example
 behind each claim.
 
 DREAM is pre-1.0 with open compatibility, packaging, and performance work.
 Treat it as something to evaluate and pilot rather than a drop-in production
-default, and read [known limitations](../known-limitations.md) first.
+default, and read [known limitations](../reference/known-limitations.md) first.
 
 ## What to read next
 
 This guide is the orientation. Two longer references pick up where it stops:
 
-- [Deployment reference](../deploy-guide.md) — the full process contract, plus
+- [Deployment reference](../reference/operations/deployment.md) — the full process contract, plus
   worked `systemd` units and Kubernetes manifests.
-- [Mix release reference](../mix-release-guide.md) — release discovery,
+- [Mix release reference](../reference/operations/mix-releases.md) — release discovery,
   configuration overrides, the generated `bin/my_app` script, `vm.args`
   compatibility, and rolling replacement.
 
@@ -130,4 +130,4 @@ Then:
 - [Observability](observability.md) — logging, inspection, crashdumps, probes.
 - [Application assembly](assembly.md) — producing the executable you deploy.
 - [Troubleshooting](troubleshooting.md) and the
-  [diagnostic runbook](../diagnostic-runbook.md) when something will not start.
+  [diagnostic runbook](../reference/operations/diagnostics.md) when something will not start.

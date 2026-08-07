@@ -47,6 +47,6 @@ The program checks the result of `Vm::stop`; `Drained` means DREAM completed
 graceful shutdown before its configured deadline.
 
 Next, read the
-[Rust interop guide](../../docs/rust-interop/11-coming-from-rust.md) to choose
+[Rust interop guide](../../docs/guides/coming-from-rust.md) to choose
 between typed services, async processes, scheduler fibers, and bounded OS
 threads.

@@ -830,7 +830,7 @@ fn exit_interrupt_adopts_completed_process_local_result() {
 /// A2 counterpart: an exit signal that lands while the op is STILL PENDING
 /// keeps the documented `{error, closed}` abandon (the deliberate promptness
 /// deviation described under "Exit signals while trapped" in
-/// `docs/design/native-boundary-substrate.md`). The recv
+/// `docs/design/native/native-boundary-substrate.md`). The recv
 /// future here is the real one, genuinely pending (no data was written), so
 /// the poll-once observes `Pending` for real.
 #[test]

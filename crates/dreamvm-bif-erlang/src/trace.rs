@@ -783,7 +783,7 @@ thread_local! {
     /// module + state, but running the module's `enabled/3` + `trace/5` callbacks
     /// means applying loaded bytecode on a scheduled process -- which only the
     /// scheduler (L8) can spawn (the native-callback-into-BEAM transient applier,
-    /// `docs/design/native-callback-into-beam.md`). This thread-local is the
+    /// `docs/design/native/native-callback-into-beam.md`). This thread-local is the
     /// seam, mirroring [`PENDING_IP_TRACE`]: the emit path pushes a decomposed
     /// [`ModuleTraceIntent`] here, and the scheduler drains it post-slot and
     /// spawns the appliers. Same-slot drain keeps the VM terms valid (no

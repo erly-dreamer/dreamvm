@@ -184,7 +184,7 @@ pub(crate) fn value_atom_term() -> Term {
 // `reverse/1,2`, `subtract/2`, and `member/2` retain process-owned continuation
 // state and charge completed slices. Other proportional operations declare a
 // `#[bif(cost = "len(argN) / D")]` cost (K3 Gap B,
-// `docs/design/reduction-cost-model.md`) and carry post-return reduction debt.
+// `docs/design/scheduler/reduction-cost-model.md`) and carry post-return reduction debt.
 //
 // The constant below is the residual flat charge for the *non-trapping* linear
 // lists BIFs (`flatten/1`, `last/1`, `min/1`, `delete/2`, ...) -- the ones OTP

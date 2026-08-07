@@ -17,7 +17,7 @@
 //! `ranch_echo_protocol` handshake + recv/send echo -> a client gen_tcp
 //! round-trip. That empirical run confirmed NO additional BIF gaps beyond the
 //! B1/B2/B3 blockers that already landed (prim_tty kernel supervisor,
-//! file_server_2, erpc host). See `docs/process/ranch-verify-investigation.md`.
+//! file_server_2, erpc host).
 //!
 //! Vendoring 17 third-party ranch modules into the fixture tree is dep-mgmt
 //! churn, not a fixture concern; this committed fixture reproduces ranch's

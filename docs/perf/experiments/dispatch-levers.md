@@ -16,7 +16,7 @@ behind `&mut Dispatcher`: **pointer-resident, not register-resident**, the fact
 that kills the classic threaded-code win.
 
 Already tried and REVERTED/CLOSED (see `dreamvm-interp.md` "Gate-2 dispatch",
-`docs/design/threaded-dispatch-feasibility.md`, 2026-06-14):
+`docs/design/jit/threaded-dispatch-feasibility.md`, 2026-06-14):
 - **superinstructions**: cut dispatch count ~9% but **regressed fib +8-19%**
   by perturbing LLVM's layout of the inlined match (the C12-C16 codegen ceiling).
 - **Move-elim**: CLOSED; erlc already coalesces, zero moves on the real corpus.

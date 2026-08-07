@@ -374,7 +374,7 @@ discipline applied to perf: the opposite of a silent scope cut.
   gate (the `unsafe-threaded-dispatch` gate named in `performance-bar.md`).
 - `docs/perf/status.md`: the re-measurement this
   ADR re-adjudicates; gets the trigger-refinement + microbench-floor note.
-- `docs/stewardship/performance-bar.md`, `docs/design/02-roadmap.md`:
+- `docs/stewardship/performance-bar.md`, `docs/design/roadmap.md`:
   get the fib microbench-floor note.
 - `crates/dreamvm-interp/src/lib.rs` (`dispatch_loop`, `dispatch_instr`):
   the switch-over-enum dispatch this ADR identifies as the un-pulled

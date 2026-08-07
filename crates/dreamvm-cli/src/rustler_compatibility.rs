@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const SCHEMA_VERSION: u32 = 1;
 const PROFILE: &str = "rustler-0.37.4-high-level-source-shim";
-const LEDGER_AUTHORITY: &str = "docs/rust-interop/18-rustler-shim-roadmap.md";
+const LEDGER_AUTHORITY: &str = "docs/plans/rustler-shim-ledger.md";
 const LEDGER_SCOPE: &str = "coarse profile summary; executable inventory and limitations, not terminal conformance certification";
 
 #[derive(Debug, Serialize)]

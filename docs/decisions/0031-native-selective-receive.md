@@ -6,7 +6,7 @@ Date: 2026-07-11
 Relates to: ADR 0029 (the v0.8 interop architecture: this is
 companion ADR 4 of its four), ADR 0025 (the native-call boundary that
 owns the `NativeOutcome` protocol), ADR 0030 (the exit-interrupt seam
-this reuses). Implements `docs/design/native-boundary-substrate.md`
+this reuses). Implements `docs/design/native/native-boundary-substrate.md`
 Part 3.2 (the reserved `AwaitMailbox` variant) and corrects its
 mechanism paragraph.
 

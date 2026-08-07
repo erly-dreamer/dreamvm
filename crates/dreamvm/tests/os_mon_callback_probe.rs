@@ -25,7 +25,7 @@
 //! SHAPE + invariant RANGES (the O-1..O-5 discipline), not exact equality.
 //!
 //! NOT a full Phoenix/LiveDashboard web boot -- that acceptance smoke is heavy
-//! and flaky and is tracked separately (see `docs/design/os-mon.md`). This
+//! and flaky and is tracked separately (see `docs/design/otp-surface/os-mon.md`). This
 //! probe proves the data LiveDashboard needs is available without a web boot.
 //!
 //! ## OTP dependency chain

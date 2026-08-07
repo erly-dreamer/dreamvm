@@ -20,7 +20,7 @@ thiserror          = { workspace = true }
 # In-process dist/ETF codec micro-bench (`benches/dist_codec.rs`): the
 # per-message encode/decode floor beneath the network RTT (the optional
 # criterion companion to scripts/perf-dist-throughput.sh; see
-# docs/design/remaining-perf-rigs.md Section 1.6).
+# docs/design/testing/remaining-perf-rigs.md Section 1.6).
 criterion = { workspace = true }
 # The dist-codec bench pins identity mint/copy/encode allocation counts before
 # Criterion runs, using the same bench-only counting allocator as dreamvm-nif.

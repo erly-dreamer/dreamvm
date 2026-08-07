@@ -82,7 +82,7 @@ resources are capped, and which communication paths remain open.
 In-process capability restriction is a reasonable thing to want and would
 reduce accidental authority, but it needs its own design rather than being
 inferred from VM-owned state. Neither exists today, and
-[known limitations](../known-limitations.md) records that as a gap rather than
+[known limitations](../reference/known-limitations.md) records that as a gap rather than
 a roadmap item.
 
 ## Related

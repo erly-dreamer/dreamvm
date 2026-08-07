@@ -96,7 +96,11 @@ impl std::fmt::Display for ImportError {
                  the caller's stack (demote it off `inline`)"
             ),
             Self::Timeout => f.write_str("import timed out"),
-            Self::Unavailable => f.write_str("import requires a BEAM-enabled runtime"),
+            Self::Unavailable => f.write_str(
+                "import requires a BEAM-enabled runtime; this build selected \
+                 `native-processes` without the default `beam` feature on \
+                 `dreamvm-native`",
+            ),
             Self::Decode(e) => write!(f, "import reply decode failed: {e}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),

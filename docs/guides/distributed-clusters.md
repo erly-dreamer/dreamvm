@@ -4,9 +4,16 @@ Distribution lets several VM instances — nodes — behave as one system.
 Processes send messages across node boundaries with the same syntax they use
 locally, and nodes can monitor each other for failure.
 
-DREAM speaks the Erlang distribution protocol, so a DREAM node clusters with
-other DREAM nodes and the ordinary distributed libraries (`pg`, `global`,
-`mnesia`) work on top of it.
+DREAM speaks the Erlang distribution protocol, so the ordinary distributed
+libraries (`pg`, `global`, `mnesia`) work on top of it.
+
+**A DREAM node clusters with stock Erlang/OTP nodes**, not only with other
+DREAM nodes. That matters for migration: you can introduce a DREAM node into an
+existing cluster and move work across gradually, rather than converting
+everything at once. The acceptance suite exercises this directly — several
+cross-node differentials start a real `erl` node and a DREAM node together and
+compare their behaviour, covering ping, aliases, monitors, cross-node exits,
+`pg` scopes, and startup ordering.
 
 ## Location transparency, and its limits
 
@@ -100,15 +107,15 @@ The acceptance suite exercises clustered scenarios:
 - **Distributed storage** — `global` names and `mnesia` converging after
   partitions and node churn.
 
-[What works end-to-end today](../what-works.md) names the test behind each.
+[What works end-to-end today](../reference/what-works.md) names the test behind each.
 
 ## What to read next
 
 - [Trust and isolation boundaries](../concepts/trust-and-isolation.md) — what
   the cookie does and does not protect.
 - [Deployment](deployment.md) — running the nodes you are clustering, and the
-  [deployment reference](../deploy-guide.md) for `systemd` and Kubernetes.
-- [Diagnostic runbook](../diagnostic-runbook.md) — when a node will not join,
+  [deployment reference](../reference/operations/deployment.md) for `systemd` and Kubernetes.
+- [Diagnostic runbook](../reference/operations/diagnostics.md) — when a node will not join,
   or cross-node messages do not arrive.
 - [Phoenix and LiveView](phoenix-liveview.md) — the fullest clustered example.
 - [Observability](observability.md) — watching a cluster in production.

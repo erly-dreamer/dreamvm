@@ -59,7 +59,7 @@ impl Pole for CanSuspend {
     label = "this verb parks the process, which a BIF must never do",
     note = "a BIF expresses waiting through its return value, never by parking. \
             Use a trapping or dirty BIF, or move the work into a process home; \
-            see docs/rust-interop/03-env-and-suspend.md"
+            see docs/reference/rust-sdk/env-and-suspend.md"
 )]
 pub trait IsSuspendable: Pole {}
 

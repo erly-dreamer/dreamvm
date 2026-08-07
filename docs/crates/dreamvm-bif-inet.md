@@ -159,7 +159,7 @@ readback can remain at interface `0` on little-endian hosts. Membership host
 errors are suppressed by the classic driver as well; malformed values and
 socket-family mismatches still return `{error, einval}`.
 The byte order and error-propagation problem is
-[noted for upstream](../upstream-issues.md#otp-inet-ipv6-multicast-if-write).
+[noted for upstream](../process/upstream-issues.md#otp-inet-ipv6-multicast-if-write).
 
 `gen_udp:connect/3` connects the host datagram socket as well as recording the
 default peer for `send/2`. The host therefore discards datagrams from other
@@ -340,7 +340,7 @@ claims that the behavior is permanently out of scope.
   not fabricate that value or claim an exact differential for the named
   getter; raw `IPV6_MULTICAST_IF` reads are deterministic and cover the actual
   descriptor state. The driver buffer defect is
-  [noted for upstream](../upstream-issues.md#otp-inet-ipv6-multicast-if-read).
+  [noted for upstream](../process/upstream-issues.md#otp-inet-ipv6-multicast-if-read).
 - Store-only option audit (classic inet `SoftOpts`). The kernel-backed options
   (`nodelay`, `keepalive`, `reuseaddr`, `linger`, `tos`/`ttl`/`tclass`,
   `keepcnt`/`keepidle`/`keepintvl`, `user_timeout`, `sndbuf`/`recbuf`,
@@ -437,7 +437,7 @@ claims that the behavior is permanently out of scope.
   native integers and structured legacy maps remain valid there. IPv6 `tclass`
   is an integer written and read on the live descriptor; despite `socket.erl`'s
   type doc naming a boolean, the NIF encodes it through `esock_setopt_int_opt`
-  ([noted for upstream](../upstream-issues.md#otp-socket-ipv6-tclass-doc-type)).
+  ([noted for upstream](../process/upstream-issues.md#otp-socket-ipv6-tclass-doc-type)).
   IPv6 multicast hops and interface reads return the live value; membership
   joins reach `IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP`, and the set-only
   membership options report OTP's `invalid` socket-option error on a `getopt`.

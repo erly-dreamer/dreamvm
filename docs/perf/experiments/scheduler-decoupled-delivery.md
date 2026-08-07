@@ -102,6 +102,6 @@ The per-scheduler channel remains a control and wake transport; it is not the
 message-ordering point. Migration requests, introspection, and code checks stay
 there because they act on scheduler-owned state rather than a process inbox.
 
-See the [multi-scheduler design](../../design/multi-scheduler-runtime.md) for the
+See the [multi-scheduler design](../../design/scheduler/multi-scheduler-runtime.md) for the
 runtime composition and the [`dreamvm-sched` crate documentation](../../crates/dreamvm-sched.md)
 for the maintained scheduler contract.

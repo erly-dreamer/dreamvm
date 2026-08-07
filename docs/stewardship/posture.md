@@ -26,7 +26,7 @@ and alternative execution homes are additive.
 
 DREAM is pre-1.0. `v0.7.0` is the latest tagged internal milestone, and v0.8 is
 finishing the Rust and BEAM interoperability program. The
-[roadmap](../design/02-roadmap.md) describes shipped milestones and the current
+[roadmap](../design/roadmap.md) describes shipped milestones and the current
 release outcome. ADR 0007 defines the later 1.0 stability commitment.
 
 Before 1.0, the better API design wins and obsolete variants are removed.
@@ -54,7 +54,7 @@ not describe an intended future package as today's manifest behavior.
   majority, not the cautious minority.
 
 The current parity defaults and their remaining work live in
-[`otp-parity-gaps.md`](../otp-parity-gaps.md).
+[`otp-parity-gaps.md`](../reference/otp-parity-gaps.md).
 
 ## Working disciplines
 

@@ -139,7 +139,7 @@ dreamvm crashdump erl_crash.dump.cbor \
   | jq '.processes[] | select(.message_queue_len > 100)'
 ```
 
-The [diagnostic runbook](../diagnostic-runbook.md) has more investigation
+The [diagnostic runbook](../reference/operations/diagnostics.md) has more investigation
 recipes.
 
 ## Health probes and resource counts
@@ -170,10 +170,10 @@ they do on OTP.
 
 ## What to read next
 
-- [Operator observability reference](../operator-observability.md) — the full
+- [Operator observability reference](../reference/operations/observability.md) — the full
   logging surface, the recent-event buffer, crashdump detail, external probes,
   and current limits.
-- [Diagnostic runbook](../diagnostic-runbook.md) — symptom-first triage for a
+- [Diagnostic runbook](../reference/operations/diagnostics.md) — symptom-first triage for a
   live problem.
 - [Deployment](deployment.md) — configuration and health checking in context.
 - [Performance and scheduling](performance.md) — what the numbers above mean.

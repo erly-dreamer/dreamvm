@@ -168,7 +168,7 @@ against a change, build both sides and interleave; read `instructions:u`
 
 - `nif-abi.md`: the boundary perf program (source of the B1-B4 bench ids) and
   the NIF-1/NIF-2 track that shipped these seams.
-- `docs/rust-interop/09-acceptance.md` gate 2: the GATES-vs-REPORTS split this
+- `docs/reference/rust-sdk/acceptance.md` gate 2: the GATES-vs-REPORTS split this
   file's "self-relative, never a ratio" rule comes from.
 - `docs/perf/README.md`: counters-are-the-verdict measurement discipline.
 - `bif_dispatch.rs` (`dreamvm-bif-erlang`): the v0.2-era general dispatch

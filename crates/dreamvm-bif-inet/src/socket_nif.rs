@@ -764,7 +764,7 @@ impl SocketCounters {
 /// owning process exits, when [`PrimSocketRegistry::close_owned_by`] reclaims it.
 /// A pure-BEAM program observes the same `info/1` map either way; only the
 /// internal retention duration differs. This is an additive difference recorded
-/// in the crate scope doc and `docs/rust-interop/known-issues.md`.
+/// in the crate scope doc and `docs/process/rust-interop-known-issues.md`.
 ///
 /// The snapshot is dropped from the live `slots` map, so every other operation
 /// still sees the handle as closed (`get_slot` misses -> `{error, closed}`) and

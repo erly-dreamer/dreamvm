@@ -147,10 +147,10 @@ cargo xtask check-compat-matrix
 
 `bif-gap-sweep` enumerates OTP modules DREAM does not yet implement
 and lists any new MFAs.  `check-compat-matrix` cross-checks
-`docs/beam-compat-matrix.md` against the BIF registry; new OTP
+`docs/reference/beam-compat-matrix.md` against the BIF registry; new OTP
 modules that have no matrix row will surface as MISSING findings.
 
-Update `docs/beam-compat-matrix.md` to reflect the new OTP surface.
+Update `docs/reference/beam-compat-matrix.md` to reflect the new OTP surface.
 New BIFs that DREAM does not yet implement should be added as
 `unimplemented` rows.
 
@@ -307,7 +307,7 @@ cargo xtask bif-gap-sweep
 cargo xtask check-compat-matrix
 ```
 
-For each MISSING finding: add a row to `docs/beam-compat-matrix.md`
+For each MISSING finding: add a row to `docs/reference/beam-compat-matrix.md`
 with the correct module name and initial status (`unimplemented` if
 not yet implemented, or the correct status if it is).
 

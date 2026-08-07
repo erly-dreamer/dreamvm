@@ -22,7 +22,7 @@ The identical shim-spill mechanic `get_list`/`put_list` already ship:
 
 ### Corpus unlock (static model, confirmed)
 
-`docs/perf/rigs/admission_corpus_analyze.escript` updated to admit the Y operand
+`scripts/perf-rigs/admission_corpus_analyze.escript` updated to admit the Y operand
 on those three opcodes, re-run over the 8-app OTP-29.0.1 corpus (stdlib, kernel,
 compiler, ssl, public_key, syntax_tools, parsetools, runtime_tools):
 

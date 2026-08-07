@@ -38,7 +38,7 @@ defmodule DreamAcceptanceWeb.Router do
 
     live("/", PageLive, :index)
 
-    # See docs/rust-interop/09-acceptance.md for the Tokenboard walkthrough.
+    # See docs/reference/rust-sdk/acceptance.md for the Tokenboard walkthrough.
     live("/tokenboard", TokenboardLive, :index)
   end
 

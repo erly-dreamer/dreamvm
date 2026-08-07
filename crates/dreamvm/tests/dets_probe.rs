@@ -29,9 +29,6 @@
 //! dets:close/1   -> dets_server:close/1
 //! ```
 //!
-//! ## See also
-//!
-//! `docs/process/dets-readiness-investigation.md`
 
 use std::sync::Arc;
 
@@ -210,7 +207,7 @@ fn dets_open_insert_lookup_close() {
              Steps: AC boot / open_file / insert / lookup / close\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace.\n\
-             See docs/process/dets-readiness-investigation.md for the dependency chain."
+             See the module header for the dependency chain."
         );
     }
 }

@@ -1,7 +1,7 @@
 # Gate-2 A0 checkpoint, versioned dispatch slots: measurement + corpus verdict
 
 2026-07-17, agent lane (pool slot 4). The A0 increment of
-`docs/design/gate2-jit-program.md`: one versioned per-MFA dispatch slot, one
+`docs/design/archive/gate2-jit-program.md`: one versioned per-MFA dispatch slot, one
 interpreter trampoline, one hot compiled caller over a real non-inlinable
 callee through its own frame, reload/purge correctness, and this interleaved
 performance + corpus-coverage verdict.
@@ -112,7 +112,7 @@ it faithfully: the 359 modules actually LOADED during an app-only
 offline; captured via `mix run -e ':code.all_loaded()'` after a forced app
 recompile; composition: elixir 103, kernel 50, stdlib 49, mix 46, compiler
 43, ssl 23, inets 11, plug 6, logger 4, app 2, crypto 1). 354 of them
-disassemble; `docs/perf/rigs/admission_corpus_analyze.escript` (unchanged)
+disassemble; `scripts/perf-rigs/admission_corpus_analyze.escript` (unchanged)
 ran over that set:
 
 - 23,347 functions, 4,278 body-recursive; accepted today 536 (12.5%).

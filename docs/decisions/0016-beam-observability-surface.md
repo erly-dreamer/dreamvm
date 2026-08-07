@@ -47,7 +47,7 @@ introspection routes a typed request to the target's owner, which snapshots
 the process and replies without sharing `ProcessImpl` across scheduler
 threads. Process-code scans use the same transport with a frame-scan operation
 and fan-out/collect coordination for purge. The full protocol is described in
-[`observability-o4-introspection.md`](../design/observability-o4-introspection.md).
+[`observability-o4-introspection.md`](../design/observability/observability-o4-introspection.md).
 
 Container-independent trace flags, registries, match specifications,
 timestamps, and message builders live in the layer-5 `dreamvm-trace` crate.
@@ -107,9 +107,9 @@ need to reside on the same scheduler.
 
 ## References
 
-- [BEAM observability](../design/beam-observability-surface.md)
-- [Process introspection](../design/observability-o4-introspection.md)
-- [Profiler guide](../profilers-guide.md)
+- [BEAM observability](../design/observability/beam-observability-surface.md)
+- [Process introspection](../design/observability/observability-o4-introspection.md)
+- [Profiler guide](../reference/operations/profiling.md)
 - [BEAM compatibility](../stewardship/beam-compatibility.md)
 - [Scope and completeness](../stewardship/scope-and-completeness.md)
 - ADR 0005 for crate scope documents

@@ -7,7 +7,7 @@
 //! Verifies graceful drain (`ShutdownOutcome::Drained`) on `Vm::stop_blocking`.
 //!
 //! See `README.md` for the runnable story and
-//! `docs/rust-interop/11-coming-from-rust.md` for choosing between typed
+//! `docs/guides/coming-from-rust.md` for choosing between typed
 //! services, async processes, fibers, and threads.
 
 use std::time::Duration;

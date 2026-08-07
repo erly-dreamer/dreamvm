@@ -16,7 +16,7 @@
 //! then hands the slot back here), and the two contained `Term`s drop on the
 //! same iterative spine walk as the `Box` path. Only WHERE the 16 bytes go
 //! changes (free-list vs the global allocator), never WHEN the head/tail drop.
-//! See `docs/design/c4-cons-arena.md` section 3.
+//! See `docs/design/term/c4-cons-arena.md` section 3.
 //!
 //! # Unsafe posture (ADR 0009 + the `tagged.rs` discipline)
 //!
@@ -76,7 +76,7 @@
 //! remote-free stack, drained by the owner on its next allocation -- or, when the
 //! owning pool is already gone, decrements the slab's published `post_drop_live`
 //! count and reclaims the slab storage once it hits zero. No cell is leaked,
-//! double-freed, or used after free. See `docs/design/c4-cons-arena.md` sections
+//! double-freed, or used after free. See `docs/design/term/c4-cons-arena.md` sections
 //! 3.3 and 9.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -49,7 +49,7 @@
 //! [`dreamvm_process::Inbox`] (chunk 1), and the receive-time `drain_signals`
 //! folds a converted Exit/DOWN signal into the message queue AT ITS ARRIVAL
 //! SLOT instead of the tail (chunk 2), matching OTP `convert_to_msg`. See
-//! `docs/design/signal-message-arrival-ordering.md`. This test was committed
+//! `docs/design/otp-surface/signal-message-arrival-ordering.md`. This test was committed
 //! RED first and pins the invariant against regression.
 
 use dreamvm_atom_table::AtomTable;

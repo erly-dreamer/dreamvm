@@ -363,7 +363,7 @@ regression), and it delivered the compute unlock (fib 1.5x, was neutral).
 Remaining before default-on: the residual attribution above, mutual/general
 recursion (increment 2), and the Tier-2 Y-operand inline load that widens the
 recursion win. This doc is (1)'s scope; the A/B rig is the three escripts in
-`docs/perf/rigs/` plus the `dreamvm run` fixture A/B above.
+`scripts/perf-rigs/` plus the `dreamvm run` fixture A/B above.
 
 ## Residual attribution round 1 (2026-07-02, frame-pointer perf on pingpong.escript)
 

@@ -20,7 +20,7 @@ CRC-32 of every result. Decode counts the members in every decoded top-level
 object. All six answers matched. The crate's 111-test suite, including the
 pinned jiffy oracle, also passed.
 
-The commands use `docs/perf/rigs/nif_perf.erl`. The maintained large-payload
+The commands use `scripts/perf-rigs/nif_perf.erl`. The maintained large-payload
 rows are available through `scripts/perf-nif.sh`; the size sweep called
 `jiffy_encode/2` and `jiffy_decode/2` directly with the counts below.
 

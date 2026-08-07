@@ -44,7 +44,6 @@ From this directory:
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --locked \
   --output build/bin/native-extension
 ./build/bin/native-extension erl -noshell -eval '

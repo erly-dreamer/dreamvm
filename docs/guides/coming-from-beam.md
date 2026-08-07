@@ -58,7 +58,7 @@ confirms that an Erlang integer list is intended. Typed BIF, import, and
 application-environment signatures use `ByteList` for the same list shape;
 use `Bytes` for `binary()`.
 
-See [Terms and codecs](02-terms-and-codec.md) for maps, structs, enums,
+See [Terms and codecs](../reference/rust-sdk/terms-and-codec.md) for maps, structs, enums,
 borrowed values, large integers, and error paths.
 
 ## Put the service under an OTP supervisor
@@ -186,7 +186,7 @@ Native services have four useful shapes:
 
 Do not run an ordinary blocking function on a scheduler fiber. Fiber waits
 cooperate with DREAM only through the fiber API; arbitrary blocking work holds
-the scheduler thread. The [process homes guide](01-tiers.md) covers the
+the scheduler thread. The [process homes guide](../reference/rust-sdk/process-homes.md) covers the
 current contracts.
 
 Rust state machines often use an enum and an exhaustive `match`, but that does
@@ -206,7 +206,7 @@ contents.
 Assembly makes applications available on the code path; it does not start
 them merely because they are bundled. Start them through the OTP application
 controller using daemon configuration, `--start APP`, or application code.
-See [Building a mixed application](07-assembly.md) for the manifest and runtime
+See [Building a mixed application](../reference/rust-sdk/assembly.md) for the manifest and runtime
 profiles.
 
 Generated binaries route their embedded `erl`, `elixir`, `iex`, `mix`, `erlc`,
@@ -242,10 +242,10 @@ around dynamic loading require a port or another process boundary.
 The [ported-NIF example](../../examples/ported-nif/) keeps one Elixir wrapper
 intact, runs its checked Rustler source subset through the shim, and compares a
 hand-written DREAM implementation against the same corpus. Review [Known
-limitations](../known-limitations.md) before porting an application that
+limitations](../reference/known-limitations.md) before porting an application that
 depends on native extensions, distribution, or deep runtime inspection.
 
-[Writing native functions](19-native-functions.md) shows both authoring doors,
+[Writing native functions](../reference/rust-sdk/native-functions.md) shows both authoring doors,
 including the `rustler_shim = true` manifest, supported Rustler subset, typed
 DREAM-native alternative, and scheduler-cost rules.
 
@@ -254,8 +254,8 @@ DREAM-native alternative, and scheduler-cost rules.
 - [Testing Erlang and Rust together](../../examples/interop-testing/)
 - [Erlang and Rust in one executable](../../examples/erlang-interop/)
 - [Supervised counter](../../examples/supervised-counter/)
-- [Write native functions or use the Rustler shim](19-native-functions.md)
-- [Messaging](04-messaging.md)
-- [Calling Erlang and Elixir from Rust](06-imports.md)
-- [Failures and cancellation](05-lifecycle.md)
-- [Building a mixed application](07-assembly.md)
+- [Write native functions or use the Rustler shim](../reference/rust-sdk/native-functions.md)
+- [Messaging](../reference/rust-sdk/messaging.md)
+- [Calling Erlang and Elixir from Rust](../reference/rust-sdk/imports.md)
+- [Failures and cancellation](../reference/rust-sdk/lifecycle.md)
+- [Building a mixed application](../reference/rust-sdk/assembly.md)

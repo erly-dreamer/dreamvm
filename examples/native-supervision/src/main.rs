@@ -8,7 +8,7 @@
 //! registered name to the replacement pid without caller-side churn.
 //!
 //! See `README.md` for the runnable story and
-//! `docs/rust-interop/11-coming-from-rust.md` for the process APIs and
+//! `docs/guides/coming-from-rust.md` for the process APIs and
 //! feature sets.
 
 use std::sync::{

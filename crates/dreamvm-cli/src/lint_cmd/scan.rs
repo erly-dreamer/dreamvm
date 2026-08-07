@@ -1,5 +1,5 @@
 //! The Tier-A syn scanner: parse a native `.rs` and walk it for the footgun
-//! shapes the catalog's `Tier::A` lints name (E6, `docs/rust-interop/13-lints.md`).
+//! shapes the catalog's `Tier::A` lints name (E6, `docs/reference/native-lints.md`).
 //!
 //! The scan is deliberately syntactic and scope-anchored. A lint fires only
 //! when a distinctive call/macro/literal appears inside the scope its footgun

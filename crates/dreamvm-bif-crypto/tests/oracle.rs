@@ -434,7 +434,7 @@ fn hash_shake_via_hash2_returns_default_length_digest() {
 /// (`lib/crypto/c_src/hash.c:583`). Above it OTP succeeds and returns the
 /// digest followed by uninitialised heap memory, which differs between runs;
 /// DREAM deliberately raises instead of reproducing that. Both are recorded in
-/// `docs/upstream-issues.md`.
+/// `docs/process/upstream-issues.md`.
 #[test]
 fn hash_xof_with_a_fixed_algo_at_the_wrong_length_raises() {
     let bif_table = BifTable::new();

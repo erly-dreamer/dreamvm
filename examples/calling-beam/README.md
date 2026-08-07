@@ -97,5 +97,5 @@ as `erlang:atom_to_list/1` wins over the `nif_error` stub in `erlang.beam`.
   guide this example belongs to.
 - [Calling Rust from BEAM](../../docs/guides/calling-rust-from-beam.md) covers
   the other direction.
-- [Calling BEAM functions from Rust](../../docs/rust-interop/06-imports.md) is
+- [Calling BEAM functions from Rust](../../docs/reference/rust-sdk/imports.md) is
   the complete API reference for imports, eval, and their error contracts.

@@ -153,9 +153,9 @@ mismatch is intentional for the executable being inspected.
 
 - [Rustler or DREAM-native?](../guides/rustler-vs-native.md) explains the
   safety, runtime, and migration tradeoffs.
-- [Native functions](../rust-interop/19-native-functions.md) shows both
+- [Native functions](../reference/rust-sdk/native-functions.md) shows both
   authoring paths.
-- [Assembling an application](../rust-interop/07-assembly.md) documents
+- [Assembling an application](../reference/rust-sdk/assembly.md) documents
   `rustler_shim = true`.
 - [Native cost declaration census](native-cost-census.md) reports every
   native cost row, not only Rustler-authored rows.

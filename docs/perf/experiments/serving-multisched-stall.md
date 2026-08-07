@@ -146,7 +146,7 @@ case. Tests must create a genuinely process-owned boxed value at runtime; a
 source literal can hide the defect by entering shared literal storage before
 the test begins.
 
-`docs/perf/rigs/trace_config_uaf.escript` is the permanent AddressSanitizer
+`scripts/perf-rigs/trace_config_uaf.escript` is the permanent AddressSanitizer
 probe for the configuration stores. It creates boxed values in a child process,
 lets that process exit, then reads and traverses every retained value.
 
@@ -159,7 +159,7 @@ RUSTFLAGS="-Zsanitizer=address" \
 ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
   DREAM_OTP_ROOT=<pinned-otp-root> \
   DREAM_BIN=<asan-dreamvm> \
-  <asan-dreamvm> escript docs/perf/rigs/trace_config_uaf.escript
+  <asan-dreamvm> escript scripts/perf-rigs/trace_config_uaf.escript
 ```
 
 Run that probe alongside the multi-scheduler serving, ETS, large-binary, and

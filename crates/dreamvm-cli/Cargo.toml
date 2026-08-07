@@ -7,7 +7,7 @@ license.workspace = true
 description = "The DREAM command-line entry point: run a .beam, the erl-style daemon node-runner, the interactive erl shell, cluster/doctor probes, and crashdump inspection"
 
 # The bulk of the CLI is a library so `dreamvm build` (E1 assembly,
-# docs/rust-interop/07-assembly.md) can generate a thin bin crate that links
+# docs/reference/rust-sdk/assembly.md) can generate a thin bin crate that links
 # the operator's declared native crates and delegates to `dreamvm_cli::run()`.
 # The `dreamvm` binary itself is a three-line shim over the same entry point.
 [lib]
@@ -108,7 +108,7 @@ zip = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 ureq = { workspace = true }
-# `dreamvm lint` / the `dreamvm build` warn hook (E6, docs/rust-interop/13-lints.md):
+# `dreamvm lint` / the `dreamvm build` warn hook (E6, docs/reference/native-lints.md):
 # the Tier-A footgun scanner parses each native `.rs` with `syn` and walks it with
 # the `visit` recursor. `span-locations` on `proc-macro2` turns node spans into the
 # file:line:col a finding reports. `serde_json` reads `cargo metadata` to locate a

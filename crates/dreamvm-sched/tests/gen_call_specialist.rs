@@ -1,5 +1,5 @@
 //! v0.8 C2: the in-scheduler gen_call specialist proof -- call-over-A5-await
-//! end-to-end (`docs/rust-interop/04-messaging.md`; the increment's gate, and
+//! end-to-end (`docs/reference/rust-sdk/messaging.md`; the increment's gate, and
 //! A5's v0.8-gating consumer).
 //!
 //! A native client parks on the A5 `NativeOutcome::AwaitMailbox` seam watching

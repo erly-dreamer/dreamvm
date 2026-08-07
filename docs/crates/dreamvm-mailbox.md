@@ -38,7 +38,7 @@ The value crate does not impose a mailbox limit. DREAM's optional
 `[resilience] max_message_queue_len` limit is scheduler policy and defaults to
 off, preserving OTP's unbounded message-count behavior. On-heap mailbox terms
 participate in `max_heap_size` accounting; off-heap mailbox fragments do not,
-matching OTP. See [mailbox OOM resilience](../design/mailbox-oom-resilience.md)
+matching OTP. See [mailbox OOM resilience](../design/otp-surface/mailbox-oom-resilience.md)
 for the operator-facing behavior and compatibility boundary.
 
 ## Boundaries

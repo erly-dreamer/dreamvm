@@ -15,7 +15,7 @@
 #   the run doc (docs/perf/runs/nif-perf-floor-*.md).
 #
 #   Each row drives both VMs through the SAME `nif_perf.beam` (compiled fresh
-#   from docs/perf/rigs/nif_perf.erl by the pinned erlc, so both VMs execute
+#   from scripts/perf-rigs/nif_perf.erl by the pinned erlc, so both VMs execute
 #   identical bytecode) with the SAME entry + args, printing one comparable
 #   answer (a fold that any conforming impl reproduces) so every row is also a
 #   mini-differential. Each VM's boot-only counters are subtracted per-metric.
@@ -72,7 +72,7 @@ JIFFY_EBIN="${JIFFY_EBIN:-$HOME/.cache/dream-nif-perf/jiffy_build/_build/default
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
-RIG_SRC="$ROOT/docs/perf/rigs/nif_perf.erl"
+RIG_SRC="$ROOT/scripts/perf-rigs/nif_perf.erl"
 
 # Per-row sizes (env-overridable). Sized to clear the boot floor; the rig
 # prints each row's boot share and flags a boot-dominated row.

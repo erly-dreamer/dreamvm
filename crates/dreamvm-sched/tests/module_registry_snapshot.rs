@@ -1,6 +1,6 @@
 //! `ModuleRegistry` reader-snapshot invariant.
 //!
-//! `docs/design/scheduler-environment-decomposition.md` describes the OTP
+//! `docs/design/scheduler/scheduler-environment-decomposition.md` describes the OTP
 //! code-index reader-snapshot contract in `Environment::modules`:
 //!
 //! A dispatch-table snapshot taken before `register_module` keeps a consistent

@@ -54,7 +54,7 @@
 //! **Status**: ALL STEPS PASS -- full green smoke (start + create_table +
 //! write transaction + read transaction).
 //!
-//! See `docs/design/mnesia.md` (smoke analysis in git history).
+//! See `docs/design/otp-surface/mnesia.md` (smoke analysis in git history).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

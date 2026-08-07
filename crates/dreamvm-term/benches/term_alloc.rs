@@ -3,7 +3,7 @@
 // `Arc` refcount RMW pair under the copying-collector flip).
 //
 // This is the meter for the allocation work designed in
-// `docs/design/term-build-arena.md`: refcount traffic, per-term malloc, and flat
+// `docs/design/term/term-build-arena.md`: refcount traffic, per-term malloc, and flat
 // tuple construction outside the dispatch loop.
 //
 // It is distinct from `term_copy`, which measures `copy_into`, the CROSS-arena

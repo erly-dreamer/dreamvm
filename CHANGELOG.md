@@ -9,7 +9,7 @@ v0.8 work accumulates here: the Rust and BEAM interoperability SDK, native
 process lifecycle, mixed-language assembly, embedding, examples,
 documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
-`docs/process/backlog.md`, and `docs/design/02-roadmap.md`.
+`docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
 Generated Mix release scripts can now select DREAM directly when assembled
 with `include_erts: false` and DREAM's compatibility directory first on the
@@ -362,7 +362,7 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 - **Unified single-scheduler run-loop**: a DREAM node now serves real
   workloads (HTTP/WS + cross-node dist + timers) on one scheduler thread
   without wedging. Reductions, BIF trap/resume, and the node drive loop are
-  one cohesive model; see `docs/design/03-concurrency-run-loop.md`.
+  one cohesive model; see `docs/design/scheduler/concurrency-run-loop.md`.
 - **BIF trap-and-resume**: blocking `gen_tcp`/`ssl` BIFs (accept/recv/send/
   connect) trap instead of `block_on`-ing the scheduler thread. They spawn a
   tokio driver task, arm a result channel, flag the trap, and return a

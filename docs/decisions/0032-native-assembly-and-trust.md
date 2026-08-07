@@ -8,7 +8,7 @@ ADR 4 of its four, "native assembly + trust"), ADR 0025 (the native-call
 boundary; its "no dynamic loading in production" law is the premise here),
 ADR 0012 (DREAM consumes OTP/third-party artifacts, it does not
 reimplement them: the same posture the generator takes toward cargo).
-Implements `docs/rust-interop/07-assembly.md`.
+Implements `docs/reference/rust-sdk/assembly.md`.
 
 ## Context
 

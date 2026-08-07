@@ -28,7 +28,7 @@ environment prerequisites, and pointers into the rest of the doc tree.
 Then `docs/process/loop.md` for the working loop and
 `docs/process/plan.md` for the current direction.
 
-The architecture map lives in `docs/design/01-architecture.md`. Each crate has
+The architecture map lives in `docs/design/architecture.md`. Each crate has
 a scope document under `docs/crates/`; read the relevant one before changing
 that crate. `dreamvm-application` was retired by ADR 0012, and its old shape is
 preserved on the `rust-ac` branch.
@@ -134,8 +134,8 @@ File OTP issues upstream when differential testing surfaces
 ambiguities or doc gaps. Cite OTP source as authority
 (`~/github/erlang/otp/` and published OTP docs); no fabrication from
 memory or training data. Stay compatible with what BEAM tools expect.
-Track reportable findings in `docs/upstream-issues.md` and surprising
-ecosystem behavior in `docs/upstream-footguns.md`.
+Track reportable findings in `docs/process/upstream-issues.md` and surprising
+ecosystem behavior in `docs/process/upstream-footguns.md`.
 No silent OTP-version drift: the supported OTP is named in
 `mise.toml` and bumped deliberately with regenerated fixtures. See
 `docs/stewardship/ecosystem-citizenship.md`.
@@ -197,9 +197,9 @@ For deeper orientation:
 5. `docs/stewardship/README.md`: index, then the relevant axis.
 6. `docs/decisions/`: ADRs; the README index carries current status and
    supersession information.
-7. `docs/design/00-overview.md`: what DREAM is.
-8. `docs/design/01-architecture.md`: crate map, layer tiers.
-9. `docs/design/02-roadmap.md`: milestone arc.
+7. `docs/design/archive/overview.md`: what DREAM is.
+8. `docs/design/architecture.md`: crate map, layer tiers.
+9. `docs/design/roadmap.md`: milestone arc.
 10. `git log --oneline -50`: recent activity.
 
 ## Re-grounding

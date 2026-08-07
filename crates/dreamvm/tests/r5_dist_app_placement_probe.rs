@@ -39,7 +39,7 @@
 //! This is the single-node, in-VM placement proof. The full 2-daemon
 //! differential against C BEAM (`application:which_applications/0` listing the
 //! app on n1 only) is R5b, tracked in
-//! `docs/design/release-handling-and-dist-applications.md`.
+//! `docs/design/distribution/release-handling-and-dist-applications.md`.
 //!
 //! # Skips when OTP is unavailable
 //!

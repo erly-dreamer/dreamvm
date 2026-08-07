@@ -32,7 +32,6 @@ From this directory:
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --locked \
   --output build/bin/gleam-interop
 ./build/bin/gleam-interop erl -noshell -eval \

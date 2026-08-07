@@ -17,7 +17,7 @@ The existing `Scheduler` / `Environment` / `ControllerSet` split made
 `Environment` shareable as `Arc<Environment>` without changing scheduler
 cardinality. This ADR decided the N-thread runtime, including ownership,
 cross-scheduler delivery, shutdown, and balancing. The maintained architecture
-is in `docs/design/multi-scheduler-runtime.md`.
+is in `docs/design/scheduler/multi-scheduler-runtime.md`.
 
 The decision space (from the maintainer mandate): (a) N dedicated OS
 threads each running a scheduler loop, tokio as a separate async runtime
@@ -190,7 +190,7 @@ on (option (a)).** Specifically:
 - **Balancing is simpler than OTP's full `check_balance`.** DREAM combines
   steal-on-idle with bounded proactive pushes. A slow-producer/fast-consumer
   topology may still balance differently from OTP; the maintained policy and
-  fairness coverage live in `docs/design/multi-scheduler-runtime.md`.
+  fairness coverage live in `docs/design/scheduler/multi-scheduler-runtime.md`.
 - **Ports pin their owning process to one scheduler.** A port-heavy process
   cannot be stolen until port ownership has a safe migration protocol.
 - **Reduction accounting must survive scheduler changes.** The scheduler now
@@ -209,7 +209,7 @@ on (option (a)).** Specifically:
 
 *Added 2026-06-13. This amendment decides how a process moves between two
 scheduler-owned tables. The maintained protocol and balancing policy are in
-`docs/design/scheduler-migration.md`; this ADR remains the authority for the
+`docs/design/scheduler/scheduler-migration.md`; this ADR remains the authority for the
 ownership choice.*
 
 Initial placement distributes process trees across the scheduler set. Dynamic
@@ -267,16 +267,16 @@ lower-priority lane, capped; anti-thrash guards) follows OTP's
 `try_steal_task_from_victim` (`erl_process.c:4468`); the full periodic
 `check_balance` push (`erl_process.c:4894`) remains unnecessary unless a
 maintained fairness workload demonstrates a gap. See
-`docs/design/scheduler-migration.md`.
+`docs/design/scheduler/scheduler-migration.md`.
 
 ## References
 
-- `docs/design/scheduler-migration.md`: migration and work stealing (the
+- `docs/design/scheduler/scheduler-migration.md`: migration and work stealing (the
   move-via-inbox protocol, residency directory, balancing policy, and fairness
   coverage).
-- `docs/design/multi-scheduler-runtime.md`: the full architecture +
+- `docs/design/scheduler/multi-scheduler-runtime.md`: the full architecture +
   roadmap (this ADR is the core commitment).
-- `docs/design/scheduler-environment-decomposition.md`: the prerequisite
+- `docs/design/scheduler/scheduler-environment-decomposition.md`: the prerequisite
   `Arc<Environment>` ownership split.
 - OTP source: `~/github/erlang/otp/erts/emulator/beam/erl_process.{c,h}`
   (`ErtsSchedulerData` per-scheduler state `erl_process.h:687`;

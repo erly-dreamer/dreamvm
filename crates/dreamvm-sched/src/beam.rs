@@ -10234,7 +10234,7 @@ mod tests {
     // spawn intent was drained.
     //
     // OTP source: gen_server.erl `init_it/6`, proc_lib.erl `init_ack/2`.
-    // Phoenix.Tracker.Shard race: docs/process/tracker-noproc-investigation.md.
+    // Phoenix.Tracker.Shard noproc race.
     // -----------------------------------------------------------------------
 
     /// Verify that when `drain_spawn_intents` fires at the end of a slot, the

@@ -9,7 +9,7 @@
 //! `increment_scale` reader over the live OTP application environment,
 //! re-read every call, which is why `add/2` takes an `EnvOps` context.
 //!
-//! See `README.md` and `docs/rust-interop/19-native-functions.md`.
+//! See `README.md` and `docs/reference/rust-sdk/native-functions.md`.
 
 use dreamvm_native::bif::{Exception, Term, bif};
 use dreamvm_native::config::{AppEnvError, app_env};

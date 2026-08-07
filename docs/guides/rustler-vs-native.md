@@ -40,7 +40,7 @@ built-in function. You call both like any other module function.
 | Raw C NIF or dynamic `.so` loading is required | Redesign or use a separate OS process | DREAM does not implement the general C NIF ABI or dynamically load NIF libraries. |
 
 Before choosing portability, check the current
-[supported Rustler boundary](../rust-interop/19-native-functions.md#know-the-current-rustler-limits).
+[supported Rustler boundary](../reference/rust-sdk/native-functions.md#know-the-current-rustler-limits).
 The compatibility target is Rustler 0.37.4, not every Rustler release or API.
 
 ## See the same function both ways
@@ -326,15 +326,15 @@ nested higher-order outcomes without a separate eligibility list.
 
 For detailed contracts, continue to:
 
-- [Writing native functions](../rust-interop/19-native-functions.md) for both
+- [Writing native functions](../reference/rust-sdk/native-functions.md) for both
   authoring surfaces and the complete current Rustler boundary;
-- [Rustler resources](../rust-interop/20-rustler-resources.md) and
-  [Rustler Serde](../rust-interop/21-rustler-serde.md) for those adapter
+- [Rustler resources](../reference/rust-sdk/rustler-resources.md) and
+  [Rustler Serde](../reference/rust-sdk/rustler-serde.md) for those adapter
   surfaces;
-- [Terms and the DREAM codec](../rust-interop/02-terms-and-codec.md),
-  [environment and suspension](../rust-interop/03-env-and-suspend.md), and
-  [process homes](../rust-interop/01-tiers.md) for DREAM-native code; and
-- [known limitations](../known-limitations.md#native-extension-compatibility)
+- [Terms and the DREAM codec](../reference/rust-sdk/terms-and-codec.md),
+  [environment and suspension](../reference/rust-sdk/env-and-suspend.md), and
+  [process homes](../reference/rust-sdk/process-homes.md) for DREAM-native code; and
+- [known limitations](../reference/known-limitations.md#native-extension-compatibility)
   for the current deployment boundary.
 
 ## Know what is shared and what is adapter-only
@@ -476,7 +476,7 @@ use a separate process when crash or tenant isolation is required.
 
 Measure the boundary you will ship. Include decode, useful work, encode,
 scheduler or pool handoff, concurrency, and cancellation latency. The
-[performance guide](../rust-interop/15-performance.md) provides checked
+[performance guide](../reference/rust-sdk/performance.md) provides checked
 benchmarks and an application-measurement procedure without claiming a
 universal winner.
 
@@ -487,7 +487,7 @@ see the manifest choice, NIFs, resources, caveats, and permanent boundaries in
 that exact executable; the
 [report reference](../reference/rustler-compatibility-report.md) explains the
 output. The
-[assembly guide](../rust-interop/07-assembly.md#link-native-rust-crates)
+[assembly guide](../reference/rust-sdk/assembly.md#link-native-rust-crates)
 documents locked registry, Git, and path sources. The
 [native extension](../../examples/native-extension/) is the smallest complete
 DREAM-native deployment, while the [ported NIF](../../examples/ported-nif/)

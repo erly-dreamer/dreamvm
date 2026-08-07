@@ -62,7 +62,7 @@ The crate has two additive feature levels:
 error. Native-only `Vm::start` constructs `ProcessKernel` directly and does
 not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
-[native process capability boundary](../design/native-process-capability-boundary.md).
+[native process capability boundary](../design/native/native-process-capability-boundary.md).
 
 The optional `dreamvm` dependency has implicit defaults disabled. A composition
 root selects the facade's heap policy explicitly; enabling host-runtime's
@@ -900,7 +900,7 @@ runtime remains the embedder's responsibility.
   implementation.
 
 Durable product work belongs in the [backlog](../process/backlog.md) or the
-[Rust interop issue register](../rust-interop/known-issues.md), not in a
+[Rust interop issue register](../process/rust-interop-known-issues.md), not in a
 chronological scope narrative.
 
 ## Dependency boundaries

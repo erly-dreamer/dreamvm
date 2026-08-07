@@ -87,5 +87,5 @@ the fiber home for short sequential receive loops whose waits should cooperate
 with the VM scheduler. For callback-shaped services with state and standard
 OTP lifecycle callbacks, start with `TypedGenServer` instead.
 
-See the [process lifecycle guide](../../docs/rust-interop/05-lifecycle.md) for
+See the [process lifecycle guide](../../docs/reference/rust-sdk/lifecycle.md) for
 links, exit reasons, init timeouts, and supervision.

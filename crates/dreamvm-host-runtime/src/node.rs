@@ -794,7 +794,21 @@ impl ProcessHandle {
     }
 
     /// Project the current canonical BEAM pid for a protocol or diagnostic.
+    ///
+    /// `erly` names the foundation crates DREAM builds on, which is a detail a
+    /// user of the SDK has no reason to know. Prefer [`beam_pid`](Self::beam_pid),
+    /// which says what the value is; this spelling is kept for existing callers
+    /// and is a candidate for removal at 1.0.
     pub fn erly_pid(&self) -> Pid {
+        self.identity.to_erly()
+    }
+
+    /// Project the current canonical BEAM pid for a protocol or diagnostic.
+    ///
+    /// Use this where a protocol needs the ordinary pid other BEAM code sees.
+    /// [`pid`](Self::pid) keeps this handle's VM provenance and is the right
+    /// choice everywhere else.
+    pub fn beam_pid(&self) -> Pid {
         self.identity.to_erly()
     }
 
@@ -3917,9 +3931,14 @@ impl std::fmt::Display for SpawnError {
         match self {
             Self::VmStopped => write!(f, "the VM stopped during process startup"),
             Self::AlreadyStarted { name, existing } => {
+                let owner = match existing {
+                    RegisteredNameOwner::Pid(pid) => format!("process {pid}"),
+                    RegisteredNameOwner::Port(port) => format!("port {port:?}"),
+                };
                 write!(
                     f,
-                    "name `{}` is already owned by {existing:?}",
+                    "name `{}` is already registered to {owner}; unregister it first \
+                     or spawn under a different name",
                     name.as_str()
                 )
             }
@@ -3936,9 +3955,18 @@ impl std::fmt::Display for SpawnError {
                 )
             }
             Self::ThreadPoolSaturated { ceiling } => {
-                write!(f, "the thread process pool is full (ceiling {ceiling})")
+                write!(
+                    f,
+                    "the thread process pool is full (ceiling {ceiling}); raise it with \
+                     `VmConfig::thread_ceiling`, or use an async process if the work \
+                     does not need to block"
+                )
             }
-            Self::ProcessLimitReached => write!(f, "the VM process limit has been reached"),
+            Self::ProcessLimitReached => write!(
+                f,
+                "the VM process limit has been reached; raise it with \
+                 `VmConfig::process_limit`"
+            ),
             Self::ForeignProcessHandle { pid } => {
                 write!(f, "link parent {pid:?} belongs to another VM")
             }

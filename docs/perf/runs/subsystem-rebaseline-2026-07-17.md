@@ -125,6 +125,6 @@ builds) to characterize them before assigning fixes.
   since v0.7 (7.031B -> 9.188B) while OTP held flat, but there is no timer-style
   O(n^2) to excise: the rise is spread across the process/message machinery
   and the message copy. This belongs to the process-row structural program
-  ([`process-row-endstate.md`](../../design/process-row-endstate.md)) and the
+  ([`process-row-endstate.md`](../../design/scheduler/process-row-endstate.md)) and the
   term-copy/arena work, not a point fix. Do not chase a single ring symbol;
   measure the structural round trip.

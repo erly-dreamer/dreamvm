@@ -11,8 +11,8 @@
 //! values through DREAM's own codec types.
 //!
 //! See `README.md` for the three legs and the shim-versus-port table, and
-//! `docs/rust-interop/19-native-functions.md` with
-//! `docs/rust-interop/20-rustler-resources.md`.
+//! `docs/reference/rust-sdk/native-functions.md` with
+//! `docs/reference/rust-sdk/rustler-resources.md`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

@@ -51,20 +51,37 @@ addressed by pid. DREAM puts Rust code inside it.
 - Mixed teams building applications where some components belong in Rust and
   others in Elixir or Erlang.
 
-[Why DREAM](docs/why-dream.md) explains the design in more depth, including
+[Why DREAM](docs/concepts/why-dream.md) explains the design in more depth, including
 when another approach is simpler.
+
+## Get the source
+
+DREAM is built from source, and it needs a second repository, `erly`, checked
+out beside it:
+
+```console
+git clone https://github.com/dreamvm/dreamvm.git
+git clone https://github.com/dreamvm/erly.git
+cd dreamvm
+mise install
+```
+
+The two must be siblings — DREAM's workspace refers to erly's crates as
+`../erly/`. [Getting the source](docs/guides/getting-the-source.md) covers the
+toolchains and what to do when a build fails.
 
 ## Run a typed Rust service
 
-From a source checkout, run the native counter example:
+Run the native counter example:
 
 ```console
 cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
 The [complete program](examples/native-counter/) starts DREAM inside a Rust
-application, spawns a typed Rust gen server, and calls it through the public
-SDK:
+application, spawns a typed Rust *gen server* — a long-lived process that owns
+some state and answers requests, the BEAM's standard building block — and calls
+it through the public SDK:
 
 ```rust
 let vm = Vm::start_blocking(VmConfig::new())?;
@@ -93,7 +110,7 @@ The example has one production dependency, `dreamvm-native`, with only the
 mailboxes, supervision, and all three process homes) without needing Erlang or
 Elixir at all. `just gate` checks both the program and its dependency graph.
 
-After [building and installing `dreamvm`](docs/install.md), create a new native
+After [building and installing `dreamvm`](docs/guides/install.md), create a new native
 project with the same capability:
 
 ```console
@@ -163,7 +180,7 @@ Erlang, Elixir, or Gleam supervision trees. BEAM callers use the normal
 executables. The generated Cargo project includes DREAM's currently unpublished
 sources, so it can be copied away from the original checkout and built there.
 See the [assembly guide](docs/guides/assembly.md) and
-[installation requirements](docs/install.md).
+[installation requirements](docs/guides/install.md).
 
 ## Run Erlang and Elixir
 
@@ -184,19 +201,17 @@ Expected output:
 2432902008176640000
 ```
 
-The build currently expects the [erly](https://github.com/dreamvm/erly)
-repository checked out at `../erly/`. `mise install` provides the toolchains
-needed to build the included Erlang and Elixir standard libraries. The
-resulting binary does not need a separate Erlang or Elixir installation to run
-them.
+`mise install` provides the toolchains needed to build the included Erlang and
+Elixir standard libraries. The resulting binary does not need a separate Erlang
+or Elixir installation to run them.
 
 The CLI also provides `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`,
 `elixir`, `elixirc`, `iex`, and `mix` compatibility entry points, so an
 existing Mix or rebar3 workflow runs on DREAM without being rewritten. See the
-[installation guide](docs/install.md) before placing them on `PATH`; DREAM does
+[installation guide](docs/guides/install.md) before placing them on `PATH`; DREAM does
 not currently publish crates or prebuilt release archives.
 
-The [BEAM compatibility matrix](docs/beam-compat-matrix.md) records what is
+The [BEAM compatibility matrix](docs/reference/beam-compat-matrix.md) records what is
 supported, module by module.
 
 ## Rust and BEAM together
@@ -226,9 +241,9 @@ work. Treat it as a project to evaluate and pilot, not a drop-in production
 default.
 
 For the verified end-to-end scenarios and the test or example that proves each,
-see [What works end-to-end today](docs/what-works.md).
+see [What works end-to-end today](docs/reference/what-works.md).
 
-Read [known limitations](docs/known-limitations.md) before evaluating DREAM for
+Read [known limitations](docs/reference/known-limitations.md) before evaluating DREAM for
 a real deployment. Compatibility claims should be backed by a differential or
 acceptance test; differences from the pinned OTP behavior are bugs unless they
 are documented additive extensions.
@@ -239,12 +254,14 @@ The [Guides](docs/guides/README.md) are the primary learning path.
 
 - [Documentation index](docs/README.md)
 - [Guides](docs/guides/README.md)
-- [Why DREAM](docs/why-dream.md)
-- [Installation](docs/install.md)
-- [Known limitations](docs/known-limitations.md)
-- [BEAM compatibility](docs/beam-compat-matrix.md)
-- [Rust interop](docs/rust-interop/README.md)
-- [Architecture](docs/design/01-architecture.md)
+- [Getting the source](docs/guides/getting-the-source.md)
+- [Glossary](docs/reference/glossary.md)
+- [Why DREAM](docs/concepts/why-dream.md)
+- [Installation](docs/guides/install.md)
+- [Known limitations](docs/reference/known-limitations.md)
+- [BEAM compatibility](docs/reference/beam-compat-matrix.md)
+- [Rust interop](docs/reference/rust-sdk/README.md)
+- [Architecture](docs/design/architecture.md)
 
 ## Contributing
 

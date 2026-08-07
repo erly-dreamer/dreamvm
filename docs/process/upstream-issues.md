@@ -1,0 +1,304 @@
+# Upstream issues
+
+This register collects findings that DREAM should report to an upstream
+project. Keep an entry after it is filed so maintainers can find the public
+discussion and the compatibility behavior DREAM carries. Remove it only after
+the fix ships in a release DREAM supports and no compatibility work remains.
+
+Each entry has one of these statuses:
+
+- `noted`: reduced and worth reporting, but no public issue is linked yet;
+- `filed: URL`: reported upstream; or
+- `fixed: release`: fixed in a released upstream version.
+
+Surprising behavior that downstream code must account for, including behavior
+that is not an upstream bug, belongs in
+[Upstream footguns](upstream-footguns.md). Some findings belong in both files.
+
+## Rustler
+
+### `ResourceArc::make_binary` does not enforce its claimed selector lifetime
+
+- **Project / module:** `rusterlium/rustler`,
+  `src/resource/arc.rs::ResourceArc::make_binary`
+- **Found while:** implementing safe resource-backed binaries in DREAM's
+  Rustler 0.37.4 compatibility shim.
+- **Status:** noted
+- **Reference release:** Rustler 0.37.4
+
+The safe method uses `F: FnOnce(&'a T) -> &'a [u8]`, where `'a` is selected for
+the individual call. A closure can ignore the resource and return an unrelated
+captured local slice by choosing a sufficiently short `'a`. ERTS then retains
+that pointer behind the resource binary even though the resource does not own
+the pointed-to storage.
+
+A higher-ranked bound,
+`F: for<'a> FnOnce(&'a T) -> &'a [u8]`, enforces the documented relationship:
+the result must be valid for every borrow lifetime of `T`. DREAM uses that
+stronger safe signature and compile-checks rejection of the captured-local
+case. The unchecked helper remains outside DREAM's safe shim. Report this
+upstream with the reduced compile example and proposed higher-ranked signature.
+
+## Erlang/OTP
+
+<a id="otp-prim-socket-local-domain-counter"></a>
+
+### `prim_socket` counts AF_LOCAL descriptors as IPv6 instead of local
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** implementing modern Unix-domain stream parity.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`esock_inc_socket` and `esock_dec_socket` both select
+`data.numDomainInet6` in their `domain == AF_LOCAL` branch. Consequently,
+opening one `socket:open(local, stream, default)` descriptor increases
+`socket:info()`'s `num_dinet6` by one while `num_dlocal` remains unchanged;
+closing it reverses the IPv6 delta. The global-info renderer itself maps the
+two fields correctly, and `data.numDomainLocal` is initialized, so the local
+counter is never reached by this lifecycle path.
+
+The two AF_LOCAL branches should increment and decrement
+`data.numDomainLocal`. DREAM deliberately reproduces the pinned observable
+counter placement until the supported OTP release carries an upstream fix;
+the differential pins both the open and close deltas.
+
+<a id="otp-internal-identity-ordered-collections"></a>
+
+### Distribution start can leave pid-keyed flat maps and `ordered_set` tables inconsistent with current term order
+
+- **Project / module:** `erlang/otp`, ERTS term comparison, maps, and ETS
+- **Found while:** designing explicit internal/external identity provenance.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+Internal pids resolve their node through mutable `erts_this_node`. Their order
+relative to a retained external pid can therefore reverse across
+`net_kernel:start/1`. The following reduced probe first retains an external
+`mnode` pid, constructs collections while the internal pid is at
+`nonode@nohost`, and then starts as `anode`:
+
+```erlang
+P = spawn(fun () -> receive after infinity -> ok end end),
+{ok, _} = net_kernel:start([mnode, shortnames]),
+B = term_to_binary(P),
+ok = net_kernel:stop(),
+E = binary_to_term(B),
+M = #{P => internal, E => external},
+T = ets:new(t, [ordered_set]),
+true = ets:insert(T, [{P, internal}, {E, external}]),
+{ok, _} = net_kernel:start([anode, shortnames]),
+{P < E,
+ maps:find(P, M), maps:find(E, M),
+ M =:= maps:from_list(maps:to_list(M)),
+ ets:lookup(T, P), ets:lookup(T, E), ets:tab2list(T)}.
+```
+
+Pinned OTP reports that `P < E` is now `true`; both map lookups succeed, but
+rebuilding the same pairs yields a non-identical map. ETS still enumerates
+both rows in its old order, while lookup of `E` returns `[]`. The node names
+are chosen only to reverse atom order; the same issue is about any internal
+identity whose resolved node moves across an External key.
+
+The adjacent public consumers have different boundaries. `global` accepts
+arbitrary-term names but stores them in an ETS `set`; the retained names remain
+usable, and its unspecified enumeration is not ordered evidence. A disc-less
+Mnesia RAM `ordered_set` does use an ETS ordered table, but it retains
+`nonode@nohost` as the table's `where_to_read` location. Public Mnesia
+reads and traversal abort as `no_exists` while the node is active under another
+name, while writes and deletes remain in stale-node routing past the probe's
+operation bound. Access recovers after stop and becomes unavailable again
+after restart. Reaching into the named ETS table would not characterize
+Mnesia's public behavior.
+
+This needs upstream classification before proposing a fix: preserving tree
+invariants might itself change observable compatibility. DREAM pins the map,
+ETS, registry, and Mnesia results against the supported OTP before selecting a
+collection policy, and will not silently normalize them under a parity claim.
+
+<a id="otp-zstd-boolean-parameter-readback"></a>
+
+### `zstd:get_parameter/2` always reports `false` for boolean compression parameters
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/nifs/common/zstd_nif.c`
+- **Found while:** implementing the OTP 29 zstd NIF surface.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`get_compress_parameter_nif` passes an output pointer named `value` to
+`ZSTD_CCtx_getParameter`. After checking for an error, its boolean-parameter
+branches return `res ? true : false`. A successful libzstd call returns zero in
+`res`, so `checksumFlag`, `contentSizeFlag`, `dictIDFlag`, and
+`enableLongDistanceMatching` all read back as `false`, including immediately
+after being set to `true`.
+
+The boolean branches should test `value`, as the integer and strategy branches
+already do. A small reproducer is:
+
+```erlang
+{ok, C0} = zstd:context(compress),
+ok = zstd:set_parameter(C0, checksumFlag, true),
+false = zstd:get_parameter(C0, checksumFlag).
+```
+
+DREAM matches the pinned behavior because ordinary OTP bytecode can observe
+it. The regression proof is
+[`dream_get_parameter_matches_otp_29`](../../crates/dreamvm-test/tests/zstd_diff.rs);
+the compatibility implementation is documented in the
+[`dreamvm-bif-zstd` scope](../crates/dreamvm-bif-zstd.md#get_parameter2-fidelity-otp-29-oracle-verified).
+
+No public issue URL was found when this register was created. The earlier
+compatibility-matrix claim that it had been filed was therefore removed.
+
+<a id="otp-crypto-hash-xof-uninitialized-tail"></a>
+
+### `crypto:hash_xof/3` returns uninitialized memory past a fixed digest's length
+
+- **Project / module:** `erlang/otp`, `lib/crypto/c_src/hash.c`
+- **Found while:** auditing DREAM's `crypto:hash_xof/3` against the pinned OTP.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`hash_xof_nif` resolves its algorithm through the same `get_digest_type` table
+`crypto:hash/2` uses, so a fixed-length digest atom such as `sha256` or `md5`
+reaches the XOF path. It then allocates a binary of the requested length and
+calls `EVP_DigestFinalXOF` on a non-XOF context. OpenSSL writes only the
+digest's own length and reports success, so every byte past that length is
+whatever the freshly allocated binary happened to contain.
+
+The result differs between runs and contains what look like stack and heap
+addresses:
+
+```erlang
+1> crypto:hash_xof(sha256, <<"abc">>, 512).
+<<186,120,...,21,173,255,2,0,0,0,0,0,0,9,104,63,246,68,127,0,0,...>>
+2> crypto:hash_xof(sha256, <<"abc">>, 512).
+<<186,120,...,21,173,192,0,0,0,0,0,0,0,203,166,2,0,0,0,0,0,...>>
+```
+
+The first 32 bytes are `crypto:hash(sha256, <<"abc">>)` in both. The remainder
+is not.
+
+Three lengths behave differently for the same atom, only one of them
+deliberately: below the digest length the call fails with
+`error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`; at exactly
+the digest length it returns the digest; above it, this leak. A length check
+against `EVP_MD_size` before the allocation would turn the third case into the
+`"Bad digest type"` badarg the unknown-atom case already raises.
+
+DREAM matches OTP at exactly the digest length, because a program can really
+call it that way, and raises `error:badarg` for the other two rather than hand
+uninitialized memory to a BEAM program. See
+[`hash_xof_accepts_a_fixed_length_digest_at_its_own_length`](../../crates/dreamvm-bif-crypto/src/hash.rs)
+and the `hash_xof_sha256_abc_256bits` oracle entry.
+
+No public issue URL was found when this entry was written.
+
+<a id="otp-inet-ipv6-multicast-if-write"></a>
+
+### Classic `inet_drv` byte-swaps IPv6 `multicast_if` and hides a rejected write
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/drivers/common/inet_drv.c`
+- **Found while:** adding classic IPv6 UDP multicast support.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1 on little-endian Linux
+
+The `UDP_OPT_MULTICAST_IF` branch of `inet_set_opts` applies `sock_htonl` to
+the interface index for both IPv4 and IPv6. IPv4 uses a network-order address;
+`IPV6_MULTICAST_IF` expects an unsigned interface index in host byte order.
+On a little-endian host, a valid index such as loopback's `1` becomes
+`0x01000000`, and the kernel rejects it.
+
+This option keeps the driver's default `propagate = 0`, so the rejected
+`setsockopt` does not make `inet:setopts/2` fail. The call returns `ok` while a
+raw `IPV6_MULTICAST_IF` read remains unchanged:
+
+```erlang
+{ok, Index} = net:if_name2index("lo"),
+{ok, Socket} = gen_udp:open(0, [inet6, {active, false}]),
+ok = inet:setopts(Socket, [{multicast_if, Index}]),
+{ok, [{raw, 41, 17, <<0,0,0,0>>}]} =
+    inet:getopts(Socket, [{raw, 41, 17, 4}]).
+```
+
+The source fix should leave the IPv6 index in host order and propagate a
+failed write. DREAM currently preserves the pinned public result and raw
+descriptor state. The behavior is pinned by the
+[classic IPv6 multicast differential](../../crates/dreamvm-cli/tests/dream_inet_udp_ipv6_multicast_diff.rs).
+
+<a id="otp-inet-ipv6-multicast-if-read"></a>
+
+### Classic `inet_drv` writes the IPv6 `multicast_if` getter result outside its returned slot
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/drivers/common/inet_drv.c`
+- **Found while:** adding classic IPv6 UDP multicast support.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`inet_fill_opts` initially reserves the normal five-byte option result. The
+special `UDP_OPT_MULTICAST_IF` branch needs nine bytes: the option tag, a
+four-byte address-family value, and a four-byte interface value. It calls
+`PLACE_FOR(4, ptr)` before writing the family. That macro moves `ptr` to the
+newly appended space, so the original four-byte value slot is left untouched.
+The branch then writes the interface value beyond `dest_used` and returns
+without advancing the cursor.
+
+The result contains untouched bytes where the decoder expects the family and
+omits the interface bytes that were written past the returned range. The
+public named getter is consequently not a reliable description of the socket:
+
+```erlang
+{ok, Socket} = gen_udp:open(0, [inet6, {active, false}]),
+inet:getopts(Socket, [multicast_if]).
+```
+
+The likely fix is to write the family into the already reserved value slot,
+then reserve and advance across the additional four-byte interface slot.
+DREAM does not synthesize the corrupted result. Its compatibility differential
+uses the raw socket option for deterministic descriptor evidence and documents
+the named-getter limitation in the
+[`dreamvm-bif-inet` scope](../crates/dreamvm-bif-inet.md#classic-inet-behavior).
+
+<a id="otp-socket-ipv6-tclass-doc-type"></a>
+
+### Modern `socket` documents `{ipv6, tclass}` as a boolean, but the NIF encodes an integer
+
+- **Project / module:** `erlang/otp`, `lib/kernel/src/socket.erl`
+- **Found while:** adding modern `socket` IPv6 traffic-class support.
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+The `socket:setopt/3` option reference lists `{ipv6, tclass}` with
+`Value = boolean()`. The NIF option table registers `IPV6_TCLASS` with
+`esock_setopt_int_opt` / `esock_getopt_int_opt`
+(`erts/emulator/nifs/common/prim_socket_nif.c`), so the value is an integer
+(the IPv6 traffic class, `0..255`), read back as an integer. A boolean value is
+rejected as an invalid socket-option value. The sibling `{ip, tos}` entry, which
+shares the same C encoder path, is correctly documented as an integer/atom
+form. The likely fix is a documentation correction naming the integer type,
+matching the neighboring `{ip, tos}` and `{ipv6, tclass}` runtime behavior.
+DREAM follows the runtime contract: IPv6 `tclass` accepts and returns an
+integer on the live descriptor.
+
+### `ssl:update_keys/2` crashes the caller on a TLS-1.2 connection
+
+- **Project / module:** `erlang/otp`, `lib/ssl/src/ssl.erl` / `tls_gen_connection`
+- **Found while:** implementing the TLS post-handshake control substrate
+  (`export_key_materials`/`update_keys`/`prf`).
+- **Status:** noted
+- **Reference release:** OTP 29.0.1
+
+`ssl:update_keys/2` is documented "TLS-1.3 Only", but calling it on an
+established TLS-1.2 connection has no version guard: it drives a KeyUpdate path
+that is invalid for TLS-1.2 and crashes the calling process via a `gen_statem`
+exit rather than returning an error. A documented-unsupported operation should
+fail with a typed error, not take down the caller. The likely fix is an early
+version guard returning `{error, not_supported}` (or similar) for TLS-1.2
+sockets. DREAM deviates deliberately here (resilience over bug-for-bug): it
+returns a clean `{error, not_supported}` and keeps the connection usable. Pinned
+by the differential
+`ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`.

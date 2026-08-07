@@ -90,8 +90,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// The port being > 0 proves gen_tcp:listen/2 succeeded inside httpd
 /// (the OS assigned a free port).
 ///
-/// The full httpc round-trip (step 4) is documented in
-/// `docs/process/inets-probe-investigation.md`.
+/// The full httpc round-trip (step 4) is described below.
 ///
 /// Steps 1-3 (inets boot + httpd listen) pass. Step 4 (httpc:request) is
 /// attempted but may be slow in debug mode (large slot budget needed for the
@@ -192,7 +191,7 @@ fn inets_boot_httpd_httpc_roundtrip() {
              inets:start(httpd, Config) -> httpd:info/2 -> httpc:request/1\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace.\n\
-             See docs/process/inets-probe-investigation.md for the dependency chain."
+             See the module header for the dependency chain."
         );
     }
 }

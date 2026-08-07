@@ -7,7 +7,7 @@
 %% real, unmodified `release_handler.beam` calls for BOTH `restart_emulator`
 %% and `restart_new_emulator`) must not crash with `badarg` just because
 %% DREAM never runs a `heart` watchdog process. See
-%% `docs/design/cluster-atomic-load.md` §3 for the decided semantics.
+%% `docs/design/distribution/cluster-atomic-load.md` §3 for the decided semantics.
 %%
 %% `release_handler.beam` is deliberately NOT loaded in this probe -- the
 %% intercepts under test fire before the real bytecode is ever reached, so

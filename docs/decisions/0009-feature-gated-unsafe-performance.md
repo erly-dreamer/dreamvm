@@ -299,7 +299,7 @@ Gates the resolution cleared: `cargo test --workspace` (default = pool) green
 incl. `dets_probe`; `cargo +nightly miri test -p dreamvm-term cons_pool` green
 incl. the new `allocating_thread_dies_first_then_freed_elsewhere` regression
 test (the teardown hazard); golden-vector oracle identical on both paths; sieve
-2.21x. Full diagnosis + resolution in `docs/design/c4-cons-arena.md` section 9.
+2.21x. Full diagnosis + resolution in `docs/design/term/c4-cons-arena.md` section 9.
 
 ## Resolved deviations
 

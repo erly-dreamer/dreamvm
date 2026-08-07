@@ -673,7 +673,7 @@ stage, drain, park, migration, close, exit, stale-home, and serial-advancing id
 reuse paths. It does not claim the target route epoch or wake sequence exists.
 The exact `(id, serial)` wrap scenario instead records the smallest stale-wake
 counterexample that requires future generation authority. The detailed proof
-boundary is in `docs/design/scheduler-migration.md`.
+boundary is in `docs/design/scheduler/scheduler-migration.md`.
 
 `loom_owner_grant` is the bounded resources-side model for the selected
 shadow-only balancing reservation protocol. It uses the real Loom-backed

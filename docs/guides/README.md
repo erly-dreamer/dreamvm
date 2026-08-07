@@ -6,20 +6,22 @@ outcome, shows the smallest code that reaches it, and links to a runnable
 example you can check out and run.
 
 If you are still deciding whether DREAM fits your problem, read
-[Why DREAM](../why-dream.md) first. If you want the ideas rather than the
+[Why DREAM](../concepts/why-dream.md) first. If you want the ideas rather than the
 steps, the [concepts index](../concepts/README.md) explains the process model,
 the codec, and the interop choices. Unfamiliar terms are defined in the
-[glossary](../glossary.md).
+[glossary](../reference/glossary.md).
 
 ## Start here
 
+- [Getting the source](getting-the-source.md): clone both repositories, install
+  the pinned toolchains, and run something. Start here on a fresh machine.
 - [Your first DREAM service](getting-started.md): define a typed protocol,
   implement a gen server in Rust, start the VM, and call it. Start here if you
   have not written DREAM code before.
 - [The `dreamvm` CLI](dreamvm-cli.md): create, build, run, and diagnose
   projects, and use DREAM as a drop-in `erl`, `mix`, or `iex`.
-- [Install DREAM](../install.md) and read the
-  [known limitations](../known-limitations.md) before you invest much.
+- [Install DREAM](install.md) and read the
+  [known limitations](../reference/known-limitations.md) before you invest much.
 - [Troubleshooting](troubleshooting.md) when a build, an assembly, or a first
   run does not work.
 
@@ -52,6 +54,10 @@ share the same terms, pids, and processes.
   reasons, links, monitors, trapped exits, and graceful shutdown.
 - [Supervision](supervision.md): restart policies, child specs, registered
   names, and dynamic children for native Rust processes.
+- [Shared state](shared-state.md): where data lives when processes share no
+  memory — owner processes, ETS, `persistent_term`, and what Rust can reach.
+- [OTP applications](otp-applications.md): the runtime unit that `--start`,
+  `[[applications]]`, and `#[app_env]` all refer to.
 
 ## Add Rust to a BEAM project
 
@@ -101,10 +107,10 @@ share the same terms, pids, and processes.
   failures.
 
 Each of these hands off to a longer operator reference —
-[deployment](../deploy-guide.md), [Mix releases](../mix-release-guide.md),
-[observability](../operator-observability.md),
-[VM tuning](../vm-tuning-guide.md), [profiling](../profilers-guide.md), and the
-[diagnostic runbook](../diagnostic-runbook.md). The
+[deployment](../reference/operations/deployment.md), [Mix releases](../reference/operations/mix-releases.md),
+[observability](../reference/operations/observability.md),
+[VM tuning](../reference/operations/vm-tuning.md), [profiling](../reference/operations/profiling.md), and the
+[diagnostic runbook](../reference/operations/diagnostics.md). The
 [reference index](../reference/README.md) lists them all.
 
 ## Worked examples
@@ -116,6 +122,6 @@ outcome.
 
 For exact commands and configuration fields, continue to the
 [reference index](../reference/README.md). Each guide above has a matching
-contract page under [`rust-interop/`](../rust-interop/README.md) that specifies
+contract page under [`reference/rust-sdk/`](../reference/rust-sdk/README.md) that specifies
 errors and edge cases in full; the [concepts index](../concepts/README.md)
 pairs them up.

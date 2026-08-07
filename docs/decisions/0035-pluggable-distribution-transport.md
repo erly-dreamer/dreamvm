@@ -5,8 +5,8 @@ implemented)
 Date: 2026-07-17
 
 Relates to: ADR 0001 (layered architecture), ADR 0002 (sans-io where
-applicable), `docs/design/testing-experience.md` pillar 2,
-`docs/rust-interop/17-contract-review-2026-07.md` (the pluggable-transport
+applicable), `docs/design/testing/testing-experience.md` pillar 2,
+`docs/process/rust-interop-known-issues.md` (the pluggable-transport
 reservation this ADR is meant to fill).
 
 This is a design proposal, not a ratified decision. It exists so the choice
@@ -49,7 +49,7 @@ reached without a cross-cutting change:
   (bytes in, events/bytes out; ADR 0002); only the socket read/write is inlined
   in the tokio adapter.
 - The landed API contract review
-  (`docs/rust-interop/17-contract-review-2026-07.md`) reserves **no** transport
+  (`docs/process/rust-interop-known-issues.md`) reserves **no** transport
   trait, though testing-experience.md pillar 2 explicitly names one as owed and
   "co-designed with the API contract review's pluggable transports (TLS, mTLS,
   in-memory)". This seam is therefore greenfield: we define it, we do not inherit

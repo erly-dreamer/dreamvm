@@ -220,7 +220,7 @@ migration is allowed.
 - ADR 0014 (multi-scheduler runtime): this amends 0014's
   per-scheduler-inbox-AS-delivery-point decision; the inbox survives as a wakeup
   transport.
-- `docs/design/multi-scheduler-runtime.md`: the loom DoD (#1 inbox FIFO, #6
+- `docs/design/scheduler/multi-scheduler-runtime.md`: the loom DoD (#1 inbox FIFO, #6
   migration FIFO) this satisfies.
 - The `schedwake` investigation (2026-06-29): the wedge is migration-FIFO, not a
   wakeup gap; `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`

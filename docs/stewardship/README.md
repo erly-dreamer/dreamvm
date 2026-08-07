@@ -31,8 +31,8 @@ in the [focused maintainer plans](../plans/) and
   differential oracles, and regression tests.
 - [Ecosystem citizenship](ecosystem-citizenship.md) covers OTP source,
   canonical formats, version pins, the
-  [upstream issue register](../upstream-issues.md), and the
-  [ecosystem footgun checklist](../upstream-footguns.md).
+  [upstream issue register](../process/upstream-issues.md), and the
+  [ecosystem footgun checklist](../process/upstream-footguns.md).
 - [The erly boundary](erly-boundary.md) decides whether a primitive belongs in
   erly or in DREAM's VM assembly.
 

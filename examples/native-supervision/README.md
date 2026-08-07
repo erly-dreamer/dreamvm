@@ -64,5 +64,5 @@ starts the native process kernel without an OTP bundle or filesystem code
 path, and the example needs no Erlang or Elixir installation.
 
 Use the default `dreamvm-native` features instead when the application loads
-Erlang, Elixir, or Gleam code. [Coming from Rust](../../docs/rust-interop/11-coming-from-rust.md)
+Erlang, Elixir, or Gleam code. [Coming from Rust](../../docs/guides/coming-from-rust.md)
 explains both feature sets and the available process APIs.

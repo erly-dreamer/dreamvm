@@ -1,6 +1,6 @@
 %% purge_live_frame: soft_purge / check_process_code live-frame correctness
 %% oracle (ADR 0016 and
-%% docs/design/observability-o4-introspection.md).
+%% docs/design/observability/observability-o4-introspection.md).
 %%
 %% This covers the live-frame rule used by rolling code reload. After a hot
 %% reload demotes the current generation to `old`, a process still parked with a

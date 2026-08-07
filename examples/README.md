@@ -39,6 +39,6 @@ components live here as external-style packages.
 | [gleam-interop](gleam-interop/) | Gleam and Rust exchanging tagged BEAM messages in one executable. |
 | [interop-testing](interop-testing/) | Live source compilation plus committed `.beam` fixtures with OTP oracle results. |
 
-The rust-interop cookbook ([`../docs/rust-interop/cookbook.md`](../docs/rust-interop/cookbook.md))
-and the assembly guide ([`../docs/rust-interop/07-assembly.md`](../docs/rust-interop/07-assembly.md))
+The Rust process cookbook ([`../docs/guides/cookbook.md`](../docs/guides/cookbook.md))
+and the assembly guide ([`../docs/reference/rust-sdk/assembly.md`](../docs/reference/rust-sdk/assembly.md))
 cover how these are built and checked.

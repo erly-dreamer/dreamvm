@@ -3,7 +3,7 @@
 This page covers the problems that show up while building DREAM, assembling an
 application, and running one for the first time. For a node that is already
 running and misbehaving in production, use the
-[diagnostic runbook](../diagnostic-runbook.md), which is organised by symptom.
+[diagnostic runbook](../reference/operations/diagnostics.md), which is organised by symptom.
 
 ## Building DREAM
 
@@ -195,7 +195,7 @@ work.
 
 ### The node will not start, or cannot join a cluster
 
-The [diagnostic runbook](../diagnostic-runbook.md) covers these by symptom.
+The [diagnostic runbook](../reference/operations/diagnostics.md) covers these by symptom.
 Start with `dreamvm doctor` to check the installation, and `dreamvm daemon
 --config dream.toml --check` to validate configuration without starting
 anything.
@@ -212,13 +212,13 @@ expecting a process abort. See
 
 That is a bug unless it is documented as an additive extension. Keep the
 smallest reproducer, run it on both DREAM and the pinned OTP release, and check
-[OTP parity gaps](../otp-parity-gaps.md) and the
-[compatibility matrix](../beam-compat-matrix.md) to see whether it is already
+[OTP parity gaps](../reference/otp-parity-gaps.md) and the
+[compatibility matrix](../reference/beam-compat-matrix.md) to see whether it is already
 known.
 
 ## What to read next
 
-- [Diagnostic runbook](../diagnostic-runbook.md) — symptom-first triage for a
+- [Diagnostic runbook](../reference/operations/diagnostics.md) — symptom-first triage for a
   running node.
-- [Known limitations](../known-limitations.md) — what is not supported yet.
-- [Glossary](../glossary.md) — unfamiliar terms.
+- [Known limitations](../reference/known-limitations.md) — what is not supported yet.
+- [Glossary](../reference/glossary.md) — unfamiliar terms.

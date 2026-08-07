@@ -35,7 +35,7 @@ were shipped raw-box UB found via this rig (2026-07-03, the third confirmed
 stored-term-outlives-arena defect). See
 [Off-heap ownership findings](serving-multisched-stall.md#off-heap-ownership-findings)
 for the rule and recipe; the rig is
-`docs/perf/rigs/trace_config_uaf.escript`.
+`scripts/perf-rigs/trace_config_uaf.escript`.
 - **FOURTH source (2026-07-09, JIT-shim static cache):** `shim_store_bool`
   (`dreamvm-jit-cranelift`) cached its `true`/`false` result terms in
   `static OnceLock<Term>`s built with a BARE `Term::atom` (a process-local,
@@ -51,7 +51,7 @@ static-store class again, but a JIT path the `trace_config_uaf` rig (BIF/config
   shareable_terms` unit test; end-to-end proof was the nightly ASan
   `dreamvm mix compile` repro (fired within 2 rounds pre-fix, 0/20 post-fix).
 - **Confirmed the top structural lever (2026-07-02):** `perf` of
-  `docs/perf/rigs/gs_pingpong.escript` (gen_server:call, the real pingpong
+  `scripts/perf-rigs/gs_pingpong.escript` (gen_server:call, the real pingpong
   exit-criterion class, 13.8x off OTP) showed the app-path cost SPREAD, with
   `Term::clone` ~2.9% + `Term::drop` ~3.5% + `Arc::drop_slow` the largest
   addressable non-dispatch cluster, and it grows with record/map/binary density
@@ -134,7 +134,7 @@ correctness-critical: a dedicated effort, driven by the term benches.
 
 The 5-site `std::sync::Arc` -> `std::rc::Rc` swap was IMPLEMENTED on top of arc B +
 the bridge, compiled, and passed dreamvm-term single-thread (363/0). Then a
-multi-scheduler cross-process stress (`docs/perf/rigs/mscheduler_stress.escript`, 64
+multi-scheduler cross-process stress (`scripts/perf-rigs/mscheduler_stress.escript`, 64
 procs on `-S8` exchanging boxed tuples/pids/refs/binaries/lists) **DUMPED CORE on
 every run**: `malloc(): unaligned tcache chunk detected`. That is a DOUBLE-FREE from
 the non-atomic `Rc` count being RMW'd by two threads and hitting zero early.

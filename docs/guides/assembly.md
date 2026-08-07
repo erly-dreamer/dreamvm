@@ -95,7 +95,6 @@ DREAM's drop-in shim — see [Migrating Rustler NIFs](migrating-nifs.md).
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --output build/bin/my_app
 ```
 
@@ -105,7 +104,6 @@ re-resolving:
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --locked \
   --output build/bin/my_app
 ```
@@ -120,7 +118,6 @@ the generated Cargo workspace somewhere you keep it:
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --eject build/dreamvm \
   --output build/bin/my_app
 ```

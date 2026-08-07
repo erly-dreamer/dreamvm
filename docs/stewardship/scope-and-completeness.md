@@ -18,7 +18,7 @@ and accurate. Landed behavior must also satisfy the standing project rules:
 - performance claims meet the measured bar in
   [performance-bar.md](performance-bar.md).
 
-The [roadmap](../design/02-roadmap.md) owns milestone outcomes. The
+The [roadmap](../design/roadmap.md) owns milestone outcomes. The
 [plan](../process/plan.md) owns current direction, and the
 [backlog](../process/backlog.md) owns durable unfinished work.
 

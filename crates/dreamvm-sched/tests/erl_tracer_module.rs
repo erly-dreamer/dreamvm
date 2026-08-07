@@ -1,7 +1,7 @@
 //! End-to-end proof of custom `erl_tracer` MODULE support: a tracee whose
 //! tracer is a `{tracer, Module, State}` gets `Module:enabled/3` +
 //! `Module:trace/5` invoked per trace event, via the native-callback-into-BEAM
-//! transient applier (`docs/design/native-callback-into-beam.md`).
+//! transient applier (`docs/design/native/native-callback-into-beam.md`).
 //!
 //! ## Callback contract (verified vs OTP 29 source, NOT assumed)
 //!

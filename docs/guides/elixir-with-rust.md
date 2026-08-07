@@ -88,6 +88,11 @@ The enum lands on the shapes Elixir already writes: `Increment(i64)` encodes as
 arguments the child spec passed. It runs again on every restart, which is what
 gives a restarted process clean state.
 
+Its parameter is generic over any type implementing `Decode`, so
+`Vec<OwnedTerm>` above accepts the raw list, and a `#[derive(Decode)]` struct
+would accept a decoded shape instead. Both spellings appear in the docs; they
+are the same mechanism.
+
 ## The Elixir side
 
 `register_native_typed_gen_server!` makes the Rust type startable as
@@ -129,7 +134,6 @@ Assemble the application into an executable that doubles as your local tool:
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --locked \
   --output build/bin/dreamvm
 ```
@@ -152,7 +156,6 @@ Rust changes.
 
 ```console
 dreamvm build \
-  --manifest dream.build.toml \
   --locked \
   --eject build/assembled \
   --output build/bin/dreamvm

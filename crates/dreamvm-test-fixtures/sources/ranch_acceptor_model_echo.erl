@@ -3,7 +3,7 @@
 %% Faithful reproduction of ranch 2.2.0's TCP acceptor model, driven over plain
 %% gen_tcp (ranch_tcp transport). This is the substrate the ranch echo
 %% round-trip sits on; the real ranch 2.2.0 lib runs green on DREAM end-to-end
-%% (see docs/process/ranch-verify-investigation.md), and this fixture pins the
+%% and this fixture pins the
 %% exact BIF surface ranch exercises as a self-contained regression.
 %%
 %% The ranch acceptor model (ranch_acceptor.erl:loop/5):

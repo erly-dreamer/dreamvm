@@ -59,7 +59,7 @@ VmConfig::new()
 Drop the Elixir entries if you only need Erlang. For something you ship, swap
 the filesystem directories for a `RuntimeBundle`, or assemble the application
 with `dreamvm build`. Your call sites do not change. See
-[Embedding DREAM](../rust-interop/14-embedding.md) for the packaged forms.
+[Embedding DREAM](../reference/rust-sdk/embedding.md) for the packaged forms.
 
 ## Declare the calls you make often
 
@@ -99,7 +99,7 @@ struct Total {
 
 That maps to the Elixir tuple `{:total, cents}`: the type name is the tag, and
 the fields are the elements in order. No term unpacking appears at the call
-site. [Terms and the codec](../rust-interop/02-terms-and-codec.md) covers the
+site. [Terms and the codec](../reference/rust-sdk/terms-and-codec.md) covers the
 full mapping between Rust types and BEAM values.
 
 Declaring imports buys you two things beyond tidiness: the argument and return
@@ -196,10 +196,10 @@ so you can decode a structured error term instead of parsing a message.
 
 - The [calling-beam example](../../examples/calling-beam/) runs everything on
   this page in one executable.
-- [Calling BEAM functions from Rust](../rust-interop/06-imports.md) is the
+- [Calling BEAM functions from Rust](../reference/rust-sdk/imports.md) is the
   complete reference: inline imports, every eval variant, and the exact
   cancellation contract for each.
-- [Terms and the codec](../rust-interop/02-terms-and-codec.md) for mapping
+- [Terms and the codec](../reference/rust-sdk/terms-and-codec.md) for mapping
   richer values across the boundary.
 - [Call Rust from BEAM code](calling-rust-from-beam.md) for the other
   direction.

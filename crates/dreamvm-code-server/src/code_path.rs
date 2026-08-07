@@ -1232,7 +1232,7 @@ impl CodePath {
         // it returns None and the app silently fails to load even though
         // `resolve_module` for the same prefix resolves correctly.
         //
-        // Surfaced by docs/process/fresh-eyes-v4-findings.md F8.
+        // Surfaced by a fresh-eyes review of the code-path loader.
         //
         // One central-directory parse answers the whole scan. The previous
         // shape called `enumerate_archive_ebin_dirs` (one parse) and then

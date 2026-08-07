@@ -1417,8 +1417,7 @@ static TCP_CLIENT_ACTIVE_PROBE_BEAM: &[u8] =
 // Acceptor proc accepts + controlling_process handoff to a spawned protocol
 // proc; the protocol proc runs a passive recv/send echo loop; a client does a
 // full round-trip. Pins the gen_tcp / inet BIF surface ranch's acceptor pool
-// exercises (the real ranch 2.2.0 lib runs green on DREAM end-to-end -- see
-// docs/process/ranch-verify-investigation.md). Source:
+// exercises (the real ranch 2.2.0 lib runs green on DREAM end-to-end). Source:
 // sources/ranch_acceptor_model_echo.erl.
 // ---------------------------------------------------------------------------
 static RANCH_ACCEPTOR_MODEL_ECHO_BEAM: &[u8] =

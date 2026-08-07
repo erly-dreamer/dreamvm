@@ -7,7 +7,7 @@ word arrays (OTP's `HAlloc` model) so the whole build is reclaimed in bulk?
 
 The probes measure the CEILING of each candidate on the isolated boxed-build
 cost, plus a direct real-row validation on the jiffy decode/encode churn. Design
-conclusions live in `docs/design/term-build-arena.md`; this doc is the evidence.
+conclusions live in `docs/design/term/term-build-arena.md`; this doc is the evidence.
 
 ## Headline
 

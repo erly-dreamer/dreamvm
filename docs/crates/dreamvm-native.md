@@ -447,7 +447,7 @@ just native-boundary-bench
 ```
 
 The workload and excluded costs are documented in the
-[boundary performance guide](../rust-interop/15-performance.md). User-facing
+[boundary performance guide](../reference/rust-sdk/performance.md). User-facing
 examples and feature choices start at the
-[Rust interop guide](../rust-interop/README.md); current constraints live in
-[Known limitations](../known-limitations.md).
+[Rust interop guide](../reference/rust-sdk/README.md); current constraints live in
+[Known limitations](../reference/known-limitations.md).

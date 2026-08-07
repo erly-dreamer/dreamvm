@@ -2,7 +2,7 @@
 //!
 //! Drives the real `dreamvm-cli` binary with stdin/stdout pipes, sends
 //! `1+1.\n`, and asserts `2` appears on stdout. This is the Phase 4 DoD
-//! from `docs/design/interactive-erl-shell.md`: the user types `dreamvm erl`
+//! from `docs/design/observability/interactive-erl-shell.md`: the user types `dreamvm erl`
 //! and gets a working REPL.
 //!
 //! ## Why a pipe, not a pty

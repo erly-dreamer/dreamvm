@@ -16270,7 +16270,7 @@ mod tests {
     /// reaches the scheduler.
     ///
     /// This test is the unit-level companion to the Phoenix.Tracker.Shard
-    /// noproc race investigation (docs/process/tracker-noproc-investigation.md).
+    /// noproc race investigation.
     /// The investigation confirmed that DREAM's `bif_register` IS synchronous;
     /// this test encodes that invariant as a durable executable oracle.
     #[test]

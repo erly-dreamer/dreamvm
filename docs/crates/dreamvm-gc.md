@@ -129,7 +129,7 @@ performs actual allocation and hole reuse after multi-page sweep at several
 live densities. It also compile-fails invalid public root and freeze authority
 and reuses the RA-2 fragment lifecycle for a nested multi-root call result.
 That tournament established the bounded tradeoffs used by the selected
-[term and heap migration contract](../design/term-heap-kernel-migration.md).
+[term and heap migration contract](../design/term/term-heap-kernel-migration.md).
 The contract now carries the moving hybrid plus process-local freeze direction
 into the production vertical and retains the safe nonmoving design as its
 algorithmic control. This is not a production default flip. The vertical can

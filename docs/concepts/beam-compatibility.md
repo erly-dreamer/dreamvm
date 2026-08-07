@@ -47,7 +47,7 @@ catches the cases nobody thought to have an opinion about.
 Two consequences worth knowing as a user:
 
 - **Compatibility claims come with the test that proves them.**
-  [What works end-to-end today](../what-works.md) names one per claim.
+  [What works end-to-end today](../reference/what-works.md) names one per claim.
 - **Bytecode tests use real `.beam` fixtures** compiled from source against the
   pinned OTP, rather than constructed inputs, so a test cannot pass against a
   mock while reality is broken.
@@ -76,9 +76,9 @@ differs from OTP is a wrong answer.
 
 Treat it as a bug unless it is documented as an additive extension. Keep the
 smallest reproducer, run it on both, and check
-[OTP parity gaps](../otp-parity-gaps.md), which is the register of every known
+[OTP parity gaps](../reference/otp-parity-gaps.md), which is the register of every known
 divergence and how each is tracked, and the
-[compatibility matrix](../beam-compat-matrix.md) for per-module status.
+[compatibility matrix](../reference/beam-compat-matrix.md) for per-module status.
 
 Gaps are stated rather than hidden. A missing capability reports a visible
 failure instead of returning a plausible-looking value, because a fabricated
@@ -86,7 +86,7 @@ result is harder to debug than an error.
 
 ## Related
 
-- [Known limitations](../known-limitations.md) — what is unsupported today.
+- [Known limitations](../reference/known-limitations.md) — what is unsupported today.
 - [Acceptance testing](../guides/acceptance-testing.md) — differentials in the
   test suite.
 - [BEAM compatibility](../stewardship/beam-compatibility.md) — the

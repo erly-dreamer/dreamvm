@@ -611,7 +611,7 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   >=20% evidence). Not part of this ADR; this ADR is its enabling
   representation. *Oracle: GC reduction-count + sieve fixtures.*
   **Shipped in two slices.** The slab pool
-  (`docs/design/c4-cons-arena.md`) eliminated per-cons malloc/free while
+  (`docs/design/term/c4-cons-arena.md`) eliminated per-cons malloc/free while
   preserving RAII cons ownership. The copying collector described in
   `docs/crates/dreamvm-gc.md` owns the per-process young cons heap and uses a
   Cheney reachability trace: `Term::Drop` does not free arena cons cells,

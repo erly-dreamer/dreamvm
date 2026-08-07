@@ -4,18 +4,18 @@ Status: Accepted
 Date: 2026-07-18
 
 Relates to: ADR 0003 (the `#[bif]` macro is the canonical BIF surface),
-`docs/design/native-module-export.md` (the Erlang-visible-module-backed-by-Rust
-primitive), `docs/design/beam-test-veneer.md` (the first consumer),
-`docs/design/testing-experience.md` (the safety posture this serves).
+`docs/design/native/native-module-export.md` (the Erlang-visible-module-backed-by-Rust
+primitive), `docs/design/testing/beam-test-veneer.md` (the first consumer),
+`docs/design/testing/testing-experience.md` (the safety posture this serves).
 
 ## Context
 
 The BEAM-facing test veneer (`dreamvm_test` / `DreamVM.Test`,
-[beam-test-veneer.md](../design/beam-test-veneer.md)) exposes the
+[beam-test-veneer.md](../design/testing/beam-test-veneer.md)) exposes the
 testing-experience pillars to BEAM-side tests through native-module-export:
 Erlang-visible `dreamvm_test:*` functions backed by Rust `#[bif]`
 implementations. Its non-negotiable safety posture
-([testing-experience.md](../design/testing-experience.md)) is that a production
+([testing-experience.md](../design/testing/testing-experience.md)) is that a production
 VM boots **without** the surface ("absent means absent, not disabled"):
 
 - `erlang:function_exported(dreamvm_test, freeze, 0)` returns `false`;
@@ -96,7 +96,7 @@ dispatch alike.
 
 5. **Absence extends to advertisement.** The native-module-export Layer 2
    code-server advertisement (`ensure_loaded` / `is_loaded` / `module_info`,
-   [native-module-export.md](../design/native-module-export.md)) is populated
+   [native-module-export.md](../design/native/native-module-export.md)) is populated
    from the same per-VM pass, so an unadmitted module is not advertised and
    `Code.ensure_loaded?/1` answers `false`. Presence and advertisement are one
    decision.

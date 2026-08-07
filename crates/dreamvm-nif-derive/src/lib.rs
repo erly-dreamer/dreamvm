@@ -1782,7 +1782,7 @@ fn expand_resource(
 // ===========================================================================
 //
 // Turns a body-less Rust module of signatures into typed calls into a BEAM
-// MFA (`docs/rust-interop/06-imports.md`):
+// MFA (`docs/reference/rust-sdk/imports.md`):
 //
 // - Imports ALWAYS return `Result<T, ImportError>`. The declared return type is
 //   the BEAM function's success value; a Rust `Result<T, E>` declaration is

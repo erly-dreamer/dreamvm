@@ -1325,7 +1325,7 @@ fn unsupported_opcode_produces_unsupported_error() {
 
     // `set_tuple_element` (opcode 67, arity 3) is a pre-OTP-29 destructive
     // tuple mutation that DREAM does not implement (zero impact on OTP-29 code;
-    // see docs/process/coverage-status.md). It reliably produces
+    // see docs/reference/otp-parity-gaps.md). It reliably produces
     // UnsupportedOpcode regardless of which A-chunk is in progress.
     // (make_fun3 / bs_start_match4 / executable_line were used here previously
     // but each became a supported opcode -- executable_line now lowers to a

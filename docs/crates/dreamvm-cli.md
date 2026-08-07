@@ -41,7 +41,7 @@ the [`dreamvm` crate](dreamvm.md).
 ## Command surface
 
 The command parser in `src/lib.rs` is authoritative. Keep the user-facing
-[command-line guide](../dreamvm-cli-help.md) in step when commands or exit
+[command-line guide](../reference/dreamvm-cli.md) in step when commands or exit
 behavior change.
 
 The parser also owns the hidden `__native-cost-subject` maintainer seam. It is
@@ -91,7 +91,7 @@ fixture to keep that contract aligned with the format parser.
 
 Do not duplicate every flag here. `dreamvm <command> --help` defines the live
 surface; the command-line guide explains ordinary use, and the
-[`dream.toml` reference](../dream-toml-schema.md) documents persistent
+[`dream.toml` reference](../reference/dream-toml-schema.md) documents persistent
 configuration.
 
 ## Ownership boundaries
@@ -127,7 +127,7 @@ The following concerns belong elsewhere:
 | Erlang distribution and node coordination | [`dreamvm-distribution`](dreamvm-distribution.md) and [`dreamvm-node`](dreamvm-node.md) |
 | Log records, sinks, and crashdump encoding | [`dreamvm-logging`](dreamvm-logging.md) |
 | Native Rust authoring ergonomics | [`dreamvm-native`](dreamvm-native.md) |
-| Versioned OTP-style installation tree | `cargo xtask install`; see [Installing DREAM](../install.md#otp-style-release-tree) |
+| Versioned OTP-style installation tree | `cargo xtask install`; see [Installing DREAM](../guides/install.md#otp-style-release-tree) |
 
 The CLI may read files and construct overrides, but it must not reimplement
 `dreamvm-config` precedence. It applies the resolved configuration once at the
@@ -226,7 +226,7 @@ bundle carried by the CLI. When that crate directly depends on the public
 This source substitution is limited to those public authoring packages; it
 does not make internal runtime crates available to applications.
 
-See [Building a mixed Rust and BEAM application](../rust-interop/07-assembly.md)
+See [Building a mixed Rust and BEAM application](../reference/rust-sdk/assembly.md)
 for the supported manifest and deployment workflow.
 
 ### Daemon and node lifecycle
@@ -847,17 +847,17 @@ does not execute it.
 
 ## Maintainer references
 
-- [Command-line guide](../dreamvm-cli-help.md)
-- [Installing DREAM](../install.md)
-- [`dream.toml` schema](../dream-toml-schema.md)
-- [Deployment guide](../deploy-guide.md)
-- [Mix release guide](../mix-release-guide.md)
-- [VM tuning guide](../vm-tuning-guide.md)
-- [Operator observability](../operator-observability.md)
-- [Diagnostic runbook](../diagnostic-runbook.md)
-- [Mixed-language assembly](../rust-interop/07-assembly.md)
-- [Native Rust lints](../rust-interop/13-lints.md)
-- [Known limitations](../known-limitations.md)
+- [Command-line guide](../reference/dreamvm-cli.md)
+- [Installing DREAM](../guides/install.md)
+- [`dream.toml` schema](../reference/dream-toml-schema.md)
+- [Deployment guide](../reference/operations/deployment.md)
+- [Mix release guide](../reference/operations/mix-releases.md)
+- [VM tuning guide](../reference/operations/vm-tuning.md)
+- [Operator observability](../reference/operations/observability.md)
+- [Diagnostic runbook](../reference/operations/diagnostics.md)
+- [Mixed-language assembly](../reference/rust-sdk/assembly.md)
+- [Native Rust lints](../reference/native-lints.md)
+- [Known limitations](../reference/known-limitations.md)
 - [Durable backlog](../process/backlog.md)
 
 ## Non-goals
@@ -870,5 +870,5 @@ does not execute it.
 - Providing process or hostile-tenant isolation for multiple VMs in one
   executable.
 - Carrying speculative commands or unfinished designs. User-visible gaps
-  belong in [Known limitations](../known-limitations.md), and durable unfinished
+  belong in [Known limitations](../reference/known-limitations.md), and durable unfinished
   work belongs in the [backlog](../process/backlog.md).

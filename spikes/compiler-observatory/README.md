@@ -2,7 +2,7 @@
 
 Bounded feasibility spike for the compiler-observatory bindgen variant
 scoped in `docs/design/rust-liveview.md` ("Bindgen feasibility" section).
-Findings live in `docs/design/compiler-observatory.md` — that document is
+Findings live in `docs/design/jit/compiler-observatory.md` — that document is
 the durable deliverable; everything in this directory is throwaway-quality
 capture code and is not wired into the workspace build.
 

@@ -81,7 +81,7 @@ Each capability below is grounded in a module here and an acceptance test under
 The Rust interop seams exercised by `/tokenboard` (NIF-shaped wrapper,
 supervised Rust gen server, supervised Rust fiber, typed inline imports, timers
 armed from both sides, runtime observability) are walked in
-[the Rust interop acceptance guide](../../docs/rust-interop/09-acceptance.md).
+[the Rust interop acceptance guide](../../docs/reference/rust-sdk/acceptance.md).
 
 ## Prerequisites
 
@@ -187,9 +187,9 @@ the `tokenboard*.dream.build.toml` manifests reference these paths directly.
 
 ## See also
 
-- [Rust interop acceptance](../../docs/rust-interop/09-acceptance.md) walks the
+- [Rust interop acceptance](../../docs/reference/rust-sdk/acceptance.md) walks the
   Tokenboard seams and the test-binary table.
-- [What works end-to-end today](../../docs/what-works.md) lists the evaluator
+- [What works end-to-end today](../../docs/reference/what-works.md) lists the evaluator
   scenarios this application proves.
 - [The acceptance harness README](../README.md) is the maintainer view of the
   fixture and how to extend it.

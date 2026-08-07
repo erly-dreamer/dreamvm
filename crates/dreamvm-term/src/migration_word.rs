@@ -1014,7 +1014,7 @@ mod tests {
 
     #[test]
     fn selected_design_contains_the_machine_checked_contract_anchors() {
-        let design = include_str!("../../../docs/design/term-heap-kernel-migration.md");
+        let design = include_str!("../../../docs/design/term/term-heap-kernel-migration.md");
         for anchor in [
             PRIMARY_DESIGN_ANCHOR,
             EXTERNAL_DESIGN_ANCHOR,

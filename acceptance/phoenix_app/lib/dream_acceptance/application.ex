@@ -84,7 +84,7 @@ defmodule DreamAcceptance.Application do
   # an EXIT on the link an instant later rather than as a failed start. The
   # supervisor handles that correctly (it is an ordinary linked child); it just
   # sees "started, then crashed" where it would have seen "failed to start".
-  # Filed in docs/rust-interop/known-issues.md.
+  # Filed in docs/process/rust-interop-known-issues.md.
   defp doc_watcher_spec do
     %{
       id: :doc_watcher,

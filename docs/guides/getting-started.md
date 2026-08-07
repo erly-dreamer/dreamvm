@@ -26,7 +26,7 @@ as the message is queued.
 - The Rust toolchain pinned in `rust-toolchain.toml` (currently 1.95.0).
 - A DREAM source checkout. DREAM is not published to crates.io yet, so
   dependencies are path dependencies. See the
-  [installation guide](../install.md).
+  [installation guide](install.md).
 
 ## Create the project
 

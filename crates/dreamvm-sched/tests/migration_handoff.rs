@@ -1,6 +1,6 @@
 //! Cross-table process migration handoff.
 //!
-//! This test drives the handoff from `docs/design/scheduler-migration.md`
+//! This test drives the handoff from `docs/design/scheduler/scheduler-migration.md`
 //! directly instead of waiting for an idle scheduler to choose a victim. That
 //! isolates record transfer, routing, and installation from load-balancing
 //! policy.

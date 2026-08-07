@@ -7,7 +7,7 @@ an existing workflow keeps working.
 
 This guide covers the commands you reach for most. `dreamvm --help`, and
 `--help` on any subcommand, is the complete list; the
-[CLI reference](../dreamvm-cli-help.md) is the long-form version.
+[CLI reference](../reference/dreamvm-cli.md) is the long-form version.
 
 | Task | Command |
 | --- | --- |
@@ -67,7 +67,7 @@ single executable from the start.
 Assemble the application described by a manifest:
 
 ```console
-dreamvm build --manifest dream.build.toml --output build/bin/my_app
+dreamvm build --output build/bin/my_app
 ```
 
 This compiles the Rust crates, drives each BEAM project's own build tool,
@@ -126,7 +126,7 @@ symlinks are unavailable). Invoked under one of those names, `dreamvm` behaves
 as that tool while running inside the DREAM VM — which is what lets an existing
 Mix or rebar3 workflow run on DREAM without being rewritten.
 
-See the [installation guide](../install.md) before putting these on `PATH`.
+See the [installation guide](install.md) before putting these on `PATH`.
 
 ## `dreamvm doctor`
 
@@ -155,7 +155,7 @@ dreamvm lint --explain DVM-L001
 
 Findings are advisory by default; `--deny-lints` makes them fail the command,
 which is what you want in CI.
-[Checking native Rust code](../rust-interop/13-lints.md) documents each lint
+[Checking native Rust code](../reference/native-lints.md) documents each lint
 and why it exists.
 
 ## Inspecting and diagnosing
@@ -173,7 +173,7 @@ Three commands for looking at artifacts and failures:
 
 - **`dream.toml`** — the main configuration file: application properties,
   `[code].paths` for extra code-path directories, logging, and runtime
-  settings. See the [`dream.toml` reference](../dream-toml-schema.md).
+  settings. See the [`dream.toml` reference](../reference/dream-toml-schema.md).
 - **`ERL_LIBS`** — honoured for OTP-style library discovery.
 - **`-pa` / `-pz`** — the usual code-path flags work when invoking the VM.
 
@@ -181,5 +181,5 @@ Three commands for looking at artifacts and failures:
 
 - [Application assembly](assembly.md) — what `dreamvm build` consumes.
 - [Deployment](deployment.md) — running a node in production.
-- [Installation](../install.md) — building the CLI and putting it on `PATH`.
-- [CLI reference](../dreamvm-cli-help.md) — every subcommand and option.
+- [Installation](install.md) — building the CLI and putting it on `PATH`.
+- [CLI reference](../reference/dreamvm-cli.md) — every subcommand and option.

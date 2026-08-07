@@ -32,7 +32,7 @@
 %% substrate divergence from C BEAM. It is orthogonal to R2's sys-chain fidelity
 %% (which this driver proves end-to-end) and is filed separately for follow-up,
 %% not gold-plated into this chunk. See the R2 status note in
-%% docs/design/release-handling-and-dist-applications.md.
+%% docs/design/distribution/release-handling-and-dist-applications.md.
 run() ->
     GSStatus = drive_gen_server(),
     STStatus = drive_gen_statem(),

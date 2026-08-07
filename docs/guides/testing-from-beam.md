@@ -17,7 +17,7 @@ compiled into the executable. So the shape is: assemble the
 application-specific executable, then run your suite.
 
 ```console
-dreamvm build --manifest dream.build.toml --output build/bin/dreamvm
+dreamvm build --output build/bin/dreamvm
 mise exec -- mix test --no-start
 ```
 
@@ -172,4 +172,4 @@ have no BEAM-facing counterpart yet; they are Rust-side APIs today.
   byte-identical results.
 - [Test across the boundary from Rust](testing-from-rust.md): clusters, fault
   injection, and virtual time.
-- [Known limitations](../known-limitations.md): what DREAM does not yet do.
+- [Known limitations](../reference/known-limitations.md): what DREAM does not yet do.

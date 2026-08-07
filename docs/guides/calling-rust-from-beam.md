@@ -157,19 +157,19 @@ crates = [
 ```
 
 ```console
-dreamvm build --manifest dream.build.toml --output build/bin/my-app
+dreamvm build --output build/bin/my-app
 ```
 
 That produces a single executable containing your compiled BEAM application,
 the linked Rust, and the runtime they need. It runs on a machine with no Erlang
 installation. rebar3, Mix, and Gleam projects all work this way; see the
-[assembly guide](../rust-interop/07-assembly.md).
+[assembly guide](../reference/rust-sdk/assembly.md).
 
 **A Rust program owns it.** If the entry point is `main.rs` and the BEAM code
 is a component of a Rust application, the Rust binary embeds the VM and its
 modules instead. The Rust side is already linked by definition. See
 [embedded rules](../../examples/embedded-rules/) and
-[Embedding DREAM](../rust-interop/14-embedding.md).
+[Embedding DREAM](../reference/rust-sdk/embedding.md).
 
 Either way, the Rust source and the BEAM-visible names are identical. Only the
 packaging differs.
@@ -208,8 +208,8 @@ against both.
 
 - [Native extension example](../../examples/native-extension/): functions, Rust
   state, and live configuration.
-- [Writing native functions](../rust-interop/19-native-functions.md): the
+- [Writing native functions](../reference/rust-sdk/native-functions.md): the
   complete reference for both authoring doors, scheduling, and limits.
-- [Choose where native Rust runs](../rust-interop/01-tiers.md): picking a
+- [Choose where native Rust runs](../reference/rust-sdk/process-homes.md): picking a
   process home once you have a process.
 - [Call BEAM code from Rust](calling-beam-from-rust.md): the other direction.

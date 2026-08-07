@@ -132,7 +132,7 @@ A single chunk of work (backlog task #6 / Tasks list #6):
    - Run `just preflight`: should be green; the OTP-AC path is
      well-exercised and the deletion is purely subtractive.
 3. Update `docs/decisions/README.md` to add this ADR to the index.
-4. Update `docs/design/02-roadmap.md` *post-v0.5 north star*
+4. Update `docs/design/roadmap.md` *post-v0.5 north star*
    section to reference the `rust-ac` branch as the substrate for
    future revival, not the current `dreamvm-application` crate.
 

@@ -1,7 +1,7 @@
 //! Gate-2 A0: versioned per-MFA dispatch-slot correctness.
 //!
 //! Codegen-level coverage for the A0 checkpoint contract
-//! (`docs/design/gate2-jit-program.md`):
+//! (`docs/design/archive/gate2-jit-program.md`):
 //!
 //! - a caller compiles against a NOT-YET-COMPILED callee (the admission
 //!   relaxation the slot buys) and routes through the interpreter trampoline

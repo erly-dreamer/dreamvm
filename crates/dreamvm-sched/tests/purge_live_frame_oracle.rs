@@ -1,5 +1,5 @@
 //! `soft_purge` / `check_process_code` live-frame correctness oracle
-//! (ADR 0016 and `docs/design/observability-o4-introspection.md`).
+//! (ADR 0016 and `docs/design/observability/observability-o4-introspection.md`).
 //!
 //! # What this proves (the Phoenix-rolling-reload correctness fix)
 //!

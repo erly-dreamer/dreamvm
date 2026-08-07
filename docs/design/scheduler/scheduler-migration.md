@@ -1,0 +1,435 @@
+# Process migration and scheduler load balancing
+
+Status: implemented. DREAM moves runnable processes between scheduler-owned
+tables, balances with idle stealing and periodic pushing, and keeps routing
+coherent while a process is in transit.
+
+## Why migration moves records
+
+Each DREAM scheduler owns its process table, task pool, and run queues. A run
+queue contains pids, while the corresponding lifecycle `Process` and interpreter
+`Task` records live by value in that scheduler's tables. Another scheduler may
+inspect a `crossbeam_deque::Stealer`, but the pid it obtains is only a scheduling
+token. It cannot use the victim's records directly.
+
+OTP uses shared process control blocks and changes a process's run-queue pointer
+when it migrates. DREAM keeps the common execution path free of shared process
+locks, so migration instead transfers the two owned records. This makes a rare
+migration more expensive in exchange for keeping ordinary process execution
+single-owner and lock-free.
+
+The ownership rule remains simple: a scheduler mutates only records it owns.
+Cross-scheduler work arrives through its inbox and is applied at a slot boundary
+under that scheduler's `&mut` access.
+
+## Migration handoff
+
+An idle scheduler pulls work with a request and handoff:
+
+```text
+thief                                  victim
+-----                                  ------
+select pid from a Stealer
+send MigrateRequest(pid, thief)  --->  drain request at a slot boundary
+                                       check eligibility and cooldown
+                                       remove Process and Task
+                                       publish the new routing override
+install Process and Task          <--- send Migrate(payload)
+ingest staged delivery
+wake and enqueue the process
+```
+
+The `Stealer` pop selects a candidate; it does not transfer ownership. Only the
+victim may remove the records from its tables. If the victim declines the
+request, it restores the run-queue token so the local process is not stranded.
+
+`MigratableProcess` carries:
+
+- the pid and whether the process should be runnable after installation;
+- the lifecycle `Process`, including its heap, inbox, signals, links, monitors,
+  flags, status, and other process state; and
+- the interpreter `Task`, including registers, stack, instruction position,
+  module reference, reductions, and scheduling metadata.
+
+The payload travels as `CrossSchedSignal::Migrate(MigratePayload)`. The
+cross-scheduler transport lives below the process and scheduler layers, so
+`MigratePayload` erases the concrete record type behind a small trait object.
+The destination downcasts it exactly once when installing the handoff. A
+migration payload must never be cloned because it represents one live process
+identity and one process-owned heap.
+
+Push rebalancing and offline-scheduler evacuation use the same record transfer
+without the request round trip: the initiating scheduler already owns the
+records and can pack them directly.
+
+## Routing during migration
+
+A pid's initial scheduler is derived from the configured home resolver. Once a
+process moves, `MigrationOverride` records its actual scheduler. The directory
+is shared by the scheduler set, sharded behind `RwLock<HashMap<...>>`, and
+scrubbed when the process exits. A later migration overwrites the entry.
+
+The override is published before the handoff is sent. That creates a short
+period in which routing names the destination but the records have not arrived.
+DREAM closes the resulting races in three ways:
+
+- Cross-scheduler messages and signals are staged through the process's
+  migration-stable inbox producer. The producer moves with the process, and the
+  destination ingests it immediately after installing the records.
+- A payload-free `Wake` that reaches the old scheduler is forwarded to the new
+  home. Installation also queues a wake so a stale hint cannot strand staged
+  delivery.
+- Deliverable control signals that arrive at the destination before the
+  handoff are kept in `pending_migration_arrivals` and replayed in arrival order
+  after installation.
+
+Migration control messages and scheduler-owned timer access are routed by an
+explicit scheduler index and are not forwarded as process delivery.
+
+Every routed cross-scheduler record advances a sequentially consistent
+generation owned by its source scheduler. Source cells are cache-line-separated
+so ordinary distributed execution does not serialize all schedulers through a
+single atomic cache line. Applied-quiescence fences snapshot the complete
+generation vector only after the final participant takes the acknowledgement
+mutex. A source change during a round therefore forces another round without
+allowing a pre-lock snapshot to miss work routed before the final arrival.
+
+These rules also preserve message order. A process migrates only between slots,
+after sends from its previous slot have been staged. Its next slot cannot send
+from the new scheduler until installation is complete. The migration-stable
+producer records payload order independently of which scheduler posts the wake
+hint.
+
+### Current-record Loom boundary
+
+`loom_current_routing_wake.rs` models the current records, not the target
+`ArrivalCell` protocol:
+
+- the stable producer's mutex-protected staged buffer, acquire/release empty
+  fast path, and close bit;
+- the directory's exact `(id, serial) -> (home, producer)` publication;
+- the migration override's exact `(id, serial) -> home` value;
+- the payload-free wake on the real loom-backed cross-scheduler channel; and
+- the scheduler owner's serial status, pending-wake, and queue-membership
+  decisions.
+
+The model has one process, two scheduler homes, one sender, and a preemption
+bound of three. Within that bound it establishes these conservation points:
+
+- A stage racing a receive park is ingested either before the park-tail recheck
+  or by the surviving wake on the next owner slot. The payload appears once and
+  the runnable process has one queue token.
+- A sender may clone the old directory home while migration is in progress.
+  Its payload remains in the stable producer. The old home forwards the stale
+  wake, the destination retains an early wake by exact key, and destination
+  installation seats the record, replays retained wakes, and ingests the
+  producer. Redundant wakes only coalesce against queue membership.
+- Exit closure and stage share the producer lock. A stage that wins is drained
+  exactly once by exit; a stage that loses is rejected. Reusing the numeric id
+  with an advanced serial cannot deliver the old payload or wake to the
+  replacement.
+
+The same harness records one exact counterexample. `PidGenerator` eventually
+wraps its 32-bit serial. If a node remains alive long enough to repeat the
+complete `(id, serial)` key, a queued payload-free wake from the previous
+occupant is indistinguishable from a wake for the replacement and can schedule
+it spuriously. The closed old producer still prevents payload contamination.
+This is not an ordinary close or id-reuse failure: ordinary reuse advances the
+serial and passes the model. It is the precise point at which the target design
+needs a directory generation and generation-aware wake validation.
+
+The harness does not invent a route epoch, wake sequence, publication frontier,
+or resident generation. It also does not model NIF-send reservation waiting,
+selective-receive index arithmetic, priority ordering, real term ownership,
+timer and port migration, simultaneous multi-key sharding, or repeated
+migration tournaments. Existing process tests cover reservations and inbox
+arithmetic; scheduler integration tests cover the real records, resources, and
+multi-scheduler drive loop. Those concerns remain separate evidence rather than
+being inferred from this bounded model.
+
+### Shadow PID-directory and resident-layout selection
+
+The current production records and routing protocol above remain authority. A
+shadow-only RA-4 tournament selects a stable ingress plus local boxed-resident
+layout for the bounded owner/run-transfer proof below. It does not install a
+directory, change PID generation, or alter migration.
+
+The selected candidate allocates 1,024-slot directory segments lazily across
+64 VM-local shards. Each live stable slot carries PID id and serial, directory
+generation, route generation, lifecycle state, and one stable arrival cell.
+The owning scheduler separately holds an exact-generation local entry whose
+`Box` contains the complete 792-byte `Process` and 560-byte `Task`. Ordinary
+same-owner work follows that local entry without touching the stable directory
+or wake line. Migration transfers the box pointer and advances the route
+generation, rather than carrying the 1,352-byte resident extent by value.
+
+The layout decision is not a minimum-byte decision. An inline stable leased
+cell uses fewer declared candidate bytes, but puts shared lease and stable-owner
+access on local send and run paths. A split indexed hot layout adds duplicate
+owners before the process, task, and register-bank split has an accepted
+protocol. The selected layout keeps the complete current resident control and
+wins the fixed local-path and migration work. Its exact current-map bytes are
+only a strict lower bound because map buckets are opaque. Candidate
+one-GiB populations cover known layout bytes only and are not safe-capacity
+claims.
+
+The target state machine is `Vacant -> Active -> Moving -> Active`, with
+`Active` or `Moving` able to enter `Closing -> Dead -> Vacant`. Lookup pins and
+admission reservations keep the old entry and resident alive. An admission
+reservation moves into the queued arrival, so reclamation cannot race a
+payload admitted before close. Reuse advances PID serial and directory
+generation; migration advances route generation. Every counter terminalizes
+before wrap.
+
+`loom_pid_directory_reclamation.rs` uses a stable Loom slot and the real
+Loom-backed cross-scheduler channel. It proves close versus lookup and
+admission, queued-arrival cleanup, reservation retention during movement,
+dead-to-vacant reuse, stale-route rejection, move versus close, and terminal
+directory, route, and serial generation behavior. Production `PidGenerator`
+still wraps its serial and must change before adopting this target protocol.
+
+The local no-shared-line path also depends on an explicit ordering edge. The
+destination must drain all prior source-to-destination control and stable
+ingress that can affect the migrated sender before seating the exact route and
+making that sender runnable. Pointer stability does not make the allocation
+cache-warm or NUMA-local, so production evidence must retain first-destination
+body, queue, and heap touches.
+
+The exact counter packet, Rust layout arithmetic, Loom boundary, and remaining
+production prerequisites are in the
+[PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md).
+
+## Eligibility and scheduler-bound state
+
+A process may migrate only when both lifecycle and scheduler checks pass.
+Current lifecycle checks reject system processes, trap-waiting processes,
+processes with pending introspection, and processes explicitly marked
+`migration_pinned`. The scheduler also pins a process that owns a port, because
+port callbacks belong to that scheduler. A runnable task holding a non-`Send`
+CPU BIF continuation is pinned until that continuation completes.
+
+Socket operations use the shared Tokio runtime and are not generally pinned by
+mid-flight stealing. Trap-waiting still pins the process while an operation is
+suspended.
+
+Taskless Rust-side processes do not have an interpreter record to transfer and
+remain on their scheduler. A declined transfer leaves both records local and
+repairs any scheduling token removed during candidate selection.
+
+## Balancing policy
+
+### Shadow owner-grant selection
+
+The current pull and push behavior below remains production authority. A
+shadow-only RA-3 tournament selects a generation-stamped owner-reservation
+protocol joined to the boxed resident by the bounded proof below. It does not
+install that protocol in a scheduler.
+
+In the selected candidate, an idle destination publishes coalesced demand in
+a VM-local cell outside the process signal stream. A source owner offers the
+exact generation. The destination performs a final drain before accepting, and
+the source rechecks eligibility before moving a whole record. Fresh children
+are preferred, recent IPC is a soft local-affinity hint, and same-NUMA demand
+is preferred with fallback. Notifications prompt state polls but never carry
+authority.
+
+The deterministic packet removes harmful movement in its fixed scenarios and
+substantially reduces shared lock and queue work relative to the current
+victim-token path. Its bounded Loom model covers competing owners,
+destination cancellation, eligibility loss, close, stale grants, and terminal
+generation exhaustion. The exact result and counter boundary are in the
+[owner-granted balancing tournament](../../perf/experiments/owner-granted-balancing-tournament.md).
+
+The initial balancing model serializes record locations under one mutex. The
+following bounded proof now selects a concrete borrowing run lease and
+recoverable transfer mapping. Production still stores `Process` and `Task`
+separately and has not adopted either protocol. Recent-IPC evidence also needs
+a bounded measured source. All-busy push balancing and offline evacuation
+remain separate mechanisms.
+
+The selected packed cell now has a production-safe authority wrapper in
+`dreamvm-resources`, but the scheduler still does not consume it. The wrapper
+replaces raw numeric transitions with move-only table, home, generation, grant,
+owner, recovery, lifecycle, and terminal-cleanup capabilities. The only source
+operation that receives a candidate first wins `Accepted -> InFlight`; a
+losing close returns both inputs without publishing an owner. It preallocates
+one exact recovery slot per destination. Successful ownership transfer does
+not touch that slot; exceptional flight drop deposits there without allocation.
+The topology-aligned home and lifecycle handle arrays remain table overhead for
+the density packet. Queue publication, resident eligibility, sealed exclusive
+resident construction, routing, wake policy, and deletion of the current thief
+path remain later integration work.
+
+### Shadow owner/run-transfer lease selection
+
+The safe `run-transfer-tournament` kernel joins the exact RA-3
+`Offered -> Accepted -> InFlight` handoff to ownership of one RA-4 boxed
+resident. Grant phase, execution phase, and physical box location are separate
+axes. A checked phase-to-location matrix admits one source slot, source-local
+extraction guard, flight owner, outbound envelope, channel payload, installer,
+destination slot, recovery owner, terminal cleanup owner, or completed drop at
+a time. The grant boundary itself exposes no guarded owner in `Accepted`.
+
+Ordinary execution uses a plain scheduler-local owner and a borrowing,
+non-cloneable `RunLease<'a>`. It performs no shared atomic, lock, queue,
+notification, or recovery operation. Extraction requires exact VM-domain, PID,
+directory, route, demand, and grant generations plus RA-6 root, effect, native,
+GC, and record-borrow quiescence. A source-local extraction guard feeds its
+sealed candidate and accepted grant into one operation that first wins
+`Accepted -> InFlight`. Losing that transition returns both inputs for local
+repair. Flight, envelope, channel payload, and installer cleanup move the one
+box to bounded VM recovery on unwind or teardown.
+
+The real channel has no recoverable enqueue-error return, so the proof treats
+pre-send refusal, post-`InFlight` unwind, successful send, and receiver teardown
+as distinct paths. An empty drain after visible `InFlight` proves that grant
+phase and notification do not imply a queued payload. Successful installation
+and rollback drain the bounded ingress frontier and bind the exact route before
+publishing runnable work.
+
+Scheduler closure is not process death. A live destination installs after
+source loss, a live source accepts rollback after destination loss, and an
+explicit third scheduler recovers after both endpoints disappear. Only process
+close and VM teardown drop the resident. Failed or exhausted grant cells still
+permit local execution, and generation counters refuse wrap.
+
+This closes the bounded RA-3/RA-4 prerequisite, not production integration.
+The migration transport is already move-only: `CrossSchedSignal` does not
+implement `Clone`, migration payloads expose no `clone_box` method, and the
+old panicking `MigratableProcess::clone_box` bridge is gone. The remaining
+migration surface must combine `Process` and `Task` under one physical owner,
+audit the existing unconditional `MigratableProcess` `unsafe impl Send`,
+provide bounded non-failing recovery, and reconcile every actual ingress and
+control frontier. RA-2 retains fragment and term-root authority. RA-6 retains
+activation and statepoint authority. The exact counters, Loom proof, safety
+boundary, and deletion requirements are in the
+[owner/run-transfer lease tournament](../../perf/experiments/run-transfer-lease-tournament.md).
+
+### Pull from an idle scheduler
+
+Before an empty scheduler parks, it probes siblings in rotating order. It
+selects from the victim's lower-priority queues first so the victim retains its
+urgent work. One probe takes half of a qualifying lane, capped by
+`STEAL_BATCH_CAP`.
+
+The pull path is bounded by:
+
+- `STEAL_MIN_VICTIM_LEN = 2`, so a scheduler keeps its last runnable process;
+- `STEAL_COOLDOWN_SLOTS = 16`, so a newly arrived process cannot immediately be
+  stolen back;
+- `STEAL_BATCH_CAP = 8`; and
+- one sibling sweep per idle attempt before parking.
+
+The request and handoff each wake their destination's scheduler inbox.
+
+### Push from an overloaded scheduler
+
+Idle pulling cannot help when every sibling remains busy. Every
+`REBALANCE_INTERVAL_SLOTS = 512` slots, an active scheduler compares its queue
+depth with the shortest sibling. If the difference exceeds
+`PUSH_IMBALANCE_WATERMARK = 4`, it moves up to `PUSH_BATCH_CAP = 8` candidates
+from its lower-priority tail toward that sibling.
+
+Push reuses the migration cooldown and eligibility checks. It transfers records
+directly because the overloaded scheduler is both selector and owner.
+
+### Changing the online scheduler count
+
+When `schedulers_online` decreases, an offline scheduler evacuates migratable
+runnable work onto the remaining online schedulers using the same direct
+handoff. Pinned residue continues to be serviced rather than being abandoned on
+a parked scheduler. Raising the count allows those schedulers to participate
+again.
+
+## Spawn placement
+
+A BEAM `spawn` initially creates its child on the spawning scheduler. The
+default keeps that child local and publishes an override that makes routing
+agree with actual residency. Idle stealing and periodic push may redistribute
+the child later.
+
+Optional first-enqueue placement distributes fresh children round-robin across
+the scheduler set. It uses the same handoff before a child runs its first slot.
+This mode is useful for resource-free compute trees, but it is not enabled for
+the serving daemon: a newly spawned handler may already inherit a socket
+resource whose ownership is not transferred by the process handoff. That
+resource boundary must be solved before first-enqueue placement is safe for such
+workloads.
+
+Whether placement is enabled or not, each child gets an override for its actual
+home. Routing must never infer a home that disagrees with residency.
+
+## Correctness invariants
+
+- A process's `Process` and `Task` records have one owner and are installed
+  together before the process becomes runnable.
+- A process is never run while its records are in transit.
+- Staged messages, signals, links, monitors, process heap, and interpreter state
+  move with the same process identity.
+- Delivery that races a handoff is staged, forwarded, or buffered; it is never
+  silently dropped because the records are temporarily absent.
+- Per-sender message order survives migration.
+- Trap-waiting, explicitly pinned, and port-owning processes do not migrate.
+- Declining a candidate restores its run-queue token.
+- Migration is bounded by backlog thresholds, batch caps, cooldowns, and probe
+  budgets, so load balancing cannot become a ping-pong loop.
+- A one-scheduler runtime has no sibling handoff path and retains the same
+  observable behavior.
+
+## Verification
+
+The protocol is covered at several levels:
+
+- `migration_handoff.rs` moves a live process with mailbox, link, and monitor
+  state and checks forwarding and override cleanup.
+- `migration_mailbox_strand.rs` and the migration fault-injection points exercise
+  delivery and wake races during the in-transit window.
+- `loom_migration.rs` models exactly-once installation, send ordering, override
+  publication, and arrival-before-handoff ordering.
+- `loom_current_routing_wake.rs` mirrors the current stable producer, exact pid
+  key, unversioned route, close, owner-serial park, and queue membership. It
+  proves bounded stage, wake, migration, exit, and ordinary id-reuse
+  conservation and pins exact-key wrap as a missing future authority.
+- `loom_owner_grant.rs` proves the selected shadow reservation transitions,
+  notification independence, close authority, and terminal demand-generation
+  exhaustion. It does not claim production record ownership has changed.
+- `loom_pid_directory_reclamation.rs` proves the selected shadow directory's
+  lookup-pin and queued-admission lifetime, stale-route rejection, move-close
+  authority, reuse, and terminal generation behavior. It does not claim
+  production storage or PID generation has changed.
+- `steal_on_idle.rs` checks redistribution, progress, bounded migration, and the
+  one-scheduler case.
+- `fairness_redistribution_oracle.rs` uses real `.beam` fixtures for balanced and
+  producer/consumer workloads, covering both pull and push.
+- `spawn_placement_rehoming.rs` checks static placement and routing coherence;
+  `spawn_placement_balancing.rs` checks optional first-enqueue spreading.
+- `schedulers_online_park.rs` checks evacuation, parking, reactivation, and the
+  all-online control case.
+
+Fairness tests assert progress and bounded migration rather than trying to match
+OTP's private balancing decisions. Observable BEAM behavior, such as message
+ordering and process results, remains subject to the normal differential tests.
+
+## Implementation labels
+
+Older ADR and source comments use the following labels. They name completed
+slices, not pending phases:
+
+- M1: record handoff, routing overrides, and migration-race delivery;
+- M2: idle pull and anti-thrash guards;
+- M3: static spawn residency and routing coherence;
+- M4: deterministic fairness coverage;
+- M5: periodic push rebalancing; and
+- M6: optional first-enqueue spawn placement.
+
+## References
+
+- [ADR 0014](../../decisions/0014-multi-scheduler-runtime.md) defines the
+  single-owner scheduler architecture and migration invariants.
+- [ADR 0022](../../decisions/0022-decouple-delivery-from-scheduler-placement.md) defines the
+  migration-stable inbox producer and wake-hint model.
+- [`dreamvm-sched`](../../crates/dreamvm-sched.md) documents the scheduler crate's
+  public scope.
+- OTP source: `erts/emulator/beam/erl_process.c` and `erl_process.h`, especially
+  `erts_try_change_runq_proc`, `try_steal_task_from_victim`,
+  `try_steal_task`, and `check_balance`.

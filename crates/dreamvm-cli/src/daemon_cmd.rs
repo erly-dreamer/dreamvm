@@ -8825,7 +8825,7 @@ fn run_start_apps(
     // app-start list reach the distributed app -- by which point all nodes share
     // the same reachable set. DREAM's simplified dist_ac drops `sync_dacs` but
     // preserves the load-bearing ordering: the distributed app starts strictly
-    // after the barrier. See `docs/design/release-handling-and-dist-applications.md`.
+    // after the barrier. See `docs/design/distribution/release-handling-and-dist-applications.md`.
     let distributed = distributed_app_names(env_tuples);
     let deferred: Vec<String> = apps
         .iter()
@@ -15660,7 +15660,7 @@ mod tests {
     // The `--shell` boolean on `DaemonArgs` flows through to
     // `InitArgs::interactive_shell`, which is the substrate switch the
     // `init:get_argument(user)` arm checks in `dreamvm-interp`; see
-    // `docs/design/interactive-erl-shell.md`.
+    // `docs/design/observability/interactive-erl-shell.md`.
 
     /// `--shell` off (the default): `InitArgs::interactive_shell` is false,
     /// selecting the default no-TTY `dreamvm_user_io` process.

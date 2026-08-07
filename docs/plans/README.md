@@ -48,7 +48,7 @@ is not part of one of these active or paused programs belongs in the
 
 Checkpoint/restore is a researched later-wave program, not an active fifth
 plan. Its reopen conditions and experiment contract live in
-[checkpoint and restore](../design/checkpoint-restore.md).
+[checkpoint and restore](../design/future/checkpoint-restore.md).
 
 Other later-wave work remains routed to its existing authority:
 
@@ -57,10 +57,10 @@ Other later-wave work remains routed to its existing authority:
   plan;
 - LiveView and compiler-observatory follow-ons to
   [Rust LiveView](../design/rust-liveview.md) and the
-  [compiler observatory](../design/compiler-observatory.md);
+  [compiler observatory](../design/jit/compiler-observatory.md);
 - virtual time, code overlays, invariant monitors, snapshot consumers, and the
   capability-gated test veneer to the
-  [testing experience design](../design/testing-experience.md);
+  [testing experience design](../design/testing/testing-experience.md);
 - toolchain updates, assembly expansion, the child-command resolver, release
   acceptance, and runtime-boundary audits to the backlog and their linked
   scopes; and

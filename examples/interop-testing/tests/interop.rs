@@ -10,7 +10,7 @@
 //! discovery path and asserts `TestVmError::NoOtpRoot`.
 //!
 //! See `README.md` (`LiveVm` versus `Vm`) and
-//! `docs/rust-interop/09-acceptance.md`.
+//! `docs/reference/rust-sdk/acceptance.md`.
 
 use std::path::Path;
 use std::process::Command;

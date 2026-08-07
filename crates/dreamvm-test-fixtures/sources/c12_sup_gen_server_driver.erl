@@ -3,7 +3,7 @@
 %% supervisor RESTARTS it, then CALL the restarted child -- matching C BEAM.
 %%
 %% This is the C12 differential anchor. C12's scope determination (recorded in
-%% docs/design/node-substrate-over-process-table.md) is that `supervisor` and
+%% docs/design/distribution/node-substrate-over-process-table.md) is that `supervisor` and
 %% `gen_server` are pure-Erlang OTP *behaviours* that run as loaded `.beam` on
 %% DREAM's interpreter (via the spawn_link / monitor / link / trap_exit BIFs),
 %% NOT erly `NodeSubstrate` service hosts. The `NodeSubstrate` seam serves the

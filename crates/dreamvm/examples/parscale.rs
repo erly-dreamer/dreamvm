@@ -1,6 +1,6 @@
 //! Compute-parallel scheduler-scaling harness.
 //!
-//! Reproduces the shape of `docs/perf/rigs/parscale.escript`: `M` independent
+//! Reproduces the shape of `scripts/perf-rigs/parscale.escript`: `M` independent
 //! CPU-bound worker processes, ALL seeded on scheduler 0 (the escript-main clump),
 //! then `N` real scheduler threads drive them to completion. Steal-on-idle is the
 //! only thing that can spread the clump across the idle siblings. We time the

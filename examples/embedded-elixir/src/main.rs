@@ -8,7 +8,7 @@
 //! `DREAM_ELIXIR_ROOT`); the `owned` and `lent` modes show DREAM creating its
 //! own Tokio runtime versus borrowing the host's handle.
 //!
-//! See the example `README.md` and `docs/rust-interop/14-embedding.md`.
+//! See the example `README.md` and `docs/reference/rust-sdk/embedding.md`.
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;

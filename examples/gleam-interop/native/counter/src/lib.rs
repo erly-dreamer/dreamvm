@@ -6,7 +6,7 @@
 //!
 //! `dream.build.toml` selects the `otp` runtime profile, compiles the Gleam
 //! project, and links this crate. See the example `README.md` for the
-//! clean-directory run and `docs/rust-interop/07-assembly.md`.
+//! clean-directory run and `docs/reference/rust-sdk/assembly.md`.
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;

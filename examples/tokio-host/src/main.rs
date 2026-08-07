@@ -6,7 +6,7 @@
 //! Tokio worker. The borrowed runtime is left running after shutdown.
 //!
 //! See `README.md` for the runnable story and
-//! `docs/rust-interop/14-embedding.md` for VM ownership and runtime
+//! `docs/reference/rust-sdk/embedding.md` for VM ownership and runtime
 //! capability.
 
 use std::time::Duration;

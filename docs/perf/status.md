@@ -254,7 +254,7 @@ thread, and fiber callbacks cost 30.888 us, 32.850 us, and 42.675 us.
 small and shared-binary rows remain near parity. Use
 `just native-boundary-bench` for the maintained smoke measurement. The codec,
 resident service, and cross-runtime comparison rules are described in
-[Performance at the Rust and BEAM boundary](../rust-interop/15-performance.md).
+[Performance at the Rust and BEAM boundary](../reference/rust-sdk/performance.md).
 
 The observational native-cost campaign classifies `binary:encode_hex/1` as
 growing physical work: about 648 fixed instructions plus 23.303 instructions

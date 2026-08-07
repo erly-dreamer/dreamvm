@@ -22,7 +22,7 @@ acceptance suite, pinned to the OTP release named in `mise.toml`, covers:
 - **HTTP/2 and HTTPS** — endpoint termination for JSON, channels, and
   telemetry.
 
-[What works end-to-end today](../what-works.md) names the test behind each of
+[What works end-to-end today](../reference/what-works.md) names the test behind each of
 these.
 
 ## Running a Phoenix application
@@ -74,7 +74,7 @@ cause trouble are tools that reach past the documented interfaces: deep
 introspection of scheduler internals, unsupported NIFs, and code that depends
 on C BEAM implementation details rather than OTP behaviour.
 
-Check [known limitations](../known-limitations.md) for the current inventory of
+Check [known limitations](../reference/known-limitations.md) for the current inventory of
 gaps before committing a production Phoenix deployment.
 
 ## What to read next

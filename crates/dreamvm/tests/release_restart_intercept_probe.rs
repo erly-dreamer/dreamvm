@@ -2,7 +2,7 @@
 //!
 //! ## What this proves
 //!
-//! `docs/design/cluster-atomic-load.md` §3 decides DREAM's behaviour for the
+//! `docs/design/distribution/cluster-atomic-load.md` §3 decides DREAM's behaviour for the
 //! two relup restart instructions a `.relup` script can carry:
 //!
 //! - `restart_emulator` -> a clean halt (systemd/Docker/k8s restarts the

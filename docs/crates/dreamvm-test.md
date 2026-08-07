@@ -177,7 +177,7 @@ opted into the test surface. The capability is decided at construction and
 checked on every hook, never inferred from live VM state. In this increment the
 capability is a property of the `TestCluster`; when the BEAM-facing
 `dreamvm_test` veneer lands it graduates to a VM-construction flag so the module
-is absent on a production VM. See `docs/design/testing-experience.md`, pillar 1.
+is absent on a production VM. See `docs/design/testing/testing-experience.md`, pillar 1.
 
 Each cluster owns its own VMs and a private EPMD lease on an OS-assigned
 loopback port, so `async: true` tests never share ports. Connection-level

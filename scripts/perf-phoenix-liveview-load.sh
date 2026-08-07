@@ -4,9 +4,7 @@
 # load) perf rig: DREAM vs C BEAM on the real application message path.
 #
 # WHAT THIS IS
-#   The load rig named-but-missing in
-#   `docs/process/perf-bar-current-2026-06-14.md` ("What was NOT measured":
-#   Class-1 Phoenix-LiveView under load). ADR 0018 establishes that the REAL
+#   The Class-1 Phoenix-LiveView-under-load rig. ADR 0018 establishes that the REAL
 #   v0.6 perf gate is the application workloads (Phoenix LiveView, dist
 #   throughput, cold start), NOT the compute microbenches (fib is the
 #   structural switch-interpreter dispatch floor). This rig measures that gate

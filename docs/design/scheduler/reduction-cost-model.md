@@ -1,0 +1,283 @@
+# Reduction accounting
+
+Reductions are DREAM's unit of scheduler work. They bound how long a process
+runs before another process gets a turn, and they feed the value returned by
+`process_info(Pid, reductions)`. Correct accounting therefore matters for
+preemption, fairness, and the load signals used by BEAM tooling.
+
+This page describes the current runtime contract. The durable queue for
+unfinished accounting work lives in [the project backlog](../../process/backlog.md).
+
+## Compatibility target
+
+OTP uses a budget of 4,000 reductions for an ordinary scheduler turn
+(`CONTEXT_REDS` in `erts/emulator/beam/erl_vm.h`). Most dispatched instructions
+consume one reduction. Guard tests and a few fused instruction shapes consume
+none. BIFs and garbage collection can consume additional reductions for work
+that is not represented by bytecode instructions.
+
+DREAM follows the same model:
+
+- `LatencyPolicy::SLOT_BUDGET` is 4,000.
+- `StandardCost` assigns the per-instruction baseline. Type tests, comparison
+  guards, receive-loop internals, and the separately lowered `Deallocate`
+  instruction keep their OTP-compatible special costs.
+- `ProcessImpl::fcalls` holds the remaining budget for the current turn.
+- A preemptible process yields at a call boundary when the budget is spent.
+- The scheduler adds the work from the completed turn to the process's
+  cumulative reduction count and carries overshoot rather than losing it.
+
+The important compatibility property is scheduling behavior: work that is
+more expensive in OTP must not become effectively free in DREAM, and an
+unbounded operation must not evade preemption. Exact counter values can differ
+where DREAM lowers instructions differently from OTP, so differential tests
+usually compare growth, ordering, and yield behavior. They use exact equality
+where both engines execute the same DREAM instruction path, such as the JIT
+versus interpreter accounting tests.
+
+## OTP's additional charges
+
+OTP's `BUMP_REDS` subtracts work performed inside a BIF or runtime operation.
+When a resumable operation exhausts the budget, OTP uses `BUMP_ALL_REDS` and a
+trap continuation to resume it on a later turn. Representative source rules
+in the pinned OTP checkout include:
+
+- `length/1`: roughly one reduction per 16 list cells;
+- list append: roughly one per 32 copied cells;
+- `binary_to_list/1`: roughly one per 256 bytes; and
+- garbage collection: `max(1, live_words / 10 + resize_words / 100)`.
+
+These are source-backed rules, not estimates from result size. Some operations
+that look expensive still receive only the ordinary call baseline in OTP. DREAM
+does not invent a proportional charge for them.
+
+## How DREAM charges work
+
+### Instruction and call baseline
+
+The interpreter subtracts `StandardCost::cost(instruction)` on the executed
+path. Calls, normal instructions, and most BIF opcodes cost one. Guard and
+comparison instructions cost zero where OTP does not dispatch through the
+ordinary reduction path. Tail-call lowering keeps `Deallocate` free so a
+lowered `Deallocate` plus `CallOnly` still has OTP's one-reduction call cost.
+
+`process_info(self(), reductions)` includes the current turn's in-flight spend
+in addition to the cumulative count from completed turns. This makes a process
+able to observe work it has already performed without waiting for a context
+switch.
+
+### BIF descriptors
+
+`#[bif]` supports a fixed `cost = N` and a small dynamic expression language.
+`len(argN)` observes the live argument and counts:
+
+- list cons cells, capped at 160,000 cells per callback;
+- binary bytes;
+- tuple elements; or
+- map entries.
+
+Every registration stores a `BifCostModel`. Flat declarations use `Constant`;
+dynamic declarations use `NativeCallback`, which keeps the generated
+`BifCostFn` and its authored expression together. Interpreter dispatch
+(including a spawned native MFA), process-aware dispatch, and JIT dispatch
+evaluate the same model before invoking the body, then scale it through the
+active scheduling policy.
+
+Runtime-table construction can replace an eligible macro default with a
+reviewed executable-embedded constant. Resolution is exact on registration
+pole, MFA, native package, and Rust origin, in this order: an explicit source
+model, an exact embedded row, then the source default. Eligibility is limited
+to normal DREAM `#[bif]` registrations whose descriptor owns the charge.
+Rustler, legacy, dirty, body-owned, continuation-owned, intercept-owned, and
+explicit registrations are never replaced. The stateless inventory, later
+structured extensions, process registrations, and environment registrations
+all resolve against the same immutable overlay while their tables are built;
+dispatch reads the stored model and performs no overlay lookup. The production
+overlay currently contains no reviewed rows.
+
+Current source-backed dynamic charges include:
+
+| Operation | Additional raw cost |
+| --- | --- |
+| `erlang:length/1` | `len(arg1) / 16` |
+| `erlang:++/2`, `lists:append/1,2` | `len(arg1) / 32` |
+| `erlang:--/2` | `len(arg1) / 32` |
+| `erlang:list_to_binary/1` | `len(arg1) / 8` |
+| `maps:from_list/1` | `len(arg1) / 40` |
+| `maps:keys/1`, `maps:values/1` | `len(arg1) / 15` |
+
+`setelement/3`, `make_tuple/2,3`, `term_to_binary/1,2`, and the checked crypto
+hash path remain baseline-only because the pinned OTP implementation does not
+apply a matching proportional charge on the common path.
+
+### Work reported by the body
+
+Some operations know their cost only while doing the work. Walking the input a
+second time merely to calculate a descriptor would double the work. Such a body
+reports its observed work through `dreamvm_error::extra_reductions`, and the
+accounted dispatch operation drains that value exactly once after the body
+returns.
+
+This path covers, among other operations:
+
+- `phash2/1,2`, using the nodes visited by the hash walk;
+- `binary_to_term/1,2`, using the bytes decoded;
+- `iolist_to_binary/1` and `iolist_size/1`, using the cons cells the walk
+  visited, at OTP's `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` of eight cells per
+  reduction with a one-reduction floor. A `len(argN)` descriptor cannot serve
+  these two: it sees only the top-level spine of a nested iolist, and it counts
+  a binary argument's bytes where OTP visits one element;
+- message-send work that depends on the destination or payload path; and
+- persistent-term enumeration, using the entries visited.
+
+Resumable CPU BIFs report each completed slice through the same channel before
+returning a yielding outcome. `erlang:binary_to_list/1` charges exactly
+`ceil(bytes / 256)` for each chunk it builds rather than pre-walking or cloning
+its complete input to evaluate a descriptor.
+
+The channel is thread-local because one synchronous BIF body runs on a
+scheduler thread at a time. Every accounted exit drains it, including error
+paths, so a charge cannot leak into the next BIF.
+
+### Scheduler-state intercepts
+
+Operations implemented directly at the interpreter or scheduler boundary do
+not borrow a cost from a fallback registry entry. The component that performs
+the operation reports the work it can observe.
+
+Registrations describe this ownership in cold `BifCostMetadata`: descriptor,
+descriptor-plus-body, descriptor-plus-continuation, or runtime intercept, along
+with declared provenance and normal/dirty schedule. The metadata exists for
+census and audit, and table construction reads its eligibility fields when
+resolving the embedded overlay. Runtime dispatch remains authoritative in the
+already-resolved `BifCostModel`, body channel, continuation, or intercept named
+by the implementation; it never branches on metadata.
+
+Rustler-shim registrations deliberately use explicit baseline cost `1` plus
+descriptor-and-body ownership for every lowered NIF. That `Explicit` origin is
+compatibility provenance, not a claim that an author measured the cost: stock
+Rustler charges the ordinary call baseline and changes the live budget only
+when source explicitly calls `schedule::consume_timeslice`. A future
+calibrator may report these entries but the construction-time resolver will
+not install an overlay for them.
+The supported timeslice verb charges directly through the current call's
+`EnvOps`, so its exhaustion boolean observes the post-charge budget without a
+TLS round trip.
+
+Examples include:
+
+- old-code frame scans, charged to the process whose frames are inspected;
+- successful port command, control, close, and info operations, charged at
+  OTP's 40-reduction port-operation cost, with connect and `badsig` at 20;
+- `dreamvm:native_info/0` and its continuation, charged per process-table entry
+  visited;
+- native-info point lookups, charged for dangling-import and NIF-interception
+  entries copied into the result; and
+- the two reductions performed by OTP's Erlang wrappers for
+  `binary_to_atom/1` and `binary_to_existing_atom/1`, which DREAM skips when it
+  intercepts the call directly.
+
+Direct `system_info/1` arms, match-spec tests, synchronous statistics reads, and
+C-backed atom-conversion bodies stay at the call baseline when the pinned OTP
+source neither bumps reductions nor yields.
+
+## Garbage collection
+
+`dreamvm_gc::gc_cost` implements OTP's live-word formula:
+
+```text
+max(1, live_words / 10 + resize_words / 100)
+```
+
+`GcStats::reduction_cost` applies it to the words retained by an ordinary
+collection. DREAM uses zero for `resize_words` because its collectors reclaim
+into another region instead of performing OTP's separate heap-resize copy.
+Hibernate collection uses `GcStats::hibernate_reduction_cost`, which passes the
+retained size as both arguments to match OTP's exact-size compaction shape.
+
+Collection runs when the process yields. With the arena collector, a
+thread-local allocation-pressure flag can end a turn before the 4,000-reduction
+budget is spent. The scheduler arms it from the process's current young-heap
+limit, the interpreter observes it at a safe yield boundary, and the existing
+slot-boundary collector runs with a complete root set. Heap-limit growth jumps
+to a size that fits the live set rather than advancing one size-table entry at
+a time.
+
+Both collectors report machine words. Arena cons cells count as two words, and
+reachable boxed payloads contribute their shallow BEAM footprint. See the
+[`dreamvm-gc` scope document](../../crates/dreamvm-gc.md#statistics)
+for the remaining limitation around nested boxes reclaimed only by a parent
+box's destructor.
+
+## JIT accounting
+
+Compiled code carries the same `fcalls` budget as the interpreter. Supported
+acyclic regions and self-tail loops subtract `StandardCost` per executed basic
+block, so a branch pays only for its taken path. Native callees charge their own
+bodies, and the caller pays the call instruction once. BIF shims apply the same
+descriptor and body-reported costs as interpreter dispatch.
+
+The JIT writes the remaining budget back on success or yield. A deoptimization
+or exception discards speculative native accounting before the interpreter
+replays the path, preventing a double charge. Self-tail backedges test the
+already-decremented budget and yield with live loop state when it is spent.
+
+Recursion-mode bursts use a conservative per-call slice estimate rather than
+exact per-block equality. The burst is bounded and remains preemptible; tests
+require it to yield and resume to the interpreter-equivalent result.
+
+## Continuations and latency
+
+A proportional charge made after a synchronous BIF returns creates reduction
+debt and forces later yielding, but it does not interrupt that individual Rust
+call. DREAM now has a process-owned CPU continuation for operations that need a
+tighter single-turn bound. `jiffy:encode/1,2` uses it to charge completed output
+slices and yield between them according to `bytes_per_red`; a deterministic
+real-BEAM test observes sibling progress before the encode returns.
+`lists:member/2` uses the same seam with OTP's 16-cells-per-reduction rule: a
+turn scans at most 64,000 cons cells, retaining the searched term and unvisited
+tail as GC roots. One exact comparison remains indivisible, matching OTP's
+`eq()` call inside the bounded spine loop. `lists:keyfind/3`,
+`lists:keysearch/3`, and `lists:keymember/3` scan at most 40,000 cells per
+activation through OTP's shared key loop, retaining their key and unvisited
+tail as GC roots; matching one structural key remains indivisible as in OTP.
+`lists:reverse/1,2` retain the remaining input and accumulated output as roots
+and process at most 160,000 cells per activation under OTP's
+40-cells-per-reduction allocation-path rule. `lists:subtract/2` exposes both
+stage cursors, collected RHS values, kept LHS values, and its partial result as
+roots while its OTP-shaped length, multiset-build, and sweep stages yield at
+their respective 32/16/8 work divisors. New unbounded operations should use
+this protocol when their state can be made explicit and fully rooted.
+`erlang:binary_to_list/1` retains its source binary and partial output list as
+two roots, consumes from the end, and mirrors OTP's `(reds_left + 1) * 256`
+chunk rule. Under the 4,000-reduction context that is 1,024,256 bytes and 4,001
+charged reductions per exhausted activation; the next activation resumes with
+the earlier bytes.
+
+Do not add a guessed flat or proportional cost when the real missing behavior
+is an asynchronous gather or continuation. The backlog retains the runtime
+operations that still need that ownership model, including allocator-backed
+`memory/*`, asynchronous statistics gatherers, and incremental jiffy decode.
+
+## Verification
+
+The main executable contracts are:
+
+- `crates/dreamvm/tests/bif_reduction_cost.rs`: real-BEAM growth and sibling
+  interleaving for proportional BIFs;
+- `crates/dreamvm-gc/tests/gc_reduction_count_oracle.rs`: the GC formula over
+  real collections;
+- `crates/dreamvm-gc/tests/alloc_pressure_trigger.rs` and
+  `crates/dreamvm-sched/tests/alloc_pressure_oracle.rs`: early collection
+  pressure and live-term preservation;
+- `crates/dreamvm-sched/tests/gc_accounting_oracle.rs`: process-visible GC
+  accounting;
+- `crates/dreamvm-interp/tests/runtime_intercept_reductions.rs`: the real-BEAM
+  wrapper-cost seam for runtime intercepts; and
+- `crates/dreamvm-jit-cranelift/tests/reduction_accounting.rs` plus
+  `recursion_fairness.rs`: interpreter/JIT equality where promised and bounded
+  yielding for recursive native execution.
+
+When adding a charge, verify the pinned OTP source first. A useful regression
+then proves the observable contract at the narrowest level: exact formula,
+monotone growth, correct charge owner, or yield-and-resume behavior.

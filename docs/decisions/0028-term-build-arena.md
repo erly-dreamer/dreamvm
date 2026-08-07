@@ -38,7 +38,7 @@ in `dreamvm-cli`. Applications that embed DREAM as a library retain control of
 their process allocator.
 
 The future representation is documented in
-[`term-build-arena.md`](../design/term-build-arena.md). It is a design kept for
+[`term-build-arena.md`](../design/term/term-build-arena.md). It is a design kept for
 a measured need, not scheduled release work.
 
 ## Rationale

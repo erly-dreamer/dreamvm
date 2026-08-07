@@ -21,7 +21,7 @@ registered-name, caching, timer, alarm, and per-caller semantics without
 reimplementing private port protocols.
 
 The broader behavior and maintainer map live in
-[`docs/design/os-mon.md`](../design/os-mon.md). This file defines the crate
+[`docs/design/otp-surface/os-mon.md`](../design/otp-surface/os-mon.md). This file defines the crate
 boundary required by ADR 0005.
 
 ## Why DREAM needs it

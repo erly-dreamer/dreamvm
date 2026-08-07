@@ -3,7 +3,7 @@
 //! The tests drive compiled `fairness_balanced.beam` and
 //! `fairness_producer_consumer.beam` bytecode through real schedulers on real OS
 //! threads. They cover the redistribution, progress, and bounded-migration
-//! properties described by `docs/design/scheduler-migration.md` without mocking
+//! properties described by `docs/design/scheduler/scheduler-migration.md` without mocking
 //! either the interpreter or migration transport.
 //!
 //! # What it asserts (all structural, none wall-clock)

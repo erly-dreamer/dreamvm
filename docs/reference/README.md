@@ -5,44 +5,49 @@ status, and operational behavior. Reference pages answer "what exactly does
 this do?" — start with a [guide](../guides/README.md) if you want a worked path
 instead.
 
-Some pages still live at the `docs/` root rather than in this directory; the
-links below are the canonical index either way.
+## Vocabulary
+
+- [Glossary](glossary.md) — the Rust, BEAM, and DREAM-specific terms these
+  pages share.
 
 ## Commands and configuration
 
-- [CLI reference](../dreamvm-cli-help.md) — every `dreamvm` subcommand, its
+- [`dreamvm` command reference](dreamvm-cli.md) — every subcommand, its
   options, and its exit status.
-- [`dream.toml` schema](../dream-toml-schema.md) — every configuration field
-  for a running VM.
-- [VM tuning](../vm-tuning-guide.md) — `vm.args` flags and settings that affect
-  scheduling, memory, and distribution.
-- [Native Rust lints](../rust-interop/13-lints.md) — every `dreamvm lint`
-  finding and why it exists.
+- [`dream.toml` schema](dream-toml-schema.md) — every configuration field for a
+  running VM.
+- [Native Rust lints](native-lints.md) — every `dreamvm lint` finding and why
+  it exists.
 
 ## Compatibility
 
-- [BEAM compatibility matrix](../beam-compat-matrix.md) — per-module coverage
-  status for the OTP standard library and the Elixir stack.
-- [OTP parity gaps](../otp-parity-gaps.md) — the register of every known
-  behavioral difference from the pinned OTP release, and how each is tracked.
-- [Known limitations](../known-limitations.md) — user-visible gaps, including
-  what is not supported at all.
+Four pages, four different questions:
+
+| Question | Page |
+| --- | --- |
+| Can I do X today? | [Known limitations](known-limitations.md) |
+| Is module X implemented? | [BEAM compatibility matrix](beam-compat-matrix.md) |
+| Does DREAM behave like OTP here? | [OTP parity gaps](otp-parity-gaps.md) |
+| What is proven end to end, and by which test? | [What works today](what-works.md) |
+
 - [Rustler compatibility report](rustler-compatibility-report.md) — which
   Rustler surfaces the shim supports.
 
 ## Operations
 
-- [Deployment](../deploy-guide.md) — process contract, `systemd`, Kubernetes.
-- [Mix releases](../mix-release-guide.md) — running an existing release tree.
-- [Operator observability](../operator-observability.md) — logging, event
-  buffer, crashdumps, probes.
-- [Diagnostic runbook](../diagnostic-runbook.md) — symptom-first triage.
-- [Profiling](../profilers-guide.md) — the OTP profilers that work on DREAM.
+Deeper than the [guides](../guides/README.md), for running DREAM in production.
 
-## Installation
-
-- [Installing DREAM](../install.md) — build requirements and the supported
-  path.
+- [Deployment](operations/deployment.md) — process contract, `systemd`,
+  Kubernetes.
+- [Mix releases](operations/mix-releases.md) — running an existing release
+  tree.
+- [Observability](operations/observability.md) — logging, event buffer,
+  crashdumps, probes.
+- [Diagnostics](operations/diagnostics.md) — symptom-first triage for a running
+  node.
+- [VM tuning](operations/vm-tuning.md) — `vm.args` flags and settings affecting
+  scheduling, memory, and distribution.
+- [Profiling](operations/profiling.md) — the OTP profilers that work on DREAM.
 
 ## Internal contracts
 
@@ -50,10 +55,11 @@ Generated or maintainer-facing records, listed here because they describe the
 current tree rather than a plan:
 
 - [Native cost declaration census](native-cost-census.md)
-- [Rust SDK surface inventory](../rust-interop/16-surface-inventory.md)
+- [Rust SDK surface inventory](rust-sdk/surface-inventory.md)
 
 ## Also
 
-- [Glossary](../glossary.md) — terms used across all of these.
-- [Rust SDK contract pages](../rust-interop/README.md) — the detailed behavior
-  of each part of the Rust API.
+- [Rust SDK contract pages](rust-sdk/README.md) — the detailed behavior of each
+  part of the Rust API.
+- [Installing DREAM](../guides/install.md) — build requirements and the
+  supported path.

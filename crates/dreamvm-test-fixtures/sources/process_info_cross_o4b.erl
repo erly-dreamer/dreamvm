@@ -1,6 +1,6 @@
 %% process_info_cross_o4b: cross-process `process_info/2` snapshot oracle for
 %% dictionary, stack, catch, label, and backtrace keys (ADR 0016 and
-%% docs/design/observability-o4-introspection.md).
+%% docs/design/observability/observability-o4-introspection.md).
 %%
 %% Process A spawns worker B. B:
 %%   1. seeds its process dictionary with two ordinary entries

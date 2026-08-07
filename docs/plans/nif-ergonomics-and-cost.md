@@ -7,8 +7,8 @@ maintainers can inspect and measure cost provenance without turning physical
 instruction counts into invented BEAM reductions. The current implementation
 has reached the safe overlay boundary; further cost automation is paused.
 
-The [BIF authoring design](../design/bif-authoring-ergonomics.md) owns the macro
-shape and landed status. The [reduction model](../design/reduction-cost-model.md)
+The [BIF authoring design](../design/native/bif-authoring-ergonomics.md) owns the macro
+shape and landed status. The [reduction model](../design/scheduler/reduction-cost-model.md)
 owns scheduler semantics, and the
 [native-cost runbook](../perf/native-cost-calibration.md) owns advisory
 measurement. Rustler compatibility work is tracked separately in the

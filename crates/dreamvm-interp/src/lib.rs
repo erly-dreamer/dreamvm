@@ -643,7 +643,7 @@ pub struct InitArgs {
     /// never performs a synchronous filesystem query on a scheduler thread.
     script_name: Option<String>,
     /// Select the interactive Erlang shell path documented in
-    /// `docs/design/interactive-erl-shell.md`.
+    /// `docs/design/observability/interactive-erl-shell.md`.
     ///
     /// When `false` (the default), DREAM injects `-user dreamvm_user_io` so
     /// OTP's `user_sup:check_flags/3` registers the lightweight DREAM
@@ -1015,7 +1015,7 @@ pub struct ProcessBifCtx<'a> {
     /// without the other raises `error:undef` for the affected `ets:F/A`
     /// rather than faulting the interpreter.
     ///
-    /// Chunk 3 of `docs/design/scheduler-environment-decomposition.md`: each
+    /// Chunk 3 of `docs/design/scheduler/scheduler-environment-decomposition.md`: each
     /// BIF acquires the appropriate lock per-operation (read for data ops,
     /// write for directory-mutating ops such as `new/2`, `delete/1`, `rename/2`),
     /// not per-slot.
@@ -1092,7 +1092,7 @@ pub struct ProcessBifCtx<'a> {
     /// stay covariant like the other `Option<&'a _>` fields. `None` disables
     /// the `code:*` interception.
     ///
-    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`: each
+    /// Chunk 4 of `docs/design/scheduler/scheduler-environment-decomposition.md`: each
     /// BIF that mutates the code server acquires the mutex per-operation (not
     /// per-slot).
     ///
@@ -1104,7 +1104,7 @@ pub struct ProcessBifCtx<'a> {
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
     ///
-    /// Chunk 4 of `docs/design/scheduler-environment-decomposition.md`:
+    /// Chunk 4 of `docs/design/scheduler/scheduler-environment-decomposition.md`:
     /// read-only accesses (which/where_is_file/get_path) take a read guard;
     /// mutations (add_path*/set_path) take the write guard per-operation.
     ///
@@ -1130,7 +1130,7 @@ pub struct ProcessBifCtx<'a> {
     /// With `Some(args)` the dispatcher additionally honours every flag the
     /// operator passed on the command line, including an explicit `-mode`.
     ///
-    /// Chunk 7 of `docs/design/scheduler-environment-decomposition.md`:
+    /// Chunk 7 of `docs/design/scheduler/scheduler-environment-decomposition.md`:
     /// holds `Arc<InitArgs>` rather than `&'a InitArgs`. The slot-build
     /// site clones the Arc from `Environment::init_args` under a brief
     /// read lock, then drops the lock. This is the field that required the
@@ -2229,7 +2229,7 @@ pub enum InterpError {
     /// placeholder, so a message/signal/monitor-DOWN arriving mid-trap must not
     /// resume it (that would yield the placeholder instead of the real result).
     /// When the op completes, `resume_completed_traps` writes the result into
-    /// `X[0]` and resumes at `resume_ip`. See `docs/design/03-concurrency-run-loop.md`.
+    /// `X[0]` and resumes at `resume_ip`. See `docs/design/scheduler/concurrency-run-loop.md`.
     ///
     /// `resume_ip` is the instruction *after* the `CallExt`/`CallExtOnly` that
     /// invoked the trapping BIF -- the same offset a synchronous BIF would
@@ -19366,7 +19366,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `restart_emulator` branch at `:1754`), so without this intercept
     /// EVERY relup that reaches a restart instruction crashes with a raw
     /// `badarg` instead of DREAM's decided, documented behaviour
-    /// (`docs/design/cluster-atomic-load.md` section 3): clean halt for
+    /// (`docs/design/distribution/cluster-atomic-load.md` section 3): clean halt for
     /// `restart_emulator`, `{error, no_erts_upgrade_path}` for
     /// `restart_new_emulator` (the latter via
     /// [`Self::try_intercept_release_handler_install`], which fails loud
@@ -19409,7 +19409,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// assumption that the *next* process to come up is the new-ERTS
     /// binary. DREAM has no such continuation: there is no second binary to
     /// hand off to, no in-process emulator swap
-    /// (`docs/design/cluster-atomic-load.md` section 3). Letting that reply
+    /// (`docs/design/distribution/cluster-atomic-load.md` section 3). Letting that reply
     /// through would be a silent lie -- the node reboots as the *same*
     /// DREAM binary, the relup script past `restart_new_emulator` never
     /// runs, and the caller was told to expect a continuation that never
@@ -34303,7 +34303,7 @@ mod tests {
     // no explicit `-user` flag was passed, drop the synthesised
     // `dreamvm_user_io` answer so `user_sup:check_flags/3` falls through to
     // `{user_drv, start, []}` -- the real OTP shell stack on top of
-    // `prim_tty`. See `docs/design/interactive-erl-shell.md`.
+    // `prim_tty`. See `docs/design/observability/interactive-erl-shell.md`.
     // -----------------------------------------------------------------------
 
     #[test]

@@ -9,7 +9,7 @@
 // isolate because the wire RTT masks it.
 //
 // This is the OPTIONAL in-process codec companion specified in
-// `docs/design/remaining-perf-rigs.md` Section 1.6: "in-process, deterministic,
+// `docs/design/testing/remaining-perf-rigs.md` Section 1.6: "in-process, deterministic,
 // cheap, and safe to run in CI; it does NOT need the Section 4 OS-level guards
 // (no daemon spawn). It informs the same atom-table / dispatch triggers by
 // attributing the per-message cost."

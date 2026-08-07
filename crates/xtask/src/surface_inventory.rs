@@ -1,7 +1,7 @@
 //! Generate and check the public DREAM extension and Rust SDK inventory.
 //!
 //! `cargo xtask surface-inventory --write` renders
-//! `docs/rust-interop/16-surface-inventory.md` from the implementation.
+//! `docs/reference/rust-sdk/surface-inventory.md` from the implementation.
 //! Without `--write`, the command checks the committed page and requires every
 //! public `dreamvm:*` function and `dreamvm-native` module to name a stability
 //! tier.
@@ -48,7 +48,7 @@ use dreamvm_bif_erlang::BIF_REGISTRY;
 const TIERS: &[&str] = &["internal", "experimental", "candidate", "stable"];
 
 /// The generated page's path, relative to the workspace root.
-const PAGE: &str = "docs/rust-interop/16-surface-inventory.md";
+const PAGE: &str = "docs/reference/rust-sdk/surface-inventory.md";
 
 /// The banner every generated page opens with -- the reader's warning and the
 /// check's anchor.
@@ -97,7 +97,7 @@ struct SdkSurface {
 ///
 /// Scans the workspace for BEAM-visible verbs, interpreter interceptions, and
 /// the `dreamvm-native` SDK surface, then renders
-/// `docs/rust-interop/16-surface-inventory.md`. With `write`, the rendered page
+/// `docs/reference/rust-sdk/surface-inventory.md`. With `write`, the rendered page
 /// replaces the committed one; without it, the committed page must already
 /// match and every public item must name a stability tier.
 pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {

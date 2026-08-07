@@ -123,7 +123,7 @@ fail and have no caps to enforce.
 
 ## References
 
-- `docs/design/beam-observability-surface.md`: the runtime observability
+- `docs/design/observability/beam-observability-surface.md`: the runtime observability
   contract and ownership map.
 - `docs/crates/dreamvm-bif-erlang.md`: the BIF surface + emit helpers that
   depend on this crate.

@@ -1,6 +1,6 @@
 %% process_info_cross_o4c: cross-process `process_info/2` snapshot oracle for
 %% current function, location, and GC information (ADR 0016 and
-%% docs/design/observability-o4-introspection.md).
+%% docs/design/observability/observability-o4-introspection.md).
 %%
 %% The owner-routed introspection protocol serves three keys here:
 %%   - current_function       -> {current_function, {M, F, A}}

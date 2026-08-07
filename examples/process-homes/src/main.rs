@@ -8,7 +8,7 @@
 //! exercises the native gen-call envelope from a fiber.
 //!
 //! See `README.md` for the runnable story and
-//! `docs/rust-interop/05-lifecycle.md` for links, exit reasons, init
+//! `docs/reference/rust-sdk/lifecycle.md` for links, exit reasons, init
 //! timeouts, and supervision.
 
 use std::sync::mpsc;

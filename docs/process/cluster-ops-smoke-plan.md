@@ -144,6 +144,6 @@ handoff semantics before DREAM can claim it.
 - `crates/dreamvm-acceptance/tests/dynamic_member.rs`
 - `crates/dreamvm-code-server-cluster/tests/rolling_upgrade_2pc.rs`
 - `crates/dreamvm/tests/r3_install_release_probe.rs`
-- `docs/design/release-handling-and-dist-applications.md`
-- `docs/design/cluster-atomic-load.md`
+- `docs/design/distribution/release-handling-and-dist-applications.md`
+- `docs/design/distribution/cluster-atomic-load.md`
 - `docs/process/backlog.md`

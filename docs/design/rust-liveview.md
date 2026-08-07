@@ -11,7 +11,7 @@ What works today is the core vertical: mount, render and diff, `handle_event`,
 and server push, exercised end to end by the `dreamvm-tokenboard-liveview`
 counter example. Not yet supported: components, uploads, comprehension diffs,
 and live navigation. The generalizing dispatch primitive is specified in
-[native-module-export.md](native-module-export.md); this document owns the
+[native-module-export.md](native/native-module-export.md); this document owns the
 LiveView-specific surface and the Elixir-idiom-to-Rust-idiom mapping record.
 
 ## Verified wire contract
@@ -169,7 +169,7 @@ fingerprints.
 ### The dispatch BIFs (`dreamvm_liveview` module)
 
 Synchronous `#[bif]`s with `wants_env = true`
-([native-module-export.md](native-module-export.md) layer 1):
+([native-module-export.md](native/native-module-export.md) layer 1):
 
 - `template(ViewKey)` → `{Statics, Fingerprint, Root}` from the registered
   view's compiled template.
@@ -301,7 +301,7 @@ Elixir framework" work, LiveView or not.
 | Protocol (`Phoenix.HTML.Safe`) | Trait (`ToHtml`), escape-by-default, `Raw` newtype opt-out | Protocol dispatch on term type becomes trait dispatch on Rust type. |
 | Event name string + params map | Enum with derive (`LiveEvent`); variant per event name, fields decoded from params | Pattern-matched callback heads (`handle_event("inc", _, socket)`) become match arms; the decode failure is one typed place instead of a `FunctionClauseError`. |
 | Keyword opts (`{:ok, socket, temporary_assigns: [...]}`) | `Result<Assigns, ViewError>` returned from `mount` | The plain `{:ok, socket}` return is `Ok(assigns)`; `temporary_assigns` is not yet surfaced. |
-| Funs in returned terms (`Rendered.dynamic`) | Cannot exist natively; a DREAM-shipped companion `.beam` mints the closure that re-enters Rust | The one place BEAM code is irreplaceable. Generalized as layer 3 of [native-module-export.md](native-module-export.md). |
+| Funs in returned terms (`Rendered.dynamic`) | Cannot exist natively; a DREAM-shipped companion `.beam` mints the closure that re-enters Rust | The one place BEAM code is irreplaceable. Generalized as layer 3 of [native-module-export.md](native/native-module-export.md). |
 | `send(self(), msg)` / `Process.send_after` for server push | `ViewCtx` over `EnvOps` (`send_after` to the channel process) | The callback context object is the capability surface; no global process dictionary equivalents. |
 | Behaviour-callback state threading (socket in/out) | `&mut Assigns` + returned status enum | Mutation-in-place plus an explicit status is clearer in Rust than rebuilding a socket value; the term-level socket never crosses into Rust. |
 | Module identity (`socket.view`) | Registry key string (`NAME`) carried in a private assign | Rust views are values, not modules; identity is data. |
@@ -353,7 +353,7 @@ stronger harvest than static artifact walking:
   inference, cross-clause occurrence typing, row-typed map key tracking
   with `Map.put/delete/replace` transformers, inference across
   dependencies. *Correction, measured by the spike
-  ([compiler-observatory.md](compiler-observatory.md)):* exported-def
+  ([compiler-observatory.md](jit/compiler-observatory.md)):* exported-def
   signatures **are** persisted, in the internal version-gated `ExCk`
   beam chunk (`elixir_checker_v8`) that cross-app inference itself
   reads; there is still no public API, and nothing below the export
@@ -395,7 +395,7 @@ stronger harvest than static artifact walking:
   first so the generator has a target to hit.
 
 **Bounded spike shape** (executed; findings and go/no-go in
-[compiler-observatory.md](compiler-observatory.md)): host the
+[compiler-observatory.md](jit/compiler-observatory.md)): host the
 compiler over `phoenix_live_view` plus one sample app with tracers and
 inference capture on; harvest (a) the LiveView behaviour callbacks fused
 with inferred types and (b) the counter template's assign set from the

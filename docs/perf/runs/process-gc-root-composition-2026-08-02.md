@@ -13,7 +13,7 @@ An observer-enabled release CLI ran each committed escript at `+S 1` in a fresh
 process. Every workload ran at `N = 0` and `N = 100000`, with a distinct
 absolute runtime JSON path:
 
-- `docs/perf/rigs/pingpong.escript`;
+- `scripts/perf-rigs/pingpong.escript`;
 - `gs_pingpong.escript call_infinity`;
 - `gs_pingpong.escript send_request`; and
 - `gs_pingpong.escript call_default`.

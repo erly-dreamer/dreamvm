@@ -23,7 +23,7 @@ real optimization needs that adjudication.
 
 The audit is source-locked to OTP 29.0.1 and the `rustler` and `rustler_codegen`
 0.37.4 artifacts named in
-[the Rustler completion ledger](../../rust-interop/18-rustler-shim-roadmap.md#audit-authority-and-status-language).
+[the Rustler completion ledger](../../plans/rustler-shim-ledger.md#audit-authority-and-status-language).
 The checked upstream contracts are:
 
 - OTP `erl_nif.c::enif_consume_timeslice` and the normal and dirty NIF

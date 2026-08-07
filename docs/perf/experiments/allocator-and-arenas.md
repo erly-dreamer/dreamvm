@@ -6,7 +6,7 @@ Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed; full record:
 `docs/perf/runs/zeek-triage-2026-07-02.md`). SCOPE NOTE: only the
 global-allocator A/B sub-idea is pulled (feature-gated mimalloc/jemalloc,
 safe default stays glibc). The arena sub-ideas below duplicate shipped arc-A
-work and [the term-build arena design](../../design/term-build-arena.md). Do
+work and [the term-build arena design](../../design/term/term-build-arena.md). Do
 not re-scope them from here. Treat the allocator swap as a half-day
 experiment against the named per-term-malloc residual: attribute with `perf`
 (works in-sandbox now) so allocator CPU visibly drops at the targeted sites,

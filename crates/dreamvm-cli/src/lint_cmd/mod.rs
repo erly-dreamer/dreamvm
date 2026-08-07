@@ -1,4 +1,4 @@
-//! `dreamvm lint` -- the Tier-A footgun scanner (E6, `docs/rust-interop/13-lints.md`).
+//! `dreamvm lint` -- the Tier-A footgun scanner (E6, `docs/reference/native-lints.md`).
 //!
 //! A native author runs `dreamvm lint [PATH..]` over their crate; `dreamvm build`
 //! runs the same scanner over the native crates its manifest names (warn-only).
@@ -235,7 +235,7 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
 
 /// Render the `--list` catalog table.
 fn render_catalog() -> String {
-    let mut s = String::from("DVM lint catalog (docs/rust-interop/13-lints.md)\n\n");
+    let mut s = String::from("DVM lint catalog (docs/reference/native-lints.md)\n\n");
     for d in catalog::CATALOG {
         let tier = match d.tier {
             Tier::A => "A",

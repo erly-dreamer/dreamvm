@@ -6,7 +6,7 @@
 //! `file_io_server_probe` / `phase3_otp_ac_kernelprocess_boot` already prove
 //! `file_server_2` is *registered* after the kernel boots through `kernel_sup`.
 //! Name registration alone is NOT the gate the release machinery needs. The
-//! load-bearing gate (`docs/design/release-handling-and-dist-applications.md`
+//! load-bearing gate (`docs/design/distribution/release-handling-and-dist-applications.md`
 //! P0, `release_handler_1.erl:583`) is that the SUPERVISION TREE is OTP-shaped:
 //! `release_handler_1:get_supervised_procs/0` must be able to *walk* it and
 //! enumerate `file_server_2`.

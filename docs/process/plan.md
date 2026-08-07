@@ -8,7 +8,7 @@ is a coherent external Rust SDK, correct mixed-language runtime behavior,
 representative buildable workflows, and public documentation that lets
 Rust-first and BEAM-first users succeed without reading maintainer history.
 
-The [roadmap](../design/02-roadmap.md) owns milestone outcomes, the
+The [roadmap](../design/roadmap.md) owns milestone outcomes, the
 [backlog](backlog.md) owns the wider durable queue, and crate scopes and ADRs
 own implementation contracts. This page names the current portfolio rather
 than repeating those authorities.
@@ -29,7 +29,7 @@ unchanged-source ported-NIF comparison pass. The general C NIF ABI, handleless
 environments, arbitrary-thread send, and retrofitted cancellation into
 unmodified dirty bodies remain permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative
-[compatibility ledger](../rust-interop/18-rustler-shim-roadmap.md).
+[compatibility ledger](../plans/rustler-shim-ledger.md).
 
 ### NIF ergonomics and cost — paused at the overlay boundary
 
@@ -127,7 +127,7 @@ invariant or required migration seam without a material regression. See the
 - Preserve the pinned-OTP compatibility bar. New standard-OTP-success/DREAM-
   failure findings are correctness bugs, not consumer-triggered ideas. The
   authoritative deviation register is
-  [`otp-parity-gaps.md`](../otp-parity-gaps.md).
+  [`otp-parity-gaps.md`](../reference/otp-parity-gaps.md).
 - Select performance work from measured evidence and the
   [performance status](../perf/status.md). Do not fold unrelated throughput
   changes into the four focused arcs or weaken scheduler fairness for a local
@@ -156,7 +156,7 @@ filed:
   accepts, so a working OTP program crashed here. Proving that turned up
   an upstream information leak: past the digest length OTP returns
   uninitialised heap memory, recorded in
-  [`upstream-issues.md`](../upstream-issues.md) as `noted`.
+  [`upstream-issues.md`](upstream-issues.md) as `noted`.
 - `pg` group names went through a private converter that emitted
   `INTEGER_EXT` where OTP emits `SMALL_INTEGER_EXT`, and the group table
   hashes by variant, so the same join from DREAM and from a C BEAM peer
@@ -187,7 +187,7 @@ that argues for the code as the tell rather than the reassurance.
 Checkpoint/restore, CRIU, Firecracker, and VM-native snapshots are not part of
 the first wave. Their quiescence, resource, lineage, recovery, and measurement
 contract is retained in
-[checkpoint and restore research](../design/checkpoint-restore.md). Reopen it
+[checkpoint and restore research](../design/future/checkpoint-restore.md). Reopen it
 only for a concrete checkpoint-aware application with hook ownership, stable
 artifact provenance, and an agreed host environment.
 

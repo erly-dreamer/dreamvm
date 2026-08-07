@@ -47,7 +47,7 @@ The 1.0 commitment lands when:
   better performance vs C BEAM on the named workloads, and an empty
   BEAM-shaped backlog. (v0.5 shipped the Phoenix LiveView clustered
   acceptance gate; v0.6 is the production-grade milestone, see
-  `docs/design/02-roadmap.md`.)
+  `docs/design/roadmap.md`.)
 - At least one external consumer is using DREAM in production
   (or a representative production-shape workload).
 - The API has been through at least one "soak period" of ~3 months

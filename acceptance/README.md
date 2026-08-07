@@ -6,7 +6,7 @@ PubSub, Presence, JSON endpoints, TLS, and Rust services linked into a DREAM
 executable.
 
 The Rust interop walkthrough is in
-[`docs/rust-interop/09-acceptance.md`](../docs/rust-interop/09-acceptance.md).
+[`docs/reference/rust-sdk/acceptance.md`](../docs/reference/rust-sdk/acceptance.md).
 That guide also states the complete three-node v0.8 release proposition. The
 `tokenboard_rollout` scenario exercises node loss and native process
 replacement without splitting that proposition across separate test runs.
@@ -133,7 +133,7 @@ toolchain makes the whole-system scenario practical to run.
 separate. It links the native crate but deliberately leaves the Phoenix graph
 on the filesystem. The `acceptance-phoenix-reload` recipe uses this executable
 to exercise Phoenix's request-driven development reload. See
-[`docs/rust-interop/07-assembly.md`](../docs/rust-interop/07-assembly.md) for the
+[`docs/reference/rust-sdk/assembly.md`](../docs/reference/rust-sdk/assembly.md) for the
 supported bundle formats and current limitations.
 
 ## Add a scenario

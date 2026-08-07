@@ -1080,7 +1080,7 @@ instruction-exact recursion accounting until the implementation and
 differential tests provide it.
 
 The full contract, including proportional work and deopt behavior, lives in
-the [reduction cost model](../design/reduction-cost-model.md).
+the [reduction cost model](../design/scheduler/reduction-cost-model.md).
 
 ## Public surface
 

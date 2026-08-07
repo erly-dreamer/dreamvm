@@ -49,7 +49,7 @@
 //! See `docs/decisions/0008-differential-testing.md`. Trace message SHAPES are
 //! BEAM-compat surface (a `.beam` tracer pattern-matches on them); this oracle
 //! pins them against the pinned OTP per the design's section-7 strategy
-//! (`docs/design/beam-observability-surface.md`).
+//! (`docs/design/observability/beam-observability-surface.md`).
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -8,7 +8,7 @@ BEAM bytecode; this crate supplies the typed Rust side and the
 Erlang-visible dispatch module the DREAM-shipped adapter proxies the
 behaviour callbacks through. Design and the verified phoenix_live_view
 1.1.30 wire contract: `docs/design/rust-liveview.md`; dispatch primitive:
-`docs/design/native-module-export.md`.
+`docs/design/native/native-module-export.md`.
 
 ## Scope
 

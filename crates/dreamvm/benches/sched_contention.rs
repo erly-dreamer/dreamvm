@@ -4,7 +4,7 @@
 // question with numbers: as DREAM runs N real scheduler threads (N=1,2,4) over
 // one shared `Arc<Environment>`, do the multi-scheduler runtime's contention
 // guards hold up? Those guards are the multi-scheduler R1-R6 + M1-M5 substrate
-// (`docs/design/multi-scheduler-runtime.md`): the per-scheduler MPSC inbox
+// (`docs/design/scheduler/multi-scheduler-runtime.md`): the per-scheduler MPSC inbox
 // (R2), the Chase-Lev work-stealing run queue (R3), steal-on-idle migration
 // (M1-M5), and the cross-scheduler send routing (R2/R6). This rig drives them
 // under load and reports the scaling.

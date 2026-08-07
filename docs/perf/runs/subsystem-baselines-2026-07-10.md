@@ -158,7 +158,7 @@ one-directionally. Minimal repro (plain `gen_tcp`, no fixture):
   but 100 x 100 KiB stalls; 8 sequential short connections on a reused
   listener stall 0/3. OTP handles 2000+ packets in-VM trivially either way.
 
-This CONTRADICTS `docs/known-limitations.md`, which scopes the "gen_tcp
+This CONTRADICTS `docs/reference/known-limitations.md`, which scopes the "gen_tcp
 reader-starvation" residual to a DREAM ssh *client* vs a *foreign* daemon
 under load and asserts "Loopback and DREAM-as-daemon paths are unaffected."
 This repro is plain loopback gen_tcp, multi-scheduler, DREAM-both-ends, so

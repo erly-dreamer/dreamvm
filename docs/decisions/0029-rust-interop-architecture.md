@@ -7,7 +7,7 @@ Relates to: ADR 0025 (Rust-native NIF boundary: the parent decision),
 ADR 0004 (identity types), ADR 0012 (Rust-AC sunset / erly cores), ADR
 0028 (term-build ownership). Design home: `docs/rust-interop/` (17
 docs, self-contained). Substrate authority:
-`docs/design/native-boundary-substrate.md`.
+`docs/design/native/native-boundary-substrate.md`.
 
 ## Context
 
@@ -96,9 +96,9 @@ preserving an unusable second route to the same capability.
   async/thread (capability parity first; the headline quarantined from
   the milestone's schedule risk).
 - Acceptance is the one-sentence Tokenboard test
-  (`docs/rust-interop/09-acceptance.md`).
+  (`docs/reference/rust-sdk/acceptance.md`).
 - Misuse the types cannot catch is caught by the lint ladder
-  (`docs/rust-interop/13-lints.md`).
+  (`docs/reference/native-lints.md`).
 
 ## Alternatives rejected
 

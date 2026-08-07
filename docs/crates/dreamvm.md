@@ -145,6 +145,6 @@ cargo xtask check-layers
 just gate
 ```
 
-See [Architecture](../design/01-architecture.md) for the surrounding layer map
+See [Architecture](../design/architecture.md) for the surrounding layer map
 and [Test discipline](../stewardship/test-discipline.md) for fixture and
 differential-test requirements.

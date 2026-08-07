@@ -2727,7 +2727,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, E
     // cleared: (A) the `NativeCallbackHandle` was relocated to
     // `dreamvm-node-substrate` (reachable same-layer) and is installed in a
     // per-slot thread-local; (B) `HostOp::ApplyFunNative` applies the CLOSURE
-    // value. See `docs/design/native-callback-into-beam.md`.
+    // value. See `docs/design/native/native-callback-into-beam.md`.
     let sni_fun_capture: Option<EtfTerm> = match parse_sni_fun(&opts_term) {
         None => None,
         Some(fun) => {
@@ -5882,7 +5882,7 @@ fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
     // Also absent, but here OTP DOES report it: `session_id`. rustls exposes no
     // public accessor for the negotiated legacy session id, so DREAM omits the
     // key rather than fabricating one; see `conn_info_item` for the full
-    // reasoning and `docs/known-limitations.md` for the user-facing note.
+    // reasoning and `docs/reference/known-limitations.md` for the user-facing note.
     let keys = [
         "protocol",
         "session_resumption",
@@ -6016,7 +6016,7 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
         // `connection_information(S, [session_id])` returns `{ok, []}` and the
         // `/1` key set leaves it out.
         //
-        // Recorded in `docs/known-limitations.md`.
+        // Recorded in `docs/reference/known-limitations.md`.
         "session_id" => return None,
         // OTP does NOT include `peer_cert` in `connection_information/1,2` --
         // the peer cert is reached only via `ssl:peercert/1`. A

@@ -203,7 +203,7 @@ wrapper.
   test, the committed-fixture path, and typed setup failures.
 - [`dreamvm-test` scope document](../crates/dreamvm-test.md): the complete
   helper inventory and current limits.
-- [Acceptance and compatibility testing](../rust-interop/09-acceptance.md): how
+- [Acceptance and compatibility testing](../reference/rust-sdk/acceptance.md): how
   DREAM tests itself against C BEAM, and the oracle workflow.
 - [Test across the boundary from Erlang, Elixir, or Gleam](testing-from-beam.md):
   the same boundary from a BEAM-side suite.

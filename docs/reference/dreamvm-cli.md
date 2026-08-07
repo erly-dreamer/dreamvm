@@ -1,0 +1,455 @@
+# Command-line guide
+
+The `dreamvm` command can run BEAM code, start a long-lived node, assemble a
+self-contained application, and provide familiar Erlang and Elixir tools from
+the same executable.
+
+Run `dreamvm --help` to see every command, or `dreamvm <command> --help` for
+the complete options accepted by one command.
+
+## Choose a command
+
+| Task | Command |
+| ---- | ------- |
+| Call one exported BEAM function | `dreamvm run` |
+| Start a long-lived node | `dreamvm daemon` |
+| Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
+| Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
+| Create a Rust, Erlang, Elixir, or Gleam project | `dreamvm new` |
+| Assemble a self-contained executable | `dreamvm build` |
+| Install compatibility command names | `dreamvm link` |
+| Inspect a BEAM file | `dreamvm inspect` |
+| Probe another node | `dreamvm cluster` |
+| Check a local installation | `dreamvm doctor` |
+| Read a DREAM or OTP crashdump | `dreamvm crashdump` |
+| Check native Rust code | `dreamvm lint` |
+
+## Create a project
+
+`dreamvm new --native` creates a small library that uses DREAM's Rust process
+model without the BEAM bytecode engine. The starter includes a typed request
+and reply, a native service, and a `dreamvm-test` integration test.
+
+```console
+$ dreamvm new --native sample-service
+$ cd sample-service
+$ cargo test
+```
+
+The destination must not already exist. Its directory name becomes the Cargo
+package name; use `--name NAME` when they should differ.
+
+DREAM's crates are not published yet, so the generated `.dreamvm/source`
+directory contains the exact SDK sources bundled with the `dreamvm` executable.
+The Cargo manifest uses only paths inside the generated project. Keep that
+directory with the project and treat it as generated code.
+
+Use `--erlang`, `--elixir`, or `--gleam` when the application will keep BEAM
+code beside its Rust service:
+
+```console
+$ dreamvm new --elixir sample-service
+$ cd sample-service
+$ dreamvm build --output build/sample-service
+$ ./build/sample-service elixir -e 'IO.inspect(SampleService.run())'
+{:count, 42}
+```
+
+The Erlang starter is an ordinary rebar3 project, the Elixir starter is an
+ordinary Mix project, and the Gleam starter is an ordinary Gleam project. Each
+includes a small typed Rust service and a
+`dream.build.toml` manifest. The assembled executable contains the application,
+native service, and selected runtime. Choose the language explicitly so the
+generated source tree follows that ecosystem's normal conventions.
+
+## Run a BEAM function
+
+`dreamvm run` loads a `.beam` file or resolves a module on the code path, calls
+one exported function, and prints its return value using Erlang term syntax.
+
+```console
+$ dreamvm run factorial.beam factorial:fact/1 20
+2432902008176640000
+```
+
+The function name uses `module:function/arity` syntax. Arguments may be
+integers, atoms, lists, or tuples:
+
+```console
+$ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
+```
+
+Use `--pa DIR` to prepend an `ebin` directory to the code path and `--pz DIR`
+to append one. Both options may be repeated. `ERL_LIBS` and `[code].paths` in
+[`dream.toml`](dream-toml-schema.md) can also supply code paths. Like `daemon`,
+`run` reads `dream.toml` from the current directory when `--config` is omitted;
+pass `--config FILE` to name another one.
+
+```console
+$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app main/0
+```
+
+`run` is intended for a bounded call. Use `daemon` when the application needs
+a persistent node or OTP application lifecycle.
+
+## Start a node
+
+`dreamvm daemon` starts the VM, loads its runtime and configuration, starts the
+requested OTP applications, and serves until it receives a shutdown signal.
+
+```console
+$ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
+```
+
+Common options include:
+
+| Option | Purpose |
+| ------ | ------- |
+| `--config FILE` | Read DREAM configuration. If omitted, `dream.toml` in the current directory is used when present. |
+| `--name NODE` | Start a distributed node named `name@host`. |
+| `--cookie COOKIE` | Set the distribution cookie. |
+| `--beam-env inherit\|empty` | Choose whether BEAM code inherits host variables. Empty mode supplies a private tool `PATH`; either mode supplies a private `HOME` when none is set. |
+| `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeat as needed. |
+| `--release-root DIR` | Launch from an OTP release tree, including its boot script, code, config, cookie, node defaults, and release environment. |
+| `--vm-args FILE` | Read an OTP `vm.args` file. |
+| `--sys-config FILE` | Read an OTP `sys.config` file. Repeat for last-file-wins overrides. |
+| `--boot FILE` | Run an OTP boot script. |
+| `--boot-var VAR VALUE` | Bind a variable used by a boot script. |
+| `--start APP` | Start an OTP application. Repeat as needed. |
+| `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided. |
+| `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
+| `--check` | Parse configuration and application metadata without starting the node. |
+
+The full command also covers release discovery, code paths, distribution
+ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
+the [`dream.toml` reference](dream-toml-schema.md).
+
+Arguments after `--` use the usual Erlang runtime spelling. This lets a
+release wrapper pass its existing VM arguments without translating them:
+
+```console
+$ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
+    -config releases/0.1.0/sys
+```
+
+After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown. Before
+readiness, `SIGTERM` cancels boot immediately. A second signal during shutdown
+terminates the process immediately. See the [deployment guide](operations/deployment.md)
+for the complete process contract.
+
+## Use Erlang and Elixir tools
+
+The language-tool commands run the modules included in the selected DREAM
+runtime. They do not shell out to a separately installed Erlang or Elixir
+runtime.
+
+```console
+$ dreamvm erl
+1> lists:sum([1, 2, 3]).
+6
+
+$ dreamvm elixir -e 'IO.puts(Enum.sum([1, 2, 3]))'
+6
+
+$ dreamvm mix test
+
+$ dreamvm iex -S mix
+```
+
+Mix accepts `-h` or `--help` for its top-level help and `-v` or `--version`
+for version information. Task-specific options follow the task name. Use
+`dreamvm mix help TASK` for one task, or `dreamvm mix help --search PATTERN`,
+`--names`, or `--aliases` to explore the available tasks and project aliases.
+The familiar `elixir -S mix` and `iex -S mix` forms use the same bundled Mix
+entry point. They do not need a separate `mix` script beside the executable.
+
+The available commands are:
+
+| Family | Commands |
+| ------ | -------- |
+| Erlang | `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` |
+| Elixir | `elixir`, `elixirc`, `iex`, `mix` |
+
+Each command accepts the options of the corresponding language tool where
+DREAM supports the underlying behavior. Its `--help` output describes the
+supported surface and calls out known gaps. Exit status, standard output, and
+standard error follow the language tool when they are part of its command-line
+contract.
+
+The Erlang launcher accepts `-configfd FD [FD ...]` for supervisors and
+container entry points that pass application configuration through inherited
+descriptors. DREAM reads each descriptor to EOF, closes it, and keeps the
+parsed value available if the VM restarts. Multiple `-config` and `-configfd`
+sources retain their command-line order, so the last value for an application
+key wins just as it does on OTP. This descriptor form is available on Unix.
+
+The launcher also reads Erlang's standard flag environment variables. Flags
+are applied as `ERL_AFLAGS`, the command line, `ERL_FLAGS`, then `ERL_ZFLAGS`.
+You can use `-args_file` in any of those sources. If more than one source uses
+`-extra`, their plain arguments keep that same order. Unsupported options still
+produce an error when they come from an environment variable; they are not
+silently skipped.
+
+On Unix, `dreamvm erl -epmd 'COMMAND' -name NAME` uses `COMMAND` to start an
+external EPMD before the VM starts. This is useful for an OTP-compatible custom
+launcher or wrapper; most applications should use `--epmd-mode` instead. The
+custom command runs only for a named node, and `-start_epmd false` suppresses
+it. If the command does not leave an EPMD listening, node startup fails rather
+than silently falling back to DREAM's embedded daemon.
+
+`dreamvm erl -no_epmd -proto_dist PROTOCOL` starts an unnamed VM without
+starting or contacting EPMD, and keeps both arguments available through
+`init:get_arguments/0`. This is useful for code that only conditionally starts
+distribution. DREAM's native distribution still relies on EPMD, so a later
+`net_kernel:start` returns `{error, nodistribution}` and a statically named node
+fails with a clear alternative-carrier diagnostic.
+
+Without `-no_epmd`, an unnamed `dreamvm erl` VM may start distribution later
+with `net_kernel:start/1,2`. This works with the scheduler count selected by
+`+S`; no listener, peer, or EPMD resource is acquired before the request. The
+call returns only after the listener and every scheduler's distribution worker
+are ready. The same VM can stop that on-demand node and start a fresh
+distribution incarnation later:
+
+```erlang
+{ok, _Pid} = net_kernel:start([worker, shortnames]),
+true = is_alive(),
+ok = net_kernel:stop(),
+nonode@nohost = node(),
+{ok, _NewPid} = net_kernel:start([worker, shortnames]).
+```
+
+`net_kernel:stop/0` closes peers, reports node-down events, releases the
+listener and EPMD registration, removes the native `net_kernel` process, and
+resets `node()`, `is_alive()`, `nodes()`, and the node creation before it
+returns. It returns `{error, not_found}` when no on-demand node is running.
+A node started with `-name` or `-sname` has a process-level owner, so trying to
+stop it from BEAM code returns `{error, not_allowed}`.
+
+`dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
+child. During boot its local `file_server_2` and `user` processes relay file
+operations and I/O through `MASTER`, so the master must be reachable with the
+same cookie. `-master` requires `-name` or `-sname`. The early boot path
+supports default EPMD discovery and `ERL_DIST_PORT`; a custom BEAM
+`epmd_module` is not available unless `ERL_DIST_PORT` bypasses its callbacks.
+
+On Unix, `dreamvm erl -man lists` opens an installed OTP manual page through
+the operating system's `man` command. DREAM points `MANPATH` at the `man/`
+directory beside its installation; it does not look through a source checkout
+or borrow documentation from another Erlang installation. This command needs
+the host `man` viewer and a matching manual-page tree on disk. Those files are
+optional installation documentation and are not part of the embedded runtime
+archive.
+
+To compile the modules selected by an ordinary `Emakefile`, use the Erlang
+launcher directly:
+
+```console
+$ dreamvm erl -make
+Recompile: src/example
+```
+
+This is OTP's batch make mode: it recompiles changed modules with the bundled
+compiler and exits. Arguments after `-make` are ignored.
+
+For an explicit file list, use the compiler batch mode:
+
+```console
+$ dreamvm erl -compile src/example.erl
+```
+
+`-S` runs one terminal MFA and passes every remaining token as a list of
+strings. For example, `dreamvm erl -S project_tool main check --verbose` calls
+`project_tool:main(["check", "--verbose"])` with no interactive shell.
+
+Erlang and IEx shells may act as either side of a remote shell connection:
+
+```console
+$ dreamvm erl --cookie local-dev -- -remsh api@127.0.0.1
+
+$ dreamvm iex --name console@127.0.0.1 --cookie local-dev \
+    --remsh api@127.0.0.1
+```
+
+On Unix, Elixir and IEx can also run behind an OTP-compatible detached pipe:
+
+```console
+$ dreamvm iex --pipe-to ./run/pipe ./run/log
+```
+
+The command returns after the VM, FIFO pair, and first rotating
+`erlang.log.N` file are ready. Clients that speak OTP's pipe protocol can
+attach to the FIFO directory; input and terminal-size changes reach the PTY,
+while output is streamed to the client and written to the logs. Logs default
+to five generations and 100,000 bytes each. Set `RUN_ERL_LOG_GENERATIONS` or
+`RUN_ERL_LOG_MAXSIZE` to change those bounds. The FIFO entries disappear when
+the VM exits. The assembled executable supervises itself, so this mode does
+not require host Erlang or Elixir programs. Other platforms report the
+unsupported launcher option clearly.
+
+### Compatibility command names
+
+`dreamvm link` creates entries such as `erl` and `mix` for scripts and build
+tools that expect the traditional command names. Unix uses relative symbolic
+links to the DREAM executable. Other platforms create suffixed executable
+entries such as `erl.exe`, using hard links when possible and copies otherwise.
+
+```console
+$ dreamvm link ./bin
+$ PATH="$PWD/bin:$PATH" erl -version
+```
+
+Use `--list` to preview the entries. `--force` replaces stale entries only when
+DREAM can verify that it created them; unrelated files are never overwritten.
+
+## Assemble an executable
+
+`dreamvm build` reads `dream.build.toml`, compiles configured Rust and BEAM
+projects, and writes one executable containing the selected runtime and
+applications.
+
+```console
+$ dreamvm build
+$ ./dreamvm daemon --start my_app
+```
+
+The manifest may include Mix, rebar3, and Gleam project producers. Omitted
+rebar3 and Gleam tools use DREAM's pinned content-addressed build cache; the
+first build imports a matching host executable or downloads the checked
+official release. Later builds can reuse that tool offline. Producer tools are
+not added as commands to the result. rebar3 and Gleam use the distribution
+executable's standard Erlang tools for compiler subprocesses. Project tasks
+which call Git, a native compiler, or another program still need that program
+on the build host. Use `--target TRIPLE` for a configured Rust target,
+`--output FILE` to choose the destination, or `--eject DIR` to keep the
+generated Rust binary crate for customization.
+
+See [Assembling an application](../reference/rust-sdk/assembly.md) for the manifest
+format, runtime profiles, native Rust crates, BEAM applications, and deployment
+workflow.
+
+## Inspect and diagnose
+
+### Inspect a BEAM file
+
+```console
+$ dreamvm inspect chunks example.beam
+$ dreamvm inspect atoms example.beam
+$ dreamvm inspect ir example.beam example:handle/1
+```
+
+`chunks` summarizes the file's IFF chunks, `atoms` prints its atom table, and
+`ir` lowers one function and prints DREAM's instruction representation.
+
+### Inspect linked native cost declarations
+
+```console
+$ dreamvm inspect native-costs
+$ dreamvm inspect native-costs --json
+```
+
+This read-only command reports the stateless, process-aware, and
+environment-aware registrations linked into the running executable. It does
+not run bodies, measure them, calibrate costs, or change a cost table. See the
+[native cost declaration census reference](native-cost-census.md)
+for the JSON schema, dispositions, hashes, and coverage limits.
+
+### Inspect linked Rustler compatibility
+
+```console
+$ dreamvm inspect rustler-compatibility
+$ dreamvm inspect rustler-compatibility --json
+```
+
+Run this read-only command on an assembled application to correlate its
+`rustler_shim = true` manifest entries with the Rustler modules, NIF MFAs,
+schedules, fixed report-only costs, and automatic resource callback flags
+linked into that exact executable. It also carries the supported profile
+summary, current caveats, permanent declines, and coverage gaps. It does not
+call NIFs or certify an arbitrary dependency. See the
+[Rustler compatibility report reference](rustler-compatibility-report.md)
+for the JSON schema and how to read the limits.
+
+### Check an installation
+
+```console
+$ dreamvm doctor
+```
+
+`doctor` checks the embedded runtime, build provenance, EPMD, the distribution
+cookie, and host services used by the VM. Add `--mise-toml mise.toml` when you
+also want to check the source-development toolchain. An assembled executable
+does not need `mise` or a separate `erl` at runtime. For assembled builds,
+`doctor` verifies the exact OTP and Elixir archive digests recorded at build
+time; a `minimal` build reports that it carries no runtime archives.
+
+### Read a crashdump
+
+```console
+$ dreamvm crashdump erl_crash.dump | jq '.header.slogan'
+```
+
+This command reads DREAM's CBOR crashdump format or an OTP
+`erl_crash.dump` text file and prints JSON. OTP text keeps the
+`erly-crashdump` section model, so fields such as the slogan live below
+`.header`; DREAM CBOR keeps DREAM's own schema. Atom-table values in the JSON
+are the decoded identities: OTP's display quotes and escapes are removed, so
+an atom written as `'X'` appears as `"X"`, not `"X'"`. See [Operator
+observability](operations/observability.md) for dump configuration and diagnostic
+workflows.
+
+### Check native Rust code
+
+```console
+$ dreamvm lint crates/my_native_service
+$ dreamvm lint --deny-lints crates/my_native_service
+$ dreamvm lint --explain DVM-L001
+```
+
+By default, lints are advisory. `--deny-lints` makes findings fail the command,
+which is useful in CI. `--list` prints the catalog and `--advisory` enables
+allow-by-default checks.
+
+## Probe a cluster
+
+`dreamvm cluster` creates a transient hidden node and connects to one or more
+peers over Erlang distribution. It does not need a local DREAM daemon.
+
+| Command | Result |
+| ------- | ------ |
+| `cluster ping PEER` | Print `pong` or `pang`. |
+| `cluster nodes PEER` | List nodes visible from the probe connection. |
+| `cluster status PEER` | Report connected nodes, hidden nodes, and uptime. |
+| `cluster app-status APP PEER` | Report whether an OTP application is running, loaded, or absent. |
+| `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term. |
+| `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
+
+Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
+repeatable `--arg TERM` options and currently accept integers, quoted strings,
+and atoms. The `MODULE` and `FUNCTION` names must each fit OTP's 255-character
+atom limit; invalid names fail as argument errors before DREAM connects.
+
+```console
+$ dreamvm cluster ping api@127.0.0.1 --cookie local-dev
+pong
+
+$ dreamvm cluster rpc api@127.0.0.1 erlang system_info \
+    --arg schedulers_online --cookie local-dev
+```
+
+## Exit status
+
+Argument parsing errors exit with status 2. Commands that mirror Erlang or
+Elixir tools preserve their tool-specific status where supported. The main
+DREAM commands use these additional conventions:
+
+| Command | Status | Meaning |
+| ------- | ------ | ------- |
+| `run` | 0 | The function returned successfully. |
+| `run` | 1 | The function raised an exception or returned no result. |
+| `run` | 3 | DREAM could not load the module or export. |
+| `run` | 4 | DREAM encountered an internal fault. |
+| `cluster ping` | 0 / 1 | The peer answered / could not be reached. |
+| `crashdump` | 0 | The dump was decoded and printed. |
+| `crashdump` | 2 | The file could not be read. |
+| `crashdump` | 3 | The dump format or schema was invalid. |

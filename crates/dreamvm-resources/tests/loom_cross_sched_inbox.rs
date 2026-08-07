@@ -11,7 +11,7 @@
 //! Loom exhaustively explores every interleaving of the `Mutex` lock/unlock
 //! operations across the producer threads, catching invariant violations that
 //! stress-testing alone would miss. See `docs/stewardship/resilience.md` for the
-//! model-checking discipline and `docs/design/multi-scheduler-runtime.md` (the
+//! model-checking discipline and `docs/design/scheduler/multi-scheduler-runtime.md` (the
 //! "loom concurrency-test DoD", harness #1) for the scenario this models.
 //!
 //! # Why this lives in `dreamvm-resources`

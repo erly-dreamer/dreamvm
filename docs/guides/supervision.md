@@ -36,6 +36,13 @@ bad state, and retrying forever would hide a real failure behind an infinite
 loop. Exceeding the intensity escalates the problem to whoever supervises the
 supervisor.
 
+The default strategy is `OneForOne`: restart only the child that failed.
+`.strategy(SupervisorStrategy::OneForAll)` stops every surviving child and
+restarts the whole tree, and `RestForOne` restarts the failed child plus
+everything started after it. These are OTP's strategies with OTP's semantics.
+OTP's retired `simple_one_for_one` is deliberately absent; add and remove
+children through the running supervisor handle instead.
+
 ## Define a child
 
 A child specification pairs an identifier with a factory closure. The

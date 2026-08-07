@@ -5,7 +5,7 @@
 //! the cost DSL `len(argN) / D`. This pins the two *observable* properties the
 //! reduction-cost model decided matter -- and does so by SHAPE (growth slope +
 //! yielding), not exact reduction integers, per
-//! `docs/design/reduction-cost-model.md` section 3.2:
+//! `docs/design/scheduler/reduction-cost-model.md` section 3.2:
 //!
 //!   1. SLOPE -- the `process_info(reductions)` delta for a fixed loop of BIF
 //!      calls grows when the input size grows. Run over a 10x-larger input, the
@@ -1040,7 +1040,7 @@ fn yielding_jiffy_decode_preserves_tail_catch_and_spawn_control_flow() {
 /// input size and may trap (`erl_bif_lists.c` and `erl_map.c`). The fixture
 /// measures each size in a fresh process so one sample's heap growth cannot
 /// distort the next sample. We require clear monotone growth rather than exact
-/// counter equality; see `docs/design/reduction-cost-model.md`.
+/// counter equality; see `docs/design/scheduler/reduction-cost-model.md`.
 #[test]
 fn reductions_grow_with_input_size_for_trapping_bifs() {
     let mut vm = build_vm();

@@ -81,6 +81,7 @@ gate: _guard-cargo-target _agent-pool-cache-test
     cargo xtask check-shim-callers
     cargo xtask check-process-exit-callers
     cargo xtask check-compat-matrix
+    cargo xtask check-doc-links
     cargo xtask check-doc-style
     cargo xtask surface-inventory
     cargo xtask check-fixture-provenance
@@ -168,7 +169,7 @@ compat-cli: _guard-cargo-target
 
 # Measure the maintained Rust/BEAM boundary matrix. Criterion builds with the
 # optimized bench profile. VM boot and service spawn are outside timed regions;
-# see docs/rust-interop/15-performance.md for the complete comparison boundary.
+# see docs/reference/rust-sdk/performance.md for the complete comparison boundary.
 native-boundary-bench: _guard-cargo-target
     cargo bench -p dreamvm-native --bench native_boundary
 
@@ -257,7 +258,7 @@ acceptance-fixtures:
 #
 # After install, add ~/.local/share/dream/<vsn>/bin to PATH to use `erl` as
 # the DREAM binary.  Mix release boot scripts resolve $ROOTDIR from the
-# installed tree. See `docs/install.md` "OTP-style release tree".
+# installed tree. See `docs/guides/install.md` "OTP-style release tree".
 install: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     cargo xtask install
@@ -423,10 +424,10 @@ release-pgo: _guard-cargo-target
     RUSTFLAGS="-Cprofile-generate=$PROFDIR" cargo build --release -p dreamvm-cli
     echo "== PGO 2/3: training (the gate-basket shapes) =="
     B=target/release/dreamvm
-    $B escript docs/perf/rigs/pingpong.escript 200000 > /dev/null
-    $B escript docs/perf/rigs/gs_pingpong.escript call_default 100000 > /dev/null
-    $B escript docs/perf/rigs/parscale.escript 8 3 200000 > /dev/null
-    $B escript docs/perf/rigs/mscheduler_stress.escript > /dev/null
+    $B escript scripts/perf-rigs/pingpong.escript 200000 > /dev/null
+    $B escript scripts/perf-rigs/gs_pingpong.escript call_default 100000 > /dev/null
+    $B escript scripts/perf-rigs/parscale.escript 8 3 200000 > /dev/null
+    $B escript scripts/perf-rigs/mscheduler_stress.escript > /dev/null
     $B run $FIX/fib.beam fib:fib/1 28 > /dev/null
     $B run $FIX/gc_stress.beam gc_stress:run/2 5000000 0 > /dev/null 2>&1
     "$PROFDATA" merge -o "$PROFDIR/merged.profdata" "$PROFDIR"/*.profraw

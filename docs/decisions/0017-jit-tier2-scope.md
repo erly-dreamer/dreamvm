@@ -17,7 +17,7 @@ Date: 2026-06-12
 ## Context
 
 The v0.6 perf gate (`docs/stewardship/performance-bar.md`,
-`docs/design/02-roadmap.md`) requires "comparable-or-better performance
+`docs/design/roadmap.md`) requires "comparable-or-better performance
 vs C BEAM on the named workloads": no workload more than 1.5x slower.
 DREAM ships a Tier 1 Cranelift JIT (`dreamvm-jit-cranelift`,
 non-specialised, leaf-function, shim-dispatch) plus a `dreamvm-types`

@@ -513,4 +513,4 @@ raw C modules, the unchecked resource-binary helper, and unrelated
 asks Cargo to resolve the declined `allocator` feature and requires that
 resolution to fail.
 The detailed boundary and certification matrix lives in
-[`18-rustler-shim-roadmap.md`](../rust-interop/18-rustler-shim-roadmap.md).
+[`18-rustler-shim-roadmap.md`](../plans/rustler-shim-ledger.md).

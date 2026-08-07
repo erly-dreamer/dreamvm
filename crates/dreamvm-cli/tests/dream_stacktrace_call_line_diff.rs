@@ -26,7 +26,7 @@
 //!
 //! Found by the eunit VERIFY sweep (`eunit_proc.erl` `tests_inorder/3`: DREAM
 //! reported L484, OTP L483 -- the `handle_item` call line vs the tail recursion
-//! on the following line). See `docs/otp-parity-gaps.md`.
+//! on the following line). See `docs/reference/otp-parity-gaps.md`.
 
 mod support;
 

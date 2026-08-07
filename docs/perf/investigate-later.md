@@ -103,7 +103,7 @@ before selecting a loader change.
 ## Work owned elsewhere
 
 - Boxed-term allocation and build arenas are owned by
-  [term-build-arena.md](../design/term-build-arena.md) and the project backlog.
+  [term-build-arena.md](../design/term/term-build-arena.md) and the project backlog.
 - Shared byte-aligned sub-binaries are owned by
   [arc-b-refc-binaries.md](experiments/arc-b-refc-binaries.md) and the backlog.
 - Gate-2 JIT coverage and process-row work are owned by their design documents

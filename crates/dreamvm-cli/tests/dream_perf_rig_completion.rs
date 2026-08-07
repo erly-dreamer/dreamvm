@@ -16,7 +16,7 @@ use support::{otp_root, run_dream_escript, run_otp_escript};
 
 fn rig_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/perf/rigs")
+        .join("../../scripts/perf-rigs")
         .join(name)
 }
 

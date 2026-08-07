@@ -6,7 +6,7 @@
 //! `build.rs` runs `erlc` and packages the `.beam` files with `dreamvm-build`
 //! (the embedding path, a Rust-owned VM, not `dreamvm build` assembly). The
 //! VM boots the `minimal` runtime profile, which carries only modules and
-//! BIFs. See the example `README.md` and `docs/rust-interop/14-embedding.md`.
+//! BIFs. See the example `README.md` and `docs/reference/rust-sdk/embedding.md`.
 use std::io;
 use std::time::Duration;
 

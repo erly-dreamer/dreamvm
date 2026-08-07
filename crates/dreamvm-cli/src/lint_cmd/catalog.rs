@@ -1,5 +1,5 @@
 //! The DVM-L0xx lint catalog: stable IDs, tiers, defaults, and `--explain`
-//! pages (E6, `docs/rust-interop/13-lints.md`).
+//! pages (E6, `docs/reference/native-lints.md`).
 //!
 //! The catalog is the source of truth for BOTH tiers. The Tier-A scanner
 //! (`scan.rs`) implements a rule for every entry whose `tier` is `A`; the
@@ -70,7 +70,7 @@ pub const CATALOG: &[LintDef] = &[
         default: DefaultLevel::Warn,
         title: "known-blocking call inside a fiber body",
         blessed: "env.offload (I/O, CPU) or env.sleep -- never a raw std blocking call",
-        doc: "01-tiers.md, 03-env-and-suspend.md",
+        doc: "process-homes.md, env-and-suspend.md",
         explain: "\
 A carrier thread runs many fibers. A blocking std/tokio call inside a\n\
 `ProcessSpec::fiber` closure freezes that carrier -- and every\n\
@@ -94,7 +94,7 @@ blocking call one helper deeper).",
         default: DefaultLevel::Warn,
         title: "thread_local! access inside a fiber body",
         blessed: "keep per-process state in locals + the Env, not a thread_local!",
-        doc: "01-tiers.md",
+        doc: "process-homes.md",
         explain: "\
 A fiber does not own its carrier thread: a mobile fiber can resume on a\n\
 different carrier, and even a pinned one shares its carrier with peers. A\n\
@@ -115,7 +115,7 @@ contract sound.",
         default: DefaultLevel::Advisory,
         title: "long fiber loop with no suspend/checkpoint on any path",
         blessed: "insert env.checkpoint / should_yield on the hot path",
-        doc: "01-tiers.md, 03-env-and-suspend.md",
+        doc: "process-homes.md, env-and-suspend.md",
         explain: "\
 A tight loop in a fiber body that never suspends, checkpoints, or yields\n\
 starves its carrier's other fibers and defeats preemption.\n\
@@ -137,7 +137,7 @@ path.",
         default: DefaultLevel::Warn,
         title: "panic!/unwrap/expect inside a Drop impl",
         blessed: "log-and-swallow in Drop; a destructor must not panic",
-        doc: "05-lifecycle.md",
+        doc: "lifecycle.md",
         explain: "\
 On the fiber kill path, a process's destructors run while the runtime is\n\
 already unwinding an exit. A panic in a `Drop` impl there is a double panic --\n\
@@ -157,7 +157,7 @@ error; do not unwrap it.",
         default: DefaultLevel::Warn,
         title: "std::process::exit/abort in a native crate",
         blessed: "return an ExitReason; let the process die, not the node",
-        doc: "05-lifecycle.md",
+        doc: "lifecycle.md",
         explain: "\
 `std::process::exit` / `abort` (and `libc::exit`/`_exit`) end the OS process --\n\
 which is the whole DREAM node. That is not let-it-crash; it is node murder: a\n\
@@ -178,7 +178,7 @@ happens next -- restart, escalate, or stop -- and the node lives.",
         default: DefaultLevel::Warn,
         title: "bare thread::spawn / runtime creation in process code",
         blessed: "ProcessSpec::thread (a supervised pid) or env.offload",
-        doc: "05-lifecycle.md",
+        doc: "lifecycle.md",
         explain: "\
 A bare `std::thread::spawn` or a hand-rolled tokio `Runtime`/`Builder` inside\n\
 process code creates a unit of work the VM cannot see: no pid, no supervisor,\n\
@@ -199,7 +199,7 @@ one-shot escapes to a pool via `env.offload`. Both are visible to the VM.",
         default: DefaultLevel::Warn,
         title: "blocking facade method in an async or in-scheduler body",
         blessed: "use the async counterpart in these tiers",
-        doc: "03-env-and-suspend.md, 06-imports.md, 14-embedding.md",
+        doc: "env-and-suspend.md, imports.md, embedding.md",
         explain: "\
 The `*_blocking` twins park the calling THREAD until the reply lands. That is\n\
 correct on the thread tier. A multi-thread Tokio runtime can hand its worker\n\
@@ -224,7 +224,7 @@ lint catches the common shapes before they ship.",
         default: DefaultLevel::Warn,
         title: "Instant::now / SystemTime::now in process code",
         blessed: "env.monotonic_time / env.system_time",
-        doc: "03-env-and-suspend.md",
+        doc: "env-and-suspend.md",
         explain: "\
 `Instant::now` / `SystemTime::now` read the ambient OS clock, which is invisible\n\
 to time-warp and un-mockable in simulation. A process that samples the wall\n\
@@ -245,7 +245,7 @@ are mockable, so a test can freeze or advance time under the process.",
         default: DefaultLevel::Warn,
         title: "persistent_term:put evaluated inside a loop",
         blessed: "compute once, put once; persistent_term is a read-mostly store",
-        doc: "02-terms-and-codec.md",
+        doc: "terms-and-codec.md",
         explain: "\
 `persistent_term:put` copies the WHOLE key table on every write, and a later\n\
 delete can trigger a global GC. Doing it in a loop turns a read-mostly store\n\
@@ -264,7 +264,7 @@ iteration, you want an ETS table or process state, not persistent_term.",
         default: DefaultLevel::Advisory,
         title: "small DecodeRef slice of a large binary stored long-lived",
         blessed: "copy small slices out of large parents before retaining them",
-        doc: "02-terms-and-codec.md",
+        doc: "terms-and-codec.md",
         explain: "\
 A `DecodeRef` borrow is a sub-binary: a (offset, len) view that keeps its\n\
 WHOLE parent binary alive. Storing a small borrowed slice of a large parent\n\
@@ -285,7 +285,7 @@ before retaining it, so the parent can be collected.",
         default: DefaultLevel::Advisory,
         title: "eval-backed #[import] call inside a loop",
         blessed: "hoist the eval out of the loop, or promote it to #[import(inline)]",
-        doc: "06-imports.md",
+        doc: "imports.md",
         explain: "\
 A Rung-0 `#[import]` is eval-backed: every call re-enters the evaluator. Inside\n\
 a loop that is the Rung-0-on-a-hot-path smell -- the interpreter tax paid once\n\
@@ -306,7 +306,7 @@ to `#[import(inline)]` (Rung 1, in-process apply).",
         default: DefaultLevel::Warn,
         title: "Resource<T> guard held across a suspend verb or into an offload",
         blessed: "clone-inner / extract-then-compute; do not hold the guard across a hop",
-        doc: "02-terms-and-codec.md",
+        doc: "terms-and-codec.md",
         explain: "\
 Holding a `Resource<T>` lock guard across a suspend verb (or into an `offload`\n\
 closure) keeps the resource locked while the process is parked -- a lock held\n\
@@ -327,7 +327,7 @@ is free while the process waits.",
         default: DefaultLevel::Warn,
         title: "Env capability reached from a Drop impl",
         blessed: "Drop is memory-only; effects belong to on_owner_down",
-        doc: "05-lifecycle.md",
+        doc: "lifecycle.md",
         explain: "\
 `Drop` runs at a memory-management moment the runtime does not choose -- mid\n\
 GC, mid unwind, on any thread. Reaching an `Env` capability from there\n\
@@ -349,7 +349,7 @@ in `on_owner_down`, which the runtime calls at a defined point with a live\n\
         default: DefaultLevel::Warn,
         title: "Resource<T> used as an exit/abnormal reason",
         blessed: "exit with a descriptive term; drop the resource first",
-        doc: "05-lifecycle.md",
+        doc: "lifecycle.md",
         explain: "\
 An exit reason fans out to every link and monitor of the dying process. If the\n\
 reason term contains a `Resource<T>` (a file, a socket), the resource's `Drop`\n\
@@ -371,7 +371,7 @@ who is listening.",
         default: DefaultLevel::Warn,
         title: "awaiting an outbound call while holding an un-replied ReplyTo",
         blessed: "call_nb + stash the ReplyTo (the defer discipline)",
-        doc: "04-messaging.md",
+        doc: "messaging.md",
         explain: "\
 Awaiting a blocking outbound `call` inside a callback/receive arm that still\n\
 holds an un-replied `ReplyTo` is the reentrancy deadlock: the callee may call\n\
@@ -395,7 +395,7 @@ arrives.",
         default: DefaultLevel::Warn,
         title: "Vec<u8> fed to Encode where a binary was meant",
         blessed: "Bytes for an owned byte buffer, &[u8] for a borrowed one",
-        doc: "02-terms-and-codec.md",
+        doc: "terms-and-codec.md",
         explain: "\
 The B2 wire convention is frozen: `Vec<T>` -- INCLUDING `Vec<u8>` -- encodes as\n\
 a proper Erlang list, one cons cell per element. So a `Vec<u8>` fed to `Encode`\n\
@@ -451,7 +451,7 @@ pub fn render_explain(def: &LintDef) -> String {
          {underline}\n\
          tier:    {tier}\n\
          default: {default}\n\
-         design:  docs/rust-interop/{doc}\n\
+         design:  docs/reference/rust-sdk/{doc}\n\
          \n\
          {title}\n\
          \n\
@@ -529,6 +529,6 @@ mod tests {
         assert!(page.contains("tier:"));
         assert!(page.contains("default: warn"));
         assert!(page.contains("#[allow(dreamvm::l010)]"));
-        assert!(page.contains("05-lifecycle.md"));
+        assert!(page.contains("lifecycle.md"));
     }
 }

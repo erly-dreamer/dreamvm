@@ -96,14 +96,14 @@ be admitted. Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity
 failures become the BEAM `system_limit` exception.
 
 When a short Rust operation should be callable directly from BEAM, follow
-[Writing native functions](19-native-functions.md). It introduces the
+[Writing native functions](../reference/rust-sdk/native-functions.md). It introduces the
 `dreamvm-native` BIF surface, typed resources, reductions, and the alternative
 Rustler compatibility path.
 
 The [complete source](../../examples/native-counter/src/main.rs) adds a second
 request, a typed cast, and an automated test.
 
-After [installing `dreamvm`](../install.md), create a standalone Rust project:
+After [installing `dreamvm`](install.md), create a standalone Rust project:
 
 ```console
 dreamvm new --native sample-service
@@ -216,7 +216,7 @@ Fibers cooperate only through `Fiber` operations such as `recv`, `send`,
 scheduler thread. Use a thread process for blocking libraries and an async
 process for async I/O.
 
-[Choose where native Rust runs](01-tiers.md) gives the detailed contracts and
+[Choose where native Rust runs](../reference/rust-sdk/process-homes.md) gives the detailed contracts and
 links to the process-home examples.
 
 ## Define protocols as BEAM terms
@@ -249,8 +249,8 @@ unknown call and drops unknown casts and info by default; override the matching
 foreign callback when the service needs another policy. A `ProcessSpec`
 receive loop gets terms outside its protocol as `Delivery::Foreign`.
 
-See [Terms and codecs](02-terms-and-codec.md) for supported shapes and
-[Messaging](04-messaging.md) for destinations, calls, replies, and mailbox
+See [Terms and codecs](../reference/rust-sdk/terms-and-codec.md) for supported shapes and
+[Messaging](../reference/rust-sdk/messaging.md) for destinations, calls, replies, and mailbox
 behavior.
 
 ## Use async and blocking APIs in the right place
@@ -330,7 +330,7 @@ Start with [Embedded rules](../../examples/embedded-rules/) for a Rust-owned
 Erlang application, [Embedded Elixir](../../examples/embedded-elixir/) for a
 host-owned Elixir VM, or [Supervised counter](../../examples/supervised-counter/)
 when an Elixir supervisor should own the Rust service. The
-[embedding guide](14-embedding.md) and [assembly guide](07-assembly.md) cover
+[embedding guide](../reference/rust-sdk/embedding.md) and [assembly guide](../reference/rust-sdk/assembly.md) cover
 the configuration choices.
 
 ## Plan for failure and shutdown
@@ -357,16 +357,16 @@ them into a BEAM exception or process exit. The final binary must use
 termination, and faults in linked native libraries can still terminate the OS
 process.
 
-See [Failures and cancellation](05-lifecycle.md) and
-[Known limitations](../known-limitations.md) before choosing an isolation or
+See [Failures and cancellation](../reference/rust-sdk/lifecycle.md) and
+[Known limitations](../reference/known-limitations.md) before choosing an isolation or
 upgrade strategy.
 
 ## Continue from here
 
-- [Choose where native Rust runs](01-tiers.md)
-- [Rust process recipes](cookbook.md)
-- [Embedding DREAM](14-embedding.md)
-- [Building a mixed application](07-assembly.md)
-- [Calling BEAM from Rust](06-imports.md)
-- [Writing native functions](19-native-functions.md)
-- [Performance at the boundary](15-performance.md)
+- [Choose where native Rust runs](../reference/rust-sdk/process-homes.md)
+- [Rust process recipes](../guides/cookbook.md)
+- [Embedding DREAM](../reference/rust-sdk/embedding.md)
+- [Building a mixed application](../reference/rust-sdk/assembly.md)
+- [Calling BEAM from Rust](../reference/rust-sdk/imports.md)
+- [Writing native functions](../reference/rust-sdk/native-functions.md)
+- [Performance at the boundary](../reference/rust-sdk/performance.md)

@@ -196,11 +196,17 @@
 //!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
 //!   files. The correct pattern for intra-crate cross-BIF chaining is to call
 //!   `bif_X_inner` instead. Wired into `just gate`.
-//! - `check-compat-matrix` -- cross-check `docs/beam-compat-matrix.md` against
+//! - `check-compat-matrix` -- cross-check `docs/reference/beam-compat-matrix.md` against
 //!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
+//! - `check-doc-links` -- every `docs/**.md` path named in tracked source must
+//!   exist. Catches a documentation move or deletion that left a code
+//!   reference behind, which a markdown link checker cannot see. Files allowed
+//!   to still carry dangling references are listed with a reason in
+//!   `crates/xtask/doc-links-baseline.txt`; that ledger only shrinks. Wired
+//!   into `just gate`.
 //! - `check-doc-style` -- enforce the double-hyphen rule on the documentation
 //!   ladder (`docs/` plus the top-level `*.md` files): `--` is not a separator
 //!   or an em-dash substitute there. CLI flags, code blocks, code spans, table
@@ -209,7 +215,7 @@
 //!   `crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks. Wired
 //!   into `just gate`.
 //! - `surface-inventory [--write]` -- renders
-//!   `docs/rust-interop/16-surface-inventory.md` from the shipped surface (the
+//!   `docs/reference/rust-sdk/surface-inventory.md` from the shipped surface (the
 //!   `#[bif]` attributes + their `stability:` tags, the interpreter's
 //!   `INTERCEPTS` table, and `dreamvm-native`'s re-export tree) and, without
 //!   `--write`, fails if the committed page has drifted or if any first-party
@@ -229,7 +235,7 @@
 //!   prior `cargo build --release -p dreamvm-cli`. Options: `--prefix <DIR>`
 //!   (default `~/.local/share/dream`) and `--vsn <VERSION>` (default from
 //!   workspace `Cargo.toml`). See `scripts/epmd_shim.sh` and
-//!   `docs/install.md` for the OTP-style release-tree workflow.
+//!   `docs/guides/install.md` for the OTP-style release-tree workflow.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};
@@ -242,6 +248,7 @@ mod boot_aot_inventory;
 mod capture_native_code;
 mod check_bif_duplicates;
 mod check_compat_matrix;
+mod check_doc_links;
 mod check_doc_style;
 mod check_process_exit_callers;
 mod check_shim_callers;
@@ -344,6 +351,7 @@ fn main() {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
         }
         Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
+        Some("check-doc-links") => exit_on_err(check_doc_links::cmd_check_doc_links()),
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("check-process-exit-callers") => {
@@ -480,15 +488,19 @@ fn usage() {
         "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
     );
     eprintln!(
-        "  check-compat-matrix   cross-check docs/beam-compat-matrix.md against the BIF \
+        "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
          inventory; reports missing/stale rows and status mismatches; fast-fail gate"
+    );
+    eprintln!(
+        "  check-doc-links       every docs/**.md path named in tracked source must exist; \
+         catches a doc move or deletion that left a code reference behind"
     );
     eprintln!(
         "  check-doc-style       enforce the double-hyphen rule on docs/ and the top-level \
          *.md files; CLI flags, code blocks, tables and links are exempt; fast-fail gate"
     );
     eprintln!(
-        "  surface-inventory     render/verify docs/rust-interop/16-surface-inventory.md; \
+        "  surface-inventory     render/verify docs/reference/rust-sdk/surface-inventory.md; \
          fails if a first-party verb or SDK module is untiered, or the page drifted \
          (--write to regenerate)"
     );
@@ -831,6 +843,7 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-compat-matrix"],
             None,
         ),
+        ("xtask check-doc-links", &["xtask", "check-doc-links"], None),
         ("xtask check-doc-style", &["xtask", "check-doc-style"], None),
         (
             "xtask surface-inventory",
@@ -3095,7 +3108,7 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
 
 /// The DREAM layer map.
 ///
-/// Layer numbers follow `docs/design/01-architecture.md`. A crate at layer N
+/// Layer numbers follow `docs/design/architecture.md`. A crate at layer N
 /// may depend on workspace crates at layer <= N (same-layer DAGs allowed, no
 /// upward dependencies). See ADR 0001.
 ///

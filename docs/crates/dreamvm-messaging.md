@@ -9,7 +9,7 @@ native process homes. Applications normally import it through
 on this crate directly.
 
 For application examples, see
-[`docs/rust-interop/04-messaging.md`](../rust-interop/04-messaging.md).
+[`docs/reference/rust-sdk/messaging.md`](../reference/rust-sdk/messaging.md).
 
 ## Responsibilities
 

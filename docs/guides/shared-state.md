@@ -1,0 +1,118 @@
+# Shared state
+
+Processes share no memory. That is what makes a crash survivable, and it is
+also the first thing that feels missing when you need a cache, a routing table,
+or configuration that dozens of processes read.
+
+The BEAM's answers are ETS, `persistent_term`, and owner processes. This page
+covers what each is for and what is actually reachable from Rust today, which
+is less than you might expect.
+
+## The honest starting point
+
+**The Rust SDK has no ETS binding.** There is no `dreamvm_native::ets`, and ETS
+does not appear in the SDK surface inventory. A Rust-only build
+(`default-features = false, features = ["native-processes"]`) omits ETS from
+the binary entirely, along with the rest of the BEAM engine.
+
+So the option you reach for depends on which build you are in:
+
+| Approach | Native-only build | Full BEAM build |
+| --- | --- | --- |
+| Owner process | Yes | Yes |
+| ETS | No | Through typed imports |
+| `persistent_term` | No | Through typed imports |
+| Shared Rust memory | Yes, with caveats | Yes, with caveats |
+
+## Start with an owner process
+
+The default answer, and the one that works everywhere: give the state to a
+process and let everyone else ask it.
+
+```rust
+node.spawn_service_blocking(
+    ServiceSpec::typed(|| RouteTable::load())
+        .registered(atom("route_table")),
+)?;
+```
+
+Readers call it by name, so a supervisor restart is invisible to them. The
+state has exactly one owner, which means no locking, no torn reads, and a
+single place where a corrupt value can be repaired by restarting.
+
+The cost is that every read is a message round-trip, and the owner is a
+serialization point. That is fine for a table read a few thousand times a
+second and wrong for one read on every request in a hot path.
+
+Reach for something else when the owner becomes the bottleneck — and measure
+before believing it has.
+
+## ETS, when you have the BEAM engine
+
+ETS is the BEAM's in-memory table store: tables live outside any process heap,
+one process owns each table, and others read it directly without a message.
+Terms are copied in and out, so readers still cannot mutate what the writer
+sees.
+
+From Rust, reach it the same way you reach any BEAM function — a typed import:
+
+```rust
+#[beam_module("ets")]
+mod ets {
+    #[import]
+    pub fn lookup(table: Atom, key: Bytes) -> Vec<Row>;
+}
+```
+
+This is a normal BEAM call with a normal deadline, so it is cheaper than a
+round-trip to a busy owner process but not free. Table ownership, access rules,
+and concurrency options are OTP's, unchanged — DREAM implements ETS to match
+the pinned release, including its term-copying rules.
+
+A caveat worth planning around: a table dies with its owning process. If BEAM
+code owns the table, a Rust reader must handle the table disappearing during a
+restart.
+
+## `persistent_term` for read-mostly data
+
+For configuration and lookup tables that are read constantly and written almost
+never, `persistent_term` is the right tool: reads are as cheap as a global
+constant, and writes are expensive because they can trigger a global GC pass.
+
+Same access route — a typed import — and the same rule as on the BEAM: if you
+are writing to it during normal operation, it is the wrong store.
+
+## Sharing Rust memory directly
+
+Two native processes can capture the same `Arc<Mutex<_>>`. Nothing stops you,
+and sometimes it is genuinely the right call — a large read-only index that
+would be wasteful to copy, or a counter that several processes bump.
+
+Be clear about what it costs. Shared mutable state is exactly the thing process
+isolation was buying you: a panic while the lock is held poisons it, and a
+restarted process rejoins holding state its supervisor did not reset. The
+recovery guarantees stop applying to precisely the data you shared.
+
+If you do it, prefer types that cannot be left inconsistent by a panic —
+`Arc<AtomicU64>`, or an `Arc<ArcSwap<_>>` style replace-whole-value pattern —
+over a `Mutex` around a structure with invariants across fields.
+
+## Choosing
+
+- Start with an **owner process**. It is correct everywhere and the failure
+  behaviour is the one the rest of the system assumes.
+- Move to **ETS** when reads dominate and the owner is measurably the
+  bottleneck, and you have the BEAM engine.
+- Use **`persistent_term`** for data that is read constantly and written at
+  startup.
+- Use **shared Rust memory** when the copy is genuinely too expensive, and
+  choose a representation a panic cannot corrupt.
+
+## What to read next
+
+- [The process model](../concepts/process-model.md) — why isolation is worth
+  the round-trip.
+- [Typed imports](imports.md) — how the ETS and `persistent_term` calls above
+  are declared.
+- [Performance and scheduling](performance.md) — measuring before you decide
+  the owner is too slow.

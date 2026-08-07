@@ -92,11 +92,26 @@ To move from the shim to a native port:
    `dreamvm_native::bif`.
 5. **Replace `#[rustler::nif]` with `#[bif]`**, naming the BEAM module with
    `bif_module!`.
-6. **Replace `rustler::Term`** with DREAM's typed codec. Derive
-   `Encode` and `Decode` on your own types in place of `NifMap` or
-   `NifRecord`.
-7. **Declare interception**, so DREAM knows to wire the BIFs up when the
-   wrapper's `load_nif/2` runs.
+6. **Replace `rustler::Term`** with DREAM's typed codec. Derive `Encode` and
+   `Decode` on your own types in place of `NifMap` or `NifRecord`.
+7. **Declare interception** with `register_nif_interception!`, so DREAM wires
+   the BIFs up when the wrapper's `load_nif/2` runs. It names the package, the
+   Elixir modules it answers for, the library name the wrapper loads, and the
+   `*_BIF` constants each `#[bif]` generates:
+
+   ```rust
+   use dreamvm_native::bif::register_nif_interception;
+
+   register_nif_interception! {
+       package: "ported_nif",
+       modules: ["Elixir.PortedNif.Native"],
+       library: "libported_nif",
+       functions: [CHECKSUM_BIF, SCALE_BIF, TAG_BIF],
+   }
+   ```
+
+The [ported-nif example](../../examples/ported-nif/) has the complete
+declaration.
 8. **Run the corpus.** The hand-written port should match the stock Rustler
    oracle case for case, including the edge cases.
 

@@ -16,7 +16,7 @@
 //! cannot name; loom models the *transport* carrying an opaque payload (exactly
 //! the shape used by `CrossSchedSignal`) plus the override directory's lock
 //! discipline. See the verification section in
-//! `docs/design/scheduler-migration.md` for the full coverage map.
+//! `docs/design/scheduler/scheduler-migration.md` for the full coverage map.
 
 #![cfg(loom)]
 

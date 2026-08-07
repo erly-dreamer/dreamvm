@@ -85,11 +85,22 @@ fn template_dispatch_borrows_the_view_key_without_a_decode_buffer() {
     let fields = result.as_tuple().expect("template tuple");
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[1].as_int(), Some(42));
-    // 5, not 6: `template/1` hands back the `heex!` statics as the
+    // `template/1` hands back the `heex!` statics as the
     // `&'static [&'static str]` they already are, so dispatch borrows them
-    // without collecting an intermediate `Vec<String>` first.
-    assert_eq!(
-        allocations, 5,
-        "template dispatch allocated {allocations} times"
+    // instead of collecting an intermediate `Vec<String>` first. Collecting
+    // would cost at least two more allocations for this one-segment template
+    // (the `Vec`, plus a `String` per segment), so either accepted value below
+    // still fails if the borrow is lost.
+    //
+    // Two values are accepted because the steady state depends on how terms
+    // store cons cells, which is a Cargo feature rather than a property of this
+    // crate: 5 with safe per-cell `Box`es, 6 with
+    // `dreamvm-term/unsafe-arena`. Workspace feature unification turns that
+    // feature on, so a single pinned number passes under
+    // `cargo test -p dreamvm-liveview` and fails under `--workspace`.
+    assert!(
+        matches!(allocations, 5 | 6),
+        "template dispatch allocated {allocations} times; expected 5 (safe cons \
+         cells) or 6 (dreamvm-term/unsafe-arena)"
     );
 }

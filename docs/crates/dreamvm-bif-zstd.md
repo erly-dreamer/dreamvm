@@ -95,7 +95,7 @@ behaviour:
   OTP's `get_compress_parameter_nif` returns `res ? true : false` on
   `ZSTD_CCtx_getParameter`'s success code (`0`), not the value, so it is always
   `false`. DREAM matches the pinned behavior. The likely OTP bug is
-  [noted in the upstream register](../upstream-issues.md#otp-zstd-boolean-parameter-readback).
+  [noted in the upstream register](../process/upstream-issues.md#otp-zstd-boolean-parameter-readback).
 - A query of an *unset* integer parameter that libzstd would silently clamp on a
   future set returns the tracked/default value. This is the one narrow case the
   tracked model need not match a live `ZSTD_CCtx_getParameter`.

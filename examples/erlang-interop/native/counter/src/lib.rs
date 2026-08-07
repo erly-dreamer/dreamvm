@@ -5,8 +5,8 @@
 //!
 //! `dream.build.toml` selects the `otp` runtime profile, compiles the rebar3
 //! application, and links this crate. See the example `README.md` for the
-//! clean-directory run, plus `docs/rust-interop/07-assembly.md` and
-//! `docs/rust-interop/12-coming-from-erlang.md`.
+//! clean-directory run, plus `docs/reference/rust-sdk/assembly.md` and
+//! `docs/guides/coming-from-beam.md`.
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;

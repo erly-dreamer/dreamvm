@@ -738,7 +738,7 @@ impl PendingSystemCodeCheck {
 }
 
 /// The in-flight fan-out state of a `soft_purge` / `purge` orchestration (ADR
-/// 0016 and `docs/design/observability-o4-introspection.md`).
+/// 0016 and `docs/design/observability/observability-o4-introspection.md`).
 ///
 /// `soft_purge` / `purge` cannot answer "does any process hold a live frame in
 /// the old instance of M?" synchronously: each candidate's live frames live in
@@ -1337,7 +1337,7 @@ pub struct ProcessFlags {
     /// The native receive machinery reads it to decide whether a kernel wire
     /// shape classifies as a [`dreamvm_bif_traits::KernelMask`]-gated
     /// `Delivery` arm or falls through to the ordinary open-world path --
-    /// nothing arrives unrequested (`docs/rust-interop/04-messaging.md`).
+    /// nothing arrives unrequested (`docs/reference/rust-sdk/messaging.md`).
     ///
     /// Distinct from `monitor_nodes` above: that vec carries the OTP
     /// per-subscription Info-shape options the fan-out replays; this mask is the
@@ -4079,7 +4079,7 @@ pub struct Process {
     /// the armed timer's ref (for the stale-ref guard). Cleared on resolution.
     ///
     /// See [`Process::resolve_mailbox_await`] and
-    /// `docs/design/native-boundary-substrate.md`.
+    /// `docs/design/native/native-boundary-substrate.md`.
     ///
     /// BOXED so the (rare) await state costs the hot `Process` record only an
     /// 8-byte `Option<Box<..>>` slot -- the state is allocated at most once per
@@ -5313,7 +5313,7 @@ impl Process {
     /// it is heap-independent of the producer) but lands at `index` -- the slot
     /// [`Process::take_next_queued_signal`] vacated -- so a converted message
     /// keeps its arrival position relative to surrounding messages, matching OTP
-    /// `convert_to_msg`. See `docs/design/signal-message-arrival-ordering.md`
+    /// `convert_to_msg`. See `docs/design/otp-surface/signal-message-arrival-ordering.md`
     /// section D.
     pub fn convert_signal_in_place_with_token(
         &mut self,

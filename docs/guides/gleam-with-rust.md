@@ -155,7 +155,7 @@ runtime stay loaded while your Gleam code changes underneath.
 ## Building for deployment
 
 ```console
-dreamvm build --manifest dream.build.toml --locked --output build/bin/gleam-interop
+dreamvm build --locked --output build/bin/gleam-interop
 ```
 
 One manifest builds the Gleam project, links the Rust crate, and embeds the OTP

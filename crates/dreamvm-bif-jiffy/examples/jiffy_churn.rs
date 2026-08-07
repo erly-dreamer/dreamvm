@@ -1,6 +1,6 @@
 //! Profiling harness for the jiffy encode/decode memory-churn lane (#51).
 //!
-//! Replicates `docs/perf/rigs/nif_perf.erl`'s `json_doc(200)` as a DREAM `Term`
+//! Replicates `scripts/perf-rigs/nif_perf.erl`'s `json_doc(200)` as a DREAM `Term`
 //! and loops `jiffy:encode` + `jiffy:decode` over it, isolating the jiffy BIF
 //! cost from the VM boot / interpreter so `perf record -g` attributes cleanly.
 //!

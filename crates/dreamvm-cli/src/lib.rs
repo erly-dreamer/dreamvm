@@ -79,7 +79,7 @@ mod rustler_compatibility;
 
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
-// its provenance before `run()`. See `build_cmd` + `docs/rust-interop/07`.
+// its provenance before `run()`. See `build_cmd` + `docs/reference/rust-sdk/assembly.md`.
 pub use dreamvm_code_server::{
     ApplicationBundle, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
     RuntimeProfile,
@@ -1250,7 +1250,7 @@ mod build_cmd;
 // Native Rust project starter. It reuses the source bundle carried for
 // assembly so generated projects do not retain paths into this checkout.
 mod new_cmd;
-// The `lint` Tier-A footgun scanner (E6, docs/rust-interop/13-lints.md): the
+// The `lint` Tier-A footgun scanner (E6, docs/reference/native-lints.md): the
 // syn-based DVM-L0xx catalog scanner behind `dreamvm lint` and the `dreamvm
 // build` warn hook. `pub(crate)` so `build_cmd` can call the warn hook.
 pub(crate) mod lint_cmd;
@@ -1359,8 +1359,9 @@ enum Command {
         pz: Vec<PathBuf>,
         /// Path to a `dream.toml` VM-config file. Its `[code] paths` join the
         /// code search path below `--pa` and `ERL_LIBS`; its `[logging]`
-        /// settings configure logging. If omitted, built-in defaults apply
-        /// beneath environment variables and command-line options.
+        /// settings configure logging. If omitted, `dream.toml` in the current
+        /// directory is used when present, and built-in defaults apply
+        /// otherwise, beneath environment variables and command-line options.
         #[arg(long = "config", value_name = "FILE")]
         config: Option<PathBuf>,
         /// Override the primary log level (`emergency`..`debug`, or
@@ -1810,7 +1811,7 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
             // decision so the no-TTY `dreamvm_user_io` server (latin1 std_io)
             // is installed instead of the interactive UTF-8 `user_drv`. Without
             // this, `-noshell` printed UTF-8 where C BEAM down-codes to latin1.
-            // See `docs/design/interactive-erl-shell.md`.
+            // See `docs/design/observability/interactive-erl-shell.md`.
             args.shell = args.shell || daemon_cmd::erl_shim_wants_shell(&args.erl_flags);
             // KA-5: a scripted `dreamvm erl -noshell -eval Expr` (or `-run`/`-s`)
             // must boot the real `application_controller`, exactly as OTP's
@@ -2185,7 +2186,15 @@ fn resolve_vm_config(
 ) -> Result<dreamvm_config::VmConfig, String> {
     use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, VmFlags, resolve};
 
-    let file = match config {
+    // Discover `dream.toml` in the current directory when `--config` is
+    // omitted, matching `dreamvm daemon`. Without this, `[code].paths` in a
+    // project's `dream.toml` silently does nothing for `dreamvm run` while
+    // working for `dreamvm daemon` in the same directory.
+    let discovered = config.map(Path::to_path_buf).or_else(|| {
+        let default = PathBuf::from("dream.toml");
+        default.is_file().then_some(default)
+    });
+    let file = match discovered.as_deref() {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;

@@ -7,7 +7,7 @@
 //!
 //! `dream.build.toml` selects the `elixir` runtime profile, compiles the Mix
 //! application, and links this crate. See the example `README.md` and
-//! `docs/rust-interop/07-assembly.md`.
+//! `docs/reference/rust-sdk/assembly.md`.
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;
 

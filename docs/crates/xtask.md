@@ -45,7 +45,7 @@ Layer + integrity gates (wired into `just gate`):
 - `check-shim-callers`: report any direct `bif_*_shim` call outside
   registry field initialisers, the macro crate, and test files (the
   correct cross-BIF pattern is `bif_X_inner`).
-- `check-compat-matrix`: cross-check `docs/beam-compat-matrix.md`
+- `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md`
   against the BIF inventory: missing rows, stale rows, status
   mismatches.
 - `check-doc-style`: enforce the double-hyphen rule on the
@@ -65,7 +65,7 @@ Layer + integrity gates (wired into `just gate`):
   every `[[scenarios]]` block names an existing fixture `.beam`, and no
   `events` block is empty. Mirrors `check-fixture-provenance`.
 - `surface-inventory`: render and verify
-  `docs/rust-interop/16-surface-inventory.md` and fail if a first-party
+  `docs/reference/rust-sdk/surface-inventory.md` and fail if a first-party
   verb or SDK module is untiered or the page drifted. `--write`
   regenerates the page. Wired into `just gate`.
 - `check-process-exit-callers`: reject scheduler process-removal call

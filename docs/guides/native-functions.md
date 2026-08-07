@@ -186,7 +186,7 @@ for free.
 
 - [Rustler or DREAM-native?](rustler-vs-native.md) — which native surface to
   write against.
-- [Checking native Rust code](../rust-interop/13-lints.md) — what `dreamvm
+- [Checking native Rust code](../reference/native-lints.md) — what `dreamvm
   lint` catches in a native crate.
 - [Migrating Rustler NIFs](migrating-nifs.md) — bringing an existing crate
   over.

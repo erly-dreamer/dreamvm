@@ -351,7 +351,7 @@ pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
 ///   `error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`;
 ///   above it, OTP returns the digest followed by uninitialised heap memory,
 ///   which DREAM deliberately does not reproduce. Both are recorded in
-///   `docs/upstream-issues.md` and `docs/upstream-footguns.md`.
+///   `docs/process/upstream-issues.md` and `docs/process/upstream-footguns.md`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_xof", arity = 3, cost = 10)]
 pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Term, Exception> {
     let data_bytes = flatten_iodata(&data)?;
@@ -412,7 +412,7 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
             //   followed by whatever was in the freshly allocated binary:
             //   `crypto:hash_xof(sha256, <<"abc">>, 512)` differs between runs
             //   and contains stack and heap addresses. That is an upstream
-            //   information leak, recorded in `docs/upstream-issues.md`;
+            //   information leak, recorded in `docs/process/upstream-issues.md`;
             //   reproducing it would mean handing uninitialised memory to a
             //   BEAM program, so DREAM deliberately raises instead.
             //

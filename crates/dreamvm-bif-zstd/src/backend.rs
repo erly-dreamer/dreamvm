@@ -329,7 +329,7 @@ impl CompressCtx {
             // even right after being set `true`. Verified against the OTP 29
             // oracle; DREAM matches the pinned result rather than the value one
             // might expect. The likely OTP bug is tracked in
-            // `docs/upstream-issues.md`.
+            // `docs/process/upstream-issues.md`.
             CKind::Flag => ParamGet::Bool(false),
             CKind::Strategy => strategy_to_atom(value),
             CKind::Signed | CKind::Unsigned => ParamGet::Int(i64::from(value)),

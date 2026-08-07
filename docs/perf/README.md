@@ -38,7 +38,7 @@ The maintained entry points are:
 
 `just native-boundary-bench` measures codec and resident native-service calls
 through the public Rust facade. The boundary and interpretation are described
-in [the Rust interop performance guide](../rust-interop/15-performance.md).
+in [the Rust interop performance guide](../reference/rust-sdk/performance.md).
 Maintainers investigating default native-function costs can collect physical-
 work evidence with the fail-closed
 [advisory native-cost measurement](native-cost-calibration.md) runbook. That
@@ -62,9 +62,9 @@ The `gs_pingpong.escript` rig is an exact client-protocol ladder over one
 unchanged `gen_server` callback and timed loop:
 
 ```console
-docs/perf/rigs/gs_pingpong.escript call_infinity N
-docs/perf/rigs/gs_pingpong.escript send_request N
-docs/perf/rigs/gs_pingpong.escript call_default N
+scripts/perf-rigs/gs_pingpong.escript call_infinity N
+scripts/perf-rigs/gs_pingpong.escript send_request N
+scripts/perf-rigs/gs_pingpong.escript call_default N
 ```
 
 `call_infinity` uses `gen_server:call/3` with `infinity`.

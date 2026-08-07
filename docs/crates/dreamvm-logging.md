@@ -121,8 +121,8 @@ Optional size-based rotation keeps the active file plus the configured number
 of archives.
 
 The operator-facing configuration and examples live in
-[`docs/operator-observability.md`](../operator-observability.md) and the
-[`dream.toml` reference](../dream-toml-schema.md).
+[`docs/reference/operations/observability.md`](../reference/operations/observability.md) and the
+[`dream.toml` reference](../reference/dream-toml-schema.md).
 
 ### Crashdumps
 

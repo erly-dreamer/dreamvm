@@ -2,7 +2,7 @@
 //!
 //! The load driver behind `scripts/perf-dist-throughput.sh` (the Class-3
 //! distribution-throughput rig specified in
-//! `docs/design/remaining-perf-rigs.md`). It is the C-BEAM-relative analogue
+//! `docs/design/testing/remaining-perf-rigs.md`). It is the C-BEAM-relative analogue
 //! of the in-process `perf-throughput.sh` workloads, but over the real dist
 //! wire: it brings up a transient *hidden* prober node (the same shape
 //! `cluster status` uses), dials a peer over the production EPMD + dist
