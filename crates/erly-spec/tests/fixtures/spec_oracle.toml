@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-spec-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/spec/probe.erl
 # Inputs:      crates/xtask/oracles/spec/inputs.toml
 #

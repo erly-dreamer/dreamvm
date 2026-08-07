@@ -4,7 +4,7 @@
 #   cargo xtask gen-disk-log-fixtures
 #   cargo xtask gen-disk-log-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/disk-log/probe.erl
 # Fixtures:    crates/erly-disk-log/tests/fixtures/
 #

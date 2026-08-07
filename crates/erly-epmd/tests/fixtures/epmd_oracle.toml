@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-epmd-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/epmd/probe.erl
 # Inputs:      crates/xtask/oracles/epmd/inputs.toml
 #
@@ -24,12 +24,12 @@
 [[entry]]
 description = "register_normal_foo"
 req_hex = "00107815B34D00000600060003666F6F0000"
-resp_hex = "760069FDFE7B"
+resp_hex = "76006A763727"
 
 [[entry]]
 description = "register_hidden_secret"
 req_hex = "001378177048000006000600067365637265740000"
-resp_hex = "760069FDFE7B"
+resp_hex = "76006A763727"
 
 [[entry]]
 description = "port_lookup_found_alpha"

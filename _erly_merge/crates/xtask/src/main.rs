@@ -751,6 +751,7 @@ use cargo_metadata::MetadataCommand;
 mod oracle;
 mod otp_matrix;
 mod reexports;
+mod regen_canonical;
 mod test_epmd;
 
 fn main() {
@@ -761,6 +762,7 @@ fn main() {
         Some("test-epmd") => exit_on_err(test_epmd::cmd(args.next().as_deref())),
         Some("check-otp-matrix") => exit_on_err(otp_matrix::check()),
         Some("check-version-stamps") => exit_on_err(otp_matrix::check_stamps()),
+        Some("regen-canonical") => exit_on_err(regen_canonical::regen()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-msrv") => exit_on_err(cmd_check_msrv()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),

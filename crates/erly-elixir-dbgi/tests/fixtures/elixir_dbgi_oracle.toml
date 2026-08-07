@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   mise exec -- cargo xtask gen-elixir-dbgi-oracle
 #
-# Elixir 1.20.0-rc.6 (285c15f) (compiled with Erlang/OTP 29)
+# Elixir 1.20.3 (compiled with Erlang/OTP 29)
 # Probe:   crates/xtask/oracles/elixir-dbgi/probe.exs
 # Inputs:  crates/xtask/oracles/elixir-dbgi/inputs.toml
 #

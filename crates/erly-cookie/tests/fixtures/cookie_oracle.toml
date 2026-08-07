@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-cookie-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/cookie/probe.erl (verbatim copy of
 #              auth.erl's check_attributes + check_cookie + check_cookie1)
 # Inputs:      crates/xtask/oracles/cookie/inputs.toml

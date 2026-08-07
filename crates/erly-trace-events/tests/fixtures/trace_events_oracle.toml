@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-trace-events-oracle
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/trace-events/probe.erl
 # Fixtures:    crates/erly-trace-events/tests/fixtures/
 #

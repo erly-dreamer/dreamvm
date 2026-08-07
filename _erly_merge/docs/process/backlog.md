@@ -173,6 +173,12 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   differential + a known-differences mechanism for legitimate
   cross-version behaviour), to be built when supporting older
   OTP/Elixir/Gleam becomes a real requirement.
+- **erly-crashdump parser does not handle OTP 29.0.5's taints field.**
+  Surfaced by `cargo xtask regen-canonical` against 29.0.5: the crashdump
+  fixture's `taints` field parses as `""` where the oracle records
+  `"(none)"`. The crashdump oracle + fixtures are held at 29.0.1 data
+  until the parser is updated; the 29.0.5 crashdump format is otherwise
+  compatible.
 
 - **`erly-erldist-tls-tokio` API parity fills (from the dreamvm
   audit).** Two additive helpers the plaintext dist tier already

@@ -3,7 +3,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-relup-fixtures
 #
-# OTP release: 28
+# OTP release: 29
 # Probe:       crates/xtask/oracles/relup/probe.erl
 # Inputs:      crates/xtask/oracles/relup/inputs.toml
 #
