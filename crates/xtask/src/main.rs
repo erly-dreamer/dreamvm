@@ -253,6 +253,7 @@ mod normalize_fixture_paths;
 mod oracle;
 mod preflight;
 mod prune_worktrees;
+mod regen_canonical;
 mod surface_inventory;
 mod version_stamps;
 
@@ -337,6 +338,7 @@ fn main() {
         Some("gen-zstd-oracle") => exit_on_err(oracle::gen_zstd_oracle()),
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
+        Some("regen-canonical") => exit_on_err(regen_canonical::regen()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
