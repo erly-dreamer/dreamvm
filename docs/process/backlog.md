@@ -387,6 +387,29 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Version-stamp tooling (mirrors erly ADR 0039).** The OTP 29.0.1 ->
+  29.0.5 bump's hardest bug was a stale `PINNED_ERTS_VERSION` silently
+  producing an apparent io_lib divergence, and the bump needed a large
+  version-string sweep. The design lives in erly's
+  `docs/design/version-stamp-and-matrix.md` / ADR 0039 (two-tier
+  validation: committed canonical oracles per ADR 0008 as the gate, a
+  deferred live-differential matrix tier for peers; `otp-matrix.toml`
+  as the single manifest). Landed dreamvm-side: the
+  `pinned_version_drift` test (cross-checks the constants against the
+  discovered OTP install) and the `~ts` oracle-capture standard (jiffy
+  generator). Remaining:
+  (a) replicate erly's `cargo xtask check-version-stamps` dreamvm-side
+  -- assert `mise.toml` + every oracle `otp_version` stamp + the
+  `PINNED_OTP/ERTS_VERSION` constants agree with the pin -- and wire it
+  into dreamvm's default preflight;
+  (b) `cargo xtask regen-canonical` -- one orchestrated bump command
+  (prime epmd/`mix local.rebar`/Hex -> `gen-fixtures` -> all oracles in
+  dependency order -> r4/messaging escripts), so a bump is edit-pin +
+  one command + review;
+  (c) the deferred matrix tier (`cargo xtask verify-matrix` + a
+  known-differences mechanism), built when supporting older
+  OTP/Elixir/Gleam is needed.
+
 - **Ejected example builds cache a vendored erly that nothing invalidates.**
   `dreamvm build --eject` extracts `dreamvm-cli`'s embedded source zip into
   `<eject>/.dreamvm/source/{dreamvm,erly}`, and the assembled workspace
