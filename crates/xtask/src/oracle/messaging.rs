@@ -73,6 +73,13 @@ fn checked_root() -> Result<std::path::PathBuf, String> {
 }
 
 fn run_escript(source: &std::path::Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    // The transcript boots a real distributed node (`net_kernel:start/1`),
+    // which needs epmd. Start it best-effort: `epmd -daemon` is a no-op when
+    // epmd is already running, and if epmd is absent the escript's own
+    // `econnrefused` is the clearer error. Without this, CI on a fresh node
+    // (no epmd) fails the messaging transcript with a confusing inet_tcp
+    // register/listen error.
+    let _ = Command::new("epmd").arg("-daemon").output();
     let mut command = Command::new("mise");
     command
         .args(["exec", "--", "escript"])
