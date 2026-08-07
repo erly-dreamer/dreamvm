@@ -145,6 +145,36 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
 
 ### Other cross-cutting
 
+- **Version-stamp and peer-matrix tooling.** The OTP 29.0.1 -> 29.0.5 /
+  Elixir 1.20.2 -> 1.20.3 / Gleam 1.16.0 -> 1.18.1 bumps exposed that
+  the pinned version is repeated in dozens of structural places and that
+  a stale `PINNED_ERTS_VERSION` (dreamvm) silently caused an apparent
+  io_lib divergence. The design is decided in ADR 0039 and
+  `docs/design/version-stamp-and-matrix.md`: two-tier validation
+  (committed canonical oracles per ADR 0008 as the gate; a deferred
+  live-differential matrix tier for peers), with `otp-matrix.toml` as
+  the single version manifest. Landed so far: the
+  `pinned_version_drift` test and the `~ts` oracle-capture standard
+  (both dreamvm), the bincode `BTreeMap`/`im`/`bimap` equivalence test
+  (erly-gleam-cache), and `cargo xtask check-version-stamps` (erly;
+  canonical-vs-mise + oracle-provenance agreement, wired into the
+  default preflight). Remaining, in rough value order:
+  (a) `cargo xtask regen-canonical` -- one orchestrated command (prime
+  epmd/`mix local.rebar`/Hex -> fixtures -> all oracles -> r4/messaging
+  escripts), so a bump is edit-pin + one command + review;
+  (b) replicate `check-version-stamps` + the `pinned_version_drift`
+  cross-check dreamvm-side and mirror it into dreamvm's preflight;
+  (c) `cargo xtask check-gleam-schema` -- walk gleam-core's
+  `ModuleInterface` closure and assert erly's mirror has field/variant
+  parity (catches missed types like `Warning`/`Names` at gate time);
+  (d) migrate erly's oracle provenance from the `# OTP (mise-pinned
+  canonical): X` comment to a structured `otp_version` field so the
+  consistency check is structural, not pattern-based;
+  (e) the deferred matrix tier (`cargo xtask verify-matrix` live
+  differential + a known-differences mechanism for legitimate
+  cross-version behaviour), to be built when supporting older
+  OTP/Elixir/Gleam becomes a real requirement.
+
 - **`erly-erldist-tls-tokio` API parity fills (from the dreamvm
   audit).** Two additive helpers the plaintext dist tier already
   has but the TLS tier lacks, forcing dreamvm to hand-roll around

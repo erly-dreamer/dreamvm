@@ -2234,8 +2234,10 @@ dependencies = [
 name = "erly-gleam-cache"
 version = "0.1.0"
 dependencies = [
+ "bimap",
  "bincode",
  "gleam-core",
+ "im",
  "proptest",
  "serde",
  "thiserror 2.0.18",

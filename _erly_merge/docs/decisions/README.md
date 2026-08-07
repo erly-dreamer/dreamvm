@@ -245,6 +245,17 @@ one that links the old.
   bounded spin-before-park; upholds ADR 0037's `io_uring` decline
   on its implementation-route argument.
 
+### Toolchain versioning (2026-08)
+
+- [0039](0039-version-stamp-and-peer-matrix.md) -- Two-tier version
+  validation: keep ADR 0008's committed canonical oracles as the
+  deterministic gate, add a deferred live-differential matrix tier for
+  peer versions, and make `otp-matrix.toml` the single version manifest
+  enforced by `cargo xtask check-otp-matrix`. Motivated by the
+  OTP/Elixir/Gleam bumps where a stale `PINNED_ERTS_VERSION` silently
+  caused an apparent io_lib divergence and a version-string sweep
+  required manual policing.
+
 ### Concurrency direction (2026-05)
 
 The five ADRs that introduced first-class tokio support and

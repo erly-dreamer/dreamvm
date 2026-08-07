@@ -73,8 +73,111 @@ pub(crate) fn check() -> Result<(), String> {
     let matrix = load()?;
     validate_matrix_shape(&matrix)?;
     validate_canonical_against_mise(&matrix)?;
+    validate_oracle_provenance(&matrix)?;
     validate_installed_erlangs(&matrix)?;
     Ok(())
+}
+
+/// The cheap, toolchain-free subset of [`check`]: the matrix shape, the
+/// `mise.toml`-vs-`[canonical]` agreement, and the oracle-provenance
+/// agreement. This is what the default `preflight` gate runs -- it catches
+/// silent version drift on every bump without needing the matrix peers
+/// installed. [`check`] adds the per-peer `erl` liveness check and is what
+/// `preflight-matrix` runs.
+pub(crate) fn check_stamps() -> Result<(), String> {
+    let matrix = load()?;
+    validate_matrix_shape(&matrix)?;
+    validate_canonical_against_mise(&matrix)?;
+    validate_oracle_provenance(&matrix)?;
+    Ok(())
+}
+
+/// Every committed oracle / provenance TOML that records an `otp_version`
+/// stamp must agree with `[canonical].erlang`. This is the structural-DRY
+/// check that catches silent version drift after a pin bump: a stale stamp
+/// here (or a stale `mise.toml` pin) is what made past bumps need a sweeping
+/// literal replacement. Provenance *comments* (`# OTP ... 29.x`) are prose
+/// and are not enforced; only the structured `otp_version = "..."` field is.
+fn validate_oracle_provenance(matrix: &OtpMatrix) -> Result<(), String> {
+    let root = workspace_root().join("crates");
+    let mut mismatches: Vec<(PathBuf, String)> = Vec::new();
+    walk_test_tomls(&root, &mut |path| {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        for (lineno, line) in text.lines().enumerate() {
+            let Some(value) = extract_otp_version(line) else {
+                continue;
+            };
+            if value != matrix.canonical.erlang {
+                mismatches.push((
+                    path.join(format!(":{lineno}")),
+                    format!("otp_version = \"{value}\""),
+                ));
+            }
+            // An oracle records exactly one otp_version; stop after the first.
+            break;
+        }
+    });
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    let mut report = format!(
+        "oracle/provenance otp_version stamps disagree with canonical Erlang \
+         {} (bump them, or run `cargo xtask regen-canonical`):\n",
+        matrix.canonical.erlang,
+    );
+    for (path, found) in &mismatches {
+        report.push_str(&format!("  {} {found}\n", path.display()));
+    }
+    Err(report)
+}
+
+/// Extract the recorded OTP version from one line, whether it is a
+/// structured TOML field or the conventional provenance comment.
+///
+/// Two forms appear across the workspaces:
+/// - `otp_version = "29.0.5"` (a TOML field, under `[provenance]` or
+///   top-level; dreamvm's oracles).
+/// - `# OTP (mise-pinned canonical): 29.0.5` (erly's oracle convention).
+///
+/// The structured field is preferred; the comment form is recognised so the
+/// check covers erly until its oracles migrate to the field form (the cleaner
+/// direction, since a field is machine-checkable where a comment is prose).
+fn extract_otp_version(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("otp_version")
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('='))
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('"'))
+    {
+        return rest.split('"').next().map(str::to_string);
+    }
+    if let Some(rest) = trimmed.strip_prefix("# OTP (mise-pinned canonical):") {
+        return Some(rest.trim().to_string());
+    }
+    None
+}
+
+fn walk_test_tomls(dir: &Path, cb: &mut dyn FnMut(&Path)) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_test_tomls(&path, cb);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let looks_like_test_data = path
+                .components()
+                .any(|c| matches!(c.as_os_str().to_str(), Some("tests") | Some("fixtures")));
+            if looks_like_test_data && name.ends_with(".toml") {
+                cb(&path);
+            }
+        }
+    }
 }
 
 fn validate_matrix_shape(matrix: &OtpMatrix) -> Result<(), String> {

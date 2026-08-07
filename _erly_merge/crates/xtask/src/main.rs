@@ -760,6 +760,7 @@ fn main() {
         Some("preflight-matrix") => exit_on_err(cmd_preflight_matrix()),
         Some("test-epmd") => exit_on_err(test_epmd::cmd(args.next().as_deref())),
         Some("check-otp-matrix") => exit_on_err(otp_matrix::check()),
+        Some("check-version-stamps") => exit_on_err(otp_matrix::check_stamps()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-msrv") => exit_on_err(cmd_check_msrv()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
@@ -884,7 +885,7 @@ fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
         "available: preflight, preflight-matrix, test-epmd (start|stop), \
-         check-otp-matrix, \
+         check-otp-matrix, check-version-stamps, \
          check-layers, check-msrv, check-roadmap-status, check-deferrals, \
          check-scope-docs, check-conflict-markers, check-badrpc-discipline, \
          check-anticipated-stub, \
@@ -974,6 +975,10 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         ("xtask check-layers", &["xtask", "check-layers"]),
         ("xtask check-msrv", &["xtask", "check-msrv"]),
+        (
+            "xtask check-version-stamps",
+            &["xtask", "check-version-stamps"],
+        ),
         (
             "xtask check-companion-beams",
             &["xtask", "check-companion-beams"],
