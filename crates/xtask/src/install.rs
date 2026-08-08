@@ -502,9 +502,11 @@ fn locate_release_binary() -> Result<PathBuf, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Extract workspace_root from the JSON using a simple search.
     // We do not pull in serde_json to avoid adding a new xtask dependency.
-    let workspace_root = extract_json_string(&stdout, "workspace_root")?;
-    let candidate = PathBuf::from(&workspace_root)
-        .join("target")
+    // `target_directory`, not `workspace_root` + "target": a worktree that
+    // redirects `target-dir` to a per-slot disk builds nothing in-tree, so the
+    // joined guess would report a missing binary that exists.
+    let target_directory = extract_json_string(&stdout, "target_directory")?;
+    let candidate = PathBuf::from(&target_directory)
         .join("release")
         .join("dreamvm");
 

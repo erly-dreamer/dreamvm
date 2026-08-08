@@ -1796,6 +1796,24 @@ fn workspace_metadata() -> Result<cargo_metadata::Metadata, String> {
         .map_err(|error| format!("could not read workspace metadata: {error}"))
 }
 
+/// The workspace's real Cargo target directory.
+///
+/// Deliberately not `root.join("target")`. Every agent worktree redirects
+/// `target-dir` to a per-slot disk through its local `.cargo/config.toml`, and
+/// no environment variable reflects that file, so asking Cargo is the only
+/// resolution that honours both it and `CARGO_TARGET_DIR`. Guessing in-tree
+/// puts scratch on the wrong filesystem and looks for binaries that were built
+/// somewhere else.
+pub(crate) fn target_dir(root: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(metadata) = workspace_metadata() {
+        return std::path::PathBuf::from(metadata.target_directory.as_str());
+    }
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    root.join("target")
+}
+
 fn check_mixed_example_native_crate(
     metadata: &cargo_metadata::Metadata,
     example: &std::path::Path,

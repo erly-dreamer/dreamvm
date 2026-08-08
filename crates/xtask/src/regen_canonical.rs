@@ -8,10 +8,17 @@
 //! commit. (The matrix tier -- live differential against peer versions --
 //! is separate and deferred; this command never touches peers.)
 //!
-//! What this does NOT do: run the test suite or prime the test-only
+//! What this does NOT do: run DREAM's own test suite or prime the test-only
 //! environment (`mix local.rebar`, the Hex fixture cache) -- those are the
 //! preflight's job, not regeneration's. epmd IS primed, because
 //! `gen-messaging-oracle` boots a real distributed node.
+//!
+//! It does run the *upstream* conformance suites, because their per-case
+//! baselines are recorded artifacts like any other oracle: a bump that left
+//! them alone would ship a file claiming the new pin while describing the old
+//! release's suites. That makes a bump slower than a pure-projection
+//! regeneration, which is the cost of the corpus tier being a recorded oracle
+//! rather than a live one.
 //!
 //! Idempotency caveat: `gen-messaging-oracle` rewrites the transcript ETF,
 //! which carries run-varying pids/refs/node-name/connection-id; its bytes
@@ -52,7 +59,33 @@ pub fn regen() -> Result<(), String> {
     //    crate's `include_bytes!` picks the new bytes up on the next build.
     run_r4_releases_oracle(&root)?;
 
-    // 5. Confirm nothing is stale. Anything regen missed shows up here as a
+    // 5. Re-resolve the upstream conformance corpora. This is the only stage
+    //    that needs the network: it re-derives each corpus tag from
+    //    `[canonical]` and rewrites the dereferenced commit. It must precede
+    //    the corpus baselines, which are recorded against whatever commit this
+    //    lands, and `check-version-stamps`, which fails on a corpus tag that no
+    //    longer derives from the pin.
+    run_preflight_stage(
+        "upstream-corpus refresh",
+        &["xtask", "upstream-corpus", "refresh"],
+        None,
+    )?;
+
+    // 6. Re-record every committed corpus baseline against the refreshed
+    //    corpus. Each runs both engines, so this is the slow half of a bump --
+    //    but skipping it is what would leave a baseline describing the previous
+    //    OTP's suites while claiming the new pin. Classifications are carried
+    //    forward by the writer; a divergence that disappeared shows up in the
+    //    diff as a case to close a register row for.
+    for suite in crate::corpus::baselined_suites(&root)? {
+        run_preflight_stage(
+            &format!("corpus regen {suite}"),
+            &["xtask", "corpus", "regen", &suite],
+            None,
+        )?;
+    }
+
+    // 7. Confirm nothing is stale. Anything regen missed shows up here as a
     //    version-stamp mismatch.
     run_preflight_stage(
         "check-version-stamps",

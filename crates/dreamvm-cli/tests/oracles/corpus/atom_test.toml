@@ -13,7 +13,7 @@
 # this file becomes where parity bugs retire.
 
 otp_version = "29.0.5"
-corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
+corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 
 [[suite]]
 name = "atom_test.exs"

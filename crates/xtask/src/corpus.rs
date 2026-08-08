@@ -41,6 +41,45 @@ fn baseline_path(root: &Path, suite: &str) -> PathBuf {
     root.join(BASELINE_DIR).join(format!("{stem}.toml"))
 }
 
+/// Every suite that has a committed baseline, read from the files themselves.
+///
+/// `regen-canonical` regenerates whatever is committed rather than a list it
+/// carries separately: a hand-maintained roster is a second place to forget a
+/// suite, and the failure is silent -- a stale baseline that no bump refreshes.
+/// The suite name comes from inside the file because the filename is lossy
+/// (`atom_test.toml` is the baseline for `atom_test.exs`).
+pub(crate) fn baselined_suites(root: &Path) -> Result<Vec<String>, String> {
+    let dir = root.join(BASELINE_DIR);
+    let mut suites = Vec::new();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        // No baselines committed yet is not an error; there is nothing to regen.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(suites),
+        Err(error) => return Err(format!("reading {}: {error}", dir.display())),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("reading {}: {e}", dir.display()))?
+            .path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let parsed: toml::Value =
+            toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        let names = parsed
+            .get("suite")
+            .and_then(toml::Value::as_array)
+            .ok_or_else(|| format!("{} has no [[suite]] entries", path.display()))?
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str));
+        suites.extend(names.map(str::to_owned));
+    }
+    suites.sort();
+    Ok(suites)
+}
+
 /// One case's outcome, normalised across engines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Verdict {
@@ -88,13 +127,28 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
     }
 }
 
+/// Which upstream project a suite comes from.
+///
+/// One decision used twice: it picks the runner, and it picks the corpus
+/// commit stamped into the baseline. Deriving those two independently is
+/// exactly how every Elixir baseline came to record the *OTP* corpus commit,
+/// which would have made an Elixir-corpus bump undetectable from the file it
+/// invalidates.
+fn corpus_name(suite: &str) -> &'static str {
+    if suite.ends_with("_test.exs") || suite.ends_with("_test") {
+        "elixir"
+    } else {
+        "otp"
+    }
+}
+
 /// Route a suite to the runner its project uses.
 ///
 /// An OTP suite is a Common Test `_SUITE` module; an Elixir suite is an ExUnit
 /// `.exs` script. They share the baseline format and the per-case discipline,
 /// not the harness.
 fn dispatch(root: &Path, suite: &str, engine: Engine) -> Result<BTreeMap<String, Verdict>, String> {
-    if suite.ends_with("_test.exs") || suite.ends_with("_test") {
+    if corpus_name(suite) == "elixir" {
         run_elixir_suite(root, suite, engine)
     } else {
         run_suite(root, suite, engine)
@@ -129,8 +183,7 @@ fn run_suite(
     // the same name and would otherwise be compared against itself.
     otp.require_canonical_beam().map_err(|e| e.to_string())?;
 
-    let work = root
-        .join("target")
+    let work = crate::target_dir(root)
         .join("corpus-run")
         .join(format!("{suite}-{}", engine_label(engine)));
     let _ = std::fs::remove_dir_all(&work);
@@ -341,10 +394,13 @@ fn write_baseline(
     dream: &BTreeMap<String, Verdict>,
 ) -> Result<(), String> {
     let matrix = OtpMatrix::load(root)?;
+    // The suite's OWN project, not always OTP: an Elixir baseline stamped with
+    // the OTP commit would survive an Elixir-corpus bump unchanged.
+    let project = corpus_name(suite);
     let corpus_commit = matrix
         .corpora
         .iter()
-        .find(|corpus| corpus.name == "otp")
+        .find(|corpus| corpus.name == project)
         .map_or("", |corpus| corpus.commit.as_str());
 
     let mut body = String::new();
@@ -466,13 +522,17 @@ fn engine_label(engine: Engine) -> &'static str {
 }
 
 fn dream_binary(root: &Path) -> Result<PathBuf, String> {
+    let target = crate::target_dir(root);
     for profile in ["release", "debug"] {
-        let candidate = root.join("target").join(profile).join("dreamvm");
+        let candidate = target.join(profile).join("dreamvm");
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
-    Err("no dreamvm binary under target/{release,debug}; build it first".to_owned())
+    Err(format!(
+        "no dreamvm binary under {}/{{release,debug}}; build it first",
+        target.display()
+    ))
 }
 
 fn locate_suite(corpus: &Path, suite: &str) -> Result<PathBuf, String> {
@@ -694,4 +754,19 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corpus_name;
+
+    #[test]
+    fn a_suite_is_attributed_to_its_own_upstream_project() {
+        // The routing decision and the baseline's corpus stamp must agree,
+        // because they are the same question asked twice.
+        assert_eq!(corpus_name("lists_SUITE"), "otp");
+        assert_eq!(corpus_name("gen_tcp_misc_SUITE"), "otp");
+        assert_eq!(corpus_name("atom_test.exs"), "elixir");
+        assert_eq!(corpus_name("atom_test"), "elixir");
+    }
 }

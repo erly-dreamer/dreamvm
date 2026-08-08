@@ -205,9 +205,7 @@ pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, Strin
 /// never-on-tmpfs rule both apply with no new mechanism. Keyed by commit, so a
 /// bump lands beside the old corpus rather than corrupting it.
 fn cache_dir(root: &Path, corpus: &Corpus) -> PathBuf {
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target"));
+    let target = crate::target_dir(root);
     let short = &corpus.commit[..corpus.commit.len().min(12)];
     target
         .join("upstream-corpus")
