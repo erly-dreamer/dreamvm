@@ -14558,6 +14558,88 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         true
     }
 
+    /// Dispatch to the target module's own `'$handle_undefined_function'/2`,
+    /// returning `true` when the call stack now points at it.
+    ///
+    /// This is the second half of what OTP's DEFAULT `error_handler` does, and
+    /// the half DREAM's hoisted fast path was missing. `undefined_function/3`
+    /// runs `ensure_loaded`, then `function_exported`, and only then
+    /// `call_undefined_function_handler/3`, which is:
+    ///
+    /// ```erlang
+    /// call_undefined_function_handler(Module, Func, Args) ->
+    ///     Handler = '$handle_undefined_function',
+    ///     case erlang:function_exported(Module, Handler, 2) of
+    ///         false -> crash(Module, Func, Args);
+    ///         true  -> Module:Handler(Func, Args)
+    ///     end.
+    /// ```
+    ///
+    /// (`lib/kernel/src/error_handler.erl`, OTP 29.0.5.)
+    ///
+    /// Two ordering facts this relies on. It is consulted only when the module
+    /// IS loaded — `ensure_loaded` failing goes straight to `crash`, so an
+    /// absent module never reaches the hook. And it runs only under the
+    /// *default* handler, because a custom `process_flag(error_handler, M)`
+    /// replaces `undefined_function/3` wholesale; hence every caller tries
+    /// [`Self::try_dispatch_error_handler`] first.
+    ///
+    /// The hook is what Elixir protocol consolidation and several mocking
+    /// libraries build on, so a module defining it saw `undef` on DREAM where
+    /// OTP dispatched.
+    fn try_dispatch_module_undefined_handler(
+        &mut self,
+        target_module: &AtomIndex,
+        target_function: &AtomIndex,
+        arity: u32,
+    ) -> bool {
+        let handler_name = handle_undefined_function_atom_index();
+        let Some(module) = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|c| c.module_table.as_ref())
+            .and_then(|mt| mt.get(target_module).cloned())
+        else {
+            return false;
+        };
+        // `function_exported/3`, not merely "defined": OTP consults the export
+        // table, so a module with a *private* `'$handle_undefined_function'/2`
+        // still crashes with `undef`.
+        if !module
+            .metadata
+            .exports
+            .iter()
+            .any(|(name, arity)| *name == handler_name && *arity == 2)
+        {
+            return false;
+        }
+        let entry_ip = module
+            .functions
+            .iter()
+            .find(|f| f.name == handler_name && f.arity == 2)
+            .and_then(|f| module.label_offsets.get(&f.entry))
+            .copied();
+        let Some(ip) = entry_ip else {
+            return false;
+        };
+
+        let args_list = self.args_list_for_undef(arity);
+        self.process.call_stack.push(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: Some(Arc::clone(&self.cur_module)),
+            caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
+            return_trace: None,
+        });
+        self.cur_module = module;
+        self.process.ip = ip;
+        // X[0] = Func, X[1] = Args -- arity 2, not the 3 of
+        // `undefined_function/3`. The module is implicit in the callee.
+        self.process.x_regs[0] = Term::atom_indexed(target_function.clone());
+        self.process.x_regs[1] = args_list;
+        true
+    }
+
     /// Signal the D1b auto-load hook for a cross-module miss.
     ///
     /// `is_tail` is `true` when the originating dispatch was a TAIL call
@@ -25050,8 +25132,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // If that dispatch also fails (no CUSTOM handler set, or the
                 // handler is not loaded), fall through to the ordinary undef
                 // exception.
-                let dispatched_to_handler =
-                    self.try_dispatch_error_handler(&target_module, &target_function, dest_arity);
+                // A custom handler replaces `undefined_function/3` wholesale,
+                // so it is consulted first; only the DEFAULT handler goes on
+                // to the module's own `'$handle_undefined_function'/2`.
+                let dispatched_to_handler = self
+                    .try_dispatch_error_handler(&target_module, &target_function, dest_arity)
+                    || self.try_dispatch_module_undefined_handler(
+                        &target_module,
+                        &target_function,
+                        dest_arity,
+                    );
 
                 if dispatched_to_handler {
                     // error_handler dispatch succeeded; continue the dispatch loop.
@@ -32023,6 +32113,20 @@ fn undefined_function_atom_index() -> dreamvm_term::AtomIndex {
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
         let atom = erly_symbols::Atom::from_utf8(b"undefined_function").expect("static atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
+    })
+    .clone()
+}
+
+/// Cached `AtomIndex` for `'$handle_undefined_function'` -- the per-module
+/// undefined-call hook OTP's default `error_handler` consults
+/// (`try_dispatch_module_undefined_handler`).
+fn handle_undefined_function_atom_index() -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let atom =
+            erly_symbols::Atom::from_utf8(b"$handle_undefined_function").expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
     .clone()

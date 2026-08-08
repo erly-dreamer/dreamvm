@@ -166,6 +166,12 @@ recorded once, no investigation opened.
       maintenance: `examples/ported-nif` is ~4,400 lines of hand-written corpus
       that is the in-house twin of this suite. Keep the hand-written one — it
       also covers the DREAM-native leg upstream has no concept of.
+- [ ] **`gleam-lang/otp` before `gleam-lang/stdlib`.** `gleam_otp` wraps the
+      BEAM's own process primitives — actors, supervisors, monitors, selective
+      receive — so its tests assert *VM* behaviour rather than data-structure
+      semantics. Under the "a package's suite is a good VM oracle exactly when
+      the package's core function is a VM boundary" test, it clears the bar
+      that `gleam_stdlib` only partly clears. Take it first.
 - [ ] **`gleam-lang/stdlib`.** 23 test `.gleam` files. Do the backlog's
       `examples/gleam-interop` dependency fix first: it is a prerequisite, not
       an alternative, since a stdlib the example cannot link is a corpus that

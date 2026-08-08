@@ -22,7 +22,8 @@
 //! `ADDRESS` entry that survives a toolchain bump is a review trigger. Without
 //! that discipline the baseline quietly becomes the place parity bugs retire.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -109,22 +110,53 @@ impl Verdict {
     }
 }
 
+/// Ceiling for a suite with no recorded budget yet.
+///
+/// Only used while recording. A routine run enforces the budget the baseline
+/// carries, which is derived from what the suite actually took.
+const UNBUDGETED_CEILING: Duration = Duration::from_secs(45 * 60);
+
+/// Floor for a recorded budget, so a fast suite still tolerates a loaded host.
+const MIN_BUDGET: Duration = Duration::from_secs(120);
+
 pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
     match action {
         Some("run") => {
             let suite = suite.ok_or("usage: cargo xtask corpus run <suite>")?;
-            let observed = dispatch(&root, suite, Engine::Dream)?;
+            // A suite that hangs must fail as a suite, not as a hung xtask.
+            // `lists_SUITE` once took minutes on DREAM for one BIF at 115x, and
+            // `gen_tcp_misc_SUITE` carries a 20-minute timetrap on a single
+            // case, so "it is still going" is not a distinguishable state.
+            let budget = recorded_budget(&root, suite)?.unwrap_or(UNBUDGETED_CEILING);
+            let (observed, _) = dispatch(&root, suite, Engine::Dream, budget)?;
             compare_to_baseline(&root, suite, &observed)
         }
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
-            let otp = dispatch(&root, suite, Engine::CBeam)?;
-            let dream = dispatch(&root, suite, Engine::Dream)?;
-            write_baseline(&root, suite, &otp, &dream)
+            let (otp, otp_took) = dispatch(&root, suite, Engine::CBeam, UNBUDGETED_CEILING)?;
+            let (dream, dream_took) = dispatch(&root, suite, Engine::Dream, UNBUDGETED_CEILING)?;
+            // Budget from the slower engine with generous headroom: the point
+            // is to catch a hang, not to police a slow host.
+            let budget = (otp_took.max(dream_took) * 3).max(MIN_BUDGET);
+            write_baseline(&root, suite, &otp, &dream, budget)
         }
         _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
     }
+}
+
+/// The wall budget a committed baseline recorded for this suite, if any.
+fn recorded_budget(root: &Path, suite: &str) -> Result<Option<Duration>, String> {
+    let path = baseline_path(root, suite);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let parsed: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    Ok(parsed
+        .get("budget_secs")
+        .and_then(toml::Value::as_integer)
+        .map(|secs| Duration::from_secs(secs.max(1).unsigned_abs())))
 }
 
 /// Which upstream project a suite comes from.
@@ -147,12 +179,19 @@ fn corpus_name(suite: &str) -> &'static str {
 /// An OTP suite is a Common Test `_SUITE` module; an Elixir suite is an ExUnit
 /// `.exs` script. They share the baseline format and the per-case discipline,
 /// not the harness.
-fn dispatch(root: &Path, suite: &str, engine: Engine) -> Result<BTreeMap<String, Verdict>, String> {
-    if corpus_name(suite) == "elixir" {
-        run_elixir_suite(root, suite, engine)
+fn dispatch(
+    root: &Path,
+    suite: &str,
+    engine: Engine,
+    budget: Duration,
+) -> Result<(BTreeMap<String, Verdict>, Duration), String> {
+    let started = Instant::now();
+    let verdicts = if corpus_name(suite) == "elixir" {
+        run_elixir_suite(root, suite, engine, budget)
     } else {
-        run_suite(root, suite, engine)
-    }
+        run_suite(root, suite, engine, budget)
+    }?;
+    Ok((verdicts, started.elapsed()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +208,7 @@ fn run_suite(
     root: &Path,
     suite: &str,
     engine: Engine,
+    budget: Duration,
 ) -> Result<BTreeMap<String, Verdict>, String> {
     let matrix = OtpMatrix::load(root)?;
     let corpus_entry = matrix
@@ -193,7 +233,7 @@ fn run_suite(
     // Copy the suite plus its sibling helpers and data directory: OTP suites
     // reference `_data` through `data_dir`, and several call helper modules
     // that live beside them.
-    let suite_dir = locate_suite(&corpus, suite)?;
+    let suite_dir = locate_suite(&corpus, &corpus_entry.paths, suite)?;
     copy_suite_inputs(&suite_dir, suite, &work)?;
     // `ts_install_cth` is OTP's own test-framework hook, declared by most
     // suites in `suite/0`. Without it CT refuses to start the suite at all.
@@ -230,14 +270,14 @@ fn run_suite(
             c
         }
     };
-    let output = command
+    command
         .arg(&work)
         .arg(suite)
         .arg(work.join("logs"))
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
-        .current_dir(&work)
-        .output()
+        .current_dir(&work);
+    let output = crate::run_command_bounded(&mut command, budget)
         .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
     if !output.status.success() {
         return Err(format!(
@@ -392,6 +432,7 @@ fn write_baseline(
     suite: &str,
     otp: &BTreeMap<String, Verdict>,
     dream: &BTreeMap<String, Verdict>,
+    budget: Duration,
 ) -> Result<(), String> {
     let matrix = OtpMatrix::load(root)?;
     // The suite's OWN project, not always OTP: an Elixir baseline stamped with
@@ -418,8 +459,14 @@ fn write_baseline(
          # [[suite.divergence]] using the parity register's taxonomy. An ADDRESS\n\
          # entry that survives a toolchain bump is a review trigger -- otherwise\n\
          # this file becomes where parity bugs retire.\n\n\
-         otp_version = \"{}\"\ncorpus_commit = \"{corpus_commit}\"\n\n",
-        matrix.erlang
+         #\n\
+         # `budget_secs` is a hang detector derived from what this suite\n\
+         # actually took, not a performance assertion. A run that exceeds it\n\
+         # fails as a suite rather than hanging the task.\n\n\
+         otp_version = \"{}\"\ncorpus_commit = \"{corpus_commit}\"\n\
+         budget_secs = {}\n\n",
+        matrix.erlang,
+        budget.as_secs()
     ));
     body.push_str(&format!("[[suite]]\nname = \"{suite}\"\n\n"));
 
@@ -535,40 +582,94 @@ fn dream_binary(root: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn locate_suite(corpus: &Path, suite: &str) -> Result<PathBuf, String> {
-    for app in ["stdlib", "kernel"] {
-        let dir = corpus.join("lib").join(app).join("test");
+/// Find the directory holding a suite, searching the manifest's own paths.
+///
+/// The search roots come from `[canonical.corpus.otp].paths` rather than a
+/// hardcoded list, so widening the sparse checkout is a manifest edit. A
+/// hardcoded `lib/{stdlib,kernel}/test` is what made `erts/emulator/test`
+/// unreachable no matter what the manifest said.
+fn locate_suite(corpus: &Path, paths: &[String], suite: &str) -> Result<PathBuf, String> {
+    for root in paths {
+        let dir = corpus.join(root);
         if dir.join(format!("{suite}.erl")).is_file() {
             return Ok(dir);
         }
     }
-    Err(format!("{suite}.erl is not in the materialized corpus"))
+    Err(format!(
+        "{suite}.erl is not under any corpus path ({})",
+        paths.join(", ")
+    ))
 }
 
-/// Copy the suite, its `_data` directory, and its sibling helper modules.
+/// Copy the suite, its `_data` directory, its headers, and the transitive
+/// closure of the sibling modules it references.
+///
+/// Headers are copied unconditionally. They are consumed only by `-include`,
+/// so an unused one costs nothing, where a *missing* one fails `erlc` before
+/// Common Test ever starts — `kernel_test_lib.erl` includes
+/// `kernel_test_lib.hrl`, which is why no `lib/kernel/test` suite could run.
+///
+/// Modules are resolved by a transitive identifier scan rather than by a naming
+/// convention. The previous `_lib`-suffix rule was fitted to `lists_SUITE`'s
+/// `error_info_lib` and misses the helpers most suites actually use
+/// (`erts_test_utils`, `trace_sessions`, `socket_test_evaluator`, `binref`,
+/// `random_iolist`). A plain identifier scan rather than a `mod:fun` call
+/// pattern, because several helpers are reached through a macro — `?SEV:foo()`
+/// where a header carries `-define(SEV, socket_test_evaluator)` — so the module
+/// name appears as a bare token and never before a colon.
 fn copy_suite_inputs(suite_dir: &Path, suite: &str, work: &Path) -> Result<(), String> {
-    copy_into(&suite_dir.join(format!("{suite}.erl")), work)?;
+    let suite_source = suite_dir.join(format!("{suite}.erl"));
+    copy_into(&suite_source, work)?;
     let data = suite_dir.join(format!("{suite}_data"));
     if data.is_dir() {
         copy_tree(&data, &work.join(format!("{suite}_data")))?;
     }
-    // Shared helpers (`error_info_lib` and friends) are plain modules beside
-    // the suites; a suite that calls one fails with `undef` without it.
+
+    let mut siblings: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut texts: Vec<String> = vec![read_source(&suite_source)?];
     for entry in std::fs::read_dir(suite_dir)
         .map_err(|e| format!("reading {}: {e}", suite_dir.display()))?
         .filter_map(Result::ok)
     {
         let path = entry.path();
-        let is_helper = path.extension().is_some_and(|ext| ext == "erl")
-            && path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.ends_with("_lib"));
-        if is_helper {
-            copy_into(&path, work)?;
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("hrl") => {
+                copy_into(&path, work)?;
+                texts.push(read_source(&path)?);
+            }
+            // Other suites are excluded: a suite naming another in a comment
+            // would otherwise drag in an unrelated compile.
+            Some("erl") if stem != suite && !stem.ends_with("_SUITE") => {
+                siblings.insert(stem.to_owned(), path);
+            }
+            _ => {}
+        }
+    }
+
+    let mut copied: BTreeSet<String> = BTreeSet::new();
+    while let Some(text) = texts.pop() {
+        for ident in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            let Some(path) = siblings.get(ident) else {
+                continue;
+            };
+            if copied.insert(ident.to_owned()) {
+                copy_into(path, work)?;
+                texts.push(read_source(path)?);
+            }
         }
     }
     Ok(())
+}
+
+/// Read a corpus source file. Upstream suites are not all UTF-8 clean, and a
+/// helper that fails to decode must not take the whole run down.
+fn read_source(path: &Path) -> Result<String, String> {
+    std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|e| format!("reading {}: {e}", path.display()))
 }
 
 fn copy_into(file: &Path, dir: &Path) -> Result<(), String> {
@@ -643,6 +744,7 @@ fn run_elixir_suite(
     root: &Path,
     suite: &str,
     engine: Engine,
+    budget: Duration,
 ) -> Result<BTreeMap<String, Verdict>, String> {
     let matrix = OtpMatrix::load(root)?;
     let corpus_entry = matrix
@@ -675,14 +777,14 @@ fn run_elixir_suite(
             c
         }
     };
-    let output = command
+    command
         .args(["-r", "test/elixir/test_helper.exs"])
         .args(["-e", "ExUnit.configure(trace: true)"])
         .args(["-r", &relative])
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
-        .current_dir(&cwd)
-        .output()
+        .current_dir(&cwd);
+    let output = crate::run_command_bounded(&mut command, budget)
         .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
 
     let text = format!(

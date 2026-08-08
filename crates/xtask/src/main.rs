@@ -1884,7 +1884,7 @@ fn build_distribution_cli(
 }
 
 #[derive(Debug)]
-enum BoundedCommandError {
+pub(crate) enum BoundedCommandError {
     Io(std::io::Error),
     TimedOut {
         timeout: std::time::Duration,
@@ -1926,7 +1926,7 @@ fn collect_bounded_output(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn run_command_bounded(
+pub(crate) fn run_command_bounded(
     command: &mut Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, BoundedCommandError> {
