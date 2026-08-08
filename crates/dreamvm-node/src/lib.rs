@@ -78,6 +78,7 @@ mod link_fault;
 mod listener;
 mod node;
 mod runtime;
+mod vm_cookies;
 mod worker_bridge;
 
 pub use cluster::{
@@ -94,6 +95,7 @@ pub use node::{
 pub use runtime::{
     DistributionRuntime, DistributionWorkerDrainError, DistributionWorkerRuntimeBindError,
 };
+pub use vm_cookies::VmCookieResolver;
 #[doc(hidden)]
 pub use worker_bridge::{
     DistributionWorkerBridge, DistributionWorkerEndpoint, DistributionWorkerEndpointDrive,

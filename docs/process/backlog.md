@@ -1139,14 +1139,39 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   fails, just later -- while sizing them near typical cost converts every
   busy afternoon into a red preflight.
 
-### Common Test distributed conventions (three registered ADDRESS rows)
+### Common Test distributed conventions (two remaining ADDRESS rows)
 
 Closing the Common Test VERIFY row proved the `event_handler` `#event{}` stream
 at parity (`dream_ct_event_handler_diff`) and turned the distributed half into
-the three `otp-parity-gaps.md` ADDRESS rows below. None of them is a Common Test
-defect: OTP's `ct_*` bytecode behaves correctly on DREAM in every case. All
-three are distribution-layer, and the first and third look like one family --
-DREAM tearing down an established connection.
+three `otp-parity-gaps.md` ADDRESS rows. None of them is a Common Test defect:
+OTP's `ct_*` bytecode behaves correctly on DREAM in every case. All three are
+distribution-layer. The `erlang:set_cookie` row is closed -- the cookie is now
+resolved from the VM cookie store at dial time and
+`dream_set_cookie_dist_diff` pins both the value surface and the wire. The two
+below remain, and they look like one family: DREAM tearing down an established
+connection.
+
+- **A cookie changed after boot does not reach the inbound handshake.** The
+  residual left by closing the `erlang:set_cookie` row. Outgoing handshakes now
+  resolve the cookie from the VM cookie store at dial time
+  (`VmCookieResolver` -> `DistCookieResolver`), but the acceptor still
+  authenticates against the cookie erly's `bind` captured, so the two
+  directions can disagree.
+
+  ```
+  %% node under test, both engines
+  {ok, _} = net_kernel:start([Sname, shortnames]),
+  true = erlang:set_cookie(node(), newck77),   %% then idle
+
+  %% a separate C BEAM node holding the new cookie dials in
+  net_adm:ping(NodeUnderTest).                 %% OTP: pong, DREAM: pang
+  ```
+
+  Closing it needs erly's `DistListener` to expose a per-accept cookie (a
+  resolver hook, mirroring `DistCookieResolver`) before any DREAM-side wiring;
+  the cookie currently lives in `erly-erldist-tokio`'s listener as a plain
+  `String` fixed at `bind`. Do not work around it by rebinding the listener --
+  that changes the port and drops every established peer.
 
 - **`peer:start_link/1` children die when the origin is a DREAM node.** This is
   the one that blocks `?CT_PEER()` (which expands to `test_server:start_peer/3`
@@ -1193,21 +1218,6 @@ DREAM tearing down an established connection.
   Note also that `peer:call/4` is *not* usable here in either engine: it requires
   an alternative connection and raises `noconnection` on a default-dist peer
   (`peer.erl`'s own documentation). Use `erpc` when writing the differential.
-
-- **`erlang:set_cookie(node(), Cookie)` does not take effect on DREAM.** Found
-  while giving the `ct_master` harness a private cookie.
-
-  ```erlang
-  {ok, _} = net_kernel:start([Sname, shortnames]),
-  true = erlang:set_cookie(node(), 'ckcookie123'),
-  erlang:get_cookie() =:= 'ckcookie123'.   %% OTP: true, DREAM: false
-  ```
-
-  DREAM keeps using `~/.erlang.cookie`, so `net_adm:ping/1` to a node started
-  with `-setcookie ckcookie123` answers `pang` and the peer logs
-  `authentication failed at challenge_reply stage (bad cookie)`. Any harness
-  that sets its cookie programmatically instead of on the command line is
-  affected.
 
 - **`ct_master:run/1` loses the master-to-test-node connection.** Everything
   `ct_master` owns works: test-spec parsing, the `{node, Alias, Name}` alias,

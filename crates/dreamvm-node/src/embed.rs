@@ -251,7 +251,13 @@ fn build_named_node(
                 )))
                 .with_visibility(config.visible)
                 .with_native_callback_handle(scheduler.native_callback_handle())
-                .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit()),
+                .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+                // Outgoing handshakes read the VM cookie store at dial time, so
+                // `erlang:set_cookie/{1,2}` reaches the wire (OTP's
+                // `auth:get_cookie(Node)` per handshake).
+                .with_cookie_resolver(std::sync::Arc::new(crate::VmCookieResolver::new(
+                    scheduler.vm_registries(),
+                ))),
             Err(error) => {
                 epmd.shutdown().await;
                 return Err(error.into());

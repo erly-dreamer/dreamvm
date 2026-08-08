@@ -1,0 +1,100 @@
+//! The VM cookie store as a dial-time cookie source.
+//!
+//! `erlang:set_cookie/{1,2}` writes into the per-VM
+//! [`CookieStore`](dreamvm_bif_erlang::vm_registries::CookieStore); the
+//! distribution dialer reads its cookie through a
+//! [`DistCookieResolver`]. [`VmCookieResolver`] is the join between the two, so
+//! a cookie changed at runtime authenticates the next outgoing handshake --
+//! OTP's behaviour, where `net_kernel` calls `auth:get_cookie(Node)` right
+//! before each handshake rather than caching the boot cookie.
+//!
+//! Lookup order matches `auth`'s `handle_call({get_cookie, Node}, ...)`: the
+//! per-node override written by `erlang:set_cookie(Node, C)` if there is one,
+//! otherwise the VM-wide default. When neither is set the resolver answers
+//! `None`, which leaves the dialer on the cookie distribution was started with.
+
+use std::sync::Arc;
+
+use dreamvm_bif_erlang::vm_registries::VmRegistries;
+use dreamvm_distribution::client::DistCookieResolver;
+use erly_symbols::NodeName;
+
+/// Resolves outgoing distribution cookies from a VM's cookie store.
+///
+/// Install with [`DreamNode::with_cookie_resolver`](crate::DreamNode::with_cookie_resolver).
+pub struct VmCookieResolver {
+    /// The VM whose cookie store `erlang:set_cookie/{1,2}` writes to.
+    registries: Arc<VmRegistries>,
+}
+
+impl VmCookieResolver {
+    /// Resolve cookies from `registries`.
+    #[must_use]
+    pub fn new(registries: Arc<VmRegistries>) -> Self {
+        Self { registries }
+    }
+}
+
+impl std::fmt::Debug for VmCookieResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render the cookies themselves; a `Debug` of a node or dialer
+        // must not leak the shared secret into a log line.
+        f.debug_struct("VmCookieResolver").finish_non_exhaustive()
+    }
+}
+
+impl DistCookieResolver for VmCookieResolver {
+    fn cookie_for(&self, peer_node: &NodeName) -> Option<String> {
+        let store = self.registries.cookies.read().ok()?;
+        if let Some(per_node) = store.per_node.get(peer_node.as_str()) {
+            return Some(per_node.clone());
+        }
+        if store.default_cookie.is_empty() {
+            return None;
+        }
+        Some(store.default_cookie.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registries() -> Arc<VmRegistries> {
+        Arc::new(VmRegistries::default())
+    }
+
+    fn peer() -> NodeName {
+        NodeName::parse("peer@host").expect("valid node name")
+    }
+
+    #[test]
+    fn empty_store_has_no_opinion() {
+        let resolver = VmCookieResolver::new(registries());
+        assert_eq!(resolver.cookie_for(&peer()), None);
+    }
+
+    #[test]
+    fn default_cookie_applies_to_every_peer() {
+        let vm = registries();
+        vm.cookies.write().unwrap().default_cookie = "shared".to_owned();
+        let resolver = VmCookieResolver::new(vm);
+        assert_eq!(resolver.cookie_for(&peer()), Some("shared".to_owned()));
+    }
+
+    #[test]
+    fn per_node_override_wins_over_the_default() {
+        let vm = registries();
+        {
+            let mut store = vm.cookies.write().unwrap();
+            store.default_cookie = "shared".to_owned();
+            store
+                .per_node
+                .insert("peer@host".to_owned(), "private".to_owned());
+        }
+        let resolver = VmCookieResolver::new(vm);
+        assert_eq!(resolver.cookie_for(&peer()), Some("private".to_owned()));
+        let other = NodeName::parse("other@host").expect("valid node name");
+        assert_eq!(resolver.cookie_for(&other), Some("shared".to_owned()));
+    }
+}

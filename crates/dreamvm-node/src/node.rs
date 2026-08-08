@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::client::DistClient;
+use dreamvm_distribution::client::{DistClient, DistCookieResolver};
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream_in_domain};
 use dreamvm_sched::NativeCallbackHandle;
@@ -434,8 +434,12 @@ pub struct DreamNode {
     /// Dynamic nodes are hidden, do not listen, and do not register with EPMD.
     /// OTP uses this shape for an otherwise unnamed `erl -remsh` client.
     dynamic_name: bool,
-    /// The shared authentication cookie.
+    /// The shared authentication cookie configured when distribution started.
     cookie: String,
+    /// Optional per-peer cookie lookup consulted at dial time, so a cookie
+    /// changed after boot (`erlang:set_cookie/{1,2}`) reaches the wire. `None`
+    /// pins [`Self::cookie`] for the node's lifetime.
+    cookie_resolver: Option<Arc<dyn DistCookieResolver>>,
     /// Shared atom table (shared with `ProcessTable` and `DistClient`).
     atom_table: Arc<AtomTable>,
     /// VM-owned socket/distribution wire-byte totals.
@@ -828,6 +832,7 @@ impl DreamNode {
             identity_domain,
             dynamic_name: false,
             cookie: cookie.to_owned(),
+            cookie_resolver: None,
             atom_table,
             io_accounting,
             epmd_addr,
@@ -958,6 +963,24 @@ impl DreamNode {
     ) -> Self {
         self.io_accounting = Arc::clone(&io_accounting);
         self.dialer = self.dialer.with_io_accounting(io_accounting);
+        self
+    }
+
+    /// Look the outgoing cookie up per peer at dial time.
+    ///
+    /// Without a resolver the node authenticates every outbound handshake with
+    /// the cookie distribution was started with, so a later
+    /// `erlang:set_cookie/{1,2}` is invisible on the wire. Installing one
+    /// mirrors OTP, where `net_kernel` asks `auth:get_cookie(Node)` immediately
+    /// before each handshake. The resolver may return `None` for a peer, which
+    /// keeps the configured cookie.
+    ///
+    /// Call before `connect`; it is applied to the dialer and re-applied
+    /// whenever the dialer is rebuilt (`with_tls`).
+    #[must_use]
+    pub fn with_cookie_resolver(mut self, resolver: Arc<dyn DistCookieResolver>) -> Self {
+        self.cookie_resolver = Some(Arc::clone(&resolver));
+        self.dialer = self.dialer.with_cookie_resolver(resolver);
         self
     }
 
@@ -1139,6 +1162,12 @@ impl DreamNode {
         }
         .with_io_accounting(Arc::clone(&self.io_accounting))
         .with_net_ticktime(self.net_ticktime);
+        // A rebuilt dialer starts from the construction cookie again, so the
+        // late-binding resolver has to be re-applied or a TLS node silently
+        // loses `erlang:set_cookie/{1,2}`.
+        if let Some(resolver) = &self.cookie_resolver {
+            dialer = dialer.with_cookie_resolver(Arc::clone(resolver));
+        }
         if !self.dynamic_name {
             dialer.set_visibility(self.published);
         }

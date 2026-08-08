@@ -3830,7 +3830,13 @@ async fn start_static_configured_distribution(
     .with_erl_dist_port(config.dist.erl_dist_port)
     .with_epmd_module(Some(config.dist.effective_epmd_module()))
     .with_native_callback_handle(scheduler.native_callback_handle())
-    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+    // Outgoing handshakes read the VM cookie store at dial time, so
+    // `erlang:set_cookie/{1,2}` reaches the wire (OTP's `auth:get_cookie(Node)`
+    // per handshake) instead of being pinned to the boot cookie.
+    .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(Arc::clone(
+        &vm_regs,
+    ))));
     if let Some(tls_params) = &config.dist.tls {
         node = node.with_tls(build_tls_config(tls_params));
     }
@@ -11901,7 +11907,12 @@ async fn bring_up_on_demand_dist(
     .with_visibility(true)
     // Honour the resolved `+zdbbl` limit on the on-demand distribution
     // bring-up path too (task #105).
-    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+    // Outgoing handshakes read the VM cookie store at dial time, so
+    // `erlang:set_cookie/{1,2}` reaches the wire.
+    .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(
+        scheduler.vm_registries(),
+    )));
 
     // Listener and EPMD acquisition happen before any scheduler-visible
     // identity or `net_kernel` registration. A bind failure therefore leaves

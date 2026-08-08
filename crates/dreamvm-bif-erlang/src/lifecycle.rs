@@ -1862,6 +1862,13 @@ fn distribution_not_started() -> Exception {
 /// `nonode@nohost` (OTP: `function_clause`; DREAM promotes to `badarg` for
 /// simplicity).
 ///
+/// `auth:set_cookie/2` has a first clause `set_cookie(Node, Cookie) when Node
+/// =:= node() -> set_cookie(Cookie)`, so naming the *local* node sets the
+/// VM-wide default rather than a per-node override. That is the form
+/// `auth:cookie/1` and every harness that configures its own cookie
+/// programmatically uses, and it is what makes the new cookie apply to
+/// subsequent connections to *all* peers.
+///
 /// `auth:set_cookie/2` likewise raises `error(distribution_not_started)` when
 /// distribution is not running (it delegates to `set_cookie/1` for the local
 /// node, and checks `whereis(auth)` for a remote node -- both error on a
@@ -1893,9 +1900,27 @@ pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
     }
     let vm = current_or_fallback();
     if let Ok(mut store) = vm.cookies.write() {
-        store.per_node.insert(node_str, cookie_str);
+        if is_local_node(&node_str) {
+            // `auth:set_cookie(Node, C) when Node =:= node() -> set_cookie(C)`.
+            // Drop any stale override recorded for this name before it became
+            // ours, so `get_cookie(node())` and `get_cookie()` cannot disagree
+            // (OTP reconciles the same way in `auth`'s `sync_cookie`).
+            store.per_node.remove(&node_str);
+            store.default_cookie = cookie_str;
+        } else {
+            store.per_node.insert(node_str, cookie_str);
+        }
     }
     Ok(atom_true())
+}
+
+/// Whether `node_str` names the node this VM is currently running as.
+///
+/// `auth:set_cookie/2` and `auth:get_cookie/1` both special-case `Node =:=
+/// node()`, routing to the VM-wide default cookie instead of the per-node
+/// override table.
+fn is_local_node(node_str: &str) -> bool {
+    live_node_atom().is_some_and(|node| node.as_bytes() == node_str.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -1939,6 +1964,9 @@ pub fn bif_get_cookie_0() -> Result<Term, Exception> {
 /// is `undefined`). The `is_atom(Node)` guard in `erlang.erl` runs first, so a
 /// non-atom argument trips `badarg` ahead of the distribution check.
 ///
+/// `auth:get_cookie(Node) when Node =:= node() -> get_cookie()`: asking for the
+/// local node's cookie is asking for the default, never for an override.
+///
 /// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/1` ->
 /// `lib/kernel/src/auth.erl` `get_cookie/1`.
 #[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
@@ -1951,11 +1979,15 @@ pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
     if !is_alive_override() {
         return Ok(atom(b"nocookie"));
     }
+    let local = is_local_node(&node_str);
     let vm = current_or_fallback();
     let cookie = vm
         .cookies
         .read()
         .map(|s| {
+            if local {
+                return s.default_cookie.clone();
+            }
             s.per_node
                 .get(&node_str)
                 .cloned()

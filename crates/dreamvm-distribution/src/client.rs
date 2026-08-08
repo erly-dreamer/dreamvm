@@ -2423,6 +2423,23 @@ fn choose_exit2_signal(
     }
 }
 
+/// Late binding for the authentication cookie presented to a dialled peer.
+///
+/// OTP's `net_kernel` asks `auth:get_cookie(Node)` immediately before every
+/// outgoing handshake, so `erlang:set_cookie/{1,2}` takes effect on the *next*
+/// connection without restarting distribution. A [`DistClient`] on its own
+/// knows only the cookie it was constructed with; installing a resolver with
+/// [`DistClient::with_cookie_resolver`] gives it the same late binding.
+///
+/// Returning `None` means "no opinion" and falls back to the construction
+/// cookie, which is what a node whose cookie was never changed programmatically
+/// always does.
+pub trait DistCookieResolver: Send + Sync {
+    /// The cookie to authenticate with when dialling `peer_node`, or `None` to
+    /// use the cookie the client was constructed with.
+    fn cookie_for(&self, peer_node: &NodeName) -> Option<String>;
+}
+
 /// DREAM's outbound Erlang distribution client.
 ///
 /// Manages outbound connections to BEAM peers, routes incoming control
@@ -2454,8 +2471,13 @@ fn choose_exit2_signal(
 pub struct DistClient {
     /// Local node identity used in the handshake.
     identity: HandshakeIdentity,
-    /// The shared cookie for authentication.
+    /// The shared cookie for authentication, used whenever no
+    /// [`cookie_resolver`](Self::with_cookie_resolver) is installed or the
+    /// installed one has no opinion about the peer.
     cookie: String,
+    /// Optional late binding for the outgoing cookie; see
+    /// [`DistCookieResolver`].
+    cookie_resolver: Option<Arc<dyn DistCookieResolver>>,
     /// Active connections, keyed by canonical peer node identity.
     connections: HashMap<NodeName, PeerConnection>,
     /// Shared atom table for ETF <-> DREAM term conversion.
@@ -2538,6 +2560,7 @@ impl DistClient {
         Ok(Self {
             identity,
             cookie: cookie.to_owned(),
+            cookie_resolver: None,
             connections: HashMap::new(),
             atom_table,
             epmd_addr,
@@ -2615,6 +2638,35 @@ impl DistClient {
             default_dflags(false).set(DFlag::NameMe),
         );
         Ok(client)
+    }
+
+    /// Resolve the outgoing cookie per peer at dial time instead of pinning the
+    /// construction cookie for the client's lifetime.
+    ///
+    /// This is what makes `erlang:set_cookie/{1,2}` observable on the wire: the
+    /// node installs a resolver backed by its cookie store, and every
+    /// subsequent handshake authenticates with the cookie currently configured
+    /// for that peer. Without it, the cookie captured when distribution started
+    /// is the only one the node can ever present.
+    #[must_use]
+    pub fn with_cookie_resolver(mut self, resolver: Arc<dyn DistCookieResolver>) -> Self {
+        self.cookie_resolver = Some(resolver);
+        self
+    }
+
+    /// The cookie to present to `peer_node`: the resolver's answer when one is
+    /// installed and has an opinion, else the construction cookie.
+    fn cookie_for(&self, peer_node: &NodeName) -> std::borrow::Cow<'_, str> {
+        match self.cookie_resolver.as_ref().and_then(|r| {
+            let resolved = r.cookie_for(peer_node);
+            // An empty cookie is not a cookie; erly rejects it at handshake
+            // construction. Treat it as "no opinion" so a half-initialised
+            // store cannot make a working node undialable.
+            resolved.filter(|c| !c.is_empty())
+        }) {
+            Some(cookie) => std::borrow::Cow::Owned(cookie),
+            None => std::borrow::Cow::Borrowed(self.cookie.as_str()),
+        }
     }
 
     /// Use the supplied VM-owned socket-wire accounting handle.
@@ -2874,6 +2926,7 @@ impl DistClient {
 
     async fn connect_peer_inner(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
+        let cookie = self.cookie_for(peer_node);
         let conn: DistTransport = match &self.tls {
             None => {
                 let options = ConnectOptions {
@@ -2883,7 +2936,7 @@ impl DistClient {
                     ..ConnectOptions::default()
                 };
                 DistTransport::plain(
-                    connect(&self.identity, peer_node, &self.cookie, &options).await?,
+                    connect(&self.identity, peer_node, &cookie, &options).await?,
                     Arc::clone(&self.io_accounting),
                 )
             }
@@ -2896,7 +2949,7 @@ impl DistClient {
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
-                    tls_connect(&self.identity, peer_node, &self.cookie, &options).await?,
+                    tls_connect(&self.identity, peer_node, &cookie, &options).await?,
                     Arc::clone(&self.io_accounting),
                 )
             }
@@ -2958,6 +3011,7 @@ impl DistClient {
         peer_addr: SocketAddr,
     ) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
+        let cookie = self.cookie_for(peer_node);
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,
@@ -2971,7 +3025,7 @@ impl DistClient {
                     peer_addr,
                     &self.identity,
                     peer_node,
-                    &self.cookie,
+                    &cookie,
                     &options_no_epmd,
                 )
                 .await?,
@@ -2986,15 +3040,9 @@ impl DistClient {
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
-                    tls_connect_at(
-                        peer_addr,
-                        &self.identity,
-                        peer_node,
-                        &self.cookie,
-                        &tls_options,
-                    )
-                    .await
-                    .map_err(DistError::from)?,
+                    tls_connect_at(peer_addr, &self.identity, peer_node, &cookie, &tls_options)
+                        .await
+                        .map_err(DistError::from)?,
                     Arc::clone(&self.io_accounting),
                 )
             }

@@ -1,0 +1,379 @@
+//! Two-node differential: `erlang:set_cookie/{1,2}` on a live distributed node,
+//! both as a value surface and on the wire, against the pinned OTP 29.0.5.
+//!
+//! # What it proves
+//!
+//! OTP resolves the authentication cookie *per handshake*: `net_kernel` asks
+//! `auth:get_cookie(Node)` right before dialling, and `auth`'s gen_server
+//! answers from a mutable store that `erlang:set_cookie/{1,2}` writes
+//! (`lib/kernel/src/auth.erl`). Two clauses of that module carry most of the
+//! observable behaviour:
+//!
+//! * `set_cookie(Node, Cookie) when Node =:= node() -> set_cookie(Cookie)` --
+//!   naming the *local* node sets the VM-wide default, not a per-node override.
+//!   This is the form `auth:cookie/1` uses and the form every harness that
+//!   configures a cookie programmatically (rather than via `-setcookie`) writes.
+//! * `get_cookie(Node) when Node =:= node() -> get_cookie()` -- asking for the
+//!   local node's cookie is asking for the default, never for an override.
+//!
+//! DREAM diverged on both halves. `erlang:set_cookie(node(), C)` returned `true`
+//! and filed `C` as a per-node override, so `erlang:get_cookie()` still reported
+//! the old cookie; and the dialer authenticated with the cookie captured when
+//! distribution started, so no programmatic change could ever reach a handshake.
+//! A node that set its own cookie kept presenting the old one and the peer
+//! logged `bad cookie` at `challenge_reply`.
+//!
+//! # Topology
+//!
+//! One OTP peer node `P` (`erl -sname`, private epmd) started with a private
+//! `-setcookie` is the constant target in every run. The node UNDER TEST -- OTP
+//! `erl` for the reference, `dreamvm erl` for DREAM -- launches with a
+//! *deliberately wrong* cookie, brings distribution up with
+//! `net_kernel:start/1`, and then either reads the cookie surface back or
+//! reconfigures its cookie and dials `P`.
+//!
+//! Three probes, each a fresh node so no established connection can mask the
+//! result:
+//!
+//! * `table` -- the value surface: what `get_cookie/0,1` report after
+//!   `set_cookie/1`, `set_cookie(node(), _)`, and `set_cookie(Remote, _)`. No
+//!   peer contact, so it isolates the BIF semantics from the transport.
+//! * `default` -- the wire, via the default cookie: ping `P` (must be `pang`),
+//!   `set_cookie(node(), PeerCookie)`, ping again (must be `pong`).
+//! * `pernode` -- the wire, via a per-node override: same shape but
+//!   `set_cookie(P, PeerCookie)`, leaving the default wrong. This separates the
+//!   two lookup arms; a fix that only refreshed the default would fail here.
+//!
+//! Only booleans, `pong`/`pang`, and the fixed atoms the probe itself chose are
+//! printed -- never a cookie value, a pid, or a port.
+//!
+//! Skips (never fails the gate) when the pinned OTP is absent or the private
+//! epmd / peer cannot start.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
+    root.join("bin/erl").exists().then_some(root)
+}
+
+fn dream_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
+}
+
+/// A likely-free TCP port for the private epmd (bind-and-drop probe).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral")
+        .local_addr()
+        .expect("local_addr")
+        .port()
+}
+
+struct EpmdGuard {
+    epmd: Child,
+}
+
+impl EpmdGuard {
+    fn start(otp_root: &Path, port: u16) -> std::io::Result<Self> {
+        let epmd = Command::new(otp_root.join("bin/epmd"))
+            .env("ERL_EPMD_PORT", port.to_string())
+            .args(["-port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(Self { epmd })
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        let _ = self.epmd.kill();
+        let _ = self.epmd.wait();
+    }
+}
+
+/// The constant OTP peer: an idle `erl -sname` node holding the private cookie
+/// the nodes under test have to reach by reconfiguring themselves.
+struct PeerGuard {
+    peer: Child,
+}
+
+impl PeerGuard {
+    fn start(otp_root: &Path, epmd_port: u16, node: &str, cookie: &str) -> std::io::Result<Self> {
+        let peer = Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-sname",
+                node,
+                "-setcookie",
+                cookie,
+                "-eval",
+                "receive after infinity -> ok end.",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::sleep(Duration::from_millis(1500));
+        Ok(Self { peer })
+    }
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        let _ = self.peer.kill();
+        let _ = self.peer.wait();
+    }
+}
+
+fn stdout_of(cmd: &mut Command) -> String {
+    let out = cmd.output().expect("spawn failed");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Every `CK=` line, in order: the comparable shape both engines must agree on.
+fn ck_lines(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.trim().strip_prefix("CK="))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The value surface: what `get_cookie/0,1` report as `set_cookie/{1,2}` moves
+/// the default and the per-node overrides around.
+///
+/// Every line is a boolean derived from an atom the probe itself chose, so no
+/// cookie ever reaches the output. `set2_changed_default` is the row the
+/// original report turned on: after `set_cookie(node(), _)` the default must
+/// differ from what it was, which is OTP's `Node =:= node()` clause.
+fn table_eval_src(uname: &str) -> String {
+    format!(
+        "Pr=fun(K,V) -> io:format(\"CK=~s|~p~n\",[K,V]) end, \
+         {{ok,_}}=net_kernel:start([{uname},shortnames]), \
+         Before=erlang:get_cookie(), \
+         Pr(\"alive\", is_alive()), \
+         Pr(\"set2_ret\", erlang:set_cookie(node(), ck_two)), \
+         Pr(\"set2_changed_default\", erlang:get_cookie() =/= Before), \
+         Pr(\"set2_default_is_new\", erlang:get_cookie() =:= ck_two), \
+         Pr(\"set2_get1_self\", erlang:get_cookie(node()) =:= ck_two), \
+         Pr(\"set1_ret\", erlang:set_cookie(ck_one)), \
+         Pr(\"set1_default_is_new\", erlang:get_cookie() =:= ck_one), \
+         Pr(\"set1_get1_self\", erlang:get_cookie(node()) =:= ck_one), \
+         Pr(\"set2_remote_ret\", erlang:set_cookie('other@nowhere', ck_remote)), \
+         Pr(\"get1_remote\", erlang:get_cookie('other@nowhere') =:= ck_remote), \
+         Pr(\"get1_unknown_is_default\", erlang:get_cookie('unknown@nowhere') =:= ck_one), \
+         Pr(\"default_survives_remote\", erlang:get_cookie() =:= ck_one), \
+         halt(0)."
+    )
+}
+
+/// The wire: dial the peer before and after reconfiguring the cookie.
+///
+/// `arm` selects which `set_cookie` form is used -- `default` writes the
+/// VM-wide default via `set_cookie(node(), _)`, `pernode` writes only the
+/// peer's override and leaves the default wrong. Both must turn the `pang` into
+/// a `pong`, which is only possible if the handshake reads the cookie store at
+/// dial time.
+fn wire_eval_src(uname: &str, peer_node: &str, peer_cookie: &str, arm: WireArm) -> String {
+    let set_expr = match arm {
+        WireArm::Default => format!("erlang:set_cookie(node(), {peer_cookie})"),
+        WireArm::PerNode => format!("erlang:set_cookie('{peer_node}', {peer_cookie})"),
+    };
+    format!(
+        "Pr=fun(K,V) -> io:format(\"CK=~s|~p~n\",[K,V]) end, \
+         {{ok,_}}=net_kernel:start([{uname},shortnames]), \
+         Pr(\"ping_wrong_cookie\", net_adm:ping('{peer_node}')), \
+         Pr(\"set_ret\", {set_expr}), \
+         Pr(\"ping_right_cookie\", net_adm:ping('{peer_node}')), \
+         Pr(\"peer_connected\", lists:member('{peer_node}', nodes())), \
+         halt(0)."
+    )
+}
+
+#[derive(Clone, Copy)]
+enum WireArm {
+    Default,
+    PerNode,
+}
+
+/// Run one probe under OTP `erl` and under `dreamvm erl` and return both
+/// `CK=` transcripts.
+fn both_engines(
+    otp_root: &Path,
+    epmd_port: u16,
+    launch_cookie: &str,
+    eval: &Eval,
+) -> (Vec<String>, Vec<String>) {
+    let otp = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args(["-noshell", "-setcookie", launch_cookie, "-eval", &eval.otp])
+            .stderr(Stdio::null()),
+    );
+    let dream = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-setcookie",
+                launch_cookie,
+                "-eval",
+                &eval.dream,
+            ])
+            .stderr(Stdio::null()),
+    );
+    (ck_lines(&otp), ck_lines(&dream))
+}
+
+/// The two engine-specific sources for one probe. They differ only in the short
+/// node name, so the two runs never collide on the shared private epmd.
+struct Eval {
+    otp: String,
+    dream: String,
+}
+
+#[test]
+fn set_cookie_on_a_distributed_node_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    // The peer's cookie is private to this test and never printed; the nodes
+    // under test launch with `wrongck` so their first dial must fail.
+    let peer_cookie = "setck_peer_cookie";
+    let launch_cookie = "setck_wrong_cookie";
+    let peer_short = "setckpeer";
+    let _peer = match PeerGuard::start(&otp_root, epmd_port, peer_short, peer_cookie) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP: could not start the OTP peer node ({e})");
+            return;
+        }
+    };
+
+    let host_probe = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let Some(host) = host_probe
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("HOST="))
+        .map(str::to_owned)
+    else {
+        eprintln!("SKIP: could not resolve the short hostname; got {host_probe:?}");
+        return;
+    };
+    let peer_node = format!("{peer_short}@{host}");
+
+    // --- Probe 1: the value surface. ---
+    let (otp_table, dream_table) = both_engines(
+        &otp_root,
+        epmd_port,
+        launch_cookie,
+        &Eval {
+            otp: table_eval_src("setckt_otp"),
+            dream: table_eval_src("setckt_drm"),
+        },
+    );
+    assert_eq!(
+        otp_table.len(),
+        12,
+        "OTP sanity: the cookie table probe must produce all 12 rows; got \
+         {otp_table:#?}"
+    );
+    assert!(
+        otp_table.contains(&"set2_changed_default|true".to_owned()),
+        "OTP sanity: `set_cookie(node(), C)` must move the default cookie \
+         (`auth:set_cookie/2`'s `Node =:= node()` clause); got {otp_table:#?}"
+    );
+    assert!(
+        otp_table.contains(&"set1_get1_self|true".to_owned()),
+        "OTP sanity: `get_cookie(node())` must report the default, not an \
+         override (`auth:get_cookie/1`'s `Node =:= node()` clause); got \
+         {otp_table:#?}"
+    );
+    assert_eq!(
+        dream_table, otp_table,
+        "DREAM's cookie surface diverged from OTP-29 on a distributed node.\n\
+         --- DREAM ---\n{dream_table:#?}\n--- OTP ---\n{otp_table:#?}"
+    );
+
+    // --- Probe 2: the wire, reached through the default cookie. ---
+    let (otp_default, dream_default) = both_engines(
+        &otp_root,
+        epmd_port,
+        launch_cookie,
+        &Eval {
+            otp: wire_eval_src("setckd_otp", &peer_node, peer_cookie, WireArm::Default),
+            dream: wire_eval_src("setckd_drm", &peer_node, peer_cookie, WireArm::Default),
+        },
+    );
+    assert_eq!(
+        otp_default,
+        vec![
+            "ping_wrong_cookie|pang".to_owned(),
+            "set_ret|true".to_owned(),
+            "ping_right_cookie|pong".to_owned(),
+            "peer_connected|true".to_owned(),
+        ],
+        "OTP sanity: a wrong-cookie dial must fail, and the very next dial after \
+         `set_cookie(node(), PeerCookie)` must succeed; got {otp_default:#?}"
+    );
+    assert_eq!(
+        dream_default, otp_default,
+        "DREAM did not authenticate with the cookie set after distribution \
+         started (default-cookie arm).\n--- DREAM ---\n{dream_default:#?}\n\
+         --- OTP ---\n{otp_default:#?}"
+    );
+
+    // --- Probe 3: the wire, reached through a per-node override. ---
+    let (otp_pernode, dream_pernode) = both_engines(
+        &otp_root,
+        epmd_port,
+        launch_cookie,
+        &Eval {
+            otp: wire_eval_src("setckp_otp", &peer_node, peer_cookie, WireArm::PerNode),
+            dream: wire_eval_src("setckp_drm", &peer_node, peer_cookie, WireArm::PerNode),
+        },
+    );
+    assert_eq!(
+        otp_pernode,
+        vec![
+            "ping_wrong_cookie|pang".to_owned(),
+            "set_ret|true".to_owned(),
+            "ping_right_cookie|pong".to_owned(),
+            "peer_connected|true".to_owned(),
+        ],
+        "OTP sanity: a per-node cookie override must reach the handshake while \
+         the default stays wrong; got {otp_pernode:#?}"
+    );
+    assert_eq!(
+        dream_pernode, otp_pernode,
+        "DREAM did not authenticate with the per-node cookie override.\n\
+         --- DREAM ---\n{dream_pernode:#?}\n--- OTP ---\n{otp_pernode:#?}"
+    );
+}

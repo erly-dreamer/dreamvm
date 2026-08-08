@@ -101,6 +101,15 @@ cookie. Constructing the identity is the only fallible name boundary; startup
 rejects an empty cookie with a typed `NamedNodeBootError`. Its defaults are
 visible distribution, an ephemeral listener, a 60-second tick time, and
 `EpmdStrategy::Auto` at `127.0.0.1:4369`.
+
+The construction cookie is the node's default, not its only one. `DreamNode`
+resolves the cookie for each outgoing handshake through an optional
+`DistCookieResolver`; `VmCookieResolver` implements it over the VM's cookie
+store, so `erlang:set_cookie/{1,2}` reaches the next dial the way OTP's
+`net_kernel` reaches it by calling `auth:get_cookie(Node)` per handshake. The
+resolver answers with the peer's override if one was set, then the VM-wide
+default, then defers to the construction cookie. The inbound listener still
+authenticates against the cookie it bound with.
 Builders select a different EPMD strategy/address, listener address,
 visibility, long-name mode, or tick time. The tick time controls both inbound
 and outbound distribution deadlines and the value reported by
