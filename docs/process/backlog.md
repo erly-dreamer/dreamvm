@@ -446,16 +446,12 @@ first, and then rebuild DREAM against the result.
   as the single manifest). Landed dreamvm-side: the
   `pinned_version_drift` test (cross-checks the constants against the
   discovered OTP install) and the `~ts` oracle-capture standard (jiffy
-  generator). Remaining:
-  (a) replicate erly's `cargo xtask check-version-stamps` dreamvm-side
-  -- assert `mise.toml` + every oracle `otp_version` stamp + the
-  `PINNED_OTP/ERTS_VERSION` constants agree with the pin -- and wire it
-  into dreamvm's default preflight;
-  (b) `cargo xtask regen-canonical` -- one orchestrated bump command
-  (prime epmd/`mix local.rebar`/Hex -> `gen-fixtures` -> all oracles in
-  dependency order -> r4/messaging escripts), so a bump is edit-pin +
-  one command + review;
-  (c) the deferred matrix tier (`cargo xtask verify-matrix` + a
+  generator), plus `cargo xtask check-version-stamps` (asserts
+  `mise.toml`, every oracle `otp_version` stamp, and the
+  `PINNED_OTP/ERTS_VERSION` constants agree with the pin; wired into the
+  default preflight) and `cargo xtask regen-canonical` (one orchestrated
+  bump command, so a bump is edit-pin + one command + review).
+  Remaining: the deferred matrix tier (`cargo xtask verify-matrix` + a
   known-differences mechanism), built when supporting older
   OTP/Elixir/Gleam is needed.
 
@@ -539,34 +535,28 @@ first, and then rebuild DREAM against the result.
   NOT a bounded mirror of the stream case -- `udp.rs` is inet-hardcoded down to the
   recv result type (`ReceivedDatagram = (SocketAddr,...)`, the active-mode reader,
   `connected`/`local_addr`), a critical path with extensive existing differentials
-  (multicast/ancillary/active/connect/getstat). Own lane + full inet-UDP regression
-  run. Concrete plan:
-  1. `enum UdpBacking { Inet(Arc<UdpSocket>), Unix(Arc<UnixDatagram>) }` with
-     `send_to(&data, DatagramPeer)`, `recv_from(&mut buf)->(usize,DatagramPeer)`,
-     `local_addr()->DatagramPeer`; replace the `socket`/`sock_handle` fields.
-  2. `enum DatagramPeer { Inet(SocketAddr), Unix(PathBuf) }`;
-     `ReceivedDatagram = (DatagramPeer,...)`; `udp_recv_tuple` matches it ->
-     `{IP,Port,Data}` vs `{{local,<<Path>>},0,Data}`.
-  3. `bind_and_register_udp_socket`: branch on `{ifaddr,{local,Path}}` /
-     `{ip,{local,Path}}` (reuse `tcp::local_addr_path`) -> `UnixDatagram::bind`;
-     inet-only opts (multicast/tos/broadcast/recvmsg) error for unix.
-  4. `dream_uds_datagram_diff` (open/sockname/send-to-path/recv-from-path, passive;
-     active if the reader threads cleanly). OTP surface: `open`->`{ok,Port}`,
-     `sockname`->`{local,<<Path>>}`, `recv`->`{ok,{{local,Path},0,Data}}`.
-  Surface map (from inet-cluster's full read): the unix socket MUST live in the
-  same `UdpSocketState`/`UdpRegistry` -- a parallel unix registry needs cross-crate
-  scheduler wiring (`set_current_udp_registry`), so the enum-inside-`UdpInner` is
-  forced. Three `UdpInner` fields become enums: `socket: Arc<TokioMutex<Option<Arc<UdpSocket>>>>`,
-  `sock_handle: Arc<UdpSocket>` (NON-optional -- used by all sync setsockopt/option
-  code; the sharpest ripple), `local_addr: Option<SocketAddr>`. Cross-file sites:
-  open-opt parse + `bind_and_register`, `send_2/3/4/5`+`resolve_send_dest`+`udp_send`,
-  `udp_recv`+`udp_recv_datagram` (nix recvmsg, inet-only)+`udp_recv_tuple`,
-  `connect_3`, `close`, the active reader (all udp.rs), PLUS `bif_sockname_1`/
-  `bif_port_1`/`try_udp_local_addr` in tcp.rs. Regression net: 354 inet lib tests +
-  4 UDP differentials (ancillary/connect_recv/getstat/ipv6_multicast). A committed
-  `#[ignore]` RED spec is on main (`crates/dreamvm-cli/tests/dream_uds_datagram_diff.rs`)
-  -- the dedicated lane removes `#[ignore]` and makes it green. Real use:
-  syslog `/dev/log`, systemd sd_notify.
+  (multicast/ancillary/active/connect/getstat). Sequencing belongs to the
+  [OTP parity closure plan](../plans/otp-parity-closure.md), which runs this with
+  the raw/seqpacket, SCTP, and modern-option lanes over one shared seam.
+  Do NOT mint a `DatagramPeer` type: `resource.rs` already defines
+  `enum Endpoint { Inet(SocketAddr), Unix(Vec<u8>) }` with a `port()` that
+  answers 0 for Unix and a path accessor, and the landed Unix *stream* path
+  already uses it. Reuse it, and reuse `tcp::local_addr_path` for the
+  `{local,Path}` option shape.
+  The inet-hardcoded points are the bind address in `OpenOpts`, the cached
+  `local_addr`, `ReceivedDatagram`'s peer, and `try_udp_local_addr` -- which
+  lives in `udp.rs`, not `tcp.rs`, though `bif_sockname_1` and `bif_port_1`
+  in `tcp.rs` call it. The synchronous option handle is confined to `udp.rs`,
+  so that ripple is one file rather than cross-crate. Inet-only options
+  (multicast/tos/broadcast/recvmsg) must error for unix.
+  OTP surface: `open`->`{ok,Port}`, `sockname`->`{local,<<Path>>}`,
+  `recv`->`{ok,{{local,Path},0,Data}}`. `{ifaddr,{local,Path}}` is currently
+  dropped rather than rejected, so an inet socket is bound instead.
+  Regression net: the whole inet lib suite plus the four UDP differentials
+  (ancillary/connect_recv/getstat/ipv6_multicast). A committed `#[ignore]` RED
+  spec is on main (`crates/dreamvm-cli/tests/dream_uds_datagram_diff.rs`) -- the
+  lane removes `#[ignore]` and makes it green. Real use: syslog `/dev/log`,
+  systemd sd_notify.
 - **Modern raw and seqpacket socket types.** The modern host now supports Unix
   streams but still rejects raw and seqpacket types. Match the pinned host's
   capability and open/error behavior; keep Unix seqpacket separate from the

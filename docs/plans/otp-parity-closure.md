@@ -1,0 +1,270 @@
+# OTP parity closure
+
+Status: active.
+
+## Purpose
+
+This plan owns the ordered program for closing DREAM's remaining parity gaps
+against pinned OTP 29.0.5. The
+[parity register](../reference/otp-parity-gaps.md) stays authoritative for what
+each deviation *is*; the [compatibility matrix](../reference/beam-compat-matrix.md)
+owns per-module coverage; crate scopes own implementation contracts; ADRs own
+durable decisions. This plan owns priority, sequencing, collision boundaries with
+the in-flight performance rearchitecture, and completion gates.
+
+Parity is not consumer-gated. A dependency, workload, or measurement trigger is
+legitimate only for performance work; an observable pinned-OTP success that
+DREAM fails is a bug regardless of whether anyone has asked for it.
+
+## Outcome
+
+The register carries no ADDRESS or VERIFY rows outside the explicitly held set,
+every remaining row is a genuine DEFERRED, OUT-OF-DOMAIN, or FEATURE-FLAG
+classification with a verified blocker, and each closed gap is locked by a
+differential against pinned OTP rather than a unit assertion.
+
+## Ordering principle
+
+Most impactful first. Silent wrong behaviour outranks loudly-missing capability:
+a caller who receives `eafnosupport` knows they reached a limit, while a caller
+whose process grows without bound does not. A deviation DREAM took without a
+strong reason ranks above a missing capability of similar size.
+
+The line between a parity bug and an implementation choice is the observable
+contract in [BEAM compatibility](../stewardship/beam-compatibility.md). A missing
+garbage-collection *trigger* that lets memory grow without bound is inside it. A
+heap *sizing constant* is an allocation strategy and is not, which is why the
+register already carries the `min_heap_size` post-GC floor as DEFERRED.
+
+## Boundary with the performance rearchitecture
+
+The runtime architecture program has landed a large arc that is overwhelmingly
+additive shadow tournaments rather than production rewrites. The production files
+this plan targets took small or zero deltas from it, and the port, scheduler
+helper, and inet paths took none. Most parity work is therefore clear to proceed.
+
+Two items are held, and the reasons differ:
+
+- **Debugger register snapshot.** Held on the register-storage tournament, which
+  is deciding where running X registers live. It is *not* on the deletion list:
+  that list names permanent process X-bank widening for native entry, which is a
+  different object from a transient live-X capture at a breakpoint suspend. The
+  durable fact — a breakpoint suspend must retain the live X registers and their
+  count — survives either outcome, so this is held on cost-of-rework only.
+- **Debugger stack-frame view.** Held on the call-convention decision, which
+  defines what a frame is. It cannot be designed before that lands.
+
+Post-fullsweep heap sizing is *not* held; it is routed out. See its package.
+
+## Execution model
+
+Work proceeds in agent-pool worktrees (`scripts/agent-pool-init.sh`,
+`scripts/agent-pool-reset.sh`, present in both this workspace and erly), each with
+an isolated on-disk Cargo target. History stays linear; slots integrate by
+worktree merge.
+
+While implementing, test only the surfaces a change plausibly affects — the
+relevant crate's tests plus that lane's differential — and run `just gate` on
+ordinary commits. Run **one** `just preflight` at the end of the program, after
+every intended package is merged, and treat its fallout as a closing work item.
+Preflight is long and oversubscribes the host when several slots run it at once;
+no slot runs it independently.
+
+Packages touching `dreamvm-bif-inet`, `dreamvm-interp`, and `dreamvm-port` are
+separable. The binary-heap and port packages both touch
+`dreamvm-bif-erlang`'s `process.rs` and must share a slot or be sequenced.
+
+## Work packages
+
+### Register hygiene
+
+- [ ] Add the off-heap binary trigger as an ADDRESS row and post-fullsweep sizing
+  as a DEFERRED row beside the `min_heap_size` row it matches.
+- [ ] Reclassify `length/1`/gc_bif non-trapping and the debugger substrate from
+  DEFERRED to ADDRESS. Both are blocked on internal substrate, not on an external
+  constraint, and DEFERRED is reserved for the latter.
+- [ ] Correct the version-stamp backlog entry: `check-version-stamps` and
+  `regen-canonical` have landed and are wired into preflight; only the deferred
+  matrix tier remains.
+- [ ] Correct the stale collector status in the runtime architecture plan and in
+  `plan.md`. The term and heap kernel migration contract selects moving
+  collection; those two pages still describe it as an open tournament.
+
+### Off-heap binary garbage-collection trigger
+
+OTP charges per-process off-heap refc binary memory against a virtual binary heap
+limit and forces a collection when the overhead crosses it. DREAM has the
+constants and accepts `min_bin_vheap_size`, but has no accumulation counter and
+no trigger, and reports the size as zero. A process that receives or builds
+off-heap binaries while allocating little on-heap — sockets, file I/O, binary
+messaging — never reaches its young limit, never collects, and accumulates
+shared binary payloads without bound.
+
+- [ ] Account per-process off-heap binary overhead as *owner-level external
+  payload* overhead, matching the external manifest shape the term and heap
+  kernel migration already selects, rather than as a process-heap region number.
+- [ ] Wire the trigger into the existing collection entry points beside the young
+  limit, honouring `min_bin_vheap_size` and the old-generation binary heap.
+- [ ] Report real values from `process_info` and the garbage-collection trace
+  event, and correct the module comment asserting that DREAM has no separate
+  binary virtual heap — shared binary payloads are reference-counted.
+- [ ] File the non-binary keys that the trace event zeroes while `process_info`
+  computes them as its own register row; the two paths currently disagree.
+- [ ] Lock with a differential: a process streaming binaries through a socket or
+  file shows bounded resident memory and OTP-matching growth.
+
+### Post-fullsweep heap sizing
+
+DREAM grows the post-fullsweep heap with twice the survivor count where OTP
+passes the survivor count undoubled, and the comment defending that choice
+misquotes OTP's shrink constant. The sizing itself is an allocation strategy
+rather than parity surface, so it routes to the performance program's
+process-density gate; the honesty defect closes here.
+
+- [ ] Correct the OTP citation in the sizing comment and record the deviation as
+  a deliberate, unmeasured DEFERRED row.
+- [ ] File the constant as an input to the process-density gate. Do not measure it
+  in isolation: it is tuned against the current two-generation shape and must be
+  re-derived under the selected compacting word heap regardless.
+
+### Port monitor death edges
+
+- [ ] Thread the owner process's exit reason through port teardown. The monitor
+  DOWN record carries no reason field, and the delivery site substitutes
+  `normal`, so a monitoring process cannot distinguish a clean close from an
+  owner crash. The inet crate's owner-close path already takes a reason and is the
+  precedent to copy. A child's nonzero exit continues to ride its own
+  `exit_status` message.
+- [ ] Make `demonitor/2` with `flush` scavenge a DOWN already moved into the port
+  table's pending-delivery queue. The flush BIF drains only the mailbox, so a
+  demonitor racing a port death finds nothing in either structure and a spurious
+  DOWN arrives afterwards.
+- [ ] Extend the port monitor differential, which today closes ports explicitly
+  and demonitors while the port is still alive, so it enters neither window.
+
+### Socket cluster
+
+One program rather than four lanes: the domain-generic seam is shared. The
+`Endpoint` enum in the inet crate's resource module already models an inet or
+Unix address and is the datagram peer type this work needs; the remaining
+inet-hardcoded points are the bind address, the cached local address, and the
+received-datagram tuple, and the synchronous option handle is confined to the UDP
+module.
+
+- [ ] Unix-domain datagram sockets. A red specification is committed and this
+  lane is complete when it passes without being ignored. The `{ifaddr,{local,_}}`
+  option is currently dropped rather than rejected.
+- [ ] Modern raw and seqpacket socket types, which the closed socket-type enum
+  cannot presently name, together with the domain and type cross-check that
+  rejects Unix datagrams in the modern API.
+- [ ] SCTP and `gen_sctp`. The pinned host is SCTP-enabled while DREAM advertises
+  otherwise, and the address-info decoder already reports SCTP entries that no
+  open path accepts. Capability differentials must snapshot the pinned
+  installation rather than assume a disabled build.
+- [ ] The remaining modern message and option surface: scatter/gather and message
+  send and receive, ioctl, opening an existing descriptor, IPv4 receive-ancillary
+  controls, IPv6 toggles, network-namespace entry rather than silent acceptance,
+  and classic busy-port watermark backpressure.
+
+Every slice re-runs the whole inet regression set, not only its own differential.
+
+### Scheduler fairness
+
+A native body that runs long without yielding stalls every other process on its
+scheduler. The yielding continuation machinery already exists and is wired for
+external calls; the gc_bif and plain-BIF opcode paths refuse it because the
+completion path writes to the first X register, which is the external-call return
+convention rather than an opcode's named destination and failure label.
+
+- [ ] Carry the destination register and failure label through the parked state
+  and branch on them at completion.
+- [ ] Replace every refusing arm across the gc_bif and plain-BIF opcode handlers.
+- [ ] Reimplement `length/1` as a yielding continuation with OTP's per-slot cons
+  bound. The reduction charge already follows OTP's shape; only the slicing is
+  missing.
+- [ ] Fix the same class where it appears elsewhere: the module parse and lower
+  loop in the finish-loading BIF, and the fused comprehension filter scan.
+- [ ] Lock with a fairness differential in which a long `length/1` must not
+  starve a co-scheduled process.
+
+### Verification breadth
+
+- [ ] Close the register's VERIFY row with maintained distributed Common Test
+  peer and event-handler differentials, converting any mismatch to ADDRESS.
+- [ ] Extend the bump-time sweep from exported-name presence to option and key
+  level for the modules whose matrix rows currently hedge, turning each hedge
+  into a proven row or a register entry.
+
+### Release and runtime tooling
+
+- [ ] A script overlay or documented rewrite for generated releases that select a
+  bundled C ERTS.
+- [ ] `run_erl` foreground and explicit custom-pipe forms.
+- [ ] The full standalone `erl_call` interface.
+- [ ] A real `heart` watchdog: command execution, heartbeat timeout, and the
+  reboot-sentinel exit path. The sentinel exists; the flag is currently withheld
+  so the OTP module takes its unconfigured path.
+
+### Distributed application takeover
+
+- [ ] Cross-node transaction serialization for `global:trans`, locked by a
+  three-node partition, heal, and rolling-takeover differential.
+
+### Debugger
+
+- [ ] Retain the executable-line and debug-line markers, which are decoded and
+  then discarded during lowering, into the IR's source-fact interface rather than
+  a private loader side table, and parse the debug-info flags. This unlocks
+  breakpoint enumeration and the unsupported-module and unsupported-line
+  verdicts. Instrumented fixtures already exist.
+- [ ] Answer the register and stack-frame inspection BIFs truthfully where they
+  currently synthesise a value from an advisory liveness bound.
+- [ ] *Held:* the suspend-point register snapshot and the interleaved stack view.
+  See the rearchitecture boundary above.
+
+### Distribution spawn
+
+- [ ] Sequential-trace tokens on distributed spawn. One wire signal carries two
+  trace events, so the sender advances its serial twice and the receiver steps
+  back once for the request before restoring. Installing the token without that
+  arithmetic leaves a silent hole rather than an obvious break, so this needs a
+  live-peer differential.
+- [ ] Drive genuinely improper and non-list spawn options across the wire and
+  assert the peer survives in `nodes()`.
+
+### Optional capability packaging
+
+- [ ] Decide, in an ADR consistent with the curated C backend decisions, whether a
+  single forwarding full-parity mode ships, covering dependency and static
+  packaging, prerequisite checks, and embedder behaviour. The exotic crypto and
+  PCRE2 tails are genuine out-of-box gaps today even though explicit feature
+  builds cover them. This is not a silent default flip, and the
+  no-default-features build stays the leanest.
+
+### wx
+
+- [ ] Keep wx a declared feature-flag opt-in requiring its own ADR exception to
+  the native NIF boundary plus a native `wxe` port design. A maintained Rust
+  wxWidgets binding exists and would help the toolkit half, but the dominant cost
+  is emulating the `wxe` command and event protocol that OTP's generated modules
+  drive, not obtaining widgets. Do not open implementation while earlier packages
+  remain.
+
+## erly boundary
+
+Parity-observable from DREAM but owned by erly, and fixed there:
+
+- integer truncation in the io-library's small-integer path, which misclassifies
+  printable strings and is observable through `~p`;
+- the default process-information key set including full message queues where
+  OTP's own introspection tools use the queue length, which is a node-memory
+  hazard across distribution; and
+- the distributed spawn `badopt` auto-reply, which OTP answers without ever
+  surfacing the request to a host.
+
+## Completion gates
+
+A gap closes when a differential against pinned OTP proves it, not when a unit
+assertion passes. The program completes when the register's ADDRESS and VERIFY
+rows are empty outside the held set, the held set carries current blockers, and
+one full preflight passes on the merged result.

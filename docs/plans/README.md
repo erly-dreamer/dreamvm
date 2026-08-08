@@ -43,6 +43,10 @@ The current portfolio is:
   prototype and select the term, heap, process, scheduler, and native execution
   contracts needed to remove structural ceilings while preserving process
   density and Rust interop.
+- [OTP parity closure](otp-parity-closure.md): run the impact-ordered program
+  that closes the remaining pinned-OTP parity gaps, ordered so that silent wrong
+  behaviour precedes loudly-missing capability, and bounded away from the
+  structural work above.
 
 The process-convergence plan is the high-priority Rust interop consumer of the
 runtime plan's term, resident, statepoint, and binding authorities. The AOT arc

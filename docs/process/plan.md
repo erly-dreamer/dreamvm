@@ -214,12 +214,33 @@ continuation plan is then a resumable side arc of physical layout, packing,
 queue, placement, mobility, and policy choices which can be measured and
 replaced without reopening the ownership contract.
 
+### OTP parity closure - active
+
+The parity register is well maintained, but its remaining work was ordered by
+subsystem rather than by impact, and the highest-severity gaps sat outside it: a
+missing off-heap binary collection trigger that lets binary-heavy processes grow
+without bound, and a post-fullsweep sizing deviation resting on a misquoted OTP
+constant. Two rows were also classified as externally blocked when their blockers
+are internal substrate DREAM has not built.
+
+The program reorders the remaining gaps so that silent wrong behaviour precedes
+loudly-missing capability, and bounds itself away from the structural work above.
+The binary collection trigger leads. The socket cluster - Unix-domain datagrams,
+raw and seqpacket types, SCTP, and the remaining modern message and option
+surface - runs as one program over a domain-generic seam that already exists
+rather than four lanes. Scheduler fairness reuses the yielding continuation
+machinery that external calls already have. Only the debugger's suspend-point
+register snapshot and interleaved stack view are held, on the register-storage
+and call-convention decisions respectively. See the
+[OTP parity closure plan](../plans/otp-parity-closure.md).
+
 ## Parallel obligations
 
 - Preserve the pinned-OTP compatibility bar. New standard-OTP-success/DREAM-
   failure findings are correctness bugs, not consumer-triggered ideas. The
   authoritative deviation register is
-  [`otp-parity-gaps.md`](../reference/otp-parity-gaps.md).
+  [`otp-parity-gaps.md`](../reference/otp-parity-gaps.md), and the
+  [parity closure plan](../plans/otp-parity-closure.md) owns its sequencing.
 - Select performance work from measured evidence and the
   [performance status](../perf/status.md). Do not fold unrelated throughput
   changes into the four focused arcs or weaken scheduler fairness for a local
