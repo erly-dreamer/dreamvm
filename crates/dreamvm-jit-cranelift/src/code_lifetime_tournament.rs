@@ -28,6 +28,16 @@ use loom::sync::{Arc, Mutex, MutexGuard};
 #[cfg(not(feature = "code-lifetime-tournament-loom"))]
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod compact_publication;
+
+pub use compact_publication::{
+    Compact16BindingRef, Compact16CodeBindingTable, Compact16PublicationToken,
+    Compact16TokenPolicy, CompactBindingRef, CompactCodeBindingTable, CompactPublicationToken,
+    CompactRouteEpochState, CompactStateLedger, CompactTableLimits, CompactTableSnapshot,
+    CompactTokenError, CompactTokenPolicy, Wide24BindingRef, Wide24CodeBindingTable,
+    Wide24PublicationToken, Wide24TokenPolicy,
+};
+
 pub const CURRENT_JIT_COMPILER_ARENA_VIRTUAL_RESERVE_BYTES: u64 = 1 << 30;
 pub const MAX_SHAREABLE_ARTIFACT_KEY_BYTES: usize = 256 * 1024;
 pub const MAX_SHAREABLE_DEFINITIONS: usize = 16 * 1024;
