@@ -205,27 +205,13 @@ fn define_erlang_module(node: &Node, src: &str) -> String {
     module
 }
 
-/// Locate an OTP install: `DREAM_OTP_ROOT`, else the `erl` on `PATH`.
+/// Resolve the pinned OTP root through the one sanctioned resolver.
 fn otp_root() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
-        let path = PathBuf::from(root);
-        if path.is_dir() {
-            return Some(path);
-        }
+    match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => Some(otp.root().to_path_buf()),
+        Err(error) if error.is_absent() => None,
+        Err(error) => panic!("{error}"),
     }
-    let out = std::process::Command::new("erl")
-        .args([
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-eval",
-            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
-        ])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8(out.stdout).expect("utf8 root_dir").trim()))
 }
 
 #[test]

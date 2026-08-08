@@ -37,12 +37,17 @@ the biggest open row. This supersedes the parity plan's standing method item:
 those suites *are* the option-and-key-level sweep it describes, written by people
 who know the surface.
 
-Two structural problems block consuming that. `fn otp_root` is defined 51 times
-and 47 of those bypass the shared toolchain crate, whose discovery falls back to
-whatever `erl` is on `PATH` and enforces no version at all — while DREAM itself
-ships `erl`/`erlc`/`ct_run` compatibility entries and front-loads its link
-directory on `PATH` for Mix. The failure mode is a green differential that
-proved nothing. And preflight is a flat 38-stage list where two stages are 51% of
+Two structural problems block consuming that. The first is engine identity.
+Discovery falls back to whatever `erl` is on `PATH` and enforced no version at
+all, and nothing asserted that a differential's reference side was the C BEAM —
+while DREAM itself ships `erl`, `erlc`, `escript`, `elixir`, `mix`, and `ct_run`
+entries under those exact names and deliberately front-loads its own link
+directory on `PATH` for Mix. Eleven test sites spawned an engine by bare name,
+several of them explicitly labelled oracles, including one comparing
+`compile:forms/2` output byte-for-byte. The failure mode is a green differential
+that compared DREAM against itself and proved nothing.
+
+The second is the sweep: a flat 38-stage list where two stages are 51% of
 2,153s, five mutually-independent worked examples run in series, and the
 four-second integrity checks run last.
 
@@ -56,16 +61,22 @@ budgets around it. A projection is not a measurement and is labelled as such.
 
 ### Toolchain identity
 
-- [ ] Make `dreamvm-test-toolchain` the sole engine resolver, generalising the
-      wrapper shape already in `crates/dreamvm-cli/tests/support/mod.rs`.
-- [ ] Enforce the pinned version in discovery, failing loudly. Diffing against a
-      different OTP is worse than not diffing.
-- [ ] Assert `erlang:system_info(emu_flavor) =:= jit` in every oracle
-      subprocess. C BEAM answers `jit`, DREAM answers `emu`.
-- [ ] Add `cargo xtask check-toolchain-resolution`, modelled on the existing
-      `check-shim-callers` and `check-process-exit-callers` caller whitelists.
-- [ ] Establish two disjoint, explicitly-constructed bin directories — oracle and
-      DREAM shims — neither inherited from the ambient environment.
+- [x] Enforce the pinned release in discovery, failing loudly, and distinguish
+      *absent* (skippable) from *wrong* or *DREAM-resolved-as-OTP* (never
+      skippable). Diffing against a different OTP is worse than not diffing.
+- [x] Give the resolver an `emu_flavor` identity proof for oracle use. C BEAM
+      answers `jit`, DREAM answers `emu`.
+- [x] Add `cargo xtask check-toolchain-resolution` rejecting bare-name engine
+      spawns, modelled on the existing `check-shim-callers` and
+      `check-process-exit-callers` whitelists, and wire it into `just gate`.
+      Its allowlist holds only legitimate ambient-resolution sites — production
+      tooling and the one test that asserts DREAM's *own* shim dispatches by
+      bare name — never a migration backlog.
+- [x] Route every remaining test-side engine spawn through the resolver.
+- [ ] Unify the two parallel test support modules
+      (`crates/dreamvm/tests/support/mod.rs` and
+      `crates/dreamvm-cli/tests/support/mod.rs`). Both already delegate to the
+      shared crate, so this is duplication rather than a correctness hazard.
 
 ### Corpus coordinates in the toolchain manifest
 

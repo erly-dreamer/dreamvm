@@ -97,7 +97,10 @@ fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String
 /// prerelease Elixir versions are reported as invalid application versions by
 /// OTP's numeric-only runtime dependency checker.
 fn run_elixir_sanity_check() -> Option<String> {
-    let out = Command::new("elixir")
+    // Absolute path: DREAM ships its own `elixir` entry, and this is the
+    // reference side of a differential.
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().ok()?;
+    let out = Command::new(elixir.executable("elixir").ok()?)
         .args([
             "-e",
             ":io.format('sanity_check=~p~n', [:system_information.sanity_check()])",

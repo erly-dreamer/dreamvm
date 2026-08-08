@@ -432,24 +432,13 @@ impl FixtureLibrary {
 }
 
 fn otp_lib() -> Option<PathBuf> {
-    let output = std::process::Command::new("erl")
-        .args([
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-eval",
-            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
-        ])
-        .output()
-        .ok()?;
-    output.status.success().then(|| {
-        PathBuf::from(
-            String::from_utf8(output.stdout)
-                .expect("OTP root is UTF-8")
-                .trim(),
-        )
-        .join("lib")
-    })
+    // One resolver, which also rejects an unpinned release rather than letting
+    // this quietly load another OTP's applications.
+    match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => Some(otp.root().join("lib")),
+        Err(error) if error.is_absent() => None,
+        Err(error) => panic!("{error}"),
+    }
 }
 
 #[test]

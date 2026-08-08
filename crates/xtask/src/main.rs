@@ -228,6 +228,9 @@
 //!   called module. Developer report (plain stdout), not a gate.
 //! - `check-process-exit-callers`: reject scheduler process-removal call
 //!   sites that bypass owner revocation. Wired into `just gate`.
+//! - `check-toolchain-resolution`: reject bare-name BEAM engine spawns,
+//!   which can silently resolve to DREAM's own compatibility entries. Wired
+//!   into `just gate`.
 //! - `prune-worktrees`     : remove stale `.claude/worktrees/agent-*`
 //!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
@@ -255,6 +258,7 @@ mod check_doc_links;
 mod check_doc_style;
 mod check_process_exit_callers;
 mod check_shim_callers;
+mod check_toolchain_resolution;
 mod fixtures;
 mod inspect_native_code;
 mod install;
@@ -364,6 +368,9 @@ fn main() {
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
+        }
+        Some("check-toolchain-resolution") => {
+            exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
         }
         Some("surface-inventory") => {
             let write = args.any(|a| a == "--write");
@@ -495,6 +502,9 @@ fn usage() {
     );
     eprintln!(
         "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
+    );
+    eprintln!(
+        "  check-toolchain-resolution reject bare-name engine spawns that can resolve to DREAM"
     );
     eprintln!(
         "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
@@ -855,6 +865,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-process-exit-callers",
             &["xtask", "check-process-exit-callers"],
+            None,
+        ),
+        (
+            "xtask check-toolchain-resolution",
+            &["xtask", "check-toolchain-resolution"],
             None,
         ),
         (

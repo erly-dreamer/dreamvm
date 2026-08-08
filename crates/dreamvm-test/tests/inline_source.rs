@@ -131,10 +131,19 @@ fn c_beam_compile_forms(src: &str) -> Vec<u8> {
         src = src_path.display(),
         out = out_path.display(),
     );
-    let run = std::process::Command::new("erl")
+    // Resolve the oracle explicitly. A bare `erl` would resolve from PATH,
+    // where DREAM's own compatibility entry may sit first -- and this test
+    // compares `compile:forms/2` output byte-for-byte, so DREAM-versus-DREAM
+    // would pass while proving nothing.
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the pinned C BEAM oracle must be resolvable");
+    otp.require_canonical_beam()
+        .expect("the compile:forms oracle must be the C BEAM, not DREAM");
+    let erl = otp.executable("erl").expect("pinned erl");
+    let run = std::process::Command::new(&erl)
         .args(["-noshell", "-boot", "no_dot_erlang", "-eval", &script])
         .output()
-        .expect("erl on PATH");
+        .expect("pinned erl runs");
     assert!(
         run.status.success(),
         "the C BEAM oracle failed: {}{}",
@@ -403,22 +412,11 @@ fn inline_source_without_otp_says_so() {
 
 fn explicit_elixir_roots() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let otp = dreamvm_test::otp_root().ok()?;
-    let elixir = if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
-        std::path::PathBuf::from(root)
-    } else {
-        let output = std::process::Command::new("elixir")
-            .args([
-                "-e",
-                "IO.puts(Path.dirname(Path.dirname(to_string(:code.lib_dir(:elixir)))))",
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        std::path::PathBuf::from(String::from_utf8(output.stdout).ok()?.trim())
-    };
-    Some((otp, elixir))
+    // `DREAM_ELIXIR_ROOT`, then the `elixir` on PATH -- the same order this
+    // reimplemented, but through the one resolver that also rejects DREAM's
+    // own `elixir` compatibility entry.
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().ok()?;
+    Some((otp, elixir.root().to_path_buf()))
 }
 
 #[test]

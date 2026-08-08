@@ -80,6 +80,7 @@ gate: _guard-cargo-target _agent-pool-cache-test
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-process-exit-callers
+    cargo xtask check-toolchain-resolution
     cargo xtask check-compat-matrix
     cargo xtask check-doc-links
     cargo xtask check-doc-style

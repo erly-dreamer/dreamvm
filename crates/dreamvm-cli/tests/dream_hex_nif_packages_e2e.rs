@@ -171,15 +171,20 @@ fn dream_runs_real_hex_nif_packages() {
         vec!["deps.get"],
         vec!["deps.compile"],
     ] {
-        let (ok, out) = run(Command::new("mix").args(&args), &proj, &otp, &elixir);
+        let mix = elixir.join("bin").join("mix");
+        let (ok, out) = run(Command::new(&mix).args(&args), &proj, &otp, &elixir);
         assert!(ok, "mix {args:?} failed:\n{out}");
     }
 
     let pa = code_path_args(&proj);
 
-    // Oracle: system Elixir with the real compiled NIFs.
+    // Oracle: the pinned Elixir with the real compiled NIFs. Spawned by
+    // absolute path -- a bare `elixir` could resolve to DREAM's own
+    // compatibility entry, making this compare DREAM against DREAM.
     let (ok_sys, sys_out) = run(
-        Command::new("elixir").args(&pa).arg("drive.exs"),
+        Command::new(elixir.join("bin").join("elixir"))
+            .args(&pa)
+            .arg("drive.exs"),
         &proj,
         &otp,
         &elixir,

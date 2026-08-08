@@ -1494,15 +1494,12 @@ fn discover_elixir_root() -> Option<PathBuf> {
         return Some(root);
     }
 
-    let output = Command::new("elixir")
-        .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let app_dir = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    let root = app_dir.parent()?.parent()?.to_path_buf();
+    // One resolver for the fallback, so this cannot pick up DREAM's own
+    // `elixir` compatibility entry from PATH.
+    let root = dreamvm_test_toolchain::ElixirInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
     root.join("lib/elixir/ebin").is_dir().then_some(root)
 }
 

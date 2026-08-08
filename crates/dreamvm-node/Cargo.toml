@@ -48,6 +48,7 @@ tracing = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Shared private-EPMD test harness (EpmdGuard + initiator helpers); replaces
 # the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
 # under dreamvm-distribution.

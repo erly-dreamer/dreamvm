@@ -13,55 +13,22 @@ use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::BootExecError;
 use erly_symbols::Atom;
 
+/// Resolve the pinned OTP root through the one sanctioned resolver.
+///
+/// Absent is skippable; wrong-version or DREAM-resolved-as-OTP is not, which is
+/// why this panics rather than returning `None` on a non-absent failure.
 fn otp_root() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
-        let root = PathBuf::from(root);
-        if root.join("lib").is_dir() {
-            return Some(root);
-        }
+    match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => Some(otp.root().to_path_buf()),
+        Err(error) if error.is_absent() => None,
+        Err(error) => panic!("{error}"),
     }
-
-    let output = std::process::Command::new("erl")
-        .args([
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-eval",
-            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
-        ])
-        .output()
-        .ok()?;
-    output.status.success().then(|| {
-        PathBuf::from(
-            String::from_utf8(output.stdout)
-                .expect("OTP root is UTF-8")
-                .trim(),
-        )
-    })
 }
 
+/// Resolve the Elixir `lib` directory through the same resolver.
 fn elixir_libs() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
-        let libs = PathBuf::from(root).join("lib");
-        if libs.join("elixir").join("ebin").is_dir() {
-            return Some(libs);
-        }
-    }
-
-    let output = std::process::Command::new("elixir")
-        .args(["-e", "IO.puts(:code.lib_dir(:elixir))"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    PathBuf::from(
-        String::from_utf8(output.stdout)
-            .expect("Elixir library path is UTF-8")
-            .trim(),
-    )
-    .parent()
-    .map(PathBuf::from)
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().ok()?;
+    Some(elixir.root().join("lib"))
 }
 
 fn library_dirs() -> Option<[PathBuf; 2]> {

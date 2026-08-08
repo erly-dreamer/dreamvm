@@ -27,9 +27,22 @@
 //! manager or a contributor's home directory: [`OtpInstallation::discover`]
 //! checks `DREAM_OTP_ROOT`, then asks the `erl` on `PATH` for
 //! `code:root_dir()`; [`ElixirInstallation::discover`] checks
-//! `DREAM_ELIXIR_ROOT`, then resolves the `elixir` executable on `PATH`. It does
-//! not select or verify the version. An explicit `DREAM_OTP_ROOT` is still
-//! useful for targeted compatibility work against a non-default installation.
+//! `DREAM_ELIXIR_ROOT`, then resolves the `elixir` executable on `PATH`.
+//!
+//! # Identity is checked, not assumed
+//!
+//! Discovery rejects an installation that is not [`PINNED_OTP_VERSION`]. A
+//! differential against a different OTP release does not measure what it
+//! claims to, and passing quietly is worse than not running — so a
+//! present-but-wrong toolchain is a hard error while a genuinely absent one is
+//! skippable, which [`OtpToolchainError::is_absent`] distinguishes.
+//!
+//! A test that uses an installation as a *differential oracle* should also call
+//! [`OtpInstallation::require_canonical_beam`]. DREAM ships `erl`, `erlc`,
+//! `escript`, and `ct_run` compatibility entries under those exact names and
+//! puts its own link directory first on `PATH` for Mix, so an oracle resolved
+//! by name can silently be DREAM. Comparing DREAM against itself passes and
+//! proves nothing; `emu_flavor` separates them (`jit` versus `emu`).
 //!
 //! # Main entry points
 //!
@@ -56,6 +69,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The OTP release this workspace pins, read from `mise.toml` at compile time.
+///
+/// Discovery rejects any other release: a differential run against a different
+/// OTP does not measure what it claims to, and silently passing is worse than
+/// not running. `cargo xtask check-version-stamps` keeps this agreeing with
+/// every other structural version reference.
+pub const PINNED_OTP_VERSION: &str = env!("DREAM_PINNED_OTP_VERSION");
 
 /// A discovered or explicitly selected OTP installation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,6 +143,27 @@ impl ElixirInstallation {
         &self.root
     }
 
+    /// Find an executable under the installation's `bin` directory.
+    ///
+    /// `name` is a bare tool name such as `elixir` or `mix`. Spawning the
+    /// returned absolute path is what keeps a test from picking up DREAM's own
+    /// same-named compatibility entry off `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElixirToolchainError::MissingExecutable`] when the path is not
+    /// a regular file.
+    pub fn executable(&self, name: &str) -> Result<PathBuf, ElixirToolchainError> {
+        let path = self.root.join("bin").join(name);
+        if !path.is_file() {
+            return Err(ElixirToolchainError::MissingExecutable {
+                name: name.to_owned(),
+                root: self.root.clone(),
+            });
+        }
+        Ok(path)
+    }
+
     /// Return all installed Elixir application `ebin` directories in stable
     /// order.
     ///
@@ -145,19 +187,26 @@ impl OtpInstallation {
     ///
     /// Returns [`OtpToolchainError::Discovery`] when neither source identifies
     /// an on-disk OTP root.
+    /// The resolved installation is checked against [`PINNED_OTP_VERSION`]
+    /// before it is returned. A present-but-wrong release is a hard error, not
+    /// a reason to skip: see [`OtpToolchainError::is_absent`].
     pub fn discover() -> Result<Self, OtpToolchainError> {
         let environment_root = std::env::var_os("DREAM_OTP_ROOT").map(PathBuf::from);
         if let Some(root) = environment_root.as_deref()
             && root.is_dir()
         {
-            return Ok(Self {
+            let installation = Self {
                 root: root.to_path_buf(),
-            });
+            };
+            installation.require_pinned_version()?;
+            return Ok(installation);
         }
 
         let erl_result = query_erl_root();
         if let Ok(root) = erl_result {
-            return Ok(Self { root });
+            let installation = Self { root };
+            installation.require_pinned_version()?;
+            return Ok(installation);
         }
 
         Err(OtpToolchainError::Discovery {
@@ -213,6 +262,87 @@ impl OtpInstallation {
     /// application code directories.
     pub fn ebin_dirs(&self) -> Result<Vec<PathBuf>, OtpToolchainError> {
         collect_ebin_dirs(&self.root).map_err(OtpToolchainError::from)
+    }
+
+    /// The OTP release this installation records on disk.
+    ///
+    /// Read from `releases/<rel>/OTP_VERSION`, which OTP writes at install
+    /// time. This is a file read rather than an `erl` invocation: version
+    /// checking sits on the path of every toolchain-backed test, and a
+    /// subprocess per test would cost more than the check is worth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtpToolchainError::UnreadableVersion`] when no release
+    /// directory carries a readable `OTP_VERSION`.
+    pub fn version(&self) -> Result<String, OtpToolchainError> {
+        let releases = self.root.join("releases");
+        let entries = std::fs::read_dir(&releases)
+            .map_err(|_| OtpToolchainError::UnreadableVersion(self.root.clone()))?;
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("OTP_VERSION")).ok())
+            .map(|text| text.trim().to_owned())
+            .find(|version| !version.is_empty())
+            .ok_or_else(|| OtpToolchainError::UnreadableVersion(self.root.clone()))
+    }
+
+    /// Fail unless this installation is the pinned release.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtpToolchainError::VersionMismatch`] when the recorded release
+    /// differs from [`PINNED_OTP_VERSION`], or
+    /// [`OtpToolchainError::UnreadableVersion`] when there is no version to
+    /// compare.
+    pub fn require_pinned_version(&self) -> Result<(), OtpToolchainError> {
+        let found = self.version()?;
+        if found == PINNED_OTP_VERSION {
+            return Ok(());
+        }
+        Err(OtpToolchainError::VersionMismatch {
+            root: self.root.clone(),
+            found,
+        })
+    }
+
+    /// Fail unless this installation is the C BEAM rather than DREAM.
+    ///
+    /// DREAM ships `erl`, `erlc`, `escript`, and `ct_run` compatibility entries
+    /// under its own name, and deliberately places its link directory first on
+    /// `PATH` for Mix's parallel compiler. An oracle that resolved one of those
+    /// would compare DREAM against itself and pass while proving nothing, so
+    /// the discriminator is checked rather than assumed: C BEAM answers `jit`,
+    /// DREAM answers `emu`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtpToolchainError::NotCanonicalBeam`] when the engine reports
+    /// any other flavor, or [`OtpToolchainError::MissingExecutable`] when the
+    /// installation has no `erl`.
+    pub fn require_canonical_beam(&self) -> Result<(), OtpToolchainError> {
+        let erl = self.executable("erl")?;
+        let output = Command::new(&erl)
+            .args([
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                "io:format(\"~s\", [erlang:system_info(emu_flavor)]), halt(0).",
+            ])
+            .output()
+            .map_err(|_| OtpToolchainError::NotCanonicalBeam {
+                root: self.root.clone(),
+                flavor: "<erl did not run>".to_owned(),
+            })?;
+        let flavor = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if flavor == "jit" {
+            return Ok(());
+        }
+        Err(OtpToolchainError::NotCanonicalBeam {
+            root: self.root.clone(),
+            flavor,
+        })
     }
 
     /// Find one installed OTP application's `ebin` directory.
@@ -304,6 +434,54 @@ pub enum OtpToolchainError {
         /// Selected OTP root.
         root: PathBuf,
     },
+
+    /// The installation does not record a version this crate can read.
+    #[error(
+        "OTP root {} records no readable release version (expected releases/<rel>/OTP_VERSION)",
+        .0.display()
+    )]
+    UnreadableVersion(PathBuf),
+
+    /// The installation is a different OTP release than the project pins.
+    #[error(
+        "OTP root {} is release {found}, but this workspace pins {PINNED_OTP_VERSION}; a \
+         differential against a different release proves nothing. Run `mise install`, or set \
+         DREAM_OTP_ROOT to the pinned installation",
+        root.display()
+    )]
+    VersionMismatch {
+        /// Selected OTP root.
+        root: PathBuf,
+        /// The release the installation actually records.
+        found: String,
+    },
+
+    /// The selected installation is not the C BEAM.
+    #[error(
+        "OTP root {} reports emu_flavor `{flavor}`, not `jit`: this is not the C BEAM, so using \
+         it as a differential oracle would compare DREAM against itself",
+        root.display()
+    )]
+    NotCanonicalBeam {
+        /// Selected OTP root.
+        root: PathBuf,
+        /// The flavor the engine reported.
+        flavor: String,
+    },
+}
+
+impl OtpToolchainError {
+    /// Whether this failure means no OTP toolchain is installed at all.
+    ///
+    /// The distinction is the whole point of enforcing the pin. A machine
+    /// without OTP may legitimately skip an optional differential; a machine
+    /// with the *wrong* OTP, or with DREAM's own `erl` resolved as the oracle,
+    /// must fail loudly instead, because skipping and passing are equally
+    /// misleading there.
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Discovery { .. })
+    }
 }
 
 /// Failure while selecting or inspecting an Elixir installation.
@@ -343,6 +521,19 @@ pub enum ElixirToolchainError {
     /// No Elixir applications exposed an `ebin` directory.
     #[error("Elixir root {} has no lib/*/ebin directories", .0.display())]
     EmptyCodePath(PathBuf),
+
+    /// A required reference executable is absent.
+    #[error(
+        "Elixir executable `{name}` is missing under {}; install the `mise.toml`-pinned Elixir \
+         toolchain",
+        root.display()
+    )]
+    MissingExecutable {
+        /// Bare executable name.
+        name: String,
+        /// Selected Elixir root.
+        root: PathBuf,
+    },
 }
 
 enum CodePathError {
@@ -444,6 +635,84 @@ fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a temporary OTP root recording `version` the way a real install
+    /// does, so version checks exercise the same read path.
+    fn root_recording_version(version: &str) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().expect("temporary OTP root");
+        let releases = temp.path().join("releases/29");
+        std::fs::create_dir_all(&releases).expect("releases directory");
+        std::fs::write(releases.join("OTP_VERSION"), format!("{version}\n"))
+            .expect("OTP_VERSION marker");
+        temp
+    }
+
+    #[test]
+    fn the_pinned_version_is_baked_from_mise_toml() {
+        // The build script transports the pin; if that ever silently yields an
+        // empty string, every version check below would vacuously pass.
+        assert!(
+            PINNED_OTP_VERSION.starts_with(|c: char| c.is_ascii_digit()),
+            "PINNED_OTP_VERSION must look like a release, got {PINNED_OTP_VERSION:?}"
+        );
+    }
+
+    #[test]
+    fn an_installation_reports_the_release_it_records() {
+        let temp = root_recording_version(PINNED_OTP_VERSION);
+        let install = OtpInstallation::from_root(temp.path()).expect("valid root");
+        assert_eq!(install.version().unwrap(), PINNED_OTP_VERSION);
+        install
+            .require_pinned_version()
+            .expect("the pinned release is accepted");
+    }
+
+    #[test]
+    fn a_different_release_is_rejected_rather_than_skipped() {
+        let temp = root_recording_version("1.2.3");
+        let install = OtpInstallation::from_root(temp.path()).expect("valid root");
+        let error = install
+            .require_pinned_version()
+            .expect_err("a non-pinned release must not be accepted");
+        assert!(
+            matches!(error, OtpToolchainError::VersionMismatch { ref found, .. } if found == "1.2.3"),
+            "expected a version mismatch, got {error}"
+        );
+        // The distinction that matters: this is not "no toolchain installed",
+        // so a caller's skip path must not swallow it.
+        assert!(
+            !error.is_absent(),
+            "a wrong-version toolchain must not be reported as absent"
+        );
+    }
+
+    #[test]
+    fn a_root_without_a_version_marker_is_unreadable_not_matching() {
+        let temp = tempfile::tempdir().expect("temporary OTP root");
+        let install = OtpInstallation::from_root(temp.path()).expect("valid root");
+        assert!(matches!(
+            install.require_pinned_version(),
+            Err(OtpToolchainError::UnreadableVersion(_))
+        ));
+    }
+
+    #[test]
+    fn only_a_genuinely_absent_toolchain_counts_as_absent() {
+        let absent = OtpToolchainError::Discovery {
+            environment_root: None,
+            erl_error: "no erl on PATH".to_owned(),
+        };
+        assert!(absent.is_absent());
+
+        let impostor = OtpToolchainError::NotCanonicalBeam {
+            root: PathBuf::from("/somewhere"),
+            flavor: "emu".to_owned(),
+        };
+        assert!(
+            !impostor.is_absent(),
+            "DREAM resolved as the oracle must fail loudly, never skip"
+        );
+    }
 
     #[test]
     fn resolves_tools_and_application_code_from_an_explicit_root() {
