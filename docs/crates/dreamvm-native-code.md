@@ -8,6 +8,10 @@ The selected
 defines the executable-product and generation-binding join. This crate now
 implements its closed product, persistent key, and catalog-classification
 vocabulary; later VM-local binding authorities remain outside this slice.
+[ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) selects the
+safe value-only half of the later `TextArtifact` seal while leaving executable
+mapping ownership in the Cranelift adapter. None of its P1 through P4 packets
+is implemented here.
 Public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
@@ -128,6 +132,34 @@ This crate owns none of `CommittedGenerationSeal`, `BindingOpen`,
 `CodeBinding`, or their VM-local identities. It supplies value-only product,
 key, manifest, and descriptor inputs to their runtime owners.
 
+## Selected text-artifact value contract
+
+ADR 0044 reserves a later safe contract in this crate for canonical
+`TextArtifact` identity, checked definition and segment offsets, the exact
+mapping and relocation ledger, and typed platform-unwind disposition. These
+are value and validation types only. They contain no mapping base, integer
+address, raw pointer, function pointer, executable slice, provider, module,
+registration guard, or invocation operation.
+
+The concrete `MappingBacking`, custom `JITMemoryProvider`, unpublished
+artifact owner, and VM-local store remain private to
+`dreamvm-jit-cranelift`. The scheduler's shared `Environment` will retain that
+store only through a lower-layer opaque owner, so this crate does not acquire
+a scheduler or Cranelift dependency.
+
+The selected ledger authenticates local definitions by checked offsets and
+external direct targets by canonical symbol, signature, and ABI fingerprint.
+It records requested allocations, aligned extents, protection-committed page
+intervals, reservation, padding, descriptors, source maps, relocations, and
+platform-unwind bytes. Physical RSS and allocator or kernel overhead remain
+explicitly unavailable. For `LegacyOwningAbi12`, the only initial unwind value
+is typed `NotRegisteredForProduct`; it cannot be inferred from compiler flags
+or represented by an empty optional.
+
+This section selects future ownership and validation. The current C4 A+B
+artifact-key-v2, manifest-v1, and static-selection implementation proves none
+of the mapping, seal, store, generation, or publication packets.
+
 ## Out of scope
 
 ### Out of domain
@@ -135,6 +167,7 @@ key, manifest, and descriptor inputs to their runtime owners.
 - BEAM parsing and source identity. `dreamvm-loader` is their canonical owner.
 - IR lowering, Cranelift construction, object emission, and executable-memory
   ownership. These belong to `dreamvm-jit-cranelift` and later backend adapters.
+  A future safe ledger in this crate does not own or expose the mapped bytes.
 - Module current/old/pending state, code-load transactions, artifact selection,
   and purge. These belong to the code server, scheduler, and execution tier.
 - Application archives and generated-project assembly. `dreamvm-build` and the
@@ -161,6 +194,10 @@ key, manifest, and descriptor inputs to their runtime owners.
   adapter now reconciles their BIF inventory and binds the ordinary
   independent subset only for an exact committed current generation. This
   crate still owns no registry, publisher, or execution path.
+- The ADR 0044 text-artifact ledger waits for P1's real mapping owner and P2's
+  closed-graph seal. Adding stand-alone fields now would create values that can
+  be forged without the sole-owner handoff. A linked raw entry cannot construct
+  the future value.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
 - Material serialization bytes remain producer-owned. The manifest records

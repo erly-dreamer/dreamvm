@@ -17,6 +17,9 @@ The selected
 [native execution contract](../design/native/native-execution-contract.md)
 defines how a later canonical statepoint identity would join a closed native
 product and exact VM-generation binding.
+[ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) selects the
+earlier text-mapping, artifact-seal, and VM-local store sequence. Those packets
+carry no statepoint certificate and do not open this crate's production path.
 
 ## Scope
 
@@ -112,6 +115,13 @@ ADR 0042 reserves ABI major 2 and the `ExecutionWordV1` family without
 constructing an executable product for them. This crate does not choose their
 ABI minor, provider layouts, persistent tag, or statepoint fingerprint.
 
+ADR 0044's typed platform-unwind disposition is a text-lifetime fact, not a
+statepoint or BEAM-exit fact. `NotRegisteredForProduct` does not mean that a
+definition has no semantic unwind, exception, deoptimization, or root
+boundary. A future registered platform unwind table is owned and deregistered
+by `TextArtifact`; this crate continues to own only verified statepoint
+descriptors and semantic reconstruction evidence.
+
 ## Selected compiler observation boundary
 
 The current backend-dataflow audit and its result types remain crate-private,
@@ -140,6 +150,9 @@ binding, scheduler root scope, dispatch table, or generated entry. Runtime
 admission remains closed until the term and storage owners selected by ADR
 0041 exist in production and a production `RunLease`, scheduler-local
 execution-word bank, exact activation spill, and code-binding lease join them.
+ADR 0044 P1 through P3 may therefore complete and reclaim real text while
+every definition still remains ineligible for statepoint-based generated
+admission.
 The first dynamic native root segment must enter ADR 0041's root authority
 under that same lease; external words remain pinned by their exact selected
 storage owners rather than a parallel native owner. The complete statepoint

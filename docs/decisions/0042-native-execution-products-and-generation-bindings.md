@@ -3,6 +3,12 @@
 Status: Accepted
 Date: 2026-08-08
 
+Amended 2026-08-08 by ADR 0044: `TextArtifact` now has a selected sole-owner
+handoff from a custom per-artifact Cranelift provider, an exact mapping and
+relocation ledger, a typed platform-unwind disposition, and a bounded
+non-evicting VM-local store before the generation seal and binding-open join.
+The selected replacement remains inactive and inherits no ADR 0024 evidence.
+
 Amends: ADR 0024 (`unsafe-jit` default), ADR 0034 (scheduler-owned code-load
 transactions), and ADR 0038 (native ABI and persistent artifacts).
 
@@ -130,8 +136,12 @@ identity. They may find reusable analysis or text candidates. They are never a
 VM module-generation identity.
 
 `PersistentArtifactKey` and `TextArtifact` are VM-neutral compiler-product and
-text identities. Compatible generations and VMs may share immutable text, but
-that sharing does not share literals, dispatch, epochs, or purge authority.
+text identities. A conforming `TextArtifact` owns its mapping by value after
+the provider and builder references have been eliminated; all direct local and
+external relocations close in its exact ledger. Compatible generations may
+share an artifact lease, but that sharing does not share literals, dispatch,
+epochs, or purge authority. The first store is VM-local, so cross-VM physical
+sharing remains later work even when identities match.
 
 Every successful load transaction mints a distinct VM-local committed
 generation identity. Loading identical bytes twice in one VM creates distinct
@@ -181,6 +191,24 @@ generation may retain compatible VM-neutral text; it cannot publish a binding.
 No raw pointer, raw address registry, module name, source digest, artifact
 digest, or current-code lookup can mint or reconstruct `BindingOpen`.
 
+### Text ownership precedes generation publication
+
+ADR 0044 orders the remaining C4 work into four non-collapsible packets:
+
+1. P1 proves the custom mapping owner and provider, sole-owner handoff, failure
+   cleanup, and real OS reclaim.
+2. P2 seals a VM-neutral closed graph with exact mapping, definition,
+   relocation, descriptor, source-map, and platform-unwind accounting and no
+   public raw pointers.
+3. P3 retains sealed artifacts in one bounded, non-evicting store rooted once
+   per VM and shared by all of that VM's schedulers.
+4. P4 mints `CommittedGenerationSeal`, consumes late `BindingOpen`, and
+   publishes a complete exact-generation `CodeBinding` once.
+
+The current C4 A+B product/key/manifest classification and static catalog
+selection precede this sequence and prove none of the four packets. No packet
+may use the capability from a later packet to repair an earlier lifetime gap.
+
 ### Artifact failures have typed severity
 
 Artifact selection distinguishes ordinary unavailability from a broken claim
@@ -215,6 +243,11 @@ include reload and purge, current and old code, identical bytes loaded into
 distinct generations, two VMs, stale late compilation, active helpers and
 statepoints, suspended continuations, and shutdown.
 
+The linked retained-static route remains part of the bridge. Exact static
+selection is not a text lease, and a process-image pointer cannot be wrapped as
+a `TextArtifact`. Bridge deletion therefore waits for that route to gain an
+independently owned backing or become incapable of native publication.
+
 ## Consequences
 
 - Exact product equality can no longer be inferred from ABI header
@@ -224,6 +257,8 @@ statepoints, suspended continuations, and shutdown.
 - Persistent executable selection waits for key-v2. Existing key-v1 artifacts
   remain useful as diagnostics and implementation evidence but are not an
   executable compatibility promise.
+- Exact key-v2/manifest-v1 selection does not prove P1 through P4. Text becomes
+  leaseable only after the sole-owner mapping handoff and closed artifact seal.
 - The code-load transaction gains a precise future handoff to native lifetime
   ownership without extending the code-server registry into a compiler or
   text store.

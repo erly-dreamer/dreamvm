@@ -2,7 +2,9 @@
 
 Status: Selected by the
 [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md),
-with the C0 inventory closed and implementation not started.
+with the C0 inventory closed. Exact native product and static catalog
+classification are active, while the replacement unsafe owners in this ledger
+are not implemented.
 
 This is the C0 ledger for unsafe runtime seams that C1, C3, C4, and C5 must
 delete or recertify. It records current code, not permission to add unsafe
@@ -561,6 +563,9 @@ Flags: `GATED`.
   and `execute_jit` transmutes and calls the function. Code dumping also views
   finalized text through a raw slice. Text must be finalized, executable,
   immutable while called, ABI-compatible, and owned longer than every target.
+  The built-in provider intentionally leaks finalized mappings on ordinary
+  drop; only the consuming unsafe `JITModule::free_memory` operation reclaims
+  them.
 - Current gate and default: lowering and memory-provider construction compile
   in safe builds, while raw target construction, `Send`/`Sync`, dump reads, and
   invocation are under `dreamvm-jit-cranelift/unsafe-jit`. The direct crate
@@ -568,13 +573,16 @@ Flags: `GATED`.
 - Present owner and evidence: `dreamvm-jit-cranelift` owns compiler and arena
   lifetime. ADRs 0024 and 0042 name the sole current bridge
   `LegacyPerHookBindingV1` over `LegacyOwningAbi12`; their evidence does not
-  certify a replacement product.
-- Selected future owner or capability: C4 selects independently reclaimable,
-  VM-local, scheduler-shared text artifacts and exact `CodeBinding` leases. C5
-  must select the generated ABI, frame, provider tuple, and entry product in a
-  later ADR.
+  certify a replacement memory owner.
+- Selected future owner or capability: ADR 0044 selects a fresh custom provider
+  per closed graph, a private mapping provenance, artifact-builder/provider
+  `Arc::try_unwrap` handoff to one by-value `TextArtifact` backing, a bounded
+  VM-local scheduler-shared store, and exact `CodeBinding` leases. C5 must
+  select the generated ABI, frame, provider tuple, and entry product in a later
+  ADR.
 - Fresh evidence required: C4 needs reserve, commit, page, fragmentation,
-  sharing, unload, and two-VM accounting. C5 needs fresh ADR 0009 native
+  sharing, failure-terminal, real OS unload, and two-VM accounting. C5 needs
+  fresh ADR 0009 native
   boundary benchmarks, safe execution fallback, ABI and differential tests,
   sanitizer or equivalent checks, and forced reload, purge, and close races.
 - Deletion or recertification condition: delete the per-hook compiler arena,
@@ -591,6 +599,55 @@ Flags: `GATED`.
   (`CURRENT_JIT_COMPILER_ARENA_VIRTUAL_RESERVE_BYTES`), and
   `crates/dreamvm-jit-cranelift/Cargo.toml` (`unsafe-jit`). The selected
   contract is the [native execution contract](native/native-execution-contract.md).
+
+### U13A: planned per-artifact mapping owner and provider
+
+Flags: `PLANNED`.
+
+- Current operation and invariant: no production custom provider,
+  `MappingBacking`, sole-owner handoff, sealed text mapping, or real OS reclaim
+  proof exists. Artifact-key-v2 and static catalog selection do not create
+  these authorities.
+- Current gate and default: ADR 0044 reserves the
+  `dreamvm-jit-cranelift/unsafe-text-artifact-memory` feature. It does not exist
+  yet, remains nondefault, is not implied by `unsafe-jit`, and cannot invoke
+  text without a separately enabled execution path. Feature-off safe
+  compilation and interpreter fallback remain unchanged.
+- Present owner and evidence: ADR 0044 and the code-lifetime packet select the
+  contract only. The pinned Cranelift 0.133.1 provider and finalization APIs
+  prove the handoff seam, not DREAM's future implementation or soundness.
+- Selected future owner or capability: one fresh module temporarily shares one
+  backing between the artifact builder and provider. Finalization converts
+  every entry to a checked offset and captures provider and backend facts. P1
+  then drops the module, unwraps the artifact-builder `Arc`, and moves the
+  backing by value into one unpublished artifact draft. P2 closes all local
+  and product-declared external relocations and seals the exact ledger. Leases
+  retain only the sealed artifact, never the backing separately.
+- Platform-unwind ownership: `LegacyOwningAbi12` seals typed
+  `NotRegisteredForProduct`. A later `Registered` disposition owns independent
+  table bytes and an RAII guard in the artifact, deregisters after the final
+  code lease, and unmaps afterwards.
+- Fresh evidence required: checked reservation and allocation bounds, final
+  protections, instruction-cache and pipeline synchronization, exact page and
+  metadata ledger, pointer-to-offset and relocation mutation rejection,
+  failure injection at every post-reservation terminal, and a baseline Linux
+  OS query proving the complete reservation and every segment remain through
+  an extra lease and disappear after the final lease. Fresh ADR 0009 benchmark,
+  feature-matrix, sanitizer or equivalent, and safe-versus-native evidence
+  precede implementation or activation.
+- Deletion or recertification condition: keep the replacement absent until the
+  evidence packet passes. After activation, recertify only the minimal mapping,
+  `JITMemoryProvider::free_memory` adapter, protection, cache, `Send`/`Sync`,
+  optional unwind-registration, and lease-borrowed invocation kernels. No
+  public raw pointer may survive.
+- Trust, multi-VM, and density risk: a protection error, stale offset, escaped
+  backing owner, premature platform-unwind deregistration, or unmap before the
+  final lease is UB. The first store is VM-local and bounded so no host-global
+  lookup or unbounded virtual reservation is introduced.
+- Exact source evidence: ADR 0044, the
+  [code-lifetime evidence plan](../perf/experiments/code-lifetime-tournament.md),
+  `cranelift-jit-0.133.1/src/backend.rs`, and
+  `cranelift-jit-0.133.1/src/memory/` in the pinned Cargo source.
 
 ### U14: runtime contexts, materialization, raw binding registry, and dispatch
 
@@ -612,7 +669,8 @@ Flags: `GATED`.
   named legacy bridge certify only current hook-local publication.
 - Selected future owner or capability: C4 selects `CommittedGenerationSeal`,
   one-shot `BindingOpen`, exact `CodeBinding`, VM-local generation ownership,
-  and leases. Raw addresses cannot themselves mint publication authority.
+  and leases after ADR 0044's sole-owner artifact seal and bounded VM-local
+  store. Raw addresses cannot themselves mint publication authority.
 - Fresh evidence required: validate complete-generation sealing, exact product
   equality, one-shot binding, duplicate and stale publication rejection,
   concurrent reload and purge, lease-delayed reclamation, two-VM isolation, and
@@ -695,6 +753,9 @@ Flags: `UNGATED`, `GATED` at invocation.
 - Selected future owner or capability: C4 selects key-v2 lookup, exact product
   validation, complete-generation seal, `BindingOpen`, and `CodeBinding`; C5
   must select the generated AOT ABI and statepoint product.
+- Linked process-image text is not an independently owned `TextArtifact` under
+  ADR 0044. It stays in `LegacyPerHookBindingV1` until a conforming backing owns
+  its mapping and reclaim order or the route becomes incapable of publication.
 - Fresh evidence required: prove emitted-source lint posture, symbol and
   manifest equality, duplicate and malformed rejection before publication,
   linker and object-format behavior, exact materials, reload and close, two-VM
@@ -728,6 +789,11 @@ Flags: `INERT`.
 - Present owner and evidence: `dreamvm-native-code` owns the ABI vocabulary,
   manifests, product identity, and registration validation. The current product
   is `LegacyOwningAbi12`; type declarations alone certify no execution path.
+- Selected safe continuation: ADR 0044 assigns this crate only value-level
+  artifact identity, checked-offset ledger, relocation closure, and typed
+  platform-unwind disposition. The concrete mapping, registration guard, raw
+  pointer derivation, and invocation remain in the gated JIT adapter. A safe
+  ledger cannot certify bytes it does not own.
 - Selected future owner or capability: C4 owns exact product identity and
   `CodeBinding`; C5's later ADR must select the entry signature, execution
   frame, provider tuple, statepoint relation, and typed exits.

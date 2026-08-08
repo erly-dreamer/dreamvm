@@ -13,6 +13,10 @@ to every current route that C4 must bind or make incapable of publication.
 Artifact-key-v2 and typed candidate fallback are active. This work preserves
 the current `LegacyOwningAbi12` executable path and does not implement the
 later text owner, generation seal, or binding open.
+[ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
+the custom per-artifact provider, sole-owner `TextArtifact` handoff, bounded
+VM-local store, and P1 through P4 ordering for that continuation. All four
+packets remain inactive.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -320,6 +324,61 @@ compiler unusable and execution falls back to the interpreter. A compiler is
 not reused after such a panic because Cranelift may have left its internal
 module in a partial state.
 
+### Selected per-artifact ownership boundary
+
+ADR 0044 assigns this crate the future concrete mapping half of
+`TextArtifact`. The replacement is reserved as the nondefault
+`unsafe-text-artifact-memory` feature and is not implemented or enabled by
+this scope update. It is separate from `unsafe-jit`, whose current default-on
+evidence covers only `LegacyPerHookBindingV1`.
+
+P1 uses one fresh `JITModule` and one custom `JITMemoryProvider` for one closed
+definition graph. A private artifact builder and the provider temporarily
+share one `Arc<MappingBacking>`. After finalization, this crate validates every
+address as a checked offset, captures the allocation and backend facts for P2,
+drops the module, and uses `Arc::try_unwrap` to move the backing by value into
+one unpublished artifact draft. Only the sealed artifact is then placed in an
+`Arc`. Leases clone the artifact, never its backing.
+
+The custom provider must own reserve, suballocation, protection, instruction
+cache and pipeline synchronization, and unmap. It records exact requested,
+aligned, committed-page, reserved, padding, and protection facts. P2 combines
+them with compiler definition, descriptor, source-map, relocation, and
+platform-unwind facts, then closes the exact ledger. Construction may be
+writable before finalization, but no page is writable and executable at once
+and no entry is invoked before final protection and synchronization. It rejects
+nonempty writable artifact storage and any target outside the closed graph or
+the product-declared stable external inventory. A direct edge to another
+artifact or a VM-local address is forbidden.
+
+The new artifact and store APIs expose only identities, ordinals, checked
+offsets, ledgers, and leases. They return no raw pointer, integer address,
+function pointer, or `'static` executable view. The invocation kernel derives
+an address only while borrowing both the exact artifact lease and the
+generation binding lease.
+
+The platform-unwind value is separate from DREAM's BEAM unwind and typed-exit
+records. `LegacyOwningAbi12` initially seals only
+`NotRegisteredForProduct`. A future registered disposition must keep its table
+bytes and registration guard in the artifact, deregister after the final code
+lease, and unmap afterwards. Cranelift's optional module-borrowed exception
+lookup does not provide that ownership.
+
+Every failure after reservation drops the fresh module and artifact-builder
+references; the last backing owner unmaps partial or finalized ranges. The P1
+proof must observe the mapping through an OS query, retain the by-value artifact
+draft with an extra test-only outer lease that does not clone the backing, and
+observe the complete reservation and every mapped interval absent after the
+final outer lease without dereferencing the stale addresses. Compiler counters
+alone are insufficient.
+
+P3 roots one bounded non-evicting concrete store behind a lower-layer opaque
+owner in each scheduler `Environment`. All hooks for that VM share it. No
+process-global or host-wide store is selected. Safe compilation and the
+interpreter remain available when both executable-memory features are off.
+Implementation or activation waits for fresh ADR 0009 evidence and its feature
+matrix.
+
 ### Compiler backend boundary
 
 Cranelift declaration, definition, wrapper construction, and instruction
@@ -338,6 +397,13 @@ provider tuple before planning. A valid exact module whose plan admits no
 native definitions returns no product and remains interpreter-only; an empty
 plan cannot bypass that closed-schema check, and the backend does not fabricate
 an empty object or manifest.
+
+The active adapter remains the long-lived per-hook bridge. ADR 0044's future
+adapter instead declares one complete graph in one fresh module and hands its
+mapping to an unpublished artifact. The current `JITModule`, its built-in arena
+drop behavior, finalized pointers, and linked-static registrations cannot be
+used as that handoff.
+
 A returned value keeps object bytes and manifest together and provides
 borrowing access or one consuming split for the assembly driver.
 `static_artifact_key` keeps the exact Cranelift version, schema versions,
@@ -1210,6 +1276,8 @@ Fallback is expected rather than exceptional. Important limits include:
   duplicate-source work directly;
 - machine-code lifetime tied to the hook and its Cranelift module rather than
   immediate reclamation at each logical invalidation;
+- no custom per-artifact provider, sole-owner mapping handoff, sealed mapping
+  ledger, VM-local shared text store, or real OS reclaim proof from ADR 0044;
 - no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
 - all allocating and folded UTF commands in `bs_match` remain typed unresolved,

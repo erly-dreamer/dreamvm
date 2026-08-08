@@ -9,12 +9,17 @@ implementation.
 
 [ADR 0042](../../decisions/0042-native-execution-products-and-generation-bindings.md)
 closes the compatibility and lifetime rules that native producers, artifact
-assembly, code loading, schedulers, and generated execution must share. The
-outcome is one safe ordering:
+assembly, code loading, schedulers, and generated execution must share.
+[ADR 0044](../../decisions/0044-per-artifact-native-text-ownership.md)
+closes the earlier executable-mapping and `TextArtifact` handoff. The outcome
+is one safe ordering:
 
 ```text
-VM-neutral source and text
+VM-neutral source and closed graph plan
   -> exact closed execution product
+  -> per-artifact provider finalization
+  -> sole-owner mapping handoff
+  -> sealed closed-graph artifact in one VM-local store
   -> complete committed VM generation
   -> one-shot binding open
   -> unpublished exact-generation binding
@@ -33,16 +38,48 @@ conditions explicit.
 | `RawBeamSha256` | VM-neutral | Equality of complete source bytes | A VM load, current or old status, or code lifetime |
 | `NativeExecutionProduct` | VM-neutral and closed | Exact generated/runtime semantic product | A concrete provider layout or VM binding |
 | `PersistentArtifactKey` | VM-neutral | Exact source, product, compiler, target, and immutable code inputs | A callable generation or successful registration |
-| `TextArtifact` | VM-neutral | Immutable text and text-relative metadata lifetime | Literals, imports, dispatch, epochs, or purge state |
+| `TextArtifact` | VM-neutral | Sole ownership of one immutable mapping, its closed direct-relocation graph, exact ledger, and typed platform-unwind disposition | Literals, imports, dispatch, epochs, purge state, or a platform registration it does not own |
 | `CommittedGenerationSeal` | One VM and load transaction | The complete scheduler publication transaction succeeded | Native text compatibility or permission to publish twice |
 | `BindingOpen` | One binding table, VM generation, and route | One late attempt may construct and publish a binding | Reuse after publication, generation replacement, or purge |
 | `CodeBinding` | One VM generation | Exact literals, imports, helpers, dispatch, epochs, and text lease | Source equality with another generation or host-global state |
 | `CodeBindingLease` | One live use | Binding and required text remain alive through that use | Admission of another definition or generation |
 
 Content equality is intentionally weaker than lifetime identity. Two VMs may
-share source, key, and text while owning different generations and bindings.
-One VM may load identical bytes twice, move the first generation to old, and
-give current and old separate bindings that lease the same text.
+have equal source, key, and canonical artifact identities while P3 owns
+distinct stores, mapping provenance, generations, and bindings. One VM may
+load identical bytes twice, move the first generation to old, and give current
+and old separate bindings that lease the same artifact.
+
+## Frozen C4 text-ownership packets
+
+The remaining C4 text work crosses four boundaries in order:
+
+| Packet | Output authority | Required proof | Still forbidden |
+| --- | --- | --- | --- |
+| P1 | Private custom Cranelift provider plus one recoverable mapping backing | Finalize one complete graph, validate pointers to offsets, drop the module, recover the sole backing by value, and observe OS reclaim after the final owner | Artifact publication, store insertion, generation authority, or raw-pointer escape |
+| P2 | Unpublished VM-neutral sealed `TextArtifact` | Exact product, definition, segment, page, relocation, descriptor, source-map, and platform-unwind ledger with every local and external direct edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
+| P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, close, lease, one-VM, two-VM, and memory conservation pass | Host-wide sharing, eviction, or native publication |
+| P4 | Exact-generation `CodeBinding` published through one consumed `BindingOpen` | Complete committed-generation seal, late revalidation, atomic publication, stale-result rejection, and active and suspended lease conservation | Publication by compile request, source or artifact digest, address, or current-code lookup |
+
+P1's build owner has exactly two temporary references: one held by the artifact
+builder and one inside the provider-owned `JITModule`. After finalization and
+handoff validation, module drop removes the provider reference and
+`Arc::try_unwrap` recovers the artifact-builder backing. Moving that value into
+the artifact draft is the sole mapping-owner handoff. Only the sealed
+`TextArtifact` enters a production `Arc`, and no lease clones the backing
+separately.
+
+P2 exposes identities and checked offsets only. The unsafe invocation adapter
+derives an address while borrowing the exact artifact and binding leases and
+does not return it. `LegacyOwningAbi12` initially records the typed platform
+unwind disposition `NotRegisteredForProduct`. Future registered unwind tables
+must be artifact-owned, registered before leaseability, deregistered after the
+last code lease, and destroyed before unmap. Platform unwind state is distinct
+from BEAM unwind and statepoint reconstruction.
+
+The current C4 A+B artifact-key-v2, manifest-v1, and static catalog-selection
+work proves none of P1 through P4. A linked process-image pointer is not an
+independently owned artifact and remains in the legacy bridge.
 
 ## Closed execution-product selection
 
@@ -147,7 +184,7 @@ seal/open boundary.
 | --- | --- | --- |
 | Validate catalog | Decode canonical key-v2 and manifest-v1, classify inactive or stale entries, reject malformed current identities and duplicates | Typed fallback for unavailable products; fatal for contradictory current products |
 | Stage code | Resolve source, lower, stage with the non-cloneable candidate token, and run `on_load` as ordinary scheduled work | Abort drops only the candidate; no generation seal or binding exists |
-| Prepare VM-neutral text | Find validated static text or compile dynamic text from the lowered source without a VM binding; this work may overlap `on_load` | A compile miss or rejection leaves bytecode execution available; no pending candidate becomes callable |
+| Prepare VM-neutral text | Under P1 through P3, compile one complete graph into a sole-owner sealed artifact and admit it to the bounded VM-local store without a VM binding; static selection alone remains legacy evidence | A compile miss, cap refusal, close, validation failure, or reclaim terminal leaves bytecode execution available; no pending candidate becomes callable |
 | Commit generation | Prevalidate, commit code-server state and NIF bookkeeping, publish dispatch under `code_server -> modules`, increment module generation, then bump code-cache epoch | Any incomplete transaction has no durable committed seal |
 | Seal generation | Mint one VM-local `CommittedGenerationSeal` only after the complete commit transaction | Source and candidate identities cannot substitute for the seal |
 | Open binding | On a late publication request, mint a non-cloneable `BindingOpen` for one binding table, sealed callable current or old generation, and route | No open exists for pending, replaced, purging, or retired code |
@@ -216,6 +253,12 @@ C4 deletes the bridge only after all publication routes either consume this
 transaction or are structurally unable to publish native code. C5 then joins
 the binding lease to production statepoint and execution-word admission.
 
+A linked retained-static entry cannot use the new transaction until it gains
+an independently owned backing that passes P1 and P2. Wrapping its raw address
+or process-image slice is not a transition. Until then it remains part of
+`LegacyPerHookBindingV1`, even though its key and manifest classification is
+exact.
+
 ## Boundary with statepoints and term ownership
 
 The native statepoint owner supplies descriptor identity and verification. It
@@ -242,6 +285,8 @@ and typed catalog classification. It does not:
 - implement `BindingOpen`;
 - activate ABI major 2 or an `ExecutionWordV1` native product;
 - claim that a VM-local shared text owner or generation binding exists;
+- prove P1 provider reclaim, P2 artifact sealing, P3 store ownership, or P4
+  seal/open publication;
 - change a public guide, SDK, or application workflow; or
 - alter term or runtime boundary schemas owned by ADR 0041.
 

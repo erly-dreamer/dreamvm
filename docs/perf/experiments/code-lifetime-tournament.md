@@ -3,12 +3,14 @@
 - **Lever**: Separate immutable native text from VM-generation bindings, then
   prove active, suspended, exit-record, statepoint, and exact-generation
   quiescence with move-only leases.
-- **Status**: Retained safe-Rust shadow protocol candidate. No production text
-  sharing, native publication, independent text reclaim, or purge completion.
-- **Decision**: Keep the explicit bounded host text store and VM-local binding
-  table as an RA-7 protocol candidate. The one-VM mutex and `Arc` ownership
-  shape is shadow-only and is not a selected production layout. Do not promote
-  either authority until the gates in this document are satisfied.
+- **Status**: Retained safe-Rust shadow protocol and ADR 0044 evidence plan. No
+  production text sharing, native publication, independent text reclaim, or
+  purge completion.
+- **Decision**: ADR 0044 selects a custom per-artifact Cranelift provider, a
+  sole-owner `TextArtifact` handoff, and one bounded non-evicting VM-local
+  store. The shadow host store, one-VM mutex, and per-token `Arc` shape remain
+  counterfactuals and are not selected production layouts. Do not promote
+  either shadow authority.
 
 ## Question
 
@@ -25,7 +27,8 @@ module-generation semantics.
 
 RA-7 asks whether both producers can eventually use one lifetime protocol:
 
-1. a host-owned, immutable, VM-neutral `TextArtifact` authority; and
+1. an immutable, VM-neutral `TextArtifact` authority that solely owns its
+   mapping; and
 2. a VM-owned `CodeBinding` authority that leases text and owns every
    generation-sensitive value.
 
@@ -87,6 +90,12 @@ code contains no tournament store, lock, `Arc`, field, branch, or counter.
 The `code-lifetime-tournament-loom` feature replaces synchronization only in
 the shadow module. It does not apply a global `cfg(loom)` to Tokio or the
 Cranelift dependency graph.
+
+The host-store locality is now a retained comparison, not the P3 selection.
+ADR 0044 P3 roots one distinct store in each VM's shared scheduler
+`Environment`. Equal identities in two VMs prove compatibility without
+sharing mapping provenance or an artifact `Arc`. Host-wide sharing remains a
+continuation question.
 
 ## Shareable text identity
 
@@ -306,10 +315,12 @@ code.
   changing binding state.
 - Deoptimization: a future typed exit must transfer the active lease until
   interpreter consumption.
-- VM shutdown: VM entries and publications close and VM bindings drain. Host
-  text remains available to other VMs.
-- Two VMs with equal artifact identity: the VMs share one text reference but
-  retain distinct bindings, contexts, exports, and generations.
+- VM shutdown in the shadow: VM entries and publications close and VM bindings
+  drain. Its host text remains available to other shadow VMs. P3 instead drops
+  that VM's store roots.
+- Two VMs with equal artifact identity in the shadow share one text reference
+  but retain distinct bindings, contexts, exports, and generations. P3 proves
+  the same identity and binding isolation with distinct VM-local artifacts.
 - Generation exhaustion: publication or build fails and never wraps to an old
   capability.
 
@@ -456,15 +467,118 @@ purge, shutdown versus publication, competing-token ABA rejection, two-VM
 isolation, and final text reclaim. It has no compiler or backend dependency and
 does not execute native code.
 
+## ADR 0044 focused evidence sequence
+
+The next evidence uses the real backend owner rather than extending the shadow
+with another simulated mapping. P1 through P4 remain separate review packets.
+
+### P1: provider, handoff, and OS reclaim
+
+The P1 fixture compiles one committed real multi-definition `.beam` closed
+graph produced with the `mise.toml`-pinned OTP through one fresh Cranelift
+0.133.1 `JITModule` and the custom provider. It records the two temporary
+backing references, finalizes, validates every finalized definition address as
+a checked offset, drops the module, succeeds at `Arc::try_unwrap`, and moves
+the backing into one unpublished artifact draft. Test-only ownership counters
+must show no provider or artifact-builder backing after handoff.
+
+The baseline x86_64 Linux test runs in an isolated child. An OS query observes
+the complete reservation and exact executable intervals after finalization.
+After module drop and handoff, a test-only outer lease retains the by-value
+artifact draft without cloning its backing and keeps every interval mapped.
+Dropping the final outer lease makes the reservation and every segment absent
+from the OS map. The child retains only numeric coordinates for the final query
+and never dereferences them. Counter equality without the OS observation fails
+the proof.
+
+Fault injection covers reservation, each allocation kind, graph definition,
+Cranelift relocation and finalization, protection, instruction-cache and
+pipeline synchronization, pointer-to-offset conversion, escaped backing
+detection, and handoff. Every post-reservation P1 failure must produce the same
+final OS absence. A caught finalization panic uses a fresh module and cannot
+poison or leak a later job.
+
+### P2: sealed graph and exact ledger
+
+The P2 fixture checks all definition, segment, protection, page, allocation,
+padding, descriptor, source-map, relocation, and platform-unwind equations.
+Mutation removes, duplicates, reorders, overflows, crosses, or misattributes
+each inventory family. Every mutation rejects the complete artifact without a
+leaseable partial value, and dropping the draft reclaims its mapping.
+
+Local targets must resolve within the artifact's exact definition inventory.
+Direct external targets must resolve to the product-declared process-image
+inventory with exact symbol, signature, and ABI fingerprint. Another
+artifact's address, a VM-local address, an unknown external, and a target
+outside its range reject. Public compile proofs reject raw-address
+construction, pointer extraction, a `'static` executable view, and cloning the
+mapping backing separately from `Arc<TextArtifact>`.
+
+`LegacyOwningAbi12` accepts only typed `NotRegisteredForProduct`. A constructed
+registered disposition without independently owned bytes and an RAII guard
+rejects. When a later product selects registration, fault injection must prove
+partial registration rolls back, final deregistration occurs after the last
+code lease, and unmap occurs after deregistration.
+
+### P3: bounded VM-local store
+
+P3 roots one opaque service in each real scheduler `Environment` and proves
+that all hooks in that VM observe one store identity. Same-key compilation
+singleflights across scheduler threads. Count, reserved, committed, metadata,
+and bounded-outcome caps reject before partial admission. Already stored hits
+remain usable at capacity. Store refusal, cancellation, and close leave no
+partial entry. Close resolves builders, refuses new work, drains binding roots,
+and releases the final artifact when its last lease ends.
+
+The one-VM packet accounts for compile requests, builds, joins, artifacts,
+mapping intervals, committed pages, reservation, metadata, bindings, and every
+lease. The two-VM packet uses identical source and canonical artifact identity
+but distinct store and mapping provenance, and proves that close or purge in
+one VM cannot affect the other. No process-global registry or lookup appears
+in either path.
+
+### P4: generation and publication
+
+P4 reuses the shadow's route and lease matrix against production owners. It
+adds the complete scheduler transaction as the only
+`CommittedGenerationSeal` mint and one late non-cloneable `BindingOpen` for
+each current, old, dynamic, retained, and host publication route. Stale,
+duplicate, purging, retired, foreign-table, wrong-VM, wrong-product, and
+runtime-fingerprint mismatches consume or abandon the open without partial
+publication.
+
+The bridge stays until loader, external fun, host apply, spawn, explicit code
+operations, low-level VM and host loading, dynamic JIT, retained static
+discovery, reload, late compilation, tracing, deoptimization, soft and hard
+purge, and shutdown all use the transaction or cannot publish. Linked static
+text needs its own independently owned backing; a raw process-image entry
+cannot satisfy P1 or P2.
+
+### Fresh unsafe evidence
+
+The replacement cannot inherit ADR 0024's default-on measurements. Its ADR
+0009 packet reruns a named real compute workload against the feature-off safe
+interpreter and requires the standing improvement threshold, while a matched
+replacement-versus-legacy run reports compilation, instructions, latency,
+reserved mappings, committed pages, and cross-scheduler duplicate work. It
+also includes safe-versus-native semantic and pinned-OTP differentials, the
+default-off feature matrix, sanitizer or equivalent coverage, and the OS
+reclaim proof.
+
+No Cargo feature, implementation, production admission, or default change is
+claimed until that packet and a later activation decision land.
+
 ## Production promotion gates
 
 Production work may begin only when all of these gates are met:
 
 1. Every emitted definition supplies a canonical VM-neutral direct-dependency
    closure. Ineligible artifacts remain per-binding and never weaken identity.
-2. The backend exposes independently owned and reclaimable text, with exact
-   committed-page and allocator accounting. The current arena is not relabeled
-   as independently reclaimable.
+2. The custom per-artifact provider completes the sole-owner handoff and real
+   OS reclaim proof, with exact committed-page, reservation, mapping,
+   descriptor, source-map, relocation, and unwind accounting. The current
+   arena and linked process-image text are not relabeled as independently
+   reclaimable.
 3. A retaining binding lease replaces the raw Copy handle as the provenance on
    every native entry, local inheritance, external and dynamic dispatch,
    resume, deoptimization, error, yield, and typed-exit path.
@@ -482,9 +596,9 @@ Production work may begin only when all of these gates are met:
 8. A compact stopped-token tournament passes the 10,000, 100,000, and
    1,000,000 suspended-process density gate without adding a universal process
    field or weakening exact lifetime authority.
-9. A production synchronization and ownership design is selected with
-   contention and memory evidence. The shadow's one-VM mutex and per-token
-   `Arc` shape is protocol evidence only and must not be promoted by inertia.
+9. The selected bounded VM-local store receives contention and memory evidence
+   in a real shared `Environment`. The shadow host store, one-VM mutex, and
+   per-token `Arc` shape remain protocol evidence only.
 
 ## Replacement and shadow deletion gates
 

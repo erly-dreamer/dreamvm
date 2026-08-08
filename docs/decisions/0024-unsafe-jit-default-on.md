@@ -8,6 +8,13 @@ ABI major 2, the reserved `ExecutionWordV1` family, or any replacement unsafe
 boundary. A replacement requires fresh ADR 0009 evidence before activation or
 a default-on decision.
 
+Amended 2026-08-08 by ADR 0044: the default continues to select only the
+`LegacyPerHookBindingV1` executable-memory and publication bridge. The reserved
+`dreamvm-jit-cranelift/unsafe-text-artifact-memory` replacement is nondefault,
+is not implied by `unsafe-jit`, and inherits none of this ADR's measurements.
+It requires fresh ADR 0009 evidence and a later activation or default-on
+decision.
+
 Amends ADR 0009's default-off posture for ONE feature: the `dreamvm-cli`
 `unsafe-jit` feature (the type-specializing Cranelift leaf/loop/recursion JIT)
 joins the binary's default feature set. Builds on ADR 0009 section 5 (the
@@ -82,6 +89,10 @@ can meet.
 - `AbiHeader` prefix compatibility inside the legacy product cannot extend
   this evidence to another execution product. Exact product equality is a
   separate prerequisite under ADR 0042.
+- Keeping the same `LegacyOwningAbi12` product cannot extend this evidence to
+  ADR 0044's replacement mapping owner, reclaim boundary, text store, or
+  publication path. Unsafe ownership changes require their own evidence even
+  when emitted semantics and ABI stay fixed.
 - If a regression class surfaces that the acceptance battery + equivalence
   suite did not catch, the flip is a one-line revert; pre-1.0 there is no
   compat obligation on build flags.

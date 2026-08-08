@@ -9,6 +9,9 @@ Status: Selected supporting inventory for C0 of the
 and the [native execution contract](native-execution-contract.md) own the
 closed-product, complete-generation seal, late binding-open, and legacy-bridge
 rules applied by this inventory.
+[ADR 0044](../../decisions/0044-per-artifact-native-text-ownership.md) owns the
+custom provider, sole-owner artifact handoff, exact mapping ledger, VM-local
+store, and P1 through P4 ordering applied to its text rows.
 
 This document records the current routes that can prepare, compile, register,
 select, bind, publish, retain, retire, or invoke generated native text. It is a
@@ -69,7 +72,7 @@ module-generation capability by itself.
 
 ## C4 and C5 vocabulary at this frontier
 
-The following names come directly from ADR 0042. They are selected contract
+The following names come from ADRs 0042 and 0044. They are selected contract
 roles, not claims that production Rust types exist.
 
 - `NativeExecutionProduct` is a closed VM-neutral semantic product identity.
@@ -82,9 +85,11 @@ roles, not claims that production Rust types exist.
   product. `artifact-manifest-v1` embeds that complete key and separately owns
   one `ArtifactAbiRequirements` provider-prefix record. Exact product equality
   precedes every runtime, code, or frame provider-prefix check.
-- `TextArtifact` owns independently reclaimable immutable text and text-relative
-  metadata. It remains VM-neutral and distinct from source, product, generation,
-  and binding identity.
+- `TextArtifact` owns by value one independently reclaimable immutable mapping,
+  its closed local and external direct-relocation graph, exact page and
+  metadata ledger, and typed platform-unwind disposition. It remains
+  VM-neutral and distinct from source, product, generation, and binding
+  identity. It exposes checked offsets and leases, not raw pointers.
 - `CommittedGenerationSeal` exists only after the complete scheduler-owned
   transaction succeeds: prevalidation and staged-token checks, code-server
   commit and generation NIF bookkeeping, dispatch registration while retaining
@@ -110,6 +115,12 @@ local execution. A current external target cannot be minted from an old frame.
 An explicitly eligible old local generation cannot be mistaken for current
 dispatch. Pending, incompletely committed, aborted, replaced, purging, and
 retired generations never receive the capability.
+
+The current exact product, key-v2, manifest-v1, and static catalog-selection
+work proves none of ADR 0044 P1 provider ownership, P2 artifact sealing, P3
+VM-local store ownership, or P4 generation publication. Linked process-image
+text stays in `LegacyPerHookBindingV1` until it gains an independently owned
+backing or becomes incapable of native publication.
 
 ## Source, commit, and entry routes
 
@@ -472,8 +483,11 @@ retired generations never receive the capability.
   executable pages; VM/generation none. Compiler, target, ABI, definition,
   material, and object facts remain useful evidence but do not establish
   runtime text or generation identity.
-- C4/C5 destination: retain exact-product key-v2/manifest-v1 emission and make
-  linking or loading establish an independently owned `TextArtifact`.
+- C4/C5 destination: retain exact-product key-v2/manifest-v1 emission as
+  source and product evidence. Linking alone cannot establish a
+  `TextArtifact`; a later retained-static backing must independently own its
+  mapping and satisfy ADR 0044 without smuggling in an unselected runtime
+  loader.
 - Fail closed: the public projection and emission seams accept one decoded
   artifact-key-v2 value and compare every dimension with the current provider
   tuple before planning, including when no definition is admitted. Synthetic
@@ -501,9 +515,10 @@ retired generations never receive the capability.
 - Identity: source, key, and product build facts are exact; text becomes
   final-executable linked sections without an independent runtime text owner;
   VM/generation none until later catalog binding.
-- C4/C5 destination: retain canonical exact-product materialization and
-  register linked ranges through a validated, leaseable `TextArtifact` before
-  catalog visibility.
+- C4/C5 destination: retain canonical exact-product materialization. The
+  linked range stays in `LegacyPerHookBindingV1`; it cannot enter the P1 through
+  P4 path until a conforming independently owned backing exists. Catalog
+  validation remains evidence, not a text lease.
 - Fail closed: `artifact-key-v1` is inactive typed fallback. Absent, stale,
   unsupported product/target, and runtime-fingerprint mismatch remain typed
   non-native fallback. Incomplete or malformed exact-current
@@ -535,8 +550,10 @@ retired generations never receive the capability.
 - Identity: source, artifact-key-v2, and product facts are exact; text is a
   linked function address without an owner identity or lease; VM/generation
   none.
-- C4/C5 destination: retain exact-product-before-prefix validation. A
-  registration exposes definitions only through a compatible `TextArtifact`.
+- C4/C5 destination: retain exact-product-before-prefix validation. A future
+  nonlegacy registration exposes definitions only through a compatible
+  independently owned `TextArtifact`; the current linked descriptor cannot
+  construct one from its raw entry.
 - Fail closed: `artifact-key-v1`, absent, stale, inactive, unsupported-product,
   complete-dimension mismatch, and provider incompatibility are typed
   non-native fallback without a partial registration. Malformed canonical
@@ -566,9 +583,10 @@ retired generations never receive the capability.
   catalog view.
 - Identity: source and product are exact for admitted registrations; text is a
   linked process-lifetime address; VM/generation none at installation.
-- C4/C5 destination: retain exact-product-before-prefix catalog validation and
-  install text in an explicit owner. VM hooks receive text/product handles, not
-  a process-global raw catalog, and still need the sealed generation's
+- C4/C5 destination: retain exact-product-before-prefix catalog validation.
+  The process-global linked entry stays legacy until a separate conforming
+  backing exists. VM hooks eventually receive text/product handles rather than
+  a process-global raw catalog and still need the sealed generation's
   `BindingOpen`.
 - Fail closed: `artifact-key-v1` and absent, stale, inactive, unsupported
   product, complete-dimension mismatch, or provider-incompatible candidates are
@@ -639,6 +657,10 @@ retired generations never receive the capability.
   rejection. Independently owned text becomes `TextArtifact`. A scheduler-side
   caller separately requests `BindingOpen`; diagnostic and test compilation
   receives a no-publication capability.
+- ADR 0044 boundary: P1 uses one fresh module and custom provider per complete
+  graph, then drops the module and moves the sole backing by value into the P2
+  artifact. P3 retains it in one bounded store shared by this VM's hooks. No
+  backing `Arc` or pointer escapes the handoff.
 - Fail closed: backend panic, unsupported IR, poisoned compiler, invalid target,
   unavailable independent text owner, or missing complete C5 descriptor cannot
   produce callable text.
@@ -669,6 +691,12 @@ retired generations never receive the capability.
   consumer may pair its `TextArtifact` with `BindingOpen` from the scheduler-side
   sealed-generation owner and install dispatch. Compiler finalization itself
   remains incapable of publication.
+- ADR 0044 boundary: finalization first validates every entry as a checked
+  offset and captures the provider and backend facts. P1 drops the
+  provider-owned module and recovers the sole artifact-builder backing. P2
+  then closes local and product-declared external relocations and seals the
+  exact ledger and unwind disposition. A real OS query, not a compiler counter,
+  proves reclaim after the final artifact lease.
 - Fail closed: no raw pointer enters a registry, cache, or dispatch table before
   exact product validation, independent text ownership, and binding-open
   consumption. A late result for a replaced or retired generation may enter a
@@ -1045,6 +1073,9 @@ retired generations never receive the capability.
   production source, executable text, VM generation, or generated entry.
 - C4/C5 destination: promote proven invariants into production-owned types and
   tests, not by wiring the tournament itself into publication.
+- ADR 0044 selection: the production store is VM-local. The shadow host store,
+  mutex layout, cross-VM shared artifact `Arc`, and per-token `Arc` shape remain
+  counterfactuals. The packet now owns the focused P1 through P4 evidence plan.
 - Fail closed: enabling the feature cannot change runtime admission, cache
   selection, generated execution, or retirement.
 - Deletion prerequisite: delete the tournament after real owners pass its lease
@@ -1077,6 +1108,9 @@ retired generations never receive the capability.
 - Fail closed: shutdown, offline scheduler, late backend result, reused worker
   thread, or dropped VM cannot publish or invoke old bindings. Reclamation waits
   for typed leases, not merely cache drop.
+- ADR 0044 order: close first drains P4 binding roots, then P3 store roots. A
+  registered platform-unwind guard, if a future product has one, deregisters
+  after the last code lease and before P1 unmaps the backing.
 - Deletion prerequisite: remove implicit thread-local VM ownership, global
   address recovery, graveyards, and per-scheduler text after explicit shutdown
   and two-VM teardown tests pass.
@@ -1107,7 +1141,12 @@ retired generations never receive the capability.
   `CommittedGenerationSeal`, late route-typed `BindingOpen`, exact
   generation-local `CodeBinding`, and typed active/suspended leases. AOT keeps
   artifact-key-v2 plus artifact-manifest-v1 exact-product selection before
-  provider-prefix checks and adds independently owned text.
+  provider-prefix checks, but joins this destination only after a separate
+  backing independently owns its text.
+- ADR 0044 boundary: replacement proceeds through P1 custom provider and
+  reclaim, P2 closed artifact seal, P3 bounded VM-local store, then P4
+  generation seal and publication. The current C4 A+B static selection alone
+  crosses none of these boundaries.
 - Fail closed: no component of the named bridge can mint a seal or open, certify
   product equality, or become a permanent compatibility exception. A stale,
   repeated, purging, retired, wrong-VM, or wrong-route open publishes nothing.
@@ -1145,10 +1184,12 @@ an address into callable code.
   generated address is callable.
 - Closure: retain a narrow per-crate feature gate. Native ABI major 2,
   `ExecutionWordV1`, and every replacement unsafe ABI, text-owner, binding, or
-  invocation seam remain unselected and require fresh
+  invocation seam require fresh
   [ADR 0009](../../decisions/0009-feature-gated-unsafe-performance.md) evidence before
-  admission or default-on status. Do not hide C4 admission inside a Cargo
-  feature.
+  implementation, admission, or default-on status. ADR 0044 reserves the
+  nondefault `unsafe-text-artifact-memory` feature for the custom provider; it
+  does not exist yet, is not implied by `unsafe-jit`, and grants no generation
+  or publication authority. Do not hide C4 admission inside a Cargo feature.
 - Risk: default-on CLI composition makes every `OPEN` route production-relevant
   even though safe default crate builds forbid unsafe code.
 
@@ -1264,17 +1305,24 @@ The records cover the requested frontier as follows:
 
 The implementation order forced by this inventory is:
 
-1. Add the scheduler-owned `CommittedGenerationSeal` only after the complete
-   commit, dispatch, generation-increment, and epoch-bump transaction. Keep the
-   code-server candidate generation subordinate, and make direct assembly enter
-   the complete transaction or remain native-incapable.
-2. Split every compiler path at N20 into exact `NativeExecutionProduct` plus
-   independently owned `TextArtifact` construction and a single
-   incapable-by-default publication consumer.
-3. Introduce one bounded VM-local text owner shared by schedulers, then move
-   dynamic and retained lookup to product handles rather than per-hook text.
-4. Build exact `CodeBinding` under `BindingOpen`, including literals, imports,
-   helpers, dispatch, statepoint schema, product definition, and text lease.
+1. P1 splits every compiler path at N20 into one fresh custom provider and
+   module per complete graph. It validates finalized addresses, drops the
+   module, recovers the sole backing by value, and proves failure cleanup and
+   real OS reclaim.
+2. P2 seals exact `NativeExecutionProduct` text as an unpublished closed
+   `TextArtifact` with checked offsets, relocation closure, exact mapping and
+   metadata ledger, typed platform-unwind disposition, and no public raw
+   pointer. Compiler completion remains incapable of publication.
+3. P3 introduces one bounded non-evicting VM-local text owner shared by
+   schedulers, then moves dynamic lookup to product handles rather than
+   per-hook text. Retained static lookup stays legacy until it has an
+   independently owned backing.
+4. P4 adds the scheduler-owned `CommittedGenerationSeal` only after the
+   complete commit, dispatch, generation-increment, and epoch-bump transaction.
+   It builds exact `CodeBinding` under late `BindingOpen`, including literals,
+   imports, helpers, dispatch, statepoint schema, product definition, and text
+   lease. Direct assembly enters the complete transaction or remains
+   native-incapable.
 5. Convert dispatch, cache selection, hook entry, helper calls, statepoints,
    exits, continuations, and standalone harnesses to typed leases.
 6. Close reload, old-code, purge, late-result, tracing, deopt, shutdown,
@@ -1283,9 +1331,10 @@ The implementation order forced by this inventory is:
    per-scheduler text ownership, process-global hook ownership, and any source or
    epoch inference still used as native admission.
 
-The first implementation checkpoint is deliberately narrow: after step 2,
-there must be exactly one place capable of making generated text callable, and
-that place must reject calls lacking exact `NativeExecutionProduct`, a live
-`TextArtifact`, `CommittedGenerationSeal`, and the route's one-shot
-`BindingOpen`. That invariant prevents later cache, statepoint, AOT, and JIT
-work from creating new publication bypasses while C4 and C5 converge.
+The first implementation checkpoint is deliberately narrow: after step 2, the
+new artifact path has no place capable of making generated text callable. After
+step 4, there is exactly one such consumer, and it rejects calls lacking exact
+`NativeExecutionProduct`, a live `TextArtifact`, `CommittedGenerationSeal`, and
+the route's one-shot `BindingOpen`. Those invariants prevent later cache,
+statepoint, AOT, and JIT work from creating publication bypasses while C4 and
+C5 converge.

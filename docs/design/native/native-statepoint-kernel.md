@@ -62,8 +62,10 @@ continuation state are three different contracts.
 This document makes the native-statepoint portion of the
 [runtime authority protocols](../runtime-authority-protocols.md) concrete and
 uses the product and binding order selected by the
-[native execution contract](native-execution-contract.md). It adjudicates the
-candidates retained by the
+[native execution contract](native-execution-contract.md), including the
+per-artifact text handoff selected by
+[ADR 0044](../../decisions/0044-per-artifact-native-text-ownership.md).
+It adjudicates the candidates retained by the
 [running-register storage tournament](../../perf/experiments/register-storage-tournament.md).
 It is constrained by the selected
 [term and heap kernel migration](../term/term-heap-kernel-migration.md), the
@@ -1003,12 +1005,16 @@ Generated machine faults do not unwind into Rust as process exceptions.
 authority protocols and the
 [native execution contract](native-execution-contract.md).
 
-- `TextArtifact` owns immutable text, descriptor tables, source maps, target
-  and CPU identity, compiler flags, exact closed execution product, actual
-  code-affecting helper and statepoint fingerprints, and code offsets. ADR
-  0041's storage owners remain transitive admission gates unless lowering
-  later embeds one. Text owns no VM-local atom index, generation, literal,
-  import, export, helper pointer, dispatch epoch, or process.
+- `TextArtifact` owns by value one immutable mapping after ADR 0044's
+  provider-to-artifact handoff. Its closed graph and exact ledger cover
+  definition offsets, local and external direct relocations, descriptor and
+  source-map extents, target and CPU identity, compiler flags, exact closed
+  execution product, actual code-affecting helper fingerprints, any future
+  selected canonical statepoint fingerprint, and a typed platform-unwind
+  disposition. ADR 0041's storage owners remain
+  transitive admission gates unless lowering later embeds one. Text owns no
+  VM-local atom index, generation, literal, import, export, helper pointer,
+  dispatch epoch, or process.
 - `CodeBinding` owns one VM module generation's literal, import, helper,
   dispatch, and epoch material plus a compatible text lease.
 - `CodeBindingLease` pins that binding for an active activation, runtime helper,
@@ -1020,6 +1026,14 @@ never sufficient provenance. The existing publication shape that retains an
 exact binding with a target is useful foundation; a global raw address registry
 and indefinite graveyard are not the final reclamation protocol.
 
+Platform unwind registration is a different lifetime from DREAM's semantic
+unwind. `LegacyOwningAbi12` initially has the typed artifact disposition
+`NotRegisteredForProduct`; that value does not remove BEAM unwind, exception,
+deoptimization, or statepoint requirements. If a later product registers a
+host unwind table, `TextArtifact` owns its independent bytes and registration
+guard, deregisters after the last binding and text lease, and unmaps only
+afterwards. A module-borrowed table or compiler flag cannot certify that order.
+
 Raw source and artifact digests identify VM-neutral inputs, never a committed
 generation. The future durable generation seal follows the complete scheduler
 commit transaction. A late non-cloneable `BindingOpen` is consumed once to
@@ -1027,6 +1041,12 @@ publish a complete binding after exact product, generation, lifecycle, and
 provider-prefix revalidation. Current and old get separate bindings even when
 they lease the same text. C0 retains `LegacyPerHookBindingV1`; C4 implements
 this handoff and deletes that bridge.
+
+ADR 0044 splits that C4 handoff into P1 provider and real reclaim, P2 closed
+artifact seal, P3 bounded VM-local store, and P4 generation seal and binding
+publication. The current C4 A+B exact-product static selection proves none of
+those packets. Statepoint admission can remain closed while P1 through P3 run
+their ownership proofs; P4 still cannot make a definition statepoint-eligible.
 
 Purge proceeds in this order:
 
@@ -1594,8 +1614,8 @@ ledger gives each bridge one owner and one deletion boundary.
 | Pre-GC detachment of scheduler return, exception, and staged-apply values | Production; `dreamvm-sched` protects values that escaped the current root inventory | Delete after typed exit and result owners are process-resident or contribute sealed dynamic root segments until transfer completes | Detachment can clone graphs or allocate fragments at every boundary; parallel VMs multiply temporary owners |
 | Pending-trap publication and candidate polling | Production; `dreamvm-process` owns the future and index, `dreamvm-sched` owns polling and resume | Retain the readiness index, but delete the native conversion bridge when typed `Suspend { wait }` publishes through the same owner without a second wait protocol | One future and publication entry scale with each parked process; a full-table fallback would be prohibitive at high process counts |
 | Signals, trap candidates, `CodeLoadEpoch`, and `FastResumeProbe`/world-quiet checks | Production but fragmented across interpreter, process table, scheduler, and JIT | Join only after one monotonic interrupt state and descriptor policy prove bounded polls and typed observed reasons | Thread-local probe installation is not a nested multi-VM stack, while sparse native polls risk unfair work between observations |
-| `LegacyPerHookBindingV1`: per-hook `JitCache`, `CompiledFunction`, legacy context binding, `PublishedNativeTarget`, retained-static binding, and dispatch slots | Production; `dreamvm-jit-cranelift` owns dynamic and retained-static publication | C0 retains the complete named bridge. C4 deletes it only after VM-local scheduler-shared `TextArtifact` ownership and late one-shot binding opens publish separate exact-generation bindings for every route, with active and suspended leases covering reload and purge | Scheduler threads duplicate compiled text and caches; each compiler reserves a large code arena, and sequential VMs retain one thread's arena until hook teardown |
-| Process-global artifact-key-v2 catalog followed by scheduler-local retained binding | Production but private AOT; `dreamvm-native-code` owns exact-product registration identity, while `dreamvm-jit-cranelift` owns the catalog, binding, and execution | Keep key-v1 inactive. Replace raw linked text and inferred generation authority after shared text and separate VM-generation bindings pass | One linked inventory is process-global while bindings duplicate per scheduler and VM; interleaved VMs can repeatedly rebuild exact contexts |
+| `LegacyPerHookBindingV1`: per-hook `JitCache`, `CompiledFunction`, legacy context binding, `PublishedNativeTarget`, retained-static binding, and dispatch slots | Production; `dreamvm-jit-cranelift` owns dynamic and retained-static publication | C0 retains the complete named bridge. ADR 0044 P1 through P4 must establish sole mapping ownership, closed artifact sealing, one VM-local store, and late one-shot exact-generation publication for every route. Active and suspended leases then cover reload and purge before deletion | Scheduler threads duplicate compiled text and caches; each compiler reserves a large code arena, and sequential VMs retain one thread's arena until hook teardown |
+| Process-global artifact-key-v2 catalog followed by scheduler-local retained binding | Production but private AOT; `dreamvm-native-code` owns exact-product registration identity, while `dreamvm-jit-cranelift` owns the catalog, binding, and execution | Keep key-v1 inactive. Replace raw linked text and inferred generation authority only after the route has a conforming independently owned backing and separate VM-generation bindings pass | One linked inventory is process-global while bindings duplicate per scheduler and VM; interleaved VMs can repeatedly rebuild exact contexts |
 | Raw-address binding registry and retired-code graveyard | Production compatibility backstops; `dreamvm-jit-cranelift` owns both | Delete after move-only active-frame, helper, exit-record, re-entry, and suspended binding leases make purge quiescence exact | The address registry is global rather than VM-keyed, and graveyard retention is coarse under reload-heavy or multi-VM workloads |
 | Thread-local `JitScratch` plus lazy process X widening | Production; `dreamvm-jit-cranelift` and `dreamvm-interp` own the temporary homes | Delete after the scheduler bank and exact activation spill cover every continuing and exiting path | A native process retains about 8 KiB of X payload; each nested scratch depth requests about 2 KiB of Y homes and 64 KiB of continuation words |
 | `run-transfer-tournament::RunLease` and code-lifetime tournament leases and binding tables | Proof-only; `dreamvm-sched` and `dreamvm-jit-cranelift` own isolated shadow models | Promote their invariants into production capabilities, then delete the tournament implementations after the real migration, purge, and Loom matrices pass | Leaving proof and production structures resident together would create additive metadata and misleading duplicate authority |
