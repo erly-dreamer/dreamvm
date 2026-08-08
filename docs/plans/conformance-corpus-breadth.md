@@ -219,13 +219,17 @@ transitive identifier scan rather than a `_lib` naming convention,
 child against a budget the baseline records. That last one was not theoretical
 — two suites have already exceeded their timetrap under host load.
 
-Six parity gaps were found and fixed from the harvest: the
+Nine parity gaps were found and fixed from the harvest: the
 `'$handle_undefined_function'/2` hook, `progname`'s shape, `re`'s `dupnames`
 (which had been hiding every doctest in every suite), `string:to_float`'s comma
 separator and its exponent rollback, and `erts_debug:unaligned_bitstring/2` —
 whose absence alone accounted for the three `binref` mismatches in
 `binary_module_SUITE`, several `num_bif_SUITE` cases, and every `make_unaligned`
-call across the corpus.
+call across the corpus. Then, once the erts paths were reachable: `spawn/1,3`
+and friends silently truncating an improper argument list instead of raising
+`badarg`, and two defects in `rand:normal/0`'s ziggurat wedge -- shifted
+lookup tables (which panicked at one index and drew from a subtly wrong
+distribution at every other) and a double-applied sign on retries.
 
 ## Known blockers found while harvesting
 
@@ -242,6 +246,13 @@ call across the corpus.
   place: it was recorded before the fixes above and would now assert a stale
   truth, which is precisely what the classification discipline exists to
   prevent. Isolate the trigger, then re-record.
+
+- **Two suites wedge at their LAST case with `driver wedged after the run queue
+  drained`**, `binary_module_SUITE` and `num_bif_SUITE`. Every case before it
+  passes, `socket_registry` is parked in `Waiting`, and it predates the
+  distribution work, so it is a VM shutdown problem rather than a case failure
+  or a harness one. Neither suite can be baselined until it is fixed. Owned by
+  the runtime architecture program's surface, not this plan's.
 
 - **`binary:replace/3,4` does not accept a fun replacement**, where OTP calls
   it. Recorded as a parity-register row. The in-code justification used to read
