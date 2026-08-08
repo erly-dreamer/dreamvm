@@ -1187,13 +1187,47 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   trace has a hole rather than an obvious break, so this needs a
   differential against a live peer, not a unit assertion.
 
-- **Spawn-option `badopt` needs end-to-end proof.** DREAM consumes
-  `SpawnOptList` and routes improper input to `badopt` through
-  `parse_dist_spawn_opts`, but no test has driven a real
-  improper `Opts` across the wire and seen the reply. Add one to
-  `dream_dist_spawn_opts_diff.rs` (both the improper-tail and the non-list
-  shapes, asserting the peer stays in `nodes()` afterwards). Until then the
-  path is only unit-tested against a hand-built term.
+  The arithmetic, read off OTP 29.0.5 so it does not have to be derived
+  again:
+
+  - Sender (`erts_dsig_send_spawn_request`, `dist.c:1855-1875`): bump the
+    serial, emit a `send` event for `{spawn_request, Ref, From, GL, MFA,
+    Opts}` addressed to the peer NODE; bump again, emit a second `send`
+    event whose message is the bare argument list. The control tuple
+    carries the token AFTER both bumps.
+  - Receiver, spawn accepted (`erl_create_process`, `erl_process.c:12838-12872`,
+    the `else` branch with no local parent): decrement the token's serial by
+    one, emit a `receive` event for the same 6-tuple, set the child's clock
+    and lastcnt to the decremented serial, then RESTORE the serial so the
+    argument-list message (delivered to the child as an ordinary message)
+    carries the undecremented value.
+  - Receiver, spawn refused (`dist.c:2940-2965`, the `dist_spawn_error`
+    label): the same decrement plus `receive` event, then `LastCnt = Serial`,
+    then `erts_seq_trace_update_node_token` before emitting the `send` event
+    for `{spawn_reply, Ref, error, Reason}`. The reply's control tuple
+    carries that token.
+
+  DREAM already has the token primitives this needs
+  (`Process::advance_seq_trace_for_send`, `inherit_seq_trace_token`,
+  `set_seq_trace_serial`) and `erly-erldist` already codecs ops 30/32 with
+  the `trace_token` field, so the work is threading the token through
+  `DistEvent::SpawnRequest`, `PendingDistSpawnRequest`, the reply path, and
+  the two `client.rs` senders -- plus deciding how DREAM's receiver, which
+  decodes the argument list in the router rather than delivering it to the
+  child as a message, expresses OTP's second seq-trace message.
+
+- **A wire-level improper spawn `Opts` is unreachable from a conforming
+  sender.** `dream_dist_spawn_opts_diff.rs` now drives the improper-tail and
+  non-list shapes end to end and pins that both raise `badarg` in the CALLER
+  and leave the peer in `nodes()`, matching OTP. That is as far as a released
+  VM can go: OTP's sender walks the option list and ends with
+  `if (!is_nil(list)) goto badarg;` (`dist.c:5971`), so no
+  `DOP_SPAWN_REQUEST` carrying an improper `Opts` is ever built. The
+  receiver's `badopt` arm therefore only defends against a non-conforming
+  peer and stays unit-tested. Reaching it end to end needs a hand-built
+  distribution controller (`erlang:setnode/2` plus `dist_ctrl_put_data`)
+  emitting a frame no released VM produces -- worth building only alongside
+  other malformed-frame receiver coverage, not for this arm alone.
 
 - **erly's node does not auto-reply `badopt` to a bad spawn request.** The
   improper tail now reaches `SpawnOpts::improper_tail` instead of killing

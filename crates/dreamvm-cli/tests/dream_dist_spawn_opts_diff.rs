@@ -29,6 +29,25 @@
 //! A valid-but-unmodelled option (`{priority, high}`) rides alongside in both
 //! directions so the change cannot pass by rejecting everything.
 //!
+//! # Malformed option lists stop at the sender
+//!
+//! An improper-tail or non-list `Opts` never reaches the wire from a
+//! conforming node. OTP's sender walks the list itself and ends with
+//! `if (!is_nil(list)) goto badarg;` (`erts_internal_dist_spawn_request_4`,
+//! `dist.c:5970`), so `spawn_request/5` raises `badarg` in the CALLER before a
+//! `DOP_SPAWN_REQUEST` is built. The `SEND_IMPROPER` / `SEND_NONLIST` probes
+//! pin that, and the liveness check after them pins the part that could
+//! plausibly go wrong: a caller-side `badarg` must not disturb the connection.
+//!
+//! The consequence for the receiver is worth stating, because it bounds what
+//! any test can reach: the receiver's improper-`Opts` arm
+//! (`erts_parse_spawn_opts` returning `badopt`, mirrored by DREAM's
+//! `parse_dist_spawn_opts`) is defence against a NON-conforming sender and
+//! cannot be provoked by driving OTP or DREAM. Exercising it end-to-end would
+//! need a hand-built distribution controller (`erlang:setnode/2` plus
+//! `dist_ctrl_put_data`) emitting a frame no released VM produces; until then
+//! it stays covered by the router's unit test.
+//!
 //! # Topology
 //!
 //! A single OTP peer node `P` (an `erl` relay loop on a private epmd) is the
@@ -152,6 +171,9 @@ const PROBES: &[&str] = &[
     "RECV_UNKNOWN=",
     "PEER_STILL_CONNECTED=",
     "RECV_PRIO=",
+    "SEND_IMPROPER=",
+    "SEND_NONLIST=",
+    "PEER_STILL_CONNECTED_AFTER_MALFORMED=",
 ];
 
 /// The node-under-test eval, parameterised by this node's short name and the
@@ -180,6 +202,11 @@ fn eval_src(uname: &str, peer_node: &str) -> String {
          io:format(\"RECV_UNKNOWN=~p~n\",[Back([{{sideways,1}}])]), \
          io:format(\"PEER_STILL_CONNECTED=~p~n\",[lists:member('{peer_node}', nodes())]), \
          io:format(\"RECV_PRIO=~p~n\",[Back([{{priority,high}}])]), \
+         Try=fun(Opts) -> try Ask(Opts) catch C:E -> {{C,E}} end end, \
+         io:format(\"SEND_IMPROPER=~p~n\",[Try([{{sideways,1}}|bad])]), \
+         io:format(\"SEND_NONLIST=~p~n\",[Try(notalist)]), \
+         io:format(\"PEER_STILL_CONNECTED_AFTER_MALFORMED=~p~n\",\
+                   [lists:member('{peer_node}', nodes())]), \
          halt(0)."
     )
 }
@@ -282,6 +309,20 @@ fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
     assert_eq!(
         otp_map["RECV_PRIO="], "ok",
         "OTP sanity: {{priority, high}} is inside the accepted set\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["SEND_IMPROPER="], "{error,badarg}",
+        "OTP sanity: the sender walks the option list itself and refuses an \
+         improper tail before anything reaches the wire\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["SEND_NONLIST="], "{error,badarg}",
+        "OTP sanity: a non-list Opts is refused by the sender\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["PEER_STILL_CONNECTED_AFTER_MALFORMED="], "true",
+        "OTP sanity: a locally-refused option list is a caller error, not a \
+         connection fault\n(full: {otp_out:?})"
     );
 
     // --- DREAM under test, same peer. ---

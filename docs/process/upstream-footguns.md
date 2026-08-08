@@ -528,6 +528,15 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `badopt` REPLY on a live connection. `invalid_message` is reserved for
   structural faults: wrong control-tuple arity, a non-external ref or pid, a
   non-pid group leader, a malformed MFA.
+- **...but the improper-list arm is unreachable from a conforming sender.**
+  The receiver's `1` return code exists for a peer that does not follow the
+  protocol. A released VM never emits such a frame: the sender's own option
+  walk ends with `if (!is_nil(list)) goto badarg;` (`dist.c:5971`), so an
+  improper-tail or non-list `Opts` raises `badarg` in the CALLER of
+  `spawn_request/5` before a `DOP_SPAWN_REQUEST` is built. Reading the
+  receiver code alone suggests an end-to-end test can drive it; it cannot,
+  and treating that as a coverage failure sends you looking for a bug that
+  is not there.
 - **DREAM behavior:** the sender forwards unintercepted options untouched and
   `badopt`s a malformed `{reply,_}` / `{link,_}` / `{monitor,_}` locally
   without reaching the wire; the receiver validates the closed set in
@@ -536,8 +545,11 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   connection untouched.
 - **Mitigation and proof:** `dream_dist_spawn_opts_diff.rs` drives both
   directions against a live OTP peer and checks the peer is still in `nodes()`
-  after the refusal, without sending anything that could re-establish it; the
-  accepted/rejected matrix is a table-driven unit test in
+  after the refusal, without sending anything that could re-establish it. The
+  same battery drives the improper-tail and non-list shapes and pins that they
+  raise `badarg` in the caller and leave the connection up, which is the whole
+  of what a conforming sender can produce; the accepted/rejected matrix and
+  the receiver's improper-list arm are table-driven unit tests in
   `dreamvm-process/src/table.rs`.
 - **Real upstream bug?** No, except that the dead `opts_error > 1` guard
   actively misleads a reader into implementing a connection kill.
