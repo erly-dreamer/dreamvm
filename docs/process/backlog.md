@@ -387,55 +387,67 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **`erlang:trace/3` returns 0 for a live process, flaking `check-ported-nif`.**
-  The `ported NIF differential` preflight stage fails intermittently on the
-  Rustler leg. The harness diagnostic is bare (`Error! Failed to eval:` with no
-  reason, matching OTP's `erl`), which hides the cause; wrapping the same
-  expression in a `try` gives it:
+- **`erlang:trace/3` reports 0 matched for a live sibling-owned process.**
+  On a concrete pid, `erlang:trace/3` only finds the target if it is resident
+  in the *calling scheduler's* process table. `apply_trace_to_pid`
+  (`crates/dreamvm-bif-erlang/src/trace.rs`) does `table.get_mut(pid)` and
+  returns `None` on a miss, which `apply_trace_spec` turns into `Ok(0)`. At
+  N>1 a live process is routinely homed on a sibling scheduler, so the BIF
+  answers "nothing matched" for a process that plainly exists. OTP returns 1.
+
+  `ProcessTable::is_alive_observed` already documents exactly this split and
+  handles it -- on a local miss it consults the node-global `live_set` "because
+  at N>1 a genuinely-live process may be homed on / stolen onto a sibling".
+  `erlang:is_process_alive/1` goes through that path; the tracer does not. The
+  two BIFs therefore disagree about the same pid, durably.
+
+  Proof, on the assembled ported-NIF Rustler executable:
 
   ```text
-  error:{badmatch,0}
-    Elixir.PortedNif.rustler_logger_dependency_probe/0  lib/ported_nif.ex:825
+  proxy=<0.28.0> alive_before=true trace=0 alive_after=true proxy_now=<0.28.0> same=true
   ```
 
-  Line 825 is `1 = :erlang.trace(proxy, true, [:receive, {:tracer, self()}])`,
-  and the line above it has already asserted `is_pid(proxy)`. So `trace/3`
-  reported zero matched processes for a pid it had just resolved through
-  `Process.whereis(:logger_proxy)`. OTP returns the number of matched
-  processes, which is 1 for a live pid.
+  Same pid, alive on both sides of the call, and `trace/3` still returned 0.
+  Retrying six times in one VM gives all-1 or all-0 -- decided at boot by where
+  `logger_proxy` is homed relative to the caller, not a race. Forcing `+S 1`
+  makes it pass 5/5, since every process is then self-owned; the default
+  scheduler count fails about half of all boots.
 
-  Reproduce with the assembled Rustler executable, copied into an empty
-  directory and run the way `check_source_free_erl_eval` does -- `env_clear`
-  with only `PATH`, `HOME`, and an empty `ERL_LIBS`, from that directory. The
-  environment matters: running it with an inherited environment passes, which
-  is why an earlier by-hand attempt looked clean. In that clean environment the
-  full harness expression failed 6 runs out of 8.
+  This is what flakes the `ported NIF differential` preflight stage:
+  `PortedNif.rustler_logger_dependency_probe/0` asserts
+  `1 = :erlang.trace(proxy, true, ...)` at `ported_nif.ex:825` and dies with
+  `{badmatch,0}`. The stage reported only `Error! Failed to eval:` with no
+  reason, so the cause was invisible until the expression was re-run inside a
+  `try`. It reproduces only under the harness's cleared environment
+  (`env_clear` with just `PATH`, `HOME`, empty `ERL_LIBS`, run from a temp
+  directory) -- 6 failures in 8 runs there, 0 in 10 with the probe alone.
 
-  It is a race, not a deterministic state corruption. The probe alone passes
-  10/10 (including after `logger:remove_handler(default)`), and walking the
-  preceding probes one at a time while re-checking `erlang:trace/3` after each
-  shows `trace=1 alive=true` at every step. Only the full expression, with all
-  probe results bound and live, loses the race.
+  Fix: resolve the target the way liveness already does before giving up --
+  either route the flag write to the owning scheduler (the mechanism migration
+  and signal delivery already use) or record the tracee in the VM-global
+  session registry and let the owner pick the flags up. Do not paper over it by
+  returning 1 without applying the flags; the count and the effect have to
+  agree. `erlang:trace(all|processes|existing, ...)` is *not* known to be
+  affected -- it matched 232/232 in a direct check -- so scope a fix to the
+  concrete-pid arm unless a test shows otherwise.
 
-  Not yet established: whether `logger_proxy` genuinely dies between the
-  `whereis` and the `trace`, or whether DREAM's `trace/3` can report 0 for a
-  live process. Those need different fixes -- the first is the example's race
-  to lose, the second is a BEAM-compatibility bug. Settle that before touching
-  either. Independently, `check_source_free_erl_eval` should capture the
-  failure reason rather than only echoing the expression; the current
-  diagnostic sends the reader to bisect an expression by hand. The
+  Two things worth fixing alongside it: `check_source_free_erl_eval` should
+  capture the failure reason rather than echoing the expression, and the probe
+  itself would be a better regression test if it asserted against OTP rather
+  than a bare `1 = ...` match.
+- **Free the code-operation lane across the whole `on_load` hook phase.** The
   query-starvation half is fixed: read-only operations no longer queue behind
-  an in-flight load, which is what deadlocked `code:ensure_loaded(crypto)`.
-  A hook that issues a *mutating* code operation still wedges, because
+  an in-flight load, which is what deadlocked `code:ensure_loaded(crypto)`. A
+  hook that issues a *mutating* code operation still wedges, because
   `ActivePhase::Hook` keeps the lane while the hook runs arbitrary BEAM code.
   Nothing on the OTP boot path does this today, so it is latent rather than
   live. The complete fix is to stop treating a hook-phase operation as lane
-  occupancy at all -- it is waiting on BEAM execution, not on the code-service
+  occupancy at all -- it waits on BEAM execution, not on the code-service
   worker -- and let the queue advance, which is what OTP's `code_server` does
   across `schedule_on_load`. Per-module safety is already held by the autoload
   flight registry and `stage_module`'s rejection of a second candidate. Care
-  needed around `HookContinuation::EnsureMany`, which currently reinstates the
-  operation as active while walking its remaining modules, and around
+  needed around `HookContinuation::EnsureMany`, which reinstates the operation
+  as active while walking its remaining modules, and around
   `cancel_code_operation_if_needed`, which assumes a single active slot.
 - **Version-stamp tooling (mirrors erly ADR 0039).** The OTP 29.0.1 ->
   29.0.5 bump's hardest bug was a stale `PINNED_ERTS_VERSION` silently
