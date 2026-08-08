@@ -216,22 +216,27 @@ replaced without reopening the ownership contract.
 
 ### OTP parity closure - active
 
-The parity register is well maintained, but its remaining work was ordered by
-subsystem rather than by impact, and the highest-severity gaps sat outside it: a
-missing off-heap binary collection trigger that lets binary-heavy processes grow
-without bound, and a post-fullsweep sizing deviation resting on a misquoted OTP
-constant. Two rows were also classified as externally blocked when their blockers
-are internal substrate DREAM has not built.
+The program closes remaining pinned-OTP parity gaps in impact order, taking
+silent wrong behaviour ahead of loudly-missing capability, and stays clear of the
+structural work above. The [parity register](../reference/otp-parity-gaps.md) is
+the scoreboard: a gap closes when a differential against pinned OTP proves it.
 
-The program reorders the remaining gaps so that silent wrong behaviour precedes
-loudly-missing capability, and bounds itself away from the structural work above.
-The binary collection trigger leads. The socket cluster - Unix-domain datagrams,
-raw and seqpacket types, SCTP, `gen_sctp`, and the remaining modern message and option
-surface - runs as one program over a domain-generic seam that already exists
-rather than four lanes. Scheduler fairness reuses the yielding continuation
-machinery that external calls already have. Only the debugger's suspend-point
-register snapshot and interleaved stack view are held, on the register-storage
-and call-convention decisions respectively. See the
+Seven ADDRESS rows are open and the VERIFY section is empty. Each open row
+carries a stated blocker rather than a deferral. Two debugger substrates - the
+suspend-point register snapshot and a frame view over DREAM's separate call and
+Y stacks - wait on the register-storage and call-convention decisions above.
+`gen_sctp`'s address-bearing options wait on encoding kernel structures whose
+`packed, aligned(4)` layout a mis-encode would silently satisfy. The
+healed-partition hand-back waits on a harness that can sever a link without the
+seed dialer redialing. The rest - the modern socket option levels behind
+`setopt_native`/`getopt_native`, a post-boot cookie reaching the inbound
+handshake, the remaining un-yielded native bodies, and sequential-trace tokens on
+distributed spawn - are unblocked.
+
+The highest-leverage next step is not a row. It is generalising the
+option-and-key-level sweep the inet work demonstrated: an accepted-but-ignored
+option is invisible to an exported-name check, and that class is where the
+register's blind spots live. See the
 [OTP parity closure plan](../plans/otp-parity-closure.md).
 
 ## Parallel obligations
