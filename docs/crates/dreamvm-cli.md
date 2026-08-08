@@ -447,6 +447,23 @@ entry and record into same-directory recovery storage. If a concurrent change
 prevents rollback, the diagnostic names the recovery directory instead of
 overwriting the new file.
 
+`dreamvm link --release-root REL` targets an assembled release's own bundled
+ERTS instead of a plain directory. A release built with bundled ERTS bakes an
+absolute `ERTS_BIN="$SCRIPT_PATH"/../../erts-<vsn>/bin/` into every generated
+script, so leading `PATH` with DREAM never reaches it. The overlay replaces
+what lives in that one directory: `releases/start_erl.data` names the ERTS
+version, each DREAM-implemented program there is renamed to
+`<name>.erts-displaced`, and a DREAM entry takes its place. Only the programs
+that ERTS itself shipped are taken over, so the release does not gain `mix` or
+`iex` entries it never had. The generated scripts stay byte-identical, which a
+rewrite of those scripts would not: the release tool regenerates them on every
+build. `--revert` restores the displaced programs and removes the DREAM
+entries; `--list` reports both directions without touching the tree. A release
+with no `erts-<vsn>/bin` is refused with the reason, because leading `PATH`
+already reaches that shape. The differential builds a real bundled release and
+runs the same unmodified `bin/<app>` script on its C ERTS, on DREAM through the
+overlay, and on C ERTS again after `--revert`.
+
 CLI-started VMs put these entry points on their BEAM-owned `PATH`. In inherited
 mode, an installed tree can reuse its adjacent entries. A standalone
 application binary uses a private temporary command directory for the VM

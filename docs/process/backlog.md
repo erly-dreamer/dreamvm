@@ -490,8 +490,9 @@ first, and then rebuild DREAM against the result.
   `rpc`, `remote`, `daemon`, and `daemon_iex` are covered, and the detached forms
   use installed `run_erl`/`to_erl` entries, which now cover run_erl's whole
   command grammar (foreground and detached, directory and explicit pipe names).
-  Remaining work is: an overlay or documented rewrite for scripts that select a
-  bundled C ERTS; full standalone `erl_call` compatibility; and the real `heart`
+  Releases that bundle C ERTS are covered by `dreamvm link --release-root`,
+  which overlays the bundled `erts-<vsn>/bin` and can be reverted. Remaining
+  work is: full standalone `erl_call` compatibility, and the real `heart`
   watchdog below. Keep these as separate sub-lanes rather than reopening
   generated-script execution generally.
 - **`heart` real watchdog.** Heartbeat-monitored auto-restart supervisor: needs a

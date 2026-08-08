@@ -126,11 +126,40 @@ application-specific shell logic.
 ## The generated `bin/my_app` script
 
 Mix's default release includes ERTS, so its generated script selects the C BEAM
-copied into `erts-<version>/bin/`. Use the native `dreamvm daemon` command above
-for an existing bundled release.
+copied into `erts-<version>/bin/`. That selection is an absolute path baked
+into the generated scripts, so putting DREAM first on `PATH` does not reach it.
+There are three ways to run such a release, in increasing order of how much
+they change the artifact.
 
-For a release intended to select DREAM through its unmodified generated script,
-leave ERTS out of the artifact:
+Use the native `dreamvm daemon --release-root` command above to leave the
+release untouched.
+
+Overlay the bundled runtime to make the release's own scripts select DREAM:
+
+```bash
+dreamvm link --release-root /opt/my_app
+/opt/my_app/bin/my_app start
+```
+
+This replaces the DREAM-implemented programs in `/opt/my_app/erts-<vsn>/bin`
+with entries that start DREAM, keeping each displaced ERTS program next to its
+replacement as `<name>.erts-displaced`. Every generated script stays
+byte-identical, so a later `mix release` does not have to be re-patched, and
+`--list` shows what would change without touching anything. Restore the C
+runtime with:
+
+```bash
+dreamvm link --release-root /opt/my_app --revert
+```
+
+The overlay covers only the programs DREAM implements: `erl`, `erlc`,
+`escript`, `ct_run`, `dialyzer`, `typer`, `run_erl`, and `to_erl`. The rest of
+the bundled ERTS, including `beam.smp`, `erlexec`, `heart`, and `erl_call`,
+is left in place and unused once `erl` starts DREAM. Because the overlay edits
+the deployed tree rather than the build, re-run it after each redeployment.
+
+Or leave ERTS out of the artifact, so the unmodified generated script resolves
+its runtime from the target `PATH`:
 
 ```elixir
 releases: [

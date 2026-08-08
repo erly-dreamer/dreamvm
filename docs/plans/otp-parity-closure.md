@@ -228,8 +228,17 @@ item is the same class in two other places.
 
 ### Release and runtime tooling
 
-- [ ] A script overlay or documented rewrite for generated releases that select a
-  bundled C ERTS.
+- [x] A script overlay or documented rewrite for generated releases that select a
+  bundled C ERTS. Overlay, not rewrite: the generated scripts bake an absolute
+  `ERTS_BIN` into themselves and the release tool regenerates them on every
+  build, so a rewrite would have to be reapplied each time while an overlay of
+  the one directory they point at leaves them byte-identical. `dreamvm link
+  --release-root REL` displaces each DREAM-implemented ERTS program to
+  `<name>.erts-displaced` and installs a DREAM entry; `--revert` restores the
+  tree exactly. Locked by a differential that runs the same unmodified
+  `bin/<app> start` on the bundled C ERTS, on DREAM through the overlay, and on
+  C ERTS again after the revert, plus the detached `daemon` route through the
+  overlaid `run_erl`.
 - [x] `run_erl` foreground and explicit custom-pipe forms. Both dimensions are
   independent and both now run: `-daemon` or foreground, `pipe_dir/` or an
   explicit pipe base name. A grammar differential runs every combination on the

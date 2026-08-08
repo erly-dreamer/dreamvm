@@ -263,6 +263,168 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
     }
 }
 
+/// A release that bundles C ERTS bakes an absolute
+/// `ERTS_BIN="$SCRIPT_PATH"/../../erts-<vsn>/bin/` into every generated
+/// script, so leading `PATH` with DREAM never reaches it. `dreamvm link
+/// --release-root` overlays that one directory instead of rewriting the
+/// scripts, which the release tool would regenerate on the next build.
+///
+/// The same unmodified `bin/<app>` script is run three times on the SAME
+/// release: on its bundled C ERTS (the oracle), after the overlay (DREAM), and
+/// after `--revert` (C ERTS again). All three must agree, and the reverted
+/// tree must be byte-identical to the one that was assembled.
+#[cfg(unix)]
+#[test]
+fn bundled_erts_release_runs_on_dream_through_the_link_overlay() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
+        return;
+    };
+
+    let work = support::tempdir("mix-release-erts-overlay");
+    let rel = build_release(&work, &otp_root, &elixir_root);
+    let erts_bin = rel.root.join("erts-17.0.5").join("bin");
+    assert!(
+        erts_bin.join("erl").is_file(),
+        "the default release shape must bundle ERTS at {}",
+        erts_bin.display()
+    );
+
+    // The generated script must select the bundled runtime even with nothing
+    // but the system PATH; that is exactly why the overlay exists.
+    let system_path = "/usr/bin:/bin";
+    let bundled_before = erts_bin_digest(&erts_bin);
+    let oracle = relboot_lines(&run_release(&rel, "start", system_path));
+    assert!(
+        !oracle.is_empty(),
+        "the bundled-ERTS release did not boot on its own C ERTS"
+    );
+
+    let overlay = Command::new(dream_bin())
+        .arg("link")
+        .arg("--release-root")
+        .arg(&rel.root)
+        .output()
+        .expect("run dreamvm link --release-root");
+    assert!(
+        overlay.status.success(),
+        "dreamvm link --release-root failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&overlay.stdout),
+        String::from_utf8_lossy(&overlay.stderr)
+    );
+    assert!(
+        erts_bin.join("erl").is_symlink(),
+        "the overlay must take over the bundled erl entry"
+    );
+    assert!(
+        erts_bin.join("erl.erts-displaced").is_file(),
+        "the displaced ERTS program must be kept beside its replacement"
+    );
+
+    let overlaid = relboot_lines(&run_release(&rel, "start", system_path));
+    assert_eq!(
+        overlaid, oracle,
+        "the unmodified generated script must produce the same observations on \
+         DREAM as on the bundled C ERTS"
+    );
+
+    // The detached route goes through the overlaid `run_erl` in the same
+    // directory. The fixture halts itself, so its observations reach the
+    // rotating log before the FIFO pair is removed.
+    let launch = Command::new(rel.root.join("bin/relprobe"))
+        .arg("daemon")
+        .env("PATH", system_path)
+        .env("RELEASE_DISTRIBUTION", "none")
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("launch the overlaid release daemon");
+    assert!(
+        launch.status.success(),
+        "overlaid release daemon failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&launch.stdout),
+        String::from_utf8_lossy(&launch.stderr)
+    );
+    let log = rel.root.join("tmp/log/erlang.log.1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        if contents.contains("RELBOOT:shutdown=clean") {
+            assert!(contents.contains("RELBOOT:greeting=runtime_hello"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the overlaid release daemon did not complete through run_erl:\n{contents}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let revert = Command::new(dream_bin())
+        .arg("link")
+        .arg("--release-root")
+        .arg(&rel.root)
+        .arg("--revert")
+        .output()
+        .expect("run dreamvm link --revert");
+    assert!(
+        revert.status.success(),
+        "dreamvm link --revert failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
+    assert_eq!(
+        erts_bin_digest(&erts_bin),
+        bundled_before,
+        "--revert must restore the bundled ERTS directory exactly"
+    );
+    assert_eq!(
+        relboot_lines(&run_release(&rel, "start", system_path)),
+        oracle,
+        "the reverted release must boot on its bundled C ERTS again"
+    );
+}
+
+/// Run a generated release command with only the system `PATH`, so nothing but
+/// the release's own `ERTS_BIN` can select a runtime.
+#[cfg(unix)]
+fn run_release(rel: &Release, command: &str, path: &str) -> String {
+    let mut cmd = Command::new(rel.root.join("bin/relprobe"));
+    cmd.arg(command)
+        .env("PATH", path)
+        .env("RELEASE_DISTRIBUTION", "none")
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("RUST_LOG", "off");
+    String::from_utf8_lossy(&run_bounded(cmd, "generated release command")).into_owned()
+}
+
+/// A name-and-kind census of the bundled ERTS directory, enough to prove
+/// `--revert` restored it: every entry name, whether it is a symlink, and the
+/// size of each regular file.
+#[cfg(unix)]
+fn erts_bin_digest(erts_bin: &Path) -> Vec<String> {
+    let mut rows: Vec<String> = std::fs::read_dir(erts_bin)
+        .expect("read the bundled ERTS bin")
+        .map(|entry| {
+            let entry = entry.expect("bundled ERTS entry");
+            let metadata = entry.metadata().expect("bundled ERTS entry metadata");
+            let kind = if entry
+                .file_type()
+                .expect("bundled ERTS entry type")
+                .is_symlink()
+            {
+                "symlink".to_owned()
+            } else {
+                format!("file:{}", metadata.len())
+            };
+            format!("{} {kind}", entry.file_name().to_string_lossy())
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 /// The release-wrapper environment the `bin/<app> start` script exports before
 /// invoking the BEAM. `Config.Provider`'s `sys.config` init references
 /// `{system,<<"RELEASE_ROOT">>,...}` and `{system,<<"RELEASE_SYS_CONFIG">>,...}`,
