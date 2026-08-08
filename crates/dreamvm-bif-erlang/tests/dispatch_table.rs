@@ -369,6 +369,13 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "erl_prim_loader"
                     | "gen_tcp"
                     | "gen_udp"
+                    // The classic SCTP module is hosted natively for the same
+                    // reason as its siblings above: it reaches the network only
+                    // through `prim_inet:open/3`, which DREAM stubs because it
+                    // hosts no `inet_drv` port-driver protocol, and OTP gives
+                    // `gen_sctp` no `inet_backend => socket` path to route it
+                    // onto the modern host instead.
+                    | "gen_sctp"
                     | "inet"
                     // v0.7 esock: the native prim_socket (socket:* host) and
                     // prim_net (net:* host) modules in dreamvm-bif-inet. OTP's
