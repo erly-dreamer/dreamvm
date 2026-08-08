@@ -28,7 +28,7 @@ use dreamvm_term::{OffHeapTerm, Pid, Term};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
 use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream};
 use tokio::sync::Mutex as TokioMutex;
 
 // ---------------------------------------------------------------------------
@@ -157,6 +157,120 @@ impl AsFd for ListenerKind {
         match self {
             ListenerKind::Tcp(l) => l.as_fd(),
             ListenerKind::Unix(l) => l.as_fd(),
+        }
+    }
+}
+
+/// A live datagram socket, keyed by address family.
+///
+/// The datagram sibling of [`ListenerKind`] / [`AcceptedStream`]: `gen_udp`
+/// addresses either an IP peer (`AF_INET`/`AF_INET6`) or a Unix-domain peer
+/// (`AF_UNIX` `SOCK_DGRAM`, addressed with `{local, Path}`). The whole
+/// `gen_udp` machinery -- passive `recv`, the active-mode reader task, the
+/// soft-option store, the wire counters -- is written against this enum and the
+/// [`Endpoint`] it reports, so only socket construction, the peer-address
+/// rendering, and the inet-only kernel options differ per domain.
+///
+/// OTP routes the two families through separate backend modules
+/// (`inet_udp` vs `local_udp`, selected by `inet:udp_module/1`) onto the *same*
+/// `inet_drv` descriptor; DREAM keeps the same single-registry shape.
+pub(crate) enum DatagramSocket {
+    Inet(UdpSocket),
+    Unix(UnixDatagram),
+}
+
+impl AsFd for DatagramSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            DatagramSocket::Inet(s) => s.as_fd(),
+            DatagramSocket::Unix(s) => s.as_fd(),
+        }
+    }
+}
+
+impl DatagramSocket {
+    /// The IP socket behind an inet datagram socket, or `None` for a
+    /// Unix-domain one. Callers use this to gate the IP-level socket options
+    /// (multicast membership/interface, `tos`, the `recvmsg` ancillary
+    /// controls) that have no `AF_UNIX` meaning.
+    pub(crate) fn as_inet(&self) -> Option<&UdpSocket> {
+        match self {
+            DatagramSocket::Inet(s) => Some(s),
+            DatagramSocket::Unix(_) => None,
+        }
+    }
+
+    /// The bound local address, in `inet:sockname` shape. `None` when the
+    /// kernel read fails.
+    pub(crate) fn local_endpoint(&self) -> Option<Endpoint> {
+        match self {
+            DatagramSocket::Inet(s) => s.local_addr().ok().map(Endpoint::Inet),
+            DatagramSocket::Unix(s) => s
+                .local_addr()
+                .ok()
+                .map(|a| Endpoint::Unix(unix_addr_path(&a))),
+        }
+    }
+
+    /// The connected peer address, or `None` when the socket has no peer
+    /// (`getpeername` -> `ENOTCONN`).
+    pub(crate) fn peer_endpoint(&self) -> Option<Endpoint> {
+        match self {
+            DatagramSocket::Inet(s) => s.peer_addr().ok().map(Endpoint::Inet),
+            DatagramSocket::Unix(s) => s
+                .peer_addr()
+                .ok()
+                .map(|a| Endpoint::Unix(unix_addr_path(&a))),
+        }
+    }
+
+    /// Receive one datagram on a *connected* socket, discarding the (fixed)
+    /// source address.
+    pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            DatagramSocket::Inet(s) => s.recv(buf).await,
+            DatagramSocket::Unix(s) => s.recv(buf).await,
+        }
+    }
+
+    /// Receive one datagram and report its sender as an [`Endpoint`].
+    pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
+        match self {
+            DatagramSocket::Inet(s) => {
+                let (n, peer) = s.recv_from(buf).await?;
+                Ok((n, Endpoint::Inet(peer)))
+            }
+            DatagramSocket::Unix(s) => {
+                let (n, peer) = s.recv_from(buf).await?;
+                Ok((n, Endpoint::Unix(unix_addr_path(&peer))))
+            }
+        }
+    }
+
+    /// Send one datagram to `dest`. A family mismatch between the socket and
+    /// the destination is `EAFNOSUPPORT`, exactly as the kernel reports for a
+    /// `sendto(2)` with the wrong `sockaddr` family.
+    pub(crate) async fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
+        match (self, dest) {
+            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
+            (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
+                use std::os::unix::ffi::OsStrExt;
+                s.send_to(data, std::ffi::OsStr::from_bytes(path)).await
+            }
+            _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
+        }
+    }
+
+    /// Fix the socket's default peer (`connect(2)` on a datagram socket sets an
+    /// address filter; there is no handshake).
+    pub(crate) async fn connect(&self, dest: &Endpoint) -> std::io::Result<()> {
+        match (self, dest) {
+            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.connect(*addr).await,
+            (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
+                use std::os::unix::ffi::OsStrExt;
+                s.connect(std::ffi::OsStr::from_bytes(path))
+            }
+            _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
         }
     }
 }
@@ -3044,11 +3158,17 @@ pub fn socket_set_nopush(_fd: impl AsFd, _val: bool) {}
 pub struct KernelOptSnapshot {
     pub recbuf: usize,
     pub sndbuf: usize,
-    pub nodelay: bool,
+    /// `TCP_NODELAY`. `None` when the read is not applicable to this socket's
+    /// family (an `AF_UNIX` descriptor answers `ENOPROTOOPT`), which OTP
+    /// reports by OMITTING the name from `getopts`.
+    pub nodelay: Option<bool>,
     pub keepalive: bool,
     pub reuseaddr: bool,
     pub linger: (bool, u32),
-    pub tos: u32,
+    /// `IP_TOS`. `None` (and therefore omitted from `getopts`) when the read is
+    /// not applicable -- again the `AF_UNIX` case, where OTP's `inet_fill_opts`
+    /// drops the name rather than reporting a value.
+    pub tos: Option<u32>,
     pub priority: Option<i32>,
     // Recognised-by-OTP kernel options DREAM does not otherwise model, read live
     // so `getopts` returns the OTP value rather than `{error, einval}`. Each is
@@ -3103,14 +3223,14 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
     KernelOptSnapshot {
         recbuf: sock.recv_buffer_size().unwrap_or(4096),
         sndbuf: sock.send_buffer_size().unwrap_or(4096),
-        nodelay: sock.nodelay().unwrap_or(false),
+        nodelay: sock.nodelay().ok(),
         keepalive: sock.keepalive().unwrap_or(false),
         reuseaddr: sock.reuse_address().unwrap_or(false),
         linger: match sock.linger() {
             Ok(Some(dur)) => (true, dur.as_secs() as u32),
             _ => (false, 0),
         },
-        tos: sock.tos().unwrap_or(0),
+        tos: sock.tos().ok(),
         priority: read_priority_opt(&fd),
         reuseport: sock.reuse_port().ok(),
         broadcast: sock.broadcast().ok(),

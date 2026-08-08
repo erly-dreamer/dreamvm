@@ -1907,7 +1907,7 @@ pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Except
 /// (`lib/kernel/src/inet.erl`, `prim_socket:enc_sockaddr` for `#{family=>local}`).
 /// Returns `None` for any tuple that is not `{local, _}` so the caller falls
 /// through to the IP-tuple grammar.
-fn local_addr_path(elems: &[Term]) -> Option<Vec<u8>> {
+pub(crate) fn local_addr_path(elems: &[Term]) -> Option<Vec<u8>> {
     if elems.len() != 2 {
         return None;
     }
@@ -4442,7 +4442,13 @@ fn getopts_pair(
                 Term::atom(crate::atoms::atom_list())
             }
         }
-        "nodelay" => bool_term(kernel.map(|k| k.nodelay).unwrap_or(false)),
+        // `{nodelay, Bool}` -- TCP_NODELAY read live. `None` (the read is not
+        // applicable, e.g. an `AF_UNIX` descriptor) omits the name, as OTP's
+        // `inet_fill_opts` does for an option the kernel refuses to report.
+        "nodelay" => match kernel.and_then(|k| k.nodelay) {
+            Some(on) => bool_term(on),
+            None => return GetoptOutcome::Omit,
+        },
         "keepalive" => bool_term(kernel.map(|k| k.keepalive).unwrap_or(false)),
         // `{packet, _}` -- the stored framing mode (default raw == 0).
         "packet" => match &soft_opts.packet {
@@ -4463,8 +4469,13 @@ fn getopts_pair(
             Some(priority) => Term::from(priority as i64),
             None => Term::from(soft_opts.priority as i64),
         },
-        // `{tos, N}` -- IP_TOS read live (default 0).
-        "tos" => Term::from(kernel.map(|k| k.tos).unwrap_or(0) as i64),
+        // `{tos, N}` -- IP_TOS read live. `None` omits the name (the `AF_UNIX`
+        // case: `IPPROTO_IP` options are not readable on a Unix-domain socket
+        // and OTP drops them from the result rather than reporting `0`).
+        "tos" => match kernel.and_then(|k| k.tos) {
+            Some(tos) => Term::from(tos as i64),
+            None => return GetoptOutcome::Omit,
+        },
         // `{multicast_ttl, N}` / `{multicast_loop, Bool}` -- read live from
         // IP_MULTICAST_TTL / IP_MULTICAST_LOOP. OTP reads these at IPPROTO_IP for
         // every socket (TCP and IPv6 included), returning the IPv4 default (TTL 1,
@@ -4611,10 +4622,15 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let socket_res = match lookup_socket(&rref) {
         Some(res) => res,
         None => {
+            // A UDP socket that `gen_udp:connect/3` gave a default peer
+            // reports it, exactly as `getpeername(2)` does on a connected
+            // datagram socket.
+            if let Some(peer) = crate::udp::try_udp_peer_addr(&rref) {
+                return Ok(ok_tuple(endpoint_to_term(&peer)));
+            }
             // A live listener or an unconnected UDP socket has no peer: OTP
             // `prim_inet:peername` issues `getpeername(2)` on a socket with no
-            // peer -> `ENOTCONN`. (DREAM's `gen_udp:open` never connects the
-            // socket, so a live UDP socket always lands here.)
+            // peer -> `ENOTCONN`.
             if lookup_listener(&rref).is_some() || crate::udp::is_live_udp_socket(&rref) {
                 return Ok(error_tuple(Term::atom(atom_enotconn())));
             }
@@ -4679,7 +4695,7 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 
     // UDP path: the bound address was captured at open time.
     if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
-        return Ok(ok_tuple(sockaddr_to_term(addr)));
+        return Ok(ok_tuple(endpoint_to_term(&addr)));
     }
 
     // A handle DREAM created and has since closed -> {error, einval}, matching
@@ -4718,6 +4734,12 @@ pub fn bif_peernames_1(socket_term: Term) -> Result<Term, Exception> {
     let socket_res = match lookup_socket(&rref) {
         Some(res) => res,
         None => {
+            // A `gen_udp:connect/3`-ed socket reports its default peer; an
+            // unconnected one has none.
+            if let Some(peer) = crate::udp::try_udp_peer_addr(&rref) {
+                let list = Term::cons(endpoint_to_term(&peer), Term::nil());
+                return Ok(ok_tuple(list));
+            }
             if crate::udp::is_live_udp_socket(&rref) {
                 return Ok(error_tuple(Term::atom(atom_enotconn())));
             }
@@ -4782,7 +4804,7 @@ pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
     }
     // UDP socket.
     if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
-        let addr_term = sockaddr_to_term(addr);
+        let addr_term = endpoint_to_term(&addr);
         let list = Term::cons(addr_term, Term::nil());
         return Ok(ok_tuple(list));
     }
@@ -4800,6 +4822,11 @@ pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
 ///
 /// Return the port number of a TCP socket, TCP listener, or UDP socket.
 ///
+/// A Unix-domain socket has no port: OTP implements `port/1` as a destructure
+/// of `prim_inet:sockname/1`'s `{ok, {_, Port}}`, and a Unix-domain `sockname`
+/// is `{local, PathBinary}`, so the "port" it hands back is the path binary
+/// itself. [`endpoint_port_term`] reproduces that.
+///
 /// OTP: `lib/kernel/src/inet.erl:port/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "port", arity = 1, cost = 2)]
 pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
@@ -4814,19 +4841,19 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
             .map_err(|_| badarg())?;
         // socket_local_addr is synchronous (returns the cached address).
         return match socket_local_addr(&inner) {
-            Some(addr) => Ok(ok_tuple(Term::from(addr.port() as i64))),
+            Some(addr) => Ok(ok_tuple(endpoint_port_term(&addr))),
             None => Ok(error_tuple(Term::atom(atom_closed()))),
         };
     }
 
     if let Some(res) = lookup_listener(&rref) {
         let addr = res.with_value(|ls| ls.local_addr()).map_err(|_| badarg())?;
-        return Ok(ok_tuple(Term::from(addr.port() as i64)));
+        return Ok(ok_tuple(endpoint_port_term(&addr)));
     }
 
     // UDP path: the bound address was captured at open time.
     if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
-        return Ok(ok_tuple(Term::from(addr.port() as i64)));
+        return Ok(ok_tuple(endpoint_port_term(&addr)));
     }
 
     // A handle DREAM created and has since closed -> {error, einval}. OTP's
@@ -5164,13 +5191,27 @@ fn sockaddr_to_term(addr: SocketAddr) -> Term {
 /// shape: an inet endpoint becomes `{Addr, Port}` (via [`sockaddr_to_term`]); a
 /// Unix-domain endpoint becomes `{local, PathBinary}` (an empty path is OTP's
 /// `{local, <<>>}` for the unnamed autobind end).
-fn endpoint_to_term(endpoint: &Endpoint) -> Term {
+pub(crate) fn endpoint_to_term(endpoint: &Endpoint) -> Term {
     match endpoint {
         Endpoint::Inet(sa) => sockaddr_to_term(*sa),
         Endpoint::Unix(path) => Term::tuple(vec![
             Term::atom(crate::atoms::atom_local()),
             Term::binary(path.clone()),
         ]),
+    }
+}
+
+/// The `Port` half of an [`Endpoint`], as `inet:port/1` reports it.
+///
+/// OTP's `inet:port/1` is `case prim_inet:sockname(S) of {ok, {_, Port}} ->
+/// {ok, Port} end` -- it destructures whatever 2-tuple `sockname` produced. For
+/// an inet endpoint that second element is the integer port; for a Unix-domain
+/// endpoint `sockname` is `{local, PathBinary}`, so the second element -- and
+/// therefore `inet:port/1`'s answer -- is the path binary.
+fn endpoint_port_term(endpoint: &Endpoint) -> Term {
+    match endpoint {
+        Endpoint::Inet(sa) => Term::from(sa.port() as i64),
+        Endpoint::Unix(path) => Term::binary(path.clone()),
     }
 }
 

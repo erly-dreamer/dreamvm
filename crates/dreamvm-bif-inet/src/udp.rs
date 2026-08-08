@@ -3,8 +3,13 @@
 //!
 //! ## Design
 //!
-//! `tokio::net::UdpSocket` is the backing type. It is stored in a
-//! `UdpSocketState` resource in a registry owned by the current VM. Async BIFs
+//! [`crate::resource::DatagramSocket`] is the backing type: a
+//! `tokio::net::UdpSocket` for the inet families, a `tokio::net::UnixDatagram`
+//! for a `{local, Path}` socket. Both live in one `UdpSocketState` resource in
+//! a registry owned by the current VM, so the whole datagram machinery --
+//! passive receive, the active-mode reader, the soft-option store, the wire
+//! counters, the owner-EOL sweep -- is written once and only the family-specific
+//! construction, peer rendering, and IP-level options branch. Async BIFs
 //! (`send/3,4`, `recv/2,3`) trap via `trap_io`; sync
 //! BIFs (`open`, `close`, `controlling_process`) do not.
 //!
@@ -57,8 +62,8 @@ use std::sync::{Arc, Mutex};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
-use dreamvm_resources::socket_delivery::DatagramAncillary;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
+use dreamvm_resources::socket_delivery::{DatagramAncillary, DatagramFrom};
 use dreamvm_term::{Pid, ReprView, Term};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::Interest;
@@ -66,26 +71,27 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_eafnosupport, atom_einval, atom_error, atom_no_runtime,
-    atom_nxdomain, atom_ok, atom_tclass, atom_timeout, atom_tos, atom_ttl,
+    atom_badarg, atom_closed, atom_eafnosupport, atom_einval, atom_error, atom_local,
+    atom_no_runtime, atom_nxdomain, atom_ok, atom_tclass, atom_timeout, atom_tos, atom_ttl,
 };
+use crate::resource::{DatagramSocket, Endpoint};
 use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
 // Resource type
 // ---------------------------------------------------------------------------
 
-/// Shared mutable state for a UDP socket.
+/// Shared mutable state for a datagram socket (inet or Unix-domain).
 ///
-/// A single `Arc<tokio::sync::Mutex<Option<Arc<UdpSocket>>>>` holds the
-/// socket. We store an `Arc<UdpSocket>` (not the socket directly) so the
+/// A single `Arc<tokio::sync::Mutex<Option<Arc<DatagramSocket>>>>` holds the
+/// socket. We store an `Arc<DatagramSocket>` (not the socket directly) so the
 /// active-mode reader task can clone the `Arc` and use it without holding the
 /// outer mutex across an `await`. This mirrors the pattern `ListenerCell` uses
 /// for TCP listeners.
 ///
-/// `UdpSocket` does not split into half-duplex halves the way `TcpStream` does;
-/// sends and receives use the same handle and tokio's `UdpSocket` is internally
-/// arc-friendly -- but it is not `Clone`. We wrap it in `Arc` so both the BIF
+/// A datagram socket does not split into half-duplex halves the way `TcpStream`
+/// does; sends and receives use the same handle, and tokio's datagram types are
+/// internally arc-friendly -- but not `Clone`. We wrap in `Arc` so both the BIF
 /// callers and the reader task can share the handle without ownership transfer.
 #[derive(Clone)]
 pub(crate) struct UdpInner {
@@ -94,8 +100,8 @@ pub(crate) struct UdpInner {
     /// This async mutex serializes concurrent passive `send`/`recv`/`connect`
     /// on one socket (each holds the guard across its `.await`), so it must not
     /// be touched from a synchronous context that cannot afford to wait.
-    pub(crate) socket: Arc<TokioMutex<Option<Arc<UdpSocket>>>>,
-    /// A lock-free handle to the same `UdpSocket`, held for the socket's whole
+    pub(crate) socket: Arc<TokioMutex<Option<Arc<DatagramSocket>>>>,
+    /// A lock-free handle to the same socket, held for the socket's whole
     /// lifetime, used only by synchronous `setsockopt`/`getsockopt` option
     /// paths.
     ///
@@ -107,10 +113,10 @@ pub(crate) struct UdpInner {
     /// semantics only when the lock was free; under scheduler load the
     /// active-mode reader's start-up clone or a concurrent passive receive
     /// leaves the lock held, and a valid `setopts` spuriously returned
-    /// `{error, einval}`. Keeping the `Arc<UdpSocket>` alive here (rather than a
-    /// bare `RawFd`) applies options without locking and without an fd-reuse
-    /// race: the fd stays open until every `UdpInner` clone drops.
-    pub(crate) sock_handle: Arc<UdpSocket>,
+    /// `{error, einval}`. Keeping the `Arc<DatagramSocket>` alive here (rather
+    /// than a bare `RawFd`) applies options without locking and without an
+    /// fd-reuse race: the fd stays open until every `UdpInner` clone drops.
+    pub(crate) sock_handle: Arc<DatagramSocket>,
     /// Shutdown notification for the active-mode reader task.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
     /// Local address, captured at bind time.
@@ -120,7 +126,7 @@ pub(crate) struct UdpInner {
     /// on `UdpSocketState` so the active-mode reader task can access it without
     /// going through the resource table.
     #[allow(dead_code)]
-    pub(crate) local_addr: Option<SocketAddr>,
+    pub(crate) local_addr: Option<Endpoint>,
     /// Live `{mode, binary | list}` flag, shared with the active-mode reader
     /// task so a `setopts({mode, _})` mid-stream is honoured on the next
     /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
@@ -201,7 +207,7 @@ struct SendAncillary {
     count: usize,
 }
 
-type ReceivedDatagram = (SocketAddr, Vec<DatagramAncillary>, Vec<u8>);
+type ReceivedDatagram = (Endpoint, Vec<DatagramAncillary>, Vec<u8>);
 
 /// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
 pub struct UdpSocketState {
@@ -213,7 +219,7 @@ pub struct UdpSocketState {
     delivery_id: Mutex<Option<u64>>,
     /// Connected peer set by `gen_udp:connect/3`. When `Some`, `gen_udp:send/2`
     /// targets it. OTP stores this in the driver as the default send address.
-    connected: Mutex<Option<SocketAddr>>,
+    connected: Mutex<Option<Endpoint>>,
     /// The mirrored inet options (`buffer`, `priority`, the recbuf-tracking
     /// flag, `{mode, _}`, ...). UDP sockets have no TCP
     /// `SocketState`, so `inet:getopts` reads these from here. The `binary_mode`
@@ -225,12 +231,12 @@ pub struct UdpSocketState {
 
 impl UdpSocketState {
     pub fn with_mode(
-        socket: UdpSocket,
+        socket: DatagramSocket,
         owner: Option<Pid>,
         binary_mode: bool,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
-        let local_addr = socket.local_addr().ok();
+        let local_addr = socket.local_endpoint();
         let soft_opts = crate::resource::SoftOpts {
             binary_mode,
             ..Default::default()
@@ -320,11 +326,14 @@ impl UdpSocketState {
         self.update_soft_opts(|so| so.binary_mode = binary);
     }
 
-    pub(crate) fn connected_peer(&self) -> Option<SocketAddr> {
-        *self.connected.lock().expect("connected mutex poisoned")
+    pub(crate) fn connected_peer(&self) -> Option<Endpoint> {
+        self.connected
+            .lock()
+            .expect("connected mutex poisoned")
+            .clone()
     }
 
-    pub(crate) fn set_connected(&self, peer: SocketAddr) {
+    pub(crate) fn set_connected(&self, peer: Endpoint) {
         *self.connected.lock().expect("connected mutex poisoned") = Some(peer);
     }
 }
@@ -431,16 +440,29 @@ pub(crate) fn is_live_udp_socket(rref: &dreamvm_term::ResourceRef) -> bool {
 // pub(crate) helpers for inet:getopts/port/sockname UDP dispatch (#if-1)
 // ---------------------------------------------------------------------------
 
-/// Return the local `SocketAddr` for a UDP resource ref, or `None` if the ref
-/// does not identify a live UDP socket.
+/// Return the local [`Endpoint`] for a UDP resource ref, or `None` if the ref
+/// does not identify a live UDP socket. A Unix-domain (`{local, Path}`) socket
+/// reports `Endpoint::Unix`, so the `sockname` / `port` BIFs render it exactly
+/// as they render a Unix-domain `gen_tcp` socket.
 ///
 /// Used by `bif_port_1` and `bif_sockname_1` in `tcp.rs` to extend those BIFs
 /// to UDP sockets without duplicating the table lookup logic.
-pub(crate) fn try_udp_local_addr(rref: &dreamvm_term::ResourceRef) -> Option<SocketAddr> {
+pub(crate) fn try_udp_local_addr(rref: &dreamvm_term::ResourceRef) -> Option<Endpoint> {
     let res = lookup_udp(rref)?;
     res.with_value(|us| us.clone_inner().local_addr)
         .ok()
         .flatten()
+}
+
+/// Return the connected peer of a UDP resource ref, or `None` when the ref is
+/// not a live UDP socket or the socket has no peer.
+///
+/// `gen_udp:connect/3` fixes a default peer, after which OTP's
+/// `inet:peername/1` reports it (`getpeername(2)` succeeds on a connected
+/// datagram socket). An unconnected socket answers `ENOTCONN`.
+pub(crate) fn try_udp_peer_addr(rref: &dreamvm_term::ResourceRef) -> Option<Endpoint> {
+    let res = lookup_udp(rref)?;
+    res.with_value(|us| us.connected_peer()).ok().flatten()
 }
 
 /// Return the live active-mode value for a UDP resource ref, or `None` if the
@@ -640,6 +662,21 @@ fn parse_ip_addr(t: &Term) -> Result<IpAddr, Exception> {
     }
 }
 
+/// Parse the value of a `{ip, _}` / `{ifaddr, _}` open option into the address
+/// the socket will bind.
+///
+/// A `{local, Path}` tuple selects a Unix-domain socket (OTP's
+/// `inet:local_address()` shape, accepted as a binary or a charlist); anything
+/// else is an IP literal handled by [`parse_ip_addr`].
+fn parse_udp_bind_addr(t: &Term) -> Result<UdpBindAddr, Exception> {
+    if let ReprView::Tuple(elems) = t.view()
+        && let Some(path) = crate::tcp::local_addr_path(elems)
+    {
+        return Ok(UdpBindAddr::Unix(path));
+    }
+    parse_ip_addr(t).map(UdpBindAddr::Ip)
+}
+
 /// Parse a port number term (integer 0..=65535).
 fn parse_port(t: &Term) -> Result<u16, Exception> {
     match t.view() {
@@ -669,8 +706,29 @@ fn parse_bind_port(t: &Term) -> Result<u16, Exception> {
 // Open-options parser
 // ---------------------------------------------------------------------------
 
+/// The address a `gen_udp:open` binds to, once the option list has been folded.
+///
+/// `{ip, _}` / `{ifaddr, _}` select either an IP bind address or -- when the
+/// value is a `{local, Path}` tuple -- a Unix-domain socket path. OTP folds the
+/// two option names into one `#udp_opts.ifaddr` field with last-wins, and
+/// `inet:udp_module/1` routes the resulting address to `inet_udp` or
+/// `local_udp`; this enum is that fold's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UdpBindAddr {
+    /// An IP bind address (`AF_INET` / `AF_INET6`).
+    Ip(IpAddr),
+    /// A Unix-domain socket path. Empty means "no path": the socket is created
+    /// unbound (OTP's `local_udp` autobind end), which is what the bare `local`
+    /// family option alone produces.
+    Unix(Vec<u8>),
+}
+
 struct OpenOpts {
-    bind_ip: IpAddr,
+    bind: UdpBindAddr,
+    /// The bare `local` family option (`gen_udp:open(0, [local, ...])`), which
+    /// selects an `AF_UNIX` socket with no bound path unless an explicit
+    /// `{ifaddr, {local, Path}}` also appears.
+    local_family: bool,
     inet6: bool,
     /// `{reuseport, true}` -- set SO_REUSEPORT before bind so two UDP sockets can
     /// share the port, as under OTP.
@@ -684,6 +742,11 @@ struct OpenOpts {
     recvtos: Option<bool>,
     recvttl: Option<bool>,
     recvtclass: Option<bool>,
+    /// `{tos, N}` -- the open-time `IP_TOS` value. `inet_drv.c:inet_set_opts`
+    /// sets `propagate = 1` for `INET_OPT_TOS`, so a kernel rejection fails the
+    /// whole open; on a Unix-domain socket the write is `ENOPROTOOPT` and
+    /// `gen_udp:open` answers `{error, einval}`.
+    tos: Option<u32>,
     /// `true` = binary, `false` = list. OTP's `gen_udp` default mode is `list`.
     binary_mode: bool,
     /// `true` = tagged UDP term delivery, `false` = raw port data delivery.
@@ -695,7 +758,8 @@ struct OpenOpts {
 impl Default for OpenOpts {
     fn default() -> Self {
         Self {
-            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            bind: UdpBindAddr::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            local_family: false,
             inet6: false,
             reuseport: false,
             recbuf: None,
@@ -709,6 +773,7 @@ impl Default for OpenOpts {
             recvtos: None,
             recvttl: None,
             recvtclass: None,
+            tos: None,
             // OTP `gen_udp` default mode is `list`.
             binary_mode: false,
             deliver_term: true,
@@ -738,6 +803,9 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
         ReprView::Atom(a) => match a.atom().as_str() {
             "inet6" => o.inet6 = true,
             "inet" => {} // default; explicit is fine
+            // The bare `local` family option: OTP's `inet:udp_module/1` routes
+            // the open to `local_udp`, whose socket is `AF_UNIX`/`SOCK_DGRAM`.
+            "local" => o.local_family = true,
             "binary" => o.binary_mode = true,
             "list" => o.binary_mode = false,
             _ => {} // unknown bare-atom options: accept-and-ignore
@@ -748,8 +816,14 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                 _ => return Err(badarg()),
             };
             match key.as_str() {
-                "ip" => {
-                    o.bind_ip = parse_ip_addr(&elems[1])?;
+                // `{ip, _}` and its `{ifaddr, _}` alias both set the bind
+                // address; OTP folds them into the single `#udp_opts.ifaddr`
+                // field with last-wins. `{local, Path}` selects an `AF_UNIX`
+                // socket. Before this, `ifaddr` was not recognised at all, so
+                // `{ifaddr, {local, Path}}` fell through and silently bound an
+                // INET socket at `0.0.0.0`.
+                "ip" | "ifaddr" => {
+                    o.bind = parse_udp_bind_addr(&elems[1])?;
                 }
                 "mode" => {
                     o.binary_mode = match elems[1].view() {
@@ -835,6 +909,12 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                         None => return Err(badarg()),
                     }
                 }
+                "tos" => {
+                    o.tos = Some(match elems[1].view() {
+                        ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
+                        _ => return Err(badarg()),
+                    });
+                }
                 "recvtos" => o.recvtos = Some(parse_bool(&elems[1])?),
                 "recvttl" => o.recvttl = Some(parse_bool(&elems[1])?),
                 "recvtclass" => o.recvtclass = Some(parse_bool(&elems[1])?),
@@ -909,7 +989,7 @@ fn spawn_udp_reader(
 
     handle.spawn(async move {
         // Clone the Arc under the mutex briefly, then drop the lock.
-        let socket_arc: Option<Arc<UdpSocket>> = { inner.socket.lock().await.clone() };
+        let socket_arc: Option<Arc<DatagramSocket>> = { inner.socket.lock().await.clone() };
         let socket_arc = match socket_arc {
             Some(s) => s,
             None => return, // already closed
@@ -929,6 +1009,11 @@ fn spawn_udp_reader(
             };
             match recv_result {
                 Ok((peer, ancillary, data)) => {
+                    let port_peer_prefix = encode_udp_port_peer(&peer);
+                    let from = match peer {
+                        Endpoint::Inet(addr) => DatagramFrom::Inet(addr),
+                        Endpoint::Unix(path) => DatagramFrom::Unix(path),
+                    };
                     inner.stats.record_recv(data.len());
                     // Read the live `{mode, _}` flag so a `setopts({mode, _})`
                     // mid-stream is honoured on the next datagram.
@@ -938,13 +1023,13 @@ fn spawn_udp_reader(
                         .load(std::sync::atomic::Ordering::Relaxed)
                     {
                         socket_delivery::SocketMessage::Datagram {
-                            from: peer,
+                            from,
                             data,
                             ancillary,
                             list: list_mode,
                         }
                     } else {
-                        let mut raw = encode_udp_port_peer(peer);
+                        let mut raw = port_peer_prefix;
                         raw.extend_from_slice(&data);
                         socket_delivery::SocketMessage::PortData {
                             data: raw,
@@ -969,25 +1054,86 @@ fn spawn_udp_reader(
 ///
 /// `inet_get_address` writes one family byte, a big-endian port, then four or
 /// sixteen network-order address bytes (`INET_AF_INET = 1`,
-/// `INET_AF_INET6 = 2`).
-fn encode_udp_port_peer(peer: SocketAddr) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(match peer {
-        SocketAddr::V4(_) => 7,
-        SocketAddr::V6(_) => 19,
-    });
-    match peer.ip() {
-        IpAddr::V4(address) => {
-            encoded.push(1);
-            encoded.extend_from_slice(&peer.port().to_be_bytes());
-            encoded.extend_from_slice(&address.octets());
+/// `INET_AF_INET6 = 2`). A Unix-domain peer instead writes
+/// `INET_AF_LOCAL = 5`, one length byte, and that many path bytes -- no port.
+/// An unnamed Unix peer has a zero-length address, which the driver falls
+/// through to its `INET_AF_UNSPEC = 0` arm for.
+///
+/// OTP: `erts/emulator/drivers/common/inet_drv.c` `inet_get_address`.
+fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
+    match peer {
+        Endpoint::Inet(peer) => {
+            let mut encoded = Vec::with_capacity(match peer {
+                SocketAddr::V4(_) => 7,
+                SocketAddr::V6(_) => 19,
+            });
+            match peer.ip() {
+                IpAddr::V4(address) => {
+                    encoded.push(1);
+                    encoded.extend_from_slice(&peer.port().to_be_bytes());
+                    encoded.extend_from_slice(&address.octets());
+                }
+                IpAddr::V6(address) => {
+                    encoded.push(2);
+                    encoded.extend_from_slice(&peer.port().to_be_bytes());
+                    encoded.extend_from_slice(&address.octets());
+                }
+            }
+            encoded
         }
-        IpAddr::V6(address) => {
-            encoded.push(2);
-            encoded.extend_from_slice(&peer.port().to_be_bytes());
-            encoded.extend_from_slice(&address.octets());
+        Endpoint::Unix(path) if path.is_empty() => vec![0],
+        Endpoint::Unix(path) => {
+            let len = path.len().min(255);
+            let mut encoded = Vec::with_capacity(2 + len);
+            encoded.push(5);
+            encoded.push(len as u8);
+            encoded.extend_from_slice(&path[..len]);
+            encoded
         }
     }
-    encoded
+}
+
+/// The `Address` and `Port` terms `gen_udp` reports for one datagram's sender.
+///
+/// An IP peer is the familiar `{{A,B,C,D} | {S0..S7}, Port}` pair. A
+/// Unix-domain peer is `{local, PathBinary}` with a `Port` of `0` -- and an
+/// *unnamed* one is `{unspec, <<>>}`: Linux hands `recvfrom(2)` a zero-length
+/// address for a sender that never bound a path, which `inet_get_address`
+/// resolves through its `AF_UNSPEC` arm.
+fn datagram_peer_terms(from: &Endpoint) -> (Term, Term) {
+    match from {
+        Endpoint::Inet(from) => {
+            // Build the address tuple directly from the SocketAddr, avoiding a
+            // destructure-move of Term (which implements Drop).
+            let ip_tuple = match from.ip() {
+                IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    Term::tuple(vec![
+                        Term::from(o[0] as i64),
+                        Term::from(o[1] as i64),
+                        Term::from(o[2] as i64),
+                        Term::from(o[3] as i64),
+                    ])
+                }
+                IpAddr::V6(v6) => {
+                    let segs = v6.segments();
+                    Term::tuple(segs.iter().map(|&s| Term::from(s as i64)).collect())
+                }
+            };
+            (ip_tuple, Term::from(from.port() as i64))
+        }
+        Endpoint::Unix(path) if path.is_empty() => (
+            Term::tuple(vec![
+                Term::atom(crate::atoms::atom_unspec()),
+                Term::binary(Vec::new()),
+            ]),
+            Term::from(0i64),
+        ),
+        Endpoint::Unix(path) => (
+            Term::tuple(vec![Term::atom(atom_local()), Term::binary(path.clone())]),
+            Term::from(0i64),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,15 +1173,46 @@ fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
     let _handle = tokio_handle()?;
     let o = parse_open_opts(&opts)?;
 
+    // A `{local, Path}` bind address -- or the bare `local` family option --
+    // selects an `AF_UNIX` `SOCK_DGRAM` socket. OTP's `local_udp:translate_ip`
+    // maps the `loopback` / `any` shorthands to the unnamed address `{local,
+    // <<>>}`, so a `local` open whose address is not an explicit path is
+    // created unbound.
+    let unix_path: Option<Vec<u8>> = match (&o.bind, o.local_family) {
+        (UdpBindAddr::Unix(path), _) => Some(path.clone()),
+        (UdpBindAddr::Ip(_), true) => Some(Vec::new()),
+        (UdpBindAddr::Ip(_), false) => None,
+    };
+
+    if let Some(path) = unix_path {
+        // OTP's `local_udp:getserv/1` has the single clause `getserv(0)`, so a
+        // non-zero port with a Unix-domain address is a `function_clause`
+        // before any socket is created.
+        if port != 0 {
+            return Err(Exception::function_clause_no_interner());
+        }
+        // `inet6` and a Unix-domain address are contradictory families.
+        // OTP's `local_udp:open/2` calls `exit(Reason)` on an
+        // `inet:udp_options/2` rejection, so the failure class is `exit`, not
+        // `error`.
+        if o.inet6 {
+            return Err(Exception::exit(Term::atom(atom_badarg())));
+        }
+        return open_unix_datagram(path, o);
+    }
+
+    let UdpBindAddr::Ip(requested_ip) = o.bind else {
+        unreachable!("the Unix-domain bind address was handled above")
+    };
     let bind_ip = if o.inet6 {
         // If caller said `inet6` but didn't specify `{ip, _}`, bind on unspecified v6.
-        if o.bind_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        if requested_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         } else {
-            o.bind_ip
+            requested_ip
         }
     } else {
-        o.bind_ip
+        requested_ip
     };
 
     let addr = SocketAddr::new(bind_ip, port);
@@ -1050,48 +1227,105 @@ fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
     } else {
         std::net::UdpSocket::bind(addr)
     };
-    match bind_result {
-        Ok(std_socket) => bind_and_register_udp_socket(std_socket, o),
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    let std_socket = match bind_result {
+        Ok(s) => s,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+    if let Err(e) = apply_common_open_opts(&std_socket, &o) {
+        return Ok(error_tuple(e));
     }
-}
-
-fn bind_and_register_udp_socket(
-    std_socket: std::net::UdpSocket,
-    o: OpenOpts,
-) -> Result<Term, Exception> {
-    // Apply socket options that must be set on the std socket (before tokio takes it).
-    if o.broadcast
-        && let Err(e) = std_socket.set_broadcast(true)
-    {
+    if let Some(tos) = o.tos {
+        crate::resource::socket_set_tos(&std_socket, tos);
+    }
+    if let Err(error) = apply_udp_receive_options(&std_socket, o.recvtos, o.recvttl, o.recvtclass) {
+        return Ok(error_tuple(io_error_term(&error)));
+    }
+    if let Err(e) = std_socket.set_nonblocking(true) {
         return Ok(error_tuple(io_error_term(&e)));
     }
-    // SO_RCVBUF / SO_SNDBUF: apply via socket2 which supports these on std
-    // UdpSocket. Best-effort (kernel clamps silently). Matching OTP which
-    // calls inet_drv.c:inet_set_opts at open time.
-    // OTP: lib/kernel/src/gen_udp.erl:open/2 -> prim_inet:open ->
-    //   inet_drv.c:inet_ctl INET_REQ_OPEN -> inet_set_opts at open.
-    if let Some(recbuf) = o.recbuf {
-        let _ = socket2::SockRef::from(&std_socket).set_recv_buffer_size(recbuf);
+    let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
+        .map_err(|e| Exception::error(io_error_term(&e)))?;
+    register_udp_socket(DatagramSocket::Inet(tokio_socket), o)
+}
+
+/// Bind (or leave unbound) an `AF_UNIX` `SOCK_DGRAM` socket and register it in
+/// the same UDP registry the inet sockets live in.
+///
+/// An empty `path` creates the socket unbound -- OTP's unnamed `local_udp` end,
+/// whose `inet:sockname` is `{local, <<>>}`. A non-empty path is bound with
+/// `bind(2)`; a pre-existing socket file makes that fail with `eaddrinuse`,
+/// which DREAM surfaces rather than unlinking silently (matching OTP and the
+/// Unix-domain `gen_tcp:listen` path).
+///
+/// The `IPPROTO_IP`-level open options (`recvtos` / `recvttl` / `recvtclass`)
+/// are still handed to the kernel here; it answers `ENOPROTOOPT` on an
+/// `AF_UNIX` descriptor, which surfaces as `{error, einval}` exactly as OTP's
+/// `inet_set_opts` does.
+fn open_unix_datagram(path: Vec<u8>, o: OpenOpts) -> Result<Term, Exception> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let std_socket = if path.is_empty() {
+        std::os::unix::net::UnixDatagram::unbound()
+    } else {
+        std::os::unix::net::UnixDatagram::bind(std::ffi::OsStr::from_bytes(&path))
+    };
+    let std_socket = match std_socket {
+        Ok(s) => s,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+    if let Err(e) = apply_common_open_opts(&std_socket, &o) {
+        return Ok(error_tuple(e));
     }
-    if let Some(sndbuf) = o.sndbuf {
-        let _ = socket2::SockRef::from(&std_socket).set_send_buffer_size(sndbuf);
-    }
-    if let Some(priority) = o.priority
-        && crate::resource::socket_set_priority(&std_socket, priority).is_err()
-    {
+    // `IP_TOS` on an `AF_UNIX` descriptor is `ENOPROTOOPT`, and `inet_set_opts`
+    // propagates that failure out of the open.
+    if o.tos.is_some() {
         return Ok(error_tuple(Term::atom(atom_einval())));
     }
     if let Err(error) = apply_udp_receive_options(&std_socket, o.recvtos, o.recvttl, o.recvtclass) {
         return Ok(error_tuple(io_error_term(&error)));
     }
+    if let Err(e) = std_socket.set_nonblocking(true) {
+        return Ok(error_tuple(io_error_term(&e)));
+    }
+    let tokio_socket = match tokio::net::UnixDatagram::from_std(std_socket) {
+        Ok(s) => s,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+    register_udp_socket(DatagramSocket::Unix(tokio_socket), o)
+}
 
-    std_socket
-        .set_nonblocking(true)
-        .map_err(|_| Exception::error(Term::atom(atom_einval())))?;
-    let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
-        .map_err(|e| Exception::error(io_error_term(&e)))?;
+/// Apply the `SOL_SOCKET`-level open options every datagram family shares.
+///
+/// `SO_BROADCAST`, `SO_RCVBUF`, `SO_SNDBUF`, and `SO_PRIORITY` are socket-level
+/// options the kernel accepts on an `AF_UNIX` descriptor as readily as on an IP
+/// one, so both open paths run this. Buffer sizes are best-effort (the kernel
+/// clamps silently), matching `inet_drv.c:inet_set_opts` at open.
+fn apply_common_open_opts(socket: &impl std::os::fd::AsFd, o: &OpenOpts) -> Result<(), Term> {
+    let socket_ref = socket2::SockRef::from(socket);
+    if o.broadcast
+        && let Err(e) = socket_ref.set_broadcast(true)
+    {
+        return Err(io_error_term(&e));
+    }
+    if let Some(recbuf) = o.recbuf {
+        let _ = socket_ref.set_recv_buffer_size(recbuf);
+    }
+    if let Some(sndbuf) = o.sndbuf {
+        let _ = socket_ref.set_send_buffer_size(sndbuf);
+    }
+    if let Some(priority) = o.priority
+        && crate::resource::socket_set_priority(socket, priority).is_err()
+    {
+        return Err(Term::atom(atom_einval()));
+    }
+    Ok(())
+}
 
+/// Wrap a bound datagram socket in a `UdpSocketState`, register it in the
+/// per-VM UDP table, and arm the requested active mode. Shared by the inet and
+/// Unix-domain open paths: everything past the family-specific bind is
+/// identical.
+fn register_udp_socket(socket: DatagramSocket, o: OpenOpts) -> Result<Term, Exception> {
     let mut receive_control = 0;
     if o.recvtos == Some(true) {
         receive_control |= RECV_CONTROL_TOS;
@@ -1107,7 +1341,7 @@ fn bind_and_register_udp_socket(
     // active-mode arm below.
     let owner_clone = owner.clone();
     let state = UdpSocketState::with_mode(
-        tokio_socket,
+        socket,
         owner,
         o.binary_mode,
         dreamvm_resources::io_accounting::current_or_standalone(),
@@ -1538,18 +1772,17 @@ pub fn bif_udp_send_4(
 async fn resolve_send_dest(
     host: crate::tcp::ConnectHost,
     port: u16,
-) -> Result<Vec<SocketAddr>, erly_symbols::Atom> {
+) -> Result<Vec<Endpoint>, erly_symbols::Atom> {
     match host {
-        crate::tcp::ConnectHost::Ip(ip) => Ok(vec![SocketAddr::new(ip, port)]),
-        // Unix-domain datagram sockets (`gen_udp` over `{local, Path}`) are a
-        // separate feature from the classic UDP host path here; this send path
-        // resolves IP destinations only. Surface the address-family error rather
-        // than a wrong success.
-        crate::tcp::ConnectHost::Unix(_) => Err(atom_eafnosupport()),
+        crate::tcp::ConnectHost::Ip(ip) => Ok(vec![Endpoint::Inet(SocketAddr::new(ip, port))]),
+        // A `{local, Path}` destination needs no resolution: the path IS the
+        // address. `Port` is the redundant zero OTP's `local_udp:send/4` clause
+        // requires, and it never reaches the wire.
+        crate::tcp::ConnectHost::Unix(path) => Ok(vec![Endpoint::Unix(path)]),
         crate::tcp::ConnectHost::Name(name) => {
             match tokio::net::lookup_host((name.as_str(), port)).await {
                 Ok(it) => {
-                    let addrs: Vec<SocketAddr> = it.collect();
+                    let addrs: Vec<Endpoint> = it.map(Endpoint::Inet).collect();
                     if addrs.is_empty() {
                         Err(atom_nxdomain())
                     } else {
@@ -1579,7 +1812,7 @@ fn nix_io_error(error: nix::errno::Errno) -> std::io::Error {
 /// [`UdpInner::recv_scratch`] for why it is not allocated here.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 async fn udp_recv_datagram(
-    socket: &UdpSocket,
+    socket: &DatagramSocket,
     receive_control: bool,
     scratch: &mut [u8],
 ) -> std::io::Result<ReceivedDatagram> {
@@ -1588,14 +1821,18 @@ async fn udp_recv_datagram(
     // address lookup, that path preserves asynchronous errors such as
     // ECONNREFUSED. Match it even when receive-control options are set; the
     // connected driver path does not return ancillary values.
-    if let Ok(peer) = socket.peer_addr() {
+    if let Some(peer) = socket.peer_endpoint() {
         let bytes = socket.recv(scratch).await?;
         return Ok((peer, Vec::new(), scratch[..bytes].to_vec()));
     }
-    if !receive_control {
+    // The `recvmsg(2)` path exists only to collect `IPPROTO_IP` control values,
+    // which an `AF_UNIX` socket can never carry (its `recvtos`/`recvttl`/
+    // `recvtclass` setopts are refused by the kernel), so a Unix-domain socket
+    // always takes the plain `recvfrom` path.
+    let Some(socket) = socket.as_inet().filter(|_| receive_control) else {
         let (bytes, peer) = socket.recv_from(scratch).await?;
         return Ok((peer, Vec::new(), scratch[..bytes].to_vec()));
-    }
+    };
     // `async_io` may call its closure on any worker thread and more than
     // once, so the borrow is handed over through a lock rather than captured
     // directly. It is never contended: one receive owns the buffer.
@@ -1656,7 +1893,7 @@ async fn udp_recv_datagram(
                         _ => {}
                     }
                 }
-                (peer, ancillary, message.bytes)
+                (Endpoint::Inet(peer), ancillary, message.bytes)
             };
             Ok((peer, ancillary, buffer[..bytes].to_vec()))
         })
@@ -1665,11 +1902,11 @@ async fn udp_recv_datagram(
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 async fn udp_recv_datagram(
-    socket: &UdpSocket,
+    socket: &DatagramSocket,
     _receive_control: bool,
     scratch: &mut [u8],
 ) -> std::io::Result<ReceivedDatagram> {
-    if let Ok(peer) = socket.peer_addr() {
+    if let Some(peer) = socket.peer_endpoint() {
         let bytes = socket.recv(scratch).await?;
         return Ok((peer, Vec::new(), scratch[..bytes].to_vec()));
     }
@@ -1757,7 +1994,7 @@ async fn udp_send_resolved(
         Err(reason) => return error_tuple(Term::atom(reason)),
     };
     let mut last_err = None;
-    for dest in dests {
+    for dest in &dests {
         match udp_send(inner, dest, data.clone()).await {
             Ok(()) => return Term::atom(atom_ok()),
             Err(e) => last_err = Some(e),
@@ -1784,9 +2021,19 @@ async fn udp_send_resolved_ancillary(
         return error_tuple(Term::atom(atom_closed()));
     };
 
+    // Per-datagram IP control messages are `IPPROTO_IP` / `IPPROTO_IPV6`
+    // values; a Unix-domain destination has no such thing, and OTP's
+    // `local_udp:send/4` only accepts the empty ancillary list (a non-empty one
+    // reaches `inet_drv`'s cmsg encoder, which rejects it).
+    let Some(inet_socket) = socket.as_inet() else {
+        return error_tuple(Term::atom(atom_einval()));
+    };
     let mut last_err = None;
     for destination in dests {
-        match udp_send_ancillary(&socket, destination, &data, ancillary).await {
+        let Endpoint::Inet(destination) = destination else {
+            return error_tuple(Term::atom(atom_einval()));
+        };
+        match udp_send_ancillary(inet_socket, destination, &data, ancillary).await {
             Ok(bytes) => {
                 inner.stats.record_send(bytes);
                 return Term::atom(atom_ok());
@@ -1799,7 +2046,7 @@ async fn udp_send_resolved_ancillary(
     ))
 }
 
-async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(), std::io::Error> {
+async fn udp_send(inner: &UdpInner, dest: &Endpoint, data: Vec<u8>) -> Result<(), std::io::Error> {
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
@@ -1823,6 +2070,14 @@ async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(
 fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exception> {
     match t.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
+            // `{local, Path}` is itself the complete destination, not a
+            // `{Host, Port}` pair -- OTP's `gen_udp:send/3` forwards it to the
+            // `send(S, {local,_} = Addr, [], Data)` clause. Recognise it before
+            // the `{Host, Port}` grammar, or `local` would be read as a
+            // hostname and the path as a port.
+            if let Some(path) = crate::tcp::local_addr_path(elems) {
+                return Ok((crate::tcp::ConnectHost::Unix(path), 0));
+            }
             let host = crate::tcp::parse_connect_host(&elems[0])?;
             let port = crate::tcp::resolve_port(&elems[1])?;
             Ok((host, port))
@@ -2023,29 +2278,12 @@ async fn udp_recv(
 /// matching OTP's `gen_udp:recv` payload shape (the driver renders the datagram
 /// per the socket's mode option).
 fn udp_recv_tuple(
-    from: SocketAddr,
+    from: Endpoint,
     ancillary: Vec<DatagramAncillary>,
     data: Vec<u8>,
     binary_mode: bool,
 ) -> Term {
-    // Build the IP tuple and port term directly from the SocketAddr, avoiding
-    // a destructure-move of Term (which implements Drop).
-    let ip_tuple = match from.ip() {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            Term::tuple(vec![
-                Term::from(o[0] as i64),
-                Term::from(o[1] as i64),
-                Term::from(o[2] as i64),
-                Term::from(o[3] as i64),
-            ])
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            Term::tuple(segs.iter().map(|&s| Term::from(s as i64)).collect())
-        }
-    };
-    let port_term = Term::from(from.port() as i64);
+    let (ip_tuple, port_term) = datagram_peer_terms(&from);
     let data_term = if binary_mode {
         Term::binary(data)
     } else {
@@ -2206,7 +2444,7 @@ pub fn bif_udp_connect_3(
         };
         let mut last_err = None;
         for dest in dests {
-            match sock.connect(dest).await {
+            match sock.connect(&dest).await {
                 Ok(()) => {
                     drop(guard);
                     // The task captured the typed resource before leaving the
@@ -2224,7 +2462,7 @@ pub fn bif_udp_connect_3(
     })
 }
 
-fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: SocketAddr) {
+fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Endpoint) {
     let _ = resource.with_value(|socket| socket.set_connected(peer));
 }
 
@@ -2264,7 +2502,7 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
     };
 
     trap_io(async move {
-        match udp_send(&inner, dest, data).await {
+        match udp_send(&inner, &dest, data).await {
             Ok(()) => Term::atom(atom_ok()),
             Err(e) => error_tuple(io_error_term(&e)),
         }
@@ -2538,7 +2776,7 @@ fn parse_mode_entry_opt(opt: &Term) -> Option<bool> {
 /// Run a synchronous `setsockopt` against the UDP socket's fd through the
 /// lock-free [`UdpInner::sock_handle`], so a concurrent receive never causes a
 /// live option write to be skipped.
-fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&UdpSocket)) {
+fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&DatagramSocket)) {
     f(&inner.sock_handle);
 }
 
@@ -2573,7 +2811,13 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         Ok(membership) => membership,
                         Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    let sock = &inner.sock_handle;
+                    // Multicast membership is an `IPPROTO_IP`/`IPPROTO_IPV6`
+                    // concept: `inet_drv.c:inet_set_opts` returns -1 (einval)
+                    // when the descriptor family is neither, which is what a
+                    // Unix-domain socket is.
+                    let Some(sock) = inner.sock_handle.as_inet() else {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    };
                     let socket_is_v6 = sock.local_addr().is_ok_and(|addr| addr.is_ipv6());
                     match membership {
                         UdpMembership::V4 { group, interface } if !socket_is_v6 => {
@@ -2608,13 +2852,19 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     }
                     Ok(None)
                 }
+                // `{multicast_ttl, N}` / `{multicast_loop, Bool}` reach
+                // `IP_MULTICAST_TTL` / `IP_MULTICAST_LOOP`. `inet_drv.c`'s
+                // `inet_set_opts` leaves `propagate` at 0 for both, so a kernel
+                // rejection is swallowed and the call still answers `ok` -- as
+                // it does on a Unix-domain socket, where the write is
+                // `ENOPROTOOPT`.
                 "multicast_ttl" => {
                     let ttl = match elems[1].view() {
                         ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
                         _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    if let Err(e) = inner.sock_handle.set_multicast_ttl_v4(ttl) {
-                        return Ok(Some(error_tuple(io_error_term(&e))));
+                    if let Some(sock) = inner.sock_handle.as_inet() {
+                        let _ = sock.set_multicast_ttl_v4(ttl);
                     }
                     Ok(None)
                 }
@@ -2627,8 +2877,8 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         },
                         _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    if let Err(e) = inner.sock_handle.set_multicast_loop_v4(on) {
-                        return Ok(Some(error_tuple(io_error_term(&e))));
+                    if let Some(sock) = inner.sock_handle.as_inet() {
+                        let _ = sock.set_multicast_loop_v4(on);
                     }
                     Ok(None)
                 }
@@ -2655,12 +2905,32 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     }
                     Ok(None)
                 }
-                // `{tos, N}` -> IP_TOS, applied live to the UDP fd.
+                // `{ttl, N}` -> IP_TTL, applied live to the UDP fd. `inet_drv.c`
+                // sets `propagate = 1` for `INET_OPT_TTL`, so a rejection is
+                // reported -- the Unix-domain case.
+                "ttl" => {
+                    if let ReprView::Int(n) = elems[1].view()
+                        && n >= 0
+                    {
+                        let Some(sock) = inner.sock_handle.as_inet() else {
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        };
+                        crate::resource::socket_set_ttl(sock, n as u32);
+                    }
+                    Ok(None)
+                }
+                // `{tos, N}` -> IP_TOS, applied live to the UDP fd. Unlike the
+                // multicast options, `inet_drv.c` sets `propagate = 1` for
+                // `INET_OPT_TOS`, so a kernel rejection IS reported -- which is
+                // how a Unix-domain socket answers `{error, einval}` here.
                 "tos" => {
                     if let ReprView::Int(n) = elems[1].view()
                         && n >= 0
                     {
-                        udp_apply_kernel(inner, |fd| crate::resource::socket_set_tos(fd, n as u32));
+                        let Some(sock) = inner.sock_handle.as_inet() else {
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        };
+                        crate::resource::socket_set_tos(sock, n as u32);
                     }
                     Ok(None)
                 }
@@ -2677,6 +2947,28 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     if crate::resource::socket_set_priority(&*inner.sock_handle, priority).is_err()
                     {
                         return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    }
+                    Ok(None)
+                }
+                // `{broadcast, Bool}` / `{dontroute, Bool}` -> the matching
+                // `SOL_SOCKET` flag on the live fd. Both are socket-level, so
+                // they apply to a Unix-domain descriptor as readily as an IP
+                // one, and `inet_drv.c` leaves `propagate` at 0 for them, so a
+                // host rejection is swallowed. The UDP path was missing these
+                // entirely: `setopts({broadcast, true})` answered `ok` while
+                // `getopts([broadcast])`, which reads the live fd, still
+                // reported `false`.
+                "broadcast" => {
+                    if let ReprView::Atom(v) = elems[1].view() {
+                        let on = v.atom().as_str() == "true";
+                        udp_apply_kernel(inner, |fd| crate::resource::socket_set_broadcast(fd, on));
+                    }
+                    Ok(None)
+                }
+                "dontroute" => {
+                    if let ReprView::Atom(v) = elems[1].view() {
+                        let on = v.atom().as_str() == "true";
+                        udp_apply_kernel(inner, |fd| crate::resource::socket_set_dontroute(fd, on));
                     }
                     Ok(None)
                 }
@@ -2698,19 +2990,24 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         Ok(enabled) => enabled,
                         Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
                     };
-                    let socket = &inner.sock_handle;
+                    // The `IP_RECVTOS` / `IP_RECVTTL` / `IPV6_RECVTCLASS`
+                    // writes are IP-level; a Unix-domain descriptor answers
+                    // `ENOPROTOOPT`, which `inet_set_opts` propagates.
+                    let Some(socket) = inner.sock_handle.as_inet() else {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    };
                     let (bit, result) = match key_str.as_str() {
                         "recvtos" => (
                             RECV_CONTROL_TOS,
-                            apply_udp_receive_options(&**socket, Some(enabled), None, None),
+                            apply_udp_receive_options(socket, Some(enabled), None, None),
                         ),
                         "recvttl" => (
                             RECV_CONTROL_TTL,
-                            apply_udp_receive_options(&**socket, None, Some(enabled), None),
+                            apply_udp_receive_options(socket, None, Some(enabled), None),
                         ),
                         "recvtclass" => (
                             RECV_CONTROL_TCLASS,
-                            apply_udp_receive_options(&**socket, None, None, Some(enabled)),
+                            apply_udp_receive_options(socket, None, None, Some(enabled)),
                         ),
                         _ => unreachable!(),
                     };
@@ -2721,8 +3018,12 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     Ok(None)
                 }
                 "multicast_if" => {
-                    let sock = &inner.sock_handle;
-                    let sock_ref = socket2::SockRef::from(&**sock);
+                    // `inet_drv.c` returns -1 (einval) unless the descriptor
+                    // family is AF_INET or AF_INET6.
+                    let Some(sock) = inner.sock_handle.as_inet() else {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    };
+                    let sock_ref = socket2::SockRef::from(sock);
                     if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
                         let ReprView::Int(index) = elems[1].view() else {
                             return Ok(Some(error_tuple(Term::atom(atom_einval()))));
@@ -3915,6 +4216,9 @@ mod tests {
         };
 
         let local_addr = try_udp_local_addr(&rref).expect("local_addr must be set");
+        let Endpoint::Inet(local_addr) = local_addr else {
+            panic!("an IP open must report an inet endpoint");
+        };
         assert!(local_addr.port() > 0, "OS-assigned port must be nonzero");
 
         let _ = bif_udp_close_1_inner(socket_term);
@@ -3931,7 +4235,7 @@ mod tests {
             std_sock.set_nonblocking(true).unwrap();
             let tok_sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
             Resource::new_unregistered(UdpSocketState::with_mode(
-                tok_sock,
+                DatagramSocket::Inet(tok_sock),
                 None,
                 false,
                 Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -4296,7 +4600,7 @@ mod tests {
             _ => panic!("open must return a resource"),
         };
         let resource = lookup_udp(&resource_ref).expect("resource registered in owning VM");
-        let peer = SocketAddr::from(([127, 0, 0, 1], 4242));
+        let peer = Endpoint::Inet(SocketAddr::from(([127, 0, 0, 1], 4242)));
 
         clear_current_udp_registry();
         rt.block_on(async move {
@@ -4310,7 +4614,10 @@ mod tests {
             .expect("resource remains in owning VM")
             .with_value(UdpSocketState::connected_peer)
             .expect("typed UDP resource");
-        assert_eq!(connected, Some(peer));
+        assert!(
+            matches!(connected, Some(Endpoint::Inet(addr)) if addr == SocketAddr::from(([127, 0, 0, 1], 4242))),
+            "the worker task updated the captured resource, got {connected:?}"
+        );
         let _ = bif_udp_close_1_inner(socket);
         clear_current_udp_registry();
     }

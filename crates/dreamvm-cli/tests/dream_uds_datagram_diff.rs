@@ -97,17 +97,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// (`{ok, {{local, <<Path>>}, 0, Data}}`). A divergence means DREAM either fails
 /// to bind/send/recv the Unix datagram socket or reports a different local/peer
 /// address shape.
-///
-/// RED SPEC (`#[ignore]`d): this is the committed target contract for the
-/// unix-datagram implementation lane. It fails today -- DREAM silently ignores
-/// `{ifaddr, {local, Path}}` and binds an INET socket (`sockname` ->
-/// `{ok, {{0,0,0,0}, Port}}`), and `gen_udp:send/3` to a `{local, _}` dest is
-/// `badarg`. The implementation is a `UdpBacking{Inet|Unix}` / `DatagramPeer`
-/// refactor of `udp.rs` (+ the `sockname`/`port` dispatch in `tcp.rs`); the
-/// lane that lands it removes `#[ignore]` and makes this green. Ignored so it
-/// does not red the gate before the impl exists.
 #[test]
-#[ignore = "RED spec for the unix-datagram lane; remove #[ignore] when UdpBacking/DatagramPeer lands"]
 fn dream_uds_datagram_matches_otp() {
     let Some(otp_root) = otp_root() else {
         return;

@@ -519,34 +519,45 @@ first, and then rebuild DREAM against the result.
   the socket type/protocol. Implement real SCTP rather than normalizing to an
   error observed on an older reference build; differentials must snapshot the
   pinned installation's build-time capability.
-- **Unix-domain DATAGRAM sockets (`gen_udp`/`socket` `{local,Path}`).** Classic
-  and modern stream paths, including modern sendfile, have landed; the datagram
-  half still returns `eafnosupport`. It is
-  NOT a bounded mirror of the stream case -- `udp.rs` is inet-hardcoded down to the
-  recv result type (`ReceivedDatagram = (SocketAddr,...)`, the active-mode reader,
-  `connected`/`local_addr`), a critical path with extensive existing differentials
-  (multicast/ancillary/active/connect/getstat). Sequencing belongs to the
+- **Unix-domain datagram sockets in the MODERN socket API.** Classic
+  `gen_udp {local,Path}` has landed (`DatagramSocket{Inet,Unix}` in
+  `resource.rs` behind the existing `Endpoint` peer type), so `socket:open`
+  is the remaining half: the domain/type cross-check in `socket_nif.rs` still
+  rejects `local`/`dgram`, and the modern message and ancillary paths are
+  addressed by their own lane. Sequencing belongs to the
   [OTP parity closure plan](../plans/otp-parity-closure.md), which runs this with
   the raw/seqpacket, SCTP, and modern-option lanes over one shared seam.
-  Do NOT mint a `DatagramPeer` type: `resource.rs` already defines
-  `enum Endpoint { Inet(SocketAddr), Unix(Vec<u8>) }` with a `port()` that
-  answers 0 for Unix and a path accessor, and the landed Unix *stream* path
-  already uses it. Reuse it, and reuse `tcp::local_addr_path` for the
-  `{local,Path}` option shape.
-  The inet-hardcoded points are the bind address in `OpenOpts`, the cached
-  `local_addr`, `ReceivedDatagram`'s peer, and `try_udp_local_addr` -- which
-  lives in `udp.rs`, not `tcp.rs`, though `bif_sockname_1` and `bif_port_1`
-  in `tcp.rs` call it. The synchronous option handle is confined to `udp.rs`,
-  so that ripple is one file rather than cross-crate. Inet-only options
-  (multicast/tos/broadcast/recvmsg) must error for unix.
-  OTP surface: `open`->`{ok,Port}`, `sockname`->`{local,<<Path>>}`,
-  `recv`->`{ok,{{local,Path},0,Data}}`. `{ifaddr,{local,Path}}` is currently
-  dropped rather than rejected, so an inet socket is bound instead.
-  Regression net: the whole inet lib suite plus the four UDP differentials
-  (ancillary/connect_recv/getstat/ipv6_multicast). A committed `#[ignore]` RED
-  spec is on main (`crates/dreamvm-cli/tests/dream_uds_datagram_diff.rs`) -- the
-  lane removes `#[ignore]` and makes it green. Real use: syslog `/dev/log`,
-  systemd sd_notify.
+- **A `gen_udp` active->passive `setopts` transition loses datagrams.**
+  `try_udp_setopts` re-arms the delivery registration with `ActiveMode::Passive`
+  but never stops `spawn_udp_reader`'s task, which keeps draining the
+  descriptor into the delivery channel. A `gen_udp:recv/3` issued after
+  `inet:setopts(S, [{active, false}])` therefore times out while the datagram
+  sits in the (now unread) active channel; OTP returns it. Family-independent --
+  reproduced on a plain inet UDP socket. The TCP reader solves the same problem
+  with `SocketInner::active_budget` (frame nothing, hold the remainder raw) plus
+  the `rearm` notify; the datagram reader has no equivalent, and a datagram
+  cannot be "held raw" in a buffer the passive path reads, so the fix is either
+  to park the reader on a passive arm or to have the passive `recv` drain the
+  delivery channel first. Decide which before implementing.
+- **Classic Unix-domain sockets cannot use Linux abstract addresses.**
+  `gen_tcp:listen`/`connect` and `gen_udp:open` build their `sockaddr_un`
+  through `std`'s path API, which rejects the interior NUL of an abstract
+  address (`{local, <<0, "name">>}`); OTP binds it and reports it back from
+  `sockname` verbatim. DREAM answers `{error, closed}` -- doubly wrong, since
+  `std` reported `InvalidInput` and `io_error_term`'s fallthrough arm renamed
+  it. Affects the stream and datagram paths identically (`unix_addr_path` reads
+  `as_pathname`, which is also `None` for an abstract peer). The modern
+  `prim_socket` host already handles abstract addresses, so the fix is to build
+  the address the same way there and back, not to special-case one call site.
+- **Unix-domain listener `getopts` reports no kernel options.**
+  `ListenerState::kernel_opts()` answers `None` for a `ListenerKind::Unix`
+  listener, so `inet:getopts` on a `gen_tcp:listen(0,[{ifaddr,{local,_}}])`
+  socket omits `broadcast` and reports the 4096 fallbacks for `recbuf`/`sndbuf`
+  instead of the live `SOL_SOCKET` values OTP returns. `ListenerKind` already
+  implements `AsFd` and `read_kernel_opts` already omits the names an `AF_UNIX`
+  descriptor cannot answer, so the fix is to read the fd rather than short-circuit.
+  The same probe also shows `{active, _}` differing on a Unix listener; check
+  whether that is the same root cause before closing.
 - **Modern raw and seqpacket socket types.** The modern host now supports Unix
   streams but still rejects raw and seqpacket types. Match the pinned host's
   capability and open/error behavior; keep Unix seqpacket separate from the

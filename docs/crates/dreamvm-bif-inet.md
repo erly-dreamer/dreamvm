@@ -123,6 +123,35 @@ TCP listeners follow OTP's address-family selection rules: the first explicit
 `inet6` when no family was named, and the last `{ip, Address}` wins. The `any`
 and `loopback` atoms are resolved in the selected family.
 
+Classic sockets also address the Unix domain. `gen_tcp:listen/2` and
+`gen_tcp:connect/3,4` accept a `{local, Path}` address, and `gen_udp:open/2`
+selects an `AF_UNIX` datagram socket from `{ifaddr, {local, Path}}`, its
+`{ip, _}` alias, or the bare `local` family option (that last form leaves the
+socket unbound, OTP's unnamed end). `Path` is a binary or a charlist. A
+Unix-domain socket reports `inet:sockname/1` as `{ok, {local, PathBinary}}`
+(`{local, <<>>}` when unbound) and, because `inet:port/1` simply destructures
+that pair, reports the path binary as its "port". Datagram peers appear the
+same way: `gen_udp:recv/2,3` returns `{ok, {{local, PeerPath}, 0, Data}}` and
+the active-mode message is `{udp, Socket, {local, PeerPath}, 0, Data}`, with the
+port always `0`. A sender that never bound a path is reported as
+`{unspec, <<>>}`, matching the zero-length address the kernel hands back for it.
+`gen_udp:send/3` takes the `{local, Path}` destination directly,
+`gen_udp:send/4` takes it with the redundant zero port, and `gen_udp:connect/3`
+fixes it as the default peer for `send/2` and as `inet:peername/1`'s answer.
+Binding a path that already exists fails with `{error, eaddrinuse}`; DREAM does
+not unlink it first.
+
+IP-level options are refused on a Unix-domain socket exactly where OTP's inet
+driver refuses them. `tos`, `ttl`, `multicast_if`, `add_membership`,
+`drop_membership`, and the `recvtos` / `recvttl` / `recvtclass` receive enables
+return `{error, einval}` (the driver propagates their `setsockopt` failure),
+while `multicast_ttl` and `multicast_loop` still answer `ok` because the driver
+deliberately does not propagate theirs. The `SOL_SOCKET` options (`recbuf`,
+`sndbuf`, `priority`, `broadcast`, `dontroute`, `reuseaddr`) apply normally.
+`inet:getopts` omits any name the descriptor cannot answer rather than inventing
+a value, so a Unix-domain socket simply has no `tos`, `ttl`, `nodelay`, or
+multicast entries.
+
 TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary
 and list delivery, header splitting, custom line delimiters, passive buffering,

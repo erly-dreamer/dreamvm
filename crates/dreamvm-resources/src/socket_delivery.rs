@@ -178,8 +178,8 @@ pub enum SocketMessage {
     /// Carried separately from `Data` because the `{udp, S, IP, Port, Data}`
     /// shape includes the sender address, which TCP's `{tcp, S, Data}` does not.
     Datagram {
-        /// Sender address (IP + port).
-        from: std::net::SocketAddr,
+        /// Sender address (an IP endpoint, or a Unix-domain peer path).
+        from: DatagramFrom,
         /// Datagram payload bytes.
         data: Vec<u8>,
         /// Per-datagram IP control values returned by `recvmsg(2)`, in kernel
@@ -191,6 +191,23 @@ pub enum SocketMessage {
         /// sets this per datagram so a `setopts({mode, _})` is honoured.
         list: bool,
     },
+}
+
+/// The sender of one received datagram, in the shape the active-mode
+/// `{udp, Socket, Address, Port, Data}` message reports it.
+///
+/// A `gen_udp` socket is either an IP socket or a Unix-domain (`AF_UNIX`
+/// `SOCK_DGRAM`) socket, so the sender is either an IP endpoint or a socket
+/// path. OTP renders the Unix case as `{local, PathBinary}` with a `Port` of
+/// `0`, and an *unnamed* Unix sender (a socket that never bound a path) as
+/// `{unspec, <<>>}` -- Linux reports a zero-length address for such a peer, and
+/// `inet_drv.c:inet_get_address` falls through to its `AF_UNSPEC` arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatagramFrom {
+    /// An IP sender: address plus port.
+    Inet(std::net::SocketAddr),
+    /// A Unix-domain sender: the peer's socket path, empty when unnamed.
+    Unix(Vec<u8>),
 }
 
 /// An IP control value attached to one received UDP datagram.
@@ -1112,8 +1129,21 @@ where
             // `lib/kernel/src/gen_udp.erl` active-mode message shape. `Data` is
             // a charlist in `{mode, list}` and a binary in `{mode, binary}`,
             // matching the passive `recv` payload shape exactly.
-            let ip_tuple = sockaddr_ip_to_term(from.ip());
-            let port_term = Term::int(from.port() as i64);
+            let (ip_tuple, port_term) = match from {
+                DatagramFrom::Inet(addr) => (
+                    sockaddr_ip_to_term(addr.ip()),
+                    Term::int(addr.port() as i64),
+                ),
+                // A Unix-domain peer has no port; OTP always reports 0.
+                DatagramFrom::Unix(path) if path.is_empty() => (
+                    Term::tuple(vec![atom("unspec"), Term::binary(Vec::new())]),
+                    Term::int(0),
+                ),
+                DatagramFrom::Unix(path) => (
+                    Term::tuple(vec![atom("local"), Term::binary(path.clone())]),
+                    Term::int(0),
+                ),
+            };
             let data_term = if *list {
                 bytes_to_charlist(data)
             } else {
@@ -1638,13 +1668,16 @@ mod tests {
     fn udp_datagram_message_term_honours_mode() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4242);
+        let from = DatagramFrom::Inet(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            4242,
+        ));
         let mk = |list: bool| PendingDelivery {
             owner: standalone_pid(1),
             socket_term: dummy_socket_term(),
             kind: SocketKind::Udp,
             message: SocketMessage::Datagram {
-                from,
+                from: from.clone(),
                 data: b"hi".to_vec(),
                 ancillary: Vec::new(),
                 list,
@@ -1710,7 +1743,7 @@ mod tests {
             socket_term: dummy_socket_term(),
             kind: SocketKind::Udp,
             message: SocketMessage::Datagram {
-                from,
+                from: from.clone(),
                 data: b"hi".to_vec(),
                 ancillary: vec![DatagramAncillary::Ttl(42), DatagramAncillary::Tos(8)],
                 list: false,

@@ -157,9 +157,14 @@ inet-hardcoded points are the bind address, the cached local address, and the
 received-datagram tuple, and the synchronous option handle is confined to the UDP
 module.
 
-- [ ] Unix-domain datagram sockets. A red specification is committed and this
-  lane is complete when it passes without being ignored. The `{ifaddr,{local,_}}`
-  option is currently dropped rather than rejected.
+- [x] Unix-domain datagram sockets in the classic API. `dream_uds_datagram_diff`
+  runs unignored and green. `{ifaddr, {local, Path}}` and its `{ip, _}` alias now
+  bind an `AF_UNIX` socket instead of being dropped, and the IP-level options
+  answer the same `{error, einval}` OTP does on that descriptor.
+- [ ] Two classic-path defects the Unix-domain datagram lane surfaced and left
+  in place, both family-independent: a `gen_udp` active-to-passive `setopts`
+  transition loses the next datagram to the still-running reader task, and a
+  Unix-domain listener's `getopts` omits its socket-level options.
 - [ ] Modern raw and seqpacket socket types, which the closed socket-type enum
   cannot presently name, together with the domain and type cross-check that
   rejects Unix datagrams in the modern API.

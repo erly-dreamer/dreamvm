@@ -46,6 +46,7 @@ cached_atom!(atom_not_owner, "not_owner");
 cached_atom!(atom_inet, "inet");
 cached_atom!(atom_inet6, "inet6");
 cached_atom!(atom_local, "local");
+cached_atom!(atom_unspec, "unspec");
 cached_atom!(atom_term, "term");
 cached_atom!(atom_port, "port");
 cached_atom!(atom_raw, "raw");
