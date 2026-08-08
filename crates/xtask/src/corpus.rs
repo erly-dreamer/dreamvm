@@ -270,10 +270,28 @@ fn run_suite(
             c
         }
     };
+    // A private epmd on a free port, torn down with the run. The suites
+    // register node names, so sharing the host's epmd would let two corpus
+    // runs -- or a corpus run and an unrelated node -- collide on a name. The
+    // recipe is the one `dream_ct_peer_diff` already proves works.
+    let epmd_port = dreamvm_test_toolchain::free_port();
+    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::from_installation(&otp, epmd_port)
+        .map_err(|e| e.to_string())?;
+    // Distinct per engine so the two runs of the same suite never share a node
+    // name, and per suite so concurrent suites do not either.
+    let node_name = format!(
+        "corpus_{}_{}",
+        sanitise_node_part(suite),
+        engine_label(engine)
+    );
     command
         .arg(&work)
         .arg(suite)
         .arg(work.join("logs"))
+        .arg(&node_name)
+        .arg(CORPUS_COOKIE)
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("ERL_FLAGS", format!("-setcookie {CORPUS_COOKIE}"))
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
         // Equalise the launcher identity across engines. `erlexec` reads
@@ -298,6 +316,21 @@ fn run_suite(
     }
 
     parse_suite_log(&work.join("logs"))
+}
+
+/// Cookie shared by the corpus origin and any peer it starts.
+///
+/// Explicit rather than the user's `~/.erlang.cookie`: `peer` inherits only the
+/// `args` it is handed, and a run must not depend on -- or disturb -- whatever
+/// the developer's home cookie happens to be.
+const CORPUS_COOKIE: &str = "dream_corpus_cookie";
+
+/// A node-name-safe rendering of a suite name.
+fn sanitise_node_part(suite: &str) -> String {
+    suite
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 /// Read per-case verdicts out of CT's own `suite.log`.
@@ -726,15 +759,50 @@ fn sorted_erl_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Compile-free driver: the suite `.beam` files are already built beside it.
+/// The escript that drives one suite under Common Test.
+///
+/// It starts distribution before running the suite. Most OTP suites reach for
+/// a peer node -- `?CT_PEER()` expands to `test_server:start_peer/3`, which
+/// always supplies a `name`, and `peer:start_link/1` raises `error(not_alive)`
+/// unless the origin is distributed. Without this the entire `lib/kernel/test`
+/// tier, plus `socket_SUITE`, `gen_tcp_misc_SUITE`, `erl_distribution_SUITE`,
+/// `global_SUITE` and `seq_trace_SUITE`, cannot run at all.
+///
+/// A bare `escript` cannot take `-sname` on its command line, so the node is
+/// started from inside `main/1`. The cookie is set explicitly rather than
+/// inherited: `peer` passes on only the `args` it is given, and
+/// `test_server:start_peer` injects `-setcookie erlang:get_cookie()`, so the
+/// origin's cookie has to be a real value both sides agree on.
+///
+/// Distribution failing is NOT fatal: a suite that never starts a peer still
+/// runs, and reporting the whole suite as an error would lose that coverage.
 const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
-main([Dir, Suite, LogDir]) ->
+main([Dir, Suite, LogDir, NodeName, Cookie]) ->
     code:add_patha(Dir),
     ok = filelib:ensure_dir(filename:join(LogDir, "x")),
+    start_distribution(NodeName, Cookie),
     R = ct:run_test([{suite, filename:join(Dir, Suite)},
                      {logdir, LogDir}, {auto_compile, false}]),
     io:format("ct_result|~p~n", [R]),
     halt(0).
+
+start_distribution(NodeName, _Cookie) ->
+    %% The cookie arrives as `-setcookie` in ERL_FLAGS, so it is already in
+    %% place when the VM starts -- exactly how a real launcher supplies it.
+    %% It cannot be set from here: erlang:set_cookie/1 goes through
+    %% auth:set_cookie/1, which raises `distribution_not_started` before
+    %% net_kernel is up, and setting it AFTER hits the open parity row "a
+    %% cookie changed after boot does not reach the inbound handshake" --
+    %% which this harness reproduced as `bad cookie` at challenge_reply.
+    case net_kernel:start([list_to_atom(NodeName), shortnames]) of
+        {ok, _} ->
+            io:format("corpus_node|~p~n", [node()]);
+        {error, Reason} ->
+            %% Report and continue: suites that need a peer will fail on their
+            %% own terms, which is a per-case verdict rather than a lost suite.
+            io:format("corpus_node_failed|~p~n", [Reason])
+    end.
 "#;
 
 // ---------------------------------------------------------------------------
