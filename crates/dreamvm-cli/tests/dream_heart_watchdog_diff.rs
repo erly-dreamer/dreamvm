@@ -245,6 +245,14 @@ fn wait_until(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
 /// kept its old command is exactly the silent-stub failure this program is
 /// meant not to have. The round trip below also covers the `HEART_COMMAND`
 /// fallback that `clear_cmd/0` restores.
+///
+/// The cycle is repeated because these three calls are the only ones that put
+/// two port messages in flight close together. A watchdog that read its input
+/// through a buffered reader while polling the raw descriptor would swallow
+/// the second message of a coalesced pair and never answer it; `get_cmd/0`
+/// blocks on its reply, so the node would hang until the watchdog's own beat
+/// timeout killed it. The elapsed bound below is what catches that: the
+/// answers are still right, they just never arrive.
 #[test]
 fn heart_command_round_trip_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -260,8 +268,8 @@ fn heart_command_round_trip_matches_otp() {
             .unwrap_or_else(|error| panic!("create DREAM {name} entry: {error}"));
     }
 
-    let otp = command_round_trip(&otp_erl);
-    let dream = command_round_trip(&entries.join("erl"));
+    let (otp, otp_elapsed) = command_round_trip(&otp_erl);
+    let (dream, dream_elapsed) = command_round_trip(&entries.join("erl"));
     assert_eq!(
         otp,
         vec![
@@ -275,28 +283,50 @@ fn heart_command_round_trip_matches_otp() {
         dream, otp,
         "heart's command round trip must reach the running watchdog"
     );
+    // A swallowed reply shows up as a node that answers correctly on the runs
+    // that complete and hangs on one that does not, so bound the wall clock
+    // against the watchdog's default 60-second beat timeout.
+    let bound = (otp_elapsed * 4).max(Duration::from_secs(25));
+    assert!(
+        dream_elapsed < bound,
+        "the command round trip took {dream_elapsed:?} against OTP's {otp_elapsed:?}; \
+         a reply the watchdog never answered leaves the node blocked in get_cmd/0"
+    );
 }
 
-fn command_round_trip(erl: &Path) -> Vec<String> {
+/// How many set/clear/get cycles one node performs. Enough that a coalesced
+/// pair of port messages is reached in practice, cheap enough to stay a
+/// two-second test.
+const ROUND_TRIPS: usize = 25;
+
+fn command_round_trip(erl: &Path) -> (Vec<String>, Duration) {
+    let started = Instant::now();
     let output = Command::new(erl)
         .arg("-heart")
         .arg("-noshell")
         .arg("-eval")
-        .arg(
-            "io:format(\"get0=~p~n\", [heart:get_cmd()]), \
+        .arg(format!(
+            "lists:foreach(fun(_) -> \
+                 ok = heart:set_cmd(\"cycle-cmd\"), \
+                 {{ok, _}} = heart:get_cmd(), \
+                 ok = heart:clear_cmd(), \
+                 {{ok, _}} = heart:get_cmd() \
+             end, lists:seq(1, {ROUND_TRIPS})), \
+             io:format(\"get0=~p~n\", [heart:get_cmd()]), \
              ok = heart:set_cmd(\"my-cmd\"), \
              io:format(\"get1=~p~n\", [heart:get_cmd()]), \
              ok = heart:clear_cmd(), \
              io:format(\"get2=~p~n\", [heart:get_cmd()]), \
-             init:stop().",
-        )
+             init:stop()."
+        ))
         .env("HEART_COMMAND", "env-cmd")
         .env("RUST_LOG", "off")
         .output()
         .unwrap_or_else(|error| panic!("run {}: {error}", erl.display()));
-    String::from_utf8_lossy(&output.stdout)
+    let lines = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| line.starts_with("get"))
         .map(str::to_owned)
-        .collect()
+        .collect();
+    (lines, started.elapsed())
 }

@@ -29,7 +29,6 @@
 //! Unix only: `heart` reboots by `kill(2)` and `/bin/sh -c`. Other platforms
 //! get a refusal rather than a watchdog that cannot watch.
 
-use std::io::{Read as _, Write as _};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -379,9 +378,20 @@ impl State {
         );
         frame.push(operation);
         frame.extend_from_slice(body);
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(&frame)?;
-        stdout.flush()
+
+        // The raw descriptor, for the same reason the reads use it: no buffer
+        // may sit between this program and the VM.
+        let stdout = rustix::stdio::stdout();
+        let mut rest = frame.as_slice();
+        while !rest.is_empty() {
+            match rustix::io::write(stdout, rest) {
+                Ok(0) => return Err(std::io::Error::other("heart reply made no progress")),
+                Ok(count) => rest = &rest[count..],
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -421,7 +431,7 @@ fn wait_for_close(timeout: Option<Duration>) {
             None => POLL_INTERVAL,
         };
         match wait_for_input(remaining.min(POLL_INTERVAL)) {
-            Ok(true) => match std::io::stdin().lock().read(&mut scratch) {
+            Ok(true) => match rustix::io::read(rustix::stdio::stdin(), &mut scratch) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             },
@@ -432,16 +442,23 @@ fn wait_for_close(timeout: Option<Duration>) {
 }
 
 /// Fill `buffer` from standard input. `Ok(false)` means end-of-file.
+///
+/// The read goes to the raw descriptor, never through a buffered reader. The
+/// loop's readiness check polls that same descriptor, so any byte parked in a
+/// userspace buffer would be invisible to it: two messages delivered in one
+/// write would leave the second unanswered until unrelated traffic arrived,
+/// and `heart:get_cmd/0`, which blocks on its reply, would hang the node until
+/// this program's own beat timeout killed it.
 #[cfg(unix)]
 fn read_exact_or_eof(buffer: &mut [u8]) -> std::io::Result<bool> {
-    let mut stdin = std::io::stdin().lock();
+    let stdin = rustix::stdio::stdin();
     let mut filled = 0;
     while filled < buffer.len() {
-        match stdin.read(&mut buffer[filled..]) {
+        match rustix::io::read(stdin, &mut buffer[filled..]) {
             Ok(0) => return Ok(false),
             Ok(count) => filled += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(true)
