@@ -391,6 +391,22 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **`nodes(known)` omits `'nonode@nohost'` on a live node.** OTP includes it;
+  DREAM does not. Same family as the monitor/send locality classification that
+  was fixed by testing `Node == node()` rather than special-casing the atom, but
+  a separate question: this one is about how the known-node registry is
+  populated, not how a node name is classified at a call site. Close with a
+  `nodes/1` differential across the `visible`/`hidden`/`connected`/`known` set.
+- **A failed descriptor conversion leaves the slot `Closed`.**
+  `socket_nif.rs`'s message-oriented `SockState::Raw` arm takes the socket out of
+  the slot with `mem::replace(.., SockState::Closed)` before
+  `ModernDatagram::from_socket`, and every failure path returns with `Closed`
+  left behind, so a descriptor OTP leaves usable is destroyed. First establish
+  whether the conversion can fail non-destructively; if the raw socket is moved
+  in and dropped on error, the descriptor really is gone and the honest fix is a
+  different error rather than a state restore. The same shape was fixed once
+  already on the stream `listen` path, so check for further instances before
+  closing.
 - **A failed `-eval` in the example harness reports no reason.**
   `check_source_free_erl_eval` prints only `Error! Failed to eval:` followed by
   the expression it ran, matching OTP's `erl`. When the
@@ -553,6 +569,21 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
+- **Cross-crate inventory pins live outside the crate that moves them.** The
+  facade registry census (`crates/dreamvm/tests/bif_cost_metadata.rs`) and the
+  BIF module allowlist (`crates/dreamvm-bif-erlang/tests/dispatch_table.rs`)
+  both break when another crate gains BIFs, and neither the owning crate's suite
+  nor `just gate` runs them, so the first signal is a full workspace run. Adding
+  a BIF family has tripped both. Either move each pin into the crate whose
+  change moves it, or add a cheap inventory-test selection to `just gate`.
+  `dreamvm-boot-image`'s envelope golden is the same shape: it embeds
+  `RELOCATABLE_IR_SCHEMA_VERSION`, so any IR schema bump moves its canonical
+  digest, and it is also outside `gate`.
+- **`build_cmd::tests::generated_*` fail under a parallel `--lib` run.** Roughly
+  twenty-two of them, on unmodified code, because each shells out to a nested
+  cargo build and they contend. Each passes in isolation. Either serialize them
+  behind a test group or give them a shared build lock, so a real failure there
+  is distinguishable from contention.
 - Catch stale `dream.build.lock` files before the late preflight stages do.
   The nine committed build locks (`examples/*/dream.build.lock`,
   `examples/ported-nif/dream.build.rustler.lock`, and one per manifest under
@@ -590,7 +621,15 @@ flake means the isolation is incomplete.
   the disassembly.
 - Isolate or serialize embedded-runtime and live-OTP subprocess differentials
   under heavy parallel load. This includes the ignored `ct_run` oracles and the
-  `dream_profiler_trace_diff` exit-flush race. Run them with
+  `dream_profiler_trace_diff` exit-flush race. Observed tripping at load average
+  20 to 60 with several agent slots building: `dream_elixir_concurrency_diff`
+  (a `Task.await` timeout arm; 108s under load against 70s alone),
+  `check-sdk-consumer`'s `runtime_modes` and `elixir_reload_calls_rust_*`
+  (5s call and 10s compile deadlines, both wall-clock), `dream_inet_recv_list_leak`
+  (an RSS-growth assertion), the `calling-beam` example, and
+  `dreamvm-sched`'s `fiber_treats_its_embedded_wire_pid_as_local`
+  (`NodeIdentityCollision` from shared global state under `cargo test`, which
+  nextest's process-per-test avoids). Each passes in isolation. Run them with
   `cargo test -- --ignored` or `just acceptance`, and periodically prove each
   ignore still masks contention rather than a product bug.
 - Add loom harnesses for the cross-scheduler MPSC inbox, work-stealing deque,
@@ -1241,6 +1280,11 @@ The remaining items share the current `DistEvent::SpawnRequest` /
 
 ## Recurring maintenance and research
 
+- `mise-dream/README.md` still describes a 0.4.0-era layout with best-effort
+  symlinks to the system `run_erl`, `to_erl`, and `erl_call`. DREAM now ships
+  its own entries for all three and `dreamvm link` installs them, so the file
+  contradicts current behaviour. It sits outside the documentation ladder, so
+  neither `check-doc-links` nor `check-doc-style` looks at it.
 - `crates/dreamvm-liveview/tests/bif_string_allocations.rs` now accepts two
   allocation counts (5 with safe cons cells, 6 with
   `dreamvm-term/unsafe-arena`) because workspace feature unification turns that
