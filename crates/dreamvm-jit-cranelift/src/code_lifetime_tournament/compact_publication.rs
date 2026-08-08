@@ -10,9 +10,21 @@ use std::num::{NonZeroU32, NonZeroU64};
 use thiserror::Error;
 
 use super::{
-    Arc, BindingPublicationError, BindingState, BindingTableId, ModuleGeneration, ModuleId, Mutex,
-    SoftPurgeOutcome, TextArtifactRef, TextBindingLease, VmLifecycle, lock,
+    Arc, BindingPublicationError, BindingQuiescence, BindingState, BindingTableId,
+    ModuleGeneration, ModuleId, Mutex, SoftPurgeOutcome, TextArtifactRef, TextBindingLease,
+    VmLifecycle, lock,
 };
+
+mod holders;
+
+pub use holders::{
+    Compact16ActiveLease, Compact16ExactGenerationLease, Compact16ExitLease,
+    Compact16StatepointLease, Compact16SuspendedLease, CompactActiveLease,
+    CompactExactGenerationLease, CompactExitLease, CompactHolderLedger, CompactStatepointLease,
+    CompactSuspendedLease, Wide24ActiveLease, Wide24ExactGenerationLease, Wide24ExitLease,
+    Wide24StatepointLease, Wide24SuspendedLease,
+};
+use holders::{CompactHolderCounts, HolderPhase};
 
 const MAX_COMPACT_PUBLICATION_SEGMENTS: u32 = 4_096;
 const MAX_COMPACT_PUBLICATION_SLOTS_PER_SEGMENT: u32 = 4_096;
@@ -189,8 +201,12 @@ pub enum CompactTokenError {
     ForeignBinding,
     #[error("binding slot or generation is stale")]
     StaleGeneration,
+    #[error("current binding is unavailable")]
+    BindingUnavailable,
     #[error("binding is not in a legal state for this transition")]
     IllegalTransition,
+    #[error("stopped authority belongs to another compact table allocation")]
+    ForeignToken,
     #[error("VM binding table is closing")]
     VmClosing,
     #[error("module already retains an old generation")]
@@ -252,7 +268,7 @@ pub struct CompactStateLedger {
     pub reloads: u64,
     /// Old bindings moved into the soft-purge checking state.
     pub soft_purge_checks: u64,
-    /// Soft-purge checks restored to old. This remains zero before A2 holders exist.
+    /// Soft-purge checks restored to old because holder authority remained.
     pub soft_purge_aborts: u64,
     /// Soft-purge checks consumed when close logically reclaims their entries.
     pub soft_purge_close_supersessions: u64,
@@ -262,7 +278,7 @@ pub struct CompactStateLedger {
     pub hard_purge_commits: u64,
     /// Current bindings explicitly unloaded and logically reclaimed.
     pub current_unloads: u64,
-    /// Entries removed from table slots. External handles may still retain the table `Arc`.
+    /// Entries removed from table slots after their final holder is released.
     pub logical_binding_reclaims: u64,
     /// Reclaimed slots whose generation could not advance and were tombstoned.
     pub generation_tombstones: u64,
@@ -274,7 +290,10 @@ pub struct CompactStateLedger {
     pub route_tombstones: u64,
     /// First transitions from open to closing.
     pub close_begins: u64,
-    /// Logically resident entries removed by the first close transition.
+    /// Resident entries committed to retirement by the first close transition.
+    ///
+    /// The historical field name is retained so the publication-only A1
+    /// packet remains comparable. With holders, reclamation can occur later.
     pub close_logical_reclaims: u64,
     /// Closing tables that reached zero logically resident bindings.
     pub close_completions: u64,
@@ -337,6 +356,7 @@ struct CompactEntry {
     state: BindingState,
     text: TextArtifactRef,
     _text_binding_lease: TextBindingLease,
+    holders: CompactHolderCounts,
 }
 
 enum CompactSlotState {
@@ -357,7 +377,7 @@ pub(super) struct CompactRoute<P: CompactTokenPolicy> {
     old: Option<P::Key>,
 }
 
-struct CompactTableInner<P: CompactTokenPolicy> {
+pub(super) struct CompactTableInner<P: CompactTokenPolicy> {
     id: BindingTableId,
     lifecycle: VmLifecycle,
     limits: CompactTableLimits,
@@ -368,8 +388,11 @@ struct CompactTableInner<P: CompactTokenPolicy> {
     free_slots: Vec<u64>,
     routes: Vec<CompactRoute<P>>,
     occupied_count: u64,
+    live_holder_count: u64,
+    fault_next_holder_overflow: Option<HolderPhase>,
     fault_next_publication_generation_exhausted: bool,
     ledger: CompactStateLedger,
+    holder_ledger: CompactHolderLedger,
 }
 
 pub(super) struct CompactTableShared<P: CompactTokenPolicy> {
@@ -543,8 +566,11 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
                     free_slots: Vec::with_capacity(limits.max_free_slots as usize),
                     routes: Vec::with_capacity(limits.max_routes as usize),
                     occupied_count: 0,
+                    live_holder_count: 0,
+                    fault_next_holder_overflow: None,
                     fault_next_publication_generation_exhausted: false,
                     ledger: CompactStateLedger::default(),
+                    holder_ledger: CompactHolderLedger::default(),
                 }),
             }),
         })
@@ -672,6 +698,11 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
         if table.entry(key)?.state != BindingState::SoftPurgeChecking {
             return Err(CompactTokenError::IllegalTransition);
         }
+        if !table.entry(key)?.holders.is_empty() {
+            table.entry_mut(key)?.state = BindingState::Old;
+            compact_ledger_inc!(table.ledger, soft_purge_aborts);
+            return Ok(SoftPurgeOutcome::Aborted);
+        }
         table.entry_mut(key)?.state = BindingState::Purging;
         compact_ledger_inc!(table.ledger, soft_purge_commits);
         table.reclaim(key)?;
@@ -686,14 +717,15 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
         }
         table.entry_mut(key)?.state = BindingState::Purging;
         compact_ledger_inc!(table.ledger, hard_purge_commits);
-        table.reclaim(key)?;
+        if table.entry(key)?.holders.is_empty() {
+            table.reclaim(key)?;
+        }
         Ok(())
     }
 
     /// Unloads one current binding from an open table.
     ///
-    /// A1 has no execution holders, so the current entry can be logically
-    /// reclaimed immediately. A2 replaces this with holder-gated retirement.
+    /// The route remains resident until the binding's final holder releases.
     pub fn unload_current(&self, binding: &CompactBindingRef<P>) -> Result<(), CompactTokenError> {
         let key = self.authenticate(binding)?;
         let mut table = lock(&self.shared.inner);
@@ -702,7 +734,10 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
         }
         table.entry_mut(key)?.state = BindingState::Purging;
         compact_ledger_inc!(table.ledger, current_unloads);
-        table.reclaim(key)
+        if table.entry(key)?.holders.is_empty() {
+            table.reclaim(key)?;
+        }
+        Ok(())
     }
 
     pub fn begin_close(&self) {
@@ -720,29 +755,39 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
         for absolute in 0..allocated_slots {
             let segment = absolute / table.limits.slots_per_segment as usize;
             let offset = absolute % table.limits.slots_per_segment as usize;
-            let (reclaim_key, superseded_soft_purge) = {
+            let (reclaim_key, superseded_soft_purge, retirement_committed) = {
                 let slot = &mut table.segments[segment][offset];
                 let CompactSlotState::Occupied(entry) = &mut slot.state else {
                     continue;
                 };
                 let superseded_soft_purge = entry.state == BindingState::SoftPurgeChecking;
-                entry.state = BindingState::Purging;
+                let retirement_committed = entry.state != BindingState::Purging;
+                if retirement_committed {
+                    entry.state = BindingState::Purging;
+                }
                 (
-                    P::key(
-                        u64::try_from(absolute).expect("bounded slot fits u64"),
-                        slot.generation,
-                    )
-                    .expect("validated table geometry produces representable keys"),
+                    entry.holders.is_empty().then(|| {
+                        P::key(
+                            u64::try_from(absolute).expect("bounded slot fits u64"),
+                            slot.generation,
+                        )
+                        .expect("validated table geometry produces representable keys")
+                    }),
                     superseded_soft_purge,
+                    retirement_committed,
                 )
             };
             if superseded_soft_purge {
                 compact_ledger_inc!(table.ledger, soft_purge_close_supersessions);
             }
-            table
-                .reclaim(reclaim_key)
-                .expect("close reclaim key came from an occupied slot");
-            compact_ledger_inc!(table.ledger, close_logical_reclaims);
+            if retirement_committed {
+                compact_ledger_inc!(table.ledger, close_logical_reclaims);
+            }
+            if let Some(reclaim_key) = reclaim_key {
+                table
+                    .reclaim(reclaim_key)
+                    .expect("close reclaim key came from an occupied slot");
+            }
         }
         table.finish_close_if_empty();
     }
@@ -954,6 +999,7 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
             state: BindingState::Current,
             text,
             _text_binding_lease: text_binding_lease,
+            holders: CompactHolderCounts::default(),
         })?;
 
         // Every remaining operation is infallible under the same table lock.
@@ -1122,6 +1168,9 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
         if !matches!(entry.state, BindingState::Purging) {
             return Err(CompactTokenError::IllegalTransition);
         }
+        if !entry.holders.is_empty() {
+            return Err(CompactTokenError::IllegalTransition);
+        }
         let route_index = entry.route_index as usize;
         let module = entry.module;
         let route = self
@@ -1220,6 +1269,10 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
         let mut soft_purge_checking_bindings = 0_u64;
         let mut purge_bindings = 0_u64;
         let mut state_accounting_saturated = false;
+        let mut quiescence = BindingQuiescence::default();
+        let mut live_holders = 0_u64;
+        let mut holder_accounting_saturated = false;
+        let mut holder_phase_counts_match = true;
         for segment in &self.segments {
             for slot in segment.iter() {
                 let CompactSlotState::Occupied(entry) = &slot.state else {
@@ -1232,6 +1285,26 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
                     BindingState::Purging | BindingState::Retired => &mut purge_bindings,
                 };
                 checked_accumulate(count, 1, &mut state_accounting_saturated);
+                let holders = entry.holders;
+                checked_accumulate(
+                    &mut live_holders,
+                    holders.total(),
+                    &mut holder_accounting_saturated,
+                );
+                holder_phase_counts_match &= holders.phases_checked() == Some(holders.total());
+                let entry_quiescence = holders.as_quiescence();
+                for (total, amount) in [
+                    (&mut quiescence.active, entry_quiescence.active),
+                    (&mut quiescence.suspended, entry_quiescence.suspended),
+                    (&mut quiescence.exit_records, entry_quiescence.exit_records),
+                    (&mut quiescence.statepoints, entry_quiescence.statepoints),
+                    (
+                        &mut quiescence.exact_generation_references,
+                        entry_quiescence.exact_generation_references,
+                    ),
+                ] {
+                    checked_accumulate(total, amount, &mut holder_accounting_saturated);
+                }
                 let _ = (&entry.text, entry.module, entry.binding_generation);
             }
         }
@@ -1273,6 +1346,7 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
             lifecycle: self.lifecycle,
             limits: self.limits,
             state_ledger: self.ledger.clone(),
+            holder_ledger: self.holder_ledger.clone(),
             current_bindings,
             old_bindings,
             soft_purge_checking_bindings,
@@ -1289,6 +1363,11 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
             free_list_len: u64::try_from(self.free_slots.len()).unwrap_or(u64::MAX),
             state_accounting_saturated,
             occupied_count_matches_scan,
+            quiescence,
+            live_holders: self.live_holder_count,
+            holder_accounting_saturated,
+            holder_phase_counts_match: holder_phase_counts_match
+                && live_holders == self.live_holder_count,
         }
     }
 }
@@ -1308,19 +1387,21 @@ pub struct CompactTableSnapshot {
     pub policy: &'static str,
     /// This shadow protocol has not been selected for production.
     pub selected_for_production: bool,
-    /// Open before close, closed once all A1 entries are logically reclaimed.
+    /// Open before close, closed once all holder-gated entries are reclaimed.
     pub lifecycle: VmLifecycle,
     /// Fixed admission bounds used by all structural capacity equations.
     pub limits: CompactTableLimits,
     /// State events whose equations are checked by `state_ledger_conserves`.
     pub state_ledger: CompactStateLedger,
+    /// Holder events whose equations are checked by `holder_ledger_conserves`.
+    pub holder_ledger: CompactHolderLedger,
     /// Resident entries whose state is current.
     pub current_bindings: u64,
     /// Resident entries whose state is old.
     pub old_bindings: u64,
     /// Resident old entries between begin and finish soft purge.
     pub soft_purge_checking_bindings: u64,
-    /// Resident purging or retired entries. A1 operations leave this at zero.
+    /// Resident purging entries waiting for their final holder.
     pub purge_bindings: u64,
     /// Prepared tokens still live, dropped implicitly, or consumed by a
     /// sibling table. Plain token drop intentionally performs no table work.
@@ -1344,6 +1425,14 @@ pub struct CompactTableSnapshot {
     pub state_accounting_saturated: bool,
     /// Whether the maintained resident count equals a diagnostic slot scan.
     pub occupied_count_matches_scan: bool,
+    /// Live holders classified by authority phase.
+    pub quiescence: BindingQuiescence,
+    /// Maintained holder totals summed across resident bindings.
+    pub live_holders: u64,
+    /// True when a derived holder count could not be represented exactly.
+    pub holder_accounting_saturated: bool,
+    /// Whether every per-binding total equals its phase sum.
+    pub holder_phase_counts_match: bool,
 }
 
 impl CompactTableSnapshot {
@@ -1370,7 +1459,7 @@ impl CompactTableSnapshot {
             .and_then(|classified| {
                 classified.checked_add(self.publication_tokens_not_locally_classified?)
             });
-        let classified_reclaims = ledger
+        let retirement_commits = ledger
             .soft_purge_commits
             .checked_add(ledger.hard_purge_commits)
             .and_then(|total| total.checked_add(ledger.current_unloads))
@@ -1400,7 +1489,10 @@ impl CompactTableSnapshot {
             && ledger.foreign_publication_rejections <= ledger.publication_rejections
             && ledger.publication_route_headroom_rejections <= ledger.publication_rejections
             && ledger.reloads <= ledger.publications
-            && classified_reclaims == Some(ledger.logical_binding_reclaims)
+            && ledger
+                .logical_binding_reclaims
+                .checked_add(self.purge_bindings)
+                == retirement_commits
             && classified_soft_purge_checks == Some(ledger.soft_purge_checks)
             && ledger
                 .logical_binding_reclaims
@@ -1418,5 +1510,51 @@ impl CompactTableSnapshot {
             && self.route_count <= u64::from(self.limits.max_routes)
             && self.tombstoned_routes <= self.route_count
             && self.free_list_len <= u64::from(self.limits.max_free_slots)
+    }
+
+    /// Checks authority acquisition, phase, owner, and release conservation.
+    pub fn holder_ledger_conserves(&self) -> bool {
+        let ledger = &self.holder_ledger;
+        let phase_total = self
+            .quiescence
+            .active
+            .checked_add(self.quiescence.suspended)
+            .and_then(|total| total.checked_add(self.quiescence.exit_records))
+            .and_then(|total| total.checked_add(self.quiescence.statepoints))
+            .and_then(|total| total.checked_add(self.quiescence.exact_generation_references));
+        let classified_acquire_attempts = ledger
+            .holder_acquires
+            .checked_add(ledger.holder_acquire_rejections);
+        let classified_transfer_attempts = ledger
+            .holder_transfers
+            .checked_add(ledger.holder_transfer_rejections);
+        let classified_transfers = ledger
+            .active_to_suspended
+            .checked_add(ledger.suspended_to_active)
+            .and_then(|total| total.checked_add(ledger.active_to_exit));
+        let live_stopped = self
+            .quiescence
+            .suspended
+            .checked_add(self.quiescence.exit_records);
+
+        !ledger.saturated
+            && !self.holder_accounting_saturated
+            && self.holder_phase_counts_match
+            && phase_total == Some(self.live_holders)
+            && classified_acquire_attempts == Some(ledger.holder_acquire_attempts)
+            && classified_transfer_attempts == Some(ledger.holder_transfer_attempts)
+            && classified_transfers == Some(ledger.holder_transfers)
+            && ledger.holder_releases.checked_add(self.live_holders) == Some(ledger.holder_acquires)
+            && live_stopped.and_then(|live| ledger.stopped_owners_released.checked_add(live))
+                == Some(ledger.stopped_owners_created)
+            && ledger
+                .statepoint_owners_released
+                .checked_add(self.quiescence.statepoints)
+                == Some(ledger.statepoint_owners_created)
+            && ledger
+                .exact_generation_owners_released
+                .checked_add(self.quiescence.exact_generation_references)
+                == Some(ledger.exact_generation_owners_created)
+            && ledger.peak_live_holders >= self.live_holders
     }
 }

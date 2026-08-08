@@ -31,11 +31,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 mod compact_publication;
 
 pub use compact_publication::{
-    Compact16BindingRef, Compact16CodeBindingTable, Compact16PublicationToken,
-    Compact16TokenPolicy, CompactBindingRef, CompactCodeBindingTable, CompactPublicationToken,
-    CompactRouteEpochState, CompactStateLedger, CompactTableLimits, CompactTableSnapshot,
-    CompactTokenError, CompactTokenPolicy, Wide24BindingRef, Wide24CodeBindingTable,
-    Wide24PublicationToken, Wide24TokenPolicy,
+    Compact16ActiveLease, Compact16BindingRef, Compact16CodeBindingTable,
+    Compact16ExactGenerationLease, Compact16ExitLease, Compact16PublicationToken,
+    Compact16StatepointLease, Compact16SuspendedLease, Compact16TokenPolicy, CompactActiveLease,
+    CompactBindingRef, CompactCodeBindingTable, CompactExactGenerationLease, CompactExitLease,
+    CompactHolderLedger, CompactPublicationToken, CompactRouteEpochState, CompactStateLedger,
+    CompactStatepointLease, CompactSuspendedLease, CompactTableLimits, CompactTableSnapshot,
+    CompactTokenError, CompactTokenPolicy, Wide24ActiveLease, Wide24BindingRef,
+    Wide24CodeBindingTable, Wide24ExactGenerationLease, Wide24ExitLease, Wide24PublicationToken,
+    Wide24StatepointLease, Wide24SuspendedLease, Wide24TokenPolicy,
 };
 
 pub const CURRENT_JIT_COMPILER_ARENA_VIRTUAL_RESERVE_BYTES: u64 = 1 << 30;
