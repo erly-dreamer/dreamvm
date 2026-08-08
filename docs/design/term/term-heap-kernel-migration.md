@@ -25,11 +25,13 @@ through an owner-level manifest.
 
 That is the completed-kernel contract. The private execution word is `Copy`
 and has no drop glue from its first production constructor. An unmigrated
-family may retain a `Box`, `Rc`, `Arc`, current `Term`, or current
-`OffHeapTerm` only inside a typed owner-level descriptor retained by a
-`RegionSet`, Fragment manifest, or exact literal owner. The execution word may
-refer to that descriptor, but the owning value never enters a register, root,
-heap field, message, spill, or stopped continuation.
+family survives only inside a typed owner-level descriptor retained by a
+`RegionSet`, Fragment manifest, or exact literal owner. Descriptor children
+are `ExecutionWord` slots or exact immutable Fragment or literal ranges. A
+descriptor never retains `Term`, `OffHeapTerm`, `Any`, or a hidden process
+pointer. The execution word may refer to that descriptor, but an owning value
+never enters a register, root, heap field, message, spill, or stopped
+continuation.
 
 This selects a semantic and storage contract. ADR 0041 freezes
 `execution-word-v1`, `object-header-v1`, `region-set-v1`,
@@ -310,18 +312,68 @@ manifest, or exact literal owner and names:
 - the evidence and code deletion that retire the descriptor.
 
 An `ExecutionWord` edge to an unmigrated family uses an external owner slot
-whose entry retains that typed descriptor. The descriptor may temporarily own
-the current `Term` or `OffHeapTerm`; that owning value never becomes a payload
-word after an object header and is never copied into an execution holder. A
-Fragment edge records the descriptor and its lease in the exact manifest.
-There is no untagged pointer from a migrated object into a legacy allocation.
+whose entry retains that typed descriptor. A Fragment edge records the
+descriptor and its lease in the exact manifest. There is no untagged pointer
+from a migrated object into a legacy allocation and no old owning value hidden
+inside a descriptor.
+
+Every term-bearing descriptor uses the closed child-storage enum:
+
+```text
+DeferredChildren::Resident { slots: Box<[ExecutionWord]> }
+DeferredChildren::Fragment { segment, first_word, len }
+DeferredChildren::Literal { generation, segment, first_word, len }
+```
+
+`Resident` belongs to the `RegionSet` descriptor registry. Its exact mutable
+scanner yields each slot once. `Fragment` and `Literal` name immutable ranges
+co-located in the descriptor's exact recorded Fragment or literal owner. The
+owner, object starts, bounds, and shape are validated at seal or literal
+publication. A range cannot refer to a different owner, recover an owner from a
+global registry, or survive owner retirement. Process collection never
+rewrites those ranges. No arm admits `Term`, `OffHeapTerm`, an untyped payload,
+or a direct process pointer.
+
+The fun descriptor stores metadata and typed identity and code leases; its
+children are environment words in order. The flat-map descriptor stores pair
+count and ordering metadata; its children are alternating keys and values in
+pair order. The native-record descriptor stores record metadata and field
+names; its children are values in definition order. These family-specific
+layouts are the scanner contract, not conventions interpreted by a generic
+payload visitor.
 
 Every field in a migrated cons or tuple can contain any BEAM term, so every
 deferred family must have its descriptor before the first constructor changes.
 A descriptor with mutable execution-word interiors exposes them to the exact
-scanner. A shared or immutable legacy interior may contain only detached or
-owner-relative values. Current shared HAMT interiors therefore remain
-detached-only until they gain a separately proven process-local representation.
+scanner. An immutable interior may contain only owner-relative values.
+
+HAMT maps use the detached-only exception to `DeferredChildren`.
+`HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
+process word slots. The persistent store contains `PersistentKey` and
+`PersistentValue` entries whose roots are exactly:
+
+```text
+PersistentRoot::Inline(PortableImmediate)
+PersistentRoot::FragmentRoot {
+    backing: Arc<SealedFragmentBacking>,
+    root: RootId,
+}
+```
+
+Only portable small integers, atoms, and nil use `Inline`; the interpreter
+non-value and every compound or boxed value use a Fragment root. One multi-root
+Fragment may retain a related compound key and value. Canonical-order caches
+and iteration snapshots store root handles or stable positions, never terms.
+BEAM equality, exact equality, hash, and ordering execute under the store's
+owner scope. Updates first convert each new key and value, then structurally
+share unchanged persistent paths. Reading a compound value attaches it through
+the caller's `TermBuilder`.
+
+Same-domain transfer can retain root handles. Cross-VM transfer rebuilds roots
+through the destination factory, reacquires leases, recanonicalizes the HAMT,
+and rejects keys that become duplicates under destination BEAM equality. The
+bridge is rejected if it requires a whole-map Fragment rebuild for every
+update, forbids nested maps, or retains a direct process pointer.
 
 Owner clone, drop, copy, and external-lease work may continue inside a deferred
 descriptor and is counted per family. Ordinary execution-word clone and drop
@@ -424,8 +476,9 @@ the receiver.
 Each manifest entry identifies one descriptor edge by segment and word offset,
 its exact payload kind and concrete owner generation, and one typed lease
 carrier. The version 1 kinds cover binary, resource, magic payload, exact
-literal generation, identity or external-node lease, and detached legacy
-owner. Seal proves that descriptors and entries correspond exactly. Every
+literal generation, identity or external-node lease, and typed deferred-family
+lease. No carrier stores `Term` or `OffHeapTerm`. Seal proves that descriptors
+and entries correspond exactly. Every
 consuming partition preserves
 `acquired = transferred + released` per kind and generation.
 
@@ -440,15 +493,41 @@ non-final shared drop changes only shared-owner authority; the final
 The public Rust surface preserves the useful distinction already visible in
 the SDK:
 
-- `TermRef<'call>` is a branded, non-`Send`, call-scoped handle;
+- `TermScope<'call>` carries one `VmTermContext`, validated process,
+  Fragment, and literal authorities, and an invariant call brand;
+- `TermRef<'call>` is a copyable, non-`Send`, non-`Sync` pair of one private
+  `ExecutionWord` and a borrow of that scope;
+- `BifArgs<'call>` borrows one `&[ExecutionWord]` plus the scope, so ordinary
+  dispatch does not expand every argument into a wider public handle;
 - structural projections borrow through that handle and cannot outlive it;
-- `TermBuilder<'call>` allocates through an explicit call environment rather
-  than ambient thread-local storage;
-- `OwnedTerm` owns a sealed detached fragment or an explicitly retained
-  external resource and may cross threads when its payload contract permits;
-  and
+- `TermBuilder<'call>` allocates through an explicit `NativeCall<'call>` and
+  its process or call-Fragment authority, never ambient thread-local storage;
+- `OwnedTerm` is exactly `Inline(PortableImmediate)` or
+  `FragmentRoot(SharedSealedFragment, RootId)` and may cross threads; and
 - async, dirty, suspended, and cross-VM work accepts owned terms or resources,
   not process-heap handles.
+
+`ExecutionWord` remains private, exactly eight bytes, `Copy`, no-drop, and
+`!Send + !Sync`. `TermScope`, `TermRef`, resident builders, and `BifArgs` are
+also non-`Send`. `PortableImmediate` admits only small integers, atoms, and
+nil, never the interpreter non-value. Every compound or boxed public owner is
+Fragment-backed; an external resource reachable from it is retained through
+the Fragment manifest.
+
+The conceptual BIF callback is higher ranked over the call brand:
+
+```text
+for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
+    -> NativeOutcome<'call>
+```
+
+Synchronous return and exception values are installed before that brand ends.
+Borrowing an `OwnedTerm` creates a scoped `TermRef`; converting a borrowed
+value builds a Fragment; cloning an owner explicitly shares an immutable
+Fragment. The old `from_raw`, `into_raw`, `from_off_heap`, and `into_off_heap`
+seams are deleted. Scoped copy, borrow, `TermBuilder::install_owned`, and
+`TermBuilder::attach_owned` replace them. Cross-VM conversion uses the
+destination factory rather than reinterpreting the backing.
 
 A call with no live structural borrow may allocate directly in the process
 heap through rewritable root slots. When a structural borrow is live, the call
@@ -472,6 +551,108 @@ BEAM code observes normal term equality, ordering, hashing, formatting,
 serialization, mailbox ordering, and exception semantics. Rust code observes
 idiomatic borrowing and ownership. Neither surface exposes whether a value is
 currently in young space, old space, a fragment, or a literal generation.
+
+### Signal publication and resident mailbox storage
+
+V1a gives every term-bearing signal field one move-only carrier before queue
+publication:
+
+```text
+DetachedTerm::Inline(PortableImmediate)
+DetachedTerm::UniqueFragmentRoot(SealedUniqueFragment, RootId)
+```
+
+Compound and boxed values always use the second arm. Sharing is a separate
+consuming operation that produces a `SharedFragmentRoot`; it is never an
+implicit clone. The carrier conversion is one exhaustive type change across
+`Signal`, `StagedSignal`, `StagedEntry`, `StagedToken`, `CrossSchedSignal`, and
+reply-cell types. It covers message and alias payloads, exit and down reasons,
+system-task ids, sequential-trace labels, introspection results, dictionary
+keys and values, request values, and every current cross-scheduler
+`OffHeapTerm`. Identity-only pid, port, reference, and atom fields stay typed
+as identities.
+
+The existing single `InboxProducer` ordered queue remains the publication
+spine. A queued signal owns each detached carrier until it is drained or
+retired. The receiver's `TermBuilder` attaches or copies the value. Resident
+mailbox storage is exactly `Heap(ExecutionWord)` or
+`AttachedFragment(AttachedFragmentRoot)`. The first arm is a mutable
+`RootInventory` slot; the second is immutable storage retained by the
+receiver's `RegionSet`. No Boolean, raw term, or parallel Fragment queue may
+reconstruct this ownership distinction later.
+
+Parked fiber completions are process boundary holders and cross in V1a too.
+`FiberPark::MultiCall` stores accumulated replies and server-down reasons as
+move-only `DetachedTerm` values. Re-parking moves the whole gather; normal or
+timeout completion consumes its carriers through the process resume builder,
+while interruption, cancellation, process exit, replacement, or drop retires
+every unconsumed carrier exactly once. `FiberDeliver::EvalReturn` stores an
+`OwnedTerm`. `FiberDeliver::EvalRaised` stores its reason and stacktrace as
+`OwnedTerm` values with the typed exception class. The next fiber poll consumes
+the completion; cancellation, process exit, replacement, failed installation,
+or drop releases its owned roots exactly once. No one-slot or multi-slot fiber
+holder retains `OffHeapTerm`, an execution word, or a process borrow.
+
+Unique publication plus attachment retention is the V1a policy. C2 may select
+explicit sharing, integration, adoption, and placement from counters. C2 also
+reuses the V1a carrier and completion laws for the remaining durable boundaries:
+spawn, timers, distribution, ETS, persistent terms, native inboxes, sockets,
+resource-retained state, term-valued VM settings, and other inventory-named
+owners. Process messages, signals, cross-scheduler records, trap/native
+completion, and the fiber fields above are already V1a and cannot be deferred
+to C2.
+
+### Suspension completion and resident continuation state
+
+The selected trap future is `Send` and yields only:
+
+```text
+TrapCompletion::Owned(Result<OwnedTerm, OwnedException>)
+TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
+```
+
+`OwnedException` uses `OwnedTerm` for every term field. A `ResumeRecipe` owns
+typed `Send + 'static` plain data and may retain exact detached resources. It
+consumes itself under a `ResumeContext<'_>`, constructs through that context's
+`TermBuilder`, and returns only a `Returned` or `Raised` disposition after
+destination installation. It cannot return or retain an `ExecutionWord` or
+`TermRef`. This preserves two efficient producer shapes: build a complete
+owned graph, or publish typed data and exact detached resources and construct
+the result on the scheduler.
+
+Producer adapters require every capture and builder to be `Send + 'static`.
+The private word, scoped handles, and resident builders are `!Send`, so an old
+raw capture fails to compile rather than becoming an opaque zero-root promise.
+The central native-trap and generated dirty paths convert before manual
+producers, and the old raw trap constructors disappear from the migration
+build in the same series. Traps remain available throughout the migration.
+
+The process `MailboxAwait` state owns one move-only `MailboxResumeRecipe` while
+parked, beside identities, deadline, cleanup authority, and scan state. The
+recipe contains no raw `ExecutionWord` or `TermRef`, but may own typed
+`Send + 'static` plain data and exact detached resources. It remains zero only
+for mutable process-word roots; zero-root does not mean scalar-only or
+ownership-free.
+
+Wake first takes the complete await state. Match, timeout, or interruption then
+consumes the recipe exactly once with `Message(TermRef<'_>)`, `TimedOut`, or
+`Interrupted` under `ResumeContext<'_>`. A successful destination install is
+the builder commit point. Construction failure, panic containment, or install
+failure rolls back unpublished builder allocations and releases every acquired
+or untransferred detached lease exactly once. Cancellation and process exit
+take and drop the recipe without invoking it. Await installation failure
+consumes and retires the candidate recipe exactly once, returns a typed failure
+without the recipe, and leaves no parked owner. Timer, monitor, message,
+recipe, and builder ownership therefore
+reach one terminal; no wake can later reuse the taken state. Raw and
+state-returning built-ins use this builder path, and mailbox await itself is not
+disabled.
+
+`YieldingBifContinuation` and `DeferredMessageBuilder` remain process-owned,
+non-`Send` resident state. Their term-bearing fields become exact
+`ExecutionWord` slots with immutable declared counts and one complete mutable
+enumeration through `RootInventory`. They are not converted to Fragments and
+are not hidden behind an opaque root exemption.
 
 ## Safety feature and migration control
 
@@ -553,8 +734,8 @@ the process heap real.
 
 Lists and tuples form the first closed migrated allocation family, but their
 fields accept every BEAM term. An external word refers to each owner-level
-legacy descriptor, and a Fragment manifest owns each detached legacy or
-external edge. No legacy box may point into a new heap unless its exact owner
+deferred descriptor, and a Fragment manifest owns each typed deferred-family
+or external lease. No deferred owner may point into a new heap unless its exact
 descriptor exposes every rewritable interior. Each later family crosses the
 boundary once and deletes its descriptor, owner work, scanner, and manifest
 bridge arms.
@@ -574,9 +755,10 @@ interpreter term and heap proof itself.
 
 The branded Rustler call arena proves the lifetime shape, and OTP proves the
 call-fragment allocation strategy. The first vertical replaces the arena's
-owning copied terms with root slots and call fragments for list and tuple
-fixtures. It need not redesign every NIF conversion or dirty transport before
-testing the selected borrow contract.
+owning copied terms with branded root slots and call fragments. It converts the
+central call signature, public owned boundary, native-trap seam, and generated
+dirty transport together. Family-specific codecs beyond the real V1a fixtures
+may follow without reopening the facade or retaining a raw-term escape hatch.
 
 ### Architecture trigger before allocator re-profiling
 
@@ -604,8 +786,11 @@ That closure includes the minimum `fragment-v1` path. A migrated cons or tuple
 cannot fall back to graph-shaped `OffHeapTerm` merely because it reaches a
 literal, public-owned, message, thread, scheduler, or VM boundary. V1a builds,
 seals, moves, attaches, retains, or consumingly retires an exact Fragment at
-each such boundary. C2 later converts the remaining detached families and
-subsystems and selects sharing, integration, adoption, and placement policy.
+each such boundary. V1a also converts the entire typed signal and
+cross-scheduler carrier plus trap and mailbox-resume completion ownership,
+because either boundary could otherwise hide an arbitrary process word. C2
+later converts the remaining detached families and durable subsystems and
+selects sharing, integration, adoption, and placement policy.
 
 The vertical is a compile-time build variant. Feature off builds the current
 owning-word control. Feature on uses `ExecutionWord` in `ProcessHeap`,
@@ -667,6 +852,13 @@ ordering, hashing, formatting, matching, ETF, copying, and non-native boundary
 paths through the new family. Implement minor, major, and full relocation with
 exact root and interior rewrites.
 
+Install the exact descriptor child forms in the same slice. Fun, flat-map, and
+native-record descriptors expose their family-specific ordered children.
+`HamtDescriptor` uses the detached-only `PersistentMapStore`, whose keys,
+values, ordering caches, and snapshots contain only `PersistentRoot` handles.
+No descriptor may use `Term`, `OffHeapTerm`, an untyped payload, or a raw
+process pointer.
+
 Implement the minimum Fragment authority in that same slice: `Building`,
 `SealedUnique`, `InTransit`, `AttachedUnique`, attachment retention, and every
 consuming terminal on that unique path. The versioned state machine and
@@ -679,6 +871,17 @@ authority and `external-manifest-v1`. An unsupported boundary rejects before
 an `ExecutionWord` escapes; it cannot route the migrated family through the old
 detached graph.
 
+Convert all term-bearing signal, staging, cross-scheduler, token, and reply
+records to `DetachedTerm` as one exhaustive change. Drain through
+`TermBuilder` into the closed resident mailbox form. Convert `TrapFuture` to
+owned completion or a `ResumeRecipe`, convert mailbox wake to
+`MailboxResumeRecipe`, and delete their raw-term constructors. Keep yielding
+and deferred-builder continuations resident with exact execution-word root
+counts and scans. Convert `FiberPark::MultiCall` replies and server-down reasons
+to `DetachedTerm`, and convert `FiberDeliver` eval return, reason, and
+stacktrace fields to exact owned completion values with the terminal rules
+above.
+
 All native execution remains disabled in the feature-on build. Opcode-family
 filtering is insufficient because arbitrary arguments, literals, helpers,
 exceptions, and returns can carry migrated words. Unsupported compound values
@@ -690,12 +893,14 @@ descriptor are reported separately.
 
 ### V2: complete Fragment adoption
 
-Extend the V1a Fragment authority from migrated list and tuple boundaries to
-every remaining `OffHeapTerm` holder and frontier: signals, spawn, ETS,
-persistent terms, timers, distribution, sockets, native completion, deferred
-builders, configuration, and every remaining literal or public-owned family.
-This C2 work deletes graph-shaped `OffHeapTerm` only after all rows in the
-holder inventory have crossed.
+Reuse the V1a Fragment authority and carrier from lists, tuples, process
+messages, signals, cross-scheduler records, fibers, and suspension completion
+at every remaining `OffHeapTerm` holder and frontier: spawn, ETS, persistent
+terms, timers, distribution, sockets, native inboxes, resource-retained state,
+configuration, and every remaining literal or public-owned family. This C2
+work deletes graph-shaped `OffHeapTerm` only after all durable-owner rows in the
+holder inventory have crossed. It does not reopen or postpone any V1a process
+carrier.
 
 Preserve same-scheduler, cross-scheduler, on-heap, and off-heap mailbox
 behavior, selective-receive ordering, and escaped nested subterms. Add shared
@@ -852,11 +1057,12 @@ public value and is gone before the exclusive authority is released.
 ### Manifest authority
 
 `external-manifest-v1` is the sole owner of external binary, resource, magic,
-identity or external-node, exact-literal, and detached legacy leases reachable
-from a Fragment. Each entry identifies one descriptor edge by segment and word
-offset, one exact payload family and owner generation, and one typed carrier.
+identity or external-node, exact-literal, and typed deferred-family leases
+reachable from a Fragment. Each entry identifies one descriptor edge by
+segment and word offset, one exact payload family and owner generation, and one
+typed carrier that cannot contain `Term` or `OffHeapTerm`.
 Builders record a lease before publishing the header that can expose it.
-Sealing proves every external or legacy descriptor has exactly one matching
+Sealing proves every external or deferred descriptor has exactly one matching
 manifest entry. A Fragment never relies on the clone or drop behavior of a
 copied execution word to keep such an edge alive.
 
@@ -885,7 +1091,7 @@ contract and the old implementation is deleted.
 | Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
 | `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
 | `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
-| `Boxed::{Map, HamtMap}` | Flat-map words or a shallow descriptor to an explicitly owned persistent store | Delete map owner and recursive detachment adapters; no shared HAMT interior may retain a direct process pointer |
+| `Boxed::{Map, HamtMap}` | Flat-map words in family-ordered descriptor children; detached HAMT descriptor owning `Arc<PersistentMapStore>` with only immediate or Fragment roots | Delete the flat-map descriptor after its header scanner lands; delete shared `Term` keys, values, schedules, snapshots, and recursive detachment when persistent-root equality, ordering, updates, reads, nested maps, and cross-VM recanonicalization pass |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
@@ -901,6 +1107,36 @@ scheduled deletion point is a stop condition.
 The table is also the bridge deletion ledger. A family is not marked migrated
 while its old tag can still own a payload or while an old container can hide a
 migrated pointer from the scanner.
+
+### V1a boundary deletion gate
+
+The migration build cannot complete V1a until repository and type-level checks
+prove all of the following:
+
+- no execution holder, root adapter, resident mailbox slot, descriptor child,
+  yielding continuation, or deferred builder stores owning `Term`;
+- no descriptor contains `LegacyProcessTerm`, `LegacyDetachedTerm`, `Term`,
+  `OffHeapTerm`, `Any`, or a raw process pointer;
+- the HAMT store contains no `Term` key, value, canonical schedule, or
+  iteration snapshot;
+- `TermRef`, `BifArgs`, and `TermBuilder` have no raw or old-owner conversion
+  escape, and construction always receives an explicit scope or destination;
+- every signal, staging, token, cross-scheduler, and reply-cell term field uses
+  `DetachedTerm`, `Signal::detach_payloads` is deleted, and resident mailboxes
+  have neither an ownership Boolean nor a second Fragment queue;
+- `FiberPark::MultiCall` replies and server-down reasons use `DetachedTerm`,
+  `FiberDeliver` eval return, reason, and stacktrace use exact owned completion
+  values, and every completion or drop terminal retires them once;
+- trap futures return only `TrapCompletion`, old raw trap and mailbox-result
+  constructors are deleted, compile checks reject resident word or handle
+  capture, `MailboxAwait` owns exactly one move-only recipe while parked, and
+  every recipe terminal conserves detached and builder ownership; and
+- every yielding or deferred-builder term field appears in its exact immutable
+  count and complete mutable `RootInventory` enumeration.
+
+Remaining `OffHeapTerm` uses must match a C2-owned inventory row. Any use at a
+V1a boundary fails the deletion gate even while the type remains for those
+later durable subsystems.
 
 ## Memory and VM-count consequences
 
@@ -924,6 +1160,31 @@ states. It includes 10K and 100K process rows where the host permits them.
 Report physical capacity and external manifest bytes separately from logical
 live words. Compare current DREAM, the safe new-word backend, the new arena
 backend, and pinned OTP; do not infer density from `size_of` alone.
+
+The packet also measures large and nested HAMTs and increasing signal and
+mailbox backlog depths. It reports descriptor-registry entries, capacity, and
+bytes; resident child words and immutable child ranges; persistent-store HAMT
+nodes and bytes; root handles; Fragment backing live, capacity, and retained
+bytes; canonical-cache and iteration-snapshot bytes; and `Arc` clone, drop, and
+strong-owner operations. Shared backing is counted once physically and again
+only as a separately labelled logical edge.
+
+Queued accounting separates inline and Fragment-backed `DetachedTerm` entries,
+queue capacity, attached roots, attachment-table entries and capacity, retained
+Fragment and manifest bytes, and drain or retirement work. Parked accounting
+reports resume-recipe count, captured plain-data bytes, detached resources and
+bytes, builder acquisitions, transfers, rollbacks, releases, and terminal
+consume or drop outcomes. Deep-backlog tests drain, cancel, and kill owners so
+retained memory and outstanding leases return to the expected floor.
+
+Before selecting the physical resident mailbox enum, the packet records its
+measured size, alignment, and maximum pointer indirections from a queue entry to
+the usable word or Fragment root for both `Heap(ExecutionWord)` and
+`AttachedFragment(AttachedFragmentRoot)`. It then records an explicit accepted
+bound against the current control and process-density objective. C0 has no
+evidence-backed numeric value, so the bound is deliberately unset and the
+representation cannot be selected until measurement supplies and justifies
+one. An unset bound is not an unbounded allowance.
 
 The same packet forces major and explicit full collections after low survival,
 high survival, attachment retention, and a transient peak. It reports live and
@@ -973,6 +1234,16 @@ load. Every vertical reports at least:
 - fragment words live, capacity, retained slack, copied, and rewritten;
 - manifest leases acquired, transferred, released, and outstanding by kind;
 - process-local, detached, and cross-VM graph copies;
+- descriptor-registry entries, child words and ranges, capacity bytes, lookup
+  steps, and per-family owner operations;
+- HAMT store nodes and bytes, persistent root handles, Fragment backing bytes,
+  canonical-cache and snapshot bytes, structural-sharing edges, and `Arc`
+  clone, drop, and strong-owner operations;
+- queued inline and Fragment-backed `DetachedTerm` values, queue capacity,
+  attachment-table entries and bytes, attached roots, and retained backing and
+  manifest bytes;
+- resume recipes, captured plain-data and detached-resource bytes, consume and
+  drop terminals, builder acquisitions, transfers, rollbacks, and releases;
 - per-object owner operations and ledger operations, which must reach zero for
   migrated families;
 - call freezes, call-fragment allocations, pending collections, and thaw-time
@@ -993,19 +1264,30 @@ real `.beam` fixtures.
 | --- | --- | --- |
 | Word encoding | Every immediate, direct address, external slot, header, forwarding state, maximum offset, stale generation, and malformed word | Layout assertions, property round trips, invalid-word rejection, and Miri where applicable |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
+| Deferred descriptors | Resident, Fragment, and literal child forms; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
+| Persistent HAMT store | Immediate and compound roots, large and nested map keys and values, canonical caches, immutable updates, same-domain reuse, returned compound values, and cross-VM key collisions | BEAM equality, exact equality, order, hash, iteration, node/root/backing/cache/snapshot bytes, `Arc` operations, structural-sharing, destination-recanonicalization, and no-whole-map-rebuild counters |
 | Minor collection | Collection after every allocation point with roots in X, Y, dictionary, mailbox, exception state, and pending runtime state | Forced-GC fixtures plus exact root and rewrite counters |
 | Major and full collection | Young and old sharing, dead old objects, old-to-young edges, repeated minors, low and high survival, attachments, transient peak, and post-peak shrink | Forced-GC fixtures, remembered-edge assertions, live, retained, reserved, and simultaneous from-space plus to-space peak accounting, and pause distributions |
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |
-| Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, receiver exit, and kill during transfer | Ordering differential, copy counters, owner-state assertions, and leak checks |
+| Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, deep backlog, receiver exit, and kill during transfer | Ordering differential, copy and retention counters, explicit measured resident-entry size and indirection bound, attachment-table capacity, owner-state assertions, and leak checks |
+| Signal carrier | Every term-bearing signal, staging, token, cross-scheduler, reply-cell, fiber multi-call, and fiber eval-completion arm; identity-only fields; priority; deep backlog; cancellation; owner death; migration flush | Exhaustive constructor and pattern checks, one producer queue, unique-owner and attachment-retention assertions, terminal conservation, and zero V1a `OffHeapTerm` or ownership-Boolean fields |
 | Fragment lifecycle | Unique attach, explicit share, retain, exact integrate, segment adopt, allocation failure, rejected send, stale owner, and repeated retirement attempts | State-machine tests, exact root rewrites, and manifest accounting law |
 | Literals and code | Nested literal subterms, module reload, old-generation purge, exact generation pin, and stale ticket | Differential behavior, generation assertions, and zero premature release |
 | Binaries and resources | Heap binary descriptor, shared bytes, sub-binary, resource and magic payload, success, panic, partial build, integration, and receiver exit | Manifest acquire/transfer/release counters plus destructor-once assertions |
 | Rust borrow | Decode borrowed list and tuple, allocate with no borrow, allocate with a structural borrow, return nested subterm, badarg, panic, and collection requested while frozen | Compile-fail lifetime tests, call-fragment counters, thaw-time GC, and no stale projection |
-| Async and dirty work | Attempted borrowed escape, owned argument detachment, thread transfer, cancellation, result return, and dynamic reentry with stale epochs | Compile-fail rejection, typed runtime rejection, ownership accounting, and scheduler liveness |
+| Async and dirty work | Attempted borrowed escape, owned completion, plain-data or detached-resource resume recipe, dirty thread transfer, cancellation, process exit, result or exception return, mailbox message, timeout, interruption, await install failure, builder failure, and dynamic reentry with stale epochs | Compile-fail rejection of word and handle capture, typed runtime rejection, exactly-once recipe and owned-graph retirement, zero process-word-root mailbox await with exact recipe ownership, builder rollback and lease conservation, exact yielding and builder root scans, ownership accounting, and scheduler liveness |
 | Cross-VM | Same semantic value in distinct VMs, local PID and reference, literal-backed term, detached term, shared binary, invalid destination, and stale VM identity | Equality and wire differentials, explicit classification, and copy/context counters |
 | Native boundary | All generated native execution rejected in the initial build; later arbitrary inputs, literals, helpers, exceptions, returns, live registers, spills, and side exits at every statepoint | VM admission assertions first, then RA-6 root-map verification and interpreter differential |
-| Density | Empty, immediate-only, one cons, one tuple, mailbox fragment, many small live objects, large transient peak, and shrink at 10K and 100K processes | PSS slope, heap and manifest counters, old control and safe new-word comparison, new arena comparison, and pinned OTP reference |
+| Density | Empty, immediate-only, one cons, one tuple, mailbox fragment, large and nested HAMTs, deep signal and mailbox backlogs, resume recipes, many small live objects, large transient peak, and shrink at 10K and 100K processes | PSS slope; descriptor, HAMT, Fragment, attachment, queue, recipe, heap, and manifest counters; accepted mailbox-entry size and indirection bound; old control and safe new-word comparison; new arena comparison; and pinned OTP reference |
 | Concurrency | Process migration, scheduler wake, message arrival during suspension, fragment publication, receiver exit, and resource finalization | Loom or deterministic schedule tests where possible, stress tests, and sanitizer runs |
+
+One pinned-OTP fixture must join these rows rather than testing them as isolated
+unit shapes. It builds a map above the flat-map limit with nested list and
+tuple keys and values, captures the map in a fun, crosses a signal and a
+cross-scheduler boundary, forces collection and yield, exercises suspension
+and cancellation, performs an ETF round trip, and asserts the exact result.
+Add a native-record companion only where the same fixture cannot reach that
+descriptor family.
 
 The differential oracle decides behavior, not internal layout. DREAM does not
 need to reproduce C BEAM assembly, allocator internals, or exact collection
@@ -1038,6 +1320,12 @@ Stop the vertical and revise the named component if any of these occurs:
   heap freeze can escape the bounded synchronous call;
 - fragments retain unbounded slack, leak or double-release a manifest lease,
   or permit a fragment-to-process edge;
+- descriptor registries, HAMT nodes, root handles, Fragment backings, caches,
+  snapshots, attachment tables, queued detached carriers, or resume recipes
+  retain unbounded or unaccounted capacity, or shared backing is double-counted;
+- the resident mailbox entry has no evidence-backed accepted size and
+  indirection bound, or deep signal/mailbox backlogs and large nested HAMTs do
+  not return to their measured retention floor after drain or owner death;
 - cross-VM transfer can reinterpret local identities or storage under the wrong
   context;
 - the temporary bridge grows beyond its scheduled family or becomes a general
@@ -1069,13 +1357,22 @@ work.
   and snapshot control.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
-  evidence, not production descriptors.
-- Concrete binary, resource, magic, identity, literal, and detached-legacy
+  evidence, not production descriptors. The fun, flat-map, and native-record
+  child layouts and detached-only `PersistentMapStore` HAMT bridge must exist
+  before arbitrary nested values can cross.
+- Concrete binary, resource, magic, identity, literal, and deferred-family
   adapters have not yet joined real descriptor locations, Fragment storage,
   and the consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the
   [holder inventory](execution-word-holder-inventory.md) must be ready to
   change in the same V1a slice.
+- The exhaustive `DetachedTerm` signal conversion, closed resident mailbox
+  form, owned trap completion, resume-recipe protocol, and zero-root mailbox
+  resume contract must replace their raw and procedural boundaries in that
+  same slice.
+- `FiberPark::MultiCall` replies and server-down reasons and `FiberDeliver` eval
+  result, reason, and stacktrace still use `OffHeapTerm`; their detached or
+  owned V1a completion terminals are not implemented.
 - The temporary build authority already rejects `unsafe-arena` and the legacy
   generated ABI; those fail-closed checks must remain while V1a is active.
 
@@ -1108,8 +1405,8 @@ smallest alternative that can satisfy it.
   until detached, all ordinary container slots are exposed, and future
   external leaves retain their exact manifest kinds. Fresh per-callback brands
   prevent an admitted owner from escaping or entering a different heap's
-  scope. Its current owning wrappers must become owner-level descriptors before
-  production use. The focused evidence lives in the
+  scope. Its current owning wrappers must be replaced by the closed descriptor
+  child forms before production use. The focused evidence lives in the
   [legacy family bridge packet](../../perf/experiments/term-heap-family-bridge.md).
 - Feature-on VM admission rejects the shared legacy owning-term ABI required by
   every dynamic JIT and retained AOT entry. Safe lowering and AOT object
@@ -1123,6 +1420,10 @@ smallest alternative that can satisfy it.
   measurement gate has not yet been cleared by the replacement `unsafe-arena`.
 - The required 10K and 100K density packet has not yet compared the old
   control, safe new-word backend, new arena backend, and pinned OTP.
+- Descriptor, persistent HAMT, Fragment backing, cache/snapshot, `Arc`, queued
+  detached carrier, attachment-table, resume-recipe, large/nested-HAMT, and
+  deep-backlog accounting is not yet complete, and no evidence-backed mailbox
+  entry size and indirection bound has been accepted.
 - Major and full collection do not yet have accepted live, retained, reserved,
   simultaneous-space peak, and post-shrink accounting.
 - Safe-versus-arena property tests have not yet proved identical word, root,

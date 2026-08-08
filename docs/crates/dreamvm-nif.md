@@ -67,30 +67,46 @@ cannot depend on the SDK facade.
 - `#[beam_module]` declares typed calls from Rust into BEAM modules.
 - `#[app_env]` declares typed application environment readers.
 
-`dreamvm-nif` exposes doc-hidden raw-term helpers for DREAM's dispatch and
+Current production exposes doc-hidden raw-term helpers for DREAM's dispatch and
 derive implementations. They are implementation seams, not part of the native
-author API.
+author API, and V1a deletes them when generated dispatch adopts the scoped
+builder boundary below.
 
 ## Ownership model
 
-`TermRef<'a>` is the only public borrowed view. Its lifetime is tied to the
-object that owns the term: a native call, a received delivery, or detached
-storage. It implements `DecodeRef<'a>` and may therefore appear as an open
-field inside a derived borrowed view without copying or exposing the packed
-term word. Exact equality, ordering, hashing, and `cmp_arith` work directly on
-the view, so local comparison and collection lookup do not require a detached
-copy. It is deliberately neither `Send` nor `Sync`; detach it to `OwnedTerm`
-before suspension, thread handoff, or retention beyond its backing.
+`TermRef<'a>` is the only public borrowed value view. Its lifetime is tied to
+the `TermScope` for a native call, received delivery, or owned Fragment. It is
+a copyable, non-`Send`, non-`Sync` handle containing one private execution word
+and a scope borrow. It implements `DecodeRef<'a>` and may therefore appear as
+an open field inside a derived borrowed view without copying or exposing the
+packed word. Exact equality, ordering, hashing, and `cmp_arith` work directly
+on the view, so local comparison and collection lookup do not require an owned
+copy.
 
-The VM's packed `dreamvm_term::Term` type must not appear in author-facing
-signatures. `OwnedTerm` is the detached representation for values that cross a
-thread boundary or survive suspension. It can be built from any `Encode` value,
-borrowed as `TermRef`, and decoded later. Its exact BEAM equality, ordering,
-and hashing make it usable as a Rust collection key.
+`BifArgs<'a>` borrows the private argument-word slice and one `TermScope`; it
+projects individual `TermRef` values on demand rather than materializing a
+wider handle array. `TermBuilder<'a>` belongs to an explicit native-call or
+destination context. Encode and return paths build through it, and a
+synchronous result is installed before the call brand ends. The VM's private
+`ExecutionWord` and current packed `dreamvm_term::Term` type do not appear in
+author-facing signatures.
 
-Encoding uses DREAM's ambient term arena. Native callbacks and scheduler
-threads already have the required arena. Tests may encode on ordinary threads;
-the safe arena implementation initializes its per-thread storage lazily.
+`OwnedTerm` is exactly a portable small integer, atom, or nil, or one root in
+a shared sealed Fragment. Every compound or boxed value is Fragment-backed,
+including external resources retained by its manifest. It can be built from
+any `Encode` value, borrowed as `TermRef`, explicitly shared by cloning, and
+decoded later. Its exact BEAM equality, ordering, and hashing make it usable as
+a Rust collection key. Cross-VM construction rebuilds through the destination
+factory and never reinterprets source storage.
+
+The selected V1a boundary removes ambient arena construction and the
+doc-hidden `from_raw`, `into_raw`, `from_off_heap`, and `into_off_heap` style
+escapes. Generated dispatch and derives use scoped copy, borrow,
+`TermBuilder::install_owned`, or `TermBuilder::attach_owned`. Async and dirty
+code must own an `OwnedTerm`, `OwnedException`, resource, or plain
+`Send + 'static` data for a consuming resume recipe before the call ends. The
+current ambient arena remains only production behavior until that atomic
+migration lands; it is not the selected facade contract.
 
 ## Wire shapes
 
@@ -177,7 +193,8 @@ unexpected value as an `OwnedTerm` rather than flattening it into display text.
 
 This crate depends on the term, error, and resource foundations. It does not
 depend on the scheduler, process table, or host runtime. The codec is pure
-apart from term construction through the ambient arena.
+apart from term construction through the explicit builder. Current production
+adapts that builder to the ambient arena until V1a removes the adapter.
 
 `dreamvm-nif-derive` is a proc-macro crate and emits paths back through
 `dreamvm-nif`. Generated code used through the SDK facade must preserve the

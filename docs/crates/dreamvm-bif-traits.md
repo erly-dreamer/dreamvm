@@ -103,6 +103,35 @@ pub mod scheduler_thread {
 }
 ```
 
+### Selected term-boundary migration
+
+The signatures above document current production. V1a changes the shared BIF
+call vocabulary atomically with the private execution word. The conceptual
+stateless callback is higher ranked over a fresh call brand:
+
+```text
+for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
+    -> NativeOutcome<'call>
+```
+
+`BifArgs` borrows an execution-word slice plus `TermScope`; it does not build
+an array of wider `TermRef` values. A body projects individual arguments as
+non-`Send`, non-`Sync` `TermRef` handles and constructs through the explicit
+`TermBuilder` owned by `NativeCall`. Synchronous return and exception values
+are installed before the brand ends. `BifProcess` and `Env` operations that
+accept or return terms migrate to the same scoped handle and builder contract;
+they do not expose `ExecutionWord` or an owning `Term` slice.
+
+Async, dirty, and mailbox paths cross the call boundary only through
+`OwnedTerm`, `OwnedException`, or typed `Send + 'static` plain data and exact
+detached resources in a consuming resume recipe. A parked mailbox await owns
+its move-only recipe even though it contributes zero mutable process-word
+roots. `ExecutionWord`, `TermScope`, `TermRef`, `BifArgs`, and resident builders
+are not `Send`. Raw and old-owner conversions, ambient term construction, and
+raw-term trap or mailbox constructors are deleted from the migration build.
+`YieldingBifContinuation` remains process-owned with exact resident roots
+rather than being forced through the owned async path.
+
 The entire `scheduler_thread` module is hidden Rustler compatibility plumbing,
 not an application-facing scheduler API. DREAM-native callbacks use their
 explicit `EnvOps` or process context instead of querying or installing this
@@ -277,10 +306,12 @@ ETS, and runtime-context failures remain errors, with their concrete cause
 available through the opaque lookup error's source chain.
 
 `NativeSpawner` is a separate object-safe hook used only by
-`dreamvm:spawn_native/2,3`. Its request and reply carry `OffHeapTerm`, making
-the scheduler-channel ownership boundary explicit while preserving the exact
-BEAM initialization reason. The trait does not know about typed codecs or ETF;
-the host-runtime registration adapter owns that policy.
+`dreamvm:spawn_native/2,3`. Its current request and reply carry `OffHeapTerm`,
+making the scheduler-channel ownership boundary explicit while preserving the
+exact BEAM initialization reason. Spawn remains a C2 durable-subsystem
+conversion and will move to exact Fragment ownership without changing this
+crate into a codec or ETF owner; the host-runtime registration adapter retains
+that policy.
 
 ### Out of scope
 

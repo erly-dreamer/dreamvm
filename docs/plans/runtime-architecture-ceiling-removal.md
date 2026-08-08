@@ -113,7 +113,28 @@ production authority before the authorities it consumes are real.
   process pointer from rewriting.
 - [ ] Complete V1 for interpreter lists and tuples across constructors,
   projection, comparison, hash, format, ETF, minor and major relocation, and
-  all non-native runtime boundaries.
+  every literal, public call, process message, scheduler, thread, VM, and other
+  non-native carrier those migrated families reach. No reached carrier may
+  fall back to `OffHeapTerm`.
+- [ ] Implement the minimum unique Fragment build, seal, transfer, attach,
+  retain, and retire path needed by V1a. Convert process messages, every
+  term-bearing signal and cross-scheduler record, staging and reply cells, and
+  parked fiber multi-call replies and server-down reasons exhaustively to the
+  move-only `DetachedTerm` protocol. Resident mailbox values use only
+  `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`.
+- [ ] Account for descriptor registries and children; persistent HAMT nodes,
+  roots, Fragment backings, caches, snapshots, and `Arc` operations; queued
+  detached carriers and attachment tables; resume recipes; large nested HAMTs;
+  and deep signal and mailbox backlogs. Before selecting the resident mailbox
+  physical layout, record and accept an explicit measured size and maximum
+  indirection bound for both heap and attached-Fragment arms. Leave the numeric
+  bound unset until evidence supports it; unset blocks selection.
+- [ ] Convert trap and native completion to owned results or consuming resume
+  recipes, fiber eval result/reason/stacktrace to exact owned completion, and
+  mailbox await to one process-owned move-only recipe. Prove every match,
+  timeout, interruption, cancellation, process-exit, install-failure, builder
+  rollback, completion, and drop terminal exactly once. Zero process-word roots
+  do not imply zero detached ownership.
 - [ ] Keep one safe backend with the identical word and public contract. Put
   the replacement arena and collector unsafe behind the required crate feature
   and produce fresh evidence rather than inheriting evidence from the old
@@ -121,14 +142,17 @@ production authority before the authorities it consumes are real.
 
 ### C2: make Fragment the only generic detached graph
 
-- [ ] Implement one canonical exact Fragment authority and the complete RA-2
-  lifecycle for mutable builders, unique and explicitly shared sealed owners,
-  attached owners, integrated owners, and retirement. Each transition preserves
-  exact root offsets, attachment identity, and exactly-once external manifest
-  release.
-- [ ] Complete V2 by routing messages, signals, literals, Rust call allocation,
-  native completion, host ingress, distribution, timers, ETS, persistent terms,
-  fibers, and every other current `OffHeapTerm` owner through that authority.
+- [ ] Complete the canonical exact Fragment authority from V1a's unique path
+  through the full RA-2 lifecycle for mutable builders, unique and explicitly
+  shared sealed owners, attached owners, integrated owners, and retirement.
+  Each transition preserves exact root offsets, attachment identity, and
+  exactly-once external manifest release.
+- [ ] Complete V2 by reusing V1a's carrier and completion laws for remaining
+  literals and public-owned families plus spawn, host ingress, distribution,
+  timers, ETS, persistent terms, native inboxes, sockets, resource-retained
+  state, term-valued configuration, and every other inventory-named durable
+  `OffHeapTerm` owner. Process messages, signals, cross-scheduler records,
+  trap/native completion, and the named fiber fields are already V1a.
 - [ ] Preserve sender observation, selective-receive ordering, escaped nested
   subterms, exact root offsets, and exactly-once external manifest release.
   Shared fragments remain immutable; integration cannot mutate shared owners.
@@ -136,6 +160,9 @@ production authority before the authorities it consumes are real.
   lifecycle transitions, but leave chunked construction, segment layout and
   adoption, inline placement, seal-time swizzling, and integration thresholds
   to measured continuation policy.
+- [ ] Extend the same ownership and memory ledger to each C2 durable owner and
+  measure sharing, integration, adoption, and placement policy without
+  weakening the V1a bounds or double-counting shared backing.
 - [ ] Keep public Rust ownership natural through `OwnedTerm`, branded borrows,
   and call fragments. Async or dirty escape performs one explicit owned
   conversion and never leaks a process-heap borrow.
@@ -236,7 +263,7 @@ owned by a deletion row. A growing generic compatibility layer stops the wave.
 | --- | --- | --- | --- |
 | Execution word | Layout and provenance properties, invalid-word rejection, complete holder inventory, zero clone and drop counters in running and stopped movement | Owning `Term` in VM storage, ambient allocation mode, address-bit ownership, term-family movement dispatch | Encoding and build-authority precursors exist; production use is missing. |
 | Lists, tuples, heap | Real fixtures, OTP differential, minor, major, and full moving GC, exact rewrite poisoning, safe-versus-arena differential, allocator and pause counters | Old cons slab, shared-cons flag, tuple owner arm, tuple and stable-box ledgers, old constructors and scanners | Root inventory and family bridge exist; V1 through V3 are missing. |
-| Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; send and receive matrix; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists; canonical production authority and boundary adoption are missing. |
+| Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; exhaustive V1a process and completion carriers; remaining C2 durable owners; large nested HAMTs and deep backlogs; descriptor, persistent-store, backing, cache, snapshot, `Arc`, queue, attachment, and recipe accounting; accepted resident-mailbox size and indirection bound; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists; canonical production authority, complete boundary adoption, memory ledger, and mailbox-entry bound are missing. |
 | PID and resident | Loom lifecycle and reuse, fault injection, one-owner conservation, safe transfer proof, local-path counters, process-density slopes | Split process and task owners, duplicate home and route keying, by-value resident transfer | Layout, move-only transport, demand, and owner-grant substrates exist; production join is missing. |
 | Ingress, wake, transfer | All-frontier ordering, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | Bounded shadow proofs exist; complete frontier mapping and scheduler consumers are missing. |
 | Text and binding | Real independently reclaimable pages, lease conservation, reload and purge matrix, stale publication, two-VM collision, stopped-token density | Per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | Shadow lifetime protocol exists; backend ownership and production adoption are missing. |

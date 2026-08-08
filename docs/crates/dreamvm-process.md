@@ -246,6 +246,73 @@ have collected. Every term-shaped spawn-intent payload is therefore an
 `OffHeapTerm`, and callers must use the typed constructors rather than retain a
 raw parent-owned `Term`.
 
+### Selected term-boundary migration
+
+The paragraphs above describe current production ownership. V1a replaces the
+signal and mailbox portion atomically. Every term-bearing field in `Signal`,
+`StagedSignal`, `StagedEntry`, `StagedToken`, `CrossSchedSignal`, and their
+reply cells uses move-only `DetachedTerm`, which is either a portable small
+integer, atom, or nil, or a unique sealed Fragment root. This includes message
+and alias payloads, exit, port-exit, and down reasons, system-task ids,
+sequence-trace labels, introspection results, dictionary keys and values, and
+request values. Identity-only pid, port, reference, and atom fields stay typed
+as identities. `Signal::detach_payloads` and every signal-side `OffHeapTerm`
+field are deleted in the same series.
+
+The same V1a boundary covers the current fiber-side `OffHeapTerm` fields.
+`FiberPark::MultiCall` owns accumulated replies and server-down reasons as
+move-only `DetachedTerm` while parked. Re-parking moves the complete gather;
+normal or timeout completion consumes its carriers through the resume builder,
+and interruption, cancellation, process exit, replacement, or drop retires
+every unconsumed carrier exactly once. `FiberDeliver::EvalReturn` owns an
+`OwnedTerm`; `FiberDeliver::EvalRaised` owns its reason and stacktrace as
+`OwnedTerm` beside the typed class. The next poll consumes the completion, and
+cancellation, process exit, replacement, failed resume installation, or drop
+releases its owned roots exactly once.
+
+The stable `InboxProducer` remains the one ordered queue. A queued record owns
+its detached carrier until drain or retirement. Drain uses the receiver's
+`TermBuilder` to produce the closed resident form
+`Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. The heap arm
+is an exact mutable `RootInventory` slot; the attached arm is immutable and
+retained by the receiver's `RegionSet`. There is no ownership Boolean or
+parallel Fragment queue. V1a uses unique publication and attachment retention.
+Sharing, integration, adoption, and placement remain later C2 policy.
+The physical mailbox entry is not selected until measurement records and
+accepts an explicit size, alignment, and maximum-indirection bound for both
+arms. C0 has no evidence-backed numeric value; an unset bound blocks selection
+rather than permitting unbounded entry growth.
+
+The process stores a `TrapFuture` only under the selected owned-completion
+contract. The `Send` future returns a complete `OwnedTerm` or `OwnedException`,
+or a `Send` resume recipe containing typed plain data and exact detached
+resources. Scheduler re-entry gives the recipe a `ResumeContext` and
+`TermBuilder`; no future may capture or return an execution word or borrowed
+term handle.
+
+The process's `MailboxAwaitState` owns one move-only `MailboxResumeRecipe` while
+parked, beside identities, deadline, cleanup authority, and scan state. The
+recipe contains no raw execution word or borrowed term handle, but may own typed
+plain data and exact detached resources. Its root class has zero mutable
+process-word roots; that does not make the state scalar-only or ownership-free.
+Wake takes the complete state before match, timeout, or interruption consumes
+the recipe. Cancellation and process exit take and drop it without invocation.
+Await-install failure consumes and retires the candidate recipe exactly once,
+returns a typed failure without the recipe, and leaves no parked owner. Builder
+or destination-install failure rolls back unpublished allocations and releases
+every acquired or untransferred resource exactly once. No terminal may both
+invoke the recipe and drop it as unconsumed ownership.
+
+Yielding BIF and deferred-message continuations remain process-owned and
+non-`Send`. Their term-bearing state becomes exact resident execution-word
+slots with an immutable declared count and one complete mutable enumeration.
+They are not fragmented, hidden behind an opaque proof, or rejected. Spawn,
+distribution, timers, sockets, native inboxes, ETS, persistent terms,
+resource-retained state, VM settings, and other durable inventory owners retain
+their C2 ownership. C2 reuses the already-complete V1a process carrier; it does
+not defer messages, signals, cross-scheduler records, traps, native completion,
+or the named fiber fields.
+
 ### Cross-scheduler delivery
 
 Every inbox can expose a stable `InboxProducer` for staged delivery. The shared

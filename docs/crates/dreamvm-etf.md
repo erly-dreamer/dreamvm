@@ -60,6 +60,33 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
 leading version byte. They exist for runtime integration; application code
 should normally use an option-aware decoder instead.
 
+## Selected term-boundary migration
+
+The public-surface list above describes current production signatures. V1a
+preserves the codec behavior while removing owning execution values from the
+boundary:
+
+- encoding and DREAM-to-generic conversion read a scoped `TermRef`;
+- runtime decode and generic-to-DREAM conversion construct through an explicit
+  destination `TermBuilder`;
+- detached decode returns `OwnedTerm`, exactly a portable immediate or shared
+  sealed Fragment root; and
+- cross-VM conversion uses the destination factory to reclassify identities,
+  reacquire leases, recanonicalize maps, and reject destination duplicates.
+
+The codec never exposes `ExecutionWord`, constructs through ambient arena
+authority, or converts through raw or `OffHeapTerm` ownership. Compound decode
+builds in the destination process or Fragment selected by the caller. The same
+explicit-frame traversal and wire-order failure semantics continue to govern
+scoped, resident, and detached forms.
+
+V1a proof includes a real pinned-OTP fixture with a map above the flat-map
+limit, nested list and tuple keys and values, a captured fun, signal and
+cross-scheduler transfer, forced collection and yield, suspension and
+cancellation, and an ETF round trip with the exact expected result. A
+native-record companion covers its definition-order descriptor if the main
+fixture cannot.
+
 ## Contracts
 
 The codec supports the DREAM representations of integers, floats, atoms,

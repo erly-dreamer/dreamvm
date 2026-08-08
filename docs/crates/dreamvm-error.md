@@ -40,10 +40,12 @@ class bits, reserved bits, or an undefined code index.
 
 ## Ownership
 
-An ordinary `Exception` may contain terms backed by a process arena and must
-not cross an ownership boundary unchanged. `OffHeapException::detach` copies
-every term into owned storage; `into_exception` materializes it for the
-receiving owner. Dirty scheduler work uses this pair.
+In current production, an ordinary `Exception` may contain terms backed by a
+process arena and must not cross an ownership boundary unchanged.
+`OffHeapException::detach` copies every term into owned storage;
+`into_exception` materializes it for the receiving owner. Dirty scheduler work
+uses this pair. The selected migration replaces that dirty and trap transfer
+with `OwnedException` in V1a.
 
 With `unsafe-arena` enabled, `Exception::detach_from_arena` performs the same
 copy for an escaping in-place exception. `term_roots_mut` visits every
@@ -99,6 +101,55 @@ monitor, and timer messages. It never runs a user predicate while scanning a
 mailbox. One- and two-ref protocols stay allocation-free; larger ref sets are
 supported. Cleanup state owns any monitor or reply alias created by the
 protocol and must be released on match, timeout, or interruption.
+
+### Selected term-boundary migration
+
+V1a keeps resident and suspended ownership as separate protocols.
+`Exception` term fields become resident `ExecutionWord` roots.
+`OwnedException` has the same BEAM-visible information but stores every term
+field as `OwnedTerm`; it is the only exception shape a future or detached
+completion may own.
+
+`TrapFuture` is a `Send` future whose output is exactly one of:
+
+```text
+TrapCompletion::Owned(Result<OwnedTerm, OwnedException>)
+TrapCompletion::Resume(Box<dyn ResumeRecipe + Send>)
+```
+
+`ResumeRecipe` owns typed `Send + 'static` plain data and may own exact detached
+resources. It consumes itself under `ResumeContext<'_>`. That context supplies
+the exact destination and a `TermBuilder`. The recipe installs its result and
+returns only the `Returned` or `Raised` disposition. It cannot return or retain
+an `ExecutionWord` or borrowed `TermRef`. Generic producer helpers require
+every capture and builder to satisfy the exact owned `Send + 'static` contract,
+so resident word capture fails at the type boundary. This preserves both
+efficient producer forms: a complete owned graph, or typed data and detached
+resources constructed or transferred only after scheduler re-entry.
+
+The process's `MailboxAwait` state owns one move-only `MailboxResumeRecipe`
+while parked, beside reference identities, deadline, cleanup authority, and
+scan state. The recipe contains no raw `ExecutionWord` or `TermRef`, but may own
+typed plain data and exact detached resources. It has zero mutable process-word
+roots; zero-root does not mean scalar-only or ownership-free.
+
+Resolution takes the complete await state before the recipe consumes exactly
+one of `Message(TermRef<'_>)`, `TimedOut`, or `Interrupted` under the same
+`ResumeContext`. Successful installation commits builder transfers.
+Construction failure, panic containment, or destination-install failure rolls
+back unpublished allocations and releases acquired or untransferred resources
+once. Cancellation and process exit take and drop the recipe without invoking
+it. Await-install failure consumes and retires the candidate recipe exactly
+once, returns a typed failure without the recipe, and leaves no parked owner.
+Raw and state-returning built-ins
+construct through the context builder. The old raw trap and mailbox-result
+constructors are deleted in the V1a migration build; neither trap nor mailbox
+await support is disabled.
+
+`YieldingBifContinuation` and `DeferredMessageBuilder` remain non-`Send`,
+process-owned state. Their term fields become resident execution-word slots,
+and `term_root_count` must equal the next complete mutable root enumeration.
+They do not become opaque futures or Fragment owners.
 
 `ApplyFunContinuation` stores resumable state for higher-order list, map, and
 ETS operations. Algorithm drivers live in their BIF crates. Every stored term

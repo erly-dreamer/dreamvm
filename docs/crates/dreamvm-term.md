@@ -136,25 +136,63 @@ performs no owner work when copied or dropped. Raw words and owner slots remain
 private. `RegionSet`, Fragments, literal generations, and typed external
 manifests own every referenced allocation and lease.
 
-A deferred family may retain the current `Term` or `OffHeapTerm` only inside a
-family-specific owner-level descriptor. The execution word may refer to that
-descriptor through a validated external owner slot. An owning value cannot
-occupy a register, root, heap field, message, spill, or stopped continuation
-once the migration feature has a production constructor. The current shared
-HAMT representation remains detached-only until a traceable or explicitly
-owned replacement is proven.
+A deferred family stores term-bearing children only as
+`DeferredChildren::Resident`, `DeferredChildren::Fragment`, or
+`DeferredChildren::Literal`. The resident arm owns a boxed execution-word
+slice in the `RegionSet` descriptor registry and exposes every mutable slot
+exactly once. The Fragment and literal arms name exact immutable word ranges
+co-located in and validated against the descriptor's exact recorded owner. A
+range cannot name another owner, recover one globally, or survive its owner. A
+descriptor may not contain `Term`, `OffHeapTerm`, `Any`, or a raw process
+pointer.
 
-Public Rust ownership stays separate from representation. `TermRef<'call>` is
-a branded borrowed handle, and `OwnedTerm` owns a sealed Fragment or explicit
-external resource. Neither exposes an execution word or permits a borrowed
-process value to escape into async, dirty, cross-thread, or cross-VM work.
+Fun, flat-map, and native-record descriptors own only their metadata and
+typed leases plus ordered `DeferredChildren`: fun environment order,
+alternating map key and value order, or record definition order. HAMT maps use
+a detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`. Its keys,
+values, canonical schedules, and snapshots contain only portable immediate
+roots, sealed Fragment roots, or stable positions. Updates structurally share
+persistent paths; compound reads attach through the caller's builder;
+cross-VM transfer rebuilds and recanonicalizes through the destination factory.
+
+Public Rust ownership stays separate from representation. `TermScope<'call>`
+carries validated semantic and storage authority. `TermRef<'call>` is a
+copyable, non-`Send`, non-`Sync` execution word plus a borrow of that scope.
+`BifArgs<'call>` borrows a word slice and scope without widening every
+argument. `TermBuilder<'call>` constructs only through an explicit native-call
+or destination authority.
+
+`OwnedTerm` is exactly a portable small integer, atom, or nil, or one shared
+sealed Fragment root. Every compound or boxed owner is Fragment-backed, with
+external values retained through its manifest. Borrowing is scoped, converting
+from a borrowed value builds a Fragment, and cloning explicitly shares the
+immutable backing. Raw and old-owner conversions are deleted in favor of
+scoped copy, borrow, `install_owned`, and `attach_owned`. `DetachedTerm` is the
+move-only signal carrier with the corresponding portable immediate or unique
+sealed Fragment root forms. Only an explicit consuming share operation creates
+a shared Fragment root. Neither owner exposes an execution word or permits a
+borrowed process value to escape into async, dirty, cross-thread, or cross-VM
+work.
 
 V1a implements the minimum `fragment-v1` build, seal, unique transfer,
 attachment-retention, and terminal-retire path required by migrated lists and
 tuples. Their exact literals, public `OwnedTerm` values, call fragments, and
 reached message, thread, scheduler, and VM boundaries cannot fall back to
-graph-shaped `OffHeapTerm`. C2 completes remaining detached families and
-selects sharing, integration, adoption, and placement policy.
+graph-shaped `OffHeapTerm`. V1a also supplies the exhaustive `DetachedTerm`
+process message, signal, cross-scheduler, and fiber multi-call boundary; exact
+owned fiber eval and trap/native completion; and process-owned mailbox resume
+recipes. C2 reuses those carriers for remaining timer, distribution, ETS,
+persistent-term, native-inbox, socket, resource, configuration, and other
+durable detached subsystems, then selects sharing, integration, adoption, and
+placement policy.
+
+Selection evidence accounts separately for descriptor registries and child
+storage; persistent HAMT nodes, root handles, Fragment backings, caches,
+snapshots, and `Arc` operations; queued detached carriers and attachment tables;
+and resume-recipe state under large nested maps and deep signal or mailbox
+backlogs. The resident heap-or-attached mailbox entry has no accepted physical
+representation until measurement records an explicit size and maximum
+indirection bound. No numeric bound is asserted before that evidence exists.
 
 The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
 defines the schemas and atomic interpreter-only V1a boundary. The
@@ -319,12 +357,14 @@ keeps the existing borrowed pair vector needed for deterministic sorted-key
 output. Formatting remains linear in the emitted output and propagates writer
 failure immediately once the writer reports it.
 
-Use `OffHeapTerm::detach()` when a value must outlive its source process or be
-stored outside a process GC root. Its private field ensures construction goes
-through the detach operation. `Arena::off_heap()` and `with_shared_boxes()` are
-lower-level implementation tools for the same boundary; the atomic-allocation
-scope is crate-private so callers cannot wrap an atomic outer box around
-process-local children and mistake the result for a detached graph.
+In the current production representation, use `OffHeapTerm::detach()` when a
+value must outlive its source process or be stored outside a process GC root.
+Its private field ensures construction goes through the detach operation.
+`Arena::off_heap()` and `with_shared_boxes()` are lower-level implementation
+tools for the same boundary; the atomic-allocation scope is crate-private so
+callers cannot wrap an atomic outer box around process-local children and
+mistake the result for a detached graph. The selected migration removes these
+seams from V1a boundaries and deletes the remaining uses with C2.
 
 `Arena::for_region(&mut Region)` is an unsafe scheduler/collector capability.
 The caller keeps every escaped term in the owning process's GC root set until
@@ -353,8 +393,9 @@ detached ownership guarantee without exposing raw terms.
 The doc-hidden `external_manifest` module is the safe owner-agnostic lifetime
 nucleus for payloads named by the selected non-owning external execution word.
 It lives in `dreamvm-term` because binaries, resources, magic payloads,
-identity or external-node leases, literal generations, deferred legacy owners,
-and future process attachments all need a common lower layer. It does not
+identity or external-node leases, literal generations, typed deferred-family
+leases, and future process attachments all need a common lower layer. No
+manifest carrier stores `Term` or `OffHeapTerm`. It does not
 change `Term`, construct an external word, resolve an ordinary process word,
 or own a process heap, collector, mailbox, literal registry, or attachment
 storage policy.
@@ -698,9 +739,12 @@ facade.
   Application code creates names selected at runtime with
   `dreamvm_native::process::Node::intern_atom`, which applies the owning VM's
   quota and reports both VM-local and process-wide capacity exhaustion.
-- Cross-thread APIs use `OffHeapTerm` (or the public NIF facade's `OwnedTerm`),
-  whose constructors detach the value from process-owned regions before
-  transfer. Raw `Term` values stay on their owning scheduler thread.
+- Current cross-thread APIs use `OffHeapTerm` (or the public NIF facade's
+  `OwnedTerm`), whose constructors detach the value from process-owned regions
+  before transfer. Under the selected migration, signal transport uses
+  `DetachedTerm`, public ownership uses sealed Fragment-backed `OwnedTerm`, and
+  C2-owned subsystems use exact Fragment owners. Raw execution words stay
+  private and on their owning scheduler thread.
 
 ## Verification
 

@@ -508,10 +508,49 @@ without pretending the peer left the node pool.
 These modules own queues and state machines, not I/O. Tokio tasks, distribution
 drivers, socket readers, and scheduler wake policy live above this crate.
 
-Cross-thread payloads must be heap-independent. The transport envelopes use
-`OffHeapTerm` or another detached representation and materialize process-local
-terms only on the receiving owner thread. Adding a payload-bearing variant
-requires updating its detach and materialize paths together.
+Cross-thread payloads must be heap-independent. Current transport envelopes
+use `OffHeapTerm` and materialize process-local terms only on the receiving
+owner thread. Adding a payload-bearing variant requires updating its detach
+and materialize paths together until the selected boundary below replaces
+that procedural contract.
+
+### Selected term-boundary migration
+
+V1a converts `CrossSchedSignal` and every associated reply-cell term field to
+move-only `DetachedTerm`, exactly a portable small integer, atom, or nil, or a
+unique sealed Fragment root. Message and alias payloads, exit and down reasons,
+system-task ids, sequence-trace labels, introspection results, dictionary keys
+and values, and request values all use that carrier. Identity-only pid, port,
+reference, and atom fields keep their typed identity forms. Construction is
+exhaustive before queue admission; there is no `OffHeapTerm` fallback or later
+procedural detach pass.
+
+`cross_sched::Channel` continues to carry the same typed records and preserve
+its publication edge. The one `InboxProducer` ordered queue remains the
+process delivery spine. The receiving scheduler consumes each detached owner
+through its `TermBuilder` into a heap execution-word root or an attached
+Fragment root. This crate does not add a second Fragment queue or an ownership
+Boolean. V1a uses unique publication and attachment retention. C2 owns sharing,
+integration, adoption, placement, and conversion of distribution, timer,
+socket, native-inbox, resource-retained, and VM-setting payloads.
+
+The `native_trap` substrate also changes in V1a. A `Send` future publishes
+either `Result<OwnedTerm, OwnedException>` or a consuming `Send` resume recipe
+containing typed `Send + 'static` data and exact detached resources.
+Resume occurs under an explicit `ResumeContext` and `TermBuilder`, returning a
+typed returned-or-raised disposition after installation. The future and result
+slot cannot capture, return, or retain an execution word or borrowed term
+handle. The central trap path and generated dirty producers convert first, then
+manual producers. Old raw constructors are deleted without disabling traps.
+
+The process mailbox-await state owns its move-only recipe while parked. The
+recipe may retain typed data and exact detached resources while contributing
+zero mutable process-word roots. Match, timeout, or interruption consumes it;
+cancellation or process exit drops it without invocation; await-install and
+builder failure leave no partial owner and release or roll back every resource
+once. Yielding continuations and deferred-message builders remain non-`Send`
+resident state with exact execution-word root counts and scans; they do not use
+this detached trap substrate.
 
 Empty-path costs matter because the scheduler polls several of these queues.
 Channels keep a pending count or equivalent fast check so an empty slot does
@@ -532,15 +571,16 @@ per-thread fallback state; two production VMs install distinct owners.
 
 `CancelToken` and `CancelOnDrop` provide cooperative cancellation for blocking
 closures. Dropping the parked future flips the token, but a closure that never
-checks it cannot be interrupted. `native_trap` launches an admitted closure on
-Tokio's blocking workers when a runtime is entered, or on the VM's bounded
-standard-worker fallback otherwise. Both paths publish owned Rust data before
-waking the scheduler; the resumed process constructs its BEAM result while its
-arena is installed. Higher layers own operation-specific errors and result
-terms. The generic constructor retains the copy-by-default disposition. The
-narrow process-local constructor certifies its ready result only after its
-builder runs inside the scheduler-scoped resume collector; a pending poll
-cannot leak that certification into another process. Runtime hosts which
+checks it cannot be interrupted. Current `native_trap` launches an admitted
+closure on Tokio's blocking workers when a runtime is entered, or on the VM's
+bounded standard-worker fallback otherwise. Both paths publish owned Rust data
+before waking the scheduler; the resumed process constructs its BEAM result
+while its arena is installed. Higher layers own operation-specific errors and
+result terms. The generic constructor retains the current copy-by-default
+disposition until V1a installs the owned-completion and resume-recipe contract
+above. The narrow process-local constructor certifies its ready result only
+after its builder runs inside the scheduler-scoped resume collector; a pending
+poll cannot leak that certification into another process. Runtime hosts which
 already own a reply or mailbox protocol use the same plain-data producer below
 the trap wrapper, passing an explicit VM
 accounting handle and retaining the cancellation guard for the service's
