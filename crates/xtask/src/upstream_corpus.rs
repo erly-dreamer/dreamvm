@@ -147,7 +147,11 @@ fn replace_field(
 pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, String> {
     let dir = cache_dir(root, corpus);
     let stamp = dir.join(".dream-corpus-complete");
-    if stamp.is_file() {
+    // The stamp records the commit *and* the sparse paths. Keying on the
+    // commit alone would silently reuse a cache built from a different path
+    // set, so widening `paths` in the manifest would appear to do nothing.
+    let want_stamp = format!("{}\n{}\n", corpus.commit, corpus.paths.join(","));
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(want_stamp.as_str()) {
         return Ok(dir);
     }
     // A partial directory from an interrupted fetch would otherwise look
@@ -190,7 +194,7 @@ pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, Strin
     git(&sparse)?;
     git(&["checkout", "-q", "FETCH_HEAD"])?;
 
-    std::fs::write(&stamp, format!("{}\n", corpus.commit))
+    std::fs::write(&stamp, &want_stamp)
         .map_err(|error| format!("writing {}: {error}", stamp.display()))?;
     Ok(dir)
 }

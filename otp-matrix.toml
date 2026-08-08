@@ -56,6 +56,7 @@ tag = "v1.20.3"
 commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 paths = [
     "lib/elixir/test",
+    "lib/elixir/scripts",
     "lib/ex_unit/test",
     "lib/mix/test",
 ]

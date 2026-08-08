@@ -163,10 +163,18 @@ exists.
 
 ### Elixir corpus
 
-- [ ] Same acquisition against the Elixir test paths.
-- [ ] Resolve the Gleam question: its compiler repository carries Rust tests, and
-      the useful conformance corpus is a separate repository on its own version
-      that neither the manifest nor `mise.toml` pins today.
+- [x] Same acquisition against the Elixir test paths, driven through ExUnit
+      rather than Common Test. `ExUnit.configure(trace: true)` is what makes a
+      per-case baseline possible at all — the default output is a row of dots,
+      which is the suite-level tally this tier exists to refuse.
+- [ ] **Gleam: pin `gleam-lang/stdlib` first, or decline.** The compiler
+      repository carries Rust tests, which are not a BEAM conformance oracle;
+      the useful corpus is a separate repository on its own version that
+      neither the manifest nor `mise.toml` pins. The real decision is therefore
+      whether to pin a second upstream version that no toolchain install
+      implies — not how to fetch it. Until that is made, a `[canonical.corpus.gleam]`
+      entry would have to invent a version literal, which is exactly what the
+      manifest's tag-derivation rule exists to prevent.
 
 ### Multi-VM harness
 

@@ -29,8 +29,17 @@ use std::process::Command;
 use crate::oracle::workspace_root;
 use crate::otp_matrix::OtpMatrix;
 
-/// Where the committed per-case baseline lives.
-const BASELINE: &str = "crates/dreamvm-cli/tests/oracles/otp_corpus_baseline.toml";
+/// Where the committed per-case baselines live, one file per suite.
+///
+/// Per suite rather than one shared file: regenerating a single suite must not
+/// be able to drop the others, and a per-suite file makes a re-record show up
+/// in review as exactly the suite it touched.
+const BASELINE_DIR: &str = "crates/dreamvm-cli/tests/oracles/corpus";
+
+fn baseline_path(root: &Path, suite: &str) -> PathBuf {
+    let stem = suite.strip_suffix(".exs").unwrap_or(suite);
+    root.join(BASELINE_DIR).join(format!("{stem}.toml"))
+}
 
 /// One case's outcome, normalised across engines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,16 +75,29 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
     match action {
         Some("run") => {
             let suite = suite.ok_or("usage: cargo xtask corpus run <suite>")?;
-            let observed = run_suite(&root, suite, Engine::Dream)?;
+            let observed = dispatch(&root, suite, Engine::Dream)?;
             compare_to_baseline(&root, suite, &observed)
         }
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
-            let otp = run_suite(&root, suite, Engine::CBeam)?;
-            let dream = run_suite(&root, suite, Engine::Dream)?;
+            let otp = dispatch(&root, suite, Engine::CBeam)?;
+            let dream = dispatch(&root, suite, Engine::Dream)?;
             write_baseline(&root, suite, &otp, &dream)
         }
         _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
+    }
+}
+
+/// Route a suite to the runner its project uses.
+///
+/// An OTP suite is a Common Test `_SUITE` module; an Elixir suite is an ExUnit
+/// `.exs` script. They share the baseline format and the per-case discipline,
+/// not the harness.
+fn dispatch(root: &Path, suite: &str, engine: Engine) -> Result<BTreeMap<String, Verdict>, String> {
+    if suite.ends_with("_test.exs") || suite.ends_with("_test") {
+        run_elixir_suite(root, suite, engine)
+    } else {
+        run_suite(root, suite, engine)
     }
 }
 
@@ -229,7 +251,7 @@ fn compare_to_baseline(
     suite: &str,
     observed: &BTreeMap<String, Verdict>,
 ) -> Result<(), String> {
-    let path = root.join(BASELINE);
+    let path = baseline_path(root, suite);
     let text = std::fs::read_to_string(&path).map_err(|_| {
         format!(
             "{} is absent; run `cargo xtask corpus regen {suite}` to record it",
@@ -347,30 +369,47 @@ fn write_baseline(
 
     body.push_str("[suite.otp]\n");
     for (case, verdict) in otp {
-        body.push_str(&format!("{case} = \"{}\"\n", verdict.as_str()));
+        // ExUnit case names carry spaces, slashes and parens
+        // ("doctest Atom.to_string/1 (1)"), none of which are valid bare TOML
+        // keys, so every key is quoted regardless of project.
+        body.push_str(&format!("\"{case}\" = \"{}\"\n", verdict.as_str()));
     }
     body.push_str("\n[suite.dream]\n");
     for (case, verdict) in dream {
-        body.push_str(&format!("{case} = \"{}\"\n", verdict.as_str()));
+        body.push_str(&format!("\"{case}\" = \"{}\"\n", verdict.as_str()));
     }
 
     let divergent: Vec<&String> = dream
         .keys()
         .filter(|case| otp.get(*case) != dream.get(*case))
         .collect();
+    let path = baseline_path(root, suite);
+    // Carry forward the classification and note for any case that is still
+    // divergent. Verdicts are regenerated from the engines, but the taxonomy
+    // and the reasoning are the human contribution to this file -- discarding
+    // them on every re-record would make the classification discipline
+    // unenforceable in practice.
+    let retained = std::fs::read_to_string(&path)
+        .ok()
+        .map(|text| retained_classifications(&text))
+        .unwrap_or_default();
+
     if !divergent.is_empty() {
         body.push_str("\n# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.\n");
         for case in &divergent {
+            let (classification, note) = retained
+                .get(*case)
+                .cloned()
+                .unwrap_or_else(|| ("UNCLASSIFIED".to_owned(), String::new()));
             body.push_str(&format!(
                 "\n[[suite.divergence]]\ncase = \"{case}\"\notp = \"{}\"\ndream = \"{}\"\n\
-                 classification = \"UNCLASSIFIED\"\nnote = \"\"\n",
+                 classification = \"{classification}\"\nnote = \"\"\"\n{note}\n\"\"\"\n",
                 otp.get(*case).map_or("absent", |v| v.as_str()),
                 dream.get(*case).map_or("absent", |v| v.as_str()),
             ));
         }
     }
 
-    let path = root.join(BASELINE);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
@@ -383,6 +422,36 @@ fn write_baseline(
         divergent.len()
     );
     Ok(())
+}
+
+/// Existing `case -> (classification, note)` pairs from a baseline file.
+fn retained_classifications(text: &str) -> BTreeMap<String, (String, String)> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return BTreeMap::new();
+    };
+    let Some(entries) = value
+        .get("suite")
+        .and_then(toml::Value::as_array)
+        .and_then(|suites| suites.first())
+        .and_then(|entry| entry.get("divergence"))
+        .and_then(toml::Value::as_array)
+    else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let case = entry.get("case")?.as_str()?.to_owned();
+            let classification = entry.get("classification")?.as_str()?.to_owned();
+            let note = entry
+                .get("note")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            Some((case, (classification, note)))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -497,3 +566,132 @@ main([Dir, Suite, LogDir]) ->
     io:format("ct_result|~p~n", [R]),
     halt(0).
 "#;
+
+// ---------------------------------------------------------------------------
+// Elixir (ExUnit)
+// ---------------------------------------------------------------------------
+
+/// Run one upstream Elixir test file and collect per-test verdicts.
+///
+/// ExUnit's default output is a row of dots, which is a suite-level tally and
+/// exactly what this tier refuses to record. `ExUnit.configure(trace: true)`
+/// switches it to one line per test with the test's own name, which is what
+/// makes a per-case baseline possible. The helper calls `ExUnit.start/0`
+/// itself, so the configure has to land between requiring the helper and
+/// requiring the test file.
+fn run_elixir_suite(
+    root: &Path,
+    suite: &str,
+    engine: Engine,
+) -> Result<BTreeMap<String, Verdict>, String> {
+    let matrix = OtpMatrix::load(root)?;
+    let corpus_entry = matrix
+        .corpora
+        .iter()
+        .find(|corpus| corpus.name == "elixir")
+        .ok_or("otp-matrix.toml has no [canonical.corpus.elixir]")?;
+    let corpus = crate::upstream_corpus::materialize(root, corpus_entry)?;
+
+    // The Elixir suites run from `lib/elixir`; the helper resolves fixture and
+    // scratch paths relative to it.
+    let cwd = corpus.join("lib/elixir");
+    let file = suite.strip_suffix("_test.exs").map_or(suite, |_| suite);
+    let relative = format!("test/elixir/{file}");
+    if !cwd.join(&relative).is_file() {
+        return Err(format!(
+            "{relative} is not in the materialized Elixir corpus"
+        ));
+    }
+
+    let mut command = match engine {
+        Engine::CBeam => {
+            let elixir = dreamvm_test_toolchain::ElixirInstallation::discover()
+                .map_err(|e| e.to_string())?;
+            Command::new(elixir.executable("elixir").map_err(|e| e.to_string())?)
+        }
+        Engine::Dream => {
+            let mut c = Command::new(dream_binary(root)?);
+            c.arg("elixir");
+            c
+        }
+    };
+    let output = command
+        .args(["-r", "test/elixir/test_helper.exs"])
+        .args(["-e", "ExUnit.configure(trace: true)"])
+        .args(["-r", &relative])
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .current_dir(&cwd)
+        .output()
+        .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let verdicts = parse_exunit_trace(&text);
+    if verdicts.is_empty() {
+        return Err(format!(
+            "{suite} under {} produced no per-test lines:\n{text}",
+            engine_label(engine)
+        ));
+    }
+    Ok(verdicts)
+}
+
+/// Extract per-test verdicts from ExUnit's trace output.
+///
+/// A completed test prints `* <name> (<time>ms)`; a failure is additionally
+/// listed as `N) <name> (<Module>)` in the failure section. Recording the
+/// failure section last lets it overwrite the completion line, so a test that
+/// ran and then failed is `failed` rather than `ok`.
+fn parse_exunit_trace(text: &str) -> BTreeMap<String, Verdict> {
+    let plain = strip_ansi(text);
+    let mut verdicts = BTreeMap::new();
+    for line in plain.lines() {
+        let trimmed = line.trim();
+        // A completed line interleaves the start and finish markers and ends
+        // with the source location, e.g.
+        //   * test to_string/1 [L#12]  * test to_string/1 (0.00ms) [L#12]
+        // so the name is what sits between the LAST `* ` and the timing --
+        // not the end of the line.
+        if let Some(marker) = trimmed.rfind("* ") {
+            let rest = &trimmed[marker + 2..];
+            if let Some(ms) = rest.find("ms)")
+                && let Some(open) = rest[..ms].rfind(" (")
+            {
+                verdicts.insert(rest[..open].trim().to_owned(), Verdict::Ok);
+            }
+        }
+    }
+    for line in plain.lines() {
+        let trimmed = line.trim();
+        let Some((index, rest)) = trimmed.split_once(") ") else {
+            continue;
+        };
+        if index.chars().all(|c| c.is_ascii_digit()) && !index.is_empty() {
+            let name = rest.rsplit_once(" (").map_or(rest, |(name, _)| name);
+            verdicts.insert(name.trim().to_owned(), Verdict::Failed);
+        }
+    }
+    verdicts
+}
+
+/// ExUnit colourises its output; the verdict parser wants plain text.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
