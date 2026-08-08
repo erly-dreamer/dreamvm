@@ -51,6 +51,9 @@ Accepted decisions that define this contract include:
 - [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md):
   the complete load transaction seals one VM generation before any later
   one-shot native binding open.
+- [ADR 0043](../decisions/0043-join-pid-admission-resident-and-transfer-authority.md):
+  C3 joins PID admission, stable arrival, one boxed resident, `RunLease`,
+  sender-target ordering, wake, close, and consuming owner-granted transfer.
 
 ## Ownership boundaries
 
@@ -70,6 +73,44 @@ thread:
 priority, and scheduler bookkeeping. It deliberately does not contain a second
 `Process`. Mailbox, heap, links, monitors, signals, flags, and lifecycle status
 live once, in `ProcessTable`.
+
+ADR 0043 selects the replacement ownership contract without claiming that it
+is implemented. One scheduler-local box owns one `Process`, one
+queue-membership state, and one exhaustive `PendingSpawn`, `BeamTask`,
+`Taskless`, `Native`, `RustHost`, or `Fiber` execution kind. Exact-generation
+attachment stores may retain opaque host or thread-affine fiber payloads and
+pin movement without owning another process lifecycle. A non-cloneable,
+thread-bound `RunLease` is the only mutable resident authority.
+
+Before that storage flip, composition extracts `ProcessServices` from the
+current table, kernel, and scheduler aggregates. It exposes narrow registry,
+timer, resource, distribution, host, code, and topology operations while
+remaining incapable of resident lookup, arrival admission, queue membership,
+close, or transfer. Whole-table access cannot survive as an alternate lease
+mint.
+
+The host child boundary also loses whole-scheduler authority. The current
+`SpawnChildFactory` and its BEAM and native drains are migration bridges. The
+C3 request accepts one exact private reservation and exposes a typed
+single-child builder plus `ProcessServices`. Seating enters `PendingSpawn`;
+installing the execution kind enters `Active`, even if the host is still
+waiting for a user-level initialization acknowledgement. The move-only cleanup
+owner may therefore span both states. Cancellation, factory failure, panic,
+initialization failure, timeout, dropped reply, and unclaimed cleanup all use
+the ordinary exactly-once close ledger. Initialization, linking, reply, and
+claim cannot be split across unrestricted scheduler callbacks.
+
+The substrate-query boundary is exhaustive. `RustlerNifSend` and
+`KillProcess` are exact ordered effects; `IsProcessAlive` and
+`CanonicalLocalPid` are lifecycle or identity reads; `Whereis`, `Registered`,
+and `Nodes` are VM-service reads; `ProcessSummary` and
+`LargestProcessMemoryPart` require exact-generation resident inspection; and
+`BreakInfo`, `ProcessKillerList`, `ProcessListPart`, `SystemInfoPart`,
+`BreakInfoPart`, `Memory`, and `MemoryPart` are declared fanout snapshots. Each
+accepted query has one generation-bound reply terminal across movement, target
+death, cancellation, scheduler close, and teardown. Raw
+`SubstrateQuery::process_target`, home routing, migration buffers, and duplicate
+BEAM and native table-apply authority do not survive C3.
 
 A task may be installed already parked when its initial MFA is a native BIF
 that returns an async trap. Trap futures, yielding native continuations, and
@@ -433,6 +474,13 @@ The ordering rules are:
 - Reconcile every stolen queue token if migration is refused, so the victim
   does not lose runnable work.
 
+Those bullets describe current production. ADR 0043 freezes the replacement
+BEAM law as FIFO for each sender-target pair, not global wall-clock order.
+Owner-local direct arrival need not drain remote staging from unrelated
+senders. A consuming transfer fence orders causally prior same-lane work before
+a migrated sender runs or a migrated target exposes a path-changing direct
+arrival. The physical sender-lane and frontier algorithm remains open.
+
 `Process::is_migratable()` is the lifecycle gate for both pull and push
 migration. System processes, explicitly pinned processes, trap-waiting
 processes, and introspection participants are pinned by that predicate. The
@@ -551,8 +599,12 @@ The `run-transfer-tournament` feature joins the selected RA-3 reserved owner
 grant to the selected RA-4 scheduler-local boxed resident. Grant-cell phase,
 resident execution state, and exact box location remain independent. A plain
 local owner lends a non-cloneable, scheduler-thread-bound `RunLease<'a>`; the
-borrow prevents extraction or a second local lease. Shared work begins only at
-the grant and channel frontier.
+borrow prevents extraction or a second local lease. Minting it consumes or
+withdraws the resident's one queue-membership token. Release parks, closes,
+transfers, or republishes exactly one token. Same-owner delivery to an already
+runnable target must perform that withdrawal before mutation or stage locally
+until ordinary dequeue. Shared work begins only at the grant and channel
+frontier.
 
 An exact accepted capability binds VM domain, PID, directory, route, demand,
 and grant generations. A source-owned guard extracts the one resident box,
@@ -562,19 +614,24 @@ or a bounded failure-side recovery owner. Destination installation and every
 rollback reconcile stable ingress and the exact route before publishing one
 runnable token. Notification remains only a poll hint.
 
-Scheduler endpoint close reroutes an open process: source loss still permits a
-valid destination install, destination loss rolls back to a live source, and
-simultaneous loss rehomes to a VM recovery scheduler. Only process close and VM
-teardown dispose the resident. Grant `Failed` and `Exhausted` disable transfer
-but leave local execution available. The Loom proof covers close races,
+Scheduler endpoint close reroutes an open movable process: source loss still
+permits a valid destination install, destination loss rolls back to a live
+source, and simultaneous loss rehomes to a VM recovery scheduler. A resident
+with a thread-affine host or fiber attachment never enters flight. Its final
+thread must close admission, terminalize the resident, and poll or destroy the
+attachment before exiting; generic recovery may receive only movable cleanup
+after that terminal and cannot resurrect the attachment. Only process close and
+VM teardown dispose the resident. Grant `Failed` and `Exhausted` disable
+transfer but leave local execution available. The Loom proof covers close races,
 accepted cancellation, post-flight unwind, channel-vector teardown, install
 failure, VM-domain rejection, and generation exhaustion without resurrection
 or double drop.
 
-The packet is a shadow ownership proof, not a production migration change. In
-particular, the real resident is not automatically `Send`, the current
-cloneable `CrossSchedSignal` surface cannot remain authority for a move-only
-resident, and the single ingress frontier is only a bounded control. The full
+The packet is a shadow ownership proof, not a production migration change. ADR
+0043 selects its logical consuming lease and transfer contract, but the real
+resident is not automatically `Send`, the current general `CrossSchedSignal`
+surface cannot remain the exact authority for a combined resident, and the
+single ingress frontier is only a bounded control. The full
 counter packet, phase-to-location matrix, RA-2 and RA-6 mapping, unsafe review,
 and deletion prerequisites are in the
 [owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
@@ -653,7 +710,12 @@ that every poll and drop occurs on its final scheduler thread. A host that
 drives a scheduler before moving it to another OS thread must call
 `set_defer_fiber_polls(true)` before the first slot and
 `claim_fiber_home_thread()` on the final thread. An unstarted fiber may move;
-an already-polled fiber may not.
+an already-polled fiber may not. Before the final thread exits, an unwind,
+join, or finalizer guard closes admission for each pinned resident,
+terminalizes it, and drops its fiber there. Loss of a route or movable control
+endpoint is recoverable while that thread remains alive. Abrupt disappearance
+of the final OS thread cannot be repaired by polling or dropping the fiber on a
+generic scheduler; the VM or host process is terminal in that case.
 
 The process timer wheel handles receive timeouts, `send_after`, `start_timer`,
 native mailbox-await deadlines, and fiber sleeps. The nearest deadline is part

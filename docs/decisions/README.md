@@ -19,7 +19,7 @@ supersede older ones.
 - [0011: Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
 - [0012: Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
 - [0013: Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted; amended by 0040 and 0041)
-- [0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted)
+- [0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted; process authority amended by 0043)
 - [0015: NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
 - [0016: BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
 - [0017: JIT Tier 2 scope (go/no-go for v0.6; DEFER, substrate-first)](0017-jit-tier2-scope.md) (accepted; amended by 0018, bar-reframed by 0019)
@@ -27,7 +27,7 @@ supersede older ones.
 - [0019: Gate-2 perf-bar reframe: per-class floor + application-aggregate gate](0019-gate2-bar-reframe-and-phase05-gate.md) (accepted; milestone arc + latency bar in 0020)
 - [0020: Milestone arc v0.6 -> v0.9 + the v0.6 perf bar as perceptible-latency](0020-milestone-arc-v06-to-v09-and-latency-bar.md) (accepted; extends 0019)
 - [0021: Necessary-FFI unsafe carve-out (distinct from ADR-0009 perf-unsafe)](0021-necessary-ffi-unsafe-carve-out.md) (accepted; relates to 0009)
-- [0022: Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (landed; root-cause correction recorded)
+- [0022: Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (landed; root-cause correction recorded; global producer requirement amended by 0043)
 - [0023: v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)](0023-v07-performance-goal.md) (accepted; supersedes the v0.6 1.5x bar of 0019/0020)
 - [0024: `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the evidence-backed `LegacyOwningAbi12` product, narrowed by 0042)
 - [0025: Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision: curated shim trigger-gated as a future ADR)
@@ -48,6 +48,7 @@ supersede older ones.
 - [0040: Internal and external identity provenance](0040-internal-external-identity-provenance.md) (accepted; amends 0004 and 0013's pid/port/reference representation assumptions and establishes the VM-domain contract for local minting, routing, ETF, distribution, Rustler, and cross-VM ingress)
 - [0041: Separate execution words from term ownership](0041-separate-execution-words-from-term-ownership.md) (accepted; amends 0013, narrows 0028, freezes the term/heap/Fragment schema set, and requires Copy/no-drop execution storage from the first production constructor)
 - [0042: Native execution products and generation bindings](0042-native-execution-products-and-generation-bindings.md) (accepted; amends 0024, 0034, and 0038; names `LegacyOwningAbi12` as the only executable product, selects artifact-key-v2 with manifest-v1, separates source/text/generation/binding identity, and closes the late one-shot publication contract without activating ABI major 2 or `ExecutionWordV1`)
+- [0043: Join PID admission, resident, and transfer authority](0043-join-pid-admission-resident-and-transfer-authority.md) (accepted; amends 0014 and 0022; closes generation-stamped admission, typed host-child and query authority, stable arrival, boxed resident, queue-consuming run lease, sender-target ordering, pinned final-thread terminalization, wake, close, and consuming owner-granted transfer without claiming production adoption)
 
 ## How to add an ADR
 

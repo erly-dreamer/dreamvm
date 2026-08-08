@@ -1,15 +1,8 @@
 # Multi-scheduler runtime
 
-Status: describes the implemented runtime and is current except for the first
-bullet under "Current limits and follow-ups," which is stale. That bullet
-claims the CLI and embedded distribution loops still need the migration-stable
-inbound path, the serialized peer-pool drive, and two-worker live-node
-conformance coverage. ADR 0014 (amended 2026-07-16) records that the
-multi-worker named-distribution integration has shipped, the node scope
-records the primary-owns-peer-pool and siblings-publish design, and this
-page's own body records two-worker live-node coverage. Treat that one bullet
-as superseded, not as a current limit; it is retained pending a content
-update rather than rewritten here.
+Status: describes the implemented split-table runtime. ADR 0043 selects the C3
+PID, resident, ingress, wake, close, and transfer replacement, but production
+has not adopted it.
 
 DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns its
 run queues and process table; all schedulers in one VM share the VM environment.
@@ -21,6 +14,8 @@ records the decision to use dedicated scheduler threads, and
 [ADR 0022](../../decisions/0022-decouple-delivery-from-scheduler-placement.md) records the
 migration-stable delivery model. The crate-level ownership rules live in the
 [`dreamvm-sched` scope](../../crates/dreamvm-sched.md).
+[ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
+owns the replacement contract and explicitly retains this thread topology.
 
 ## Topology
 
@@ -78,6 +73,15 @@ at a slot boundary.
 This keeps the interpreter hot path free of a per-process mutex. Shared VM
 tables synchronize internally, but per-scheduler and per-process execution
 state stays single-owner.
+
+ADR 0043's replacement retains that local-owner property while joining the
+records. Minting its `RunLease` consumes or withdraws the resident's one queue
+token; a same-owner effect cannot mutate an already runnable resident while it
+remains queued. Host child construction becomes a typed one-child admission
+transaction rather than a callback over `&mut Scheduler`. Substrate effects,
+lifecycle and service reads, exact resident inspection, and node-wide fanout
+also receive distinct generation-bound query and reply authority instead of
+routing by numeric scheduler home.
 
 The main ownership boundaries are:
 
@@ -143,7 +147,12 @@ then replayed in arrival order. Exit removes the residency entry.
 Taking a scheduler offline uses the same ownership protocol. The worker
 evacuates movable residents and continues to service control work needed by
 the VM-wide settle fence. Pinned work prevents a scheduler from being treated
-as fully evacuated until it reaches a valid stopping point.
+as fully evacuated until it reaches a valid stopping point. In the C3 target,
+a thread-affine host or fiber resident never enters flight. Before its final
+thread exits, that owner closes admission, terminalizes the resident, and
+destroys the attachment on the permitted thread. A generic recovery scheduler
+may receive movable cleanup only after that terminal and cannot resurrect a
+pinned payload.
 
 The detailed handoff state machine is in
 [Scheduler migration](scheduler-migration.md).
@@ -161,6 +170,13 @@ from the same producer. That single visibility point preserves per-sender order
 when either process migrates and a pair changes between local and remote
 delivery. A direct kill uses the high-priority signal lane and may deliberately
 overtake ordinary messages, matching BEAM signal semantics.
+
+That paragraph describes current production, which over-serializes unrelated
+senders through one producer. ADR 0043 retains BEAM FIFO for each
+sender-target pair, not a global wall-clock order. C3 owner-local arrival need
+not drain unrelated remote staging. A consuming transfer fence instead orders
+causally prior same-lane work before a migrated sender runs or a migrated target
+uses a path-changing direct arrival.
 
 Links, monitors, demonitoring, exits, group-leader changes, aliases, and host
 queries follow the same residency rule. A producer reports work to the owning
@@ -272,13 +288,15 @@ event-driven wake. Correctness must not depend on waiting for the backstop.
 - Only the owning scheduler mutates a process or task.
 - Atom, code, ETS, persistent-term, and identity state is shared consistently
   across the VM.
-- A sender's ordinary messages and signals reach a receiver in BEAM order,
-  including across migration.
-- A queue token is consumed exactly once; refused or failed migration restores
-  runnable work to the victim.
+- One sender's signals to one target reach it in BEAM order across migration;
+  unrelated senders have no global wall-clock order.
+- A queue token is consumed exactly once; current refused or failed migration
+  restores runnable work to the victim. C3 lease minting also withdraws that
+  token before any resident mutation and republishes at most one afterward.
 - Reduction-counted preemption and per-process accounting do not depend on the
   process's current scheduler.
-- Trap futures and fiber stacks never move after acquiring thread-bound state.
+- Trap futures and fiber stacks never move after acquiring thread-bound state;
+  their final thread terminalizes and destroys them before it exits.
 - A VM-wide halt, stop, or settle request reaches every online and offline
   worker without leaving a waiter blocked.
 - One-scheduler mode uses the same ownership and delivery rules without paying

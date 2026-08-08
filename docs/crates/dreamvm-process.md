@@ -41,6 +41,28 @@ while the process stays runnable.
 There must never be a second lifecycle record hidden in interpreter or
 scheduler state.
 
+[ADR 0043](../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
+selects the C3 replacement for this current split. One scheduler-local boxed
+resident owns the process plus exactly one `PendingSpawn`, `BeamTask`,
+`Taskless`, `Native`, `RustHost`, or `Fiber` execution kind and one
+queue-membership state. Opaque host and thread-affine fiber payloads may remain
+in exact-generation attachment stores and pin movement, but cannot own a
+parallel lifecycle. A non-cloneable `RunLease` becomes the sole mutable
+resident authority. Minting it consumes or withdraws the resident's one
+queue-membership token; release parks, closes, transfers, or republishes one
+token. A thread-affine attachment never enters movable flight and is
+terminalized and destroyed by its final-thread owner before that thread exits.
+This is a selected contract, not current production state.
+
+Host child construction uses that same lifecycle. Owner acceptance creates one
+private `Reserved` slot, seating enters `PendingSpawn`, and complete execution
+kind installation enters `Active`. A cleanup capability may remain live while
+an active child completes its user-level initialization and spawn reply, so it
+is not only pending-spawn ownership. All construction, cancellation, timeout,
+reply-drop, and initialization failures consume the ordinary close ledger once.
+Stable lifecycle and identity queries read the exact directory generation;
+resident summaries and memory contributions require inspection authority.
+
 A pending higher-order call stores its callback execution mode alongside the
 typed iteration continuation. Bytecode mode carries an entry IP; potentially
 suspending native mode carries a BIF-table handle and transitions to an
@@ -121,11 +143,13 @@ public surface covers:
 
 The selected C3 replacement and exact current entry points are tracked in the
 [process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
-That inventory is the authority for joining PID allocation, table admission,
-directory and inbox publication, signal drain, timers, native completion,
-inspection, migration, close, and teardown to one generation-stamped PID and
-boxed resident lifecycle. This scope continues to describe current production
-behavior until those rows are integrated and their bridges are deleted.
+ADR 0043 is the authority for joining PID allocation, pending-spawn admission,
+table installation, directory and inbox publication, signal drain, timers,
+native completion, inspection, migration, close, and teardown to one
+generation-stamped PID and boxed resident lifecycle. The inventory maps that
+contract to current entries and deletion owners. This scope continues to
+describe current production behavior until those rows are integrated and their
+bridges are deleted.
 
 The table also owns a `TimerWheel` for its resident processes. A migration
 moves the `Process` and its live receive timer together; leaving the timer on
@@ -278,14 +302,17 @@ every unconsumed carrier exactly once. `FiberDeliver::EvalReturn` owns an
 cancellation, process exit, replacement, failed resume installation, or drop
 releases its owned roots exactly once.
 
-The stable `InboxProducer` remains the one ordered queue. A queued record owns
-its detached carrier until drain or retirement. Drain uses the receiver's
-`TermBuilder` to produce the closed resident form
+For cross-owner staging, the stable `InboxProducer` retains the queued V1a
+carrier until drain or retirement. Drain uses the receiver's `TermBuilder` to
+produce the closed resident form
 `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. The heap arm
 is an exact mutable `RootInventory` slot; the attached arm is immutable and
 retained by the receiver's `RegionSet`. There is no ownership Boolean or
 parallel Fragment queue. V1a uses unique publication and attachment retention.
 Sharing, integration, adoption, and placement remain later C2 policy.
+ADR 0043 does not require unrelated owner-local arrivals to enter or drain one
+global staged stream; it requires per-sender-target FIFO and a causal transfer
+fence when a path changes.
 The physical mailbox entry is not selected until measurement records and
 accepts an explicit size, alignment, and maximum-indirection bound for both
 arms. C0 has no evidence-backed numeric value; an unset bound blocks selection
@@ -386,12 +413,13 @@ unbounded and no resident process has local constraints, the scheduler skips
 the process lookup. When defaults are unbounded but local constraints exist,
 enforcement visits only those processes.
 
-Same-scheduler delivery must ingest older staged entries before appending a new
-direct entry. This prevents migration from reordering two sends from the same
-sender merely because the first crossed a scheduler boundary and the second no
-longer did. Scheduler wake hints are separate from delivery: an entry may be
-staged from any thread, but only the owning scheduler changes lifecycle state
-and publishes runnable work. See ADR 0022.
+Same-scheduler delivery must reconcile older entries from the same
+sender-target lane before appending a path-changing direct entry. It need not
+drain remote staging from unrelated senders. A consuming transfer fence keeps
+two sends from one sender ordered when the first crossed a scheduler boundary
+and the second no longer does. Scheduler wake hints are separate from delivery:
+an entry may be staged from any thread, but only the owning scheduler changes
+lifecycle state and publishes runnable work. See ADRs 0022 and 0043.
 
 An operation that promises to scrub a process signal must likewise fold the
 outer producer before scanning the scheduler-owned inbox.

@@ -7,9 +7,11 @@ Status: Selected by the
 
 This is the process half of the C0 runtime-authority inventory. It names every
 current production entry that can allocate, admit, locate, wake, inspect, move,
-close, or publish work for a BEAM process. Each entry is mapped to the selected
-C3 PID, `ArrivalCell`, boxed resident, `RunLease`, and wake authorities, or is
-flagged when that mapping is not yet closed.
+close, or publish work for a BEAM process. Each entry is mapped to the C3 PID,
+`ArrivalCell`, boxed resident, `RunLease`, wake, close, and transfer authorities
+selected by
+[ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md).
+The contract is closed; production integration and bridge deletion remain.
 
 The inventory records current code and selected authority separately. A row is
 not evidence that C3 is implemented. A row leaves this file only when its
@@ -35,8 +37,9 @@ Every row has the same fields:
 - **Current authority** identifies the object which can mutate or publish the
   state today.
 - **C3 authority** maps the entry to the selected PID lifecycle slot,
-  `ArrivalCell`, scheduler-local `Box<ResidentBody { Process, Task }>`,
-  non-cloneable `RunLease`, or monotonic wake frontier.
+  `ArrivalCell`, scheduler-local boxed resident with one exhaustive execution
+  kind, non-cloneable `RunLease`, monotonic wake frontier, or consuming close
+  and transfer authority.
 - **Required law** records VM domain, PID and route generation, admission, and
   ordering requirements.
 - **Bridge or deletion** names what must disappear or become incapable of
@@ -47,15 +50,16 @@ Every row has the same fields:
   which supports the current statement. It does not claim missing production
   proof.
 
-`MAPPED` means the target authority is selected even though integration may be
-missing. `OPEN-JOIN` means C3 has selected the authorities but has not yet
-defined one exact join for the current entry. `OPEN-NON-PID` means the entry is
-VM, node, scheduler, or resource control and must first resolve its
-process-targeted consequences before it can enter a per-PID authority.
+`MAPPED` means the target authority was already selected before ADR 0043 even
+though integration may be missing. `CONTRACT-CLOSED` means ADR 0043 now defines
+the exact logical join for a formerly open entry while its production consumer
+and bridge deletion remain missing. For VM, node, scheduler, or resource
+control, only the exact PID-targeted consequence enters per-PID authority; the
+non-PID owner remains separate.
 
 ## PID allocation, admission, residency, and close
 
-### P01. PID allocation and process admission (`OPEN-JOIN`)
+### P01. PID allocation and process admission (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-process/src/pid_gen.rs`:
   `PidGenerator`, `PidNumber`, and `PidGenerator::next`;
@@ -75,11 +79,14 @@ process-targeted consequences before it can enter a per-PID authority.
   Reservation drop and `release_many` return counts independently of PID and
   directory state. The generator eventually wraps its serial, and no directory
   slot reservation is part of the same transaction.
-- **C3 authority:** one VM-local PID allocator reserves the exact vacant
-  directory generation and admission slot before publishing an active
-  `ArrivalCell`; installation seats one boxed resident at its exact owner. An
-  off-scheduler reservation is a move-only VM-domain capability for that same
-  transaction, not free-standing authority to publish a PID.
+- **C3 authority:** one VM-local transaction reserves the exact vacant
+  directory generation and process-limit admission before publication. It
+  privately constructs `Reserved`, then seats one boxed `PendingSpawn`
+  resident and stable `ArrivalCell` before making the PID visible. Successful
+  installation selects one complete resident execution kind; failure consumes
+  the ordinary close and rollback ledger. An off-scheduler reservation is a
+  move-only VM-domain capability for that same transaction, not free-standing
+  authority to publish a PID.
 - **Required law:** VM identity is validated before compact-key use. PID serial
   and directory generation refuse wrap. Failed construction returns both
   reservations exactly once. Publication orders the complete resident and
@@ -88,13 +95,16 @@ process-targeted consequences before it can enter a per-PID authority.
   directory domain or install a permit into a different VM.
 - **Bridge or deletion:** replace wrapping `PidGenerator::next` and split table,
   live-set, directory, and admission publication with one fallible lifecycle
-  transaction. Retire `ProcessAdmissionHandle`, `process_admission_handle`,
-  `share_process_admission_with`, and table-drop `release_many` once assembly
-  distributes the unified VM capability. Internal `spawn` may not bypass
-  exhaustion by panicking.
+  transaction and pending-spawn resident. Retire `ProcessAdmissionHandle`,
+  `process_admission_handle`, `share_process_admission_with`, and table-drop
+  `release_many` once assembly distributes the unified VM capability. Internal
+  `spawn` may not bypass exhaustion by panicking. Reuse waits for every
+  old-generation pin, reservation, arrival, reply, flight, and attachment.
 - **VM and density risk:** allocator and admission state stay per VM. Lazy
   directory segments and one entry per admitted PID replace multiple hash-map
-  entries; no host-global counter or per-process `Arc` is permitted.
+  entries. No host-global counter is permitted, and stable-handle representation
+  must not add shared access to same-owner send or execution. Exact segment and
+  handle layouts remain open to the density packet.
 - **Evidence:** `pid_gen.rs`, `process_limit.rs`, and the spawn/install functions
   above; [scheduler migration](../scheduler/scheduler-migration.md), section
   "Shadow PID-directory and resident-layout selection";
@@ -209,8 +219,9 @@ process-targeted consequences before it can enter a per-PID authority.
   routing. Replace the install/set collection with one VM-owned topology
   capability whose scheduler-control and PID-arrival halves cannot be mixed.
 - **VM and density risk:** one-scheduler VMs allocate no shared arrival table or
-  route-hot atomics. Multi-scheduler storage is lazily segmented and sharded;
-  same-owner send and run do not touch its cache lines.
+  route-hot atomics. Multi-scheduler storage remains sparse and VM-local;
+  segmentation, sharding, packing, and reclamation are open to measurement.
+  Same-owner send and run do not touch its cache lines.
 - **Evidence:** `inbox_directory.rs`, `table.rs`, `cross_sched.rs`, and
   `scheduler_set.rs`; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `loom_pid_directory_reclamation.rs`; the selected layout packet in
@@ -252,24 +263,26 @@ process-targeted consequences before it can enter a per-PID authority.
   conversion, priority, and flush methods also mutate the same queues directly
   whenever a caller has `&mut Process`; those calls carry no proof that the
   staged frontier was drained first.
-- **C3 authority:** `ArrivalCell` owns the admission reservation and one
-  monotonic staged frontier. The resident mailbox remains in `ResidentBody` and
-  is drained only under `RunLease`. Wake publication follows successful stage
-  publication and carries the accepted generation and route.
+- **C3 authority:** `ArrivalCell` owns admission reservations and the staged
+  publication frontiers or equivalent committed-work proof. The resident
+  mailbox remains in `ResidentBody` and is drained only under `RunLease`. Wake
+  publication follows successful stage publication and carries the accepted
+  generation and route.
 - **Required law:** ordinary messages and signals share arrival order; EEP-76
   priority and untrappable kill retain their defined exceptions. Close rejects
   later work and deterministically drains or retires accepted entries. Park
   rechecks the frontier after its final drain. A direct owner-local push or
-  relationship mutation is legal only under `RunLease`, after reconciling all
-  causally prior staged entries; flush and in-place conversion cannot erase or
-  overtake an accepted arrival. Payload ownership follows the separate V1a term
-  inventory.
+  relationship mutation is legal only under `RunLease`, after reconciling
+  causally prior entries from the same sender-target lane. It need not drain
+  unrelated sender lanes. Flush and in-place conversion cannot erase or
+  overtake an accepted entry which the operation's BEAM semantics order before
+  it. Payload ownership follows the separate V1a term inventory.
 - **Bridge or deletion:** replace the producer close bit and unstamped staged
-  queue with the stable cell lifecycle and sequence. Make the direct inbox and
-  process push methods owner-private operations that require the reconciled
-  resident lease, and delete any call that cannot prove ordering with earlier
-  staged entries. Signal relationship helpers may compute effects, but may not
-  mint a second ingress path.
+  queue with the stable cell lifecycle and committed-work proof. Make the
+  direct inbox and process push methods owner-private operations that require
+  the reconciled resident lease, and delete any call that cannot prove ordering
+  with same-lane entries which BEAM orders before it. Signal relationship
+  helpers may compute effects, but may not mint a second ingress path.
 - **VM and density risk:** retain lazy producer allocation, small empty inboxes,
   and O(1) pending counts. Do not add a mandatory mutex, `Arc`, or wake atomic to
   the one-scheduler local-send path.
@@ -312,17 +325,21 @@ process-targeted consequences before it can enter a per-PID authority.
   fronts choose among those paths independently. BEAM scheduler, cross-scheduler,
   and native `ProcessKernel` host-op apply functions can each reach the table
   without one typed ingress transaction.
-- **C3 authority:** same-owner delivery uses the exact resident only after
-  validating the current cell and draining causally prior staged entries.
-  Cross-owner delivery uses `ArrivalCell`. One wake frontier changes resident
-  status and queue membership under owner authority.
+- **C3 authority:** same-owner delivery uses the exact resident under
+  `RunLease` after validating generation and route and reconciling causally
+  prior entries from the same sender-target lane. If that resident is already
+  runnable, minting the lease consumes or withdraws its queue-membership token
+  before mutation and republishes exactly one token afterward. Cross-owner
+  delivery uses `ArrivalCell`. One wake frontier changes resident status and
+  queue membership under owner authority.
 - **Required law:** VM domain and exact PID generation are checked before local
-  lookup. Stage precedes wake. A local shortcut cannot overtake earlier staged
-  work. Repeated wake requests coalesce without losing a frontier advance or
-  creating duplicate runnable tokens. Relationship commits and their immediate
-  failure replies preserve source order, priority markings, sequence-trace
-  tokens, and exactly-once DOWN or EXIT semantics across resident, host, and
-  cross-scheduler callers.
+  lookup. Stage precedes wake. A local shortcut cannot overtake earlier work
+  from the same sender-target lane, including across a path or ownership
+  change; it need not globally order unrelated senders. Repeated wake requests
+  coalesce without losing a frontier advance or creating duplicate runnable
+  tokens. Relationship commits and their immediate failure replies preserve
+  source order, priority markings, sequence-trace tokens, and exactly-once DOWN
+  or EXIT semantics across resident, host, and cross-scheduler callers.
 - **Bridge or deletion:** remove payload-free wake forwarding,
   `pending_wakeups`, and status-plus-pool wake conventions after one resident
   wake operation handles every caller. Collapse the parallel external, host,
@@ -330,8 +347,8 @@ process-targeted consequences before it can enter a per-PID authority.
   leave only owner-local helpers which require `RunLease` and cannot bypass
   ingress reconciliation.
 - **VM and density risk:** keep same-owner send to one local index lookup and no
-  shared-line access. Wake sequence storage belongs to the stable multi-scheduler
-  ingress allocation, not every N=1 process row.
+  shared-line access. Wake-frontier storage belongs to the stable
+  multi-scheduler ingress allocation, not every N=1 process row.
 - **Evidence:** the named methods; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`;
   `migration_mailbox_strand.rs`.
@@ -361,10 +378,12 @@ process-targeted consequences before it can enter a per-PID authority.
   exact `ArrivalCell`; the owner drains it under `RunLease`. Reply completion
   retains requester PID and generation and wakes through the same authority.
   Scheduler-only control stays on a distinct scheduler-control lane.
-- **Required law:** source FIFO and BEAM signal priority are retained. A target
+- **Required law:** per-sender-target FIFO and BEAM signal priority are
+  retained; unrelated senders receive no global wall-clock order. A target
   generation cannot be inferred from numeric PID coordinates. Reply delivery
-  has one fill and one consuming terminal. Migration ownership is move-only and
-  separately ordered before runnable publication.
+  has one fill and one consuming terminal. Migration ownership is move-only,
+  and its consuming transfer fence orders causally prior same-lane work before
+  runnable or direct-arrival publication.
 - **Bridge or deletion:** split scheduler-only control from PID ingress; delete
   generic stale-home forwarding, cloneable shared reply ownership, and the
   type-erased migration arm after exact arrival and transfer records exist.
@@ -378,7 +397,7 @@ process-targeted consequences before it can enter a per-PID authority.
 
 ## External and asynchronous ingress
 
-### P07. Rust host and substrate effects (`OPEN-JOIN`)
+### P07a. Rust host effects (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-node-substrate/src/host_op.rs`:
   `HostOpSender::send`, `SendDest`, `ProcessEffectAck`, `QuiescenceAck`, and
@@ -415,7 +434,104 @@ process-targeted consequences before it can enter a per-PID authority.
 - **Evidence:** `host_op.rs`, both scheduler apply paths, and
   `crates/dreamvm-sched/tests/host_op_cross_scheduler.rs`.
 
-### P08. Distribution ingress and node control (`OPEN-NON-PID`)
+### P07b. Substrate queries (`CONTRACT-CLOSED`)
+
+- **Current entries:** `crates/dreamvm-node-substrate/src/query.rs`:
+  `SubstrateQuery` variants `RustlerNifSend`, `IsProcessAlive`,
+  `CanonicalLocalPid`, `Whereis`, `BreakInfo`, `ProcessKillerList`,
+  `ProcessListPart`, `SystemInfoPart`, `BreakInfoPart`, `KillProcess`,
+  `Registered`, `Nodes`, `ProcessSummary`, `Memory`, `MemoryPart`, and
+  `LargestProcessMemoryPart`, plus `SubstrateQuery::process_target`;
+  `crates/dreamvm-sched/src/process_kernel.rs`:
+  `ProcessKernel::SubstrateQueryRouter` and the native query drain and apply
+  path; `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `Scheduler::drain_substrate_queries`, `apply_substrate_query`, and
+  `pending_migration_queries`.
+- **Current authority:** one query channel mixes PID effects, lifecycle reads,
+  resident inspection, VM-service reads, and node-wide fanout. Raw
+  `process_target` routes `RustlerNifSend` by caller, routes
+  `IsProcessAlive`, `KillProcess`, `ProcessSummary`, and
+  `LargestProcessMemoryPart` by their PID, and leaves every other variant
+  untargeted. That classification chooses a numeric scheduler home. BEAM and
+  native owners duplicate table-based apply logic, while migration buffers
+  queries against a destination home and one-shot reply senders carry no common
+  close terminal.
+- **C3 authority:** `RustlerNifSend` is an ordered effect from the exact caller
+  lane to the target `ArrivalCell`; `KillProcess` is an exact terminal target
+  effect. `IsProcessAlive` reads exact directory lifecycle and
+  `CanonicalLocalPid` classifies VM identity without resident authority.
+  `Whereis`, `Registered`, and `Nodes` use narrow VM services.
+  `ProcessSummary` and `LargestProcessMemoryPart` use an exact-generation
+  inspection `RunLease` or selected immutable snapshot. `BreakInfo`,
+  `ProcessKillerList`, `ProcessListPart`, `SystemInfoPart`, `BreakInfoPart`,
+  `Memory`, and `MemoryPart` use a declared VM-wide fanout and snapshot
+  authority.
+- **Required law:** every accepted query binds an exact query generation and
+  one reply terminal. Success, stale or dead target, cancellation, receiver
+  drop, scheduler close, and VM teardown consume it once. Movement buffers a
+  PID target by exact VM, PID, directory generation, and route generation, not
+  numeric home. Ordered effects use the same source-target lane and fence as
+  related signals. Diagnostic fanout accounts for one contribution from every
+  owner at its declared boundary and cannot return a plausible partial node
+  view. A resident read cannot race activation, GC, close, or movement.
+- **Bridge or deletion:** delete `SubstrateQuery::process_target`, raw
+  `SubstrateQueryRouter` home selection, `pending_migration_queries`, and the
+  duplicate BEAM and native table-apply authorities. The enum may remain as
+  transport only after typed effect, lifecycle, service, inspection, and fanout
+  operations own routing and terminal reply semantics.
+- **VM and density risk:** query generations, reply terminals, and fanout state
+  are request scoped. No query cell, snapshot buffer, or inspection word enters
+  every process.
+- **Evidence:** the named production sources;
+  `crates/dreamvm-sched/tests/host_op_cross_scheduler.rs` and process-info,
+  break-info, memory, liveness, registration, and Rustler-send coverage.
+
+### P07c. Host child admission and cleanup (`CONTRACT-CLOSED`)
+
+- **Current entries:** `crates/dreamvm-sched/src/spawn_child.rs`:
+  `SpawnChildFactory`, `SpawnChildReply::{Async, Blocking}`,
+  `SpawnChildRequestKind::{Spawn, Reap}`,
+  `SpawnChildRequest::{new_async, new_blocking, reap}`, and
+  `SpawnChildLease::{claim, drop}`; scheduler and native-kernel child drains;
+  `crates/dreamvm-host-runtime/src/process_tier.rs`:
+  `install_tier_bridge`, asynchronous, thread, and fiber factories, their
+  started-child acknowledgement, failed-start cleanup, and the second
+  scheduler-native linking request.
+- **Current authority:** `SpawnChildFactory` is an unrestricted
+  `FnOnce(&mut Scheduler)` capability. It can mutate unrelated scheduler state,
+  construct several children, or return an existing PID; the drain checks only
+  that the returned PID is resident. The returned `SpawnChildLease` owns
+  cancellation cleanup after a child may already be active. Host initialization
+  and linking use additional channels or callbacks, and BEAM and native drains
+  have separate reap paths.
+- **C3 authority:** one VM-bound request capability creates one private
+  `Reserved` slot. A typed child builder with narrow `ProcessServices` seats
+  that exact generation as `PendingSpawn`, installs one complete execution kind
+  and attachment association, and activates it once. One exact reply carries a
+  move-only cleanup owner which may span either `PendingSpawn` or `Active` while
+  initialization and reply handoff complete. Successful claim transfers cleanup
+  to the ordinary active lifecycle.
+- **Required law:** cancellation before owner acceptance creates no slot.
+  Error or panic before seating rolls back `Reserved`; error after seating,
+  initialization failure or timeout, caller cancellation, dropped reply, or
+  unclaimed cleanup enters `Closing` once. Scheduler-channel close or failed
+  cleanup enqueue transfers responsibility to VM teardown. Initialization,
+  requested linking, reply publication, and claim are fenced to the exact
+  request and PID generation. No partial task runs and no child leaks or reaps
+  twice.
+- **Bridge or deletion:** replace whole-scheduler factories with the typed
+  single-child admission capability. Integrate the started-child handshake and
+  relationship commit into the request transaction. Delete parallel reap paths,
+  the second unrestricted link callback, and `SpawnChildLease` as a bridge once
+  ordinary close owns every failure terminal. Do not describe the existing
+  lease as only pending-spawn ownership.
+- **VM and density risk:** request, builder, initialization, reply, and cleanup
+  state exist only while a host child is being created. No permanent host-spawn
+  word enters ordinary process residents.
+- **Evidence:** the named sources and host-runtime process-tier spawn,
+  cancellation, timeout, initialization, link, and cleanup tests.
+
+### P08. Distribution ingress and node control (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-resources/src/dist_inbox.rs`:
   `DistInbox`, `DistInboxSender::push`, `DistInboxReceiver::drain`,
@@ -501,7 +617,7 @@ process-targeted consequences before it can enter a per-PID authority.
   `crates/dreamvm-sched/tests/kernel_nodes_delivery.rs`,
   `busy_dist_port_suspend.rs`, and `busy_dist_port_monitor.rs`.
 
-### P09. Timer arm, access, expiry, and wake (`OPEN-JOIN`)
+### P09. Timer arm, access, expiry, and wake (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-timer/src/lib.rs`: `TimerWheel`;
   `crates/dreamvm-process/src/table.rs`:
@@ -511,25 +627,27 @@ process-targeted consequences before it can enter a per-PID authority.
   expire_timers, next_timer_deadline, arm_receive_timer, arm_await_timeout,
   arm_fiber_wake, clear_fiber_wake, cancel_receive_timer,
   cancel_receive_timer_by_local_key, cancel_receive_timer_ref,
-  take_receive_timeout_resume_ip}`; `HostOp` timer variants from P07;
+  take_receive_timeout_resume_ip}`; `HostOp` timer variants from P07a;
   `CrossSchedSignal::AccessTimer` from P06.
 - **Current authority:** each `ProcessTable` owns a timer wheel. Receive timers
   move with the lifecycle record; native and substrate timer preparation and
   access can route through host or scheduler-home control. `timers_mut` exposes
   the complete wheel, so a caller can arm, cancel, or inspect entries without
   the table's PID, migration, admission, or wake rules.
-- **C3 authority:** the timer owner retains exact target PID and directory
-  generation. Fire reserves arrival, stages the timeout or message, and
-  advances the wake frontier. Process-local receive state is read or changed
-  only under `RunLease`.
+- **C3 authority:** whether physically resident-local or held by a VM timer
+  service, the timer owner retains exact target PID and directory generation.
+  Fire reserves arrival, stages the timeout or message in its exact source
+  lane, and advances the wake frontier. Process-local receive state is read or
+  changed only under `RunLease`.
 - **Required law:** fire, cancel, process close, migration, and VM teardown have
   one terminal result. Stale wheel entries cannot address a reused PID. Timer
   access ordering and OTP remaining-time behavior survive migration.
 - **Bridge or deletion:** remove home-derived timer access and any timer key
   whose target generation is implicit. Delete `timers_mut` in favor of typed
-  receive, native, and VM-service timer operations. Decide whether non-receive
-  timer ownership follows the resident or stays in a separate per-VM service,
-  then join both choices to `ArrivalCell` before C3 closes.
+  receive, native, and VM-service timer operations. Non-receive timer placement
+  may follow the resident or stay in a per-VM service, but either implementation
+  must use exact arrival admission and the same close terminal. That physical
+  choice is not an open process-authority join.
 - **VM and density risk:** no timer metadata is added to a process without an
   active timer. Wheel and preparation maps remain sharded or scheduler-local;
   multi-VM timer state is never global.
@@ -537,7 +655,7 @@ process-targeted consequences before it can enter a per-PID authority.
   `crates/dreamvm-sched/tests/cross_sched_timer_access.rs` and
   `cross_sched_timer_delivery.rs`.
 
-### P10. Socket, native-message, OS-signal, and port delivery (`OPEN-NON-PID`)
+### P10. Socket, native-message, OS-signal, and port delivery (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-resources/src/socket_delivery.rs`:
   `SocketDeliveryRegistry`, `PendingDelivery`, `SocketDeliveryWaker`, and
@@ -633,7 +751,7 @@ process-targeted consequences before it can enter a per-PID authority.
   `crates/dreamvm-sched/tests/async_bif_trap.rs` and
   `pending_trap_resume.rs`; the trap ownership row in the term inventory.
 
-### P12. Fiber and transient apply completion (`OPEN-JOIN`)
+### P12. Fiber and transient apply completion (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-sched/src/fiber.rs`:
   `spawn_fiber`, `spawn_fiber_with_opts`,
@@ -659,20 +777,27 @@ process-targeted consequences before it can enter a per-PID authority.
   tokens and a pending cancellation queue. Fiber polling and drop are pinned
   to one scheduler thread, but options, bootstrap claim or reap, apply-route
   completion, and native-registry lifetime are separate transitions.
-- **C3 authority:** one boxed resident owns the BEAM lifecycle and parked
-  continuation. A specialized fiber owner may retain external stack payload,
-  but only `RunLease` may mutate resident state. Completion and transient apply
+- **C3 authority:** one boxed `Fiber` resident owns the BEAM lifecycle and
+  parked continuation. A specialized attachment store may retain the external
+  stack payload under one exact VM, PID, directory, and attachment generation.
+  That payload pins transfer and final-thread destruction when required, but
+  only `RunLease` may mutate resident state. Completion and transient apply
   results return through exact arrival admission and wake.
 - **Required law:** final-thread polling and drop remain enforced. Every route
   carries VM and PID generation. Completion, exception, cancellation, process
   exit, route loss, and VM teardown consume one owner. A pinned external fiber
-  cannot become a second resident lifecycle.
-- **Bridge or deletion:** define the exact association and shutdown order
-  between the boxed resident, `NativeFiberRegistry`, and apply-result routes.
-  Make bootstrap finish or reap and pending-cancel drain terminals of that
-  association. Delete direct process mutation from a fiber registry or
-  route-map consumer and prevent spawn options from creating a second resident
-  lifecycle.
+  cannot become a second resident lifecycle or enter `FlightOwner`. Loss of a
+  route endpoint is recoverable while the final thread remains alive. Loss of
+  that final thread requires its owner to close admission, terminalize the
+  resident, and poll or destroy the attachment there before exit. A generic
+  recovery scheduler cannot perform that terminal action or resurrect it.
+- **Bridge or deletion:** replace the current parallel keys with the selected
+  one-to-one resident and attachment-generation association. Close first
+  prevents new attachment effects, then makes bootstrap finish or reap,
+  pending-cancel drain, apply-route retirement, and final-thread fiber drop
+  terminals of that association. Delete direct process mutation from a fiber
+  registry or route-map consumer and prevent spawn options from creating a
+  second resident lifecycle.
 - **VM and density risk:** external stacks and route cells exist only for
   fibers or transient calls. Ordinary BEAM processes keep no fiber pointer or
   fixed completion allocation.
@@ -718,7 +843,8 @@ process-targeted consequences before it can enter a per-PID authority.
 - **C3 authority:** one owner-local queue-membership field and one monotonic
   arrival-to-drain frontier determine runnable publication. Notification is
   only a prompt. `RunLease` is minted only after the owner has reconciled
-  ingress and queue state.
+  ingress and consumed or withdrawn the one queue-membership token. Lease
+  release parks, closes, transfers, or republishes one token.
 - **Required law:** stage-before-wake, drain-before-park, no double queue token,
   no lost frontier advance, and no runnable publication before migration or
   close reconciliation. Signal, timeout, and priority wakes converge on the
@@ -726,6 +852,9 @@ process-targeted consequences before it can enter a per-PID authority.
   status transition was already performed. Timeout continuation consumption
   and process-to-task priority synchronization occur under the same resident
   lease and cannot race close, movement, or queue publication.
+  Same-owner delivery to an already runnable target either withdraws its token
+  before mutation and republishes once, or stages locally until ordinary
+  dequeue. It never mutates a still-queued resident.
   Applied-quiescence compares source generations only after routed consequences
   are visible.
 - **Bridge or deletion:** delete `pending_wakeups`, `CrossSchedSignal::Wake`,
@@ -745,7 +874,7 @@ process-targeted consequences before it can enter a per-PID authority.
   tests; the process-priority scheduling tests in `beam.rs` and
   `crates/dreamvm-sched/tests/fairness_oracle.rs`.
 
-### P14. Demand and owner-granted transfer (`OPEN-JOIN`)
+### P14. Demand and owner-granted transfer (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-resources/src/owner_grant.rs`:
   `DemandCell`, `DemandTable`, `DemandTicket`, and
@@ -772,20 +901,26 @@ process-targeted consequences before it can enter a per-PID authority.
   cleanup. No production scheduler calls it. It cannot prove that `T` is the
   one resident or publish a runnable token.
 - **C3 authority:** the owner-grant set transfers the sealed boxed resident
-  after the source consumes its accepted grant and extraction authority.
-  Destination install reconciles `ArrivalCell`, route epoch, ingress, and wake
-  before queue publication.
+  after the source consumes its accepted grant, local resident owner,
+  `ResidentQuiescence`, applicable sender-target transfer fence, and exact
+  extraction capabilities in one transition. Destination install consumes the
+  flight owner, reconciles `ArrivalCell`, route epoch, ingress, and wake, and
+  only then publishes queue membership.
 - **Required law:** VM, PID, directory, route, demand, and grant generations
   match. Destination demand is coalesced and non-wrapping. `InFlight` has one
   physical owner and bounded non-failing recovery. Cancellation advances only
   its exact open or accepted generation. Closing flight recovery can finish
   only through `TerminalCleanup::finish`; dropping any recovery token
-  re-deposits the same owner. Endpoint close never means process death.
+  re-deposits the same owner. Endpoint close never means process death for a
+  movable resident. A pinned resident never enters flight. Its final-thread
+  owner must terminalize and destroy the attachment before thread exit; generic
+  recovery may receive only the movable residue after that terminal.
 - **Bridge or deletion:** wire the substrate into fresh placement, pull, push,
-  and offline evacuation. Seal the resident payload type and make destination
-  close, `take_recovery`, source restore, terminal finish, and all cancellation
-  drops part of the VM teardown ledger. Delete the thief path only after
-  recovery and density evidence pass.
+  and offline evacuation. Seal the resident payload type and make quiescence,
+  transfer-fence consumption, destination close, `take_recovery`, source
+  restore, terminal finish, and all cancellation drops part of the VM teardown
+  ledger. Delete the thief path only after recovery and density evidence pass.
+  No Boolean or reusable snapshot may substitute for a consuming authority.
 - **VM and density risk:** one-scheduler VMs allocate no owner-grant set.
   Topology arrays and one recovery slot per destination are VM overhead and
   must be charged. No grant, demand, or recovery word enters every resident.
@@ -820,18 +955,25 @@ process-targeted consequences before it can enter a per-PID authority.
   native kernel, and process-aware BIF contexts expose the whole process table,
   so a caller can mint resident mutation, lifecycle, timer, routing, or registry
   authority unrelated to the operation it was given.
-- **C3 authority:** one scheduler-local box owns `ResidentBody { Process,
-  Task }`; one local exact-generation entry owns the box and queue membership;
-  one non-cloneable thread-bound `RunLease` is the sole mutable execution,
-  collection, inspection, close, and transfer-quiescence borrow.
+- **C3 authority:** one scheduler-local box owns the complete process and one
+  exhaustive execution kind: `PendingSpawn`, `BeamTask`, `Taskless`, `Native`,
+  `RustHost`, or `Fiber`. One local exact-generation entry owns the box and
+  queue membership. One non-cloneable thread-bound `RunLease` is the sole
+  mutable execution, collection, inspection, close-preparation, and
+  transfer-quiescence borrow. Exact-generation host or fiber attachment stores
+  may pin opaque payloads without owning another resident lifecycle.
 - **Required law:** a PID generation has at most one resident box and one queue
-  membership state. `RunLease` excludes a second activation, GC, inspection,
-  close, or transfer. Same-owner lookup avoids the shared directory. Public
-  scheduler and BIF APIs receive narrow operation capabilities; none can turn a
-  table borrow into an untracked resident lease.
-- **Bridge or deletion:** replace both maps and independent membership with one
-  local resident index. Replace both `process_table_mut` accessors and
-  `ProcessBifCtx::table` with scoped process, registry, timer, and ingress
+  membership state. Minting `RunLease` consumes or withdraws that membership,
+  and release publishes at most one replacement. `RunLease` excludes a second
+  activation, GC, inspection, close, or transfer. Same-owner lookup avoids the
+  shared directory. Public scheduler and BIF APIs receive narrow operation
+  capabilities; none can turn a table borrow into an untracked resident lease.
+- **Bridge or deletion:** first extract a narrow `ProcessServices` boundary
+  from `ProcessTable`, `ProcessKernel`, and `Scheduler`, preserving registry,
+  timer, resource, distribution, host, code, and topology operations without
+  resident authority. Then replace both maps and independent membership with
+  one local resident index. Replace both `process_table_mut` accessors and
+  `ProcessBifCtx::table` with leased resident operations and those narrow
   services; keep read-only stopped snapshots separate from live resident
   access. Remove compatibility authority mints after every execution and GC
   caller requires `RunLease`.
@@ -842,7 +984,7 @@ process-targeted consequences before it can enter a per-PID authority.
   `crates/dreamvm-sched/tests/gc_root_observation.rs`;
   the two selected tournament documents cited in P14.
 
-### P16. Scheduler control and process-control signals (`OPEN-NON-PID`)
+### P16. Scheduler control and process-control signals (`CONTRACT-CLOSED`)
 
 - **Current entries:** process-control variants in `CrossSchedSignal`:
   `SystemTask`, `IntrospectRequest`, `CheckProcessCode`, `SuspendProcess`,
@@ -925,15 +1067,18 @@ process-targeted consequences before it can enter a per-PID authority.
   round-robin cursor to choose fresh placement. Push and offline evacuation
   skip the request leg.
 - **C3 authority:** the destination publishes demand; the source owner selects
-  and seals one resident only after accepting the exact grant. A move-only
-  flight owner transfers the box. Destination installation advances route,
-  drains prior control and arrival work, then publishes one runnable state.
+  and seals one resident only after accepting the exact grant. The source
+  consumes resident quiescence and the applicable causal transfer fence with
+  that grant. A move-only flight owner transfers the box. Destination
+  installation advances route, reconciles prior same-lane control and arrival
+  work, then publishes one runnable state.
 - **Required law:** all four directions use the same generation and recovery
   protocol. Close racing movement chooses one terminal owner. Source or
-  destination loss has bounded recovery. Spawn-intent task creation, route
-  publication, placement choice, and runnable publication cannot expose a
-  process with only one half of its resident state installed. Generation
-  exhaustion disables movement, not local execution.
+  destination loss has bounded recovery. Spawn-intent task creation is the
+  `PendingSpawn` resident transition; route publication, placement choice, and
+  runnable publication cannot expose a process with only one half of its
+  resident state installed. Generation exhaustion disables movement, not local
+  execution.
 - **Bridge or deletion:** delete raw `Stealer` candidate removal,
   `reenqueue_stolen`, split pack/install calls, `MigrationOverride`,
   `MigratingProcess`, type-erased `MigratePayload`, and the separate boxed
@@ -1011,7 +1156,7 @@ process-targeted consequences before it can enter a per-PID authority.
   `gc_root_observation.rs`; the process-summary unit test in `table.rs` and
   host-op memory aggregation coverage in `host_op_cross_scheduler.rs`.
 
-### P19. Process close and resource cleanup (`OPEN-JOIN`)
+### P19. Process close and resource cleanup (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs`:
   `ProcessKernel::{terminate_native_home, exit_process, terminate_process,
@@ -1033,10 +1178,11 @@ process-targeted consequences before it can enter a per-PID authority.
   methods. Port close, child-EOF removal, owner-close, immediate termination,
   and rollback can each retire only part of that state. Low-level callers can
   invoke table exit without the scheduler epilogue.
-- **C3 authority:** one terminal owner acquires close authority mutually
-  exclusive with `RunLease` and transfer. It closes arrival admission, drains
-  or retires accepted work, tears down resident and external owners, removes
-  queue membership, publishes dead, and finally permits reclamation.
+- **C3 authority:** one terminal owner consumes close authority mutually
+  exclusive with a live `RunLease` or resident flight. It closes arrival
+  admission, waits for or classifies accepted reservations, drains or retires
+  accepted work, tears down resident and external owners, removes queue
+  membership, publishes dead, and finally permits reclamation.
 - **Required law:** close is idempotent, generation-aware, and ordered after
   accepted ingress. Link, monitor, name, alias, timer, port, ETS, socket,
   native-resource, fiber, trap, and admission terminals occur exactly once.
@@ -1055,7 +1201,7 @@ process-targeted consequences before it can enter a per-PID authority.
   `crates/dreamvm-sched/tests/kill_trap_parked_no_continuation.rs`,
   `monitor_link_signal_battery.rs`, and `shutdown_drain.rs`.
 
-### P20. Applied quiescence, scheduler shutdown, and VM teardown (`OPEN-NON-PID`)
+### P20. Applied quiescence, scheduler shutdown, and VM teardown (`CONTRACT-CLOSED`)
 
 - **Current entries:** `crates/dreamvm-node-substrate/src/host_op.rs`:
   `QuiescenceAck` and `HostOp::QuiescenceFence`;
@@ -1090,18 +1236,24 @@ process-targeted consequences before it can enter a per-PID authority.
   parallel signal, deadline, wake, bounded-join, and detach sequence. Table drop
   releases admission counts but is not a complete process or VM teardown
   protocol.
-- **C3 authority:** VM teardown closes new external ingress, drains the source
-  and wake frontiers, closes or recovers every resident through its exact
-  terminal owner, drains owner-grant recovery, and only then releases
-  directories, registries, schedulers, and the VM identity domain.
+- **C3 authority:** VM teardown consumes one VM terminal ledger. It closes new
+  external ingress, drains the source and wake frontiers, consumes or recovers
+  every outstanding resident-quiescence, owner-grant, flight, recovery, and
+  terminal-close authority, and only then releases directories, registries,
+  schedulers, attachments, and the VM identity domain.
 - **Required law:** a quiescence acknowledgement covers work ordered before
   its marker and all routed consequences. Scheduler endpoint close does not
-  imply process close. Fiber drop remains on its final thread. No PID slot is
-  reclaimed while an accepted arrival, lookup pin, flight owner, reply, timer,
-  or external completion can still name it. Async cancellation, synchronous
-  stop, Drop, CLI signal teardown, scheduler panic, and deadline expiry all
-  transfer one teardown owner and join or explicitly terminalize every worker;
-  no path silently substitutes thread detachment for VM reclamation.
+  imply process close for movable residents. Before a final thread exits, it
+  closes admission and terminalizes every thread-affine host or fiber resident,
+  then polls, drops, or destroys each attachment on that thread. Only movable
+  residue may transfer to generic recovery. No PID slot is reclaimed while an
+  accepted arrival, lookup pin, flight owner, reply, timer, or external
+  completion can still name it. Async cancellation, synchronous stop, Drop,
+  CLI signal teardown, scheduler panic, and deadline expiry all transfer one
+  teardown owner and join or explicitly terminalize every worker; no path
+  silently substitutes thread detachment for VM reclamation. Abrupt OS-thread
+  disappearance without its finalizer terminalizes the VM or host process; it
+  is not recoverable in process.
 - **Bridge or deletion:** define one teardown ledger spanning native and BEAM
   runtimes and make `SchedulerRuntime`, both `Vm` facades, blocking stop, and
   CLI teardown consume it. Remove table-drop admission repair as an ordinary
@@ -1146,33 +1298,42 @@ The relevant feature boundaries are:
 - `fault-inject` and `test-observability`, which compile race hooks or counters
   out of ordinary production builds.
 
-## Open joins which block C3
+## Contract-closed joins which block C3 implementation
 
-The inventory produces a bounded design list rather than an unstructured tail:
+ADR 0043 closes the logical design for the formerly open joins below. They
+remain production integration and bridge-deletion work, not reasons to reopen
+PID, resident, wake, close, or transfer authority:
 
-1. **Allocation transaction:** join process admission, PID exhaustion,
-   directory generation, resident installation, side-registry publication,
-   and failure rollback in P01.
+1. **Allocation transaction:** join process admission, non-wrapping PID
+   exhaustion, directory generation, `Reserved -> PendingSpawn -> Active`,
+   side-registry publication, and failure close in P01.
 2. **Non-PID fanout:** split host, distribution, OS-signal, port, scheduler,
-   and VM control from the exact PID consequences they emit in P07, P08, P10,
-   P16, and P20.
-3. **Timer ownership:** select whether non-receive timers follow the resident or
-   remain in a VM service, then make both fire through exact arrival admission
-   in P09.
-4. **Fiber association:** freeze the one-to-one association and close order
-   between a BEAM resident, external fiber stack, and transient apply routes in
-   P12.
-5. **Production owner grant:** seal the boxed resident as the generic transfer
-   payload and wire demand, recovery, routing, ingress drain, and runnable
-   publication in P14.
-6. **Unified close and teardown:** make table-only exit incapable of bypassing
+   and VM control from the exact PID consequences they emit in P07a, P07b,
+   P08, P10, P16, and P20. Every substrate query retains its classified
+   effect, lifecycle, service, inspection, or fanout authority and reply
+   terminal.
+3. **Host child transaction:** replace unrestricted child factories with one
+   typed reservation, seating, activation, initialization, reply, claim, and
+   close transaction in P07c.
+4. **Timer ownership:** retain either resident-local or VM-service physical
+   placement for non-receive timers, but make every target exact-generation,
+   fire through arrival admission, and close through one terminal in P09.
+5. **Fiber association:** implement the selected one-to-one exact-generation
+   association and close order between the `Fiber` resident, pinned external
+   stack attachment, bootstrap, and transient apply routes in P12.
+6. **Production owner grant:** seal the boxed resident as the generic transfer
+   payload and wire demand, consuming `ResidentQuiescence`, causal transfer
+   fences, recovery, routing, ingress reconciliation, and runnable publication
+   in P14.
+7. **Unified close and teardown:** make table-only exit incapable of bypassing
    scheduler and subsystem cleanup, then prove the VM-wide terminal ledger in
    P19 and P20.
 
-Every other row has a selected authority mapping. These open joins are core C3
-work. Placement heuristics, NUMA policy, host-wide sharing, mailbox placement
-policy, and further scheduler tuning remain continuation work once the joins
-and deletion rows are closed.
+Every other row has a selected authority mapping. These joins are core C3
+implementation work. Physical directory layout, sender-lane queue algorithm,
+resident packing, attachment mobility, placement heuristics, NUMA policy,
+host-wide sharing, mailbox placement policy, and further scheduler tuning
+remain continuation work once the joins and deletion rows are closed.
 
 ## Maintenance rule
 

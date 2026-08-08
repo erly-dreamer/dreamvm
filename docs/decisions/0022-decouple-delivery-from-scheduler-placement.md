@@ -2,6 +2,20 @@
 
 ## Status
 
+**AMENDED BY ADR 0043 (2026-08-08).** The retained decision is that delivery
+addressing is independent of scheduler placement, a PID generation has one
+stable cross-thread admission authority, publication precedes wake, and BEAM
+per-sender-target ordering survives migration. ADR 0043 supersedes this ADR's
+physical requirement that every same-owner delivery enter and drain one global
+producer queue. BEAM does not order unrelated senders by wall clock. C3 may use
+a direct scheduler-local resident path without draining unrelated remote
+staging, while a consuming transfer fence preserves causally prior work from
+the same sender-target lane across path changes. That path still requires
+exclusive resident authority: if the target is runnable, the owner withdraws
+its queue-membership token before minting `RunLease` and republishes at most one
+token after mutation, or stages locally until dequeue. The current producer and
+ingest behavior remains production reality until C3 lands.
+
 **LANDED (2026-07-01). `steal_enabled` is now default ON; the placement-only
 bridge is retired.** Merged to `main` with the decoupled-delivery producer +
 `InboxDirectory` infra. Validated green with steal ON: mnesia contended-txn 48/48

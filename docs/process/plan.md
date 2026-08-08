@@ -109,14 +109,19 @@ running and stopped VM storage; process heaps, fragments, and exact manifests
 as owners; natural public Rust owned and borrowed handles; one stable PID
 ingress and scheduler-local boxed resident under an exclusive run lease; exact
 native statepoints and process-owned re-entry; and VM-local scheduler-shared
-text separated from exact VM-generation bindings. `RootInventory` is already a
-production authority and precursor. The one-way family bridge, move-only
-transport, `DemandCell`, and owner-grant authority are production-safe
-precursors, but their target consumers are not integrated. Term representation,
-collector and Fragment paths, resident layout and adoption, scheduler
-consumption of owner grants, runtime consumption of compiler and statepoint
-schemas, and scheduler-shared text and code-lifetime integration remain shadow
-or unfinished.
+text separated from exact VM-generation bindings. ADR 0043 now closes the
+process-side contract for joined admission, pending spawn, exhaustive resident
+kinds, typed host child admission, exhaustive substrate-query handling, narrow
+process services, queue-consuming run leases, per-sender-target ordering, wake
+and park, close, consuming quiescence, owner-granted movable transfer, and
+pinned final-thread terminalization. It makes no production adoption claim.
+`RootInventory` is already a production authority and precursor. The one-way
+family bridge, move-only transport, `DemandCell`, and owner-grant authority are
+production-safe precursors, but their target consumers are not integrated.
+Term representation, collector and Fragment paths, resident layout and
+adoption, scheduler consumption of owner grants, runtime consumption of
+compiler and statepoint schemas, and scheduler-shared text and code-lifetime
+integration remain shadow or unfinished.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.
@@ -127,6 +132,15 @@ native optimization, host sharing, compact structures, placement, fleet mode,
 erly extraction, and deferred public AOT and boot work. Lightweight-process
 density, exact pinned-OTP behavior, one-VM cost, and natural Rust interop remain
 gates across both plans.
+
+That checkpoint is the important refactoring cutoff, not the end of runtime
+improvement. It removes the authority bridges which would constrain later
+layouts: split resident ownership, raw table borrows, unrestricted child
+factories, raw query-home routing, mutation of queued residents, thief-selected
+movement, partial close, and generic recovery of pinned attachments. The
+continuation plan is then a resumable side arc of physical layout, packing,
+queue, placement, mobility, and policy choices which can be measured and
+replaced without reopening the ownership contract.
 
 ## Parallel obligations
 

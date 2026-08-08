@@ -5,14 +5,16 @@
 This document defines the target contracts for the runtime architecture
 ceiling-removal program. It gives prototypes one vocabulary for ownership,
 lifetime, publication, migration, native reconstruction, and code retirement.
-It does not describe the current production implementation and does not select
-a tournament layout.
+ADR 0043 closes the PID, resident, ingress, wake, close, and transfer portion
+of this target. This document does not describe the current production
+implementation and does not select a tournament layout.
 
-The accepted ADRs and current crate designs remain authoritative until a
-replacement is measured, selected, and integrated. In particular, changes to
-term representation, scheduler ownership, delivery, Rust interop, AOT
-publication, or identity provenance must amend or supersede the relevant ADR
-in the same functional commit that changes production behavior.
+Accepted ADRs own the selected contracts, while current crate designs remain
+authoritative for production behavior until a replacement is measured and
+integrated. In particular, changes to term representation, scheduler ownership,
+delivery, Rust interop, AOT publication, or identity provenance must amend or
+supersede the relevant ADR in the same functional commit that changes
+production behavior.
 
 This design freezes three things before prototypes begin:
 
@@ -43,6 +45,9 @@ split one role across private types, but it cannot merge their authority.
 | `ArrivalCell` | Stable delivery admission, PID generation, route epoch, close state, and wake publication | Access to the mutable resident process body |
 | `ResidentBody` | Lifecycle, heap, stack, mailbox, suspended execution state, and cold process state | Cross-thread mutation without a run lease |
 | `RunLease` | Exclusive scheduler mutation of one resident body | Concurrent activation or implicit ownership of ingress |
+| `ProcessServices` | Narrow scheduler and VM registry, timer, resource, distribution, host, code, and topology operations | Resident ownership, arrival admission, queue membership, close, or transfer |
+| Child admission | One exact host child request from private reservation through activation, reply, claim, or close | Whole-scheduler mutation or construction of another PID |
+| Query terminal | One exact substrate request and one success, stale, cancellation, close, or teardown result | Routing by numeric scheduler home or unleased resident access |
 | `StatepointDescriptor` | Static reconstruction, synchronization, effect, source, and action metadata | Mutable process state or code lifetime |
 | `ExecutionState` | Borrowed cursors, cached values, and hot state for the process under the current run lease | Ownership of the heap, stack, resident body, or state after publication |
 | `NativeExitRecord` | Cold payload for a typed side exit | Routine helper-call state materialization |
@@ -193,18 +198,54 @@ validates identity and yields delivery and route metadata, not mutable process
 state. The abstract lifecycle is:
 
 ```text
-Vacant(g) -> Active(g, owner, epoch)
-Active(g, owner, epoch) -> Moving(g, source, destination, epoch)
-Moving(g, source, destination, epoch) -> Active(g, destination, epoch + 1)
+Vacant(g) -> Reserved(g, admission)
+Reserved(g, admission) -> PendingSpawn(g, owner, epoch)
+PendingSpawn(g, owner, epoch) -> Active(g, owner, epoch)
+PendingSpawn(g, owner, epoch) | Active(g, owner, epoch)
+  -> Moving(g, resident phase, source, destination, epoch + 1)
+  -> PendingSpawn(g, destination, epoch + 1)
+     | Active(g, destination, epoch + 1)
+PendingSpawn(g, owner, epoch) -> Closing(g, terminal owner, epoch)
 Active(g, owner, epoch) -> Closing(g, terminal owner, epoch)
-Moving(g, source, destination, epoch) -> Closing(g, terminal owner, epoch + 1)
+Moving(g, resident phase, source, destination, epoch + 1)
+  -> Closing(g, terminal owner, epoch + 1)
 Closing(g, terminal owner, epoch) -> Dead(g) -> Vacant(g + 1)
 ```
 
-The concrete generation width and reclamation mechanism remain open. A stale
-PID, generation, or route epoch never authorizes a delivery or resident lookup.
-PID reuse cannot expose the previous entry's staged work, wake state, process
-body, or external leases.
+`Reserved` is unpublished construction state and cannot admit arrivals.
+`PendingSpawn` has a stable arrival cell and a seated resident lifecycle, but
+no completed execution kind. It may accept work and close; it cannot run a
+partial task. Installation selects one complete execution kind and publishes
+`Active`, while failure uses the ordinary close ledger. Fresh placement may
+move the complete pending resident; the transfer retains its pending phase and
+cannot expose a partial task.
+
+A host child request participates in this same lifecycle. Owner acceptance
+creates the private `Reserved` state. A typed construction capability can seat
+only that exact generation, enter `PendingSpawn`, install one declared
+execution kind and attachment association, and enter `Active`. It receives
+narrow `ProcessServices`, never unrestricted `&mut Scheduler`. A user-level
+initialization acknowledgement may follow activation, so the move-only cleanup
+owner can span both `PendingSpawn` and `Active`; it is not a synonym for
+pending-spawn state.
+
+Cancellation before acceptance creates no slot. Error or panic before seating
+rolls back `Reserved`. Error after seating, failed or timed-out initialization,
+caller cancellation, dropped reply, or an unclaimed cleanup owner consumes the
+ordinary close ledger once. Initialization, requested parent linkage, and the
+reply are one fenced request transaction. Claim after successful handoff moves
+cleanup into the ordinary active lifecycle. A closed request channel or failed
+cleanup enqueue transfers the obligation to VM teardown. No out-of-band
+started channel or second unrestricted scheduler callback may leave an active
+child outside that accounting.
+
+The concrete generation widths and reclamation mechanism remain open. PID
+serial, directory generation, route epoch, wake generation, demand generation,
+and grant generation terminalize before wrap. A stale PID, generation, or route
+epoch never authorizes delivery or resident lookup. PID reuse cannot expose the
+previous entry's staged work, wake state, process body, attachment, or external
+leases. When no non-aliasing PID identity remains, allocation reports typed
+exhaustion rather than wrapping or panicking.
 
 A successful directory lookup returns a pinned arrival handle whose lifetime
 covers the complete admission attempt. Closing and PID reuse cannot reclaim or
@@ -214,13 +255,12 @@ epoch at its linearization point. `Arc`, epoch reclamation, and retention until
 VM teardown remain competing mechanisms, but every candidate must prove this
 no-ABA lifetime rule.
 
-An `ArrivalCell` remains valid while an active or moving PID can accept work.
-It contains only stable admission and routing state. The scheduler holding the
-run lease owns the `ResidentBody`. Same-owner delivery may use a scheduler-local
-resident path after validating the current generation and epoch, but only when
-it linearizes with the same admission sequence and first ingests every earlier
-staged entry. It cannot become a second unordered delivery path. Cross-owner
-delivery stages through the arrival protocol.
+An `ArrivalCell` remains valid while a pending-spawn, active, or moving PID can
+accept work. It contains only stable admission and routing state. The scheduler
+holding the run lease owns the `ResidentBody`. Cross-owner delivery stages
+through the arrival protocol. Same-owner delivery may use a scheduler-local
+resident path after validating the current generation and epoch, subject to the
+sender-target ordering law below.
 
 During `Moving`, a sender may observe the source epoch, the destination epoch,
 or an explicit transition state. Every allowed observation must either stage to
@@ -236,51 +276,151 @@ accepted under earlier epochs are committed or classified and both sides have
 acknowledged the transfer result. The losing transition retries against that
 result or cancels before admission linearizes.
 
+## Sender-target ordering and local arrival
+
+BEAM preserves order when one sending entity sends several signals to one
+destination entity. It does not define a global wall-clock order across
+unrelated senders. A process, port, distribution or channel incarnation, host
+effect lane, timer owner, and other ordered producer therefore carries an exact
+source lane for the target generation it addresses.
+
+Entries in one sender-target lane become observable in source order. Entries
+from unrelated lanes may be staged, drained, or applied in either order unless
+another BEAM rule creates a causal edge. Priority signals retain their separate
+OTP semantics.
+
+A current owner holding `RunLease` may apply an exact-generation local arrival
+directly. It need not drain remote staging from unrelated sender lanes. A route
+or path change cannot let that shortcut overtake an earlier effect from the
+same lane. Before a migrated sender executes from a new owner, and before a
+migrated target exposes a path-changing local shortcut, a consuming transfer
+fence proves that causally prior work from each affected sender-target lane is
+visible or terminally classified. The fence orders those lanes, not the whole
+arrival cell.
+
+Sender-keyed queues, source-frontier vectors, route-epoch barriers, and
+equivalent algorithms remain candidates. Every implementation proves direct to
+staged and staged to direct transitions, sender and target migration, close,
+distribution-incarnation change, and PID reuse without imposing a universal
+shared lookup or global drain on same-owner work.
+
+If the target is already runnable, direct application cannot borrow it while
+its queue-membership token remains published. The owner consumes or withdraws
+that token, mints the target `RunLease`, mutates the resident, releases the
+lease, and republishes exactly one token if it remains runnable. An exact
+owner-local staging path may defer mutation until ordinary dequeue instead.
+Whether withdrawal preserves queue position and which local staging structure
+is used remain implementation choices.
+
+## Substrate query lifecycle
+
+The current `SubstrateQuery` variants have these exhaustive target contracts:
+
+- `RustlerNifSend` is a sender-target ordered effect and `KillProcess` is a
+  terminal target effect. They enter exact arrival admission and are applied
+  under owner authority.
+- `IsProcessAlive` observes exact directory lifecycle, while
+  `CanonicalLocalPid` classifies VM identity even after a local PID is dead.
+- `Whereis`, `Registered`, and `Nodes` read VM registry or topology services.
+- `ProcessSummary` and `LargestProcessMemoryPart` inspect one exact resident
+  generation under `RunLease` or a selected immutable resident snapshot.
+- `BreakInfo`, `ProcessKillerList`, `ProcessListPart`, `SystemInfoPart`,
+  `BreakInfoPart`, `Memory`, and `MemoryPart` are declared node-wide fanout or
+  snapshot operations.
+
+Each accepted query binds a non-wrapping query generation to one reply
+terminal. Success, stale or dead target, cancellation, receiver drop,
+scheduler close, and VM teardown consume it once. Movement either admits a
+targeted query through `ArrivalCell` or buffers it by exact VM, PID, directory,
+and route generation. Numeric scheduler home is never query authority. Effect
+ordering uses the applicable sender-target lane and transfer fence. Diagnostic
+fanout declares a snapshot boundary, accounts for one contribution per owner,
+and returns an explicit terminal result instead of a plausible partial view.
+
+Stable lifecycle, identity, registry, and topology reads do not require a
+resident lease. Resident summaries and memory contributions do. The production
+replacement deletes raw `SubstrateQuery::process_target` routing,
+`SubstrateQueryRouter`, `pending_migration_queries`, and duplicate BEAM and
+native table-apply authority. The query enum may remain a transport shape only
+when it no longer chooses authority.
+
 ## Stage, wake, drain, and park protocol
 
-Admission and notification use monotonic publication, not a Boolean wake bit.
-The conceptual counters are:
+Staged admission and notification use monotonic publication, not a Boolean wake
+bit. The conceptual frontiers describe work availability and owner observation.
+They may be scalar counters, per-lane vectors, or an equivalent proof and do not
+impose observable order between unrelated sender-target lanes:
 
-- `published`, the greatest sequence assigned after an entry is visible;
-- `observed`, the greatest sequence the owner has drained or classified;
-- `notified`, the greatest sequence for which a wake has been published; and
+- `published`, the complete staged work visible to the owner;
+- `observed`, the published work the owner has drained or classified;
+- `notified`, the pending publication covered by a wake; and
 - `owner_epoch`, the scheduler route generation that may consume the work.
 
 The states derive from these values:
 
 ```text
-Quiescent: published == observed
-Pending:   published > observed
-Notified:  notified covers a pending sequence for the current owner epoch
+Quiescent: observed covers published
+Pending:   published contains work not covered by observed
+Notified:  notified covers pending work for the current owner epoch
 Draining:  the owner holds the run lease and advances observed
 Moving:    the old owner publishes observed and transfers the epoch
-Closed:    no new sequence may be admitted
+Closed:    no new staged work may be admitted
 ```
 
 The protocol obeys these ordering rules:
 
 1. Admission has one linearization point at which the complete entry is visible
-   and the committed publication frontier advances. If producers reserve
+   and its committed publication frontier advances. If producers reserve
    positions out of order, the implementation maintains a contiguous committed
-   frontier or an equivalent proof. An uncommitted reservation never appears in
-   `published`, and an owner never classifies an uncommitted entry.
+   frontier, per-lane committed frontiers, or an equivalent proof. An
+   uncommitted reservation never appears in `published`, and an owner never
+   classifies an uncommitted entry.
 2. A producer notifies the current owner when its publication is not already
    covered by a notification. Redundant notifications may be coalesced.
 3. Only the current owner drains entries and advances `observed`.
 4. Before parking, the owner checks publication after advertising its intent to
    park. New work therefore observes either an active owner or a park state that
    it must notify.
-5. Migration publishes the source observation point, changes the owner epoch,
-   and forces a destination notification when `published > observed`.
-6. Close prevents new publication, accounts for every reserved sequence, and
-   reaches `Closed` only after pending entries have their defined disposition.
+5. Migration publishes the source observation point, consumes the applicable
+   sender-target transfer fence, changes the owner epoch, and forces a
+   destination notification whenever staged publication is not covered by the
+   transferred observation frontier.
+6. Close prevents new publication, accounts for every admitted reservation,
+   and reaches `Closed` only after pending entries have their defined
+   disposition.
 
-The exact atomics, queue storage, batching, and notification transport remain
-open. Loom models must cover producer versus drain, clear versus stage, park
-versus stage, migration versus stage, close versus stage, stale route retry,
-PID reuse, sequence wrap, and destination takeover before a production change.
+An owner-local direct application under `RunLease` admits and observes the
+entry in one resident-local transition. It does not enter these shared staged
+frontiers. Its path-change fence still reconciles causally prior same-lane work.
+
+The exact atomics, frontier representation, queue storage, batching, and
+notification transport remain open. Loom models must cover producer versus
+drain, clear versus stage, park versus stage, migration versus stage, close
+versus stage, stale route retry, PID reuse, generation exhaustion, and
+destination takeover before a production change.
 
 ## Run lease, register publication, and migration
+
+One scheduler-local owning allocation holds the complete process lifecycle,
+single queue-membership state, and one exhaustive execution kind:
+
+```text
+PendingSpawn | BeamTask | Taskless | Native | RustHost | Fiber
+```
+
+The cases are semantic, not a frozen Rust enum layout. Opaque or thread-affine
+Rust-host and fiber payloads may stay in specialized attachment stores keyed by
+exact VM, PID, directory, and attachment generation. Such an attachment can pin
+the resident and block transfer or collection, but it cannot own another
+lifecycle, mailbox, wake, queue membership, or close path. Fiber polling and
+drop stay on the final permitted thread.
+
+Before production combines `Process` and `Task`, it extracts
+`ProcessServices` from the table, process-kernel, and scheduler aggregates.
+These narrow service views let a leased resident use registries, timers,
+resources, distribution, host effects, code, and topology without carrying
+scheduler-wide state or turning a whole-table borrow into resident authority.
+PID-targeted consequences still enter `ArrivalCell`.
 
 One scheduler at a time may mutate a `ResidentBody`. The lifecycle is:
 
@@ -293,15 +433,27 @@ Resident -> Runnable -> Leased(owner, epoch) -> Quiescing -> Published
 ```
 
 Acquiring a `RunLease` validates the PID generation, resident generation,
-owner epoch, and queue membership. The lease gives exclusive access to the
-heap, stack, mailbox, execution state, and lifecycle fields. Queue membership
-is represented once and cannot coexist with an active lease.
+owner epoch, and queue membership. Acquisition consumes or withdraws the one
+published queue-membership token when it exists; it does not merely observe a
+separate queued state and then borrow the resident. The lease gives exclusive
+access to the heap, stack, mailbox, execution state, and lifecycle fields.
+Queue membership is represented once and cannot coexist with an active lease.
+Release parks, closes, transfers, or republishes exactly one membership when
+the resident remains runnable.
 
 Before suspension, handoff, or migration, the owner reaches a statepoint and
 publishes every live register, root, continuation, reduction charge, interrupt,
 and side-effect phase required by the suspended format. Migration then moves or
 rebinds only published state. The destination cannot execute until ingress and
 wake ownership have transferred and the source lease is no longer usable.
+
+Lease release alone is not quiescence. The owner consumes the lease through an
+exhaustive transition that produces one move-only `ResidentQuiescence`
+authority. It proves queue withdrawal, complete publication, no live native
+activation, GC, inspection, or record borrow, and explicit absence or
+classification of pinned attachments. A Boolean or reusable counter snapshot
+cannot replace it. Local restoration, terminal close, or transfer consumes the
+token exactly once.
 
 Same-process nested execution may reuse the same lease through an explicit
 re-entry record. It cannot acquire a competing lease, run another BEAM process
@@ -326,7 +478,8 @@ exact roots under forced GC and every exit class. The evidence is in the
 
 ### Bounded owner-to-flight selection
 
-The safe shadow owner/run-transfer tournament closes the bounded authority seam
+ADR 0043 selects the logical consuming owner-grant and quiescence contract. The
+safe shadow owner/run-transfer tournament closes the bounded authority seam
 between the selected RA-3 owner grant and RA-4 boxed resident. It does not
 change production process storage or migration. Grant phase, resident phase,
 and exact resident-box location remain independent authorities. Their checked
@@ -367,8 +520,10 @@ Ordinary execution borrows a scheduler-local resident through a non-cloneable,
 thread-bound `RunLease<'a>`. The borrow excludes migration, process close, GC
 or native activation takeover, and another record borrow. Transfer can extract
 the box only after RA-6 publishes roots and a resumable effect phase, then
-releases native activation and all borrows. An exact VM-domain, PID, directory,
-route, demand, and grant capability binds that extraction.
+releases native activation and all borrows. The source consumes the resulting
+`ResidentQuiescence`, accepted owner grant, applicable sender-target transfer
+fence, and exact VM-domain, PID, directory, route, demand, and destination
+lifecycle capability in one transition.
 
 A later resident layer may use a source-local extraction guard before entering
 the grant boundary, but the grant layer does not expose a guarded owner in
@@ -380,12 +535,22 @@ move-only locations for one box. Notification is only a poll hint. Destination
 installation and rollback reconcile route and ingress authority before
 publishing runnable work.
 
-Scheduler endpoint loss reroutes the open process. Source loss permits a valid
-destination install, destination loss rolls back to the source, and losing both
-uses an explicit VM recovery owner. Only process close or VM teardown disposes
-the resident. Grant failure or generation exhaustion disables later migration
-without disabling local execution. Demand and route generations terminalize
-before wrap.
+Scheduler endpoint loss reroutes an open movable process. Source loss permits a
+valid destination install, destination loss rolls back to the source, and
+losing both uses an explicit VM recovery owner. Only process close or VM
+teardown disposes the resident. Grant failure or generation exhaustion disables
+later migration without disabling local execution. Demand and route
+generations terminalize before wrap.
+
+A resident with a thread-affine host or fiber attachment never enters this
+flight protocol. While its final thread remains live, route or control endpoint
+loss can repair only its movable metadata. Before that thread exits, a
+finalizer, unwind, or join guard closes admission, terminalizes the resident,
+and polls, drops, or destroys the attachment on the permitted thread. Movable
+directory, tombstone, and resident-core cleanup may transfer only after that
+terminal. A generic recovery scheduler cannot operate or resurrect a pinned
+attachment. Disappearance of the OS thread or host process without its
+finalizer is a terminal VM or process failure, not an in-process recovery case.
 
 RA-2 remains the only authority for fragments, manifests, binaries, resources,
 and literal leases reachable from the resident. RA-6 remains the only authority
@@ -641,9 +806,10 @@ The protocol is selected, but these physical choices remain open:
 | Collector | Generational moving, nonmoving page or Immix-like, bounded migration hybrid | Allocation, locality, fragments, native roots, Rust borrowing, peak memory, tail latency, and density |
 | Public roots | Rewritable slots, borrow and freeze, call fragment, nonmoving borrow | Allocation and forced-GC safety, API coherence, root cost, re-entry, and no escape |
 | Fragment placement | Retain attached, integrate on collection, eager copy, size and age hybrid | Send, receive, selective receive, escaped subterm, GC, drop, retained bytes, and tail work |
-| Process residency | Stable arrival plus movable resident, stable leased cell, split hot header | Short turns, migration, cross-NUMA first turn, remote frees, lookup count, and density |
-| Ingress | Stable per-process admission, scheduler batch plus epoch retry | FIFO, close, migration, wake proof, staged work, cache traffic, and memory slope |
-| Balancing | Owner grant, direct lease claim, policy variants including no migration | Fixed work, parallel gain, locality, fairness, residence, and transfer cost |
+| PID directory | Sparse segments, slab or radix variants, sharded maps, reclamation strategies | No-ABA lifecycle, exhaustion, lookup and admission work, sparse memory, close, reuse, and density |
+| Process residency | Scheduler-local boxed owner with local-map, sparse-index, pooled-allocation, and contract-preserving hot/cold variants | Short turns, migration, cross-NUMA first turn, remote frees, lookup count, and density |
+| Ingress | Sender-keyed stable staging, cell-backed scheduler batches, route-epoch retry variants | Sender-target FIFO, close, migration, wake proof, staged work, cache traffic, and memory slope |
+| Balancing | Owner-grant policy variants including no migration; direct lease claim as a counterfactual only | Fixed work, parallel gain, locality, fairness, residence, and transfer cost |
 | Running registers | Scheduler bank, small inline plus overflow, dirty cache | Live and dirty words, roots, spill work, continuation cost, and density |
 | Native roots | Explicit spills, stack maps, fixed homes, nonmoving trace maps | Forced GC, every exit class, register pressure, metadata, and generated work |
 | Native calls | Bounded machine stack, flat continuation dispatch, hybrid | Calls, tail calls, stack growth, exceptions, tracing, reload, deopt, and GC |

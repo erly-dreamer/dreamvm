@@ -1,9 +1,35 @@
 # 0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)
 
-Status: Accepted and implemented. The migration amendment and multi-worker
-named-distribution integration are implemented.
-Date: 2026-06-12 (amended 2026-06-13 for migration ownership and 2026-07-16
-for named distribution)
+Status: Accepted and implemented. Amended by ADR 0043 for the C3 process
+authority replacement. The migration amendment and multi-worker named-
+distribution integration remain the current production implementation.
+Date: 2026-06-12 (amended 2026-06-13 for migration ownership, 2026-07-16 for
+named distribution, and 2026-08-08 by ADR 0043)
+
+## ADR 0043 amendment
+
+ADR 0043 retains this decision's dedicated scheduler threads, scheduler-local
+mutation, reduction-counted fairness, owner-applied cross-thread effects, and
+one-scheduler behavior. It supersedes the eventual C3 record, delivery, and
+routing endpoint in decision points 3 and 4 and the record-level migration
+amendment: production C3 joins PID admission, a stable `ArrivalCell`, one boxed
+resident, one queue-membership authority, a non-cloneable `RunLease`, and
+consuming owner-granted transfer.
+
+Minting that lease consumes or withdraws the one queue-membership token; local
+delivery cannot mutate a resident which remains queued. Owner-granted flight is
+available only to movable residents. A thread-affine host or fiber attachment
+stays with its final thread, which must terminalize and destroy it before exit;
+generic scheduler recovery cannot operate or resurrect it. ADR 0043 also
+replaces unrestricted child callbacks and raw substrate-query home routing with
+typed generation-bound admission, inspection, effect, fanout, reply, and close
+authority.
+
+The separate per-scheduler `ProcessTable`, `Process` and `Task` handoff,
+migration override, thief-selected queue token, and per-scheduler MPSC delivery
+point remain accurate descriptions of the current implementation until that
+joined migration lands. They are not retained architectural endpoints. ADR
+0043 makes no production implementation claim.
 
 ## Context
 

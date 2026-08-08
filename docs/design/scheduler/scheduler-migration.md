@@ -1,8 +1,31 @@
 # Process migration and scheduler load balancing
 
-Status: implemented. DREAM moves runnable processes between scheduler-owned
-tables, balances with idle stealing and periodic pushing, and keeps routing
-coherent while a process is in transit.
+Status: the first sections describe the implemented split-record migration.
+ADR 0043 selects its C3 replacement contract, but no production resident,
+directory, ordering, or transfer adoption is claimed here.
+
+## Selected C3 boundary
+
+[ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
+retains dedicated scheduler threads, scheduler-local mutation, and
+owner-applied cross-thread work. It replaces the architectural endpoint of the
+current handoff with one generation-stamped admission transaction, stable
+`ArrivalCell`, scheduler-local boxed resident, single queue-membership state,
+non-cloneable `RunLease`, consuming quiescence, and owner-granted transfer.
+
+The joined resident covers pending spawn, BEAM tasks, lifecycle-only taskless
+processes, scheduler-driven native processes, Rust hosts, and fibers. Opaque or
+thread-affine host and fiber payloads may remain in exact-generation attachment
+stores. They pin the resident when required but do not own a parallel PID,
+mailbox, wake, queue, or close lifecycle. Such a resident never enters the
+flight protocol. Its final thread terminalizes and destroys the attachment
+before exit; only then may movable cleanup transfer to another scheduler.
+
+The physical PID-directory segmentation and reclamation, arrival queue
+algorithm, resident hot and cold layout, attachment representation, and
+balancing policy remain open to measured implementation. The existing
+split-record sections below remain accurate production documentation until the
+C3 migration deletes them.
 
 ## Why migration moves records
 
@@ -94,11 +117,28 @@ generation vector only after the final participant takes the acknowledgement
 mutex. A source change during a round therefore forces another round without
 allowing a pre-lock snapshot to miss work routed before the final arrival.
 
-These rules also preserve message order. A process migrates only between slots,
-after sends from its previous slot have been staged. Its next slot cannot send
-from the new scheduler until installation is complete. The migration-stable
-producer records payload order independently of which scheduler posts the wake
-hint.
+These rules also preserve the current producer's delivery order. The BEAM law
+which C3 must retain is narrower and more precise: signals from one sending
+entity to one target remain in send order. Unrelated senders have no global
+wall-clock order. A process migrates only between slots, after sends from its
+previous slot have been staged, and its next slot cannot send until
+installation completes.
+
+ADR 0043 therefore does not require a local direct arrival to drain remote
+staging from unrelated senders. It requires a consuming transfer fence before
+a migrated sender runs or a migrated target exposes a path-changing direct
+arrival. That fence accounts for causally prior work from the affected
+sender-target lanes before later work in those lanes becomes observable. The
+physical sender-lane or frontier mechanism remains open.
+
+The same exact-route rule applies to substrate operations. `RustlerNifSend` and
+`KillProcess` are effects admitted against the target generation. Resident
+summaries and per-process memory contributions require inspection authority.
+Lifecycle, identity, registry, topology, and declared fanout queries use their
+narrow owners. A query racing migration is staged or buffered by exact VM,
+PID, directory generation, route generation, and query generation. The current
+numeric-home `SubstrateQuery::process_target` and
+`pending_migration_queries` conventions are not the C3 endpoint.
 
 ### Current-record Loom boundary
 
@@ -189,11 +229,13 @@ directory, route, and serial generation behavior. Production `PidGenerator`
 still wraps its serial and must change before adopting this target protocol.
 
 The local no-shared-line path also depends on an explicit ordering edge. The
-destination must drain all prior source-to-destination control and stable
-ingress that can affect the migrated sender before seating the exact route and
-making that sender runnable. Pointer stability does not make the allocation
-cache-warm or NUMA-local, so production evidence must retain first-destination
-body, queue, and heap touches.
+destination must consume the transfer fence for causally prior control and
+sender-target work that can affect the migrated resident before seating the
+exact route and making that resident runnable. It need not drain unrelated
+sender lanes merely because their entries were published earlier in wall-clock
+time. Pointer stability does not make the allocation cache-warm or NUMA-local,
+so production evidence must retain first-destination body, queue, and heap
+touches.
 
 The exact counter packet, Rust layout arithmetic, Loom boundary, and remaining
 production prerequisites are in the
@@ -212,18 +254,27 @@ Socket operations use the shared Tokio runtime and are not generally pinned by
 mid-flight stealing. Trap-waiting still pins the process while an operation is
 suspended.
 
-Taskless Rust-side processes do not have an interpreter record to transfer and
-remain on their scheduler. A declined transfer leaves both records local and
-repairs any scheduling token removed during candidate selection.
+In current production, taskless Rust-side processes do not have an interpreter
+record to transfer and remain on their scheduler. A declined transfer leaves
+both records local and repairs any scheduling token removed during candidate
+selection.
+
+Under ADR 0043, lack of an interpreter task is an explicit resident execution
+kind rather than absence from the resident model. Taskless and movable native
+residents may transfer when their complete state is quiescent and `Send` under
+the selected safety boundary. A Rust-host or fiber attachment remains pinned
+when its opaque or thread-affine contract cannot make that proof. Declining a
+grant changes neither local execution nor process lifecycle and requires no
+thief-popped token repair.
 
 ## Balancing policy
 
-### Shadow owner-grant selection
+### Owner-grant contract and shadow evidence
 
-The current pull and push behavior below remains production authority. A
-shadow-only RA-3 tournament selects a generation-stamped owner-reservation
-protocol joined to the boxed resident by the bounded proof below. It does not
-install that protocol in a scheduler.
+The current pull and push behavior below remains production authority. ADR 0043
+selects a generation-stamped, consuming owner-reservation protocol as the C3
+contract. The shadow-only RA-3 tournament and bounded proof provide precursor
+evidence; they do not install that protocol in a scheduler.
 
 In the selected candidate, an idle destination publishes coalesced demand in
 a VM-local cell outside the process signal stream. A source owner offers the
@@ -241,11 +292,14 @@ generation exhaustion. The exact result and counter boundary are in the
 [owner-granted balancing tournament](../../perf/experiments/owner-granted-balancing-tournament.md).
 
 The initial balancing model serializes record locations under one mutex. The
-following bounded proof now selects a concrete borrowing run lease and
-recoverable transfer mapping. Production still stores `Process` and `Task`
-separately and has not adopted either protocol. Recent-IPC evidence also needs
-a bounded measured source. All-busy push balancing and offline evacuation
-remain separate mechanisms.
+following bounded proof models a concrete borrowing run lease and recoverable
+transfer mapping. Production still stores `Process` and `Task` separately and
+has not adopted either protocol. ADR 0043 additionally requires the owner to
+consume an exhaustive resident-quiescence capability and the applicable
+sender-target transfer fence. Recent-IPC evidence also needs a bounded measured
+source. All-busy push balancing and offline evacuation remain separate current
+mechanisms; C3 routes every eligible direction through the same grant and
+flight authority.
 
 The selected packed cell now has a production-safe authority wrapper in
 `dreamvm-resources`, but the scheduler still does not consume it. The wrapper
@@ -271,27 +325,39 @@ destination slot, recovery owner, terminal cleanup owner, or completed drop at
 a time. The grant boundary itself exposes no guarded owner in `Accepted`.
 
 Ordinary execution uses a plain scheduler-local owner and a borrowing,
-non-cloneable `RunLease<'a>`. It performs no shared atomic, lock, queue,
-notification, or recovery operation. Extraction requires exact VM-domain, PID,
-directory, route, demand, and grant generations plus RA-6 root, effect, native,
-GC, and record-borrow quiescence. A source-local extraction guard feeds its
-sealed candidate and accepted grant into one operation that first wins
-`Accepted -> InFlight`. Losing that transition returns both inputs for local
-repair. Flight, envelope, channel payload, and installer cleanup move the one
-box to bounded VM recovery on unwind or teardown.
+non-cloneable `RunLease<'a>`. Minting it consumes or withdraws the one local
+queue-membership token, and release parks, closes, transfers, or republishes
+one token. It performs no shared atomic, lock, notification, or recovery
+operation. Same-owner delivery to an already runnable target either performs
+that withdrawal before mutation or stages locally until ordinary dequeue.
+Extraction requires exact VM-domain, PID, directory, route, demand, and grant
+generations plus RA-6 root, effect, native, GC, and record-borrow quiescence. A
+source-local extraction guard feeds its sealed candidate and accepted grant
+into one operation that first wins `Accepted -> InFlight`. Losing that
+transition returns both inputs for local repair. Flight, envelope, channel
+payload, and installer cleanup move the one box to bounded VM recovery on
+unwind or teardown.
 
 The real channel has no recoverable enqueue-error return, so the proof treats
 pre-send refusal, post-`InFlight` unwind, successful send, and receiver teardown
 as distinct paths. An empty drain after visible `InFlight` proves that grant
 phase and notification do not imply a queued payload. Successful installation
-and rollback drain the bounded ingress frontier and bind the exact route before
-publishing runnable work.
+and rollback reconcile the bounded ingress frontier, consume the applicable
+causal transfer fence, and bind the exact route before publishing runnable
+work. This orders same-lane effects without imposing a global drain on
+unrelated senders.
 
-Scheduler closure is not process death. A live destination installs after
-source loss, a live source accepts rollback after destination loss, and an
-explicit third scheduler recovers after both endpoints disappear. Only process
-close and VM teardown drop the resident. Failed or exhausted grant cells still
-permit local execution, and generation counters refuse wrap.
+Scheduler closure is not process death for a movable resident. A live
+destination installs after source loss, a live source accepts rollback after
+destination loss, and an explicit third scheduler recovers after both endpoints
+disappear. A resident with a thread-affine attachment never reaches
+`FlightOwner`. Before its final OS thread exits, a finalizer, unwind, or join
+guard closes admission, terminalizes the resident, and polls or destroys the
+attachment there. Generic recovery cannot operate or resurrect it. Abrupt
+thread or host-process disappearance without that finalizer is terminal rather
+than an in-process recovery case. Only process close and VM teardown drop the
+resident. Failed or exhausted grant cells still permit local execution, and
+generation counters refuse wrap.
 
 This closes the bounded RA-3/RA-4 prerequisite, not production integration.
 The migration transport is already move-only: `CrossSchedSignal` does not
@@ -368,7 +434,8 @@ home. Routing must never infer a home that disagrees with residency.
   move with the same process identity.
 - Delivery that races a handoff is staged, forwarded, or buffered; it is never
   silently dropped because the records are temporarily absent.
-- Per-sender message order survives migration.
+- Per-sender-target signal order survives migration; unrelated senders are not
+  assigned a global wall-clock order.
 - Trap-waiting, explicitly pinned, and port-owning processes do not migrate.
 - Declining a candidate restores its run-queue token.
 - Migration is bounded by backlog thresholds, batch caps, cooldowns, and probe
@@ -428,6 +495,9 @@ slices, not pending phases:
   single-owner scheduler architecture and migration invariants.
 - [ADR 0022](../../decisions/0022-decouple-delivery-from-scheduler-placement.md) defines the
   migration-stable inbox producer and wake-hint model.
+- [ADR 0043](../../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
+  defines the selected joined PID, resident, sender-target ordering, wake,
+  close, and consuming owner-grant contract.
 - [`dreamvm-sched`](../../crates/dreamvm-sched.md) documents the scheduler crate's
   public scope.
 - OTP source: `erts/emulator/beam/erl_process.c` and `erl_process.h`, especially
