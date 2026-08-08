@@ -4230,6 +4230,32 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     continue;
                 }
 
+                // An `sctp_*` name on an SCTP descriptor is read straight off
+                // `IPPROTO_SCTP`. The shared `getopts_pair` below has no SCTP
+                // structures, so routing here is what keeps the family from
+                // being silently omitted from the reply.
+                if crate::sctp::is_sctp_option_name(cell_h)
+                    && let ReprView::Resource(r) = socket_term.view()
+                    && let Some(outcome) = crate::sctp::with_sctp_socket(r, |socket| {
+                        crate::sctp_opts::read_getopt(socket, cell_h)
+                    })
+                {
+                    match outcome {
+                        crate::sctp_opts::GetOutcome::Value(pair) => pairs.push(pair),
+                        // OTP omits an option whose kernel read failed
+                        // (`sctp_get_opts` `continue`s past it), so an
+                        // association-scoped read on an unassociated socket
+                        // drops out of the reply rather than failing it.
+                        crate::sctp_opts::GetOutcome::Failed => {}
+                        crate::sctp_opts::GetOutcome::Unsupported
+                        | crate::sctp_opts::GetOutcome::Invalid => {
+                            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                        }
+                    }
+                    current = cell_t;
+                    continue;
+                }
+
                 // OTP: `prim_inet:getopts/2` returns `{error, einval}` only for a
                 // key `prim_inet:dec_opt/1` does not recognise. A recognised name
                 // whose kernel read is not applicable to this socket family is

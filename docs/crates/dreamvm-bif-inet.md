@@ -220,6 +220,50 @@ reads these at `IPPROTO_IP` with no socket-type or family branch), the read
 succeeds on TCP and IPv6 descriptors too, returning the IPv4 defaults (TTL 1,
 loop on) rather than `{error, einval}`.
 
+### Classic `gen_sctp`
+
+`gen_sctp` is hosted natively over `IPPROTO_SCTP` descriptors that live in the
+same per-VM datagram registry as `gen_udp`, so registry lookup, `inet:close/1`,
+`inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`,
+controlling-process transfer, and owner-exit cleanup are the machinery the
+datagram host already provides. `open/0,1,2` binds a `seqpacket` (one-to-many,
+the default) or `stream` (one-to-one) socket, applying OTP's `#sctp_opts{}`
+defaults: binary mode, passive delivery, a 65536-byte `buffer`, and the default
+`sctp_events` subscription. `listen/2` takes OTP's boolean or backlog argument.
+`connect/3,4,5` blocks until the association's `comm_up`
+`#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
+returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
+`eof/2`, `abort/2`, `peeloff/2`, `close/1`, `controlling_process/2`, and
+`error_string/1` complete the module.
+
+Every message carries its association: sends attach an `SCTP_SNDRCV` control
+message naming the association and stream, and receives report the
+`#sctp_sndrcvinfo{}` they arrive with. DREAM keeps no association table of its
+own. The kernel's identifiers *are* the identifiers, published through
+notifications and echoed back on send, so an association the kernel forgets
+cannot linger in a DREAM-side registry. Notifications are decoded from
+`MSG_NOTIFICATION` receives into the `inet_sctp.hrl` records:
+`#sctp_assoc_change{}`, `#sctp_paddr_change{}`, `#sctp_shutdown_event{}`,
+`#sctp_adaptation_event{}`, `#sctp_pdapi_event{}`, `#sctp_send_failed{}`, and
+`#sctp_remote_error{}` with its parsed error causes. A passive `recv` returns
+them as its `Data` element; the three error notifications instead produce
+OTP's `{error, {AddressBytes, AncData, Event}}`. Active delivery uses
+`{sctp, Socket, FromIP, FromPort, {AncData, Data}}`, with `sctp_error` in place
+of `sctp` for those same three.
+
+`connect` on an active socket cannot read its own notification, because the
+reader task owns the descriptor. It parks a pending connect that the reader
+hands the matching `#sctp_assoc_change{}` to instead of delivering it, which is
+what OTP does as well: `inet_sctp:connect_get_assoc/5` `receive`s the message
+out of the caller's mailbox.
+
+`inet:setopts/2` and `inet:getopts/2` host the `sctp_*` family
+(`sctp_events`, `sctp_initmsg`, `sctp_rtoinfo`, `sctp_associnfo`,
+`sctp_nodelay`, `sctp_autoclose`, `sctp_disable_fragments`,
+`sctp_i_want_mapped_v4_addr`, `sctp_maxseg`, `sctp_adaptation_layer`,
+`sctp_default_send_param`, and `sctp_delayed_ack_time`) alongside the generic
+inet options an SCTP descriptor shares with the other classic sockets.
+
 ### Name, address, and interface operations
 
 The crate implements the `inet` address parsers and formatter, forward lookup,
@@ -355,9 +399,11 @@ and datagram send or receive syscall. Named flags follow the live host mask,
 nonnegative integer masks use OTP's escape hatch, unknown names return the
 structured `invalid` result, and malformed lists raise the wrapper error. The
 capability queries advertise those applied masks. The SCTP-only `notification`
-flag reports false: DREAM opens SCTP descriptors through plain `socket(2)`
-rather than linking the SCTP headers, so it never subscribes to association
-notifications and never has one to report.
+flag reports false: the modern host opens SCTP descriptors through plain
+`socket(2)` and never subscribes to association notifications, so it never has
+one to report. (The classic `gen_sctp` host does subscribe, but it reads
+`MSG_NOTIFICATION` off its own `recvmsg(2)` rather than through
+`prim_socket`'s flag table.)
 
 ## Compatibility gaps
 
@@ -378,17 +424,25 @@ claims that the behavior is permanently out of scope.
   a resource here would therefore report success with an unusable handle. This
   gap requires a real port-driver compatibility model or a deliberate complete
   replacement for `prim_inet`, not a resource-returning `open` shim.
-- `gen_sctp` is unavailable, and this is why: it reaches the network only
-  through `prim_inet:open/3`, so every entry point ends at the stub above.
-  `gen_tcp` and `gen_udp` avoid that by being natively intercepted at their own
-  public API, and OTP 29.0.5 offers `gen_sctp` no `inet_backend => socket`
-  option that would route it onto the modern host instead. Closing it therefore
-  means native interception plus substrate the modern SCTP host does not need:
-  an association table, `SCTP_EVENTS` subscription with `MSG_NOTIFICATION`
-  decoding (OTP's own `connect/4` blocks until a `comm_up` association-change
-  notification arrives), `#sctp_sndrcvinfo{}` ancillary on send and receive, the
-  active-mode `{sctp, Socket, IP, Port, {AncData, Data}}` message, the `sctp_*`
-  option family, and `peeloff`.
+- `gen_sctp` is hosted natively (see the supported surface above) with two
+  deliberate boundaries. The address-bearing options `sctp_primary_addr`,
+  `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
+  `sctp_get_peer_addr_info` answer `{error, einval}` where OTP answers the
+  value: their kernel structures embed a `sockaddr_storage` under a
+  `packed, aligned(4)` attribute whose field offsets DREAM does not reproduce,
+  and a mis-encoded value would be accepted by the kernel while meaning
+  something else. `connectx_init/3,4,5` answers `{error, enotsup}`: a
+  multi-homed INIT needs `sctp_connectx(3)`, a `libsctp` helper with no
+  `socket(2)`-level equivalent, and approximating it with a single-address
+  `connect(2)` would silently establish a different association than the caller
+  asked for. Both refuse loudly rather than returning a plausible wrong answer.
+- `sctp_delayed_ack_time` is a capability difference in the additive direction.
+  OTP compiles the option in only when its configure run finds
+  `SCTP_DELAYED_ACK_TIME` declared in `<netinet/sctp.h>`; on a host whose
+  lksctp headers omit it the pinned installation answers `{error, einval}` even
+  though the running kernel supports the option. DREAM asks the kernel, so it
+  answers. The `gen_sctp` differential compares the option whenever the oracle
+  hosts it and records the build gap otherwise.
 - `inet:info/1` omits OTP fields that describe the C port rather than the
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
@@ -549,12 +603,15 @@ claims that the behavior is permanently out of scope.
 ## Unsafe code
 
 The workspace denies unsafe code by default. This crate grants a
-module-scoped exception in three places:
+module-scoped exception in four places:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
-- `getifaddrs.rs` for walking the host `getifaddrs(3)` list; and
+- `getifaddrs.rs` for walking the host `getifaddrs(3)` list;
 - `net_nif.rs` for the POSIX resolver, service, and interface APIs required by
-  `prim_net`.
+  `prim_net`; and
+- `sctp_sys.rs` for the `sendmsg(2)` / `recvmsg(2)` control-message traffic and
+  the `IPPROTO_SCTP` option structures `gen_sctp` runs on, which neither
+  `socket2` nor `nix` models.
 
 Each module documents its pointer and lifetime contract. Keep additions inside
 these audited seams and follow ADR 0021's necessary-FFI rules.

@@ -120,7 +120,13 @@ fn err_invalid(what: Term) -> Term {
     ])
 }
 
-fn io_reason(e: &io::Error) -> &'static str {
+/// Map an OS error onto the POSIX atom name OTP reports (`erl_errno_id`).
+///
+/// Shared with the classic `gen_sctp` host, whose error surface is the same
+/// POSIX set: the datagram host's narrower mapping folds everything it does not
+/// name onto `closed`, which would hide `epipe` on an unknown association and
+/// `enetunreach` on an unroutable connect.
+pub(crate) fn io_reason(e: &io::Error) -> &'static str {
     use io::ErrorKind::*;
     // Rust folds `EPERM` and `EACCES` into the same `PermissionDenied` kind;
     // OTP names them apart, and the difference is observable on the very first

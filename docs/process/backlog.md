@@ -499,20 +499,19 @@ first, and then rebuild DREAM against the result.
   Today `-heart` is withheld from init_args, so `heart.erl` takes its "not
   configured" path with one startup warning (accept-and-warn, no hard error).
   Substrate item.
-- **`gen_sctp`.** Modern-socket SCTP has landed, but the classic module cannot
-  reach it. `gen_sctp:open/1` bottoms out in `prim_inet:open/3`, which DREAM
-  stubs to `{error, eafnosupport}` because it hosts no `inet_drv` port-driver
-  protocol at all (`erl_ddll:loaded_drivers/0` is undefined and
-  `open_port({spawn_driver, "sctp_inet"}, _)` is `badarg`). OTP 29.0.5 gives
-  `gen_sctp` no `inet_backend => socket` path either, so the module cannot be
-  routed onto the modern host the way `gen_tcp` and `gen_udp` are. It needs the
-  same native high-level interception those two got, plus the substrate none of
-  them need: an association table, `SCTP_EVENTS` subscription and
-  `MSG_NOTIFICATION` decoding (`#sctp_assoc_change{}` and friends -- OTP's own
-  `connect/4` blocks on a `comm_up` notification), `#sctp_sndrcvinfo{}`
-  ancillary on every send and receive, the `{sctp, S, IP, Port, {AncData, Data}}`
-  active-mode message, and `peeloff`. Design it as its own lane rather than as a
-  tail of the modern-socket work.
+- **`gen_sctp` address-bearing options and `connectx_init`.** The classic
+  module is hosted (open/listen/connect/send/recv/eof/abort/peeloff/close,
+  notification decoding, the active `{sctp, ...}` message, and the scalar and
+  fixed-layout `sctp_*` options all match OTP), with two boundaries left. The
+  five address-bearing options -- `sctp_primary_addr`,
+  `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
+  `sctp_get_peer_addr_info` -- answer `{error, einval}` because their kernel
+  structures embed a `sockaddr_storage` under a `packed, aligned(4)` attribute
+  whose field offsets DREAM does not reproduce; closing them means encoding
+  those layouts (including the trailing pad `aligned(4)` adds) and covering each
+  with a live-association round trip, since an unassociated socket cannot
+  exercise them. `connectx_init/3,4,5` answers `{error, enotsup}` because a
+  multi-homed INIT needs `sctp_connectx(3)`; see the libsctp entry below.
 - **Unix-domain datagram sockets in the MODERN socket API.** Classic
   `gen_udp {local,Path}` has landed (`DatagramSocket{Inet,Unix}` in
   `resource.rs` behind the existing `Endpoint` peer type), so `socket:open`
@@ -902,8 +901,10 @@ trigger.
 - **libsctp helper entry points.** DREAM drives SCTP through plain `socket(2)`,
   so `sctp_bindx`, `sctp_connectx`, `sctp_peeloff`, and the address-list
   accessors are unavailable and `socket:info/0`'s `io_backend` reports its
-  `sctp` slot as `undefined`. Add them with the `gen_sctp` lane, which is the
-  first consumer that needs `peeloff`.
+  `sctp` slot as `undefined`. `peeloff` no longer needs them -- Linux exposes it
+  as a `getsockopt(2)` that returns the new descriptor, which the classic
+  `gen_sctp` host uses -- but `sctp_connectx` has no `socket(2)`-level
+  equivalent and is what `gen_sctp:connectx_init/3,4,5` is waiting on.
 - **Adversarial bytecode.** Harden for hostile input when production accepts
   untrusted BEAM files. Accidental malformed-input resilience remains required
   now; hostile-tenant isolation needs a separate process boundary.

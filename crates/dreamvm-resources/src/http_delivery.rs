@@ -359,7 +359,7 @@ impl DeferredHttpMessageBuilder {
         debug_assert!(built.next().is_none());
         let data_atom = match self.kind {
             SocketKind::Ssl => b"https".as_slice(),
-            SocketKind::Tcp | SocketKind::Udp => b"http".as_slice(),
+            SocketKind::Tcp | SocketKind::Udp | SocketKind::Sctp => b"http".as_slice(),
         };
         let mut messages = vec![Term::tuple(vec![
             http_atom(data_atom),
@@ -371,6 +371,7 @@ impl DeferredHttpMessageBuilder {
                 SocketKind::Tcp => b"tcp_passive".as_slice(),
                 SocketKind::Ssl => b"ssl_passive".as_slice(),
                 SocketKind::Udp => b"udp_passive".as_slice(),
+                SocketKind::Sctp => b"sctp_passive".as_slice(),
             };
             messages.push(Term::tuple(vec![http_atom(passive), self.socket.clone()]));
         }

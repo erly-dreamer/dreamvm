@@ -29,6 +29,15 @@ use crate::resolve::{
     bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
     bif_gethostname_0_shim, bif_gethostname_1_shim,
 };
+use crate::sctp::{
+    bif_sctp_abort_2_shim, bif_sctp_close_1_shim, bif_sctp_connect_3_shim, bif_sctp_connect_4_shim,
+    bif_sctp_connect_5_shim, bif_sctp_connect_init_3_shim, bif_sctp_connect_init_4_shim,
+    bif_sctp_connect_init_5_shim, bif_sctp_connectx_init_3_shim, bif_sctp_connectx_init_4_shim,
+    bif_sctp_connectx_init_5_shim, bif_sctp_controlling_process_2_shim, bif_sctp_eof_2_shim,
+    bif_sctp_error_string_1_shim, bif_sctp_listen_2_shim, bif_sctp_open_0_shim,
+    bif_sctp_open_1_shim, bif_sctp_open_2_shim, bif_sctp_peeloff_2_shim, bif_sctp_recv_1_shim,
+    bif_sctp_recv_2_shim, bif_sctp_send_3_shim, bif_sctp_send_4_shim,
+};
 use crate::socket_nif::{
     bif_ps_accept_2_shim, bif_ps_bind_2_shim, bif_ps_cancel_3_shim, bif_ps_close_1_shim,
     bif_ps_connect_1_shim, bif_ps_connect_3_shim, bif_ps_finalize_close_1_shim,
@@ -889,6 +898,176 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 3,
         func: bif_ps_cancel_3_shim,
+    },
+    // ---- Native `gen_sctp` host ----
+    //
+    // `gen_sctp` reaches the inet port driver through `inet_sctp:open/1 ->
+    // inet:open_bind/8 -> prim_inet:open/3`, and OTP 29.0.5 gives it no
+    // `inet_backend => socket` clause, so neither DREAM's stubbed `prim_inet`
+    // nor its modern `socket` host can serve it. The public wrappers are
+    // intercepted whole, exactly as `gen_tcp` and `gen_udp` are. See `sctp.rs`
+    // for the association and notification model, and the crate scope document
+    // for the `connectx_init` boundary.
+    BifEntry {
+        module: "gen_sctp",
+        function: "open",
+        arity: 0,
+        cost: 20,
+        func: bif_sctp_open_0_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "open",
+        arity: 1,
+        cost: 20,
+        func: bif_sctp_open_1_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "open",
+        arity: 2,
+        cost: 20,
+        func: bif_sctp_open_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "close",
+        arity: 1,
+        cost: 5,
+        func: bif_sctp_close_1_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "listen",
+        arity: 2,
+        cost: 20,
+        func: bif_sctp_listen_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connect",
+        arity: 3,
+        cost: 40,
+        func: bif_sctp_connect_3_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connect",
+        arity: 4,
+        cost: 40,
+        func: bif_sctp_connect_4_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connect",
+        arity: 5,
+        cost: 40,
+        func: bif_sctp_connect_5_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connect_init",
+        arity: 3,
+        cost: 30,
+        func: bif_sctp_connect_init_3_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connect_init",
+        arity: 4,
+        cost: 30,
+        func: bif_sctp_connect_init_4_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connect_init",
+        arity: 5,
+        cost: 30,
+        func: bif_sctp_connect_init_5_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connectx_init",
+        arity: 3,
+        cost: 5,
+        func: bif_sctp_connectx_init_3_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connectx_init",
+        arity: 4,
+        cost: 5,
+        func: bif_sctp_connectx_init_4_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "connectx_init",
+        arity: 5,
+        cost: 5,
+        func: bif_sctp_connectx_init_5_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "send",
+        arity: 3,
+        cost: 20,
+        func: bif_sctp_send_3_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "send",
+        arity: 4,
+        cost: 20,
+        func: bif_sctp_send_4_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "recv",
+        arity: 1,
+        cost: 25,
+        func: bif_sctp_recv_1_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "recv",
+        arity: 2,
+        cost: 25,
+        func: bif_sctp_recv_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "eof",
+        arity: 2,
+        cost: 15,
+        func: bif_sctp_eof_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "abort",
+        arity: 2,
+        cost: 15,
+        func: bif_sctp_abort_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "peeloff",
+        arity: 2,
+        cost: 30,
+        func: bif_sctp_peeloff_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "controlling_process",
+        arity: 2,
+        cost: 5,
+        func: bif_sctp_controlling_process_2_shim,
+    },
+    BifEntry {
+        module: "gen_sctp",
+        function: "error_string",
+        arity: 1,
+        cost: 2,
+        func: bif_sctp_error_string_1_shim,
     },
     // `prim_net:*` -- the modern `net` API NIF surface (esock, default-on in
     // OTP 29). Native host over POSIX name/interface/service resolution; see

@@ -2322,6 +2322,16 @@ fn udp_recv_tuple(
 /// OTP: `gen_udp:controlling_process/2` -> `inet:udp_controlling_process/2`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
+    udp_controlling_process(socket_term, pid_term)
+}
+
+/// The shared `controlling_process/2` transfer for every datagram-registry
+/// socket. `gen_sctp:controlling_process/2` reaches the same body: OTP routes
+/// both through `inet:udp_controlling_process/2`.
+pub(crate) fn udp_controlling_process(
+    socket_term: Term,
+    pid_term: Term,
+) -> Result<Term, Exception> {
     let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
         (ReprView::Resource(r), ReprView::Pid(p)) => ((*r).clone(), (*p).clone()),
         _ => return Err(badarg()),
@@ -2646,6 +2656,7 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
+    let is_sctp = crate::sctp::is_live_sctp_socket(&rref);
     let mut active_sets: Vec<crate::tcp::ParsedActiveOpt> = Vec::new();
     let mut current = opts;
     loop {
@@ -2660,6 +2671,28 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                 // Apply live descriptor options before updating the mirrored
                 // state. In particular, a rejected SO_PRIORITY must leave the
                 // prior named value intact, matching OTP.
+                // An `sctp_*` name on an SCTP descriptor is written straight
+                // to `IPPROTO_SCTP`; the shared parser below would otherwise
+                // accept-and-ignore it, which is exactly the silent wrong
+                // answer this family must not produce.
+                if is_sctp
+                    && crate::sctp::is_sctp_option_name(cell_h)
+                    && let Some(outcome) = crate::sctp::with_sctp_socket(&rref, |socket| {
+                        crate::sctp_opts::apply_setopt(socket, cell_h)
+                    })
+                {
+                    match outcome {
+                        crate::sctp_opts::SetOutcome::Applied => {
+                            current = cell_t;
+                            continue;
+                        }
+                        crate::sctp_opts::SetOutcome::Unsupported
+                        | crate::sctp_opts::SetOutcome::Invalid
+                        | crate::sctp_opts::SetOutcome::Failed(_) => {
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        }
+                    }
+                }
                 if let Some(err_term) = apply_udp_setopts_opt(cell_h, &inner)? {
                     return Ok(Some(err_term));
                 }
@@ -2727,9 +2760,25 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                 Err(()) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
             };
 
+        // An SCTP descriptor arms its own reader and its own message family;
+        // everything else about the transition is shared.
+        let kind = if is_sctp {
+            SocketKind::Sctp
+        } else {
+            SocketKind::Udp
+        };
         if let Some(pid) = owner.clone() {
             if next_mode.is_active() {
-                apply_udp_active_mode_inner(socket_term, next_mode, pid.clone())?;
+                if is_sctp {
+                    crate::sctp::arm_active_mode(
+                        socket_term,
+                        next_mode,
+                        pid.clone(),
+                        &tokio_handle()?,
+                    )?;
+                } else {
+                    apply_udp_active_mode_inner(socket_term, next_mode, pid.clone())?;
+                }
             } else if let Some(id) = res
                 .with_value(|us| us.delivery_id())
                 .map_err(|_| badarg())?
@@ -2737,7 +2786,7 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                 socket_delivery::arm(id, next_mode, pid.clone(), None);
             }
             if notify_passive {
-                socket_delivery::notify_passive(pid, socket_term.clone(), SocketKind::Udp);
+                socket_delivery::notify_passive(pid, socket_term.clone(), kind);
             }
         }
         active_mode = next_mode;
@@ -3493,6 +3542,44 @@ fn ip_addr_to_tuple(ip: IpAddr) -> Term {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the SCTP host
+// ---------------------------------------------------------------------------
+//
+// `gen_sctp` sockets live in this registry (see `crate::sctp`), so the SCTP
+// module needs the same lookup, address parsing, and error rendering the UDP
+// bodies use. These thin re-exports keep the parsers themselves single-sourced.
+
+/// Registry lookup, for `crate::sctp::lookup_sctp`.
+pub(crate) fn lookup_udp_pub(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
+    lookup_udp(rref)
+}
+
+/// Parse an IP-literal option value (`{ip, _}`, a connect destination).
+pub(crate) fn parse_ip_addr_pub(term: &Term) -> Result<IpAddr, Exception> {
+    parse_ip_addr(term)
+}
+
+/// Parse a `0..=65535` port term.
+pub(crate) fn parse_port_pub(term: &Term) -> Result<u16, Exception> {
+    parse_port(term)
+}
+
+/// Parse an open-time `{active, _}` value.
+pub(crate) fn parse_active_value_pub(term: &Term) -> Option<ActiveMode> {
+    parse_active_value(term)
+}
+
+/// The current scheduler's tokio handle, or the `no_runtime` exception.
+pub(crate) fn tokio_handle_pub() -> Result<tokio::runtime::Handle, Exception> {
+    tokio_handle()
+}
+
+/// The driver's encoded peer prefix (family byte, port, address bytes).
+pub(crate) fn encode_port_peer_pub(peer: &Endpoint) -> Vec<u8> {
+    encode_udp_port_peer(peer)
+}
 
 #[cfg(test)]
 mod tests {

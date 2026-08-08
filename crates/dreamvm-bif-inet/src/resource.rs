@@ -177,6 +177,89 @@ impl AsFd for ListenerKind {
 pub(crate) enum DatagramSocket {
     Inet(UdpSocket),
     Unix(UnixDatagram),
+    /// A classic `gen_sctp` descriptor.
+    ///
+    /// SCTP is message-oriented like UDP, so it shares the datagram registry,
+    /// the soft-option store, the wire counters, and the owner-exit sweep. It
+    /// does not share the *wire* path: an SCTP message carries per-association
+    /// control data and may be a notification rather than data, which needs
+    /// `sendmsg(2)` / `recvmsg(2)` directly (see `crate::sctp_sys`). Tokio has
+    /// no type for a `SOCK_SEQPACKET` SCTP socket, so readiness comes from an
+    /// `AsyncFd` over the `socket2` descriptor, as the modern `socket` host
+    /// does for its non-stream descriptors.
+    Sctp(SctpDescriptor),
+}
+
+/// A `gen_sctp` descriptor plus the connect handshake state the reader task
+/// consults.
+pub(crate) struct SctpDescriptor {
+    io: tokio::io::unix::AsyncFd<socket2::Socket>,
+    /// A `gen_sctp:connect` awaiting its `#sctp_assoc_change{}`.
+    ///
+    /// On an active socket the reader task owns the descriptor, so the connect
+    /// trap cannot read the notification itself. It parks here instead and the
+    /// reader hands the matching event over rather than delivering it --
+    /// reproducing `inet_sctp:connect_get_assoc/5`, which consumes the message
+    /// out of the caller's mailbox.
+    pending_connect: std::sync::Mutex<Option<crate::sctp::PendingConnect>>,
+}
+
+impl SctpDescriptor {
+    /// Wrap a bound, non-blocking SCTP descriptor.
+    pub(crate) fn new(io: tokio::io::unix::AsyncFd<socket2::Socket>) -> Self {
+        Self {
+            io,
+            pending_connect: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The readiness handle, for `readable()` / `writable()`.
+    pub(crate) fn io(&self) -> &tokio::io::unix::AsyncFd<socket2::Socket> {
+        &self.io
+    }
+
+    /// The underlying descriptor, for the option and `msghdr` calls.
+    pub(crate) fn socket(&self) -> &socket2::Socket {
+        self.io.get_ref()
+    }
+
+    /// Park a connect awaiting the association notification from `peer`.
+    pub(crate) fn park_pending_connect(
+        &self,
+        peer: std::net::SocketAddr,
+    ) -> tokio::sync::oneshot::Receiver<dreamvm_resources::socket_delivery::SctpEvent> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self
+            .pending_connect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crate::sctp::PendingConnect { peer, reply: tx });
+        rx
+    }
+
+    /// Take the parked connect if `peer` is the association it is waiting for.
+    pub(crate) fn take_pending_connect(
+        &self,
+        peer: std::net::SocketAddr,
+    ) -> Option<crate::sctp::PendingConnect> {
+        let mut slot = self
+            .pending_connect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|pending| pending.peer == peer) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    /// Drop any parked connect (the trap finished or timed out).
+    pub(crate) fn clear_pending_connect(&self) {
+        *self
+            .pending_connect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 impl AsFd for DatagramSocket {
@@ -184,6 +267,7 @@ impl AsFd for DatagramSocket {
         match self {
             DatagramSocket::Inet(s) => s.as_fd(),
             DatagramSocket::Unix(s) => s.as_fd(),
+            DatagramSocket::Sctp(s) => s.socket().as_fd(),
         }
     }
 }
@@ -196,7 +280,7 @@ impl DatagramSocket {
     pub(crate) fn as_inet(&self) -> Option<&UdpSocket> {
         match self {
             DatagramSocket::Inet(s) => Some(s),
-            DatagramSocket::Unix(_) => None,
+            DatagramSocket::Unix(_) | DatagramSocket::Sctp(_) => None,
         }
     }
 
@@ -209,6 +293,12 @@ impl DatagramSocket {
                 .local_addr()
                 .ok()
                 .map(|a| Endpoint::Unix(unix_addr_path(&a))),
+            DatagramSocket::Sctp(s) => s
+                .socket()
+                .local_addr()
+                .ok()
+                .and_then(|a| a.as_socket())
+                .map(Endpoint::Inet),
         }
     }
 
@@ -221,6 +311,12 @@ impl DatagramSocket {
                 .peer_addr()
                 .ok()
                 .map(|a| Endpoint::Unix(unix_addr_path(&a))),
+            DatagramSocket::Sctp(s) => s
+                .socket()
+                .peer_addr()
+                .ok()
+                .and_then(|a| a.as_socket())
+                .map(Endpoint::Inet),
         }
     }
 
@@ -230,6 +326,11 @@ impl DatagramSocket {
         match self {
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Unix(s) => s.recv(buf).await,
+            // `gen_sctp` never takes the shared datagram receive path: an SCTP
+            // message needs `recvmsg(2)` for its control data and notification
+            // flag. Reaching here means a `gen_udp` entry point was handed an
+            // SCTP socket, which the kernel would refuse just as loudly.
+            DatagramSocket::Sctp(_) => Err(unsupported_for_sctp()),
         }
     }
 
@@ -244,6 +345,7 @@ impl DatagramSocket {
                 let (n, peer) = s.recv_from(buf).await?;
                 Ok((n, Endpoint::Unix(unix_addr_path(&peer))))
             }
+            DatagramSocket::Sctp(_) => Err(unsupported_for_sctp()),
         }
     }
 
@@ -257,6 +359,7 @@ impl DatagramSocket {
                 use std::os::unix::ffi::OsStrExt;
                 s.send_to(data, std::ffi::OsStr::from_bytes(path)).await
             }
+            (DatagramSocket::Sctp(_), _) => Err(unsupported_for_sctp()),
             _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
         }
     }
@@ -270,9 +373,15 @@ impl DatagramSocket {
                 use std::os::unix::ffi::OsStrExt;
                 s.connect(std::ffi::OsStr::from_bytes(path))
             }
+            (DatagramSocket::Sctp(_), _) => Err(unsupported_for_sctp()),
             _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
         }
     }
+}
+
+/// The error a `gen_udp` data-path call gets when handed an SCTP descriptor.
+fn unsupported_for_sctp() -> std::io::Error {
+    std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
 }
 
 // ---------------------------------------------------------------------------

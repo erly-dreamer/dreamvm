@@ -176,13 +176,18 @@ module.
   compares two real associations (one-to-one and one-to-many) against live OTP.
 - [ ] The modern domain and type cross-check that still rejects Unix datagrams
   in the modern API.
-- [ ] `gen_sctp`. Blocked on substrate rather than on SCTP: the module reaches
-  the network only through `prim_inet:open/3`, which DREAM stubs because it
-  hosts no `inet_drv` port-driver protocol, and OTP 29.0.5 gives `gen_sctp` no
-  `inet_backend => socket` path to route it onto the modern host. It needs
-  native high-level interception plus an association table, `SCTP_EVENTS`
-  notification decoding, `#sctp_sndrcvinfo{}` ancillary, the active-mode
-  `{sctp, ...}` message, and `peeloff`. Own it as its own lane.
+- [x] `gen_sctp`. Hosted natively, on `IPPROTO_SCTP` descriptors sharing the
+  datagram registry with `gen_udp`. `open/0,1,2`, `listen/2`, blocking
+  `connect/3,4,5` (which waits for the `comm_up` `#sctp_assoc_change{}`, taking
+  it from the active reader through a parked pending connect), `connect_init`,
+  `send/3,4`, `recv/1,2`, `eof/2`, `abort/2`, `peeloff/2`, `close/1`,
+  `controlling_process/2`, and `error_string/1` match OTP 29.0.5, as do
+  `MSG_NOTIFICATION` decoding into the `inet_sctp.hrl` records, the
+  `{sctp, S, IP, Port, {AncData, Data}}` active message with its `sctp_error`
+  variant, and the scalar and fixed-layout `sctp_*` option family.
+  `dream_gen_sctp_diff` runs a real association end to end against the live
+  oracle. Two boundaries stay open and loud: the five address-bearing options
+  and `connectx_init/3,4,5`; both are recorded in the backlog.
 - [ ] The remaining modern message and option surface: scatter/gather and message
   send and receive, ioctl, opening an existing descriptor, IPv4 receive-ancillary
   controls, IPv6 toggles, network-namespace entry rather than silent acceptance,

@@ -1,5 +1,5 @@
 //! Native host for DREAM's networking BIFs: the classic `gen_tcp`, `gen_udp`,
-//! and `inet` modules plus the modern `socket` and `net` modules.
+//! `gen_sctp`, and `inet` modules plus the modern `socket` and `net` modules.
 //!
 //! Classic sockets are typed DREAM resources stored in per-VM TCP and UDP
 //! registries. Modern `socket` handles use OTP's `{'$socket', Reference}`
@@ -75,10 +75,11 @@
 //! updates it, and process-exit cleanup closes matching resources.
 //!
 //! The workspace denies unsafe code by default. This crate opens a
-//! module-scoped exception in three places for POSIX interfaces with no safe
+//! module-scoped exception in four places for POSIX interfaces with no safe
 //! Rust wrapper: arbitrary-payload `setsockopt`/`getsockopt`, host interface
-//! enumeration, and the POSIX resolver and service APIs. Each module
-//! documents its pointer and lifetime contract.
+//! enumeration, the POSIX resolver and service APIs, and SCTP's
+//! control-message and option structures. Each module documents its pointer
+//! and lifetime contract.
 
 mod address;
 mod atoms;
@@ -103,6 +104,14 @@ mod net_nif;
 pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;
+// Native `gen_sctp` host. SCTP descriptors share the datagram registry with
+// `gen_udp`; only the wire format is its own.
+pub(crate) mod sctp;
+// The `sctp_*` option family for `inet:setopts/2` and `inet:getopts/2`.
+pub(crate) mod sctp_opts;
+// SCTP `sendmsg`/`recvmsg` control data and `IPPROTO_SCTP` option structures.
+// One of four module-scoped unsafe seams; see the scope doc and Cargo.toml.
+pub(crate) mod sctp_sys;
 // Native `prim_socket` host: the modern `socket`/`net` API backend (ADR 0025).
 // Intercepts the `prim_socket` public API (called cross-module from
 // `socket.erl`) so `socket:open/bind/connect/listen/accept/send/recv/...` works

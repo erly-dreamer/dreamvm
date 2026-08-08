@@ -10,7 +10,8 @@
 //!
 //! The `#[allow(unsafe_code)]` attribute below covers only this module. The
 //! crate's other necessary-FFI seams are isolated independently in
-//! `getifaddrs.rs` and `net_nif.rs`; all remaining modules are safe Rust.
+//! `getifaddrs.rs`, `net_nif.rs`, and `sctp_sys.rs`; all remaining modules are
+//! safe Rust.
 //!
 //! OTP exposes `{raw, Proto, OptNum, ValBin}` as a pass-through to the kernel
 //! `setsockopt(2)` / `getsockopt(2)` syscalls, implemented in OTP's inet
@@ -54,6 +55,49 @@ pub fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io
     };
     if ret == 0 {
         Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Read an arbitrary `getsockopt(2)` value into a caller-supplied buffer,
+/// returning how many bytes the kernel actually wrote.
+///
+/// Unlike [`raw_getsockopt`], the buffer's initial contents are handed to the
+/// kernel as well. Association-scoped SCTP options are read that way: the
+/// caller seeds the value with the `assoc_id` selecting which association to
+/// report on, and the kernel overwrites the rest.
+///
+/// Returns `Err(io::Error::last_os_error())` on failure.
+///
+/// # Safety contract (isolated here)
+///
+/// Identical to [`raw_getsockopt`]; see its documentation.
+pub fn raw_getsockopt_into(
+    fd: impl AsFd,
+    level: i32,
+    optname: i32,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let mut optlen = buf.len() as libc::socklen_t;
+    // SAFETY: same argument as `raw_setsockopt`. `buf` is a valid mutable
+    // buffer of `buf.len()` bytes; the kernel writes at most `optlen` bytes and
+    // updates `optlen` to the actual length written. No aliasing beyond call.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_fd().as_raw_fd(),
+            level,
+            optname,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut optlen,
+        )
+    };
+    // POSIX specifies 0 on success, but Linux's `SCTP_SOCKOPT_PEELOFF` returns
+    // the *new descriptor* as the syscall result, so a positive return is a
+    // success too. OTP's driver tests the same way (`IS_SOCKET_ERROR` is
+    // `< 0`); treating anything non-zero as failure would read a stale `errno`.
+    if ret >= 0 {
+        Ok((optlen as usize).min(buf.len()))
     } else {
         Err(io::Error::last_os_error())
     }

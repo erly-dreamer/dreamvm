@@ -191,6 +191,233 @@ pub enum SocketMessage {
         /// sets this per datagram so a `setopts({mode, _})` is honoured.
         list: bool,
     },
+    /// An SCTP message arrived (active-mode `gen_sctp`).
+    ///
+    /// Distinct from [`Self::Datagram`] because `gen_sctp`'s active shape nests
+    /// the ancillary data and the payload in one element --
+    /// `{sctp, S, FromIP, FromPort, {AncData, Data}}` -- and because the
+    /// payload may be a notification *event record* delivered in place of data,
+    /// which flips the leading atom to `sctp_error` for the error events.
+    ///
+    /// Every field is plain Rust data, not a pre-built term: the record tuples
+    /// are constructed in [`message_term`] on the scheduler thread with the
+    /// owner's region installed, so their cells are GC-reclaimable rather than
+    /// stranded off-slot.
+    ///
+    /// OTP: `lib/kernel/src/gen_sctp.erl` active-mode message format;
+    /// `erts/emulator/drivers/common/inet_drv.c` `packet_binary_message`.
+    Sctp {
+        /// The peer that sent the message.
+        from: std::net::SocketAddr,
+        /// `[#sctp_sndrcvinfo{}]` ancillary records, usually zero or one.
+        ancillary: Vec<SctpSndRcvInfo>,
+        /// User data or a decoded notification.
+        payload: SctpPayload,
+    },
+}
+
+/// The payload half of an active-mode SCTP message.
+#[derive(Debug, Clone)]
+pub enum SctpPayload {
+    /// User data. `list` selects `{mode, list}` charlist rendering.
+    Data {
+        /// The message bytes.
+        data: Vec<u8>,
+        /// `true` for a charlist payload, `false` for a binary.
+        list: bool,
+    },
+    /// A notification delivered instead of data.
+    Event(SctpEvent),
+}
+
+/// One `SCTP_SNDRCV` control message, in `#sctp_sndrcvinfo{}` field order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SctpSndRcvInfo {
+    /// Stream the message travelled on.
+    pub stream: u16,
+    /// Stream sequence number.
+    pub ssn: u16,
+    /// Message flags, in the kernel's bit order.
+    pub flags: Vec<SctpMsgFlag>,
+    /// Payload protocol identifier, host order.
+    pub ppid: u32,
+    /// Opaque sender context.
+    pub context: u32,
+    /// Remaining lifetime, milliseconds.
+    pub timetolive: u32,
+    /// Transmission sequence number.
+    pub tsn: u32,
+    /// Cumulative transmission sequence number.
+    pub cumtsn: u32,
+    /// Association the message belongs to.
+    pub assoc_id: i32,
+}
+
+/// A flag from `#sctp_sndrcvinfo.flags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SctpMsgFlag {
+    /// `unordered`: delivered without stream sequencing.
+    Unordered,
+    /// `addr_over`: the primary destination was overridden.
+    AddrOver,
+    /// `abort`: the message aborts the association.
+    Abort,
+    /// `eof`: the message ends the association gracefully.
+    Eof,
+}
+
+impl SctpMsgFlag {
+    /// The atom name OTP's `sctp_parse_sndrcvinfo` loads for this flag.
+    fn name(self) -> &'static str {
+        match self {
+            SctpMsgFlag::Unordered => "unordered",
+            SctpMsgFlag::AddrOver => "addr_over",
+            SctpMsgFlag::Abort => "abort",
+            SctpMsgFlag::Eof => "eof",
+        }
+    }
+}
+
+/// `#sctp_assoc_change.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SctpAssocState {
+    /// The association is established.
+    CommUp,
+    /// The association was lost.
+    CommLost,
+    /// The peer restarted the association.
+    Restart,
+    /// A graceful shutdown completed.
+    ShutdownComp,
+    /// The association could not be established.
+    CantAssoc,
+}
+
+impl SctpAssocState {
+    fn name(self) -> &'static str {
+        match self {
+            SctpAssocState::CommUp => "comm_up",
+            SctpAssocState::CommLost => "comm_lost",
+            SctpAssocState::Restart => "restart",
+            SctpAssocState::ShutdownComp => "shutdown_comp",
+            SctpAssocState::CantAssoc => "cant_assoc",
+        }
+    }
+}
+
+/// `#sctp_paddr_change.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SctpAddrState {
+    /// The address became usable.
+    Available,
+    /// The address became unreachable.
+    Unreachable,
+    /// The address was removed from the association.
+    Removed,
+    /// The address was added to the association.
+    Added,
+    /// The address became the primary destination.
+    MadePrim,
+    /// The address was confirmed reachable.
+    Confirmed,
+}
+
+impl SctpAddrState {
+    fn name(self) -> &'static str {
+        match self {
+            SctpAddrState::Available => "addr_available",
+            SctpAddrState::Unreachable => "addr_unreachable",
+            SctpAddrState::Removed => "addr_removed",
+            SctpAddrState::Added => "addr_added",
+            SctpAddrState::MadePrim => "addr_made_prim",
+            SctpAddrState::Confirmed => "addr_confirmed",
+        }
+    }
+}
+
+/// A decoded SCTP notification, one variant per record in `inet_sctp.hrl`.
+#[derive(Debug, Clone)]
+pub enum SctpEvent {
+    /// `#sctp_assoc_change{}`.
+    AssocChange {
+        /// Lifecycle transition the association just made.
+        state: SctpAssocState,
+        /// Protocol error code, `0` on success.
+        error: u32,
+        /// Streams the local endpoint may send on.
+        outbound_streams: u32,
+        /// Streams the peer may send on.
+        inbound_streams: u32,
+        /// The association's identifier.
+        assoc_id: i32,
+    },
+    /// `#sctp_paddr_change{}`.
+    PaddrChange {
+        /// The affected peer address, when the kernel reported a decodable one.
+        addr: Option<std::net::SocketAddr>,
+        /// The transition the address made.
+        state: SctpAddrState,
+        /// Protocol error code.
+        error: i32,
+        /// The affected association.
+        assoc_id: i32,
+    },
+    /// `#sctp_send_failed{}` -- an error event.
+    SendFailed {
+        /// `true` when the data reached the wire before failing.
+        data_sent: bool,
+        /// Protocol error code.
+        error: u32,
+        /// The send parameters the failed message carried.
+        info: SctpSndRcvInfo,
+        /// The affected association.
+        assoc_id: i32,
+        /// The undelivered payload.
+        data: Vec<u8>,
+    },
+    /// `#sctp_remote_error{}` -- an error event.
+    RemoteError {
+        /// The peer's error code, host order.
+        error: u16,
+        /// The affected association.
+        assoc_id: i32,
+        /// Error-cause codes parsed out of the ABORT/ERROR chunk.
+        causes: Vec<u16>,
+    },
+    /// `#sctp_shutdown_event{}`.
+    ShutdownEvent {
+        /// The association shutting down.
+        assoc_id: i32,
+    },
+    /// `#sctp_adaptation_event{}`.
+    AdaptationEvent {
+        /// The peer's announced adaptation indication.
+        adaptation_ind: u32,
+        /// The association it was announced for.
+        assoc_id: i32,
+    },
+    /// `#sctp_pdapi_event{}` -- an error event.
+    PdapiEvent {
+        /// The affected association.
+        assoc_id: i32,
+    },
+}
+
+impl SctpEvent {
+    /// Whether OTP flags this event as an error, replacing the `ok` / `sctp`
+    /// tag with `error` / `sctp_error`.
+    ///
+    /// OTP: `sctp_parse_async_event` overwrites the memoised `ok_pos` for
+    /// `SCTP_REMOTE_ERROR`, `SCTP_SEND_FAILED`, and
+    /// `SCTP_PARTIAL_DELIVERY_EVENT`.
+    pub fn is_error(&self) -> bool {
+        matches!(
+            self,
+            SctpEvent::SendFailed { .. }
+                | SctpEvent::RemoteError { .. }
+                | SctpEvent::PdapiEvent { .. }
+        )
+    }
 }
 
 /// The sender of one received datagram, in the shape the active-mode
@@ -237,6 +464,13 @@ pub enum SocketKind {
     /// Active-mode delivery shape: `{udp, Socket, IP, Port, Data}`.
     /// OTP: `lib/kernel/src/gen_udp.erl` active-mode message format.
     Udp,
+    /// `gen_sctp` socket: `{sctp, ...}` family.
+    ///
+    /// Active-mode delivery shape:
+    /// `{sctp, Socket, FromIP, FromPort, {AncData, Data}}`, with `sctp_error`
+    /// in place of `sctp` for the error notifications.
+    /// OTP: `lib/kernel/src/gen_sctp.erl` active-mode message format.
+    Sctp,
 }
 
 /// Active-mode state, mirroring OTP's `inet_drv.c` active-state machine.
@@ -787,6 +1021,21 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
+                    sctp @ SocketMessage::Sctp { .. } => {
+                        // One SCTP message -- data or notification -- is one
+                        // active-mode credit, exactly like a UDP datagram.
+                        // OTP delivers notifications through the same
+                        // `packet_binary_message` path as data, so they spend
+                        // the same budget.
+                        let emit_passive = s.active.consume_one();
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
+                            kind: s.kind,
+                            message: sctp,
+                            emit_passive,
+                        });
+                    }
                     SocketMessage::Datagram {
                         from,
                         data,
@@ -1065,6 +1314,7 @@ where
         SocketKind::Tcp => ("tcp", "tcp_closed", "tcp_error"),
         SocketKind::Ssl => ("ssl", "ssl_closed", "ssl_error"),
         SocketKind::Udp => ("udp", "udp_closed", "udp_error"),
+        SocketKind::Sctp => ("sctp", "sctp_closed", "sctp_error"),
     };
     match &delivery.message {
         SocketMessage::Data(bytes) => Term::tuple(vec![
@@ -1176,6 +1426,41 @@ where
                 ])
             }
         }
+        SocketMessage::Sctp {
+            from,
+            ancillary,
+            payload,
+        } => {
+            // OTP: `{sctp, Socket, FromIP, FromPort, {AncData, Data}}`, with
+            // `sctp_error` replacing `sctp` when the payload is one of the
+            // three error notifications. Unlike `gen_udp`, the ancillary list
+            // and the payload always share one nested tuple, even when the
+            // list is empty.
+            let tag = match payload {
+                SctpPayload::Event(event) if event.is_error() => atom(error_atom),
+                _ => atom(data_atom),
+            };
+            let ancillary_term = ancillary.iter().rev().fold(Term::nil(), |tail, info| {
+                Term::cons(sctp_sndrcvinfo_term(info, &mut atom), tail)
+            });
+            let payload_term = match payload {
+                SctpPayload::Data { data, list } => {
+                    if *list {
+                        bytes_to_charlist(data)
+                    } else {
+                        Term::binary(data.clone())
+                    }
+                }
+                SctpPayload::Event(event) => sctp_event_term(event, &mut atom),
+            };
+            Term::tuple(vec![
+                tag,
+                delivery.socket_term.clone(),
+                sockaddr_ip_to_term(from.ip()),
+                Term::int(from.port() as i64),
+                Term::tuple(vec![ancillary_term, payload_term]),
+            ])
+        }
         SocketMessage::Closed => Term::tuple(vec![atom(closed_atom), delivery.socket_term.clone()]),
         SocketMessage::Error(reason) => Term::tuple(vec![
             atom(error_atom),
@@ -1186,6 +1471,135 @@ where
             unreachable!("ErrorThenClosed expands during registry drain")
         }
         SocketMessage::Passive => passive_term(delivery, atom),
+    }
+}
+
+/// Build one `#sctp_sndrcvinfo{}` record term.
+///
+/// A record is a tuple whose first element is the record name, so this is the
+/// ten-element tuple `inet_sctp.hrl` defines and OTP's
+/// `sctp_parse_sndrcvinfo` loads. The `ppid` arrives already converted to host
+/// order, matching the driver's `sock_ntohl`.
+///
+/// Exposed because the passive `gen_sctp:recv/1,2` path builds the same record
+/// for its `{ok, {FromIP, FromPort, AncData, Data}}` reply.
+pub fn sctp_sndrcvinfo_term<F>(info: &SctpSndRcvInfo, atom: &mut F) -> Term
+where
+    F: FnMut(&str) -> Term,
+{
+    let flags = info.flags.iter().rev().fold(Term::nil(), |tail, flag| {
+        Term::cons(atom(flag.name()), tail)
+    });
+    Term::tuple(vec![
+        atom("sctp_sndrcvinfo"),
+        Term::int(info.stream as i64),
+        Term::int(info.ssn as i64),
+        flags,
+        Term::int(info.ppid as i64),
+        Term::int(info.context as i64),
+        Term::int(info.timetolive as i64),
+        Term::int(info.tsn as i64),
+        Term::int(info.cumtsn as i64),
+        Term::int(info.assoc_id as i64),
+    ])
+}
+
+/// Build one SCTP notification record term.
+///
+/// Field order follows `inet_sctp.hrl` and the tuple sizes follow
+/// `sctp_parse_async_event`. Exposed for the passive `gen_sctp:recv/1,2` path,
+/// which returns the same records as its `Data` element.
+pub fn sctp_event_term<F>(event: &SctpEvent, atom: &mut F) -> Term
+where
+    F: FnMut(&str) -> Term,
+{
+    match event {
+        SctpEvent::AssocChange {
+            state,
+            error,
+            outbound_streams,
+            inbound_streams,
+            assoc_id,
+        } => Term::tuple(vec![
+            atom("sctp_assoc_change"),
+            atom(state.name()),
+            Term::int(*error as i64),
+            Term::int(*outbound_streams as i64),
+            Term::int(*inbound_streams as i64),
+            Term::int(*assoc_id as i64),
+        ]),
+        SctpEvent::PaddrChange {
+            addr,
+            state,
+            error,
+            assoc_id,
+        } => {
+            // OTP loads the address through `load_inet_get_address`, which
+            // always produces the `{IP, Port}` pair. A family the driver cannot
+            // stringify never reaches the BEAM there; DREAM reports the record
+            // default (`[0,0,0,0]`, an empty-ish address) for that case rather
+            // than inventing an address.
+            let addr_term = match addr {
+                Some(addr) => Term::tuple(vec![
+                    sockaddr_ip_to_term(addr.ip()),
+                    Term::int(addr.port() as i64),
+                ]),
+                None => Term::nil(),
+            };
+            Term::tuple(vec![
+                atom("sctp_paddr_change"),
+                addr_term,
+                atom(state.name()),
+                Term::int(*error as i64),
+                Term::int(*assoc_id as i64),
+            ])
+        }
+        SctpEvent::SendFailed {
+            data_sent,
+            error,
+            info,
+            assoc_id,
+            data,
+        } => Term::tuple(vec![
+            atom("sctp_send_failed"),
+            atom(if *data_sent { "true" } else { "false" }),
+            Term::int(*error as i64),
+            sctp_sndrcvinfo_term(info, atom),
+            Term::int(*assoc_id as i64),
+            Term::binary(data.clone()),
+        ]),
+        SctpEvent::RemoteError {
+            error,
+            assoc_id,
+            causes,
+        } => {
+            let causes_term = causes.iter().rev().fold(Term::nil(), |tail, code| {
+                Term::cons(Term::int(*code as i64), tail)
+            });
+            Term::tuple(vec![
+                atom("sctp_remote_error"),
+                Term::int(*error as i64),
+                Term::int(*assoc_id as i64),
+                causes_term,
+            ])
+        }
+        SctpEvent::ShutdownEvent { assoc_id } => Term::tuple(vec![
+            atom("sctp_shutdown_event"),
+            Term::int(*assoc_id as i64),
+        ]),
+        SctpEvent::AdaptationEvent {
+            adaptation_ind,
+            assoc_id,
+        } => Term::tuple(vec![
+            atom("sctp_adaptation_event"),
+            Term::int(*adaptation_ind as i64),
+            Term::int(*assoc_id as i64),
+        ]),
+        SctpEvent::PdapiEvent { assoc_id } => Term::tuple(vec![
+            atom("sctp_pdapi_event"),
+            atom("partial_delivery_aborted"),
+            Term::int(*assoc_id as i64),
+        ]),
     }
 }
 
@@ -1253,6 +1667,10 @@ where
         SocketKind::Tcp => "tcp_passive",
         SocketKind::Ssl => "ssl_passive",
         SocketKind::Udp => "udp_passive",
+        // OTP's inet driver emits the passive notification from the same
+        // `packet_passive_message` for every classic socket kind; SCTP's
+        // active:N countdown reverts through it too.
+        SocketKind::Sctp => "sctp_passive",
     };
     Term::tuple(vec![atom(passive_atom), delivery.socket_term.clone()])
 }
