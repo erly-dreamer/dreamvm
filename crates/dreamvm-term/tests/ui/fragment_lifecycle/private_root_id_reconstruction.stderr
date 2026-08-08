@@ -1,0 +1,17 @@
+error[E0451]: fields `domain`, `generation` and `ordinal` of struct `dreamvm_term::RootId` are private
+ --> tests/ui/fragment_lifecycle/private_root_id_reconstruction.rs:7:9
+  |
+6 |     let _root = RootId {
+  |                 ------ in this type
+7 |         domain: Weak::new(),
+  |         ^^^^^^ private field
+8 |         generation,
+  |         ^^^^^^^^^^ private field
+9 |         ordinal: NonZeroU32::new(1).unwrap(),
+  |         ^^^^^^^ private field
+
+error: type `dreamvm_term::execution_word::fragment_lifecycle::FragmentDomainState` is private
+ --> tests/ui/fragment_lifecycle/private_root_id_reconstruction.rs:7:17
+  |
+7 |         domain: Weak::new(),
+  |                 ^^^^^^^^^^^ private type

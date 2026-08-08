@@ -1,6 +1,7 @@
 # Term RegionSet contract and layout proof
 
-Status: selected C1 contract and layout evidence, no production storage change
+Status: selected C1 contract and layout evidence, compact backing and root
+identity implemented, no process storage change
 
 ## Outcome
 
@@ -17,8 +18,11 @@ boxed is a private measured choice. The 48-byte and 64-byte inline candidates
 below are arithmetic controls, not frozen Rust layouts or universal size
 limits.
 
-This packet changes no constructor, heap, collector, Fragment lifecycle, or
-mailbox path. In particular, it does not mint `AttachedUnique`.
+The contract packet itself changed no constructor, heap, collector, Fragment
+lifecycle, or mailbox path. The ordered slice 2 implementation now consumes a
+structural proof into compact Fragment backing and private root identity. It
+still changes no process storage or mailbox path and does not mint
+`AttachedUnique`.
 
 ## Reproducible current and candidate layout
 
@@ -75,14 +79,16 @@ universal Fragment, segment, binary, or large-object limit.
 
 Every production `SealedFragmentSegment` retains a compact index that can
 validate an exact object start and boxed-or-cons shape in O(1) work. The index
-encoding stays private. The first bounded compact-backing prerequisite selects
+encoding stays private. The compact-backing implementation selects
 a dense two-bit-per-word table for the existing tuple-and-cons structural proof
 and unique lifecycle. It uses the closed states none, tuple, cons, and reserved,
 and checks the state before tuple header and arity or cons extent. It requests
 exactly `ceil(W / 4)` bytes per segment. At a full stride that is 4 MiB beside
-128 MiB of payload, or 3.125 percent. The current prerequisite does not enforce
-the 512-segment or `2^24`-stride external directory, add root identity, or prove
-that dense indexing is best for tiny fragments. Sparse, paged, and hybrid
+128 MiB of payload, or 3.125 percent. The lifecycle now enforces the
+512-segment and `2^24`-stride external directory, moves the complete nonempty
+root table into a move-only `RootGroup`, and binds owned opaque `RootId` values
+to the exact protocol domain and Fragment generation. It does not prove that
+dense indexing is best for tiny fragments. Sparse, paged, and hybrid
 replacements remain later measured choices.
 
 ## Frozen authority and publication contract
@@ -132,11 +138,16 @@ quiescence. This packet supplies no such proof.
 2. `Compact backing and root identity` introduces
    `CompactTupleConsBackingV1`, retained exact-start metadata on
    `SealedFragmentSegment`, and `RootId` within a move-only `RootGroup`. It
-   still does not implement or mint `AttachedUnique`. Its first bounded
-   prerequisite is complete: structural seal normalizes dense one-based segment
-   IDs, retains the two-bit O(1) start-kind index, and returns the 592-byte report
-   outside the proof and lifecycle. The compact external directory, `RootId`,
-   and `RootGroup` remain open, so slice 2 is not complete.
+   still does not implement or mint `AttachedUnique`. This slice is complete:
+   structural seal normalizes dense one-based segment IDs, retains the two-bit
+   O(1) start-kind index, and returns the 592-byte report outside the proof and
+   lifecycle. The lifecycle moves those allocations into the bounded backing
+   and complete nonempty group. A root ID uses a weak protocol-domain stamp,
+   the VM-wide nonwrapping Fragment generation, and a nonzero ordinal. Private
+   resolution rejects domain and generation mismatches before ordinal lookup,
+   then rechecks exact start and shape without allocation, locks, registry
+   lookup, atomics, counters, or a weak upgrade. A stale ID retains neither the
+   domain nor backing.
 3. `VM domain and publication ownership` adds the shared term-domain state,
    scheduler term leases, and `TermPublicationGuard`. It still does not
    implement or mint `AttachedUnique`.

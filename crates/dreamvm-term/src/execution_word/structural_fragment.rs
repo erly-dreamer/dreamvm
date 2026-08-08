@@ -10,6 +10,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
+use core::num::NonZeroU32;
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -29,6 +30,9 @@ const TWO_COLOR_BITS: u64 = 2;
 const START_KIND_BITS: u64 = 2;
 const START_KINDS_PER_BYTE: usize = 4;
 const START_KIND_MASK: u8 = 0b11;
+const COMPACT_SEGMENT_LIMIT: usize = 512;
+const COMPACT_SEGMENT_WORDS: u64 = 1_u64 << 24;
+const COMPACT_COORDINATE_MAX: u64 = (1_u64 << 33) - 1;
 
 /// Shape carried by one packed Fragment root location.
 #[doc(hidden)]
@@ -39,6 +43,15 @@ pub enum FragmentRootShape {
     Boxed = 0,
     /// First word of a two-word cons cell.
     Cons = 1,
+}
+
+impl FragmentRootShape {
+    const fn object_shape(self) -> FragmentObjectShape {
+        match self {
+            Self::Boxed => FragmentObjectShape::Tuple,
+            Self::Cons => FragmentObjectShape::Cons,
+        }
+    }
 }
 
 /// One private packed Fragment root location.
@@ -587,6 +600,158 @@ impl SealedFragmentSegment {
     }
 }
 
+/// Why a structurally valid tuple-and-cons proof cannot enter compact backing V1.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactTupleConsBackingRejection {
+    /// The dense segment directory is empty or exceeds 512 entries.
+    SegmentCount,
+    /// A segment lost dense identity or exceeds the `2^24`-word stride.
+    SegmentDirectory,
+    /// The nonempty root table cannot use compact one-based ordinals.
+    RootCount,
+    /// A retained root no longer resolves to its exact start and shape.
+    RootTarget,
+}
+
+impl fmt::Display for CompactTupleConsBackingRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::SegmentCount => "compact tuple/cons segment count is outside 1..=512",
+            Self::SegmentDirectory => {
+                "compact tuple/cons segment identity or extent exceeds its directory"
+            }
+            Self::RootCount => "compact tuple/cons root count is outside 1..=u32::MAX",
+            Self::RootTarget => "compact tuple/cons root target is no longer exact",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for CompactTupleConsBackingRejection {}
+
+/// Immutable first-version tuple-and-cons backing with a compact directory.
+///
+/// Its fields, segment directory, words, start indexes, coordinate resolution,
+/// and mutation remain private. The lifecycle consumes a structural proof to
+/// construct this owner without copying or rewriting payload words.
+#[doc(hidden)]
+pub struct CompactTupleConsBackingV1 {
+    segments: Box<[SealedFragmentSegment]>,
+    #[cfg(test)]
+    _drop_probe: Option<Arc<()>>,
+}
+
+impl fmt::Debug for CompactTupleConsBackingV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompactTupleConsBackingV1")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedCompactTupleConsRoot {
+    packed_coordinate: u64,
+    shape: FragmentObjectShape,
+}
+
+impl ResolvedCompactTupleConsRoot {
+    #[allow(
+        dead_code,
+        reason = "slice 2 proves resolution before RegionSet projection consumes it"
+    )]
+    pub(super) const fn packed_coordinate(self) -> u64 {
+        self.packed_coordinate
+    }
+
+    #[allow(
+        dead_code,
+        reason = "slice 2 proves resolution before RegionSet projection consumes it"
+    )]
+    pub(super) const fn shape(self) -> FragmentObjectShape {
+        self.shape
+    }
+}
+
+impl CompactTupleConsBackingV1 {
+    pub(super) fn resolve_location(
+        &self,
+        location: FragmentRootLocation,
+    ) -> Option<ResolvedCompactTupleConsRoot> {
+        let segment_index = location.segment().checked_sub(1)?;
+        let segment_index = usize::try_from(segment_index).ok()?;
+        if segment_index >= COMPACT_SEGMENT_LIMIT {
+            return None;
+        }
+        let local_word_offset = location.offset();
+        if local_word_offset >= COMPACT_SEGMENT_WORDS {
+            return None;
+        }
+
+        let segment = self.segments.get(segment_index)?;
+        let expected_segment = u32::try_from(segment_index.checked_add(1)?).ok()?;
+        if segment._id.get() != expected_segment {
+            return None;
+        }
+        let offset = WordOffset::new(local_word_offset).ok()?;
+        let shape = location.shape().object_shape();
+        if segment.exact_start_shape(offset) != Some(shape) {
+            return None;
+        }
+        let packed_coordinate = (u64::try_from(segment_index).ok()? << 24) | local_word_offset;
+        if packed_coordinate > COMPACT_COORDINATE_MAX {
+            return None;
+        }
+        Some(ResolvedCompactTupleConsRoot {
+            packed_coordinate,
+            shape,
+        })
+    }
+}
+
+pub(super) struct ValidatedCompactRootTable {
+    roots: Box<[FragmentRootLocation]>,
+    count: NonZeroU32,
+}
+
+impl ValidatedCompactRootTable {
+    pub(super) const fn count(&self) -> NonZeroU32 {
+        self.count
+    }
+
+    pub(super) fn location(&self, ordinal: NonZeroU32) -> Option<FragmentRootLocation> {
+        let index = usize::try_from(ordinal.get().checked_sub(1)?).ok()?;
+        self.roots.get(index).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn replace_location(
+        &mut self,
+        ordinal: NonZeroU32,
+        location: FragmentRootLocation,
+    ) -> Option<FragmentRootLocation> {
+        let index = usize::try_from(ordinal.get().checked_sub(1)?).ok()?;
+        let root = self.roots.get_mut(index)?;
+        Some(core::mem::replace(root, location))
+    }
+}
+
+pub(super) struct CompactTupleConsProofParts {
+    backing: CompactTupleConsBackingV1,
+    roots: ValidatedCompactRootTable,
+}
+
+impl CompactTupleConsProofParts {
+    pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
+        retained_requested_bytes(&self.backing.segments, &self.roots.roots).ok()
+    }
+
+    pub(super) fn into_parts(self) -> (CompactTupleConsBackingV1, ValidatedCompactRootTable) {
+        (self.backing, self.roots)
+    }
+}
+
 /// Immutable proof that retained words and roots form one complete local DAG.
 ///
 /// This type exposes no payload, root, or report projection, mutation, raw
@@ -600,8 +765,63 @@ pub struct ValidatedFragmentStorageProof {
 }
 
 impl ValidatedFragmentStorageProof {
+    #[cfg(test)]
     pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
         retained_requested_bytes(&self._segments, &self._roots).ok()
+    }
+
+    pub(super) fn into_compact_tuple_cons_backing(
+        self,
+    ) -> Result<CompactTupleConsProofParts, CompactTupleConsBackingRejection> {
+        let Self {
+            _segments: segments,
+            _roots: roots,
+            #[cfg(test)]
+                _drop_probe: drop_probe,
+        } = self;
+
+        if segments.is_empty() || segments.len() > COMPACT_SEGMENT_LIMIT {
+            return Err(CompactTupleConsBackingRejection::SegmentCount);
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            let expected = u32::try_from(
+                index
+                    .checked_add(1)
+                    .ok_or(CompactTupleConsBackingRejection::SegmentDirectory)?,
+            )
+            .map_err(|_| CompactTupleConsBackingRejection::SegmentDirectory)?;
+            let extent = segment._extent.get();
+            let extent_matches_words = usize::try_from(extent)
+                .ok()
+                .is_some_and(|extent| extent == segment.words.len());
+            if segment._id.get() != expected
+                || extent == 0
+                || extent > COMPACT_SEGMENT_WORDS
+                || !extent_matches_words
+            {
+                return Err(CompactTupleConsBackingRejection::SegmentDirectory);
+            }
+        }
+
+        let count = u32::try_from(roots.len())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or(CompactTupleConsBackingRejection::RootCount)?;
+        let backing = CompactTupleConsBackingV1 {
+            segments,
+            #[cfg(test)]
+            _drop_probe: drop_probe,
+        };
+        if roots
+            .iter()
+            .any(|root| backing.resolve_location(*root).is_none())
+        {
+            return Err(CompactTupleConsBackingRejection::RootTarget);
+        }
+        Ok(CompactTupleConsProofParts {
+            backing,
+            roots: ValidatedCompactRootTable { roots, count },
+        })
     }
 
     #[cfg(test)]
@@ -1752,6 +1972,123 @@ mod tests {
             size_of::<ValidatedFragmentStorageProof>() < size_of::<StructuralFragmentSealReport>()
         );
         assert!(!core::mem::needs_drop::<FragmentRootLocation>());
+    }
+
+    #[test]
+    fn compact_backing_consumes_proof_and_resolves_multiple_exact_roots() {
+        fn assert_immutable_backing<T: Send + Sync>() {}
+
+        assert_immutable_backing::<CompactTupleConsBackingV1>();
+        assert_eq!(COMPACT_SEGMENT_LIMIT, 512);
+        assert_eq!(COMPACT_SEGMENT_WORDS, 1_u64 << 24);
+        assert_eq!(COMPACT_COORDINATE_MAX, (1_u64 << 33) - 1);
+        assert_eq!(
+            511_u64 << 24 | (COMPACT_SEGMENT_WORDS - 1),
+            COMPACT_COORDINATE_MAX
+        );
+
+        let proof = super::super::execution_word_proof();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 0).unwrap(),
+            proof.fragment_nil(),
+            proof.fragment_nil(),
+        ];
+        let starts = vec![
+            object(&proof, 0, FragmentObjectShape::Tuple),
+            object(&proof, 1, FragmentObjectShape::Cons),
+        ];
+        let success = candidate(
+            &proof,
+            vec![segment(&proof, 1, words, starts, 0)],
+            vec![
+                root(&proof, 1, 0, FragmentRootShape::Boxed),
+                root(&proof, 1, 1, FragmentRootShape::Cons),
+            ],
+        )
+        .seal()
+        .unwrap();
+        assert_eq!(success.report().payload_words_copied, 0);
+        assert_eq!(success.report().references_swizzled, 0);
+        let (storage_proof, _report) = success.into_parts();
+        let expected_bytes = storage_proof.retained_requested_bytes().unwrap();
+        let compact = storage_proof.into_compact_tuple_cons_backing().unwrap();
+        assert_eq!(compact.retained_requested_bytes().unwrap(), expected_bytes);
+        let (backing, roots) = compact.into_parts();
+        assert_eq!(roots.count(), NonZeroU32::new(2).unwrap());
+
+        let boxed = backing
+            .resolve_location(roots.location(NonZeroU32::new(1).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(boxed.packed_coordinate(), 0);
+        assert_eq!(boxed.shape(), FragmentObjectShape::Tuple);
+        let cons = backing
+            .resolve_location(roots.location(NonZeroU32::new(2).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(cons.packed_coordinate(), 1);
+        assert_eq!(cons.shape(), FragmentObjectShape::Cons);
+    }
+
+    #[test]
+    fn compact_backing_rejects_oversized_or_forged_proof_parts() {
+        fn sealed_segment(
+            proof: &ExecutionWordProof,
+            id: u32,
+            extent: WordCount,
+        ) -> SealedFragmentSegment {
+            let mut start_index = PackedFragmentStartIndex::new(1).unwrap();
+            start_index
+                .record(1, 0, FragmentObjectShape::Tuple)
+                .unwrap();
+            SealedFragmentSegment {
+                _id: sid(id),
+                _extent: extent,
+                words: vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+                start_index,
+            }
+        }
+
+        let proof = super::super::execution_word_proof();
+        let root = root(&proof, 1, 0, FragmentRootShape::Boxed);
+        let segments = (1..=513)
+            .map(|id| sealed_segment(&proof, id, count(1)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let storage_proof = ValidatedFragmentStorageProof {
+            _segments: segments,
+            _roots: vec![root].into_boxed_slice(),
+            _drop_probe: None,
+        };
+        assert_eq!(
+            storage_proof.into_compact_tuple_cons_backing().err(),
+            Some(CompactTupleConsBackingRejection::SegmentCount)
+        );
+
+        let storage_proof = ValidatedFragmentStorageProof {
+            _segments: vec![sealed_segment(
+                &proof,
+                1,
+                WordCount::new(COMPACT_SEGMENT_WORDS + 1).unwrap(),
+            )]
+            .into_boxed_slice(),
+            _roots: vec![root].into_boxed_slice(),
+            _drop_probe: None,
+        };
+        assert_eq!(
+            storage_proof.into_compact_tuple_cons_backing().err(),
+            Some(CompactTupleConsBackingRejection::SegmentDirectory)
+        );
+
+        let mut forged = sealed_segment(&proof, 1, count(1));
+        forged.words[0] = proof.fragment_nil();
+        let storage_proof = ValidatedFragmentStorageProof {
+            _segments: vec![forged].into_boxed_slice(),
+            _roots: vec![root].into_boxed_slice(),
+            _drop_probe: None,
+        };
+        assert_eq!(
+            storage_proof.into_compact_tuple_cons_backing().err(),
+            Some(CompactTupleConsBackingRejection::RootTarget)
+        );
     }
 
     #[test]

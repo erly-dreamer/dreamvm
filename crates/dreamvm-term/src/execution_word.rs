@@ -20,8 +20,8 @@ use std::rc::Rc;
 
 pub use fragment_lifecycle::{
     FragmentAttachmentDestinationClaim, FragmentBuildRejection, FragmentLifecycleSnapshot,
-    FragmentOwnerGeneration, FragmentVmDomain, FragmentVmOwner, InTransitUniqueFragment,
-    SealedUniqueFragment, TupleConsFragmentBuilding, TupleConsFragmentManifest,
+    FragmentOwnerGeneration, FragmentVmDomain, FragmentVmOwner, InTransitUniqueFragment, RootGroup,
+    RootId, SealedUniqueFragment, TupleConsFragmentBuilding, TupleConsFragmentManifest,
     UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection, UniqueFragmentIdentity,
     UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
 };
@@ -31,10 +31,10 @@ pub use fragment_storage::{
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
 };
 pub use structural_fragment::{
-    FragmentObjectShape, FragmentObjectStart, FragmentRootLocation, FragmentRootShape,
-    FragmentStorageSealCandidate, StructuralFragmentSealError, StructuralFragmentSealRejection,
-    StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
-    ValidatedFragmentStorageProof,
+    CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,
+    FragmentObjectStart, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
+    StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
+    StructuralFragmentSealSuccess, StructuralFragmentSegment, ValidatedFragmentStorageProof,
 };
 
 const TAG_BITS: u32 = 3;

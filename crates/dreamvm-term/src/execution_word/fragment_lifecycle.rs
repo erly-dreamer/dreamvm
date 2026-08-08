@@ -11,10 +11,10 @@ use core::marker::PhantomData;
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::VmIdentityDomain;
 use crate::external_manifest::{
@@ -24,7 +24,10 @@ use crate::vm_identity::FragmentGenerationMintError;
 
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
-use super::ValidatedFragmentStorageProof;
+use super::structural_fragment::{ResolvedCompactTupleConsRoot, ValidatedCompactRootTable};
+use super::{
+    CompactTupleConsBackingRejection, CompactTupleConsBackingV1, ValidatedFragmentStorageProof,
+};
 
 fn increment(counter: &AtomicU64, name: &str) {
     counter
@@ -78,6 +81,107 @@ impl FragmentOwnerGeneration {
     #[must_use]
     pub const fn get(self) -> NonZeroU64 {
         self.0
+    }
+}
+
+/// Opaque durable identity for one root in one exact Fragment root group.
+///
+/// This value grants no backing, word, coordinate, projection, or retirement
+/// authority. Resolution remains private and requires the complete owning
+/// group and backing. Cloning is confined to durable boundary values.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RootId {
+    domain: Weak<FragmentDomainState>,
+    generation: FragmentOwnerGeneration,
+    ordinal: NonZeroU32,
+}
+
+impl fmt::Debug for RootId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RootId(..)")
+    }
+}
+
+/// Complete nonempty root identity group for one exact Fragment backing.
+///
+/// The group is move-only. It retains no strong reference to its domain and
+/// cannot outlive or separate retirement from the backing that owns it.
+#[doc(hidden)]
+pub struct RootGroup {
+    domain: Weak<FragmentDomainState>,
+    generation: FragmentOwnerGeneration,
+    roots: ValidatedCompactRootTable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "slice 2 proves private resolution before a RegionSet consumer exists"
+)]
+enum RootResolutionRejection {
+    DomainMismatch,
+    GenerationMismatch,
+    UnknownRoot,
+    InvalidTarget,
+}
+
+impl RootGroup {
+    fn mint(
+        domain: &FragmentVmDomain,
+        generation: FragmentOwnerGeneration,
+        roots: ValidatedCompactRootTable,
+    ) -> Self {
+        debug_assert_ne!(roots.count().get(), 0);
+        Self {
+            domain: Arc::downgrade(&domain.0),
+            generation,
+            roots,
+        }
+    }
+
+    fn generation(&self) -> FragmentOwnerGeneration {
+        self.generation
+    }
+
+    #[allow(
+        dead_code,
+        reason = "slice 2 proves root identity before a RegionSet carrier may mint one"
+    )]
+    fn root_id(&self, index: usize) -> Option<RootId> {
+        let ordinal = u32::try_from(index.checked_add(1)?)
+            .ok()
+            .and_then(NonZeroU32::new)?;
+        (ordinal <= self.roots.count()).then(|| RootId {
+            domain: self.domain.clone(),
+            generation: self.generation,
+            ordinal,
+        })
+    }
+
+    #[allow(
+        dead_code,
+        reason = "slice 2 proves root identity before a RegionSet projection consumer exists"
+    )]
+    fn location_for(
+        &self,
+        root: &RootId,
+    ) -> Result<super::FragmentRootLocation, RootResolutionRejection> {
+        if !Weak::ptr_eq(&self.domain, &root.domain) {
+            return Err(RootResolutionRejection::DomainMismatch);
+        }
+        if self.generation != root.generation {
+            return Err(RootResolutionRejection::GenerationMismatch);
+        }
+        self.roots
+            .location(root.ordinal)
+            .ok_or(RootResolutionRejection::UnknownRoot)
+    }
+}
+
+impl fmt::Debug for RootGroup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RootGroup(..)")
     }
 }
 
@@ -218,6 +322,8 @@ pub enum FragmentBuildRejection {
     GenerationExhausted,
     /// Requested-byte accounting overflowed.
     AccountingOverflow,
+    /// A structural proof did not fit the first compact tuple-and-cons backing.
+    CompactBacking(CompactTupleConsBackingRejection),
     /// The external-manifest domain could not mint an empty manifest.
     ManifestDomain(ManifestDomainError),
 }
@@ -242,6 +348,7 @@ impl fmt::Display for FragmentBuildRejection {
             Self::AccountingOverflow => {
                 formatter.write_str("Fragment requested-byte accounting overflowed")
             }
+            Self::CompactBacking(error) => write!(formatter, "{error}"),
             Self::ManifestDomain(error) => write!(formatter, "{error}"),
         }
     }
@@ -437,8 +544,9 @@ impl FragmentVmDomain {
     /// # Errors
     ///
     /// Consumes and retires the supplied proof and manifest when their domain
-    /// binding is wrong, Fragment admission is closed or terminal, generation
-    /// or accounting space is exhausted.
+    /// binding is wrong, the proof exceeds compact tuple-and-cons bounds,
+    /// Fragment admission is closed or terminal, or generation or accounting
+    /// space is exhausted.
     pub fn begin_tuple_cons(
         &self,
         proof: ValidatedFragmentStorageProof,
@@ -452,7 +560,14 @@ impl FragmentVmDomain {
             manifest.retire();
             return Err(FragmentBuildRejection::NonEmptyManifest);
         }
-        let Some(backing_requested_bytes) = proof.retained_requested_bytes() else {
+        let compact_parts = match proof.into_compact_tuple_cons_backing() {
+            Ok(parts) => parts,
+            Err(error) => {
+                manifest.retire();
+                return Err(FragmentBuildRejection::CompactBacking(error));
+            }
+        };
+        let Some(backing_requested_bytes) = compact_parts.retained_requested_bytes() else {
             manifest.retire();
             return Err(FragmentBuildRejection::AccountingOverflow);
         };
@@ -477,6 +592,8 @@ impl FragmentVmDomain {
                 return Err(FragmentBuildRejection::GenerationExhausted);
             }
         };
+        let (compact_backing, roots) = compact_parts.into_parts();
+        let root_group = RootGroup::mint(self, generation, roots);
         if self
             .0
             .counters
@@ -499,8 +616,8 @@ impl FragmentVmDomain {
         };
         let building = TupleConsFragmentBuilding {
             backing: SealedFragmentBacking {
-                generation,
-                _proof: proof,
+                compact_backing,
+                root_group,
                 manifest: Some(manifest),
                 registration,
             },
@@ -654,8 +771,8 @@ impl Drop for FragmentRegistration {
 }
 
 struct SealedFragmentBacking {
-    generation: FragmentOwnerGeneration,
-    _proof: ValidatedFragmentStorageProof,
+    compact_backing: CompactTupleConsBackingV1,
+    root_group: RootGroup,
     manifest: Option<TupleConsFragmentManifest>,
     registration: FragmentRegistration,
 }
@@ -671,13 +788,27 @@ impl SealedFragmentBacking {
 
     fn identity(&self) -> UniqueFragmentIdentity {
         UniqueFragmentIdentity {
-            fragment_generation: self.generation,
+            fragment_generation: self.root_group.generation(),
             manifest_generation: self
                 .manifest
                 .as_ref()
                 .expect("live Fragment backing owns its manifest")
                 .generation(),
         }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "slice 2 keeps root resolution private until RegionSet projection exists"
+    )]
+    fn resolve_root(
+        &self,
+        root: &RootId,
+    ) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
+        let location = self.root_group.location_for(root)?;
+        self.compact_backing
+            .resolve_location(location)
+            .ok_or(RootResolutionRejection::InvalidTarget)
     }
 }
 
@@ -846,7 +977,7 @@ impl InTransitUniqueFragment {
             || !presented.source_vm.same_vm(&ticket.source_vm)
         {
             Some(UniqueFragmentAdmissionRejection::SourceVmMismatch)
-        } else if presented.identity.fragment_generation != backing.generation
+        } else if presented.identity.fragment_generation != backing.root_group.generation()
             || presented.identity.fragment_generation != ticket.identity.fragment_generation
         {
             Some(UniqueFragmentAdmissionRejection::FragmentGenerationMismatch)
@@ -1039,6 +1170,42 @@ mod tests {
         (proof, report, weak)
     }
 
+    fn multi_root_structural_proof() -> (
+        ValidatedFragmentStorageProof,
+        StructuralFragmentSealReport,
+        Weak<()>,
+    ) {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let tuple_offset = WordOffset::new(0).unwrap();
+        let cons_offset = WordOffset::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 0).unwrap(),
+            proof.fragment_nil(),
+            proof.fragment_nil(),
+        ];
+        let starts = vec![
+            proof.fragment_object_start(tuple_offset, FragmentObjectShape::Tuple),
+            proof.fragment_object_start(cons_offset, FragmentObjectShape::Cons),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(3).unwrap(),
+            words,
+            starts,
+        );
+        let roots = vec![
+            proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, tuple_offset),
+            proof.fragment_root_location(FragmentRootShape::Cons, segment_id, cons_offset),
+        ];
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![segment], roots);
+        let drop_probe = Arc::new(());
+        let weak = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (proof, report) = candidate.seal().unwrap().into_parts();
+        (proof, report, weak)
+    }
+
     fn protocol(
         vm: VmIdentityDomain,
     ) -> (
@@ -1080,6 +1247,192 @@ mod tests {
         let transit = sealed.into_transit(destination.clone()).unwrap();
         let ticket = transit.ticket();
         (transit, ticket, destination, weak)
+    }
+
+    #[test]
+    fn compact_root_group_resolves_after_owner_moves_and_retires_as_one_unit() {
+        fn assert_durable_root<T: Clone + Send + Sync>() {}
+        fn assert_transferable_group<T: Send + Sync>() {}
+        fn move_owner(owner: SealedUniqueFragment) -> SealedUniqueFragment {
+            owner
+        }
+
+        assert_durable_root::<RootId>();
+        assert_transferable_group::<RootGroup>();
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (proof, report, weak) = multi_root_structural_proof();
+        assert_eq!(report.payload_words_copied, 0);
+        assert_eq!(report.references_swizzled, 0);
+        assert_eq!(report.root_count, 2);
+        let expected_bytes = proof.retained_requested_bytes().unwrap();
+        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let sealed = fragment_domain
+            .begin_tuple_cons(proof, manifest)
+            .unwrap()
+            .seal()
+            .unwrap();
+        assert_eq!(sealed.backing.root_group.roots.count().get(), 2);
+        let boxed_id = sealed.backing.root_group.root_id(0).unwrap();
+        let cons_id = sealed.backing.root_group.root_id(1).unwrap();
+
+        let sealed = move_owner(sealed);
+        let boxed = sealed.backing.resolve_root(&boxed_id).unwrap();
+        assert_eq!(boxed.packed_coordinate(), 0);
+        assert_eq!(boxed.shape(), FragmentObjectShape::Tuple);
+        let cons = sealed.backing.resolve_root(&cons_id).unwrap();
+        assert_eq!(cons.packed_coordinate(), 1);
+        assert_eq!(cons.shape(), FragmentObjectShape::Cons);
+        assert_eq!(
+            fragment_domain
+                .lifecycle_snapshot()
+                .live_backing_requested_bytes,
+            expected_bytes
+        );
+        assert!(weak.upgrade().is_some());
+
+        sealed.retire();
+        let snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(snapshot.live_backing_requested_bytes, 0);
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.retirements, 1);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+        assert!(weak.upgrade().is_none());
+        assert!(boxed_id.domain.upgrade().is_some());
+        assert!(cons_id.domain.upgrade().is_some());
+    }
+
+    #[test]
+    fn root_identity_rejects_wrong_groups_and_internal_forgery_before_projection() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (first, _) = sealed(&fragment_domain);
+        let (second, _) = sealed(&fragment_domain);
+        let mut first_root = first.backing.root_group.root_id(0).unwrap();
+        first_root.ordinal = NonZeroU32::new(u32::MAX).unwrap();
+        assert_eq!(
+            second.backing.resolve_root(&first_root),
+            Err(RootResolutionRejection::GenerationMismatch)
+        );
+
+        let other_vm = VmIdentityDomain::new();
+        let (_other_manifest_owner, _, _other_fragment_owner, other_domain) = protocol(other_vm);
+        let (other, _) = sealed(&other_domain);
+        assert_eq!(
+            first.identity().fragment_generation(),
+            other.identity().fragment_generation()
+        );
+        let mut other_root = other.backing.root_group.root_id(0).unwrap();
+        other_root.ordinal = NonZeroU32::new(u32::MAX).unwrap();
+        assert_eq!(
+            first.backing.resolve_root(&other_root),
+            Err(RootResolutionRejection::DomainMismatch)
+        );
+
+        let mut forged_ordinal = first.backing.root_group.root_id(0).unwrap();
+        forged_ordinal.ordinal = NonZeroU32::new(2).unwrap();
+        assert_eq!(
+            first.backing.resolve_root(&forged_ordinal),
+            Err(RootResolutionRejection::UnknownRoot)
+        );
+
+        first.retire();
+        second.retire();
+        other.retire();
+    }
+
+    #[test]
+    fn compact_resolution_rechecks_retained_exact_start_and_shape() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (proof, _report, _) = multi_root_structural_proof();
+        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let mut sealed = fragment_domain
+            .begin_tuple_cons(proof, manifest)
+            .unwrap()
+            .seal()
+            .unwrap();
+        let root = sealed.backing.root_group.root_id(0).unwrap();
+        let forged = execution_word_proof().fragment_root_location(
+            FragmentRootShape::Boxed,
+            SegmentId::new(1).unwrap(),
+            WordOffset::new(1).unwrap(),
+        );
+        sealed
+            .backing
+            .root_group
+            .roots
+            .replace_location(NonZeroU32::new(1).unwrap(), forged)
+            .unwrap();
+        assert_eq!(
+            sealed.backing.resolve_root(&root),
+            Err(RootResolutionRejection::InvalidTarget)
+        );
+        sealed.retire();
+    }
+
+    #[test]
+    fn stale_root_id_keeps_neither_domain_state_nor_backing_alive() {
+        let vm = VmIdentityDomain::new();
+        let (manifest_owner, manifest_domain, fragment_owner, fragment_domain) = protocol(vm);
+        let (sealed, backing_probe) = sealed(&fragment_domain);
+        let stale = sealed.backing.root_group.root_id(0).unwrap();
+        let domain_probe = stale.domain.clone();
+
+        sealed.retire();
+        drop(fragment_domain);
+        drop(fragment_owner);
+        drop(manifest_domain);
+        drop(manifest_owner);
+
+        assert!(backing_probe.upgrade().is_none());
+        assert!(domain_probe.upgrade().is_none());
+        assert!(stale.domain.upgrade().is_none());
+    }
+
+    #[test]
+    fn compact_backing_rejection_consumes_proof_and_manifest_before_registration() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let word_proof = execution_word_proof();
+        let mut segments = Vec::new();
+        let mut roots = Vec::new();
+        for raw_id in 1..=513 {
+            let segment_id = SegmentId::new(raw_id).unwrap();
+            let offset = WordOffset::new(0).unwrap();
+            segments.push(word_proof.structural_fragment_segment(
+                segment_id,
+                WordCount::new(1).unwrap(),
+                vec![word_proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+                vec![word_proof.fragment_object_start(offset, FragmentObjectShape::Tuple)],
+            ));
+            roots.push(word_proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id,
+                offset,
+            ));
+        }
+        let mut candidate = word_proof.fragment_storage_seal_candidate(segments, roots);
+        let probe = Arc::new(());
+        let weak = Arc::downgrade(&probe);
+        candidate.install_drop_probe(probe);
+        let (proof, report) = candidate.seal().unwrap().into_parts();
+        assert_eq!(report.segments_checked, 513);
+        assert_eq!(report.roots_checked, 513);
+        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+
+        assert_eq!(
+            fragment_domain
+                .begin_tuple_cons(proof, manifest)
+                .unwrap_err(),
+            FragmentBuildRejection::CompactBacking(CompactTupleConsBackingRejection::SegmentCount)
+        );
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            fragment_domain.lifecycle_snapshot(),
+            FragmentLifecycleSnapshot::default()
+        );
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
     }
 
     #[test]

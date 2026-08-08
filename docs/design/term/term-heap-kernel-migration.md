@@ -387,7 +387,7 @@ payload-word copies and zero swizzles.
 
 The initial candidate discards its builder ledger, dense validation lookup,
 object metadata, adjacency, root targets, colors, and worklist after successful
-seal. The first bounded slice 2 prerequisite retains a private
+seal. Slice 2 retains a private
 `SealedFragmentSegment` with normalized identity, exact extent, the unchanged
 word allocation, and a compact O(1) exact-start and boxed-or-cons shape index.
 The tuple-and-cons index assigns two bits to every published word: none, tuple,
@@ -398,14 +398,25 @@ segment, with at most three padding positions, and the complete segment record
 is 56 bytes on the supported 64-bit target. This dense encoding is private and
 may later yield to a measured sparse, paged, or hybrid representation without
 weakening root typing, complete reachability, acyclicity, exact object coverage,
-or O(1) validation.
+or O(1) validation. The lifecycle consumes the proof into the named
+`CompactTupleConsBackingV1`, enforces its 512-segment and `2^24`-word stride,
+and revalidates each root against that retained index without copying or
+swizzling payload words.
 
 `StructuralFragmentSealSuccess` owns the proof and report only at the return
 boundary. Splitting it leaves no report, work counter, or temporary allocation
 inside the proof. The minimum unique lifecycle joins only the proof and derives
 exact live bytes from the retained segment records, word capacities, packed
-indexes, and roots. `RootId`, `RootGroup`, the compact external directory, VM
-term-domain publication, and RegionSet attachment remain later slices.
+indexes, and roots. After selecting the VM-wide nonwrapping Fragment generation
+and before registering the lifecycle, it moves the complete nonempty root table
+into a move-only `RootGroup`. Each owned opaque `RootId` carries a weak protocol
+domain stamp, that generation, and a checked nonzero ordinal. Resolution rejects
+same-domain IDs from another generation and equal-generation IDs from another
+domain before ordinal lookup, then rechecks the exact start and shape. It
+borrows the ID and performs no weak upgrade, allocation, lock, registry lookup,
+atomic operation, or counter update. A stale ID retains neither domain state
+nor backing, and the ID alone grants no storage or projection authority. VM
+term-domain publication and RegionSet attachment remain later slices.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -734,9 +745,10 @@ arity to `(1 << 24) - 1`; one tuple header makes the largest tuple exactly one
 stride. This proves the compact tuple and cons backing only, not a universal
 Fragment, segment, binary, or large-object limit. Every production
 `SealedFragmentSegment` retains its compact O(1) exact-start and shape index.
-The first prerequisite uses two packed bits per tuple-and-cons word as the
-correctness baseline. It does not yet enforce this section's 512-segment or
-`2^24`-word external coordinate envelope. Sparse, paged, and hybrid alternatives
+The first backing uses two packed bits per tuple-and-cons word as the
+correctness baseline. It enforces this section's 512-segment and `2^24`-word
+external coordinate envelope while moving the original word allocations and
+root table from the structural proof. Sparse, paged, and hybrid alternatives
 remain private later measurements for full and tiny segments.
 
 Every initialized local object is reachable from the exported-root union. A
@@ -1182,6 +1194,11 @@ prepared, but it cannot claim authority before its predecessors land.
    major or explicit full trace, typed quiescence, receiver-exit cleanup,
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
+
+Slices 1 and 2 are implemented. Slice 2 ends at private compact resolution and
+owned opaque root identity inside the unique Fragment lifecycle. It introduces
+no VM term-domain state, RegionSet storage, public carrier, sharing,
+attachment, projection handle, or `AttachedUnique` mint.
 
 The [focused layout packet](../../perf/experiments/term-region-set-layout.md)
 owns the reproducible arithmetic and entry gates. Single-root and tiny backing
@@ -1838,8 +1855,10 @@ work.
 
 - The `region-set-v1` contract and layout proof is frozen without production
   authority. `CompactTupleConsBackingV1`, retained segment exact-start indexes,
-  `RootGroup`, VM term-domain leases, guarded append-only attachment, the typed
-  full-scan adapter, and the atomic 5b holder conversion remain ordered work.
+  and the complete move-only `RootGroup` are implemented inside the private
+  unique Fragment lifecycle. VM term-domain leases, guarded append-only
+  attachment, the typed full-scan adapter, and the atomic 5b holder conversion
+  remain ordered work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
   young and old vectors, old `HeapRegions`, and snapshot control.
@@ -1852,12 +1871,12 @@ work.
 - The first production-owner join now consumes that proof for descriptor-free
   tuple and cons storage through `Building`, `SealedUnique`, `InTransit`, and a
   destination-admitted `UniqueAttachmentCandidate`. It supplies VM-wide owner
-  generation uniqueness, an exact empty manifest, consuming terminals, and
-  registry-free lifecycle and retained-byte accounting. It does not install a
-  `RegionSetOwner` slot or mint `AttachedUnique`; guarded revalidation of owner
-  generation and scope epoch, followed by selection and atomic publication of
-  slot attachment generation, owner kind, bounds, backing, manifest, and
-  `RootGroup`, remain blocking.
+  generation uniqueness, an exact empty manifest, compact backing and root
+  identity, consuming terminals, and registry-free lifecycle and retained-byte
+  accounting. It does not install a `RegionSetOwner` slot or mint
+  `AttachedUnique`; guarded revalidation of owner generation and scope epoch,
+  followed by selection and atomic publication of slot attachment generation,
+  owner kind, bounds, backing, manifest, and `RootGroup`, remain blocking.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The fun, flat-map, and native-record

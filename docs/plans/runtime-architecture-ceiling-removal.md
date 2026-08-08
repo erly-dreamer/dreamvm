@@ -142,14 +142,22 @@ RegionSet convergence uses these review boundaries:
   48-byte inline, and 64-byte inline replacement arithmetic. It changes no
   production path and cannot mint `AttachedUnique`. The reproducible packet is
   [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
-- [ ] Slice 2, `Compact backing and root identity`, implements
+- [x] Slice 2, `Compact backing and root identity`, implements
   `CompactTupleConsBackingV1`, a retained O(1) exact-start and shape index in
   `SealedFragmentSegment`, and opaque `RootId` values within one move-only
-  `RootGroup`. It cannot mint `AttachedUnique`. The first bounded prerequisite
-  is implemented: structural seal normalizes dense one-based segment IDs,
-  retains a two-bit start-kind index, and returns its 592-byte report outside
-  the proof and lifecycle. The compact external directory, `RootId`, and
-  `RootGroup` remain open, so the slice stays incomplete.
+  `RootGroup`. It cannot mint `AttachedUnique`. Structural seal normalizes
+  dense one-based segment IDs, retains a two-bit start-kind index, and returns
+  its 592-byte report outside the proof and lifecycle. The lifecycle consumes
+  the proof into the bounded 512-segment, `2^24`-word-stride backing without
+  copying or swizzling payload words. It mints the complete nonempty group
+  after the VM-wide Fragment generation and before registration. Owned root
+  IDs bind a weak protocol-domain stamp, that generation, and a nonzero
+  ordinal. Private resolution rejects cross-domain and cross-generation IDs
+  before ordinal lookup and rechecks the retained exact start and shape without
+  allocation, locks, registry lookup, atomics, or a weak upgrade. A stale ID
+  keeps neither domain state nor backing alive. Backing, group, manifest, and
+  registration retire as one lifecycle unit, while the cold report remains
+  absent.
 - [ ] Slice 3, `VM domain and publication ownership`, implements
   `TermDomainState` in `Environment`, one non-cloneable term lease per
   scheduler, and cold `TermPublicationGuard`. Closing stops publication and

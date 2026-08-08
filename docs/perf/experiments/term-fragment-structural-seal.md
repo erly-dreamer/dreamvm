@@ -1,7 +1,7 @@
 # Fragment structural seal evidence
 
-Status: implemented proof-only C1 packet with the first compact-backing
-prerequisite, consumed by the minimum unique-owner lifecycle precursor
+Status: implemented proof-only C1 packet, consumed into compact backing and
+root identity by the minimum unique-owner lifecycle precursor
 
 ## Outcome
 
@@ -312,6 +312,7 @@ unreachable_words = 0
 | Every non-tuple `ObjectKind` | One unsupported-kind rejection until that kind gains an exact scanner |
 | Malformed coverage and word states | Object beyond the published extent, overlap, interior gap, unclaimed word, direct process reference, non-value, forwarding, free, uninitialized, reserved, and noncanonical values fail closed |
 | Forged payload header and cons interior | Start-kind lookup rejects the unmarked word before header or extent validation |
+| Compact backing envelope | Proof conversion rejects 513 segments, an extent above `2^24` words, or a root that no longer resolves exactly |
 | Report separation | The 592-byte report leaves scope while the proof and lifecycle still retain backing, and no owner projects it later |
 | Deep chain beyond native-stack tolerance | Worklist peak is reported and the seal completes without stack overflow |
 | Wide tuple and many roots | Work, root bytes, and temporary capacity scale with the named dimensions |
@@ -351,6 +352,14 @@ query tests admit the packed kind before tuple header and arity or cons extent.
 They reject a tuple header placed at an unmarked cons interior and reject a
 tuple whose forged arity crosses the exact extent. Seal copies and swizzles zero
 payload words.
+
+The lifecycle consumes that proof into the named
+`CompactTupleConsBackingV1`. Conversion moves the existing segment and root
+allocations, enforces at most 512 dense segments and at most `2^24` words per
+segment, and revalidates each root against the retained exact-start and shape
+index. It introduces no payload copy, swizzle, public coordinate projection, or
+second root allocation. Oversized and internally forged proof fixtures fail
+with one typed compact-backing rejection before lifecycle registration.
 
 Focused unit, property, and compile-fail evidence covers the matrix above. The
 deep-chain case exercises an explicit heap worklist. A separate small graph
@@ -398,10 +407,14 @@ mise exec -- cargo test -p dreamvm-term \
 Passing those commands authorized the tuple and cons manifest and owner join,
 not a production constructor. That join now:
 
-1. receives the report separately and consumes only the compact structural
+1. receives the report separately and consumes only the structural
    proof without weakening its root or graph laws;
-2. adds exact VM identity and nonzero owner generation;
+2. moves its storage into `CompactTupleConsBackingV1`, enforces the compact
+   coordinate envelope, and adds exact VM identity and nonzero owner
+   generation;
 3. proves that the admitted scanner has zero descriptor edges and pairs it
    with an exact statically empty manifest;
 4. proves real `Building` failure and terminal manifest conservation; and
-5. mints `SealedUnique` only after all structural and authority checks succeed.
+5. moves the complete nonempty root table into one root group before
+   registration and mints `SealedUnique` only after all structural and
+   authority checks succeed.

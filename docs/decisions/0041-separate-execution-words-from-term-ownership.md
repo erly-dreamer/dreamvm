@@ -294,16 +294,33 @@ Successful seal copies and swizzles zero payload words. The packet reports exact
 checked work counts, worklist peaks, and temporary bytes for the validation
 lookup, color, and traversal state. Those temporary structures are discarded.
 
-The first bounded slice 2 prerequisite retains a compact O(1) exact-start and
-boxed-or-cons shape index in each private `SealedFragmentSegment`. Its selected
+Slice 2 retains a compact O(1) exact-start and boxed-or-cons shape index in each
+private `SealedFragmentSegment`. Its selected
 tuple-and-cons encoding uses two bits per published word for none, tuple, cons,
 or reserved. A lookup admits the start kind before it inspects tuple header and
 arity or cons extent, so payload bits cannot manufacture a start. The 16-byte
 index owner requests exactly `ceil(W / 4)` bytes per segment, and the complete
-sealed segment record is 56 bytes on the supported 64-bit target. This does not
-complete `CompactTupleConsBackingV1`, `RootId`, or `RootGroup`; a later measured
-sparse, paged, or hybrid representation can replace the private dense encoding
-without changing the semantic index.
+sealed segment record is 56 bytes on the supported 64-bit target.
+`ValidatedFragmentStorageProof` is consumed into a named
+`CompactTupleConsBackingV1` without copying or swizzling payload words. The
+conversion enforces the 512-segment and `2^24`-word stride bounds, preserves the
+normalized O(1) segment directory, and revalidates every root against retained
+exact-start metadata before lifecycle registration.
+
+After the VM-wide nonwrapping Fragment generation is selected, but before the
+lifecycle registration becomes live, the join moves the complete nonempty root
+table into one move-only `RootGroup`. An owned opaque `RootId` contains only a
+weak Fragment protocol-domain stamp, that exact generation, and a checked
+nonzero ordinal. Same-domain roots from another generation and equal-generation
+roots from another domain fail before ordinal lookup. The weak stamp prevents
+allocation-address reuse while an ID exists but retains neither the domain nor
+backing. Resolution borrows the ID, validates the exact retained start and
+shape, and performs no weak upgrade, allocation, lock, registry lookup, atomic
+operation, or counter update. A `RootId` alone exposes no backing, coordinate,
+word, or projection authority. The backing, complete group, manifest, and
+registration remain one private lifecycle and retirement unit. A later
+measured sparse, paged, or hybrid representation can replace the private dense
+encoding without changing these laws.
 
 Structural rejection consumes and drops candidate segment and root storage
 exactly once. The precursor owns no external leases, so this cleanup is not
@@ -626,6 +643,11 @@ The RegionSet work crosses review boundaries in this exact order:
    major or explicit full trace, typed quiescence, receiver-exit cleanup,
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
+
+Slices 1 and 2 are implemented. Slice 2 stops with private compact resolution
+and root identity inside the unique Fragment lifecycle. It adds no term-domain
+state, public carrier, sharing, attachment, projection handle, or
+`AttachedUnique` mint.
 
 No slice claims an authority assigned to a later slice. In particular, the
 atomic V1a holder replacement occurs in 5b rather than appearing as another

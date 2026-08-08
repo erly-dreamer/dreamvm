@@ -5,8 +5,10 @@ RegionSet attachment remains unimplemented
 
 ## Outcome
 
-The tuple and cons structural proof now joins an exact VM identity, one
-VM-wide nonzero Fragment owner generation, and one real external manifest.
+The tuple and cons structural proof now moves into
+`CompactTupleConsBackingV1` and joins an exact VM identity, one VM-wide nonzero
+Fragment owner generation, one complete nonempty root group, and one real
+external manifest.
 The resulting owner follows this consuming path:
 
 ```text
@@ -29,8 +31,11 @@ keeps the V1a attachment item open until the installation exists.
 ## Owner and generation boundary
 
 The successful structural proof remains non-projecting. The Fragment owner
-moves it wholesale into private backing storage. No join operation recovers a
-segment vector, packed root, raw coordinate, start index, or mutable word.
+consumes it into private named backing storage. The conversion moves the
+original segment and root allocations, enforces at most 512 dense segments and
+at most `2^24` words per segment, and revalidates every root against the
+retained exact-start and shape index. No join operation exposes a segment
+vector, packed root, raw coordinate, start index, or mutable word.
 Structural seal returns its exact 592-byte report beside the proof. The caller
 may record or discard that report before this join; no `Building`,
 `SealedUnique`, `InTransit`, or `UniqueAttachmentCandidate` retains or projects
@@ -51,6 +56,31 @@ retain ordinary terminal behavior. Every successful build owns one RAII
 lifecycle registration and increments an exact live counter. Final owner drop
 retires it exactly once. There is no live-generation registry, hash table, or
 lookup path; VM-wide cursor uniqueness makes one unnecessary.
+
+## Compact root identity
+
+After the VM-wide Fragment generation is selected and before the lifecycle
+registration becomes live, the join moves the complete nonempty root table
+into one move-only `RootGroup`. The group and
+`CompactTupleConsBackingV1` remain fields of the same private lifecycle owner
+through Building, SealedUnique, InTransit, and
+`UniqueAttachmentCandidate`. They cannot split publication or retirement.
+
+Each owned opaque `RootId` contains one weak Fragment protocol-domain stamp,
+the exact Fragment generation, and a checked nonzero root ordinal. The weak
+stamp prevents control-block address reuse while an ID remains, but keeps
+neither `FragmentDomainState` nor backing data alive. A same-domain ID from
+another generation and an equal-generation ID from another domain both fail
+before ordinal lookup. A forged ordinal fails before backing access. After
+identity resolution, the compact backing rechecks the exact retained start and
+boxed-or-cons shape, so an interior or forged header cannot become a root.
+
+Resolution borrows the durable ID and performs no weak upgrade, allocation,
+lock, registry lookup, atomic operation, counter update, or reference-count
+mutation. Creating or cloning a root ID is confined to the durable boundary and
+does not enter process execution words. An ID alone has no resolver and grants
+no backing, coordinate, word, projection, transfer, or retirement authority.
+Slice 2 deliberately provides no public root carrier or projection handle.
 
 ## Exact empty manifest
 
@@ -104,10 +134,11 @@ admission attempts,
 successful candidates, every post-registration transition rejection class,
 final retirements, live registrations, and live requested backing bytes.
 Requested backing bytes are the 56-byte sealed segment records, structural word
-capacity, packed two-bit start indexes, and retained packed-root bytes. The join
-derives that total from the compact proof before it creates the lifecycle
-registration. It does not retain the structural work report or fabricate
-allocator metadata.
+capacity, packed two-bit start indexes, and the complete root group's retained
+packed-root bytes. The group and weak stamp add no requested heap allocation.
+The join derives the allocation total after compact conversion and before it
+creates the lifecycle registration. It does not retain the structural work
+report or fabricate allocator metadata.
 
 Each counter is exact, while cross-field conservation checks require a
 quiescent snapshot. Lifecycle telemetry uses relaxed atomic updates. Only
@@ -139,7 +170,13 @@ three exactly once after the separate report is gone, without a production
 branch or field. Negative cases cover manifest-domain mismatch, VM
 mismatch, Fragment-generation mismatch, manifest-generation mismatch,
 destination-generation mismatch, destination-epoch mismatch, closed domains,
-and terminal VMs.
+and terminal VMs. Multi-root evidence resolves tuple and cons roots after the
+unique owner moves, rejects same-domain cross-generation and different-domain
+equal-generation IDs before ordinal lookup, rejects internal ordinal and target
+forgery, and proves that a stale root ID keeps neither domain state nor backing
+alive. A 513-segment structurally valid proof consumes both proof and manifest
+with no lifecycle registration. Compile-fail evidence prevents safe root-ID or
+compact-backing reconstruction and keeps `RootGroup` move-only.
 
 ## Remaining production boundary
 
