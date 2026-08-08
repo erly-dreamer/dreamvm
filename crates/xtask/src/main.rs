@@ -259,6 +259,7 @@ mod check_doc_style;
 mod check_process_exit_callers;
 mod check_shim_callers;
 mod check_toolchain_resolution;
+mod corpus;
 mod fixtures;
 mod inspect_native_code;
 mod install;
@@ -373,6 +374,11 @@ fn main() {
         }
         Some("check-toolchain-resolution") => {
             exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
+        }
+        Some("corpus") => {
+            let action = args.next();
+            let suite = args.next();
+            exit_on_err(corpus::cmd_corpus(action.as_deref(), suite.as_deref()))
         }
         Some("upstream-corpus") => {
             let action = args.next();
@@ -519,6 +525,7 @@ fn usage() {
     eprintln!(
         "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
     );
+    eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
     eprintln!(
         "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
          inventory; reports missing/stale rows and status mismatches; fast-fail gate"

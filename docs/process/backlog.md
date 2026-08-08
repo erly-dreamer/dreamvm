@@ -172,6 +172,19 @@ micro-probes—raw `-eval` expressions mostly measure `erl_eval` overhead—and 
 hardware instruction counters for regression verdicts rather than wall time
 alone.
 
+- **List subtraction with a large right-hand side — fixed, and worth keeping as
+  a method note.** The first upstream conformance suite run surfaced it:
+  `lists_SUITE:subtract` took 224s on DREAM against 1.9s on C BEAM. A small
+  micro-probe missed it entirely (`lists:seq(1,10000) -- lists:seq(10,9998)`
+  measured 5ms against 0ms), so the operand *shape* was the whole signal:
+  against a 262,144-element right-hand side, `Disjoint -- Other` measured
+  1,079ms against 26ms and `Other -- Disjoint` 1,098ms against 12ms. The cause
+  was entirely inside the BIF — a scan plus an O(n) `Vec::remove` per hit,
+  where OTP switches to a set above a threshold. Adding the same threshold
+  brings those rows to 17ms and 28ms. The lesson worth keeping: a micro-probe
+  chosen for convenience can be two orders of magnitude off the shape a real
+  workload hits, and the upstream suite picked the shape that mattered.
+
 #### Structural programs
 
 - **Gate-2 JIT.** Continue the module-level coverage program built around

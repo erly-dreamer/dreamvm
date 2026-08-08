@@ -107,14 +107,22 @@ mechanism.
 
 ### OTP corpus tier
 
-- [ ] Runner emitting **per-case** verdicts. Never whole-suite pass/fail: one
-      known divergence would hide fifty real ones.
-- [ ] Record the baseline from pinned OTP and commit it, following the oracle
+- [x] Runner emitting **per-case** verdicts (`cargo xtask corpus run|regen`).
+      Never whole-suite pass/fail: one known divergence would hide fifty real
+      ones. It reports both directions — a regression, and a case that started
+      passing, which means a register row can close.
+- [x] Record the baseline from pinned OTP and commit it, following the oracle
       conventions in `crates/xtask/src/oracle/`. Routine runs then boot only
       DREAM, removing the oracle boot and the fixture compile from the loop.
-- [ ] Classify every baselined non-pass by register taxonomy. An ADDRESS entry
+- [x] Classify every baselined non-pass by register taxonomy. An ADDRESS entry
       unchanged across a pin bump is a review trigger — otherwise the baseline
       becomes where parity bugs retire.
+- [x] Bring the tier's cost into range. `lists_SUITE` took minutes on DREAM for
+      one reason — `subtract` measured 224s against C BEAM's 1.9s — and the
+      cause was entirely inside the `--` BIF (a scan plus an O(n) `Vec::remove`
+      per hit where OTP switches to a set above a threshold). Fixed there; the
+      suite now runs in 1m26s. A per-suite budget still belongs in the tier
+      restructure, but it is no longer masking one known-slow case.
 - [x] Make `file:copy/2,3` resolve an embedded-archive source. The `priv`
       trees were already packed — the real defect was narrower and worse: the
       bare-filename copy path opens its source with a raw `File::open`, so it

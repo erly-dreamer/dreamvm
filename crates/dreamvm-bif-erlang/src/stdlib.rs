@@ -3425,9 +3425,37 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     // `=:=` semantics, so an integer never matches a numerically-equal
     // float (`[1.0] -- [1]` keeps the `1.0`). Use strict `==` on Term
     // (which maps to `=:=`), NOT the loose `cmp_equiv_eq` (`==`).
-    for r in right {
-        if let Some(pos) = left.iter().position(|l| *l == r) {
-            left.remove(pos);
+    //
+    // Two paths, as OTP has: a scan for small inputs and a set above a
+    // threshold. The scan alone is O(|right| x |left|) *plus* an O(|left|)
+    // shift per hit, which is what made `lists_SUITE:subtract` take 224s
+    // against C BEAM's 1.9s -- 262k-element operands measured ~40-90x slower
+    // before this. `Hash for Term` is documented consistent with `Eq`
+    // (`=:=`), so a count map decides membership with the same semantics the
+    // scan does.
+    const SET_THRESHOLD: usize = 16;
+    if right.len() > SET_THRESHOLD {
+        // Counting is equivalent to "remove the first occurrence of each
+        // right element": an element of `left` is dropped exactly while
+        // budget for its value remains, and `left` is walked in order.
+        let mut budget: std::collections::HashMap<Term, usize> =
+            std::collections::HashMap::with_capacity(right.len());
+        for r in right {
+            *budget.entry(r).or_insert(0) += 1;
+        }
+        let mut kept = Vec::with_capacity(left.len());
+        for elem in left {
+            match budget.get_mut(&elem) {
+                Some(remaining) if *remaining > 0 => *remaining -= 1,
+                _ => kept.push(elem),
+            }
+        }
+        left = kept;
+    } else {
+        for r in right {
+            if let Some(pos) = left.iter().position(|l| *l == r) {
+                left.remove(pos);
+            }
         }
     }
     // Rebuild a proper list from the remaining elements.
