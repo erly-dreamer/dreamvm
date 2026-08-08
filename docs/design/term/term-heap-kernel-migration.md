@@ -246,6 +246,7 @@ feature-gated authority in `dreamvm-term`:
 ```text
 execution-word-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control-invalid
 execution-word-external-v1: owner-slot=28,word-offset=33,generation-and-epoch=scope-u64
+fragment-coordinates-v1: segment-id=1..=268435455,word-offset=0..=8589934591,word-count=0..=8589934592,range=first+len<=segment-words<=8589934592
 object-header-v1: control=3,kind=8,payload-words=50
 object-kinds-v1: 01:tuple,02:float,03:big-int,04:ref,05:magic-ref,06:fun,07:port,08:resource,09:pid,0a:flat-map,0b:hamt-map,0c:binary,0d:bit-binary,0e:match-context,0f:native-record
 owner-descriptor-families-v1: 80:cons,81:big-int,82:float,83:ref,84:magic-ref,85:fun,86:port,87:resource,88:pid,89:tuple,8a:flat-map,8b:hamt-map,8c:binary,8d:bit-binary,8e:match-context,8f:native-record
@@ -295,6 +296,14 @@ backing. Direct-boxed, direct-cons, and interpreter non-value states are
 invalid. Fragment object storage reuses `object-header-v1`, but a sealed
 segment rejects forwarding, uninitialized, free, reserved, and noncanonical
 control words.
+
+`SegmentId` is checked and one-based in `1..=268435455`. `WordOffset` is
+checked in `0..=8589934591`. `WordCount` is checked in
+`0..=8589934592`: zero represents an empty range, while `2^33` represents a
+complete 64 GiB segment from offset zero. Range validation uses checked
+arithmetic and requires `first + len <= segment_words <= 2^33`. A 33-bit word
+offset therefore continues to name a stored word, while the count type can
+represent the exclusive end of a full segment.
 
 The mutable building owner remains unpublished. Seal validates every root,
 local edge, segment bound, exact object start, boxed or cons shape, descriptor,
@@ -1568,6 +1577,16 @@ smallest alternative that can satisfy it.
   authorities remain `!Send + !Sync`, while the safe backing owners are
   `Send + !Sync`. Production RegionSet binding and holder conversion remain
   open. The focused evidence lives in the
+  [term heap word packet](../../perf/experiments/term-heap-word-proof.md).
+- The same proof facade now fixes the distinct private
+  `FragmentStorageWord` and checked `SegmentId`, `WordOffset`, and `WordCount`
+  substrate. Portable immediates and canonical headers reuse the selected bit
+  patterns, while local boxed and cons edges use one-based 28-bit segment and
+  33-bit offset coordinates. The word rejects every process-direct,
+  interpreter non-value, forwarding, uninitialized, free, reserved, and
+  noncanonical state. There is no conversion to `ExecutionWord`, and no
+  builder, backing, directory, seal, manifest, RegionSet, projection, or GC
+  consumer has landed. The focused evidence lives in the
   [term heap word packet](../../perf/experiments/term-heap-word-proof.md).
 - The one-way compile-time family boundary classifies ownership and scanner
   obligations for every current physical family. Process HAMTs fail admission

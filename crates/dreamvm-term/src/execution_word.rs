@@ -1,4 +1,5 @@
-//! Private proof encoding for `execution-word-v1` and `object-header-v1`.
+//! Private proof encoding for `execution-word-v1`, `fragment-word-v1`, and
+//! `object-header-v1`.
 //!
 //! This module is available only under `term-heap-kernel-migration`. It fixes
 //! one representation contract without changing the current [`crate::Term`]
@@ -8,10 +9,18 @@
 //! candidate against its live allocation and recover provenance from the
 //! allocation's own pointer before any dereference.
 
+mod fragment_storage;
+
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use std::rc::Rc;
+
+pub use fragment_storage::{
+    DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
+    FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
+    MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
+};
 
 const TAG_BITS: u32 = 3;
 const TAG_MASK: u64 = 0b111;
@@ -411,10 +420,10 @@ impl ExecutionWord {
 ///
 /// This zero-sized facade is the only exported minting and raw-classification
 /// surface. It exists so `dreamvm-gc` can exercise owner validation without
-/// making constructors methods on [`ExecutionWord`] or
-/// [`ObjectStorageWord`]. The migration feature cannot coexist with the
-/// current process arena or owning native ABI, and no production holder
-/// accepts either proof word.
+/// making raw constructors methods on [`ExecutionWord`],
+/// [`FragmentStorageWord`], or [`ObjectStorageWord`]. The migration feature
+/// cannot coexist with the current process arena or owning native ABI, and no
+/// production holder accepts any proof word.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ExecutionWordProof {
@@ -424,7 +433,8 @@ pub struct ExecutionWordProof {
 /// Claim the non-production execution-word proof facade.
 ///
 /// The returned authority is thread-bound and carries no process, heap,
-/// Fragment, descriptor, or owner-table capability.
+/// Fragment backing, segment-directory, seal, descriptor, or owner-table
+/// capability.
 #[doc(hidden)]
 #[must_use]
 pub const fn execution_word_proof() -> ExecutionWordProof {

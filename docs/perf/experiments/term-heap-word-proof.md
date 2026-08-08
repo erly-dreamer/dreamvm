@@ -7,7 +7,8 @@ path change
 
 The selected hybrid address contract fits in one exact 64-bit word without an
 address ownership flag or exposed-provenance reconstruction. The migration
-feature now has one central private `ExecutionWord` and `object-header-v1`
+feature now has one central private `ExecutionWord`, distinct
+`FragmentStorageWord`, checked storage coordinates, and `object-header-v1`
 implementation in `dreamvm-term`, not a second representation tournament or
 an integration-test-local candidate.
 
@@ -15,6 +16,9 @@ The packet fixes:
 
 - every primary execution tag;
 - the external owner-slot and word-offset partition;
+- the Fragment-local segment, offset, count, and range law;
+- portable Fragment immediates, local references, and canonical headers;
+- rejection of every process-direct and mutable-heap Fragment state;
 - flat header, forwarding, and allocator-control fields;
 - one closed owner-descriptor metadata code for every current owning family,
   outside execution and object storage;
@@ -26,7 +30,7 @@ align to eight bytes. They are inert bits: moving or sharing a word grants no
 owner, provenance, lifetime, projection, root, or mutation authority. Their
 raw constructors and decoders are private. A doc-hidden explicit proof facade
 is the only mint and raw-classification seam, remains `!Send + !Sync`, and no
-production holder accepts either word type.
+production holder accepts any word type.
 
 A test-only `dreamvm-gc` safe backend stores those identical object words in
 stable `Box<[ObjectStorageWord]>` owners. It mints fresh branded process
@@ -206,6 +210,36 @@ layout, owner capability, or projection operation. The exact family code keeps
 deletion monotonic: each migrated family removes one compatibility arm without
 leaving a legacy object kind in the word schema.
 
+## Fragment-local storage and coordinates
+
+`FragmentStorageWord` is a distinct eight-byte type, not a process execution
+word. It reuses the canonical i61, atom, nil, external-boxed, external-cons,
+and `object-header-v1` bit patterns. The external fields instead mean one
+local segment and word offset in the same eventual backing. Structural
+classification grants no backing, directory, object-start, shape, seal,
+projection, or lifetime authority.
+
+The coordinate bounds are exact:
+
+| Coordinate | Exact range | Meaning |
+| --- | ---: | --- |
+| `SegmentId` | `1..=268435455` | One-based 28-bit local segment identity |
+| `WordOffset` | `0..=8589934591` | Stored word in a segment |
+| `WordCount` | `0..=8589934592` | Empty through one complete 64 GiB segment |
+
+Zero `WordCount` is an empty range. `2^33` words represents a complete segment
+from offset zero even though the final stored-word offset is `2^33 - 1`.
+Range validation performs checked addition and requires
+`first + len <= segment_words <= 2^33`.
+
+Fragment classification rejects both process-direct tags, including the zero
+address pattern, and rejects the interpreter non-value. It admits canonical
+headers but rejects forwarding, uninitialized, free, reserved, dirty control,
+unknown header, and other noncanonical states. There is no conversion between
+`ExecutionWord` and `FragmentStorageWord`. This packet deliberately adds no
+builder, backing, directory, seal, manifest, RegionSet, projection, or GC
+consumer.
+
 ## Counter evidence
 
 The safe proof backend uses a local checked observer. It adds no global atomics
@@ -236,6 +270,10 @@ The tests cover:
 - every primary tag and every object-kind byte;
 - canonical i61, atom, special, header, forwarding, uninitialized, and free
   upper fields;
+- checked Fragment segment, offset, count, empty-range, full-segment, and
+  range-end boundaries;
+- Fragment-local boxed and cons references plus every forbidden process and
+  mutable-heap state;
 - slot zero, missing slots, offset and object-end bounds, and overflow;
 - heap-control escape to execution and non-value escape to a public value;
 - stale process generation, table generation, table identity, and attachment
@@ -245,18 +283,20 @@ The tests cover:
 - total classification or rejection for arbitrary `u64` input.
 
 Property tests round-trip every generated i61, atom index, external slot and
-offset, selected object kind, and header size. They classify or reject every
-generated arbitrary raw word. The encoding implementation contains no unsafe
-block.
+offset, Fragment segment and offset, selected object kind, and header size.
+They classify or reject every generated arbitrary raw word under both storage
+schemas. The encoding implementation contains no unsafe block.
 
 ## Supported targets
 
 This migration encoding is an explicit 64-bit pointer contract. Compile-time
-assertions require `u64`, `usize`, pointers, `ExecutionWord`, and
-`ObjectStorageWord` to be eight bytes, with word alignment of eight. Unit and
-integration tests also pin `Copy + Send + Sync`, no drop glue, and private raw
-operations. The privacy matrix still compile-fails direct raw construction,
-raw decoding, and object-storage construction. GC compile assertions pin the
+assertions require `u64`, `usize`, pointers, `ExecutionWord`,
+`FragmentStorageWord`, and `ObjectStorageWord` to be eight bytes, with word
+alignment of eight. Unit and integration tests also pin `Copy + Send + Sync`,
+no drop glue, private raw operations, checked coordinate construction, and the
+absence of an `ExecutionWord` conversion. The privacy matrix compile-fails
+direct raw construction, raw decoding, object-storage construction, unchecked
+Fragment coordinates, and cross-word conversion. GC compile assertions pin the
 safe owners as `Send + !Sync` and the mint, projection, access, scan,
 quiescence, and migration-mutation authorities as `!Send + !Sync`. The bits
 are not a serialized format, so host endianness does not affect

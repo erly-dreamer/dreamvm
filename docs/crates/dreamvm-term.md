@@ -149,6 +149,13 @@ unpublished; successful validation produces the immutable `Send + Sync`
 backing. Reusing compatible bit patterns never makes `FragmentStorageWord` an
 `ExecutionWord`.
 
+The proof-only coordinate substrate fixes `SegmentId` to
+`1..=268435455`, `WordOffset` to `0..=8589934591`, and `WordCount` to
+`0..=8589934592`. Zero words is an empty range. `2^33` words is a complete
+64 GiB segment from offset zero. Range validation uses checked arithmetic and
+requires `first + len <= segment_words <= 2^33` before any later directory or
+seal authority may use the coordinates.
+
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
 the `RegionSet` descriptor registry under its thread-bound mutation authority.
@@ -603,15 +610,17 @@ contains its audited tagged-pointer kernel.
   and Fragment word storage. The closed `0x80..=0x8f` family codes are metadata
   on that bridge and are rejected by `object-header-v1`. On 64-bit pointer
   targets, this feature also exposes a doc-hidden proof facade for the private
-  `ExecutionWord` and `ObjectStorageWord`. One central table fixes the direct
-  process-address, i61, atom, external owner-relative, special, header,
-  forwarding, and allocator-control classes. Direct words preserve the
-  complete address and require an owner-minted projection scope; external
-  words carry a 28-bit one-based owner slot and 33-bit word offset and require
-  a live owner ticket. Raw constructors and decoders remain private, and no
-  production holder accepts either type. Both words now prove the selected
-  inert `Send + Sync` contract. The proof facade and every projection or
-  mutation authority remain `!Send + !Sync`. The
+  `ExecutionWord`, `FragmentStorageWord`, and `ObjectStorageWord`. One central
+  table fixes the direct process-address, i61, atom, external owner-relative,
+  Fragment-local, special, header, forwarding, and allocator-control classes.
+  Direct words preserve the complete address and require an owner-minted
+  projection scope; external process words carry a 28-bit one-based owner slot
+  and 33-bit word offset and require a live owner ticket. Fragment-local words
+  carry checked `SegmentId` and `WordOffset` coordinates, admit canonical
+  headers, and reject every process or mutable-heap state. Raw constructors and
+  decoders remain private, and no production holder accepts any word type. All
+  three words prove the selected inert `Send + Sync` contract. The proof facade
+  and every projection or mutation authority remain `!Send + !Sync`. The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
   production integration.
