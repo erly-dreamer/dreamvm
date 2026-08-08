@@ -1,13 +1,15 @@
 //! Run-queue and execution-task storage for one scheduler.
 //!
 //! A [`Pool`] retains every [`Task`] resident on its scheduler and keeps the
-//! runnable subset in priority order. It does not own process lifecycle state:
-//! mailboxes, links, monitors, signals, and status live in the scheduler's
-//! `ProcessTable`.
+//! runnable subset in priority order. Process lifecycle state remains canonical
+//! in the scheduler's `ProcessTable`; the pool mutates only the matching
+//! `Created -> Runnable` edge inside its joined pending-spawn activation seam,
+//! where Task installation and queue publication must bracket that transition.
 
 use std::collections::{HashMap, HashSet};
 
 use dreamvm_interp::SchedulingPolicy;
+use dreamvm_process::{Process, ProcessStatus};
 use dreamvm_term::Pid;
 
 use crate::queue::{Priority, PriorityQueue, StealHandles};
@@ -103,22 +105,58 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
-    /// Enqueue a task at the **front** of its priority sub-queue.
+    /// Activate one `Created/PendingSpawn` BEAM child.
     ///
-    /// Identical to [`Self::enqueue`] except the PID is placed at the front of
-    /// its priority sub-queue so it runs before any process that was already
-    /// queued at the same priority.  Used by `drain_spawn_intents` to give
-    /// freshly spawned processes priority over already-runnable processes,
-    /// matching OTP's effective behaviour where a spawned child can start
-    /// executing before a single-threaded observer has a chance to call
-    /// `whereis` on the name the child registers.
+    /// This is the joined owner-local publication seam for the only lifecycle
+    /// transition that creates a BEAM task after its process record is already
+    /// observable. It preserves the cross-owner invariant at every statement:
     ///
-    /// See `PriorityQueue::enqueue_front` for the BEAM-compat rationale.
-    pub fn enqueue_front(&mut self, pid: Pid, task: Task<P>, priority: Priority) {
-        self.tasks.insert(pool_key(&pid), task);
-        if self.in_queue.insert(pool_key(&pid)) {
-            self.run_queue.enqueue_front(pid, priority);
-        }
+    /// 1. install the task in the resident map while the process stays parked;
+    /// 2. publish the process as `Runnable`;
+    /// 3. publish its run-queue token at the front of the priority lane.
+    ///
+    /// Keeping the sequence in one narrow primitive prevents callers from
+    /// exposing `Runnable` without a task or from seating a task before its
+    /// lifecycle record is runnable. The spawn-intent payload must already have
+    /// been consumed by the owner before this call.
+    pub(crate) fn activate_pending_spawn_front(
+        &mut self,
+        process: &mut Process,
+        task: Task<P>,
+    ) {
+        assert_eq!(
+            process.status,
+            ProcessStatus::Created,
+            "pending-spawn activation requires a Created process"
+        );
+        assert!(
+            process.spawn_intent.is_none(),
+            "pending-spawn activation requires the owner to consume its intent"
+        );
+        assert_eq!(
+            pool_key(&process.pid),
+            pool_key(&task.pid),
+            "pending-spawn process and task identities must agree"
+        );
+
+        let pid = process.pid.clone();
+        let key = pool_key(&pid);
+        let priority = task.priority;
+        assert!(
+            !self.tasks.contains_key(&key),
+            "pending-spawn activation must not replace a resident task"
+        );
+        assert!(
+            !self.in_queue.contains(&key),
+            "pending-spawn activation must begin without a run-queue token"
+        );
+
+        // The order is the contract. Do not fold this back into ordinary
+        // `enqueue`, whose callers publish lifecycle state before they arrive.
+        self.tasks.insert(key, task);
+        process.status = ProcessStatus::Runnable;
+        self.in_queue.insert(key);
+        self.run_queue.enqueue_front(pid, priority);
     }
 
     /// Install a task that begins its life parked.

@@ -120,7 +120,10 @@ OTP's file layout exactly:
   raises: `function_clause` for the `rand` and `io` heads, which carry no
   fall-through clause, never a synthesised `badarg`.
 - `process` owns process-table operations such as spawn, send, links, monitors,
-  timers, registration, process flags, and process introspection. Its
+  timers, registration, process flags, and process introspection. Every local
+  BEAM spawn form constructs its detached execution intent before calling the
+  process table's typed BEAM admission path; no published child is retrofitted
+  with an intent. Its
   `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
   bounded proper lists of byte integers, matching OTP's `intlist_to_buf`
   boundary rather than treating binaries or Unicode character lists as

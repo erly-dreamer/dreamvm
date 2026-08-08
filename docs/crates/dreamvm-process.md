@@ -52,7 +52,13 @@ resident authority. Minting it consumes or withdraws the resident's one
 queue-membership token; release parks, closes, transfers, or republishes one
 token. A thread-affine attachment never enters movable flight and is
 terminalized and destroyed by its final-thread owner before that thread exits.
-This is a selected contract, not current production state.
+The complete boxed-resident contract is not current production state. Its first
+production admission slice is integrated: local BEAM spawn BIFs and inbound
+distributed spawn requests construct a detached `SpawnIntent` before publishing
+the child through the inbox directory, process table, and live set. The child is
+observable as `Created` until the scheduler consumes that intent and installs
+its task. Direct scheduler, runtime-helper, Rust-host, native, and fiber
+admission retain the current split paths until their C3 migrations.
 
 Host child construction uses that same lifecycle. Owner acceptance creates one
 private `Reserved` slot, seating enters `PendingSpawn`, and complete execution
@@ -456,6 +462,14 @@ signal path because the target record belongs to another scheduler.
 `ProcessStatus` describes whether a process is new, runnable, running, waiting,
 trap-waiting, hibernated, suspended, exiting, or exited. Status alone is not a
 run queue.
+
+A BEAM child admitted through the typed spawn path is temporarily
+`Created/PendingSpawn`: its process record owns exactly one detached
+`SpawnIntent`, but no scheduler task exists yet. Wake and introspection work
+remain pending in this state. The spawn-intent drain consumes the intent,
+installs the task parked, only then changes the process to `Runnable`, and
+publishes its run-queue seat last. Failed MFA, badarity, and badfun intents
+instead consume the ordinary close path once.
 
 Whenever an operation changes a process to `Runnable`, it must also make that
 transition visible to the scheduler. Table methods either return a classified

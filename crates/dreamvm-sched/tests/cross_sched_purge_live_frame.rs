@@ -570,20 +570,16 @@ fn process_born_after_candidate_snapshot_enters_the_current_generation() {
         .snapshot();
     let child = schedulers[HOLDER_HOME]
         .process_table_mut()
-        .spawn(SpawnOpts::default());
+        .try_spawn_beam(
+            SpawnOpts::default(),
+            dreamvm_process::SpawnIntent::Mfa {
+                module: module_name,
+                function,
+                args: vec![],
+            },
+        )
+        .expect("pending BEAM child admission");
     assert!(!candidates.contains(&child));
-    assert!(
-        schedulers[HOLDER_HOME]
-            .process_table_mut()
-            .set_spawn_intent(
-                &child,
-                dreamvm_process::SpawnIntent::Mfa {
-                    module: module_name,
-                    function,
-                    args: vec![],
-                },
-            )
-    );
 
     for _ in 0..8 {
         if let RunResult::Exited(pid, _, value) = schedulers[HOLDER_HOME].run_one()

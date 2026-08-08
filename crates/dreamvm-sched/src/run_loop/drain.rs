@@ -310,17 +310,35 @@ impl Scheduler {
             let Some(resident_pid) = self.kernel.table.resident_pid(&pid) else {
                 continue;
             };
+            let Some((status, wake_eligible, pending_spawn)) = self
+                .kernel
+                .table
+                .get(&pid)
+                .map(|process| {
+                    (
+                        process.status.clone(),
+                        process.wake_eligible(),
+                        process.spawn_intent.is_some(),
+                    )
+                })
+            else {
+                continue;
+            };
+
+            // A BEAM child is observable before it owns a Task, but its
+            // SpawnIntent is already the sole owner of the pending execution
+            // payload. Preserve accepted signals and introspection until the
+            // spawn-intent drain installs that Task. Treating this state as an
+            // ordinary taskless process would consume frame requests through
+            // the lifecycle-only fallback before execution exists.
+            if status == ProcessStatus::Created && pending_spawn {
+                continue;
+            }
             if self.pool.get_task(&resident_pid).is_none() {
                 self.drain_taskless_process_work(&pid);
                 let _ = self.route_fiber_trap_wake(&pid);
                 continue;
             }
-            let (status, wake_eligible) = self
-                .kernel
-                .table
-                .get(&pid)
-                .map(|p| (Some(p.status.clone()), p.wake_eligible()))
-                .unwrap_or((None, false));
 
             // A fiber remains trap-parked while it waits. Message, DOWN, and
             // timer producers use the ordinary wakeup queue, but waking a
@@ -338,7 +356,7 @@ impl Scheduler {
                 // guard catches the latter before the `TrapWaiting` arm below so a
                 // mailbox-aware trap wakes on message/DOWN like `Waiting` rather
                 // than being confined to the EXIT-only trap arm.
-                Some(_) if wake_eligible => {
+                _ if wake_eligible => {
                     // Status not pre-flipped. Flip here so pool.wake sees
                     // Runnable and can enqueue.
                     if let Some(proc) = self.kernel.table.get_mut(&pid) {
@@ -362,7 +380,7 @@ impl Scheduler {
                     self.sync_task_priority(&pid);
                     self.pool.wake(resident_pid.clone());
                 }
-                Some(ProcessStatus::Runnable) => {
+                ProcessStatus::Runnable => {
                     // Category A producer already flipped status. Just enqueue.
                     // resume_after_timeout is still needed: the ReceiveTimeout
                     // arm of expire_timers sets receive_timed_out before pushing.
@@ -370,13 +388,13 @@ impl Scheduler {
                     self.sync_task_priority(&pid);
                     self.pool.wake(resident_pid.clone());
                 }
-                Some(ProcessStatus::Exiting(_)) => {
+                ProcessStatus::Exiting(_) => {
                     // Exit cascade: the process is dying and needs the scheduler
                     // to drive its exit_process sweep.
                     self.sync_task_priority(&pid);
                     self.pool.wake(resident_pid);
                 }
-                Some(ProcessStatus::TrapWaiting) => {
+                ProcessStatus::TrapWaiting => {
                     // A trap-parked process must not wake on an ordinary
                     // message or DOWN signal. It resumes only when its trap
                     // future resolves (`resume_completed_traps`). Fatal exits
@@ -402,7 +420,6 @@ impl Scheduler {
                 //   next LoopRec boundary; no re-enqueue needed.
                 // Created: spawn-intent drain handles this.
                 // Exited: already removed from table -- wake is a no-op.
-                // None (not in table): process exited; drop the wakeup.
                 _ => {}
             }
         }
@@ -8300,9 +8317,11 @@ impl Scheduler {
 
     /// Drain spawn intents from the `ProcessTable` and create `Task<P>`s.
     ///
-    /// Walks all processes in `Runnable` state that have a `spawn_intent`
-    /// field set. For each such process, creates a `Task<P>` with the
-    /// resolved entry IP and enqueues it at Normal priority.
+    /// Consumes mutation-indexed `Created` processes whose pending execution
+    /// payload is a `spawn_intent`. For each successful intent, creates a
+    /// `Task<P>` with the resolved entry IP, changes the process to `Runnable`,
+    /// and enqueues it at Normal priority. Terminal intents and unresolved
+    /// entries close the child through the ordinary process-exit path.
     ///
     /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
     /// spawn intents remain.
@@ -8496,30 +8515,35 @@ impl Scheduler {
                     let task =
                         Task::new(pid_term.clone(), interp, Arc::clone(&module), proc_priority);
 
-                    if let Some(proc) = self.kernel.table.get_mut(&pid) {
-                        proc.status = ProcessStatus::Runnable;
-                        // Persist the spawn MFA as `initial_call` for
-                        // `process_info(Pid, initial_call)`. OTP records
-                        // this in `rp->u.initial` at spawn time
-                        // (`erts/emulator/beam/erl_bif_info.c`
-                        // `ERTS_PI_IX_INITIAL_CALL`).
-                        //
-                        // A fun spawn (`spawn/1`, `spawn_opt(F, _)`,
-                        // `spawn_monitor/1`) pre-seeds `initial_call` to
-                        // `{erlang, apply, 2}` at the BIF site -- OTP lowers
-                        // those to `spawn(erlang, apply, [F, []])` and records
-                        // `{erlang, apply, 2}`, NOT the closure's own
-                        // `{Mod, '-fun-name-', 0}`. The direct-dispatch
-                        // SpawnIntent::Mfa here carries the closure MFA so the
-                        // child lands on the fun body, so only adopt the
-                        // dispatch MFA when no OTP-visible initial_call was
-                        // pre-seeded.
-                        if proc.initial_call.is_none() {
-                            proc.initial_call = Some(initial_call_mfa);
-                        }
+                    let Some(proc) = self.kernel.table.get_mut(&pid) else {
+                        continue;
+                    };
+                    // Persist the spawn MFA as `initial_call` for
+                    // `process_info(Pid, initial_call)`. OTP records
+                    // this in `rp->u.initial` at spawn time
+                    // (`erts/emulator/beam/erl_bif_info.c`
+                    // `ERTS_PI_IX_INITIAL_CALL`).
+                    //
+                    // A fun spawn (`spawn/1`, `spawn_opt(F, _)`,
+                    // `spawn_monitor/1`) pre-seeds `initial_call` to
+                    // `{erlang, apply, 2}` at the BIF site -- OTP lowers
+                    // those to `spawn(erlang, apply, [F, []])` and records
+                    // `{erlang, apply, 2}`, NOT the closure's own
+                    // `{Mod, '-fun-name-', 0}`. The direct-dispatch
+                    // SpawnIntent::Mfa here carries the closure MFA so the
+                    // child lands on the fun body, so only adopt the
+                    // dispatch MFA when no OTP-visible initial_call was
+                    // pre-seeded.
+                    if proc.initial_call.is_none() {
+                        proc.initial_call = Some(initial_call_mfa);
                     }
-                    // Enqueue at the FRONT of the priority sub-queue so the
-                    // child runs before any process that was already runnable
+                    // Install the Task while the child remains Created, then
+                    // publish Runnable, then seat it at the FRONT of the
+                    // priority sub-queue. `activate_pending_spawn_front` owns
+                    // that exact joined sequence, so every observable Runnable
+                    // BEAM child already has its Task.
+                    //
+                    // The child runs before any process that was already runnable
                     // when the spawn intent was drained.
                     //
                     // OTP semantics: `gen:register_name` (inside
@@ -8537,7 +8561,7 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
-                    self.pool.enqueue_front(pid_term, task, proc_priority);
+                    self.pool.activate_pending_spawn_front(proc, task);
                     // M3: this child is now a candidate for spawn-placement
                     // re-homing (re-homed below iff its pid-id home is a sibling).
                     freshly_spawned.push(pid);
@@ -8977,6 +9001,174 @@ mod migration_locality_tests {
         domain
             .mint_ref([id, 0, 0])
             .expect("active test domain mints a valid ref")
+    }
+
+    /// A published BEAM child remains pending-spawn work until its
+    /// `SpawnIntent` becomes a task. A wake that arrives in that window must
+    /// not classify the child as a lifecycle-only taskless process and answer
+    /// frame introspection with the taskless fallback.
+    #[test]
+    fn created_spawn_intent_child_waits_for_task_before_introspection() {
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let module = scheduler.atom_table().intern("erlang").unwrap();
+        let function = scheduler.atom_table().intern("node").unwrap();
+
+        // The BEAM admission API publishes a lifecycle record and exact
+        // SpawnIntent before a Task exists.
+        let child = scheduler
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending BEAM child admission");
+        assert_eq!(
+            scheduler.process_table().get(&child).unwrap().status,
+            ProcessStatus::Created
+        );
+        assert!(
+            scheduler
+                .process_table()
+                .get(&child)
+                .is_some_and(|process| process.spawn_intent.is_some()),
+            "the Created child must own its SpawnIntent at publication"
+        );
+
+        let reply = IntrospectReply::new();
+        let req_ref = scheduler
+            .process_table()
+            .identity_domain()
+            .mint_ref([9_001, 0, 0])
+            .expect("valid pending-spawn introspection ref");
+        assert!(scheduler.process_table_mut().push_pending_introspect(
+            &child,
+            dreamvm_process::PendingIntrospect {
+                requester: child.clone(),
+                req_ref,
+                items: IntrospectItems::CurrentFunction,
+                reply: reply.clone(),
+            },
+        ));
+        scheduler
+            .process_table_mut()
+            .pending_wakeups
+            .push(child.clone());
+
+        scheduler.drain_table_signal_wakeups();
+
+        assert!(
+            reply.take().is_none(),
+            "Created/PendingSpawn introspection must wait for execution state"
+        );
+        assert!(
+            !scheduler
+                .process_table()
+                .get(&child)
+                .unwrap()
+                .pending_introspect_is_empty(),
+            "the pending request remains owned by the child"
+        );
+        assert!(!scheduler.pool.has_task(&child));
+
+        scheduler.drain_spawn_intents();
+
+        assert_eq!(
+            scheduler.process_table().get(&child).unwrap().status,
+            ProcessStatus::Runnable
+        );
+        assert!(scheduler.pool.has_task(&child));
+        let result = scheduler.run_one();
+        assert!(
+            matches!(result, crate::RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),
+            "the installed child must run normally; got {result:?}"
+        );
+        let result = reply
+            .take()
+            .expect("the task-backed child serves pending introspection");
+        assert!(
+            !matches!(
+                result.view(),
+                ReprView::Tuple(items)
+                    if matches!(items.get(1).map(Term::view), Some(ReprView::Atom(atom)) if atom.atom().as_str() == "undefined")
+            ),
+            "task-backed current_function must not use the frameless fallback: {result:?}"
+        );
+    }
+
+    #[test]
+    fn failed_spawn_intents_close_once_and_release_admission() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        scheduler.set_boot_mode(dreamvm_config::BootMode::Embedded);
+        // Scheduler construction owns one taskless runtime helper. Leave one
+        // additional slot and require every failed child to return that slot.
+        scheduler.process_table().set_max_processes(2);
+
+        let module = scheduler.atom_table().intern("missing_spawn_module").unwrap();
+        let function = scheduler.atom_table().intern("missing_spawn_function").unwrap();
+        let closure = Term::fun(dreamvm_term::FunClosure {
+            module: module.clone(),
+            function: function.clone(),
+            arity: 1,
+            fun_label: 1,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
+        });
+        let badfun = Term::tuple(vec![
+            Term::atom(Atom::known("missing_spawn_module")),
+            Term::atom(Atom::known("missing_spawn_function")),
+        ]);
+        let intents = [
+            dreamvm_process::SpawnIntent::mfa(module, function, Vec::new()),
+            dreamvm_process::SpawnIntent::bad_arity_fun(&closure),
+            dreamvm_process::SpawnIntent::bad_fun_tuple(&badfun),
+        ];
+
+        for intent in intents {
+            let child = scheduler
+                .process_table_mut()
+                .try_spawn_beam(SpawnOpts::default(), intent)
+                .expect("the previous failed child released the sole child slot");
+
+            // Re-publication is idempotent. One consumed intent owns one
+            // canonical close even when multiple producers nominate the pid.
+            scheduler
+                .process_table_mut()
+                .publish_spawn_intent(&child);
+            scheduler
+                .process_table_mut()
+                .publish_spawn_intent(&child);
+            scheduler.drain_spawn_intents();
+            scheduler.drain_spawn_intents();
+
+            assert!(
+                !scheduler.process_table().contains(&child),
+                "a failed pending spawn must leave no lifecycle record"
+            );
+            assert!(!scheduler.pool.has_task(&child));
+            assert!(
+                !scheduler
+                    .process_table()
+                    .live_set_handle()
+                    .contains(&child),
+                "canonical close must remove failed children from the live set"
+            );
+        }
     }
 
     fn route_cases(

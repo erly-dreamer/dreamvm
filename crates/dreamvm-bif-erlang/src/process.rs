@@ -1438,16 +1438,14 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
         None => return Err(Exception::badarg_no_interner()),
     };
 
-    // Spawn the child process (no link, no monitor for the 1-arg form).
-    // `try_spawn_from` records the caller as the spawner so the child
-    // inherits the caller's group leader (OTP `erl_create_process`).
-    let child_erl = match table.try_spawn_from(caller, SpawnOpts::default()) {
+    // Admit the child with its execution payload already installed. Recording
+    // the caller also gives the child OTP's group-leader inheritance.
+    let child_erl = match table.try_spawn_beam_from(caller, SpawnOpts::default(), intent) {
         Ok(pid) => pid,
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
     let child_pid = child_erl.clone();
     let child_pid_term = Term::pid(child_pid.clone());
-    table.set_spawn_intent(&child_erl, intent);
     // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
     seed_fun_initial_call(table, &child_erl);
 
@@ -1686,7 +1684,8 @@ fn bif_spawn_link_1(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let child_erl = match table.try_spawn_link(caller, SpawnOpts::default()) {
+    let intent = SpawnIntent::mfa(mod_idx, fun_idx, env);
+    let child_erl = match table.try_spawn_beam_link(caller, SpawnOpts::default(), intent) {
         Ok(Some(pid)) => pid,
         Ok(None) => return Err(Exception::badarg_no_interner()),
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
@@ -1694,8 +1693,6 @@ fn bif_spawn_link_1(
     let child_pid = child_erl.clone();
     let child_pid_term = Term::pid(child_pid.clone());
 
-    // Record the spawn intent: dispatch the closure body with its captured env.
-    table.set_spawn_intent(&child_erl, SpawnIntent::mfa(mod_idx, fun_idx, env));
     // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
     seed_fun_initial_call(table, &child_erl);
 
@@ -1765,10 +1762,11 @@ fn spawn_mfa(
     };
     let spawn_args = collect_list(&args_term);
 
+    let intent = SpawnIntent::mfa(module_idx, func_idx, spawn_args);
     let erl_pid = if link {
         // `try_spawn_link` returns Err(SpawnLimitError) on system_limit, Ok(None)
         // when the parent is not in the table (programmer error -- should not occur).
-        match table.try_spawn_link(parent_pid, SpawnOpts::default()) {
+        match table.try_spawn_beam_link(parent_pid, SpawnOpts::default(), intent) {
             Ok(Some(pid)) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
             Ok(None) => return Err(Exception::badarg_no_interner()),
@@ -1776,17 +1774,11 @@ fn spawn_mfa(
     } else {
         // No link, but the spawner is still recorded so the child inherits
         // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_from(parent_pid, SpawnOpts::default()) {
+        match table.try_spawn_beam_from(parent_pid, SpawnOpts::default(), intent) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
     };
-
-    // Record the spawn intent.
-    table.set_spawn_intent(
-        &erl_pid,
-        SpawnIntent::mfa(module_idx.clone(), func_idx.clone(), spawn_args.clone()),
-    );
     let child_pid = erl_pid.clone();
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
@@ -1879,16 +1871,16 @@ fn bif_erts_internal_spawn_system_process(
     // The spawner is recorded so the system process inherits the caller's
     // group leader (OTP `erl_create_process`; `erts_internal.erl` spawns
     // system processes from a regular caller context).
-    let erl_pid = match table.try_spawn_from(caller, SpawnOpts::default()) {
+    let intent = SpawnIntent::mfa(module_idx, func_idx, spawn_args);
+    let erl_pid = match table.try_spawn_beam_from(caller, SpawnOpts::default(), intent) {
         Ok(pid) => pid,
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
 
-    // Set the system_process flag and record the spawn intent.
+    // Set the system-process classification before its first scheduler slot.
     if let Some(proc) = table.get_mut(&erl_pid) {
         proc.flags.system_process = true;
     }
-    table.set_spawn_intent(&erl_pid, SpawnIntent::mfa(module_idx, func_idx, spawn_args));
     let spawned_pid = erl_pid.clone();
 
     // Chain B: emit spawn trace if the parent has TRACE_PROCS set. A system
@@ -2034,23 +2026,6 @@ fn bif_spawn_opt_4(
         }
     }
 
-    // Spawn the child.
-    let child_erl = if do_link {
-        match table.try_spawn_link(caller, spawn_opts) {
-            Ok(Some(pid)) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-            Ok(None) => return Err(Exception::badarg_no_interner()),
-        }
-    } else {
-        // No link, but the spawner is still recorded so the child inherits
-        // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_from(caller, spawn_opts) {
-            Ok(pid) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-        }
-    };
-
-    // Record the spawn intent (MFA to execute).
     let module_idx = match module.view() {
         ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
@@ -2059,12 +2034,23 @@ fn bif_spawn_opt_4(
         ReprView::Atom(idx) => idx.clone(),
         _ => unreachable!("validated above"),
     };
-    let spawn_args = collect_list(&args_term);
+    let intent = SpawnIntent::mfa(module_idx, func_idx, collect_list(&args_term));
 
-    table.set_spawn_intent(
-        &child_erl,
-        SpawnIntent::mfa(module_idx, func_idx, spawn_args),
-    );
+    // Admit the child with the MFA already owned by its Created record.
+    let child_erl = if do_link {
+        match table.try_spawn_beam_link(caller, spawn_opts, intent) {
+            Ok(Some(pid)) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+            Ok(None) => return Err(Exception::badarg_no_interner()),
+        }
+    } else {
+        // No link, but the spawner is still recorded so the child inherits
+        // the caller's group leader (OTP `erl_create_process`).
+        match table.try_spawn_beam_from(caller, spawn_opts, intent) {
+            Ok(pid) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+        }
+    };
 
     let child_pid = child_erl.clone();
     let child_pid_term = Term::pid(child_pid.clone());
@@ -2151,12 +2137,12 @@ fn bif_spawn_opt_4(
 /// is_function(F) -> spawn_opt(erlang, apply, [F, []], O)` always
 /// succeeds (returns the pid) and the child crashes with
 /// `{badarity, {F, []}}` on first action. DREAM mirrors this by
-/// creating the child, establishing requested links and monitors,
-/// and immediately calling `exit_process(child, Abnormal({badarity,
-/// {F, []}}))`: the parent sees a real pid synchronously, observers
-/// receive the same `{badarity, {F, []}}` reason they would observe
-/// from OTP, and the propagation runs through the same exit-signal
-/// path used for any other abnormal child exit. The earlier shape
+/// creating the child, establishing requested links and monitors, and
+/// recording a terminal `SpawnIntent::BadArityFun`. The scheduler consumes
+/// that intent at the first admission drain and closes the child through the
+/// ordinary exit path. The parent sees a real pid synchronously, and observers
+/// receive the same `{badarity, {F, []}}` reason they would observe from OTP.
+/// The earlier shape
 /// recorded a synthetic `erlang:apply/2` `SpawnIntent`; that worked
 /// in production where `erlang.beam` is autoloaded but exited the
 /// child with `noproc` in unit tests with no preload (the scheduler
@@ -2220,7 +2206,7 @@ fn bif_spawn_opt_2(
     }
 
     let child_erl = if do_link {
-        match table.try_spawn_link(caller, spawn_opts) {
+        match table.try_spawn_beam_link(caller, spawn_opts, intent) {
             Ok(Some(pid)) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
             Ok(None) => return Err(Exception::badarg_no_interner()),
@@ -2228,7 +2214,7 @@ fn bif_spawn_opt_2(
     } else {
         // No link, but the spawner is still recorded so the child inherits
         // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_from(caller, spawn_opts) {
+        match table.try_spawn_beam_from(caller, spawn_opts, intent) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
@@ -2248,7 +2234,6 @@ fn bif_spawn_opt_2(
         None
     };
 
-    table.set_spawn_intent(&child_erl, intent);
     // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
     seed_fun_initial_call(table, &child_erl);
 
@@ -8345,25 +8330,21 @@ fn bif_erts_internal_spawn_request_4(
         }
     }
 
-    // --- Spawn the child running the MFA (OTP's `spawn_init({M,F,A})`).
+    let intent = SpawnIntent::mfa(module_idx, func_idx, collect_list(&args_term));
+
+    // --- Admit the child running the MFA (OTP's `spawn_init({M,F,A})`).
     let child_erl = if do_link {
-        match table.try_spawn_link(caller, SpawnOpts::default()) {
+        match table.try_spawn_beam_link(caller, SpawnOpts::default(), intent) {
             Ok(Some(pid)) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
             Ok(None) => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        match table.try_spawn_from(caller, SpawnOpts::default()) {
+        match table.try_spawn_beam_from(caller, SpawnOpts::default(), intent) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
     };
-
-    let spawn_args = collect_list(&args_term);
-    table.set_spawn_intent(
-        &child_erl,
-        SpawnIntent::mfa(module_idx, func_idx, spawn_args),
-    );
     let child_pid = child_erl.clone();
 
     // Propagate parent trace flags + emit the spawn trace event (same as the
@@ -16475,8 +16456,8 @@ mod tests {
         // path records `SpawnIntent::BadArityFun { closure: Fun }`; the
         // scheduler drains it on the child's first slot and exits the
         // child with `{badarity, {Fun, []}}`. No erlang.beam autoload
-        // dependency, and the parent observes a real pid (child is
-        // Runnable until drain runs).
+        // dependency, and the parent observes a real pid. The child remains
+        // Created with its pending intent until the scheduler drain runs.
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
         let caller_erl = pt.spawn(SpawnOpts::default());

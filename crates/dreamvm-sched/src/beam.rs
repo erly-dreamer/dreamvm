@@ -4113,6 +4113,22 @@ impl Scheduler {
         };
         let pid_key = pid.clone();
         if self.pool.get_task(&pid).is_none() {
+            // A typed BEAM child is visible as Created/PendingSpawn before its
+            // Task exists. Preserve accepted signals and introspection until
+            // the owner-local spawn-intent activation installs that Task;
+            // classifying it as Taskless here would consume frame work through
+            // the lifecycle-only fallback.
+            if self
+                .kernel
+                .table
+                .get(&pid_key)
+                .is_some_and(|process| {
+                    matches!(&process.status, ProcessStatus::Created)
+                        && process.spawn_intent.is_some()
+                })
+            {
+                return;
+            }
             self.drain_taskless_process_work(&pid);
             // A fiber may have converted a lifecycle signal into a mailbox
             // message and become pollable. Runtime helpers and Rust hosts have
@@ -4456,6 +4472,88 @@ mod tests {
             .callbacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         value.targets.lock().unwrap().push(pid);
+    }
+
+    /// Direct signal wakes can arrive after typed BEAM admission publishes the
+    /// child but before the spawn-intent drain installs its Task. That state is
+    /// PendingSpawn, not Taskless, so frame work must remain parked.
+    #[test]
+    fn wake_for_signal_preserves_pending_spawn_introspection() {
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = sched.atom_table().intern("erlang").unwrap();
+        let function = sched.atom_table().intern("node").unwrap();
+        let child = sched
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending BEAM child admission");
+
+        let reply = IntrospectReply::new();
+        let req_ref = sched
+            .process_table()
+            .identity_domain()
+            .mint_ref([9_003, 0, 0])
+            .expect("valid pending-spawn introspection ref");
+        assert!(sched.process_table_mut().push_pending_introspect(
+            &child,
+            dreamvm_process::PendingIntrospect {
+                requester: child.clone(),
+                req_ref,
+                items: IntrospectItems::CurrentFunction,
+                reply: reply.clone(),
+            },
+        ));
+
+        sched.wake_for_signal(child.clone());
+
+        assert!(
+            reply.take().is_none(),
+            "wake_for_signal must classify PendingSpawn before Taskless"
+        );
+        assert!(
+            !sched
+                .process_table()
+                .get(&child)
+                .unwrap()
+                .pending_introspect_is_empty(),
+            "the child must retain its pending frame request"
+        );
+        assert!(!sched.pool.has_task(&child));
+
+        // An idle drive consumes the indexed intent. The joined activation
+        // installs the Task before publishing Runnable and its queue token.
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert_eq!(
+            sched.process_table().get(&child).unwrap().status,
+            ProcessStatus::Runnable
+        );
+        assert!(sched.pool.has_task(&child));
+        assert!(reply.take().is_none());
+
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),
+            "the activated child must run normally: {result:?}"
+        );
+        let result = reply
+            .take()
+            .expect("the task-backed child serves pending introspection");
+        assert!(
+            !matches!(
+                result.view(),
+                ReprView::Tuple(items)
+                    if matches!(items.get(1).map(Term::view), Some(ReprView::Atom(atom)) if atom.atom().as_str() == "undefined")
+            ),
+            "task-backed current_function must not use the frameless fallback: {result:?}"
+        );
     }
 
     #[test]
@@ -10296,15 +10394,17 @@ mod tests {
         // Create `child` as a raw process entry with a spawn_intent -- this
         // models the state after `bif_spawn_link` returns but before the
         // scheduler has drained the intent into a Task.
-        let child_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-        sched.process_table_mut().set_spawn_intent(
-            &child_pid,
-            dreamvm_process::SpawnIntent::Mfa {
-                module: child_mod_name_idx.clone(),
-                function: child_fn_idx.clone(),
-                args: vec![],
-            },
-        );
+        let child_pid = sched
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module: child_mod_name_idx.clone(),
+                    function: child_fn_idx.clone(),
+                    args: vec![],
+                },
+            )
+            .expect("pending BEAM child admission");
 
         // Slot 1: observer_a runs and exits.  At slot-end, drain_spawn_intents
         // fires: it finds `child` with a pending intent and enqueues it.
@@ -10354,15 +10454,17 @@ mod tests {
             },
             SpawnOpts::default(),
         );
-        let child = sched.process_table_mut().spawn(SpawnOpts::default());
-        assert!(sched.process_table_mut().set_spawn_intent(
-            &child,
-            dreamvm_process::SpawnIntent::Mfa {
-                module: missing_module,
-                function: resident_run,
-                args: vec![],
-            },
-        ));
+        let child = sched
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module: missing_module,
+                    function: resident_run,
+                    args: vec![],
+                },
+            )
+            .expect("pending BEAM child admission");
 
         let result = sched.run_one();
         assert!(
@@ -10464,15 +10566,17 @@ mod tests {
         // Create C1..C10 with spawn_intents (not yet in the task pool).
         let mut child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
-            let pid = sched.process_table_mut().spawn(SpawnOpts::default());
-            sched.process_table_mut().set_spawn_intent(
-                &pid,
-                dreamvm_process::SpawnIntent::Mfa {
-                    module: child_mod_name_idx.clone(),
-                    function: child_fn_idx.clone(),
-                    args: vec![],
-                },
-            );
+            let pid = sched
+                .process_table_mut()
+                .try_spawn_beam(
+                    SpawnOpts::default(),
+                    dreamvm_process::SpawnIntent::Mfa {
+                        module: child_mod_name_idx.clone(),
+                        function: child_fn_idx.clone(),
+                        args: vec![],
+                    },
+                )
+                .expect("pending BEAM child admission");
             child_pids.push(
                 sched
                     .process_table()
@@ -10529,15 +10633,17 @@ mod tests {
 
         let mut d_child_pids: Vec<DreamPid> = Vec::with_capacity(10);
         for _ in 0..10 {
-            let pid = sched.process_table_mut().spawn(SpawnOpts::default());
-            sched.process_table_mut().set_spawn_intent(
-                &pid,
-                dreamvm_process::SpawnIntent::Mfa {
-                    module: d_mod_name_idx.clone(),
-                    function: d_fn_idx.clone(),
-                    args: vec![],
-                },
-            );
+            let pid = sched
+                .process_table_mut()
+                .try_spawn_beam(
+                    SpawnOpts::default(),
+                    dreamvm_process::SpawnIntent::Mfa {
+                        module: d_mod_name_idx.clone(),
+                        function: d_fn_idx.clone(),
+                        args: vec![],
+                    },
+                )
+                .expect("pending BEAM child admission");
             d_child_pids.push(
                 sched
                     .process_table()

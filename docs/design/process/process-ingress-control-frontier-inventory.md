@@ -70,12 +70,16 @@ non-PID owner remains separate.
   `crates/dreamvm-process/src/table.rs`:
   `ProcessTable::{set_max_processes, share_process_admission_with,
   process_admission_handle, spawn, try_spawn, try_spawn_from, spawn_link,
-  try_spawn_link, spawn_impl, try_install_process, install_reserved_process}`.
+  try_spawn_link, try_spawn_beam, try_spawn_beam_from, try_spawn_beam_link,
+  spawn_impl, try_install_process, install_reserved_process}`.
 - **Current authority:** one VM-shared atomic PID generator and one VM-shared
   admission counter feed scheduler-local table installation. A cloneable
   `ProcessAdmissionHandle` lets an off-scheduler producer reserve a slot before
   table installation, while `share_process_admission_with` installs the same
   counter into an empty sibling and `set_max_processes` changes its limit.
+  Typed BEAM admission installs `Created` plus its detached `SpawnIntent` before
+  current directory, table, pending-work, admission, and live-set publication;
+  it no longer retrofits execution intent after the child becomes visible.
   Reservation drop and `release_many` return counts independently of PID and
   directory state. The generator eventually wraps its serial, and no directory
   slot reservation is part of the same transaction.
@@ -1042,8 +1046,8 @@ non-PID owner remains separate.
 - **Current entries:** `crates/dreamvm-sched/src/migration.rs`:
   `MigratableProcess`, `StealState::{probe_for_victim,
   probe_for_push_target}`; `crates/dreamvm-process/src/table.rs`:
-  `ProcessTable::{set_spawn_intent, publish_spawn_intent,
-  take_spawn_intent, pids_with_spawn_intents}`;
+  `ProcessTable::{try_spawn_beam, try_spawn_beam_from, try_spawn_beam_link,
+  publish_spawn_intent, take_spawn_intent, pids_with_spawn_intents}`;
   `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields
   `spawn_placement_enabled` and `spawn_placement_cursor`, plus
   `Scheduler::set_spawn_placement_enabled`;
@@ -1063,7 +1067,8 @@ non-PID owner remains separate.
   boxes the `MigratingProcess` and `Task` separately inside
   `MigratableProcess`, publishes a home override, and sends that split-record
   envelope behind a type-erased move-only payload. Refusal repairs the stolen
-  token. Spawn-intent drain both constructs tasks and uses a mutable
+  token. Typed BEAM admission publishes the child and its indexed intent
+  together. Spawn-intent drain then constructs tasks and uses a mutable
   round-robin cursor to choose fresh placement. Push and offline evacuation
   skip the request leg.
 - **C3 authority:** the destination publishes demand; the source owner selects

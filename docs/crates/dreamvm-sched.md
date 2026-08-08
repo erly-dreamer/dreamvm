@@ -74,8 +74,12 @@ priority, and scheduler bookkeeping. It deliberately does not contain a second
 `Process`. Mailbox, heap, links, monitors, signals, flags, and lifecycle status
 live once, in `ProcessTable`.
 
-ADR 0043 selects the replacement ownership contract without claiming that it
-is implemented. One scheduler-local box owns one `Process`, one
+ADR 0043 selects the replacement ownership contract. The complete boxed
+resident is not implemented, but the typed pending-BEAM-spawn admission slice
+is in production: the process table publishes a `Created` process with its
+detached intent already installed, and the scheduler consumes that intent to
+install a task before making the child runnable. One scheduler-local box
+eventually owns one `Process`, one
 queue-membership state, and one exhaustive `PendingSpawn`, `BeamTask`,
 `Taskless`, `Native`, `RustHost`, or `Fiber` execution kind. Exact-generation
 attachment stores may retain opaque host or thread-affine fiber payloads and
@@ -385,6 +389,17 @@ The process layer defines these internal states:
 Every `Runnable` BEAM process must have exactly one run-queue entry and a
 matching `Task`. Every running or parked BEAM process retains its task in the
 pool. Exit removes both records and all stale queue membership.
+
+The one allowed pre-task BEAM state is `Created/PendingSpawn`. The process table
+already owns its detached spawn intent, but the pool has no task. Wakeup
+classification recognizes that state before the taskless-process branch, so
+accepted introspection and signals wait for the spawn-intent drain. This
+classification applies at table wake drains, ordinary slot-local message wakes,
+direct signal wakes, and the defensive dequeue edge. The spawn-intent drain
+then uses one joined owner-local operation to install the task parked, publish
+`Runnable`, and publish the front run-queue seat in that order. Unresolved MFA
+intents and terminal badarity or badfun intents close through the canonical
+exit path.
 
 Ordinary arrival wakeups must use `Process::wake_eligible()`. It returns true
 only for:

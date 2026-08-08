@@ -1553,6 +1553,17 @@ impl Scheduler {
                     if let Some(task) = self.pool.get_task_mut(&candidate) {
                         break (candidate, task);
                     }
+                    // A Created child with an attached SpawnIntent is not a
+                    // lifecycle-only process. A stale wake token can reach
+                    // this dequeue edge before the slot-tail intent drain;
+                    // leave its pending work parked so activation can install
+                    // the Task before publishing Runnable.
+                    if self.kernel.table.get(&candidate).is_some_and(|process| {
+                        matches!(&process.status, ProcessStatus::Created)
+                            && process.spawn_intent.is_some()
+                    }) {
+                        continue;
+                    }
                     // A lifecycle-only process never runs an interpreter slot.
                     // Serve its native signal stream and frame-less introspection
                     // work on this owner thread, then pull the next queue entry.
@@ -2599,13 +2610,20 @@ impl Scheduler {
                 // lookups per wakeup vs the previous get (check) + get_mut (flip)
                 // + sync_task_priority (get priority) pattern.
                 let mut should_wake = false;
+                let mut pending_spawn = false;
                 let mut prio = dreamvm_process::ProcessPriority::Normal;
-                if let Some(proc) = self.kernel.table.get_mut(&wake_pid)
-                    && proc.wake_eligible()
-                {
-                    proc.status = ProcessStatus::Runnable;
-                    prio = proc.flags.priority;
-                    should_wake = true;
+                if let Some(proc) = self.kernel.table.get_mut(&wake_pid) {
+                    // Classify PendingSpawn before the taskless fallback below.
+                    // A local send can produce an ordinary `ctx.wakeups` entry
+                    // after the child record and intent are published but
+                    // before the slot-tail drain installs its Task.
+                    pending_spawn = matches!(&proc.status, ProcessStatus::Created)
+                        && proc.spawn_intent.is_some();
+                    if proc.wake_eligible() {
+                        proc.status = ProcessStatus::Runnable;
+                        prio = proc.flags.priority;
+                        should_wake = true;
+                    }
                 }
                 if should_wake {
                     // Inline sync_task_priority: the priority was already
@@ -2620,7 +2638,8 @@ impl Scheduler {
                     if let Some(pid) = resident_wake_pid {
                         self.pool.wake(pid);
                     }
-                } else if resident_wake_pid
+                } else if !pending_spawn
+                    && resident_wake_pid
                     .as_ref()
                     .is_none_or(|pid| self.pool.get_task(pid).is_none())
                 {
@@ -5458,6 +5477,84 @@ mod same_process_continuation_tests {
             },
             SpawnOpts::default(),
         )
+    }
+
+    /// The ordinary interpreter `Send` path records a plain entry in
+    /// `ProcessBifCtx::wakeups` when its target is Created/PendingSpawn. The
+    /// slot-tail drain must leave frame work parked until spawn activation
+    /// installs the child's Task; it must not answer through Taskless.
+    #[test]
+    fn slot_local_message_wake_preserves_pending_spawn_introspection() {
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let mut sched = new_scheduler();
+        let module = sched.atom_table().intern("erlang").unwrap();
+        let function = sched.atom_table().intern("node").unwrap();
+        let child = sched
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending BEAM child admission");
+
+        let reply = IntrospectReply::new();
+        let req_ref = sched
+            .process_table()
+            .identity_domain()
+            .mint_ref([9_002, 0, 0])
+            .expect("valid pending-spawn introspection ref");
+        assert!(sched.process_table_mut().push_pending_introspect(
+            &child,
+            dreamvm_process::PendingIntrospect {
+                requester: child.clone(),
+                req_ref,
+                items: IntrospectItems::CurrentFunction,
+                reply: reply.clone(),
+            },
+        ));
+        let sender = spawn_sender_then_wait(&mut sched, "pending_spawn_sender", &child);
+
+        // The sender's real bytecode `Send` produces `ctx.wakeups`; the same
+        // run_one tail drains that vector before it activates spawn intents.
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Waiting(ref pid) if pid == &sender),
+            "the sender must park after producing the slot-local wake: {result:?}"
+        );
+        assert!(
+            reply.take().is_none(),
+            "the ctx.wakeups path must not answer through Taskless"
+        );
+        assert_eq!(
+            sched.process_table().get(&child).unwrap().status,
+            ProcessStatus::Runnable
+        );
+        assert!(
+            sched.pool.has_task(&child),
+            "Runnable publication must follow Task installation"
+        );
+
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),
+            "the activated child must run normally: {result:?}"
+        );
+        let result = reply
+            .take()
+            .expect("the task-backed child serves pending introspection");
+        assert!(
+            !matches!(
+                result.view(),
+                ReprView::Tuple(items)
+                    if matches!(items.get(1).map(Term::view), Some(ReprView::Atom(atom)) if atom.atom().as_str() == "undefined")
+            ),
+            "task-backed current_function must not use the frameless fallback: {result:?}"
+        );
     }
 
     /// At a multi-worker count, a quiet compute process continues inline across

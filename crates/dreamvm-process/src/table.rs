@@ -160,6 +160,18 @@ impl std::fmt::Display for SpawnLimitError {
 
 impl std::error::Error for SpawnLimitError {}
 
+/// Execution state installed before a new process becomes observable.
+///
+/// Legacy direct scheduler and runtime-helper admission retains its immediately
+/// [`ProcessStatus::Runnable`] classification. BEAM spawn BIFs publish a
+/// detached [`SpawnIntent`] first and remain
+/// [`ProcessStatus::Created`] until the scheduler turns that intent into the
+/// process's task.
+enum InitialExecution {
+    Runnable,
+    PendingSpawn(SpawnIntent),
+}
+
 // ---------------------------------------------------------------------------
 // DistSpawnOptions -- the DOP_SPAWN_REQUEST option grammar
 // ---------------------------------------------------------------------------
@@ -6651,7 +6663,7 @@ impl ProcessTable {
     /// Panics when the `+P` process limit is reached ([`SpawnLimitError`]).
     /// Use [`Self::try_spawn`] to handle that case instead of crashing.
     pub fn spawn(&mut self, opts: SpawnOpts) -> Pid {
-        self.spawn_impl(None, opts, false)
+        self.spawn_impl(None, opts, false, InitialExecution::Runnable)
             .expect("ProcessTable::spawn: +P process limit reached; use try_spawn to handle SpawnLimitError")
     }
 
@@ -6667,7 +6679,25 @@ impl ProcessTable {
     ///
     /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
     pub fn try_spawn(&mut self, opts: SpawnOpts) -> Result<Pid, SpawnLimitError> {
-        self.spawn_impl(None, opts, false)
+        self.spawn_impl(None, opts, false, InitialExecution::Runnable)
+    }
+
+    /// Admit a BEAM child with its pending execution payload already owned by
+    /// the process record.
+    ///
+    /// The child is published as [`ProcessStatus::Created`]. The scheduler's
+    /// spawn-intent drain consumes `intent`, installs the sole executable task,
+    /// and transitions the child to [`ProcessStatus::Runnable`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    pub fn try_spawn_beam(
+        &mut self,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Pid, SpawnLimitError> {
+        self.spawn_impl(None, opts, false, InitialExecution::PendingSpawn(intent))
     }
 
     /// Spawn a new process with `parent` recorded as the spawner, WITHOUT
@@ -6694,7 +6724,35 @@ impl ProcessTable {
         parent_pid: &Pid,
         opts: SpawnOpts,
     ) -> Result<Pid, SpawnLimitError> {
-        self.spawn_impl(Some(parent_pid.clone()), opts, false)
+        self.spawn_impl(
+            Some(parent_pid.clone()),
+            opts,
+            false,
+            InitialExecution::Runnable,
+        )
+    }
+
+    /// Admit an unlinked BEAM child while recording its local spawner.
+    ///
+    /// Group-leader and sequential-trace inheritance match
+    /// [`Self::try_spawn_from`], but the child remains
+    /// [`ProcessStatus::Created`] until the scheduler consumes `intent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    pub fn try_spawn_beam_from(
+        &mut self,
+        parent_pid: &Pid,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Pid, SpawnLimitError> {
+        self.spawn_impl(
+            Some(parent_pid.clone()),
+            opts,
+            false,
+            InitialExecution::PendingSpawn(intent),
+        )
     }
 
     /// Spawn a new process and atomically link it to `parent`.
@@ -6713,7 +6771,12 @@ impl ProcessTable {
     pub fn spawn_link(&mut self, parent_pid: &Pid, opts: SpawnOpts) -> Option<Pid> {
         self.resident_pid(parent_pid)?;
         let child_pid = self
-            .spawn_impl(Some(parent_pid.clone()), opts, true)
+            .spawn_impl(
+                Some(parent_pid.clone()),
+                opts,
+                true,
+                InitialExecution::Runnable,
+            )
             .expect("ProcessTable::spawn_link: +P process limit reached; use try_spawn_link to handle SpawnLimitError");
         Some(child_pid)
     }
@@ -6735,7 +6798,41 @@ impl ProcessTable {
         if self.resident_pid(parent_pid).is_none() {
             return Ok(None);
         }
-        let child_pid = self.spawn_impl(Some(parent_pid.clone()), opts, true)?;
+        let child_pid = self.spawn_impl(
+            Some(parent_pid.clone()),
+            opts,
+            true,
+            InitialExecution::Runnable,
+        )?;
+        Ok(Some(child_pid))
+    }
+
+    /// Admit a linked BEAM child with its pending execution payload installed
+    /// before the child is published.
+    ///
+    /// Returns `Ok(Some(pid))` on success, `Ok(None)` when `parent_pid` is not
+    /// resident, and [`SpawnLimitError`] when the `+P` process limit is reached.
+    /// The child remains [`ProcessStatus::Created`] until the scheduler consumes
+    /// `intent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the `+P` process limit is reached.
+    pub fn try_spawn_beam_link(
+        &mut self,
+        parent_pid: &Pid,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Option<Pid>, SpawnLimitError> {
+        if self.resident_pid(parent_pid).is_none() {
+            return Ok(None);
+        }
+        let child_pid = self.spawn_impl(
+            Some(parent_pid.clone()),
+            opts,
+            true,
+            InitialExecution::PendingSpawn(intent),
+        )?;
         Ok(Some(child_pid))
     }
 
@@ -7003,7 +7100,8 @@ impl ProcessTable {
             monitor,
             spawn_opts,
         } = parsed;
-        let child = match self.try_spawn(spawn_opts) {
+        let intent = SpawnIntent::mfa(module, function, args);
+        let child = match self.try_spawn_beam(spawn_opts, intent) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return DistSpawnOutcome::Failed,
         };
@@ -7038,13 +7136,6 @@ impl ProcessTable {
                     .insert(request_ref.clone(), remote_parent.clone());
             }
         }
-        // Detach the args off-heap (see `SpawnIntent::mfa`): the child runs
-        // them on its first slot, after this process's GC may have run.
-        self.set_spawn_intent(
-            &child,
-            crate::process::SpawnIntent::mfa(module, function, args),
-        );
-
         self.pending_wakeups.push(child.clone());
 
         let child = self
@@ -7067,6 +7158,7 @@ impl ProcessTable {
         parent: Option<Pid>,
         opts: SpawnOpts,
         link_to_parent: bool,
+        initial_execution: InitialExecution,
     ) -> Result<Pid, SpawnLimitError> {
         // Check the +P cap before allocating a PID.
         // OTP source: `bif.c::spawn_3` checks `create_process` return value;
@@ -7088,7 +7180,17 @@ impl ProcessTable {
         let mut process =
             Process::new_with_defaults(self.identity_domain.clone(), pid.clone(), opts, &defaults);
         process.parent = parent.clone();
-        process.status = ProcessStatus::Runnable;
+        let pending_spawn = match initial_execution {
+            InitialExecution::Runnable => {
+                process.status = ProcessStatus::Runnable;
+                false
+            }
+            InitialExecution::PendingSpawn(intent) => {
+                process.status = ProcessStatus::Created;
+                process.spawn_intent = Some(intent);
+                true
+            }
+        };
 
         if link_to_parent && let Some(ref p_pid) = parent {
             // Add the link from child to parent before inserting.
@@ -7110,6 +7212,9 @@ impl ProcessTable {
         }
 
         self.processes.insert(local_key, process);
+        if pending_spawn {
+            self.pending_work.spawn_intents.publish(&pid);
+        }
         admission.commit();
         if has_pending_work_limits {
             self.pending_work_limited_processes.insert(local_key);
@@ -7630,9 +7735,9 @@ impl ProcessTable {
 
     /// Iterate the PIDs currently registered in the table.
     ///
-    /// Used by the scheduler's spawn-intent polling: after each slot the
-    /// scheduler walks the table for PIDs that carry a `spawn_intent` and
-    /// don't yet have a Task in the pool, and creates a Task for each.
+    /// Scheduler-wide diagnostics and bounded maintenance passes use this when
+    /// they genuinely need every resident identity. Pending spawn execution is
+    /// served from its mutation-driven index instead of scanning this iterator.
     pub fn iter_pids(&self) -> impl Iterator<Item = Pid> + '_ {
         self.processes.pids()
     }
@@ -7654,17 +7759,6 @@ impl ProcessTable {
                     .unwrap_or(false)
             })
             .count()
-    }
-
-    /// Install a child process's spawn intent and publish it to the scheduler.
-    pub fn set_spawn_intent(&mut self, pid: &Pid, intent: SpawnIntent) -> bool {
-        let Some(proc) = self.get_mut(pid) else {
-            return false;
-        };
-        proc.spawn_intent = Some(intent);
-        let exact_pid = proc.pid.clone();
-        self.pending_work.spawn_intents.publish(&exact_pid);
-        true
     }
 
     /// Re-publish a still-pending spawn intent that could not be consumed yet.
