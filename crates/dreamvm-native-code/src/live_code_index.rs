@@ -470,26 +470,17 @@ mod tests {
     use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 
     use crate::{
-        AbiVersion, ArtifactDimensions, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
-        CompilerIdentity, Fingerprint, NativeDiagnosticMfa, NativeFunctionIdentity,
-        NativeFunctionRole, RuntimeIdentity, TargetSpec,
+        ArtifactDimensions, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
+        CompilerIdentity, Fingerprint, NativeDiagnosticMfa, NativeExecutionProduct,
+        NativeFunctionIdentity, NativeFunctionRole, RuntimeIdentity, TargetSpec,
     };
 
     use super::*;
 
     fn dimensions() -> ArtifactDimensions {
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: AbiVersion::new(1, 2),
-                manifest: 1,
-                lowering: 2,
-                helper: 3,
-                dispatch: 4,
-                admission: 5,
-                deopt: 6,
-                continuation: 7,
-                cost: 8,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 2, 3, 4, 5, 6, 7, 8),
             compiler: CompilerIdentity {
                 backend: "cranelift".to_owned(),
                 version: "0.133.1".to_owned(),

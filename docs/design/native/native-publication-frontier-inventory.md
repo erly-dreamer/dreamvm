@@ -464,25 +464,21 @@ retired generations never receive the capability.
   `emit_static_module_artifact`, and
   `emit_static_module_artifact_with_diagnostics`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
 - Current authority: projection reports a value-only plan. Emission produces an
-  object plus `artifact-manifest-v1` after backend finalization; neither route
-  registers or invokes linked text. The current `artifact-key-v1` cannot express
-  exact `NativeExecutionProduct` identity and is inactive for executable
-  selection under ADR 0042.
-- Identity: product is unproved because `artifact-key-v1` carries no closed
-  product;
-  source is exact raw BEAM; text identity names object contents, not
-  independently owned runtime executable pages; VM/generation none. Compiler,
-  target, ABI, definition, material, and object facts remain useful evidence but
-  do not reconstruct product identity.
-- C4/C5 destination: emit canonical `artifact-key-v2` naming exact
-  `LegacyOwningAbi12` inside `artifact-manifest-v1`. Exact product equality must
-  precede the manifest's runtime, code, and frame provider-prefix checks.
-  Linking or loading then establishes an independently owned `TextArtifact`.
-- Fail closed: `artifact-key-v1` is typed inactive fallback without
-  provider-prefix checks. Synthetic source, absent or unsupported
-  product/target, and ordinary stale fingerprints are non-native fallback. A
-  malformed canonical exact-current `artifact-key-v2` plus
-  `artifact-manifest-v1`, object digest disagreement, or invalid inventory is
+  object plus `artifact-manifest-v1` after backend finalization. Its embedded
+  artifact-key-v2 names exact `LegacyOwningAbi12`; neither route registers or
+  invokes linked text.
+- Identity: product is exact `LegacyOwningAbi12`; source is exact raw BEAM;
+  text identity names object contents, not independently owned runtime
+  executable pages; VM/generation none. Compiler, target, ABI, definition,
+  material, and object facts remain useful evidence but do not establish
+  runtime text or generation identity.
+- C4/C5 destination: retain exact-product key-v2/manifest-v1 emission and make
+  linking or loading establish an independently owned `TextArtifact`.
+- Fail closed: the public projection and emission seams accept one decoded
+  artifact-key-v2 value and compare every dimension with the current provider
+  tuple before planning, including when no definition is admitted. Synthetic
+  source, source disagreement, or any closed-dimension mismatch is a typed
+  emission error. Object digest disagreement or invalid manifest inventory is
   fatal rather than a fallback product.
 - Deletion prerequisite: keep projection and emission. Delete duplicated live
   and object product schemas only after both backends emit the same exact closed
@@ -499,16 +495,15 @@ retired generations never receive the capability.
   plus [`register_static_artifacts`](../../../crates/dreamvm-cli/src/lib.rs).
 - Current authority: the CLI writes exact object/manifest pairs, constructs a
   link plan, emits Rust descriptors for linker-retained entries/materials, and
-  arranges process startup registration. Those current products carry
-  `artifact-key-v1` and therefore cannot establish the selected execution
-  product.
-- Identity: source and `artifact-key-v1` build facts are exact; product is
-  unproved; text becomes final-executable linked sections without an independent
-  runtime text owner; VM/generation none until later catalog binding.
-- C4/C5 destination: materialize canonical `artifact-key-v2` with
-  `artifact-manifest-v1` and exact `LegacyOwningAbi12`, then register linked
-  ranges through a validated, leaseable `TextArtifact` before catalog
-  visibility.
+  arranges process startup registration. Current products carry canonical
+  artifact-key-v2 plus manifest-v1 and exact `LegacyOwningAbi12`. Equal
+  duplicate exact-current registration plans fail assembly.
+- Identity: source, key, and product build facts are exact; text becomes
+  final-executable linked sections without an independent runtime text owner;
+  VM/generation none until later catalog binding.
+- C4/C5 destination: retain canonical exact-product materialization and
+  register linked ranges through a validated, leaseable `TextArtifact` before
+  catalog visibility.
 - Fail closed: `artifact-key-v1` is inactive typed fallback. Absent, stale,
   unsupported product/target, and runtime-fingerprint mismatch remain typed
   non-native fallback. Incomplete or malformed exact-current
@@ -530,21 +525,24 @@ retired generations never receive the capability.
   plus [`PersistentArtifactKey`](../../../crates/dreamvm-native-code/src/artifact.rs)
   and [`ArtifactManifest`](../../../crates/dreamvm-native-code/src/manifest.rs).
 - Current authority: `dreamvm-native-code` validates data-only manifest,
-  entry, material, and artifact relationships. A `StaticEntryDescriptor`
-  contains a linked `NativeEntry`, but validation alone does not create a VM
-  binding.
-- Identity: current source and `artifact-key-v1` facts are exact, but exact
-  `NativeExecutionProduct` is absent; text is a linked function address without
-  an owner identity or lease; VM/generation none.
-- C4/C5 destination: canonical validation decodes `artifact-key-v2` embedded in
-  `artifact-manifest-v1`, requires exact `LegacyOwningAbi12` equality, and only
-  then applies the one `ArtifactAbiRequirements` provider-prefix record. A
+  entry, material, and artifact relationships. It classifies the stable key
+  prefix before complete exact-current validation, requires exact
+  `LegacyOwningAbi12`, compares every key dimension with one complete selected
+  provider tuple, and only then checks the manifest requirements against the
+  concrete runtime, code, and frame prefix headers. A
+  `StaticEntryDescriptor` contains a linked `NativeEntry`, but validation alone
+  does not create a VM binding.
+- Identity: source, artifact-key-v2, and product facts are exact; text is a
+  linked function address without an owner identity or lease; VM/generation
+  none.
+- C4/C5 destination: retain exact-product-before-prefix validation. A
   registration exposes definitions only through a compatible `TextArtifact`.
 - Fail closed: `artifact-key-v1`, absent, stale, inactive, unsupported-product,
-  unsupported-target, and runtime-fingerprint mismatch are typed non-native
-  fallback without a partial registration. Malformed canonical bytes, digest
-  disagreement, missing or dangling inventory, or duplicate exact current
-  catalog/artifact/definition identity is fatal even when duplicate bytes match.
+  complete-dimension mismatch, and provider incompatibility are typed
+  non-native fallback without a partial registration. Malformed canonical
+  bytes, digest disagreement, missing or dangling inventory, or duplicate exact
+  current catalog/artifact/definition identity is fatal even when duplicate
+  bytes match.
 - Deletion prerequisite: keep backend-neutral validation. Remove raw
   `NativeEntry` exposure from registration after definitions resolve through a
   text-owner handle and definition offset.
@@ -554,27 +552,30 @@ retired generations never receive the capability.
 ### N17: process-global retained static catalog installation
 
 - Frontier: `OPEN` because callable linked addresses become discoverable
-  without exact product, text-owner, or VM-generation authority.
+  without text-owner or VM-generation authority.
 - Evidence: [`install_linked_static_artifacts`, `LINKED_STATIC_ARTIFACTS`,
   `StaticArtifactCatalog::reconcile`, and
   `linked_static_artifacts`](../../../crates/dreamvm-jit-cranelift/src/static_catalog.rs).
 - Current authority: one process-global first-wins catalog validates descriptors
-  and indexes registrations by raw BEAM SHA. Each new hook reconciles its own
-  scheduler-local catalog view. Raw source lookup and the current
-  `artifact-key-v1` registration do not prove a selected executable product.
-- Identity: source is exact; product is absent under `artifact-key-v1`; text is
-  a linked process-lifetime address; VM/generation none at installation.
-- C4/C5 destination: catalog validation accepts executable candidates only from
-  canonical `artifact-key-v2` plus `artifact-manifest-v1` with exact
-  `LegacyOwningAbi12`, then applies provider-prefix checks and installs text in
-  an explicit owner. VM hooks receive text/product handles, not a process-global
-  raw catalog, and still need the sealed generation's `BindingOpen`.
+  against the generated executable's complete runtime identity and concrete
+  ABI provider tuple before indexing registrations by raw BEAM SHA. Claimed
+  helper and BIF fingerprints are replaced with the live executable
+  inventories. It admits exact-current key-v2 registrations, retains fixed-size
+  source-addressed typed candidate fallback, and rejects malformed or duplicate
+  exact-current registrations. Each new hook reconciles its own scheduler-local
+  catalog view.
+- Identity: source and product are exact for admitted registrations; text is a
+  linked process-lifetime address; VM/generation none at installation.
+- C4/C5 destination: retain exact-product-before-prefix catalog validation and
+  install text in an explicit owner. VM hooks receive text/product handles, not
+  a process-global raw catalog, and still need the sealed generation's
+  `BindingOpen`.
 - Fail closed: `artifact-key-v1` and absent, stale, inactive, unsupported
-  product/target, or runtime-fingerprint candidates are typed non-native
-  fallback. Malformed or digest-inconsistent exact-current `artifact-key-v2`
-  plus `artifact-manifest-v1` inventory and duplicate exact current catalog,
-  artifact, or definition identities are fatal before any VM observes the
-  catalog.
+  product, complete-dimension mismatch, or provider-incompatible candidates are
+  typed non-native fallback. Malformed or digest-inconsistent exact-current
+  `artifact-key-v2` plus `artifact-manifest-v1` inventory and duplicate exact
+  current catalog, artifact, or definition identities are fatal before any VM
+  observes the catalog.
 - Deletion prerequisite: delete the raw process-global descriptor inventory
   after exact-product text registration and VM-local lookup provide the same
   generated-release behavior.
@@ -592,27 +593,26 @@ retired generations never receive the capability.
   equality, BIF fingerprint, manifest graph, and epoch before and after a
   publication loop. It rebuilds VM-local materials and `CodeBinding` values,
   then installs static entries and eligible dispatch targets inside
-  `LegacyPerHookBindingV1`. Its current `artifact-key-v1` manifest cannot prove
-  exact product and is inactive for the selected replacement executable
-  selector.
-- Identity: source is exact; product is unproved by `artifact-key-v1`; text is
-  a linked `NativeEntry` retained by the executable, not a text lease;
-  VM/generation is inferred from module-table source equality,
+  `LegacyPerHookBindingV1`. Candidate-level key, target, compiler, codegen,
+  helper, and BIF incompatibility stays non-native while preserving the
+  ordinary dynamic JIT policy.
+- Identity: source and `LegacyOwningAbi12` product are exact; text is a linked
+  `NativeEntry` retained by the executable, not a text lease; VM/generation is
+  inferred from module-table source equality,
   `Arc<CodeLoadEpoch>` identity, and numeric epoch.
-- C4/C5 destination: resolve canonical `artifact-key-v2` plus
-  `artifact-manifest-v1`, require exact `LegacyOwningAbi12` before
-  provider-prefix checks, acquire a compatible `TextArtifact`, then request
-  role-typed `BindingOpen` from the scheduler-side owner of the exact
-  `CommittedGenerationSeal`. Materialize literals, imports, helpers, dispatch,
-  and statepoint schema inside one atomic binding transaction and retain
-  `CodeBindingLease` at selection.
-- Fail closed: `artifact-key-v1`, absent, stale, inactive, unsupported
-  product/target, and runtime-fingerprint mismatch are typed non-native
-  fallback. Malformed or duplicate exact-current `artifact-key-v2` plus
-  `artifact-manifest-v1` claims are fatal. Staged, incompletely committed,
-  synthetic, old-as-current, BIF mismatch, epoch movement, tracing rejection,
-  generation retirement, or shutdown abandons the open and publishes no
-  retained target.
+- C4/C5 destination: retain exact-product-before-prefix resolution, acquire a
+  compatible `TextArtifact`, then request role-typed `BindingOpen` from the
+  scheduler-side owner of the exact `CommittedGenerationSeal`. Materialize
+  literals, imports, helpers, dispatch, and statepoint schema inside one atomic
+  binding transaction and retain `CodeBindingLease` at selection.
+- Fail closed: `artifact-key-v1`, absent, stale, inactive, unsupported product,
+  complete-dimension mismatch, and provider incompatibility are typed
+  non-native fallback. Malformed or duplicate exact-current `artifact-key-v2`
+  plus `artifact-manifest-v1` claims are fatal. Staged, incompletely committed,
+  synthetic, old-as-current, and BIF mismatch use the non-suppressing candidate
+  path, preserve ordinary dynamic hotness, and publish no retained target.
+  Epoch movement, tracing rejection, generation retirement, or shutdown also
+  publishes no retained target.
 - Deletion prerequisite: delete source-equality and double-epoch publication as
   authority after the exact binding transaction proves retained ordinary,
   recursive, fused, reload, old-code, and two-VM cases.
@@ -1094,21 +1094,20 @@ retired generations never receive the capability.
   and [`DispatchTable`](../../../crates/dreamvm-jit-cranelift/src/dispatch.rs).
 - Current authority: ADR 0042 names the existing per-hook aggregate
   `LegacyPerHookBindingV1`. It is a documentation classification, not a Rust
-  type, new compatibility layer, or additional runtime owner. C0 retains it as
-  the only current executable-product path and does not promote any component
-  into the selected C4 authority.
+  type, new compatibility layer, or additional runtime owner. It remains the
+  only current executable binding path while the rest of C4 is incomplete.
 - Identity: product is the implicit current `LegacyOwningAbi12` path, while
-  `artifact-key-v1` cannot encode that exact closed product; source is raw or
-  process-local synthetic identity; dynamic text is owned by each hook's
-  `JITModule` and retained static text by the process image; VM/generation is
-  inferred from module/source equality, epoch owner/value, cache, and context
-  ownership rather than `CommittedGenerationSeal`.
+  retained static artifacts now carry that exact product in artifact-key-v2;
+  source is raw or process-local synthetic identity; dynamic text is owned by
+  each hook's `JITModule` and retained static text by the process image;
+  VM/generation is inferred from module/source equality, epoch owner/value,
+  cache, and context ownership rather than `CommittedGenerationSeal`.
 - C4/C5 destination: replace the aggregate with exact
   `NativeExecutionProduct`, independently owned `TextArtifact`, scheduler-owned
   `CommittedGenerationSeal`, late route-typed `BindingOpen`, exact
-  generation-local `CodeBinding`, and typed active/suspended leases. AOT first
-  requires `artifact-key-v2` plus `artifact-manifest-v1` and exact product
-  equality before provider-prefix checks.
+  generation-local `CodeBinding`, and typed active/suspended leases. AOT keeps
+  artifact-key-v2 plus artifact-manifest-v1 exact-product selection before
+  provider-prefix checks and adds independently owned text.
 - Fail closed: no component of the named bridge can mint a seal or open, certify
   product equality, or become a permanent compatibility exception. A stale,
   repeated, purging, retired, wrong-VM, or wrong-route open publishes nothing.

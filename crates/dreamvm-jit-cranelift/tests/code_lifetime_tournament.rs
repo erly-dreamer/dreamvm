@@ -20,7 +20,7 @@ use dreamvm_jit_cranelift::{
 };
 use dreamvm_native_code::{
     ArtifactDimensions, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint,
-    NATIVE_ABI_VERSION, NativeEmissionRecipe, NativeFunctionIdentity, NativeFunctionRole,
+    NativeEmissionRecipe, NativeExecutionProduct, NativeFunctionIdentity, NativeFunctionRole,
     PersistentArtifactKey, RuntimeIdentity, TargetSpec,
 };
 
@@ -32,17 +32,8 @@ fn artifact(seed: u8, producer: &str) -> PersistentArtifactKey {
     PersistentArtifactKey::try_new(
         BeamSourceIdentity::RawBeam(RawBeamSha256::new([seed; 32])),
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: NATIVE_ABI_VERSION,
-                manifest: 1,
-                lowering: 2,
-                helper: 3,
-                dispatch: 4,
-                admission: 5,
-                deopt: 6,
-                continuation: 7,
-                cost: 8,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 2, 3, 4, 5, 6, 7, 8),
             compiler: CompilerIdentity {
                 backend: producer.to_owned(),
                 version: "test-v1".to_owned(),

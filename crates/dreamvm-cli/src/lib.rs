@@ -1692,20 +1692,26 @@ fn initialize_runtime_support() {
 /// Install the retained AOT descriptors linked by a generated executable.
 ///
 /// Structural validation runs before the immutable inventory becomes visible
-/// to scheduler-local native hooks. Runtime admission still reconciles the
-/// exact BIF inventory and committed module generation before publication.
+/// to scheduler-local native hooks. This composition root fingerprints the
+/// exact merged table returned by [`build_bif_table`]. Runtime admission still
+/// reconciles the provider tuple, each hook's BIF inventory, and the committed
+/// module generation before publication.
 ///
 /// # Errors
 ///
-/// Returns [`dreamvm_jit_cranelift::StaticCatalogInstallError::Validation`]
+/// Returns `BifInventory` when the executable's callable BIF table is not
+/// dense; [`dreamvm_jit_cranelift::StaticCatalogInstallError::Validation`]
 /// when a descriptor's embedded manifest, entries, or materials fail to
-/// validate; `DuplicateBeam` when two descriptors name the same raw BEAM
-/// generation; or `AlreadyInstalled` when a different linked static
-/// artifact inventory has already been installed in this process.
+/// validate; `DuplicateArtifact` when exact-current artifact identity is
+/// repeated; `DuplicateBeam` when two descriptors name the same raw BEAM
+/// generation; or `AlreadyInstalled` when a different linked inventory or
+/// provider tuple has already been installed in this process.
 pub fn register_static_artifacts(
     registrations: &'static [&'static dreamvm_native_code::StaticArtifactRegistration],
+    runtime: dreamvm_native_code::RuntimeIdentity,
 ) -> Result<(), dreamvm_jit_cranelift::StaticCatalogInstallError> {
-    dreamvm_jit_cranelift::install_linked_static_artifacts(registrations)
+    let bif_table = build_bif_table();
+    dreamvm_jit_cranelift::install_linked_static_artifacts(registrations, runtime, &bif_table)
 }
 
 /// Run the command-line application with an immutable runtime payload.

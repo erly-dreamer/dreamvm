@@ -12,7 +12,7 @@ use dreamvm_jit_cranelift::{
 };
 use dreamvm_native_code::{
     ArtifactDimensions, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint,
-    NATIVE_ABI_VERSION, NativeEmissionRecipe, NativeFunctionIdentity, NativeFunctionRole,
+    NativeEmissionRecipe, NativeExecutionProduct, NativeFunctionIdentity, NativeFunctionRole,
     PersistentArtifactKey, RuntimeIdentity, TargetSpec,
 };
 
@@ -24,17 +24,8 @@ fn identity() -> ShareableTextIdentity {
     let artifact = PersistentArtifactKey::try_new(
         BeamSourceIdentity::RawBeam(RawBeamSha256::new([0x71; 32])),
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: NATIVE_ABI_VERSION,
-                manifest: 1,
-                lowering: 1,
-                helper: 1,
-                dispatch: 1,
-                admission: 1,
-                deopt: 1,
-                continuation: 1,
-                cost: 1,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 1, 1, 1, 1, 1, 1, 1),
             compiler: CompilerIdentity {
                 backend: "cranelift-shadow".to_owned(),
                 version: "protocol-v1".to_owned(),

@@ -2726,9 +2726,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::{
-        AbiVersion, ArtifactDimensions, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
-        CompilerIdentity, CpuProfile, Fingerprint, NativeFunctionIdentity, NativeFunctionRole,
-        NativeHelper, PersistentArtifactKey, RuntimeIdentity, TargetSpec, helper_abi_fingerprint,
+        ArtifactDimensions, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
+        CompilerIdentity, CpuProfile, Fingerprint, NativeExecutionProduct, NativeFunctionIdentity,
+        NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeIdentity, TargetSpec,
+        helper_abi_fingerprint,
     };
     use dreamvm_loader::RawBeamSha256;
 
@@ -2754,17 +2755,8 @@ mod tests {
                 .insert("has_sse2".to_owned(), "true".to_owned());
         }
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: AbiVersion::new(1, 2),
-                manifest: 1,
-                lowering: 3,
-                helper: 1,
-                dispatch: 2,
-                admission: 4,
-                deopt: 2,
-                continuation: 3,
-                cost: 1,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 3, 1, 2, 4, 2, 3, 1),
             compiler: CompilerIdentity {
                 backend: "cranelift".to_owned(),
                 version: "0.133.1".to_owned(),

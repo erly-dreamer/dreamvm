@@ -16,7 +16,7 @@ use dreamvm_ir::BsMatchCommand;
 #[cfg(test)]
 use dreamvm_native_code::AbiVersion;
 use dreamvm_native_code::{
-    AbiHeader, AbiKind, AbiLayout, AbiRequirement, HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION,
+    AbiHeader, AbiKind, AbiLayout, AbiRequirement, HELPER_CATALOG_VERSION, NativeExecutionProduct,
     NativeTarget, RuntimeHelperBinding, validate_runtime_helper_table,
 };
 use dreamvm_term::Term;
@@ -407,7 +407,7 @@ impl CodeBinding {
             let runtime = Box::new(JitRuntimeCtx {
                 header: AbiHeader::new(
                     AbiKind::RUNTIME_CTX,
-                    NATIVE_ABI_VERSION,
+                    NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                     AbiLayout::of::<JitRuntimeCtx>(),
                 ),
                 epoch_addr: spec
@@ -436,7 +436,7 @@ impl CodeBinding {
                 Box::new(JitCodeCtx {
                     header: AbiHeader::new(
                         AbiKind::CODE_CTX,
-                        NATIVE_ABI_VERSION,
+                        NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                         AbiLayout::of::<JitCodeCtx>(),
                     ),
                     runtime: std::ptr::from_ref(runtimes[index].as_ref()),
@@ -478,7 +478,7 @@ impl CodeBinding {
             code.header
                 .check(AbiRequirement {
                     kind: AbiKind::CODE_CTX,
-                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                     minimum_layout: AbiLayout::of::<JitCodeCtx>(),
                 })
                 .expect("private JIT code context must satisfy the native entry ABI");
@@ -488,7 +488,7 @@ impl CodeBinding {
                 .header
                 .check(AbiRequirement {
                     kind: AbiKind::RUNTIME_CTX,
-                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                     minimum_layout: AbiLayout::of::<JitRuntimeCtx>(),
                 })
                 .expect("private JIT runtime context must satisfy its native ABI");
@@ -689,7 +689,7 @@ mod tests {
         assert!(
             old.check(AbiRequirement {
                 kind: AbiKind::CODE_CTX,
-                minimum_version: NATIVE_ABI_VERSION,
+                minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                 minimum_layout: AbiLayout::of::<JitCodeCtx>(),
             })
             .is_err(),
@@ -697,7 +697,7 @@ mod tests {
         );
         let current = AbiHeader::new(
             AbiKind::CODE_CTX,
-            NATIVE_ABI_VERSION,
+            NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
             AbiLayout::of::<JitCodeCtx>(),
         );
         assert!(
@@ -713,7 +713,7 @@ mod tests {
 
         let truncated = AbiHeader::new(
             AbiKind::CODE_CTX,
-            NATIVE_ABI_VERSION,
+            NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
             AbiLayout::new(
                 std::mem::size_of::<AbiHeader>() as u32,
                 std::mem::align_of::<AbiHeader>() as u32,
@@ -723,7 +723,7 @@ mod tests {
             truncated
                 .check(AbiRequirement {
                     kind: AbiKind::CODE_CTX,
-                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                     minimum_layout: AbiLayout::of::<JitCodeCtx>(),
                 })
                 .is_err(),

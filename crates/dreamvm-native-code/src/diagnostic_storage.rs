@@ -747,31 +747,23 @@ mod tests {
     use dreamvm_loader::RawBeamSha256;
 
     use crate::{
-        AbiVersion, ArtifactDimensions, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity,
-        Fingerprint, NativeCodePlacement, NativeCompilerEvidence, NativeDefinitionDiagnostic,
+        ArtifactDimensions, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint,
+        NativeCodePlacement, NativeCompilerEvidence, NativeDefinitionDiagnostic,
         NativeDiagnosticArtifactKey, NativeDiagnosticBackend, NativeDiagnosticBytes,
         NativeDiagnosticDefinition, NativeDiagnosticMfa, NativeDiagnosticProducerIdentity,
-        NativeDiagnosticText, NativeEmissionRecipe, NativeFunctionIdentity, NativeFunctionRole,
-        NativeMachineSourceRange, NativeRejectionDiagnostic, NativeRejectionPhase,
-        NativeRejectionReason, NativeSourceId, NativeSourceLocation, NativeSourceSite,
-        PersistentArtifactKey, RuntimeIdentity, TargetSpec, helper_abi_fingerprint,
+        NativeDiagnosticText, NativeEmissionRecipe, NativeExecutionProduct, NativeFunctionIdentity,
+        NativeFunctionRole, NativeMachineSourceRange, NativeRejectionDiagnostic,
+        NativeRejectionPhase, NativeRejectionReason, NativeSourceId, NativeSourceLocation,
+        NativeSourceSite, PersistentArtifactKey, RuntimeIdentity, TargetSpec,
+        helper_abi_fingerprint,
     };
 
     use super::*;
 
     fn dimensions() -> ArtifactDimensions {
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: AbiVersion::new(1, 2),
-                manifest: 1,
-                lowering: 3,
-                helper: 1,
-                dispatch: 2,
-                admission: 4,
-                deopt: 2,
-                continuation: 3,
-                cost: 1,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 3, 1, 2, 4, 2, 3, 1),
             compiler: CompilerIdentity {
                 backend: "cranelift".to_owned(),
                 version: "0.133.1".to_owned(),

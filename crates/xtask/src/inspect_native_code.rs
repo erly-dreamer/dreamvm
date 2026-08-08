@@ -9,8 +9,8 @@ use dreamvm_native_code::{
     NATIVE_DIAGNOSTIC_ENCODING_VERSION, NATIVE_DIAGNOSTIC_SCHEMA_VERSION, NativeCodePlacement,
     NativeDefinitionDiagnostic, NativeDiagnosticBackend, NativeDiagnosticProduct,
     NativeDiagnosticRecord, NativeDiagnosticRelocationTarget, NativeDiagnosticValue,
-    NativeEmissionRecipe, NativeFunctionIdentity, NativeFunctionRole, NativeSemanticDecision,
-    NativeSourceLocation, ObjectFormat,
+    NativeEmissionRecipe, NativeExecutionProduct, NativeFunctionIdentity, NativeFunctionRole,
+    NativeSemanticDecision, NativeSourceLocation, ObjectFormat,
 };
 
 const DEFAULT_OBJDUMP: &str = "objdump";
@@ -695,22 +695,26 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
     let schemas = dimensions.schemas;
     line(
         output,
-        &format!("{prefix}.schema.native-abi"),
-        format_args!(
-            "{}.{}",
-            schemas.native_abi.major(),
-            schemas.native_abi.minor()
-        ),
+        &format!("{prefix}.product"),
+        match dimensions.product {
+            NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
+        },
+    );
+    let provider_abi = dimensions.product.abi_version();
+    line(
+        output,
+        &format!("{prefix}.provider-abi"),
+        format_args!("{}.{}", provider_abi.major(), provider_abi.minor()),
     );
     for (name, value) in [
-        ("manifest", schemas.manifest),
-        ("lowering", schemas.lowering),
-        ("helper", schemas.helper),
-        ("dispatch", schemas.dispatch),
-        ("admission", schemas.admission),
-        ("deopt", schemas.deopt),
-        ("continuation", schemas.continuation),
-        ("cost", schemas.cost),
+        ("manifest", schemas.manifest()),
+        ("lowering", schemas.lowering()),
+        ("helper", schemas.helper()),
+        ("dispatch", schemas.dispatch()),
+        ("admission", schemas.admission()),
+        ("deopt", schemas.deopt()),
+        ("continuation", schemas.continuation()),
+        ("cost", schemas.cost()),
     ] {
         line(output, &format!("{prefix}.schema.{name}"), value);
     }
@@ -1113,7 +1117,7 @@ mod tests {
 
     use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
     use dreamvm_native_code::{
-        AbiVersion, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint,
+        ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint,
         NativeCompilerEvidence, NativeDiagnosticArtifactKey, NativeDiagnosticBackend,
         NativeDiagnosticBytes, NativeDiagnosticDefinition, NativeDiagnosticMfa,
         NativeDiagnosticProducerIdentity, NativeDiagnosticRelocation,
@@ -1126,17 +1130,8 @@ mod tests {
 
     fn dimensions() -> ArtifactDimensions {
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: AbiVersion::new(1, 2),
-                manifest: 1,
-                lowering: 3,
-                helper: 1,
-                dispatch: 2,
-                admission: 4,
-                deopt: 2,
-                continuation: 3,
-                cost: 1,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 3, 1, 2, 4, 2, 3, 1),
             compiler: CompilerIdentity {
                 backend: "cranelift".to_owned(),
                 version: "0.133.1".to_owned(),
@@ -1322,6 +1317,10 @@ mod tests {
         let second = inspect_native_code(&options).unwrap();
         assert_eq!(first, second);
         assert!(first.contains("[shared-product-identity]"));
+        assert!(first.contains("producer.product: LegacyOwningAbi12"));
+        assert!(first.contains("producer.provider-abi: 1.2"));
+        assert!(first.contains("comparison.product: LegacyOwningAbi12"));
+        assert!(first.contains("comparison.provider-abi: 1.2"));
         assert!(first.contains("source[0]: beam-offset=41"));
         assert!(first.contains("source[1]: synthetic=Guard nearest-beam-offset=41"));
         assert!(first.contains("producer.compiler.version: \"0.133.1\""));

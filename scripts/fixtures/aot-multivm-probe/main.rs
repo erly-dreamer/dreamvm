@@ -871,7 +871,7 @@ fn run() -> Result<(), String> {
     let _ = dreamvm_logging::init(dreamvm_logging::Format::Json, "warn");
     let started = Instant::now();
     let install_started = Instant::now();
-    dreamvm_cli::register_static_artifacts(aot::linked_artifacts())
+    dreamvm_cli::register_static_artifacts(aot::linked_artifacts(), aot::runtime_identity())
         .map_err(|error| format!("cannot install linked static artifacts: {error}"))?;
     let catalog_install_us = elapsed_us(install_started);
     if args.execution != Execution::Interpreter {

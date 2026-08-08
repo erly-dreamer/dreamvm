@@ -186,12 +186,13 @@ LegacyPerHookBindingV1
 ```
 
 This is a documentation name, not a production type or new compatibility
-layer. It remains the only executable product path during C0.
+layer. It remains the only executable product path during the current C4
+artifact-selection slice.
 
 | Bridge or ceiling | C0 disposition | C4 deletion and evidence gate |
 | --- | --- | --- |
 | `LegacyPerHookBindingV1` | Retain unchanged and classify as `LegacyOwningAbi12` | Delete after a VM-local scheduler-shared text owner and real late `BindingOpen` publish exact-generation bindings on every route; the binding table also rejects concurrent or repeated opens for an already-published route independently of each token's one-shot state |
-| Artifact-key-v1 executable selection | Treat as unable to prove the selected persistent product | Remove from executable selection after key-v2 production, canonical decode, manifest-v1 join, stale fallback, malformed-current, and duplicate-current tests pass |
+| Artifact-key-v1 executable selection | Typed inactive fallback; it cannot prove the selected persistent product | Key-v2 production, canonical decode, manifest-v1 join, stale fallback, malformed-current, and duplicate-current rejection are active; retain key-v1 prefix classification only for source-addressable fallback |
 | Raw source identity used as generation shorthand | Forbid in contracts and new identities | Remove from cache and publication authority after two identical loads in one VM and identical loads in two VMs prove separate bindings while sharing eligible text |
 | Per-hook retained static binding | Keep inside the named bridge | Delete after startup catalog, current/old, reload, linked AOT, late registration, and scheduler-sharing routes use one open transaction |
 | Raw-address registry and retirement graveyard | Keep only as current safety backstops | Delete after active helper, exit, statepoint, parent, suspended, purge, tracing, deopt, and shutdown leases conserve exactly |
@@ -234,15 +235,16 @@ dispatch authority.
 
 ## Documentation and activation boundary
 
-This C0 slice selects architecture and deletion evidence only. It does not:
+The C0 slice selected architecture and deletion evidence. The first C4 slice
+now activates `NativeExecutionProduct`, artifact-key-v2, manifest-v1 joining,
+and typed catalog classification. It does not:
 
-- add or change code;
-- implement artifact-key-v2 or `BindingOpen`;
+- implement `BindingOpen`;
 - activate ABI major 2 or an `ExecutionWordV1` native product;
 - claim that a VM-local shared text owner or generation binding exists;
-- change a public guide, CLI, SDK, or application workflow; or
+- change a public guide, SDK, or application workflow; or
 - alter term or runtime boundary schemas owned by ADR 0041.
 
-Production status changes only with the C4 and C5 implementation, evidence,
-bridge deletion, and documentation updates required by the ceiling-removal
-plan.
+Remaining text ownership, binding, and statepoint production status changes
+only with the later C4 and C5 implementation, evidence, bridge deletion, and
+documentation updates required by the ceiling-removal plan.

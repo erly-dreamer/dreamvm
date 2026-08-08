@@ -5,8 +5,10 @@ boundary and the conditions for reopening public support. This scope remains
 authoritative for the crate's contract.
 The selected
 [native execution contract](../design/native/native-execution-contract.md)
-defines the later executable-product and generation-binding join. It changes
-no current crate implementation or public AOT status.
+defines the executable-product and generation-binding join. This crate now
+implements its closed product, persistent key, and catalog-classification
+vocabulary; later VM-local binding authorities remain outside this slice.
+Public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -31,8 +33,9 @@ native code.
 - Typed `NativeHelper` operations with explicit persistent ordinals, one pinned
   calling-signature ID, the append-only catalog version, runtime bindings, and
   complete table validation without exposing current JIT shim names.
-- `PersistentArtifactKey`, its exact value-only dimensions, canonical binary
-  encoding and strict decoder, runtime-archive identities, and digest.
+- `NativeExecutionProduct` and `PersistentArtifactKey`, including the exact
+  value-only artifact-key-v2 dimensions, canonical binary encoding and strict
+  decoder, runtime-archive identities, and digest.
 - `ArtifactManifest`, its exact versioned canonical encoding, bounded strict
   decoder, finished-object identity, runtime ABI requirements, complete closed
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
@@ -88,14 +91,19 @@ native code.
   canonical manifest and requires the exact artifact digest, catalog entry
   identities and dense order, and every material definition, ordinal, length,
   and digest before returning a validated registration value. No process-wide
-  registry is installed by this crate.
+  registry is installed by this crate. Early envelope and key-prefix
+  classification keeps key-v1 and unsupported-product candidates
+  source-addressable without inspecting their remaining bytes. Exact-current
+  key-v2 claims must match the complete selected dimension tuple, receive
+  complete manifest, digest, and inventory validation, and satisfy the
+  concrete provider headers before becoming visible.
 
-## Selected C0 execution-product ownership
+## Active execution-product and artifact classification
 
-ADR 0042 assigns this crate the future backend-neutral vocabulary for a closed
-`NativeExecutionProduct` and artifact-key-v2. The names in this section are
-selected continuation work, not implemented API or current definition-of-done
-completion.
+ADR 0042 assigns this crate the backend-neutral vocabulary for the closed
+`NativeExecutionProduct` and artifact-key-v2. That vocabulary and its typed
+catalog classification are implemented here. The VM-local seal, binding-open,
+and text-ownership work remains continuation work.
 
 - `LegacyOwningAbi12` is the only executable product. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,
@@ -111,9 +119,10 @@ completion.
   product or key.
 - ADR 0041's term-storage owners are transitive runtime admission gates, not
   persistent axes unless later lowering makes one code-affecting.
-- Key-v1, absent, stale, inactive, and unsupported artifacts use typed
-  non-native fallback. Malformed or duplicate artifacts claiming the exact
-  current key-v2/manifest-v1 product fail catalog validation.
+- Key-v1, stale, inactive, unsupported-product, target, compiler, codegen, and
+  runtime-fingerprint candidates use fixed-size typed `CandidateFallback`
+  reasons. Malformed or duplicate artifacts claiming the exact current
+  key-v2/manifest-v1 product fail catalog validation.
 
 This crate owns none of `CommittedGenerationSeal`, `BindingOpen`,
 `CodeBinding`, or their VM-local identities. It supplies value-only product,
@@ -173,9 +182,10 @@ key, manifest, and descriptor inputs to their runtime owners.
 - The helper ABI has one canonical fingerprint over its version, dense
   ordinals, and signature identifiers. Function addresses and Rust symbol
   names never participate.
-- The current artifact-key-v1 accepts raw BEAM identity, rejects Synthetic
-  identity, and canonically covers every code-, target-, runtime-, and
-  cost-relevant dimension accepted by ADR 0038.
+- The current artifact-key-v2 accepts raw BEAM identity, rejects Synthetic
+  identity, names exactly `LegacyOwningAbi12`, and canonically covers every
+  code-, target-, runtime-, and cost-relevant dimension. ABI provider-prefix
+  requirements remain solely in manifest-v1.
 - Canonical encoding and digest tests are insensitive to map/set insertion
   order and allocation addresses, and sensitive to target/ISA changes.
 - A manifest retains the complete persistent key and binds it to the exact
@@ -198,7 +208,15 @@ key, manifest, and descriptor inputs to their runtime owners.
   not depend on atom text, inventory/traversal order, allocation addresses, or
   a process-global counter. A shared fused SCC body uses its minimum member
   entry label, not the requested head, as its order-independent identity.
-- Unsupported target profiles return structured reasons.
+- Unsupported target profiles return structured reasons during emission.
+- Static registration classification leaves source-addressable key-v1 and
+  unsupported-product tails untouched. Every exact-key dimension is compared
+  with one complete selected provider tuple, and stale values collapse to a
+  fixed-size dimension kind rather than retaining decoded strings, maps, or
+  sets. After exact product and dimension equality, classification checks the
+  manifest's runtime, code, and frame prefix requirements against concrete
+  provider headers before visibility. It rejects malformed, digest-invalid,
+  inventory-invalid, or duplicate exact-current claims.
 - Canonical keys distinguish baseline, explicitly named native CPU, and
   host-detected feature profiles. The host-detected form round-trips its named
   detector and effective ISA flags but remains outside static target support.
@@ -206,8 +224,10 @@ key, manifest, and descriptor inputs to their runtime owners.
   validated catalog definitions and typed materials to canonical symbols,
   definition identities, and dense ordinals. Descriptors carry the embedded
   canonical manifest and linked material slices; validation rejects malformed,
-  stale, incomplete, or reordered entry and material inventories. This crate
-  contains no global registry, generation publisher, or execution path.
+  incomplete, or reordered entry and material inventories. Classification
+  rejects stale provider dimensions before a validated registration becomes
+  visible. This crate contains no global registry, generation publisher, or
+  execution path.
 - The feature-gated runtime observer admits at most one exact selector and
   masks mismatched nested scopes before restoring their parent. Dropping its
   RAII owner disables outstanding scopes and releases the slot. Feature-off

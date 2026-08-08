@@ -10,7 +10,9 @@ defines the later closed-product and VM-generation binding replacement. The
 applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
 to every current route that C4 must bind or make incapable of publication.
-This work does not change the current executable path.
+Artifact-key-v2 and typed candidate fallback are active. This work preserves
+the current `LegacyOwningAbi12` executable path and does not implement the
+later text owner, generation seal, or binding open.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -330,9 +332,12 @@ complete admitted definition graph for one exact module as a single
 object-plus-manifest product. `emit_static_module_artifact` is the production
 assembly seam: its caller supplies the complete persistent key, and one opaque
 error preserves planning, consumer, lowering, final-ELF, and manifest
-rejections without exposing private graph or backend types. A valid exact
-module whose plan admits no native definitions returns no product and remains
-interpreter-only; the backend does not fabricate an empty object or manifest.
+rejections without exposing private graph or backend types. Projection and
+emission compare every publicly constructible key dimension with the current
+provider tuple before planning. A valid exact module whose plan admits no
+native definitions returns no product and remains interpreter-only; an empty
+plan cannot bypass that closed-schema check, and the backend does not fabricate
+an empty object or manifest.
 A returned value keeps object bytes and manifest together and provides
 borrowing access or one consuming split for the assembly driver.
 `static_artifact_key` keeps the exact Cranelift version, schema versions,
@@ -526,9 +531,9 @@ indexes candidates by raw BEAM digest.
 
 That digest index is VM-neutral candidate discovery only. It neither identifies
 a code-server generation nor authorizes a runtime binding. Under ADR 0042,
-executable persistent selection first requires artifact-key-v2 and exact
-`LegacyOwningAbi12` equality; a later one-shot binding open joins compatible
-text to one fully committed VM generation.
+executable persistent selection now requires artifact-key-v2 and exact
+`LegacyOwningAbi12` equality before provider-prefix checks. A later one-shot
+binding open will join compatible text to one fully committed VM generation.
 
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
@@ -975,9 +980,11 @@ it writes its fixed initial member only when the frame has no preseeded entry
 label, then calls the private fused body through its bound local context.
 Groups outside typed-hot admission receive no resume publication. A BIF
 mismatch, rejected entry, unsupported role, staged candidate, old generation,
-or absent artifact does not run retained text. Exact-artifact
-incompatibilities are typed bytecode fallback; an absent artifact leaves the
-ordinary JIT policy unchanged. Separate generated release probes execute the
+or absent artifact does not run retained text. Source-addressed inactive,
+stale, unsupported, and runtime-fingerprint candidate fallback leaves the
+ordinary dynamic JIT hotness and compiler policy active without marking its
+cache entry interpreter-only. Exact entry/binding incompatibilities remain
+typed bytecode fallback. Separate generated release probes execute the
 committed `trace_events` ordinary entry and `rec_mutual` fused entry and compare
 their results with the pinned C BEAM installation. Focused lifecycle tests use
 the real recursive fixture to prove reload and delete cannot republish an old
@@ -1005,8 +1012,9 @@ publishes no retained text, preserves the pre-replay budget, and returns
 the same AOT-first ordering: retained `add/2` runs without populating the dynamic
 process cache, while rejected `apply_badarity/0` remains typed fallback instead
 of compiling replacement text. That process path also records staged candidates
-and replaced retained generations as typed generation fallback before dynamic
-cache admission, leaving exact bytecode to own execution and reductions.
+and replaced retained generations as typed candidate fallback without marking
+the dynamic cache interpreter-only. Exact bytecode owns execution and
+reductions until ordinary dynamic hotness admits replacement text.
 An epoch move during ordinary, recursive, or fused process-path binding
 publishes neither retained nor dynamic text; the next exact-current call
 rebuilds the retained binding or complete recursive group and executes it.

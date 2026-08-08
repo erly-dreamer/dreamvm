@@ -28,7 +28,7 @@
 //! owner supplies the Y stack. Pointers to both homes are stored in the frame
 //! so shim functions can access them without additional ABI arguments.
 
-use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, NATIVE_ABI_VERSION};
+use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, NativeExecutionProduct};
 use dreamvm_term::Term;
 
 #[cfg(feature = "unsafe-jit")]
@@ -142,7 +142,7 @@ impl JitFrame {
     pub fn abi_header() -> AbiHeader {
         AbiHeader::new(
             AbiKind::NATIVE_FRAME,
-            NATIVE_ABI_VERSION,
+            NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
             AbiLayout::of::<Self>(),
         )
     }

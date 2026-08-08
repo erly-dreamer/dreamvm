@@ -82,26 +82,28 @@ use cranelift_object::object::{
     RelocationTarget, SectionIndex, SectionKind, SymbolIndex, SymbolKind, SymbolScope,
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_native_code::CandidateFallback;
 use dreamvm_native_code::{
-    ARTIFACT_MANIFEST_ENCODING_VERSION, AbiKind, AbiLayout, AbiRequirement,
-    ArtifactAbiRequirements, ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
-    ArtifactDefinitionLinkage, ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest,
-    ArtifactManifest, ArtifactManifestError, ArtifactMaterial, ArtifactMaterialKind,
-    ArtifactObjectIdentity, ArtifactRelocation,
+    ARTIFACT_MANIFEST_ENCODING_VERSION, AbiHeader, AbiKind, AbiLayout, ArtifactAbiRequirements,
+    ArtifactCallConvention as ManifestCallConvention, ArtifactDefinition,
+    ArtifactDefinitionLinkage, ArtifactDimensionKind, ArtifactDimensions, ArtifactFunctionSymbol,
+    ArtifactKeyDigest, ArtifactManifest, ArtifactManifestError, ArtifactMaterial,
+    ArtifactMaterialKind, ArtifactObjectIdentity, ArtifactRelocation,
     ArtifactRelocationEncoding as ManifestRelocationEncoding, ArtifactRelocationKind,
     ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
-    HELPER_CATALOG_VERSION, NATIVE_ABI_VERSION, NativeCodePlacement, NativeCompilerEvidence,
+    HELPER_CATALOG_VERSION, NativeCodePlacement, NativeCompilerEvidence,
     NativeDefinitionDiagnostic, NativeDiagnosticArtifactKey, NativeDiagnosticBackend,
     NativeDiagnosticBytes, NativeDiagnosticDefinition, NativeDiagnosticMfa,
     NativeDiagnosticProducerIdentity, NativeDiagnosticProduct, NativeDiagnosticRecord,
     NativeDiagnosticRelocation, NativeDiagnosticRelocationKind, NativeDiagnosticRelocationTarget,
-    NativeDiagnosticText, NativeDiagnosticValue, NativeEmissionRecipe, NativeExitKind,
-    NativeFunctionIdentity, NativeFunctionRole, NativeGuardDisposition, NativeGuardKind,
-    NativeHelper, NativeMachineSourceRange, NativeRejectionDiagnostic, NativeRejectionPhase,
-    NativeRejectionReason, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
-    NativeSourceSite, NativeTypeFact, NativeTypeFactId, ObjectFormat, PersistentArtifactError,
-    PersistentArtifactKey, RuntimeHelperBinding, RuntimeIdentity, SyntheticSourceKind, TargetSpec,
-    UnsupportedTarget,
+    NativeDiagnosticText, NativeDiagnosticValue, NativeEmissionRecipe, NativeExecutionProduct,
+    NativeExitKind, NativeFunctionIdentity, NativeFunctionRole, NativeGuardDisposition,
+    NativeGuardKind, NativeHelper, NativeMachineSourceRange, NativeRejectionDiagnostic,
+    NativeRejectionPhase, NativeRejectionReason, NativeSemanticDecision, NativeSourceId,
+    NativeSourceLocation, NativeSourceSite, NativeTypeFact, NativeTypeFactId, ObjectFormat,
+    PersistentArtifactError, PersistentArtifactKey, RuntimeHelperBinding, RuntimeIdentity,
+    StaticArtifactProvider, SyntheticSourceKind, TargetSpec, UnsupportedTarget,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeEntry, NativeFrame, NativeTarget};
@@ -383,7 +385,7 @@ impl NativeDiagnosticBatch {
             let (record, current_native) = capture.finish()?;
             self.push_record(record)?;
             self.current_native_definitions.push(current_native);
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "test-observability"))]
         self.push_record(capture.finish()?)
@@ -3539,6 +3541,10 @@ enum ArtifactObjectError {
     SourceMismatch,
     #[error("artifact consumer digest does not match the complete persistent key")]
     ArtifactIdentityMismatch,
+    #[error("artifact key differs from the current provider at {kind:?}")]
+    DimensionMismatch { kind: ArtifactDimensionKind },
+    #[error(transparent)]
+    InvalidBifInventory(#[from] crate::static_catalog::StaticBifInventoryError),
     #[error("artifact compiler identity is not the accepted Cranelift {expected} baseline")]
     UnsupportedCompiler { expected: &'static str },
     #[error("artifact code-generation policy is not the initial static-object policy")]
@@ -3677,6 +3683,20 @@ fn baseline_object_module(
     let mut builder = ObjectBuilder::new(isa, object_name, default_libcall_names())?;
     builder.per_function_section(true);
     Ok(ObjectModule::new(builder))
+}
+
+fn validate_current_static_artifact_key(
+    key: &PersistentArtifactKey,
+    bif_table: &BifTable,
+) -> Result<(), ArtifactObjectError> {
+    let mut runtime = key.dimensions().runtime.clone();
+    runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
+    runtime.bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table)?;
+    let provider = current_static_artifact_provider(runtime);
+    if let Some(kind) = key.dimensions().first_mismatch(provider.dimensions()) {
+        return Err(ArtifactObjectError::DimensionMismatch { kind });
+    }
+    Ok(())
 }
 
 type SerializedArtifactInventory =
@@ -4541,28 +4561,56 @@ fn lower_artifact_definition(
     }
 }
 
-fn artifact_abi_requirements() -> ArtifactAbiRequirements {
-    let requirement = |kind, minimum_layout| AbiRequirement {
-        kind,
-        minimum_version: NATIVE_ABI_VERSION,
-        minimum_layout,
-    };
-    ArtifactAbiRequirements::new(
-        requirement(
+fn current_static_artifact_dimensions(runtime: RuntimeIdentity) -> ArtifactDimensions {
+    ArtifactDimensions {
+        product: NativeExecutionProduct::LegacyOwningAbi12,
+        schemas: ArtifactSchemaVersions::new(
+            ARTIFACT_MANIFEST_ENCODING_VERSION,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+        ),
+        compiler: CompilerIdentity {
+            backend: "cranelift".to_owned(),
+            version: cranelift_object::VERSION.to_owned(),
+            shared_flags: BTreeMap::new(),
+        },
+        target: TargetSpec::baseline_x86_64_linux(),
+        codegen: CodegenPolicy::initial_static_object(),
+        runtime,
+    }
+}
+
+pub(crate) fn current_static_artifact_provider(runtime: RuntimeIdentity) -> StaticArtifactProvider {
+    let product = NativeExecutionProduct::LegacyOwningAbi12;
+    StaticArtifactProvider::new(
+        current_static_artifact_dimensions(runtime),
+        AbiHeader::new(
             AbiKind::RUNTIME_CTX,
+            product.abi_version(),
             AbiLayout::of::<crate::context::JitRuntimeCtx>(),
         ),
-        requirement(
+        AbiHeader::new(
             AbiKind::CODE_CTX,
+            product.abi_version(),
             AbiLayout::of::<crate::context::JitCodeCtx>(),
         ),
-        requirement(
+        AbiHeader::new(
             AbiKind::NATIVE_FRAME,
+            product.abi_version(),
             AbiLayout::of::<crate::frame::JitFrame>(),
         ),
         HELPER_CATALOG_VERSION,
         u32::try_from(NativeHelper::COUNT).expect("native helper count fits its ABI field"),
     )
+}
+
+fn artifact_abi_requirements(key: &PersistentArtifactKey) -> ArtifactAbiRequirements {
+    current_static_artifact_provider(key.dimensions().runtime.clone()).requirements()
 }
 
 fn artifact_manifest_from_inspection(
@@ -4605,7 +4653,7 @@ fn artifact_manifest_from_inspection(
     let manifest = ArtifactManifest::try_new(
         key.clone(),
         ArtifactObjectIdentity::from_bytes(bytes),
-        artifact_abi_requirements(),
+        artifact_abi_requirements(key),
         definitions,
         plan.rejected_entries.iter().copied().collect(),
         inspected.relocations.clone(),
@@ -4659,6 +4707,7 @@ fn emit_artifact_module_product_with_key_and_diagnostics(
     if plan.artifact_key.digest() != key.digest() {
         return Err(ArtifactObjectError::ArtifactIdentityMismatch);
     }
+    validate_current_static_artifact_key(key, bif_table)?;
     let mut object_module = baseline_object_module(key)?;
     let producer = diagnostics.as_ref().map(|batch| {
         diagnostic_producer(
@@ -4878,6 +4927,8 @@ pub fn project_static_module_aot(
     key: &PersistentArtifactKey,
     bif_table: &BifTable,
 ) -> Result<StaticModuleAotProjection, StaticArtifactEmissionError> {
+    validate_current_static_artifact_key(key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
     let graph = ArtifactModulePlan::new(module, key, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)?;
     let product = if graph.definitions.is_empty() {
@@ -4991,6 +5042,8 @@ pub fn emit_static_module_artifact(
     key: &PersistentArtifactKey,
     bif_table: &BifTable,
 ) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
+    validate_current_static_artifact_key(key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
     let graph = ArtifactModulePlan::new(module, key, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)?;
     if graph.definitions.is_empty() {
@@ -5022,6 +5075,8 @@ pub fn emit_static_module_artifact_with_diagnostics(
     bif_table: &BifTable,
     diagnostics: &mut NativeDiagnosticBatch,
 ) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
+    validate_current_static_artifact_key(key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
     let graph = ArtifactModulePlan::new(module, key, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)?;
     record_selected_static_rejection(module, key, &graph, diagnostics)
@@ -5112,30 +5167,7 @@ pub fn static_artifact_key(
     source: dreamvm_ir::BeamSourceIdentity,
     runtime: RuntimeIdentity,
 ) -> Result<PersistentArtifactKey, PersistentArtifactError> {
-    PersistentArtifactKey::try_new(
-        source,
-        ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: NATIVE_ABI_VERSION,
-                manifest: ARTIFACT_MANIFEST_ENCODING_VERSION,
-                lowering: 1,
-                helper: 1,
-                dispatch: 1,
-                admission: 1,
-                deopt: 1,
-                continuation: 1,
-                cost: 1,
-            },
-            compiler: CompilerIdentity {
-                backend: "cranelift".to_owned(),
-                version: cranelift_object::VERSION.to_owned(),
-                shared_flags: BTreeMap::new(),
-            },
-            target: TargetSpec::baseline_x86_64_linux(),
-            codegen: CodegenPolicy::initial_static_object(),
-            runtime,
-        },
-    )
+    PersistentArtifactKey::try_new(source, current_static_artifact_dimensions(runtime))
 }
 
 fn static_external_call_rejection(
@@ -18331,6 +18363,7 @@ pub struct CraneliftLeafJit {
     compiler: std::cell::RefCell<JitCompiler>,
     static_catalog: StaticArtifactCatalog,
     static_entries: std::cell::RefCell<HashMap<CacheKey, StaticBoundEntry>>,
+    candidate_fallbacks: std::cell::RefCell<HashMap<CacheKey, CandidateFallback>>,
     static_fallbacks: std::cell::RefCell<HashMap<CacheKey, StaticEntryFallback>>,
     /// Per-generation call counter feeding the hotness gate: a leaf is compiled only
     /// once it has been called [`JIT_HOTNESS_THRESHOLD`] times, so a one-shot /
@@ -18352,9 +18385,10 @@ pub struct CraneliftLeafJit {
 }
 
 #[cfg(feature = "unsafe-jit")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum StaticEntryInstall {
     Absent,
+    CandidateFallback(CandidateFallback),
     NonNative(StaticEntryFallback),
     Installed,
     EpochChanged,
@@ -18701,7 +18735,13 @@ impl CraneliftLeafJit {
     /// Build this thread's hook. `None` if Cranelift cannot initialise.
     fn new() -> Option<Self> {
         let bif_table = Arc::new(BifTable::new());
-        let static_catalog = StaticArtifactCatalog::reconcile(linked_static_artifacts()).ok()?;
+        let static_catalog = match linked_static_artifacts() {
+            Some((registrations, provider)) => {
+                StaticArtifactCatalog::reconcile(registrations, provider)
+                    .expect("linked exact-current static artifact catalog is invalid")
+            }
+            None => StaticArtifactCatalog::empty(),
+        };
         let compiler = JitCompiler::new_for_scheduler(bif_table).ok()?;
         Some(Self {
             term_abi: LegacyOwningTermAbi::claim(),
@@ -18709,6 +18749,7 @@ impl CraneliftLeafJit {
             compiler: std::cell::RefCell::new(compiler),
             static_catalog,
             static_entries: std::cell::RefCell::new(HashMap::new()),
+            candidate_fallbacks: std::cell::RefCell::new(HashMap::new()),
             static_fallbacks: std::cell::RefCell::new(HashMap::new()),
             call_counts: std::cell::RefCell::new(HashMap::new()),
             deopt_counts: std::cell::RefCell::new(HashMap::new()),
@@ -18731,7 +18772,7 @@ impl CraneliftLeafJit {
     fn observe_static_cache(&self) {
         self.compiler.borrow().observe_static_cache(
             self.static_entries.borrow().len(),
-            self.static_fallbacks.borrow().len(),
+            self.static_fallbacks.borrow().len() + self.candidate_fallbacks.borrow().len(),
         );
     }
 
@@ -18768,6 +18809,7 @@ impl CraneliftLeafJit {
             cache.dispatch.reset_all(current);
             drop(cache);
             self.static_entries.borrow_mut().clear();
+            self.candidate_fallbacks.borrow_mut().clear();
             self.static_fallbacks.borrow_mut().clear();
             self.call_counts.borrow_mut().clear();
             self.deopt_counts.borrow_mut().clear();
@@ -18820,6 +18862,13 @@ impl CraneliftLeafJit {
                     .borrow()
                     .observe_static_outcome(StaticBindingOutcome::Absent);
                 return StaticEntryInstall::Absent;
+            }
+            StaticEntryAdmission::CandidateFallback(reason) => {
+                #[cfg(feature = "test-observability")]
+                self.compiler
+                    .borrow()
+                    .observe_static_outcome(StaticBindingOutcome::NonNative);
+                return StaticEntryInstall::CandidateFallback(reason);
             }
             StaticEntryAdmission::NonNative(reason) => {
                 #[cfg(feature = "test-observability")]
@@ -18939,6 +18988,20 @@ impl CraneliftLeafJit {
         }
     }
 
+    fn record_candidate_fallback(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        reason: CandidateFallback,
+    ) {
+        self.candidate_fallbacks
+            .borrow_mut()
+            .insert(cache_key(module, func, arity), reason);
+        #[cfg(feature = "test-observability")]
+        self.observe_static_cache();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_retained_process_call(
         &self,
@@ -18956,6 +19019,7 @@ impl CraneliftLeafJit {
     ) -> Option<LeafJitOutcome> {
         let key = cache_key(module, func, arity);
         if !self.static_entries.borrow().contains_key(&key)
+            && !self.candidate_fallbacks.borrow().contains_key(&key)
             && !self.static_fallbacks.borrow().contains_key(&key)
         {
             match self.install_static_entry(
@@ -18967,6 +19031,10 @@ impl CraneliftLeafJit {
                 code_load_epoch,
             ) {
                 StaticEntryInstall::Absent => return None,
+                StaticEntryInstall::CandidateFallback(reason) => {
+                    self.record_candidate_fallback(module, func, arity, reason);
+                    return None;
+                }
                 StaticEntryInstall::NonNative(reason) => {
                     self.record_static_fallback(module, func, arity, reason);
                     return Some(LeafJitOutcome::InterpreterOnly);
@@ -19077,6 +19145,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // `call_function` cannot double-borrow.
         let key = cache_key(module, func, arity);
         if !self.static_entries.borrow().contains_key(&key)
+            && !self.candidate_fallbacks.borrow().contains_key(&key)
             && !self.static_fallbacks.borrow().contains_key(&key)
         {
             let current = fast_resume_ctx
@@ -19092,6 +19161,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 code_load_epoch,
             ) {
                 StaticEntryInstall::Absent => {}
+                StaticEntryInstall::CandidateFallback(reason) => {
+                    self.record_candidate_fallback(module, func, arity, reason);
+                }
                 StaticEntryInstall::NonNative(reason) => {
                     self.record_static_fallback(module, func, arity, reason);
                     return LeafJitOutcome::InterpreterOnly;
@@ -20697,7 +20769,7 @@ mod tests {
     use dreamvm_ir::{AtomLowerer, lower};
     use dreamvm_loader::parse_beam;
     #[cfg(feature = "unsafe-jit")]
-    use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement, NATIVE_ABI_VERSION};
+    use dreamvm_native_code::{AbiKind, AbiLayout, AbiRequirement};
     use dreamvm_native_code::{
         ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactMaterialKind,
         ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
@@ -21073,17 +21145,8 @@ mod tests {
         PersistentArtifactKey::try_new(
             source,
             ArtifactDimensions {
-                schemas: ArtifactSchemaVersions {
-                    native_abi: dreamvm_native_code::NATIVE_ABI_VERSION,
-                    manifest: 1,
-                    lowering: 1,
-                    helper: 1,
-                    dispatch: 1,
-                    admission: 1,
-                    deopt: 1,
-                    continuation: 1,
-                    cost: 1,
-                },
+                product: NativeExecutionProduct::LegacyOwningAbi12,
+                schemas: ArtifactSchemaVersions::new(1, 1, 1, 1, 1, 1, 1, 1),
                 compiler: CompilerIdentity {
                     backend: "cranelift".to_owned(),
                     version: cranelift_object::VERSION.to_owned(),
@@ -21097,8 +21160,9 @@ mod tests {
                     runtime_archives: BTreeMap::new(),
                     features: BTreeSet::new(),
                     capabilities: BTreeSet::new(),
-                    helper_abi: Fingerprint::new([0x81; 32]),
-                    bif_abi: Fingerprint::new([0x82; 32]),
+                    helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+                    bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&BifTable::new())
+                        .expect("test BIF inventory is dense"),
                 },
             },
         )
@@ -22409,7 +22473,7 @@ mod tests {
         .expect("raw fixture admits the production static key");
         assert_eq!(key.dimensions().compiler.version, cranelift_object::VERSION);
         assert_eq!(
-            key.dimensions().schemas.manifest,
+            key.dimensions().schemas.manifest(),
             ARTIFACT_MANIFEST_ENCODING_VERSION
         );
 
@@ -22857,39 +22921,34 @@ mod tests {
             {
                 let mut target = TargetSpec::baseline_x86_64_linux();
                 target.triple = "aarch64-unknown-linux-gnu".to_owned();
-                (
-                    target,
-                    UnsupportedTarget::Triple("aarch64-unknown-linux-gnu".to_owned()),
-                )
+                (target, ArtifactDimensionKind::TargetTriple)
             },
             {
                 let mut target = TargetSpec::baseline_x86_64_linux();
                 target.object_format = ObjectFormat::MachO;
-                (target, UnsupportedTarget::ObjectFormat(ObjectFormat::MachO))
+                (target, ArtifactDimensionKind::TargetObjectFormat)
             },
             {
                 let mut target = TargetSpec::baseline_x86_64_linux();
                 target.endianness = Endianness::Big;
-                (target, UnsupportedTarget::Endianness(Endianness::Big))
+                (target, ArtifactDimensionKind::TargetEndianness)
             },
             {
                 let mut target = TargetSpec::baseline_x86_64_linux();
                 target.pointer_width = 32;
-                (target, UnsupportedTarget::PointerWidth(32))
+                (target, ArtifactDimensionKind::TargetPointerWidth)
             },
             {
                 let mut target = TargetSpec::baseline_x86_64_linux();
-                let profile = CpuProfile::Native {
+                target.cpu_profile = CpuProfile::Native {
                     cpu_name: "test-cpu".to_owned(),
                 };
-                target.cpu_profile = profile.clone();
-                (target, UnsupportedTarget::CpuProfile(profile))
+                (target, ArtifactDimensionKind::TargetCpuProfile)
             },
             {
                 let mut target = TargetSpec::baseline_x86_64_linux();
-                let flags = BTreeMap::from([("has_sse3".to_owned(), "true".to_owned())]);
-                target.isa_flags = flags.clone();
-                (target, UnsupportedTarget::IsaFlags(flags))
+                target.isa_flags = BTreeMap::from([("has_sse3".to_owned(), "true".to_owned())]);
+                (target, ArtifactDimensionKind::TargetIsaFlags)
             },
         ];
         let mut digests = BTreeSet::from([accepted_key.digest()]);
@@ -22905,18 +22964,70 @@ mod tests {
             let plan =
                 ArtifactConsumerPlan::from_plan(&graph).expect("arith plan must project exactly");
             match emit_artifact_module_product(&plan, &module, &bif_table) {
-                Err(ArtifactObjectError::UnsupportedTarget(actual)) => {
-                    assert_eq!(actual, expected);
+                Err(ArtifactObjectError::DimensionMismatch { kind }) => {
+                    assert_eq!(kind, expected);
                 }
-                result => panic!("object adapter must reject {expected}: {result:?}"),
+                result => panic!("object adapter must reject {expected:?}: {result:?}"),
             }
             let error = emit_static_module_artifact(&module, &key, &bif_table)
                 .expect_err("the public production seam must reject an unaccepted target");
-            assert!(
-                error.to_string().contains(&expected.to_string()),
-                "public error must preserve target rejection {expected}: {error}"
-            );
+            assert!(matches!(
+                error.inner,
+                StaticArtifactEmissionErrorInner::Object(
+                    ArtifactObjectError::DimensionMismatch { kind }
+                ) if kind == expected
+            ));
         }
+    }
+
+    #[test]
+    fn production_seams_revalidate_a_publicly_constructed_closed_schema() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let current = persistent_test_key(module.metadata.source_identity);
+        let mut dimensions = current.dimensions().clone();
+        let schemas = dimensions.schemas;
+        dimensions.schemas = ArtifactSchemaVersions::new(
+            schemas.manifest(),
+            schemas.lowering() + 1,
+            schemas.helper(),
+            schemas.dispatch(),
+            schemas.admission(),
+            schemas.deopt(),
+            schemas.continuation(),
+            schemas.cost(),
+        );
+        let key = PersistentArtifactKey::try_new(module.metadata.source_identity, dimensions)
+            .expect("public key construction remains a value boundary");
+
+        let error = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect_err("production emission must revalidate the closed current schema");
+        assert!(matches!(
+            error.inner,
+            StaticArtifactEmissionErrorInner::Object(ArtifactObjectError::DimensionMismatch {
+                kind: ArtifactDimensionKind::LoweringSchema,
+            })
+        ));
+
+        let error = project_static_module_aot(&module, &key, &bif_table)
+            .expect_err("production projection must revalidate the closed current schema");
+        assert!(matches!(
+            error.inner,
+            StaticArtifactEmissionErrorInner::Object(ArtifactObjectError::DimensionMismatch {
+                kind: ArtifactDimensionKind::LoweringSchema,
+            })
+        ));
+
+        let mut no_definitions = module.clone();
+        no_definitions.functions.clear();
+        let error = emit_static_module_artifact(&no_definitions, &key, &bif_table)
+            .expect_err("an empty plan must not bypass closed-schema validation");
+        assert!(matches!(
+            error.inner,
+            StaticArtifactEmissionErrorInner::Object(ArtifactObjectError::DimensionMismatch {
+                kind: ArtifactDimensionKind::LoweringSchema,
+            })
+        ));
     }
 
     #[test]
@@ -23522,7 +23633,7 @@ mod tests {
             .header
             .check(AbiRequirement {
                 kind: AbiKind::NATIVE_FRAME,
-                minimum_version: NATIVE_ABI_VERSION,
+                minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                 minimum_layout: AbiLayout::of::<JitFrame>(),
             })
             .is_ok()
@@ -23530,7 +23641,7 @@ mod tests {
                 .header
                 .check(AbiRequirement {
                     kind: AbiKind::CODE_CTX,
-                    minimum_version: NATIVE_ABI_VERSION,
+                    minimum_version: NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
                     minimum_layout: AbiLayout::of::<JitCodeCtx>(),
                 })
                 .is_ok()
@@ -24358,8 +24469,14 @@ mod tests {
         bif_table: &Arc<BifTable>,
         registration: &'static dreamvm_native_code::StaticArtifactRegistration,
     ) -> CraneliftLeafJit {
-        let static_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("retained test catalog");
+        let bif_abi = crate::static_catalog::static_bif_abi_fingerprint(bif_table)
+            .expect("dense test BIF table");
+        let provider = current_static_artifact_provider(
+            crate::static_catalog::tests::runtime_identity(bif_abi),
+        );
+        let static_catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider)
+                .expect("retained test catalog");
         CraneliftLeafJit {
             term_abi: LegacyOwningTermAbi::claim(),
             cache: std::cell::RefCell::new(JitCache::new()),
@@ -24368,6 +24485,7 @@ mod tests {
             ),
             static_catalog,
             static_entries: std::cell::RefCell::new(HashMap::new()),
+            candidate_fallbacks: std::cell::RefCell::new(HashMap::new()),
             static_fallbacks: std::cell::RefCell::new(HashMap::new()),
             call_counts: std::cell::RefCell::new(HashMap::new()),
             deopt_counts: std::cell::RefCell::new(HashMap::new()),
@@ -24787,12 +24905,14 @@ mod tests {
             &bif_table,
             &epoch,
         ) {
-            StaticEntryInstall::NonNative(reason @ StaticEntryFallback::BifInventory { .. }) => {
-                reason
-            }
+            StaticEntryInstall::CandidateFallback(
+                reason @ CandidateFallback::DimensionMismatch {
+                    kind: ArtifactDimensionKind::RuntimeBifAbi,
+                },
+            ) => reason,
             _ => panic!("BIF-incompatible retained artifact must be typed fallback"),
         };
-        fallback_hook.record_static_fallback(
+        fallback_hook.record_candidate_fallback(
             &fallback_module,
             &fallback_function,
             fallback_arity,
@@ -24814,7 +24934,7 @@ mod tests {
                 &epoch,
                 None,
             ),
-            LeafJitOutcome::InterpreterOnly
+            LeafJitOutcome::NotCompiled
         ));
         assert_eq!(
             fallback_fcalls, BUDGET,
@@ -24836,6 +24956,165 @@ mod tests {
             "retained native completion and typed bytecode fallback must charge \
              the same executed path"
         );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn inactive_static_candidate_falls_through_to_dynamic_hotness_in_each_vm() {
+        const MANIFEST_KEY_VERSION_OFFSET: usize = 8 + 4 + 4 + 8 + 8;
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let live_bif =
+            crate::static_catalog::static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
+        let (module, exact, function, arity) =
+            crate::static_catalog::tests::fixture_artifact(live_bif, "trace_events", "add", 2);
+        let module = Arc::new(module);
+        let mut key_v1_manifest = exact.manifest_bytes().to_vec();
+        key_v1_manifest[MANIFEST_KEY_VERSION_OFFSET..MANIFEST_KEY_VERSION_OFFSET + 2]
+            .copy_from_slice(&1_u16.to_le_bytes());
+        *key_v1_manifest.last_mut().expect("manifest has a tail") ^= 0xff;
+        let inactive = Box::leak(Box::new(
+            dreamvm_native_code::StaticArtifactRegistration::new(
+                ArtifactKeyDigest::new([0x93; 32]),
+                Box::leak(key_v1_manifest.into_boxed_slice()),
+                &[],
+                &[],
+            ),
+        ));
+
+        let first_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let second_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        assert!(!Arc::ptr_eq(&first_epoch, &second_epoch));
+        let first = retained_test_hook(&bif_table, inactive);
+        let second = retained_test_hook(&bif_table, inactive);
+
+        let warm = |hook: &CraneliftLeafJit, epoch: &Arc<dreamvm_interp::CodeLoadEpoch>| {
+            for call in 1..=JIT_HOTNESS_THRESHOLD {
+                let mut registers = vec![Term::int(17), Term::int(25)];
+                let mut fcalls = BUDGET;
+                let outcome = dreamvm_interp::LeafJitHook::try_call(
+                    hook,
+                    module.as_ref(),
+                    &function,
+                    arity,
+                    &mut registers,
+                    &bif_table,
+                    &mut fcalls,
+                    false,
+                    Some(&module),
+                    epoch,
+                    None,
+                );
+                if call < JIT_HOTNESS_THRESHOLD {
+                    assert!(matches!(outcome, LeafJitOutcome::NotCompiled));
+                } else {
+                    assert!(
+                        matches!(outcome, LeafJitOutcome::Ran(Ok(result)) if result == Term::int(42))
+                    );
+                }
+            }
+            let key = cache_key(module.as_ref(), &function, arity);
+            assert!(matches!(
+                hook.candidate_fallbacks.borrow().get(&key),
+                Some(CandidateFallback::InactiveKeyEncoding {
+                    encoding_version: 1
+                })
+            ));
+            assert!(hook.static_entries.borrow().is_empty());
+            assert!(hook.static_fallbacks.borrow().is_empty());
+            assert!(
+                hook.cache
+                    .borrow()
+                    .get_compiled(module.as_ref(), &function, arity)
+                    .is_some(),
+                "candidate fallback must not mark the dynamic cache interpreter-only"
+            );
+        };
+
+        warm(&first, &first_epoch);
+        warm(&second, &second_epoch);
+        assert_eq!(first.candidate_fallbacks.borrow().len(), 1);
+        assert_eq!(second.candidate_fallbacks.borrow().len(), 1);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn stale_static_generation_falls_through_to_dynamic_hotness_in_each_vm() {
+        const BUDGET: i32 = 4_000;
+
+        let bif_table = Arc::new(BifTable::new());
+        let live_bif =
+            crate::static_catalog::static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
+        let (module, registration, function, arity) =
+            crate::static_catalog::tests::fixture_artifact(live_bif, "trace_events", "add", 2);
+        let module = Arc::new(module);
+        let dreamvm_ir::BeamSourceIdentity::RawBeam(artifact_generation) =
+            module.metadata.source_identity
+        else {
+            panic!("retained fixture must preserve raw BEAM identity");
+        };
+
+        let first_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        let second_epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+        assert!(!Arc::ptr_eq(&first_epoch, &second_epoch));
+        let first = retained_test_hook(&bif_table, registration);
+        let second = retained_test_hook(&bif_table, registration);
+
+        let warm = |hook: &CraneliftLeafJit, epoch: &Arc<dreamvm_interp::CodeLoadEpoch>| {
+            for call in 1..=JIT_HOTNESS_THRESHOLD {
+                let mut registers = vec![Term::int(17), Term::int(25)];
+                let mut fcalls = BUDGET;
+                let outcome = dreamvm_interp::LeafJitHook::try_call(
+                    hook,
+                    module.as_ref(),
+                    &function,
+                    arity,
+                    &mut registers,
+                    &bif_table,
+                    &mut fcalls,
+                    false,
+                    Some(&module),
+                    epoch,
+                    None,
+                );
+                if call < JIT_HOTNESS_THRESHOLD {
+                    assert!(matches!(outcome, LeafJitOutcome::NotCompiled));
+                } else {
+                    assert!(
+                        matches!(outcome, LeafJitOutcome::Ran(Ok(result)) if result == Term::int(42))
+                    );
+                }
+            }
+            let key = cache_key(module.as_ref(), &function, arity);
+            assert!(matches!(
+                hook.candidate_fallbacks.borrow().get(&key),
+                Some(CandidateFallback::Generation {
+                    artifact,
+                    current: None,
+                }) if *artifact == artifact_generation
+            ));
+            assert!(hook.static_entries.borrow().is_empty());
+            assert!(hook.static_fallbacks.borrow().is_empty());
+            assert!(
+                !hook
+                    .cache
+                    .borrow()
+                    .is_interpreter_only(module.as_ref(), &function, arity,)
+            );
+            assert!(
+                hook.cache
+                    .borrow()
+                    .get_compiled(module.as_ref(), &function, arity)
+                    .is_some(),
+                "stale generation selection must preserve dynamic hotness"
+            );
+        };
+
+        warm(&first, &first_epoch);
+        warm(&second, &second_epoch);
+        assert_eq!(first.candidate_fallbacks.borrow().len(), 1);
+        assert_eq!(second.candidate_fallbacks.borrow().len(), 1);
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -25330,7 +25609,7 @@ mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     #[test]
-    fn retained_process_calls_reject_staged_and_replaced_generations() {
+    fn retained_process_calls_leave_staged_and_replaced_generations_as_candidates() {
         const BUDGET: i32 = 4_000;
 
         let bif_table = Arc::new(BifTable::new());
@@ -25368,32 +25647,36 @@ mod tests {
             let mut regs = vec![Term::int(19), Term::int(23)];
             let mut fcalls = BUDGET;
             assert!(
-                matches!(
-                    hook.try_retained_process_call(
-                        retained.module.as_ref(),
-                        current,
-                        &retained.function,
-                        retained.arity,
-                        &mut regs,
-                        &bif_table,
-                        &mut fcalls,
-                        false,
-                        Some(&retained.module),
-                        &epoch,
-                        None,
-                    ),
-                    Some(LeafJitOutcome::InterpreterOnly)
-                ),
-                "{boundary} retained process calls must stay typed fallback"
+                hook.try_retained_process_call(
+                    retained.module.as_ref(),
+                    current,
+                    &retained.function,
+                    retained.arity,
+                    &mut regs,
+                    &bif_table,
+                    &mut fcalls,
+                    false,
+                    Some(&retained.module),
+                    &epoch,
+                    None,
+                )
+                .is_none(),
+                "{boundary} retained process calls must continue ordinary tier selection"
             );
             let key = cache_key(retained.module.as_ref(), &retained.function, retained.arity);
             assert!(matches!(
-                hook.static_fallbacks.borrow().get(&key),
-                Some(StaticEntryFallback::Generation { artifact, current })
+                hook.candidate_fallbacks.borrow().get(&key),
+                Some(CandidateFallback::Generation { artifact, current })
                     if *artifact == artifact_generation && *current == expected_current
             ));
             assert_eq!(fcalls, BUDGET);
             assert!(hook.static_entries.borrow().is_empty());
+            assert!(hook.static_fallbacks.borrow().is_empty());
+            assert!(!hook.cache.borrow().is_interpreter_only(
+                retained.module.as_ref(),
+                &retained.function,
+                retained.arity,
+            ));
             assert!(hook.cache.borrow().compiled.is_empty());
         }
 
@@ -25719,12 +26002,14 @@ mod tests {
             &bif_table,
             &epoch,
         ) {
-            StaticEntryInstall::NonNative(reason @ StaticEntryFallback::BifInventory { .. }) => {
-                reason
-            }
+            StaticEntryInstall::CandidateFallback(
+                reason @ CandidateFallback::DimensionMismatch {
+                    kind: ArtifactDimensionKind::RuntimeBifAbi,
+                },
+            ) => reason,
             outcome => panic!("BIF-incompatible retained SCC must be fallback: {outcome:?}"),
         };
-        fallback_hook.record_static_fallback(
+        fallback_hook.record_candidate_fallback(
             &fallback_module,
             &fallback_function,
             fallback_arity,
@@ -25746,7 +26031,7 @@ mod tests {
                 &epoch,
                 None,
             ),
-            LeafJitOutcome::InterpreterOnly
+            LeafJitOutcome::NotCompiled
         ));
         assert_eq!(
             fallback_fcalls, BUDGET,
@@ -26446,7 +26731,7 @@ mod tests {
                 &bif_table,
                 &epoch,
             ),
-            StaticEntryInstall::NonNative(StaticEntryFallback::Generation {
+            StaticEntryInstall::CandidateFallback(CandidateFallback::Generation {
                 current: Some(_),
                 ..
             })
@@ -26461,7 +26746,10 @@ mod tests {
         retire();
         assert!(matches!(
             hook.install_static_entry(&module, None, &function, arity, &bif_table, &epoch,),
-            StaticEntryInstall::NonNative(StaticEntryFallback::Generation { current: None, .. })
+            StaticEntryInstall::CandidateFallback(CandidateFallback::Generation {
+                current: None,
+                ..
+            })
         ));
         assert!(
             hook.static_entries.borrow().is_empty(),
@@ -27003,15 +27291,15 @@ mod tests {
             &bif_table,
             &epoch,
         ) {
-            StaticEntryInstall::NonNative(
-                reason @ StaticEntryFallback::Generation {
+            StaticEntryInstall::CandidateFallback(
+                reason @ CandidateFallback::Generation {
                     artifact,
                     current: Some(current),
                 },
             ) if artifact == artifact_generation && current == current_generation => reason,
-            other => panic!("old retained generation must stay non-native, got {other:?}"),
+            other => panic!("old retained generation must stay a candidate, got {other:?}"),
         };
-        hook.record_static_fallback(&module, &function, arity, reason);
+        hook.record_candidate_fallback(&module, &function, arity, reason);
 
         let attempts = RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed);
         let owned_module = Arc::new(module);
@@ -27031,12 +27319,18 @@ mod tests {
                 &epoch,
                 None,
             ),
-            LeafJitOutcome::InterpreterOnly
+            LeafJitOutcome::NotCompiled
         ));
+        assert!(
+            !hook
+                .cache
+                .borrow()
+                .is_interpreter_only(owned_module.as_ref(), &function, arity,)
+        );
         assert_eq!(
             RETAINED_OLD_GENERATION_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed),
             attempts,
-            "typed old-code fallback must not enter retained text"
+            "old-code candidate fallback must not enter retained text"
         );
 
         let result = dreamvm_interp::call_function_shared_with_epoch_and_bif_table(

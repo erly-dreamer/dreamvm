@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion, ArtifactEntryOrdinal,
-    ArtifactFunctionSymbol, ArtifactKeyDecodeError, ArtifactKeyDigest, CodegenPolicy, Fingerprint,
+    ArtifactFunctionSymbol, ArtifactKeyDecodeError, ArtifactKeyDigest, Fingerprint,
     HELPER_CATALOG_VERSION, NativeFunctionIdentity, NativeFunctionRole, NativeHelper,
-    PersistentArtifactKey, UnsupportedTarget,
+    PersistentArtifactKey,
 };
 
 /// Exact encoding accepted by [`ArtifactManifest::decode`].
@@ -468,6 +468,33 @@ pub struct ArtifactManifest {
 }
 
 impl ArtifactManifest {
+    pub(crate) fn embedded_key_bytes(
+        bytes: &[u8],
+        limits: ArtifactManifestDecodeLimits,
+    ) -> Result<&[u8], ArtifactManifestError> {
+        if bytes.len() > limits.max_manifest_bytes {
+            return Err(ArtifactManifestError::Limit {
+                what: "artifact manifest bytes",
+                actual: bytes.len() as u64,
+                limit: limits.max_manifest_bytes,
+            });
+        }
+        let mut decoder = ManifestDecoder::new(bytes, limits);
+        if decoder.take(ARTIFACT_MANIFEST_MAGIC.len())? != ARTIFACT_MANIFEST_MAGIC {
+            return Err(ArtifactManifestError::InvalidMagic);
+        }
+        let version = decoder.u32()?;
+        if version != ARTIFACT_MANIFEST_ENCODING_VERSION {
+            return Err(ArtifactManifestError::UnsupportedVersion(version));
+        }
+        let flags = decoder.u32()?;
+        if flags != 0 {
+            return Err(ArtifactManifestError::HeaderFlags(flags));
+        }
+        let key_len = decoder.bounded_len("persistent artifact key bytes", 16 * 1024 * 1024)?;
+        decoder.take(key_len)
+    }
+
     /// Construct and canonically order a complete closed manifest.
     ///
     /// The initial contract permits no undefined external symbol. Every direct
@@ -718,7 +745,7 @@ impl ArtifactManifest {
     }
 
     fn validate(&self) -> Result<(), ArtifactManifestError> {
-        let key_manifest = self.key.dimensions().schemas.manifest;
+        let key_manifest = self.key.dimensions().schemas.manifest();
         if key_manifest != ARTIFACT_MANIFEST_ENCODING_VERSION {
             return Err(ArtifactManifestError::KeyManifestVersion {
                 key: key_manifest,
@@ -727,15 +754,6 @@ impl ArtifactManifest {
         }
         if self.object.byte_len == 0 {
             return Err(ArtifactManifestError::EmptyObject);
-        }
-        self.key.dimensions().target.support()?;
-        if self.key.dimensions().compiler.backend != "cranelift"
-            || !self.key.dimensions().compiler.shared_flags.is_empty()
-        {
-            return Err(ArtifactManifestError::UnsupportedCompilerIdentity);
-        }
-        if self.key.dimensions().codegen != CodegenPolicy::initial_static_object() {
-            return Err(ArtifactManifestError::UnsupportedCodegenPolicy);
         }
         self.validate_abi()?;
         if self.definitions.is_empty() {
@@ -878,7 +896,7 @@ impl ArtifactManifest {
     }
 
     fn validate_abi(&self) -> Result<(), ArtifactManifestError> {
-        let version = self.key.dimensions().schemas.native_abi;
+        let version = self.key.dimensions().product.abi_version();
         for (what, requirement, expected_kind) in [
             (
                 "runtime context",
@@ -975,12 +993,6 @@ pub enum ArtifactManifestError {
         /// Schema used by the manifest bytes.
         manifest: u32,
     },
-    /// The key names a target outside the version-1 manifest profile.
-    UnsupportedTarget(UnsupportedTarget),
-    /// Version 1 accepts only the closed Cranelift compiler identity.
-    UnsupportedCompilerIdentity,
-    /// Version 1 accepts only the initial static-object policy.
-    UnsupportedCodegenPolicy,
     /// A finished object cannot be empty.
     EmptyObject,
     /// The supplied object length differs from the manifest.
@@ -1175,12 +1187,6 @@ impl std::error::Error for ArtifactManifestError {}
 impl From<ArtifactKeyDecodeError> for ArtifactManifestError {
     fn from(error: ArtifactKeyDecodeError) -> Self {
         Self::ArtifactKey(error)
-    }
-}
-
-impl From<UnsupportedTarget> for ArtifactManifestError {
-    fn from(error: UnsupportedTarget) -> Self {
-        Self::UnsupportedTarget(error)
     }
 }
 
@@ -1511,17 +1517,17 @@ mod tests {
         PersistentArtifactKey::try_new(
             source,
             ArtifactDimensions {
-                schemas: ArtifactSchemaVersions {
-                    native_abi: crate::NATIVE_ABI_VERSION,
-                    manifest: ARTIFACT_MANIFEST_ENCODING_VERSION,
-                    lowering: 2,
-                    helper: 3,
-                    dispatch: 4,
-                    admission: 5,
-                    deopt: 6,
-                    continuation: 7,
-                    cost: 8,
-                },
+                product: crate::NativeExecutionProduct::LegacyOwningAbi12,
+                schemas: ArtifactSchemaVersions::new(
+                    ARTIFACT_MANIFEST_ENCODING_VERSION,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                ),
                 compiler: CompilerIdentity {
                     backend: "cranelift".to_owned(),
                     version: "0.127.0".to_owned(),
@@ -1550,7 +1556,7 @@ mod tests {
     }
 
     fn abi() -> ArtifactAbiRequirements {
-        let version = crate::NATIVE_ABI_VERSION;
+        let version = crate::NativeExecutionProduct::LegacyOwningAbi12.abi_version();
         ArtifactAbiRequirements::new(
             AbiRequirement {
                 kind: AbiKind::RUNTIME_CTX,
@@ -1678,7 +1684,7 @@ mod tests {
         );
         assert_eq!(
             Fingerprint::new(Sha256::digest(&bytes).into()).to_string(),
-            "ac4e450051ca81feb5c798b6bf280f1de309436c426d8d7cbb56ef3897b1297a"
+            "8189962bc115bc70db29bd89a588eb9793d2716d9da5eff98368b95687b152d9"
         );
         assert_eq!(
             forward.definitions()[0].entry_ordinal(),
@@ -1789,7 +1795,7 @@ mod tests {
 
     #[test]
     fn constructor_rejects_incompatible_abi_and_relocations() {
-        let version = crate::NATIVE_ABI_VERSION;
+        let version = crate::NativeExecutionProduct::LegacyOwningAbi12.abi_version();
         let wrong_abi = ArtifactAbiRequirements::new(
             AbiRequirement {
                 kind: AbiKind::CODE_CTX,

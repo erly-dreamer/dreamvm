@@ -4,7 +4,7 @@
 // dispatch ownership graph and is not used to move bindings across threads.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use dreamvm_bif_erlang::BifTable;
@@ -12,8 +12,11 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::NativeFunctionRole;
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_native_code::RuntimeFingerprintKind;
 use dreamvm_native_code::{
-    ArtifactKeyDigest, Fingerprint, NativeFunctionIdentity, StaticArtifactRegistration,
+    ArtifactKeyDigest, CandidateFallback, Fingerprint, NativeFunctionIdentity, RuntimeIdentity,
+    StaticArtifactCandidate, StaticArtifactProvider, StaticArtifactRegistration,
     StaticArtifactValidationError,
 };
 #[cfg(any(feature = "unsafe-jit", test))]
@@ -43,13 +46,19 @@ use crate::context::{
 
 type LinkedStaticArtifacts = &'static [&'static StaticArtifactRegistration];
 
-static LINKED_STATIC_ARTIFACTS: OnceLock<LinkedStaticArtifacts> = OnceLock::new();
+struct InstalledStaticArtifacts {
+    registrations: LinkedStaticArtifacts,
+    provider: StaticArtifactProvider,
+}
+
+static LINKED_STATIC_ARTIFACTS: OnceLock<InstalledStaticArtifacts> = OnceLock::new();
 
 /// Install the generated executable's retained static-artifact inventory.
 ///
 /// The descriptors are validated before the process-wide immutable reference
-/// is made visible to scheduler-local JIT hooks. BIF reconciliation remains
-/// per hook because the hook owns the exact table used for native lowering.
+/// is made visible to scheduler-local JIT hooks. Provider admission uses the
+/// executable's assembled BIF table, and each hook rechecks the exact table it
+/// uses for native lowering before binding.
 ///
 /// # Errors
 ///
@@ -57,22 +66,40 @@ static LINKED_STATIC_ARTIFACTS: OnceLock<LinkedStaticArtifacts> = OnceLock::new(
 /// different inventory is rejected.
 pub fn install_linked_static_artifacts(
     registrations: LinkedStaticArtifacts,
+    runtime: RuntimeIdentity,
+    bif_table: &BifTable,
 ) -> Result<(), StaticCatalogInstallError> {
-    StaticArtifactCatalog::reconcile(registrations)?;
+    let provider = current_linked_static_artifact_provider(runtime, bif_table)?;
+    StaticArtifactCatalog::reconcile(registrations, &provider)?;
     if let Some(installed) = LINKED_STATIC_ARTIFACTS.get() {
-        if std::ptr::eq(*installed, registrations) {
+        if std::ptr::eq(installed.registrations, registrations) && installed.provider == provider {
             return Ok(());
         }
         return Err(StaticCatalogInstallError::AlreadyInstalled);
     }
     LINKED_STATIC_ARTIFACTS
-        .set(registrations)
+        .set(InstalledStaticArtifacts {
+            registrations,
+            provider,
+        })
         .map_err(|_| StaticCatalogInstallError::AlreadyInstalled)
 }
 
+fn current_linked_static_artifact_provider(
+    mut runtime: RuntimeIdentity,
+    bif_table: &BifTable,
+) -> Result<StaticArtifactProvider, StaticBifInventoryError> {
+    runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
+    runtime.bif_abi = static_bif_abi_fingerprint(bif_table)?;
+    Ok(crate::compiler::current_static_artifact_provider(runtime))
+}
+
 #[cfg(feature = "unsafe-jit")]
-pub(crate) fn linked_static_artifacts() -> LinkedStaticArtifacts {
-    LINKED_STATIC_ARTIFACTS.get().copied().unwrap_or(&[])
+pub(crate) fn linked_static_artifacts()
+-> Option<(LinkedStaticArtifacts, &'static StaticArtifactProvider)> {
+    LINKED_STATIC_ARTIFACTS
+        .get()
+        .map(|installed| (installed.registrations, &installed.provider))
 }
 
 /// Fingerprint the exact dense BIF inventory consumed by native lowering.
@@ -140,6 +167,9 @@ pub enum StaticBifInventoryError {
 /// Why the generated executable's retained catalog cannot be installed.
 #[derive(Debug, thiserror::Error)]
 pub enum StaticCatalogInstallError {
+    /// The executable's dense BIF provider inventory is incomplete.
+    #[error(transparent)]
+    BifInventory(#[from] StaticBifInventoryError),
     /// One descriptor failed manifest, entry, or material validation.
     #[error("static artifact {artifact} failed validation: {source}")]
     Validation {
@@ -154,6 +184,12 @@ pub enum StaticCatalogInstallError {
     DuplicateBeam {
         /// Duplicate raw BEAM digest.
         beam: dreamvm_loader::RawBeamSha256,
+    },
+    /// More than one exact-current descriptor claims one artifact identity.
+    #[error("multiple exact-current static registrations name artifact {artifact}")]
+    DuplicateArtifact {
+        /// Repeated complete persistent-key digest.
+        artifact: ArtifactKeyDigest,
     },
     /// A different generated inventory was already installed.
     #[error("a different linked static artifact inventory is already installed")]
@@ -171,30 +207,62 @@ struct ReconciledArtifact {
 pub(crate) struct StaticArtifactCatalog {
     #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
     artifacts: HashMap<dreamvm_loader::RawBeamSha256, ReconciledArtifact>,
+    #[cfg_attr(not(feature = "unsafe-jit"), allow(dead_code))]
+    candidate_fallbacks: HashMap<dreamvm_loader::RawBeamSha256, CandidateFallback>,
 }
 
 impl StaticArtifactCatalog {
+    #[cfg(feature = "unsafe-jit")]
+    pub(crate) fn empty() -> Self {
+        Self {
+            artifacts: HashMap::new(),
+            candidate_fallbacks: HashMap::new(),
+        }
+    }
+
     pub(crate) fn reconcile(
         registrations: LinkedStaticArtifacts,
+        provider: &StaticArtifactProvider,
     ) -> Result<Self, StaticCatalogInstallError> {
         let mut artifacts = HashMap::with_capacity(registrations.len());
+        let mut candidate_fallbacks = HashMap::with_capacity(registrations.len());
+        let mut exact_artifacts = HashSet::with_capacity(registrations.len());
         for registration in registrations {
-            let validated = registration.validate().map_err(|source| {
+            let candidate = registration.classify(provider).map_err(|source| {
                 StaticCatalogInstallError::Validation {
                     artifact: registration.artifact(),
                     source,
                 }
             })?;
-            let beam = validated.manifest().key().beam();
-            let artifact = ReconciledArtifact {
-                registration,
-                manifest: validated.manifest().clone(),
-            };
-            if artifacts.insert(beam, artifact).is_some() {
-                return Err(StaticCatalogInstallError::DuplicateBeam { beam });
+            match candidate {
+                StaticArtifactCandidate::Current(validated) => {
+                    let beam = validated.manifest().key().beam();
+                    let artifact_identity = validated.manifest().artifact();
+                    if !exact_artifacts.insert(artifact_identity) {
+                        return Err(StaticCatalogInstallError::DuplicateArtifact {
+                            artifact: artifact_identity,
+                        });
+                    }
+                    let artifact = ReconciledArtifact {
+                        registration,
+                        manifest: validated.manifest().clone(),
+                    };
+                    if artifacts.insert(beam, artifact).is_some() {
+                        return Err(StaticCatalogInstallError::DuplicateBeam { beam });
+                    }
+                    candidate_fallbacks.remove(&beam);
+                }
+                StaticArtifactCandidate::Fallback { beam, reason } => {
+                    if !artifacts.contains_key(&beam) {
+                        candidate_fallbacks.entry(beam).or_insert(reason);
+                    }
+                }
             }
         }
-        Ok(Self { artifacts })
+        Ok(Self {
+            artifacts,
+            candidate_fallbacks,
+        })
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -212,14 +280,19 @@ impl StaticArtifactCatalog {
             BeamSourceIdentity::Synthetic => return StaticEntryAdmission::Absent,
         };
         let Some(artifact) = self.artifacts.get(&beam) else {
-            return StaticEntryAdmission::Absent;
+            return self
+                .candidate_fallbacks
+                .get(&beam)
+                .map_or(StaticEntryAdmission::Absent, |reason| {
+                    StaticEntryAdmission::CandidateFallback(*reason)
+                });
         };
         let current = current.and_then(|module| match module.metadata.source_identity {
             BeamSourceIdentity::RawBeam(beam) => Some(beam),
             BeamSourceIdentity::Synthetic => None,
         });
         if current != Some(beam) {
-            return StaticEntryAdmission::NonNative(StaticEntryFallback::Generation {
+            return StaticEntryAdmission::CandidateFallback(CandidateFallback::Generation {
                 artifact: beam,
                 current,
             });
@@ -227,17 +300,22 @@ impl StaticArtifactCatalog {
         let live_bif = match static_bif_abi_fingerprint(bif_table) {
             Ok(fingerprint) => fingerprint,
             Err(StaticBifInventoryError::MissingDenseEntry { index }) => {
-                return StaticEntryAdmission::NonNative(StaticEntryFallback::InvalidBifInventory {
-                    missing_index: index,
-                });
+                return StaticEntryAdmission::CandidateFallback(
+                    CandidateFallback::InvalidBifInventory {
+                        missing_index: index,
+                    },
+                );
             }
         };
         let expected_bif = artifact.manifest.key().dimensions().runtime.bif_abi;
         if expected_bif != live_bif {
-            return StaticEntryAdmission::NonNative(StaticEntryFallback::BifInventory {
-                expected: expected_bif,
-                actual: live_bif,
-            });
+            return StaticEntryAdmission::CandidateFallback(
+                CandidateFallback::RuntimeFingerprint {
+                    kind: RuntimeFingerprintKind::BifAbi,
+                    expected: expected_bif,
+                    actual: live_bif,
+                },
+            );
         }
         let Some(function) = module
             .functions
@@ -534,25 +612,6 @@ fn recursive_members(
 /// Typed reason an exact retained artifact stays on bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticEntryFallback {
-    /// The artifact's exact raw source is not the committed current generation.
-    Generation {
-        /// Raw BEAM generation named by the retained artifact.
-        artifact: dreamvm_loader::RawBeamSha256,
-        /// Committed current raw generation, or `None` for staged/synthetic code.
-        current: Option<dreamvm_loader::RawBeamSha256>,
-    },
-    /// The running process's nominally dense BIF inventory has a hole.
-    InvalidBifInventory {
-        /// First missing dense BIF index.
-        missing_index: usize,
-    },
-    /// The linked executable's BIF inventory differs from lowering time.
-    BifInventory {
-        /// Fingerprint carried by the artifact key.
-        expected: Fingerprint,
-        /// Fingerprint of the running executable.
-        actual: Fingerprint,
-    },
     /// The requested MFA is absent from the committed module.
     MissingFunction,
     /// The manifest deliberately carries no native catalog entry.
@@ -616,6 +675,7 @@ pub enum StaticMaterialFallback {
 #[cfg(feature = "unsafe-jit")]
 pub(crate) enum StaticEntryAdmission {
     Absent,
+    CandidateFallback(CandidateFallback),
     NonNative(StaticEntryFallback),
     Bound(StaticBoundGraph),
 }
@@ -783,14 +843,23 @@ pub(crate) mod tests {
     use dreamvm_ir::{AtomLowerer, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{
-        ArtifactEntryOrdinal, CodeCtx, NativeFrame, PersistentArtifactKey, RuntimeIdentity,
-        StaticArtifactRegistrationPlan, StaticEntryDescriptor, StaticMaterialDescriptor,
+        ArtifactEntryOrdinal, ArtifactManifest, CodeCtx, NativeFrame, PersistentArtifactKey,
+        RuntimeIdentity, StaticArtifactRegistrationPlan, StaticEntryDescriptor,
+        StaticMaterialDescriptor,
     };
 
     use super::*;
 
     extern "C" fn retained_entry(_frame: *mut NativeFrame, _ctx: *const CodeCtx) -> u64 {
         0
+    }
+
+    fn provider_test_bif(args: &[dreamvm_term::Term]) -> dreamvm_error::NativeOutcome {
+        dreamvm_error::NativeOutcome::Return(
+            args.first()
+                .cloned()
+                .unwrap_or_else(|| dreamvm_term::Term::from(0_i64)),
+        )
     }
 
     struct TableLowerer<'a>(&'a AtomTable);
@@ -801,7 +870,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn runtime_identity(bif_abi: Fingerprint) -> RuntimeIdentity {
+    pub(crate) fn runtime_identity(bif_abi: Fingerprint) -> RuntimeIdentity {
         RuntimeIdentity {
             otp_release: "test".to_owned(),
             runtime_profile: "test".to_owned(),
@@ -811,6 +880,10 @@ pub(crate) mod tests {
             helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
             bif_abi,
         }
+    }
+
+    fn provider(bif_abi: Fingerprint) -> StaticArtifactProvider {
+        crate::compiler::current_static_artifact_provider(runtime_identity(bif_abi))
     }
 
     pub(crate) fn fixture_artifact(
@@ -902,15 +975,34 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("{fixture} fixture parses: {error}"));
         let module = lower(&repr, &TableLowerer(&atoms), &bif_table)
             .unwrap_or_else(|error| panic!("{fixture} fixture lowers: {error}"));
+        let live_bif = static_bif_abi_fingerprint(&bif_table).expect("dense fixture BIF table");
         let key: PersistentArtifactKey = crate::compiler::static_artifact_key(
             module.metadata.source_identity,
-            runtime_identity(bif_abi),
+            runtime_identity(live_bif),
         )
         .expect("raw fixture has a persistent key");
         let product = crate::compiler::emit_static_module_artifact(&module, &key, &bif_table)
             .unwrap_or_else(|error| panic!("{fixture} artifact emission succeeds: {error}"))
             .unwrap_or_else(|| panic!("{fixture} has native definitions"));
-        let plan = StaticArtifactRegistrationPlan::from_manifest(product.manifest());
+        let manifest = if bif_abi == live_bif {
+            product.manifest().clone()
+        } else {
+            let stale_key = crate::compiler::static_artifact_key(
+                module.metadata.source_identity,
+                runtime_identity(bif_abi),
+            )
+            .expect("raw fixture has a persistent stale test key");
+            ArtifactManifest::try_new(
+                stale_key,
+                product.manifest().object(),
+                product.manifest().abi(),
+                product.manifest().definitions().to_vec(),
+                product.manifest().rejected_entries().to_vec(),
+                product.manifest().relocations().to_vec(),
+            )
+            .expect("stale runtime inventory remains a structurally valid manifest")
+        };
+        let plan = StaticArtifactRegistrationPlan::from_manifest(&manifest);
         let entries: &'static [StaticEntryDescriptor] = Box::leak(
             plan.entries()
                 .iter()
@@ -930,7 +1022,7 @@ pub(crate) mod tests {
             plan.materials()
                 .iter()
                 .map(|material| {
-                    let symbol_name = material.linker_name(plan.artifact());
+                    let symbol_name = material.linker_name(product.manifest().artifact());
                     let symbol = file
                         .symbol_by_name(&symbol_name)
                         .unwrap_or_else(|| panic!("fixture object contains {symbol_name}"));
@@ -948,8 +1040,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
-        let manifest: &'static [u8] =
-            Box::leak(product.manifest().canonical_bytes().into_boxed_slice());
+        let manifest: &'static [u8] = Box::leak(manifest.canonical_bytes().into_boxed_slice());
         let registration = Box::leak(Box::new(StaticArtifactRegistration::new(
             plan.artifact(),
             manifest,
@@ -974,14 +1065,267 @@ pub(crate) mod tests {
     fn catalog_installation_validates_structure_without_an_ambient_bif_table() {
         let live = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
         let (_, exact, _, _) = artifact(live);
-        let exact_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([exact])))
-            .expect("exact catalog validates");
+        let exact_catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([exact])), &provider(live))
+                .expect("exact catalog validates");
         assert_eq!(exact_catalog.artifacts.len(), 1);
 
-        let (_, stale, _, _) = artifact(Fingerprint::new([0x7f; 32]));
-        let stale_catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([stale])))
-            .expect("BIF reconciliation is deferred to the process table");
+        let stale = Fingerprint::new([0x7f; 32]);
+        let (_, stale_registration, _, _) = artifact(stale);
+        let stale_catalog = StaticArtifactCatalog::reconcile(
+            Box::leak(Box::new([stale_registration])),
+            &provider(stale),
+        )
+        .expect("BIF reconciliation is deferred to the process table");
         assert_eq!(stale_catalog.artifacts.len(), 1);
+    }
+
+    #[test]
+    fn installed_provider_uses_live_helper_and_bif_inventories() {
+        let mut table = BifTable::new();
+        let bare_bif = static_bif_abi_fingerprint(&table).expect("dense bare BIF table");
+        table.extend_entries([dreamvm_error::BifRegistration::manual(
+            "dreamvm_provider_test",
+            "identity",
+            1,
+            1,
+            provider_test_bif,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
+        )]);
+        let live_bif = static_bif_abi_fingerprint(&table).expect("dense assembled BIF table");
+        assert_ne!(live_bif, bare_bif);
+        let live_helper = dreamvm_native_code::helper_abi_fingerprint();
+        let mut claimed = runtime_identity(Fingerprint::new([0x72; 32]));
+        claimed.helper_abi = Fingerprint::new([0x73; 32]);
+        assert_ne!(claimed.bif_abi, live_bif);
+        assert_ne!(claimed.helper_abi, live_helper);
+
+        let provider = current_linked_static_artifact_provider(claimed, &table)
+            .expect("the executable inventories are complete");
+        assert_eq!(provider.dimensions().runtime.bif_abi, live_bif);
+        assert_eq!(provider.dimensions().runtime.helper_abi, live_helper);
+    }
+
+    #[test]
+    fn catalog_visibility_compares_each_assembly_runtime_axis() {
+        use dreamvm_native_code::ArtifactDimensionKind;
+
+        let live_bif = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
+        let (module, registration, _, _) = artifact(live_bif);
+        let beam = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(beam) => beam,
+            BeamSourceIdentity::Synthetic => panic!("fixture source must be persistent"),
+        };
+        let assert_mismatch = |runtime: RuntimeIdentity, expected| {
+            let provider = crate::compiler::current_static_artifact_provider(runtime);
+            let catalog =
+                StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider)
+                    .expect("runtime mismatch is typed candidate fallback");
+            assert!(catalog.artifacts.is_empty());
+            assert_eq!(
+                catalog.candidate_fallbacks.get(&beam),
+                Some(&CandidateFallback::DimensionMismatch { kind: expected })
+            );
+        };
+
+        let mut runtime = runtime_identity(live_bif);
+        runtime.otp_release.push_str("-stale");
+        assert_mismatch(runtime, ArtifactDimensionKind::RuntimeOtpRelease);
+
+        let mut runtime = runtime_identity(live_bif);
+        runtime.runtime_profile.push_str("-stale");
+        assert_mismatch(runtime, ArtifactDimensionKind::RuntimeProfile);
+
+        let mut runtime = runtime_identity(live_bif);
+        runtime
+            .runtime_archives
+            .insert("stale".to_owned(), Fingerprint::new([0x91; 32]));
+        assert_mismatch(runtime, ArtifactDimensionKind::RuntimeArchives);
+
+        let mut runtime = runtime_identity(live_bif);
+        runtime.features.insert("stale".to_owned());
+        assert_mismatch(runtime, ArtifactDimensionKind::RuntimeFeatures);
+
+        let mut runtime = runtime_identity(live_bif);
+        runtime.capabilities.insert("stale".to_owned());
+        assert_mismatch(runtime, ArtifactDimensionKind::RuntimeCapabilities);
+    }
+
+    #[test]
+    fn catalog_visibility_requires_compatible_concrete_provider_prefixes() {
+        use dreamvm_native_code::{
+            AbiCompatibilityError, AbiHeader, AbiKind, AbiLayout, ArtifactManifest,
+            ArtifactManifestDecodeLimits, ArtifactProviderCompatibilityError,
+        };
+
+        let live = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
+        let (module, registration, _, _) = artifact(live);
+        let manifest = ArtifactManifest::decode(
+            registration.manifest_bytes(),
+            ArtifactManifestDecodeLimits::default(),
+        )
+        .expect("emitted manifest decodes");
+        let required = manifest.abi();
+        let current = provider(live);
+        let make_provider = |runtime_ctx, code_ctx, native_frame| {
+            StaticArtifactProvider::new(
+                current.dimensions().clone(),
+                runtime_ctx,
+                code_ctx,
+                native_frame,
+                required.helper_catalog(),
+                required.helper_count(),
+            )
+        };
+        let header = |requirement: dreamvm_native_code::AbiRequirement| {
+            AbiHeader::new(
+                requirement.kind,
+                requirement.minimum_version,
+                requirement.minimum_layout,
+            )
+        };
+        let beam = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(beam) => beam,
+            BeamSourceIdentity::Synthetic => panic!("fixture source must be persistent"),
+        };
+
+        let runtime = required.runtime_ctx();
+        let undersized = make_provider(
+            AbiHeader::new(
+                runtime.kind,
+                runtime.minimum_version,
+                AbiLayout::new(
+                    runtime.minimum_layout.size() - 1,
+                    runtime.minimum_layout.align(),
+                ),
+            ),
+            header(required.code_ctx()),
+            header(required.native_frame()),
+        );
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &undersized)
+                .expect("undersized provider is typed candidate fallback");
+        assert!(catalog.artifacts.is_empty());
+        assert!(matches!(
+            catalog.candidate_fallbacks.get(&beam),
+            Some(CandidateFallback::ProviderIncompatible {
+                reason: ArtifactProviderCompatibilityError::RuntimeCtx(
+                    AbiCompatibilityError::Layout { .. }
+                ),
+            })
+        ));
+
+        let code = required.code_ctx();
+        let mismatched = make_provider(
+            header(runtime),
+            AbiHeader::new(
+                AbiKind::RUNTIME_CTX,
+                code.minimum_version,
+                code.minimum_layout,
+            ),
+            header(required.native_frame()),
+        );
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &mismatched)
+                .expect("mismatched provider is typed candidate fallback");
+        assert!(catalog.artifacts.is_empty());
+        assert!(matches!(
+            catalog.candidate_fallbacks.get(&beam),
+            Some(CandidateFallback::ProviderIncompatible {
+                reason: ArtifactProviderCompatibilityError::CodeCtx(
+                    AbiCompatibilityError::Kind { .. }
+                ),
+            })
+        ));
+
+        let extended_header = |requirement: dreamvm_native_code::AbiRequirement| {
+            AbiHeader::new(
+                requirement.kind,
+                requirement.minimum_version,
+                AbiLayout::new(
+                    requirement.minimum_layout.size() + 64,
+                    requirement.minimum_layout.align(),
+                ),
+            )
+        };
+        let extended = make_provider(
+            extended_header(runtime),
+            extended_header(code),
+            extended_header(required.native_frame()),
+        );
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &extended)
+                .expect("oversized compatible prefixes remain admissible");
+        assert_eq!(catalog.artifacts.len(), 1);
+        assert!(catalog.candidate_fallbacks.is_empty());
+    }
+
+    #[test]
+    fn duplicate_exact_current_is_fatal_but_inactive_sources_remain_addressable() {
+        const MANIFEST_KEY_VERSION_OFFSET: usize = 8 + 4 + 4 + 8 + 8;
+
+        let live = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
+        let (module, exact, _, _) = artifact(live);
+        assert!(matches!(
+            StaticArtifactCatalog::reconcile(
+                Box::leak(Box::new([exact, exact])),
+                &provider(live),
+            ),
+            Err(StaticCatalogInstallError::DuplicateArtifact { artifact })
+                if artifact == exact.artifact()
+        ));
+
+        let mut key_v1_manifest = exact.manifest_bytes().to_vec();
+        key_v1_manifest[MANIFEST_KEY_VERSION_OFFSET..MANIFEST_KEY_VERSION_OFFSET + 2]
+            .copy_from_slice(&1_u16.to_le_bytes());
+        *key_v1_manifest.last_mut().expect("manifest has a tail") ^= 0xff;
+        let inactive = Box::leak(Box::new(StaticArtifactRegistration::new(
+            ArtifactKeyDigest::new([0x91; 32]),
+            Box::leak(key_v1_manifest.into_boxed_slice()),
+            &[],
+            &[],
+        )));
+        let catalog = StaticArtifactCatalog::reconcile(
+            Box::leak(Box::new([&*inactive, &*inactive])),
+            &provider(live),
+        )
+        .expect("duplicate inactive candidates are ordinary unavailability");
+        let beam = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(beam) => beam,
+            BeamSourceIdentity::Synthetic => panic!("real fixture must retain raw source"),
+        };
+        assert!(catalog.artifacts.is_empty());
+        assert!(matches!(
+            catalog.candidate_fallbacks.get(&beam),
+            Some(CandidateFallback::InactiveKeyEncoding {
+                encoding_version: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn malformed_exact_current_catalog_is_fatal_before_visibility() {
+        let live = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
+        let (_, exact, _, _) = artifact(live);
+        let bytes = exact.manifest_bytes();
+        let key_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let malformed = Box::leak(Box::new(StaticArtifactRegistration::new(
+            exact.artifact(),
+            Box::leak(bytes[..24 + key_len].to_vec().into_boxed_slice()),
+            &[],
+            &[],
+        )));
+        assert!(matches!(
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([&*malformed])), &provider(live),),
+            Err(StaticCatalogInstallError::Validation {
+                source: StaticArtifactValidationError::Manifest(
+                    dreamvm_native_code::ArtifactManifestError::Truncated
+                ),
+                ..
+            })
+        ));
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -989,8 +1333,9 @@ pub(crate) mod tests {
     fn exact_entry_binds_and_dispatch_reset_retires_publication() {
         let bif = static_bif_abi_fingerprint(&BifTable::new()).expect("dense BIF table");
         let (module, registration, function, arity) = artifact(bif);
-        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("catalog validates");
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
+                .expect("catalog validates");
         let bif_table = BifTable::new();
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
         let StaticEntryAdmission::Bound(graph) = catalog.bind_entry(
@@ -1021,9 +1366,13 @@ pub(crate) mod tests {
     #[cfg(feature = "unsafe-jit")]
     #[test]
     fn bif_mismatch_and_unrepresented_generation_stay_non_native() {
-        let (module, registration, function, arity) = artifact(Fingerprint::new([0x55; 32]));
-        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("catalog validates");
+        let stale_bif = Fingerprint::new([0x55; 32]);
+        let (module, registration, function, arity) = artifact(stale_bif);
+        let catalog = StaticArtifactCatalog::reconcile(
+            Box::leak(Box::new([registration])),
+            &provider(stale_bif),
+        )
+        .expect("catalog validates");
         let bif_table = BifTable::new();
         assert!(matches!(
             catalog.bind_entry(
@@ -1034,7 +1383,10 @@ pub(crate) mod tests {
                 &bif_table,
                 Arc::new(dreamvm_interp::CodeLoadEpoch::default()),
             ),
-            StaticEntryAdmission::NonNative(StaticEntryFallback::BifInventory { .. })
+            StaticEntryAdmission::CandidateFallback(CandidateFallback::RuntimeFingerprint {
+                kind: RuntimeFingerprintKind::BifAbi,
+                ..
+            })
         ));
 
         let bif_table = BifTable::new();
@@ -1062,8 +1414,9 @@ pub(crate) mod tests {
         let bif_table = BifTable::new();
         let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
         let (module, registration, function, arity) = fixture_artifact(bif, "rec_mutual", "ta", 1);
-        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("recursive catalog validates");
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
+                .expect("recursive catalog validates");
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
 
         let graph = match catalog.bind_entry(
@@ -1077,6 +1430,9 @@ pub(crate) mod tests {
             StaticEntryAdmission::Bound(graph) => graph,
             StaticEntryAdmission::NonNative(reason) => {
                 panic!("exact recursive entry must bind, got {reason:?}")
+            }
+            StaticEntryAdmission::CandidateFallback(reason) => {
+                panic!("exact recursive entry must not fall back, got {reason:?}")
             }
             StaticEntryAdmission::Absent => panic!("recursive artifact must be present"),
         };
@@ -1143,12 +1499,13 @@ pub(crate) mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     #[test]
-    fn retained_generation_rejects_staging_and_replacement_as_typed_fallback() {
+    fn retained_generation_staging_and_replacement_are_candidate_fallback() {
         let bif_table = BifTable::new();
         let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
         let (module, registration, function, arity) = fixture_artifact(bif, "rec_mutual", "mf", 1);
-        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("reload catalog validates");
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
+                .expect("reload catalog validates");
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::default());
 
         assert!(matches!(
@@ -1160,7 +1517,10 @@ pub(crate) mod tests {
                 &bif_table,
                 Arc::clone(&epoch),
             ),
-            StaticEntryAdmission::NonNative(StaticEntryFallback::Generation { current: None, .. })
+            StaticEntryAdmission::CandidateFallback(CandidateFallback::Generation {
+                current: None,
+                ..
+            })
         ));
 
         let atoms = AtomTable::default();
@@ -1184,7 +1544,7 @@ pub(crate) mod tests {
                 &bif_table,
                 epoch,
             ),
-            StaticEntryAdmission::NonNative(StaticEntryFallback::Generation {
+            StaticEntryAdmission::CandidateFallback(CandidateFallback::Generation {
                 current: Some(current),
                 ..
             }) if current
@@ -1202,8 +1562,9 @@ pub(crate) mod tests {
         let bif = static_bif_abi_fingerprint(&bif_table).expect("dense BIF table");
         let (module, registration, function, arity) =
             fixture_artifact(bif, "trace_events", "call_add", 2);
-        let catalog = StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])))
-            .expect("local-call catalog validates");
+        let catalog =
+            StaticArtifactCatalog::reconcile(Box::leak(Box::new([registration])), &provider(bif))
+                .expect("local-call catalog validates");
 
         assert!(matches!(
             catalog.bind_entry(

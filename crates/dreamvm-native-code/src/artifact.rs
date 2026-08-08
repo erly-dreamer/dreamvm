@@ -6,10 +6,10 @@ use std::fmt;
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256};
 use sha2::{Digest, Sha256};
 
-use crate::{AbiVersion, CpuProfile, Endianness, ObjectFormat, TargetSpec};
+use crate::{CpuProfile, Endianness, NativeExecutionProduct, ObjectFormat, TargetSpec};
 
 /// Version of [`PersistentArtifactKey::canonical_bytes`].
-pub const ARTIFACT_KEY_ENCODING_VERSION: u16 = 1;
+pub const ARTIFACT_KEY_ENCODING_VERSION: u16 = 2;
 
 const ARTIFACT_KEY_MAGIC: &[u8; 8] = b"DREAMAOT";
 const MAX_ARTIFACT_KEY_BYTES: usize = 16 * 1024 * 1024;
@@ -76,24 +76,88 @@ fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 /// Schema versions whose semantics can alter emitted code or binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArtifactSchemaVersions {
-    /// Native frame/context ABI.
-    pub native_abi: AbiVersion,
     /// Object-manifest format.
-    pub manifest: u32,
+    manifest: u32,
     /// BEAM-to-native lowering semantics.
-    pub lowering: u32,
+    lowering: u32,
     /// Runtime-helper catalog and signatures.
-    pub helper: u32,
+    helper: u32,
     /// Cross-module dispatch protocol.
-    pub dispatch: u32,
+    dispatch: u32,
     /// Native admission policy.
-    pub admission: u32,
+    admission: u32,
     /// Interpreter deoptimization protocol.
-    pub deopt: u32,
+    deopt: u32,
     /// Parked native-continuation representation.
-    pub continuation: u32,
+    continuation: u32,
     /// Reduction-cost lowering semantics.
-    pub cost: u32,
+    cost: u32,
+}
+
+impl ArtifactSchemaVersions {
+    /// Construct the complete closed schema-version set.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        manifest: u32,
+        lowering: u32,
+        helper: u32,
+        dispatch: u32,
+        admission: u32,
+        deopt: u32,
+        continuation: u32,
+        cost: u32,
+    ) -> Self {
+        Self {
+            manifest,
+            lowering,
+            helper,
+            dispatch,
+            admission,
+            deopt,
+            continuation,
+            cost,
+        }
+    }
+
+    /// Object-manifest format.
+    pub const fn manifest(self) -> u32 {
+        self.manifest
+    }
+
+    /// BEAM-to-native lowering semantics.
+    pub const fn lowering(self) -> u32 {
+        self.lowering
+    }
+
+    /// Runtime-helper catalog and signatures.
+    pub const fn helper(self) -> u32 {
+        self.helper
+    }
+
+    /// Cross-module dispatch protocol.
+    pub const fn dispatch(self) -> u32 {
+        self.dispatch
+    }
+
+    /// Native admission policy.
+    pub const fn admission(self) -> u32 {
+        self.admission
+    }
+
+    /// Interpreter deoptimization protocol.
+    pub const fn deopt(self) -> u32 {
+        self.deopt
+    }
+
+    /// Parked native-continuation representation.
+    pub const fn continuation(self) -> u32 {
+        self.continuation
+    }
+
+    /// Reduction-cost lowering semantics.
+    pub const fn cost(self) -> u32 {
+        self.cost
+    }
 }
 
 /// Compiler identity and flags shared by all functions in an artifact.
@@ -166,6 +230,8 @@ pub struct RuntimeIdentity {
 /// Every value dimension that may alter emitted code or its runtime contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactDimensions {
+    /// Exact closed generated/runtime execution product.
+    pub product: NativeExecutionProduct,
     /// Native and lowering schema versions.
     pub schemas: ArtifactSchemaVersions,
     /// Compiler implementation and flags.
@@ -176,6 +242,258 @@ pub struct ArtifactDimensions {
     pub codegen: CodegenPolicy,
     /// Runtime semantics and callable inventories.
     pub runtime: RuntimeIdentity,
+}
+
+/// One closed artifact-key axis that differs from the selected provider.
+///
+/// The kind is deliberately fixed-size. Candidate caches may retain it, while
+/// the potentially large strings, maps, and sets decoded from an untrusted key
+/// are dropped after classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArtifactDimensionKind {
+    /// Object-manifest schema.
+    ManifestSchema,
+    /// BEAM-to-native lowering schema.
+    LoweringSchema,
+    /// Runtime-helper schema.
+    HelperSchema,
+    /// Cross-module dispatch schema.
+    DispatchSchema,
+    /// Native admission schema.
+    AdmissionSchema,
+    /// Deoptimization schema.
+    DeoptSchema,
+    /// Native-continuation schema.
+    ContinuationSchema,
+    /// Reduction-cost schema.
+    CostSchema,
+    /// Compiler implementation name.
+    CompilerBackend,
+    /// Compiler implementation version.
+    CompilerVersion,
+    /// Complete shared compiler flag map.
+    CompilerSharedFlags,
+    /// Normalized target triple.
+    TargetTriple,
+    /// Object-file format.
+    TargetObjectFormat,
+    /// Target byte order.
+    TargetEndianness,
+    /// Target pointer width.
+    TargetPointerWidth,
+    /// CPU feature-selection profile.
+    TargetCpuProfile,
+    /// Complete ISA flag map.
+    TargetIsaFlags,
+    /// Backend optimization level.
+    CodegenOptimizationLevel,
+    /// Generated calling convention.
+    CodegenCallingConvention,
+    /// Relocation model.
+    CodegenRelocationModel,
+    /// Code model.
+    CodegenCodeModel,
+    /// Frame-pointer policy.
+    CodegenFramePointers,
+    /// Unwind-metadata policy.
+    CodegenUnwind,
+    /// Per-function section policy.
+    CodegenPerFunctionSections,
+    /// Colocated-libcall policy.
+    CodegenColocatedLibcalls,
+    /// Supported OTP release.
+    RuntimeOtpRelease,
+    /// Assembled runtime profile.
+    RuntimeProfile,
+    /// Exact runtime archive inventory.
+    RuntimeArchives,
+    /// Complete compile-time/runtime feature set.
+    RuntimeFeatures,
+    /// Complete runtime capability set.
+    RuntimeCapabilities,
+    /// Native helper ABI fingerprint.
+    RuntimeHelperAbi,
+    /// Callable BIF ABI fingerprint.
+    RuntimeBifAbi,
+}
+
+impl ArtifactDimensions {
+    /// Return the first canonical axis that differs from `selected`.
+    ///
+    /// This comparison is the admission guard for publicly constructible key
+    /// values. Equality of a few familiar fields cannot stand in for the
+    /// complete closed current schema.
+    pub fn first_mismatch(&self, selected: &Self) -> Option<ArtifactDimensionKind> {
+        macro_rules! differs {
+            ($left:expr, $right:expr, $kind:expr) => {
+                if $left != $right {
+                    return Some($kind);
+                }
+            };
+        }
+
+        differs!(
+            self.schemas.manifest(),
+            selected.schemas.manifest(),
+            ArtifactDimensionKind::ManifestSchema
+        );
+        differs!(
+            self.schemas.lowering(),
+            selected.schemas.lowering(),
+            ArtifactDimensionKind::LoweringSchema
+        );
+        differs!(
+            self.schemas.helper(),
+            selected.schemas.helper(),
+            ArtifactDimensionKind::HelperSchema
+        );
+        differs!(
+            self.schemas.dispatch(),
+            selected.schemas.dispatch(),
+            ArtifactDimensionKind::DispatchSchema
+        );
+        differs!(
+            self.schemas.admission(),
+            selected.schemas.admission(),
+            ArtifactDimensionKind::AdmissionSchema
+        );
+        differs!(
+            self.schemas.deopt(),
+            selected.schemas.deopt(),
+            ArtifactDimensionKind::DeoptSchema
+        );
+        differs!(
+            self.schemas.continuation(),
+            selected.schemas.continuation(),
+            ArtifactDimensionKind::ContinuationSchema
+        );
+        differs!(
+            self.schemas.cost(),
+            selected.schemas.cost(),
+            ArtifactDimensionKind::CostSchema
+        );
+        differs!(
+            self.compiler.backend,
+            selected.compiler.backend,
+            ArtifactDimensionKind::CompilerBackend
+        );
+        differs!(
+            self.compiler.version,
+            selected.compiler.version,
+            ArtifactDimensionKind::CompilerVersion
+        );
+        differs!(
+            self.compiler.shared_flags,
+            selected.compiler.shared_flags,
+            ArtifactDimensionKind::CompilerSharedFlags
+        );
+        differs!(
+            self.target.triple,
+            selected.target.triple,
+            ArtifactDimensionKind::TargetTriple
+        );
+        differs!(
+            self.target.object_format,
+            selected.target.object_format,
+            ArtifactDimensionKind::TargetObjectFormat
+        );
+        differs!(
+            self.target.endianness,
+            selected.target.endianness,
+            ArtifactDimensionKind::TargetEndianness
+        );
+        differs!(
+            self.target.pointer_width,
+            selected.target.pointer_width,
+            ArtifactDimensionKind::TargetPointerWidth
+        );
+        differs!(
+            self.target.cpu_profile,
+            selected.target.cpu_profile,
+            ArtifactDimensionKind::TargetCpuProfile
+        );
+        differs!(
+            self.target.isa_flags,
+            selected.target.isa_flags,
+            ArtifactDimensionKind::TargetIsaFlags
+        );
+        differs!(
+            self.codegen.optimization_level,
+            selected.codegen.optimization_level,
+            ArtifactDimensionKind::CodegenOptimizationLevel
+        );
+        differs!(
+            self.codegen.calling_convention,
+            selected.codegen.calling_convention,
+            ArtifactDimensionKind::CodegenCallingConvention
+        );
+        differs!(
+            self.codegen.relocation_model,
+            selected.codegen.relocation_model,
+            ArtifactDimensionKind::CodegenRelocationModel
+        );
+        differs!(
+            self.codegen.code_model,
+            selected.codegen.code_model,
+            ArtifactDimensionKind::CodegenCodeModel
+        );
+        differs!(
+            self.codegen.preserve_frame_pointers,
+            selected.codegen.preserve_frame_pointers,
+            ArtifactDimensionKind::CodegenFramePointers
+        );
+        differs!(
+            self.codegen.unwind,
+            selected.codegen.unwind,
+            ArtifactDimensionKind::CodegenUnwind
+        );
+        differs!(
+            self.codegen.per_function_sections,
+            selected.codegen.per_function_sections,
+            ArtifactDimensionKind::CodegenPerFunctionSections
+        );
+        differs!(
+            self.codegen.use_colocated_libcalls,
+            selected.codegen.use_colocated_libcalls,
+            ArtifactDimensionKind::CodegenColocatedLibcalls
+        );
+        differs!(
+            self.runtime.otp_release,
+            selected.runtime.otp_release,
+            ArtifactDimensionKind::RuntimeOtpRelease
+        );
+        differs!(
+            self.runtime.runtime_profile,
+            selected.runtime.runtime_profile,
+            ArtifactDimensionKind::RuntimeProfile
+        );
+        differs!(
+            self.runtime.runtime_archives,
+            selected.runtime.runtime_archives,
+            ArtifactDimensionKind::RuntimeArchives
+        );
+        differs!(
+            self.runtime.features,
+            selected.runtime.features,
+            ArtifactDimensionKind::RuntimeFeatures
+        );
+        differs!(
+            self.runtime.capabilities,
+            selected.runtime.capabilities,
+            ArtifactDimensionKind::RuntimeCapabilities
+        );
+        differs!(
+            self.runtime.helper_abi,
+            selected.runtime.helper_abi,
+            ArtifactDimensionKind::RuntimeHelperAbi
+        );
+        differs!(
+            self.runtime.bif_abi,
+            selected.runtime.bif_abi,
+            ArtifactDimensionKind::RuntimeBifAbi
+        );
+        None
+    }
 }
 
 /// Durable identity of one native artifact.
@@ -224,18 +542,17 @@ impl PersistentArtifactKey {
         out.fixed(ARTIFACT_KEY_MAGIC);
         out.u16(ARTIFACT_KEY_ENCODING_VERSION);
         out.fixed(self.beam.as_bytes());
+        out.u8(self.dimensions.product.artifact_discriminant());
 
         let schemas = &self.dimensions.schemas;
-        out.u16(schemas.native_abi.major());
-        out.u16(schemas.native_abi.minor());
-        out.u32(schemas.manifest);
-        out.u32(schemas.lowering);
-        out.u32(schemas.helper);
-        out.u32(schemas.dispatch);
-        out.u32(schemas.admission);
-        out.u32(schemas.deopt);
-        out.u32(schemas.continuation);
-        out.u32(schemas.cost);
+        out.u32(schemas.manifest());
+        out.u32(schemas.lowering());
+        out.u32(schemas.helper());
+        out.u32(schemas.dispatch());
+        out.u32(schemas.admission());
+        out.u32(schemas.deopt());
+        out.u32(schemas.continuation());
+        out.u32(schemas.cost());
 
         let compiler = &self.dimensions.compiler;
         out.string(&compiler.backend);
@@ -318,18 +635,23 @@ impl PersistentArtifactKey {
             return Err(ArtifactKeyDecodeError::UnsupportedVersion(version));
         }
         let beam = RawBeamSha256::new(decoder.array()?);
+        let product_discriminant = decoder.u8()?;
+        let product = NativeExecutionProduct::from_artifact_discriminant(product_discriminant)
+            .ok_or(ArtifactKeyDecodeError::UnknownTag {
+                kind: "native execution product",
+                tag: product_discriminant,
+            })?;
 
-        let schemas = ArtifactSchemaVersions {
-            native_abi: AbiVersion::new(decoder.u16()?, decoder.u16()?),
-            manifest: decoder.u32()?,
-            lowering: decoder.u32()?,
-            helper: decoder.u32()?,
-            dispatch: decoder.u32()?,
-            admission: decoder.u32()?,
-            deopt: decoder.u32()?,
-            continuation: decoder.u32()?,
-            cost: decoder.u32()?,
-        };
+        let schemas = ArtifactSchemaVersions::new(
+            decoder.u32()?,
+            decoder.u32()?,
+            decoder.u32()?,
+            decoder.u32()?,
+            decoder.u32()?,
+            decoder.u32()?,
+            decoder.u32()?,
+            decoder.u32()?,
+        );
         let compiler = CompilerIdentity {
             backend: decoder.string("compiler backend")?,
             version: decoder.string("compiler version")?,
@@ -407,6 +729,7 @@ impl PersistentArtifactKey {
         let key = Self {
             beam,
             dimensions: ArtifactDimensions {
+                product,
                 schemas,
                 compiler,
                 target,
@@ -422,6 +745,50 @@ impl PersistentArtifactKey {
     pub fn digest(&self) -> ArtifactKeyDigest {
         ArtifactKeyDigest::new(Sha256::digest(self.canonical_bytes()).into())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtifactKeyPrefix {
+    Current {
+        beam: RawBeamSha256,
+    },
+    Inactive {
+        beam: RawBeamSha256,
+        encoding_version: u16,
+    },
+    UnsupportedProduct {
+        beam: RawBeamSha256,
+        discriminant: u8,
+    },
+}
+
+pub(crate) fn classify_artifact_key_prefix(
+    bytes: &[u8],
+) -> Result<ArtifactKeyPrefix, ArtifactKeyDecodeError> {
+    if bytes.len() > MAX_ARTIFACT_KEY_BYTES {
+        return Err(ArtifactKeyDecodeError::Limit {
+            what: "artifact key bytes",
+            actual: bytes.len() as u64,
+            limit: MAX_ARTIFACT_KEY_BYTES,
+        });
+    }
+    let mut decoder = Decoder::new(bytes);
+    if decoder.take(ARTIFACT_KEY_MAGIC.len())? != ARTIFACT_KEY_MAGIC {
+        return Err(ArtifactKeyDecodeError::InvalidMagic);
+    }
+    let encoding_version = decoder.u16()?;
+    let beam = RawBeamSha256::new(decoder.array()?);
+    if encoding_version != ARTIFACT_KEY_ENCODING_VERSION {
+        return Ok(ArtifactKeyPrefix::Inactive {
+            beam,
+            encoding_version,
+        });
+    }
+    let discriminant = decoder.u8()?;
+    if NativeExecutionProduct::from_artifact_discriminant(discriminant).is_none() {
+        return Ok(ArtifactKeyPrefix::UnsupportedProduct { beam, discriminant });
+    }
+    Ok(ArtifactKeyPrefix::Current { beam })
 }
 
 /// Why a loader source identity cannot name a persistent artifact.
@@ -738,17 +1105,8 @@ mod tests {
         }
 
         ArtifactDimensions {
-            schemas: ArtifactSchemaVersions {
-                native_abi: crate::NATIVE_ABI_VERSION,
-                manifest: 1,
-                lowering: 2,
-                helper: 3,
-                dispatch: 4,
-                admission: 5,
-                deopt: 6,
-                continuation: 7,
-                cost: 8,
-            },
+            product: NativeExecutionProduct::LegacyOwningAbi12,
+            schemas: ArtifactSchemaVersions::new(1, 2, 3, 4, 5, 6, 7, 8),
             compiler: CompilerIdentity {
                 backend: "cranelift".to_owned(),
                 version: "0.127.0".to_owned(),
@@ -804,8 +1162,28 @@ mod tests {
         );
         assert_eq!(
             forward.digest().to_string(),
-            "dfed2022a9d4abe3a31903fab206fbb2be2fe96f13d7eddb694f481e213e0dd1"
+            "bfd25471ee6ee2d644987ed82f84400943d6b0ec304936bf3c025a97e63cec20"
         );
+        let bytes = forward.canonical_bytes();
+        assert_eq!(&bytes[..8], b"DREAMAOT");
+        assert_eq!(u16::from_le_bytes(bytes[8..10].try_into().unwrap()), 2);
+        assert_eq!(&bytes[10..42], forward.beam().as_bytes());
+        assert_eq!(bytes[42], 1, "the exact product precedes schema inputs");
+        assert_eq!(
+            u32::from_le_bytes(bytes[43..47].try_into().unwrap()),
+            forward.dimensions().schemas.manifest()
+        );
+        assert_eq!(
+            forward.dimensions().product,
+            NativeExecutionProduct::LegacyOwningAbi12
+        );
+        assert_eq!(forward.dimensions().schemas.lowering(), 2);
+        assert_eq!(forward.dimensions().schemas.helper(), 3);
+        assert_eq!(forward.dimensions().schemas.dispatch(), 4);
+        assert_eq!(forward.dimensions().schemas.admission(), 5);
+        assert_eq!(forward.dimensions().schemas.deopt(), 6);
+        assert_eq!(forward.dimensions().schemas.continuation(), 7);
+        assert_eq!(forward.dimensions().schemas.cost(), 8);
     }
 
     #[test]

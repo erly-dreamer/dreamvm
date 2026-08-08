@@ -12,8 +12,8 @@
 //!
 //! ```
 //! use dreamvm_native_code::{
-//!     AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion, NATIVE_ABI_VERSION,
-//!     SupportedTarget, TargetSpec,
+//!     AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion,
+//!     NativeExecutionProduct, SupportedTarget, TargetSpec,
 //! };
 //!
 //! let target = TargetSpec::baseline_x86_64_linux();
@@ -21,7 +21,7 @@
 //!
 //! let provided = AbiHeader::new(
 //!     AbiKind::CODE_CTX,
-//!     NATIVE_ABI_VERSION,
+//!     NativeExecutionProduct::LegacyOwningAbi12.abi_version(),
 //!     AbiLayout::new(48, 8),
 //! );
 //! let requirement = AbiRequirement {
@@ -106,6 +106,7 @@ mod diagnostics;
 mod helper;
 mod live_code_index;
 mod manifest;
+mod product;
 mod registration;
 mod runtime_observability;
 mod symbol;
@@ -113,13 +114,12 @@ mod target;
 
 pub use abi::{
     ABI_MAGIC, AbiCompatibilityError, AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion,
-    CodeCtx, HelperOrdinal, HelperSignatureId, NATIVE_ABI_VERSION, NativeEntry, NativeFrame,
-    NativeTarget, RuntimeCtx,
+    CodeCtx, HelperOrdinal, HelperSignatureId, NativeEntry, NativeFrame, NativeTarget, RuntimeCtx,
 };
 pub use artifact::{
-    ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensions, ArtifactKeyDecodeError, ArtifactKeyDigest,
-    ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, Fingerprint, PersistentArtifactError,
-    PersistentArtifactKey, RuntimeIdentity,
+    ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensionKind, ArtifactDimensions,
+    ArtifactKeyDecodeError, ArtifactKeyDigest, ArtifactSchemaVersions, CodegenPolicy,
+    CompilerIdentity, Fingerprint, PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity,
 };
 pub use diagnostic_storage::{
     NATIVE_DIAGNOSTIC_STORAGE_MAX_FILE_NAME_BYTES, NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES,
@@ -156,11 +156,14 @@ pub use manifest::{
     ArtifactMaterialKind, ArtifactObjectIdentity, ArtifactRelocation, ArtifactRelocationEncoding,
     ArtifactRelocationKind,
 };
+pub use product::NativeExecutionProduct;
 pub use registration::{
-    ArtifactEntryOrdinal, ArtifactMaterialOrdinal, PlannedStaticEntry, PlannedStaticMaterial,
-    STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION, StaticArtifactRegistration,
-    StaticArtifactRegistrationPlan, StaticArtifactValidationError, StaticEntryDescriptor,
-    StaticMaterialDescriptor, ValidatedStaticArtifactRegistration,
+    ArtifactEntryOrdinal, ArtifactMaterialOrdinal, ArtifactProviderCompatibilityError,
+    CandidateFallback, PlannedStaticEntry, PlannedStaticMaterial, RuntimeFingerprintKind,
+    STATIC_ARTIFACT_CATALOG_SYMBOL_ENCODING_VERSION, StaticArtifactCandidate,
+    StaticArtifactProvider, StaticArtifactRegistration, StaticArtifactRegistrationPlan,
+    StaticArtifactValidationError, StaticEntryDescriptor, StaticMaterialDescriptor,
+    ValidatedStaticArtifactRegistration,
 };
 pub use runtime_observability::{
     NativeBoundaryEvent, NativeBoundaryProbe, NativeBoundaryProbeError, NativeBoundaryScope,

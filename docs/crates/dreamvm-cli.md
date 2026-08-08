@@ -629,24 +629,31 @@ baseline linker and roots the native-code-owned catalog symbol plus every
 planned entry under section garbage collection. Generated Rust constructs the
 inert descriptors from the same projection, embeds each exact canonical
 manifest, and references every linked material symbol as an exact byte slice
-with its definition identity and dense ordinal. Executable startup decodes
-each embedded manifest and validates artifact identity, exact catalog entry
-count and order, dense entry ordinals, and every linked material length and
-digest before submitting the immutable descriptor slice to the Cranelift
-adapter. Scheduler-local hooks reconcile the exact linked BIF inventory and
-admit a descriptor only when its raw BEAM digest is the module table's
-committed current generation. The bounded first binding path materializes and
-runs ordinary independent entries through the existing generation-reset
-dispatch table. BIF mismatches, staged or old generations, rejected entries,
-and recursive, fused, or multi-definition context graphs remain typed
-bytecode fallback. These are internal build products; no public AOT capability
-is implemented or advertised.
+with its definition identity and dense ordinal. Executable startup classifies
+the manifest-v1 envelope and artifact-key-v2 product before decoding an
+exact-current claim. It validates artifact identity, exact catalog entry count
+and order, dense entry ordinals, and every linked material length and digest
+before submitting the immutable descriptor slice to the Cranelift adapter.
+Equal duplicate exact-current artifact plans fail assembly rather than being
+silently deduplicated. Startup compares every manifest key dimension with the
+generated executable's complete runtime tuple, replaces claimed helper and BIF
+fingerprints with the live inventories, and checks concrete runtime, code, and
+frame provider prefixes before catalog visibility. Scheduler-local hooks then
+admit a descriptor only when its raw BEAM digest is the module table's committed
+current generation. The bounded first binding path
+materializes and runs ordinary independent entries through the existing
+generation-reset dispatch table. BIF mismatches are typed candidate fallback
+and continue into the ordinary dynamic JIT policy. Staged or old source
+selection follows that same non-suppressing candidate path. Rejected entry or
+binding shapes remain typed bytecode fallback. These are internal build
+products; no public AOT capability is implemented or advertised.
 
 Generated-project certification also drives an admitted self-tail loop across
 a scheduler slot in the release executable. It requires retained native
 completion, the pinned C BEAM result, and the exact same reduction charge as
 the same committed fixture with a mismatched raw source identity. That second
-generation must remain typed bytecode fallback without a retained attempt.
+generation must not attempt retained text and remains eligible for ordinary
+dynamic hotness; the cold certification call executes exact bytecode.
 
 The generated release also certifies the native observability boundary with
 real fixtures and pinned C BEAM outputs. Initial `save_calls`, call-count
