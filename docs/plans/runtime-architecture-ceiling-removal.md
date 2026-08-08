@@ -2,360 +2,372 @@
 
 ## Purpose
 
-This plan owns the structural prototype and migration program opened by the
-OTP performance gap work. The existing
-[performance plan](otp-performance-gap-closure.md) remains the authority for
-workload priority, attribution, complete-row acceptance, and baseline updates.
-This plan owns the runtime contracts, competing layouts, dependency order, and
-deletion of mechanisms whose architecture imposes a measured ceiling.
+This plan owns the active structural-convergence program opened by the
+[OTP performance gap plan](otp-performance-gap-closure.md). The performance
+plan remains authoritative for workload priority, attribution, complete-row
+acceptance, and baseline updates. This plan owns the runtime contracts,
+dependency order, production migrations, evidence, and deletion gates needed
+to remove architectural ceilings before more local optimization continues.
 
 DREAM and erly are pre-1.0. No private layout, internal ABI, crate boundary, or
-unreleased Rust signature prevents selecting a cleaner and faster design.
-Exact pinned-OTP behavior, natural Rust interop, multiple-VM isolation, and
+unreleased Rust signature prevents selecting the better design. Exact
+pinned-OTP behavior, natural Rust interop, multiple-VM isolation, and
 lightweight-process density remain mandatory.
 
-## Current judgment
+This plan ends at one exact checkpoint: **core structural convergence**. It
+does not require every term family, execution engine, placement policy, or
+fleet optimization to be final. Work that is safe only after that checkpoint
+lives in the
+[runtime architecture continuation plan](runtime-architecture-continuation.md).
+The continuation plan cannot be used to defer an authority split, bridge, or
+proof required by the checkpoint below.
 
-The following current mechanisms are not accepted endpoints:
+Detailed state machines remain in the
+[runtime authority protocols](../design/runtime-authority-protocols.md), the
+[term and heap migration](../design/term/term-heap-kernel-migration.md), the
+[scheduler migration design](../design/scheduler/scheduler-migration.md), and the
+[native statepoint kernel](../design/native/native-statepoint-kernel.md). This plan
+names joins and gates rather than restating those protocols.
 
-- owning execution terms whose register movement clones and drops graphs;
-- separate fixed-size Rust allocations for ordinary boxed terms;
-- a collector that moves cons storage but hash-traces stable ordinary boxes;
-- graph-shaped detached ownership and repeated cross-home materialization;
-- split lifecycle, task, queue, membership, route, and producer lookup;
-- thief-selected migration before an owner makes a locality decision;
-- permanent process X-bank widening for native entry;
-- whole-region native rejection and whole-function replay;
-- one indirect physical helper convention for every operation; and
-- compilation and executable text owned once per scheduler.
+## Selected architecture and production status
 
-The broad replacement direction is selected. Private execution words become
-copyable and non-owning. Process heaps and self-contained fragments own term
-graphs. One scheduler holds an exclusive process run lease. Native execution
-uses exact statepoints and single-commit side exits. Generic compiler facts and
-immutable text may be shared while VM semantic state remains local.
+The selected architecture is no longer a list of unconstrained tournaments.
+The ledger distinguishes a decided target from current production state so a
+shadow proof is never mistaken for a live consumer.
 
-Concrete layouts are not selected. Pointer versus offset terms, moving versus
-nonmoving collection, public root backing, fragment placement, process
-residency, register storage, baseline execution engine, native calls, maps, and
-code sharing proceed through measured tournaments.
+| Boundary | Selected architecture | Current production status | Core closure |
+| --- | --- | --- | --- |
+| Execution term | One private 64-bit `ExecutionWord` that is `Copy`, has no drop glue, and never owns a graph. Running and stopped VM storage moves only this word. Public Rust uses natural `OwnedTerm` values and call-scoped borrowed handles. | `MigrationWord` proves the encoding, but production `Term` still has owning clone and drop behavior. | Make the private word authoritative in every X, Y, stack, root, heap, fragment, message, scheduler-bank, activation-spill, exit, and stopped-continuation slot. |
+| Term ownership | `RegionSet`, process heaps, literal owners, fragments, and exact external manifests own storage. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. | The root inventory and one-way family bridge are real precursors. No production constructor uses the new word. | Complete the list and tuple vertical through V1, V2, V3, and the default flip while isolating every remaining family behind an owner descriptor. |
+| Heap and roots | One compacting generational process heap contract, one typed `RootInventory`, a safe algorithmic backend, and a measured feature-gated arena backend share identical words, roots, manifests, and behavior. | `RootInventory` is production authority. Collector, density, and safe-backend packets remain partial inputs to production migration. | Replace the old cons slab and stable-box ledger for migrated families, prove minor, major, and full movement, and pass the default density gate. |
+| Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, attachments, and its exact external manifest. Its lifecycle covers mutable building, unique and explicitly shared sealed owners, attachment, integration, and retirement. Attachment retention is the core default. Public owned Rust terms are explicit boundary values, not the VM mailbox representation. | `OffHeapTerm` remains the generic detached owner across runtime subsystems. Fragment evidence is shadow-only. | Replace every generic detached `OffHeapTerm` boundary, prove the complete lifecycle and exactly-once manifest release, and defer chunking, segment layout and adoption, inline placement, and integration policy to measured continuation work. |
+| Process authority | A stable generation-stamped `ArrivalCell` admits work. One scheduler-local boxed resident owns process and task state. A non-cloneable `RunLease` grants exclusive activation. Owner-granted transfer moves that resident. | Move-only migration transport, `DemandCell`, and owner-grant authority are production-safe substrates. Scheduler selection, storage, wake, and transfer do not consume them yet. | Join the full PID-directory lifecycle, every ingress and control frontier, wake and park protocol, all transfer directions, and native quiescence to one resident owner. |
+| Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. | A shared static schema and verifier precursor exist. No production generated path consumes a runtime admission certificate. | Complete one real `gen_server` vertical, including nested and tail calls, same-process re-entry, parent continuation ownership, moving GC, migration, takeover, and Rust interop. |
+| Native code lifetime | Independently owned immutable `TextArtifact` storage is separate from VM-local generation semantics in `CodeBinding`. The first production text owner is VM-local and shared by that VM's schedulers. | A shadow lifetime tournament exists and current publication retains some binding authority. Per-scheduler compiler text, raw handles, address lookup, and retirement backstops remain. | Give every publication entry point exact binding transactions and leases, eliminate compile-per-scheduler text duplication, and prove reload, purge, tracing, shutdown, late compile, and two-VM isolation. |
+| Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, density packets, and unsafe evidence close correctness and representation gates. | Several precursor packets exist, but no integrated production packet spans the selected term, resident, statepoint, and binding authorities. | Pass the exact checkpoint gate in this plan, then run one full preflight and the quiet-host baseline. |
 
-## Required authority split
+The execution-word decision tightens the transitional contract described by
+the term migration design. An unmigrated family may retain an old payload only
+inside a `RegionSet` or fragment-manifest descriptor. A copyable execution word
+refers to that descriptor. The old owning value itself cannot be stored in X,
+Y, a stack, a root, a message, a spill, or a stopped continuation. Wave 1 must
+amend the term design and governing ADRs before a constructor crosses.
 
-Implementation designs keep these concepts distinct:
+## Non-negotiable core invariants
 
-- `VmTermContext` is a stable VM-local handle whose atom, identity, literal,
-  and semantic tables evolve through their defined lifecycle;
-- `TermStorage` or `RegionSet` keeps process heaps, fragments, literals, and
-  external payloads alive;
-- a public root scope keeps borrowed Rust terms call-scoped and GC-safe through
-  the selected physical mechanism;
-- `ArrivalCell` is a migration-stable cross-thread admission endpoint;
-- `RunLease` grants one scheduler exclusive mutable process access;
-- `TextArtifact` owns immutable native text and offset metadata; and
-- `CodeBinding` owns one VM module generation's literals, imports, helpers,
-  dispatch, epochs, and text lease.
+- Copying or dropping an `ExecutionWord` performs no retain, release, trace,
+  allocation, or family dispatch.
+- One typed root schema names every running, stopped, detached, literal, and
+  native term-word location that can survive a moving collection.
+- A process graph is owned by one process heap or one canonical `Fragment`
+  authority with exact root offsets, attachments, and manifest. A public
+  `OwnedTerm` is converted deliberately at the Rust boundary and never becomes
+  a generic VM detachment mechanism.
+- One PID entry owns lifecycle and ingress. One resident owns mutable process
+  state. One `RunLease` authorizes execution. Route identity never substitutes
+  for any of those authorities.
+- Work becomes runnable only after every causally prior ingress, wake, timer,
+  port, native-completion, distribution, source-control, and migration
+  frontier is reconciled to the exact resident generation.
+- A native activation holds the exact `CodeBinding` and term-storage leases
+  needed by its statepoint, parent continuation, exit, suspension, or resume.
+  A raw address or counter snapshot is never a lifetime authority.
+- The interpreter remains an independent semantic oracle. AOT and JIT may
+  share compiler execution IR and statepoint schemas, but generated metadata
+  cannot certify itself.
+- One-VM work pays no fleet-wide lookup, lock, reference count, or text-cache
+  coordination tax. Process density cannot be traded away for local
+  throughput.
 
-These authorities often travel together but are not interchangeable. Crates
-consume one term reachability, fragment, PID ingress, wake, migration,
-statepoint, and code-lifetime protocol rather than inventing local variants.
+## Core structural-convergence checklist
 
-Semantic identity equality, ordering, and hashing remain separate from routing
-authority. VM-domain tokens authorize local routing but do not enter semantic
-hashing while an internal identity and its external canonical form can compare
-equal.
+The order below is a dependency order, not a request to serialize independent
+prerequisites. A later item may be prepared early, but it cannot claim
+production authority before the authorities it consumes are real.
 
-## Lightweight-process memory bar
+### C0: close contracts and inventories
 
-Process density is a core runtime requirement. A throughput candidate does not
-succeed if it makes idle or lightly active BEAM processes materially heavier.
+- [ ] Amend the term migration design and ADRs so the authoritative private
+  execution word is `Copy` immediately, while legacy families live only in
+  owner-level descriptors. Preserve the public `OwnedTerm` and borrowed-handle
+  API boundary.
+- [ ] Freeze versioned term-word, object-header, root-inventory, Fragment
+  authority and lifecycle, statepoint, private native ABI, and code-binding
+  schemas with fail-closed compatibility checks.
+- [ ] Inventory every execution-word holder, detachment boundary, process
+  ingress and control frontier, native publication entry point, and unsafe
+  boundary. Give each temporary bridge one owner and the deletion row below.
+- [ ] Amend or supersede ADRs 0013, 0014, 0022, 0024, 0028, 0034, and 0038 as
+  their accepted production contracts change. Apply ADR 0009 afresh to the
+  replacement arena, resident transfer, and generated ABI.
 
-Every representation, process, scheduler, mailbox, register, or native-cache
-packet separates live payload from:
+### C1: make the word, heap, roots, and first families authoritative
 
-- resident, arrival, directory, queue, timer, monitor, and alias metadata;
-- heap and stack minimum, capacity, reserve, peak, and post-peak shrink;
-- suspended register storage and schedule-boundary copy words;
-- mailbox metadata and payload slope;
-- fragment live bytes, dead slack, integration age, and retained backing;
-- moving collector reserve or nonmoving fragmentation;
-- allocator active, retained, and resident memory;
-- native text, statepoint, deopt, and source-map bytes; and
-- scheduler, VM, host runtime, and thread-stack fixed cost.
+- [ ] Replace running and stopped `Term` storage with the private
+  `ExecutionWord` across interpreter X and Y banks, stacks, process roots,
+  scheduler banks, compact spills, exit records, messages, and continuations.
+  No such container may have term-family drop glue.
+- [ ] Make `RegionSet` the lifetime owner for process blocks, attachments,
+  literals, and exact external leases. Give each remaining family an explicit
+  owner-level descriptor and scanner; reject any container that can hide a
+  process pointer from rewriting.
+- [ ] Complete V1 for interpreter lists and tuples across constructors,
+  projection, comparison, hash, format, ETF, minor and major relocation, and
+  all non-native runtime boundaries.
+- [ ] Keep one safe backend with the identical word and public contract. Put
+  the replacement arena and collector unsafe behind the required crate feature
+  and produce fresh evidence rather than inheriting evidence from the old
+  arena.
 
-Compare DREAM with pinned OTP at 10K, 100K, and increasing counts up to the safe
-host limit for idle, sleeping, runnable, mailbox-bearing, linked, monitored,
-and spawn-churn processes. Use proportional set size when artifacts are shared.
+### C2: make Fragment the only generic detached graph
 
-## Change classes
+- [ ] Implement one canonical exact Fragment authority and the complete RA-2
+  lifecycle for mutable builders, unique and explicitly shared sealed owners,
+  attached owners, integrated owners, and retirement. Each transition preserves
+  exact root offsets, attachment identity, and exactly-once external manifest
+  release.
+- [ ] Complete V2 by routing messages, signals, literals, Rust call allocation,
+  native completion, host ingress, distribution, timers, ETS, persistent terms,
+  fibers, and every other current `OffHeapTerm` owner through that authority.
+- [ ] Preserve sender observation, selective-receive ordering, escaped nested
+  subterms, exact root offsets, and exactly-once external manifest release.
+  Shared fragments remain immutable; integration cannot mutate shared owners.
+- [ ] Retain attached fragments by default. Prove integration and retirement as
+  lifecycle transitions, but leave chunked construction, segment layout and
+  adoption, inline placement, seal-time swizzling, and integration thresholds
+  to measured continuation policy.
+- [ ] Keep public Rust ownership natural through `OwnedTerm`, branded borrows,
+  and call fragments. Async or dirty escape performs one explicit owned
+  conversion and never leaks a process-heap borrow.
+- [ ] Complete V3: replace the old `unsafe-arena` implementation with the new
+  flat-region authority, run safe-versus-arena property and behavior proofs,
+  pass full collection and density packets, amend the governing ADRs, flip the
+  default, and delete the old list, tuple, slab, ledger, and generic detached
+  paths in the same migration series.
 
-A performance candidate claims removal of measured physical work. It must move
-the predicted counter and improve a representative integrated consumer.
+### C3: integrate one resident, ingress, wake, and transfer authority
 
-An architecture enabler may be performance-neutral when it establishes a
-demonstrably better invariant, safety property, API, deletion seam, or required
-input to an accepted higher-ceiling design. It must have a named consumer or
-migration step, avoid material performance and memory regression, and give
-every temporary bridge a deletion condition. It lands as design or enablement
-work, not under a false performance claim.
+- [ ] Implement the complete generation-stamped PID directory lifecycle:
+  vacant, active, moving, closing, dead, reuse, route exhaustion, and
+  reclamation. `ArrivalCell` remains stable while admission is valid.
+- [ ] Replace split process, task, route, home, membership, and migration
+  ownership with one scheduler-local boxed resident and one queue-membership
+  authority. Local send and execution do not touch a shared ingress line.
+- [ ] Make `RunLease` the exclusive borrow for interpreter execution, GC,
+  yielding BIFs, native activation, inspection, close, and transfer
+  quiescence. Specialized Rust hosts and fibers may remain pinned owners of
+  external payloads, but cannot own a parallel BEAM resident lifecycle.
+- [ ] Wire owner grants and `DemandCell` into real scheduler selection. Cover
+  pull, push, fresh placement, and offline evacuation, with bounded non-failing
+  recovery and no thief-selected resident removal.
+- [ ] Join message and signal arrival, host and distribution ingress, timers,
+  ports, traps, native completion, wake publication, scheduler control, source
+  activity, migration control, close, and VM teardown before runnable
+  publication. Prove drain-before-park and no stranded work.
 
-A semantic repair restores exact behavior. It does not need a performance
-claim and cannot weaken the performance controls silently.
+### C4: integrate production text and binding lifetime
 
-## Work packages
+- [ ] Give the backend independently owned and reclaimable text with exact
+  committed-page, reserved-space, allocator, descriptor, and source-map
+  accounting. A backend arena cannot be relabeled as independent ownership.
+- [ ] Add one bounded, non-evicting, VM-local text owner shared by all
+  schedulers in that VM. One source no longer compiles or owns text once per
+  scheduler. Host-wide sharing remains continuation work.
+- [ ] Make `CodeBinding` the exact VM module-generation authority for literals,
+  imports, helpers, dispatch, epochs, statepoint schema, and its text lease.
+  Active, helper, suspended, parent-continuation, exit, statepoint, and exact
+  literal-generation users retain typed binding leases.
+- [ ] Route ordinary loader publication, external-fun decode, host apply, spawn
+  intent, explicit code operations, low-level VM and erly host entry, retained
+  AOT discovery, dynamic JIT, reload, and late compilation through one exact
+  binding transaction or make the entry point incapable of native
+  publication.
+- [ ] Prove current and old local calls, external and dynamic current calls,
+  reload, soft and hard purge, tracing, deoptimization, shutdown, stale
+  publication, generation exhaustion, linked AOT, dynamic JIT, and two equal
+  module generations in separate VMs.
 
-### RA-0: contracts, counters, and memory attribution
+### C5: complete one production native semantic vertical
 
-- [x] Record term-space, public-root, fragment, ingress, wake, run-lease,
-  statepoint, and code-lifetime state machines, alternatives, and decision
-  gates in the
-  [runtime authority protocols](../design/runtime-authority-protocols.md)
-  without selecting tournament layouts.
-- [ ] Add structural counters for term storage, fragments, resident lookups,
-  route epochs, wake sequences, register publication, dynamic native work,
-  statepoints, compilation, and code sharing.
-  - [x] Count term outer storage, cons backing, clone and release actions,
-    copy requests and representation modes, graph visits, and detach roots at the
-    physical ownership boundaries in every supported term feature shape.
-  - [ ] Take the term caller-thread snapshots at stopped scheduler boundaries
-    and add them to the assembled runtime packet.
-  - [ ] Add fragment, resident lookup, route epoch, wake sequence, register
-    publication, native, statepoint, compilation, and code-sharing families.
-- [ ] Add the decomposed 10K, 100K, and safe-capacity process-memory harness
-  with a pinned-OTP control.
-  The maintained idle aggregate packet now supplies same-PID baselines,
-  adjacent DREAM/OTP blocks, exact topology and process conservation, bounded
-  ancestor-aware admission, pressure validity, and a pinned-OTP control.
-  VM-owned decomposition and a retained safe-capacity campaign remain open.
-- [ ] Add data-only BEAM CFG, use, def, effect, liveness-input, and source facts
-  in a DREAM-local interface.
-- [ ] Add a preliminary DREAM compiler execution IR plus action and statepoint
-  vocabulary without freezing storage or root mappings.
+- [ ] Replace test-only compiler evidence with canonical data-only CFG,
+  effect, liveness, source, and compiler execution IR authorities. AOT and JIT
+  consume the same versioned statepoint schema and verifier.
+- [ ] Implement the scheduler-local running bank, compact activation spill,
+  `StatepointDescriptor`, `ExecutionState`, and exhaustive typed exit records.
+  Publish only descriptor-selected values, then join them to `RootInventory`
+  for forced moving collection.
+- [ ] Cover return, continue, yield, suspend, raise, deopt, stop, takeover,
+  migration, and re-entry; exact effect preparation and commit; reductions;
+  interrupts; panic containment; exceptions; tracing; reload; and arbitrary
+  migrated inputs without replaying committed work.
+- [ ] Run one real `.beam` `gen_server` request and reply vertical through
+  send, receive, wait, allocation, forced moving GC, exception, yield,
+  suspension, migration, tracing takeover, and a Rust helper.
+- [ ] Extend that same vertical through one nested non-tail call, one tail call,
+  and same-process re-entry. Re-entry publishes and unwinds the parent into a
+  process-owned continuation before child dispatch; child GC, yield,
+  migration, exception, and tracing takeover preserve and resume the parent
+  under the same process authority.
+- [ ] Admit only exact certified definitions. Compare complete logical state
+  with the independent interpreter and compare BEAM-visible behavior with
+  pinned OTP before expanding native coverage.
 
-Exit: every prototype has a load-tolerant work packet, process-density packet,
-correctness matrix, and named state-machine authority.
+### C6: delete bridges, integrate evidence, and cross the checkpoint
 
-### RA-1: term, collector, and public-borrow tournament
+- [ ] Satisfy every evidence row and delete every core bridge named below.
+  Remaining legacy families are explicit owner descriptors only; interpreter
+  fallback for uncertified definitions is a retained tier, not a bridge.
+- [ ] Update crate scopes, ADRs, architecture docs, Rust interop guides,
+  generated-code inspection, performance status, and the active frontier to
+  describe production behavior.
+- [ ] Run focused checks and `just gate` for each self-contained commit. Run
+  one full `just preflight` after the integrated deletion series, not as an
+  iteration loop.
+- [ ] Run the quiet-host baseline only after the retained structural changes
+  make a new baseline meaningful. Use structural and hardware counters for
+  loaded-host iteration before that point.
 
-- [ ] Prototype tagged pointer, storage-relative offset, and credible hybrid
-  execution words for common objects, one literal arena, and one attached
-  fragment.
-- [ ] Compare a generational moving heap with a nonmoving page or Immix-like
-  traced heap and retain a safe backend in every packet.
-- [ ] Compare GC-rewritable root slots, Rust-enforced borrow and freeze,
-  call-fragment allocation, and nonmoving structural borrowing.
-- [ ] Prove cross-context equality, ordering, hashing, formatting, identity,
-  and routing authority without a universal hot-path object table.
+## Evidence and bridge-deletion matrix
 
-The maintained shadow evidence now includes repeated minor collection through
-promotion ages one to three, sparse through dense remembered edges, actual
-post-sweep allocation across clustered through scattered multi-page holes,
-nested multi-root call-fragment integration through the RA-2 authority, and
-compile-fail call-scoped borrow and freeze controls. These close bounded
-selection dependencies without selecting a production collector. Real
-allocator and locality cost, major collection, pause tails, process density,
-production fragment integration, and generated-code roots remain open. The
-last item belongs to RA-6 and is not duplicated in the RA-1 shadow kernel.
+A bridge may exist only while it is monotonic, family-specific, counted, and
+owned by a deletion row. A growing generic compatibility layer stops the wave.
 
-Exit: word addressing, collector, public borrow, and access-context leaders are
-selected for integrated work. Final collector selection waits for fragment,
-process-heap, native-statepoint, density, and tail evidence.
+| Boundary | Required production evidence | Core bridge or ceiling deleted | Evidence status |
+| --- | --- | --- | --- |
+| Execution word | Layout and provenance properties, invalid-word rejection, complete holder inventory, zero clone and drop counters in running and stopped movement | Owning `Term` in VM storage, ambient allocation mode, address-bit ownership, term-family movement dispatch | Encoding and build-authority precursors exist; production use is missing. |
+| Lists, tuples, heap | Real fixtures, OTP differential, minor, major, and full moving GC, exact rewrite poisoning, safe-versus-arena differential, allocator and pause counters | Old cons slab, shared-cons flag, tuple owner arm, tuple and stable-box ledgers, old constructors and scanners | Root inventory and family bridge exist; V1 through V3 are missing. |
+| Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; send and receive matrix; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists; canonical production authority and boundary adoption are missing. |
+| PID and resident | Loom lifecycle and reuse, fault injection, one-owner conservation, safe transfer proof, local-path counters, process-density slopes | Split process and task owners, duplicate home and route keying, by-value resident transfer | Layout, move-only transport, demand, and owner-grant substrates exist; production join is missing. |
+| Ingress, wake, transfer | All-frontier ordering, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | Bounded shadow proofs exist; complete frontier mapping and scheduler consumers are missing. |
+| Text and binding | Real independently reclaimable pages, lease conservation, reload and purge matrix, stale publication, two-VM collision, stopped-token density | Per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | Shadow lifetime protocol exists; backend ownership and production adoption are missing. |
+| Statepoint and roots | Descriptor mutation rejection, exact dynamic root and spill counters, forced movement, arbitrary inputs, all typed exits, panic and failure injection | Permanent 1,024-word process X widening, broad allocation-extent scanning on admitted code, untyped frame status paths | Static schema precursor exists; runtime certificate and consumer are missing. |
+| Calls and re-entry | Nested and tail call fixtures, parent and child moving GC, yield, migration, exception, tracing, reload and purge while retained | Machine-stack-bound semantic continuation, bespoke recursion and re-entry status, whole-region replay | Detailed protocol is selected; same-process parent continuation is not implemented. |
+| Correctness and density | Independent interpreter state differential, real pinned-OTP differential, 10K and 100K process rows, safe-host increasing counts, one-VM and two-VM memory | Additive shadow owners and fixed per-process native storage | Several component packets exist; the integrated packet is missing. |
+| Unsafe and integration | Fresh ADR 0009 evidence for arena, resident transfer, and generated ABI; sanitizer or equivalent checks; final gate and preflight | Superseded unsafe arena and migration justifications | Existing unsafe evidence does not certify the replacement boundaries. |
 
-### RA-2: fragment ownership and Rust interop
+The following are allowed beyond the checkpoint and are not core bridges:
 
-- [ ] Define mutable-builder, unique, shared, attached, integrated, and retired
-  fragment states with exactly-once external manifest release.
-- [ ] Compare exact-size, chunked, offset, and seal-time-swizzled construction.
-- [ ] Copy a sender-retained BEAM graph once into a transferable fragment and
-  permit direct construction only for consuming builders or fresh unpublished
-  construction with proven non-aliasing and no sender observation.
-- [ ] Compare direct receiver allocation, inline tiny messages, attached
-  fragments, segment adoption, and copy or integration during collection.
-- [ ] Preserve escaped received subterms and bound root-offset retention of a
-  much larger otherwise-dead fragment.
+- family-specific owner descriptors for term families not yet migrated;
+- the identical-word safe heap as an algorithmic reference backend;
+- interpreter execution for definitions without a native admission
+  certificate; and
+- VM-local text ownership before host-wide sharing and eviction.
 
-Exit: migrated shapes no longer use per-node atomic detached ownership or the
-extra staged graph build. Rust borrowing and ownership remain natural.
+None may reintroduce owning values into execution storage, generic graph
+detachment, duplicate resident authority, or raw-address code lifetime.
 
-### RA-3: routing, wake, and balancing on current records
+## Six dependency waves
 
-- [x] Select a generation-stamped owner-grant protocol in a counter-first
-  shadow tournament and join `Accepted -> InFlight` to a borrowing run lease,
-  source-local extraction guard consumed by atomic transfer, move-only boxed
-  resident, and bounded Loom proof.
-- [ ] Replace thief-popped victim tokens with owner-granted transfer under
-  current process storage.
-- [ ] Publish coalesced idle demand outside the ordinary process signal stream.
-- [ ] Define producer, drain, notification, and owner sequences with a
-  drain-before-park recheck.
-- [ ] Model stage, drain, park, migration, close, exit, stale route, and PID
-  reuse in Loom.
-- [ ] Compare pull, push, fresh-child, recent-IPC pinning, same-NUMA, and
-  no-migration policies.
+### Wave 1: contract closure
 
-The packed demand cell now sits behind production-safe, move-only authority in
-`dreamvm-resources`. One preallocated recovery slot per destination retains an
-in-flight physical owner across unwind, close, token re-drop, and mutex poison
-recovery. `Accepted` holds no physical owner: one source call wins
-`Accepted -> InFlight` before exposing its token or returns its unchanged
-candidate. Separate topology-aligned home and lifecycle handles make the real
-close races representable without numeric selectors. Unit and Loom coverage
-pin exact table and role rejection, simultaneous destinations, close versus
-transfer and completion, deposit versus drain, source-to-terminal recovery,
-terminal generation exhaustion, and a successful path with no recovery-slot
-access. This is the bounded authority and recovery substrate only. It does not
-wire sealed resident storage, scheduler selection, migration queues,
-notifications, or thief-path deletion, so the production adoption items remain
-open.
+The integrating maintainer settles the copyable-word correction, schema
+versions, ADR changes, holder and frontier inventories, and the evidence and
+deletion ledger. Lanes may add read-only inventories and tests, but no
+production constructor, resident, or native emitter changes before the
+contracts agree.
 
-Exit: nonparallel Phoenix fixed work is no worse than stealing disabled,
-parallelizable work improves when capacity exists, compute fanout retains
-useful balancing, and no wake, message, ordering, or priority is lost. Final
-ingress storage remains coupled to the resident tournament.
+### Wave 2: independent prerequisites
 
-### RA-4: PID directory and resident layout
+The term lane joins `RootInventory`, `RegionSet`, manifests, and the safe
+backend without changing constructors. The process lane maps every production
+ingress, wake, lifecycle, and control frontier against current records. The
+native lane turns compiler facts into persistent canonical inputs while the
+code-lifetime lane proves an independently owned backend text unit and exact
+publication inventory. These tasks do not share representation kernels.
 
-- [x] Compare a lazily segmented stable ingress plus scheduler-local hot
-  resident, a VM-stable cell under an exclusive lease, and split indexed hot
-  fields plus stable large owners. Select the lazily segmented ingress and one
-  scheduler-local boxed resident.
-- [x] Join the selected layout to the owner grant and prove exactly one resident
-  owner across local execution, migration, recovery, endpoint loss, process
-  close, and VM teardown.
-- [ ] Define vacant, active, moving, closing, and dead PID entry states with
-  generation, route epoch, reuse, and reclamation policy.
-- [ ] Keep same-owner send on scheduler-local residency rather than a shared
-  wake cache line.
-- [ ] Keep the candidates shadow-only until process-heap shape, register
-  publication, and native quiescence are proven.
+### Wave 3: exclusive term and fragment production vertical
 
-Exit: one validated lookup reaches hot state in the leading shadow candidate,
-migration does not copy a large record per turn, post-migration locality is
-bounded, and idle process metadata meets the density bar. Production keying is
-not deleted yet.
+One owner changes the execution-word, heap, collector, and fragment kernels
+through V1, V2, and V3. Other lanes may continue non-overlapping process,
+compiler-fact, lifetime, fixture, and measurement work. No other worker edits
+term encoding, constructors, root traversal, fragment representation, or the
+collector during this wave.
 
-### RA-5: common process heap migration
+### Wave 4: resident and code-lifetime convergence
 
-- [ ] Move lists, tuples, floats, bignums, plain identities, and descriptors
-  into the selected word storage one family at a time.
-- [ ] Add verifier and forced-GC coverage before deleting each legacy box path.
-- [ ] Add owner-relative local identities only after cross-VM, distribution
-  lifecycle, equality, hash, order, ETF, and routing proofs.
-- [ ] Keep large binary bytes and native resources externally owned with exact
-  manifest accounting.
-- [ ] Give every migrated family exact provenance and root support in the
-  current native path, or disable native execution for that family until RA-6.
+The process owner integrates directory, resident, route, queue, wake, and
+owner-granted transfer. In parallel, the code-lifetime owner integrates the
+VM-local scheduler-shared text owner, exact `CodeBinding`, and every publication
+entry point. Each deletes its old authority before handing its schema to the
+native join.
 
-Exit: common register moves are plain word copies, common allocation is a
-checked bump, and ordinary live objects no longer need per-box reference counts
-or GC ledger entries.
+### Wave 5: serial native join
 
-### RA-6: running state, statepoints, and execution engines
+One native-kernel owner joins the production word, roots, fragment and literal
+leases, resident and `RunLease`, compiler facts, text, and binding into the
+complete `gen_server` statepoint vertical. The nested call, tail call, and
+same-process re-entry proof close semantic frame ownership before any physical
+engine or call-convention tournament resumes.
 
-- [x] Compare scheduler-local full registers plus compact spill, a small
-  process-inline bank plus pooled overflow, and a hybrid dirty register cache.
-  The [shadow tournament](../perf/experiments/register-storage-tournament.md)
-  retains the full scheduler bank as the provisional capability leader, not a
-  production selection. The next proof compares scheduler-local pooling and
-  remote return against a synchronized shared pool, then adds exact backend
-  roots and dynamic fixed-work counters.
-- [ ] Define `StatepointDescriptor`, `ExecutionState`, and `NativeExitRecord`
-  with provenance, materialization, synchronization, effect phase, source,
-  generation, reductions, action, and exception reconstruction.
-- [ ] Publish only fields named by each statepoint synchronization mask rather
-  than materializing a full process frame at ordinary helper calls.
-- [ ] Compare explicit spills, Cranelift stack maps, fixed home slots, and the
-  selected collector's trace requirements.
-- [ ] Compare one atomic interrupt reason word with scheduler-local cached state
-  plus remote publication flags, including ordering and takeover latency.
-- [ ] Compare a full Cranelift baseline CFG, a threaded or superinstruction
-  word interpreter plus optimizing JIT, and a template baseline plus JIT.
-- [ ] Keep the interpreter an independent semantic oracle. Share validated
-  facts and effect vocabulary broadly, and share compiler execution IR only
-  between AOT and JIT.
-- [ ] Compare bounded machine-stack calls, flat BEAM continuation dispatch, and
-  a hybrid call convention.
-- [ ] Catch Rust panics before every generated `extern "C"` boundary, forbid
-  unwinding through generated frames, and prove same-process re-entry cannot
-  create concurrent scheduler-register activation.
-- [ ] Run one direct `gen_server` call vertical through send, receive, wait,
-  allocation, forced GC, exception, yield, exact slow operation, migration,
-  tracing takeover, and Rust interop.
+### Wave 6: deletion, integrated evidence, and baseline
 
-Exit: dynamic direct work, not compiled entry count, materially improves. No
-committed effect replays and process memory, fairness, and interop remain exact.
+Owners close their matrix rows, delete superseded bridges, and update durable
+documentation. The integrator runs one final fresh-eyes bridge audit, one full
+preflight, and then the quiet-host baseline. The baseline reorders the
+performance frontier and opens the continuation plan.
 
-### RA-7: resident integration, broad execution, and code sharing
+## Exclusive kernel ownership
 
-- [ ] Integrate the selected ingress, directory, resident, queue, and wake
-  layout, then delete duplicate keying after RA-6 proves quiescence.
-- [ ] Expand direct execution from source-attributed slow-operation and
-  transition budgets while leaving cold, slow-dense code in the cheaper tier.
-- [ ] Separate the durable publication ABI, private generated ABI, and exact
-  effect-classed helper ABIs.
-- [ ] Start with a bounded non-evicting host text arena and a VM-generation
-  active binding lease that local calls inherit without per-call reference
-  counting. Byte and entry caps use compile bypass or admission failure.
-- [ ] Compare shared analysis with VM-local text, shared baseline plus
-  VM-specialized optimized text, fully shared text, and linked AOT baseline
-  plus host JIT.
-- [ ] Prove reload, old code, purge, tracing, late compile, shutdown, and two-VM
-  collision isolation before adding cache eviction.
-- [ ] Keep old-generation local calls old, resolve external and dynamic calls
-  through a VM-local current-export descriptor, and give cross-artifact direct
-  calls common lifetime ownership or a stable trampoline.
+The agent pool is parallel around a kernel, never inside competing edits to the
+same authority.
 
-Exit: useful framework execution is broadly direct, one source does not compile
-once per scheduler, and one-VM hot work does not pay a fleet-sharing tax.
-
-### RA-8: maps, mailbox, compact registries, and fleet mode
-
-- [ ] Compare heap flat maps, owner-local heap HAMT, fragment-owned immutable
-  nodes, external non-owning maps, and transient builders on real distributions.
-- [ ] Keep the contiguous common mailbox and compare contiguous chunks or an
-  upgrade-on-demand stable form for long selective mailboxes.
-- [ ] Move monitor, alias, timer, and reference registries to compact local keys
-  only after identity compression and counters establish value.
-- [ ] Compare dedicated, lazy, parked, host-budgeted, and scheduler-context
-  lease policies for many mostly idle VMs without taxing one or two VMs.
-
-Exit: no general Rust container or fleet policy remains on a critical path
-without a retained workload and memory packet.
-
-### RA-9: delete bridges and establish the new baseline
-
-- [ ] Delete owning execution words, ordinary per-box ownership, graph-shaped
-  detached terms, stable-box GC ledgers, duplicate process keying, thief-popped
-  migration, permanent full process X widening, whole-function replay, frame
-  status proliferation, uniform helper calls, and duplicate text caches.
-- [ ] Update ADRs, crate scopes, Rust guides, generated-code inspection,
-  performance status, and the active performance frontier.
-- [ ] Run full preflight at the major integration and push checkpoint.
-- [ ] Run the quiet-host baseline after retained changes make the stop in
-  parallel work worthwhile.
-
-Exit: transitional hot paths are gone and the new baseline determines the next
-performance frontier.
-
-## Parallel execution
-
-After shared schemas land, the agent pool can run these non-overlapping lanes:
-
-| Lane | Early work | Exclusive production ownership |
+| Kernel | Exclusive production owner | Work that may proceed in parallel |
 | --- | --- | --- |
-| Term and GC | Shadow representations, collector and memory packets | Term encoding and heap kernel |
-| Fragments and interop | State machine, public roots, fixtures and manifests | Fragment and NIF backing after interface selection |
-| Process and scheduler | Counters, Loom, owner grants and resident prototypes | Directory, resident store, queues and migration |
-| Native execution | Generic facts, semantic IR, statepoints and diagnostics | New emitter after term and state schemas freeze |
+| Term encoding, heap, collector, roots | Term-kernel owner | Process frontier inventory, native compiler facts, code-lifetime backend proof |
+| Fragment representation and detached conversion | Same term-kernel owner during V2 and V3 | Public API compile fixtures and subsystem boundary inventories after interface freeze |
+| PID directory, resident, route, queue, wake, migration | Process-kernel owner | Term vertical and code-lifetime work after shared schemas freeze |
+| Text artifacts, binding table, publication transaction | Code-lifetime owner | Resident work and data-only compiler facts |
+| Compiler execution IR, statepoint descriptor, private emitter | Native-kernel owner, with emitter edits reserved for Wave 5 | Interpreter-oracle fixtures, OTP oracle generation, counter harnesses |
+| Cross-kernel schemas and ADRs | Integrating maintainer | Read-only review and evidence packet preparation |
 
-The primary maintainer owns state-machine schemas, OTP adjudication,
-cross-crate ADRs, integration order, retain-or-revert decisions, and deletion.
-Only one lane edits a representation kernel, process store, migration core, or
-compiler emission core at a time.
+The integrating maintainer owns OTP adjudication, schema changes, retain or
+revert decisions, merge order, final bridge deletion, and baseline acceptance.
+Only one lane edits a representation kernel, process store, migration core,
+code publication core, or compiler emission core at a time.
 
-Erly extraction follows a proven DREAM data surface and another real consumer.
-It does not block the first runtime vertical. Runtime layout and VM policy stay
-in DREAM.
+Erly changes are permitted when the selected reusable API is cleaner there,
+but extraction is not a prerequisite for core convergence. A DREAM-local
+surface should prove itself in production before moving to erly unless erly is
+already the sole authority for that type or protocol.
+
+## Exact checkpoint gate
+
+Core structural convergence passes only when all statements below are true at
+the same revision:
+
+1. Every running and stopped VM term location holds the same `Copy`, no-drop
+   private execution word. Remaining family owners are reachable only through
+   exact heap or manifest descriptors. Public Rust still has safe natural
+   owned and borrowed terms.
+2. Lists and tuples have completed V1, V2, and V3. The new heap and canonical
+   Fragment authority are the defaults, attached-fragment retention is the
+   initial placement policy, the complete Fragment lifecycle and manifest law
+   pass, the replacement unsafe backend has fresh evidence, and the old list,
+   tuple, slab, ledger, and generic `OffHeapTerm` paths are gone.
+3. One PID directory, stable arrival authority, boxed resident, queue
+   membership, `RunLease`, wake protocol, and owner-granted transfer handle
+   every production ingress, control, close, offline, and migration frontier.
+   Duplicate owners and thief-selected transfer are gone.
+4. One VM-local text owner serves all schedulers. Real `TextArtifact` and
+   `CodeBinding` leases cover every native publication, activation,
+   statepoint, parent continuation, suspension, exit, reload, purge, tracing,
+   late compile, and shutdown path. Raw-address lifetime and per-scheduler text
+   ownership are gone.
+5. The real `gen_server` vertical passes with arbitrary migrated terms, moving
+   GC, exact roots, typed effects and exits, migration, takeover, Rust interop,
+   one nested call, one tail call, and same-process re-entry through a
+   process-owned parent continuation. The interpreter remains independent and
+   pinned OTP agrees on BEAM-visible behavior.
+6. Counter conservation, fault and concurrency tests, safe-versus-unsafe
+   proofs, process-density packets, one-VM and two-VM isolation, documentation,
+   bridge audit, and the integrated preflight all pass. The quiet-host baseline
+   is recorded and the active performance frontier is updated.
+
+If any statement is false, work remains in this plan. Passing the checkpoint
+does not claim that a deferred term family, physical native engine, host-wide
+text store, placement policy, or public AOT product is complete. It makes
+those follow-on changes safe to pursue without preserving the discarded
+structural ceilings.
 
 ## Stop and revision conditions
 
@@ -366,10 +378,11 @@ Stop or revise a candidate when it:
 - moves measured work into statepoints, spills, helpers, fragments,
   compilation, context delivery, or retained memory;
 - materially reduces lightweight-process density;
-- cannot preserve natural safe Rust borrowing;
+- cannot preserve natural safe Rust ownership and borrowing;
 - creates a permanent dual representation or general compatibility layer;
 - taxes the common one-VM case solely for a many-VM stress case;
-- depends on an unmodeled GC, ingress, wake, migration, or purge race; or
+- depends on an unmodeled GC, ingress, wake, migration, re-entry, publication,
+  or purge race; or
 - loses its named downstream consumer.
 
 Revise rather than automatically reject a neutral candidate that establishes a

@@ -17,7 +17,7 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rustler compatibility — certified high-level profile
+### Rustler compatibility - certified high-level profile
 
 The high-level Rustler 0.37.4 source shim lets unchanged native code be tested
 on stock Rustler and DREAM. The safe high-level surface, resource
@@ -31,7 +31,7 @@ unmodified dirty bodies remain permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative
 [compatibility ledger](../plans/rustler-shim-ledger.md).
 
-### NIF ergonomics and cost — paused at the overlay boundary
+### NIF ergonomics and cost - paused at the overlay boundary
 
 The small Rustler-shaped `#[bif]` authoring form, cold cost metadata, immutable
 construction-time overlay, and advisory physical-work calibrator are landed.
@@ -41,7 +41,7 @@ artifacts are deferred until a reviewed scheduler-semantics policy and concrete
 first row justify reopening. See the
 [NIF ergonomics and cost plan](../plans/nif-ergonomics-and-cost.md).
 
-### Boot performance — paused before dormant-artifact cleanup
+### Boot performance - paused before dormant-artifact cleanup
 
 The exact-source OTP BootImage workflow, typed raw fallback, runtime-profile
 carriage, and same-executable counterfactual are complete. Quiet-host evidence
@@ -99,28 +99,34 @@ inspection surface shared with JIT. See the
 
 ### Runtime architecture ceiling removal - active
 
-Counter attribution and cross-lane review show that several current runtime
-contracts are not credible performance endpoints: execution terms still own
-graphs, ordinary boxes remain separate allocations, detached messages use
-graph ownership, process residency is represented in several structures, and
-native execution remains a helper-heavy leaf tier with imprecise side exits and
-per-scheduler compilation.
+Counter attribution and production review reject the current owning execution
+terms, graph-shaped detachment, split process residency, opaque native exits,
+and per-scheduler text ownership as endpoints. The active checkpoint is now
+core structural convergence, not another open-ended prototype phase.
 
-The replacement direction is clear, while physical layouts still need measured
-selection. DREAM will use copyable private execution words, owner-level heap
-and fragment storage, call-scoped GC-safe borrowed handles, stable process
-ingress, exclusive scheduler run leases, exact native statepoints, and
-separated text artifacts versus VM-generation bindings. Pointer versus offset
-terms, moving versus nonmoving collection, fragment placement, resident
-layout, register storage, baseline engine, native calls, maps, and code sharing
-remain prototype tournaments.
+The selected core uses one private `Copy`, no-drop execution word in all
+running and stopped VM storage; process heaps, fragments, and exact manifests
+as owners; natural public Rust owned and borrowed handles; one stable PID
+ingress and scheduler-local boxed resident under an exclusive run lease; exact
+native statepoints and process-owned re-entry; and VM-local scheduler-shared
+text separated from exact VM-generation bindings. `RootInventory` is already a
+production authority and precursor. The one-way family bridge, move-only
+transport, `DemandCell`, and owner-grant authority are production-safe
+precursors, but their target consumers are not integrated. Term representation,
+collector and Fragment paths, resident layout and adoption, scheduler
+consumption of owner grants, runtime consumption of compiler and statepoint
+schemas, and scheduler-shared text and code-lifetime integration remain shadow
+or unfinished.
 
-Lightweight-process density is a first-class gate. Every relevant packet
-decomposes per-process memory and compares idle, sleeping, runnable, mailbox,
-link, monitor, and churn shapes with pinned OTP at increasing process counts.
-A neutral architecture enabler may land when it creates a demonstrably better
-invariant or required migration seam without a material regression. See the
-[runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md).
+The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
+owns the dependency waves, evidence and deletion matrix, and exact checkpoint.
+Only after that checkpoint passes does work move to the
+[runtime architecture continuation plan](../plans/runtime-architecture-continuation.md),
+which owns remaining term families, policy and engine tournaments, broader
+native optimization, host sharing, compact structures, placement, fleet mode,
+erly extraction, and deferred public AOT and boot work. Lightweight-process
+density, exact pinned-OTP behavior, one-VM cost, and natural Rust interop remain
+gates across both plans.
 
 ## Parallel obligations
 
