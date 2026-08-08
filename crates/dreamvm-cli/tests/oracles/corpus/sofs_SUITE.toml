@@ -162,16 +162,16 @@ name = "sofs_SUITE"
 case = "doctests"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames -- before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
 """
 
 [[suite.divergence]]
 case = "misc"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+sofs:projection(fun external:foo/1, set([a,b,c])) must raise error:undef with a stacktrace; the suite asserts the {error, undef, [...]} shape at sofs_SUITE.erl:1740. DREAM raises a different exception for a call through an external fun whose module is absent. Related to but distinct from the error_handler hook: this is the external-fun dispatch path, not the module-present-function-missing path.
 """

@@ -76,7 +76,7 @@ exist, which is the whole reason they lead.
       classification discipline that keeps a baseline from becoming the place
       parity bugs retire. The integrity tier runs in 4.8s and already gates
       `just gate`.
-- [ ] **Per-suite wall budget, recorded and enforced.** `lists_SUITE` took
+- [x] **Per-suite wall budget, recorded and enforced.** `lists_SUITE` took
       minutes on DREAM because of one BIF at 115×. Sixty-nine more suites will
       contain more of those, and some will look like hangs. nextest's
       slow-timeout does not apply here — the corpus is an xtask, not a test
@@ -84,11 +84,13 @@ exist, which is the whole reason they lead.
 
 ### Reach what is already on disk
 
-- [ ] **Baseline the cached-but-unrun suites**, cheapest first. `string_SUITE`,
-      `file_SUITE`, and `code_SUITE` are in the cache now and map onto the
-      compatibility matrix's thin `partial` rows for `string`, `file`, and
-      `code`. This is the cheapest coverage in the program: no acquisition, no
-      runner, no decision.
+- [~] **Baseline the cached-but-unrun suites**, cheapest first. **18 suites
+      baselined so far**, up from 2, of which 13 are fully clean. `file_SUITE`
+      and `code_SUITE` turned out NOT to be cheap: both live in
+      `lib/kernel/test` and need peer nodes, so they wait on the
+      distribution-capable runner. `string_SUITE` was reachable and is now
+      clean. Two suites in this set are timing-marginal rather than wrong (see
+      Known blockers), and `binary_module_SUITE` cannot be recorded yet.
 - [ ] Same for the 191 Elixir test files, of which one is baselined.
 
 ### Widen the OTP paths
@@ -208,6 +210,51 @@ packages should be rare and is itself worth recording. The one thing genuinely
 ours to prevent is collisions *we* create — parallel harness runs racing for a
 port or a temp path — which is a harness property, fixable by isolation.
 Residual flakiness after isolation is signal.
+
+## Landed
+
+Harness correctness is done: headers are copied, sibling modules resolve by a
+transitive identifier scan rather than a `_lib` naming convention,
+`locate_suite` takes its roots from the manifest, and `run_suite` bounds its
+child against a budget the baseline records. That last one was not theoretical
+— two suites have already exceeded their timetrap under host load.
+
+Six parity gaps were found and fixed from the harvest: the
+`'$handle_undefined_function'/2` hook, `progname`'s shape, `re`'s `dupnames`
+(which had been hiding every doctest in every suite), `string:to_float`'s comma
+separator and its exponent rollback, and `erts_debug:unaligned_bitstring/2` —
+whose absence alone accounted for the three `binref` mismatches in
+`binary_module_SUITE`, several `num_bif_SUITE` cases, and every `make_unaligned`
+call across the corpus.
+
+## Known blockers found while harvesting
+
+- **`binary_module_SUITE` cannot be baselined.** Once
+  `erts_debug:unaligned_bitstring/2` landed the suite runs 14 cases instead of
+  dying early, and then the whole run aborts with
+  `dreamvm_boot_driver:run/1 exceeded slot budget (1000000)` before the
+  15th starts. Probing the obvious candidates individually did not reproduce
+  it: every `binary_part` / `binary:bin_to_list` huge-index form, the
+  `compile_pattern` bitstring rejections, and `erlang:bump_reductions(10^7)`
+  all answer exactly as OTP does. `binary:longest_common_prefix/1` already
+  yields through `LongestCommonContinuation`, so the obvious suspect is
+  accounted for too. The committed baseline was DELETED rather than left in
+  place: it was recorded before the fixes above and would now assert a stale
+  truth, which is precisely what the classification discipline exists to
+  prevent. Isolate the trigger, then re-record.
+
+- **`binary:replace/3,4` does not accept a fun replacement**, where OTP calls
+  it. Recorded as a parity-register row. The in-code justification used to read
+  "no DREAM consumer exercises it", which is a deferral reason the parity
+  principle explicitly forbids; it now states the real one, which is that
+  calling a fun needs a `BifProcess` and the `#[bif]` macro's plain form does
+  not supply one.
+
+- **Two suites are timing-marginal rather than wrong.** `queue_SUITE:oops` and
+  `dict_SUITE:store` both exceeded their timetrap under host load and passed on
+  a quiet host. That is the review's predicted hazard -- a baseline recording a
+  flaky verdict as fact -- reached within an hour of the tier scaling up. It
+  argues for the per-suite budget landing before the widening, which it did.
 
 ## Guardrails
 

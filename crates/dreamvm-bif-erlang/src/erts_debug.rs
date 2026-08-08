@@ -125,6 +125,68 @@ pub fn bif_erts_debug_same_2(a: &Term, b: &Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// unaligned_bitstring/2
+// ---------------------------------------------------------------------------
+
+/// `erts_debug:unaligned_bitstring(Bitstring, Offset)` -- the same bits, stored
+/// at a non-zero bit offset.
+///
+/// The result is *equal* to the input; only its internal alignment differs.
+/// That is the whole point: OTP's own suites use it to drive every binary
+/// operation down its unaligned path, through the helper they spell
+/// `make_unaligned(Bin) -> erts_debug:unaligned_bitstring(Bin, 3)`. Without
+/// it those suites raise `undef` and take their entire case with them --
+/// `binary_module_SUITE`'s `copy`, `random_ref_comp` and `random_ref_fla_comp`
+/// (which compare against the `binref` reference implementation), and
+/// `num_bif_SUITE`'s `bin_to_int`, among others.
+///
+/// `Offset` must be a small integer with `0 < Offset < 8`; anything else,
+/// including a non-bitstring first argument, is `badarg`. OTP's C
+/// implementation allocates a fresh off-heap binary large enough for
+/// `Offset + bit_size(Bitstring)` and returns a sub-binary over it starting at
+/// `Offset`; DREAM's bitstring term carries a bit offset natively, so the same
+/// shape is expressible directly.
+///
+/// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_unaligned_bitstring_2`.
+#[bif(
+    module = "erts_debug",
+    name = "unaligned_bitstring",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_debug_unaligned_bitstring_2(
+    bitstring: Term,
+    offset: Term,
+) -> Result<Term, Exception> {
+    let ReprView::Int(raw_offset) = offset.view() else {
+        return Err(Exception::badarg_no_interner());
+    };
+    // OTP: `if (!(0 < offset && offset < 8)) BIF_ERROR(BIF_P, BADARG);`
+    if !(0 < raw_offset && raw_offset < 8) {
+        return Err(Exception::badarg_no_interner());
+    }
+    let offset = raw_offset as u64;
+
+    // Source bits, MSB-first from bit 0, whatever the input's own alignment.
+    let (source, bit_len) = match bitstring.view() {
+        ReprView::Binary(bytes) => (bytes.to_vec(), (bytes.len() as u64) * 8),
+        ReprView::BitBinary(bb) => {
+            let (canon, _tail) = bb.to_canonical_bytes();
+            (canon, bb.bit_len())
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let mut out = vec![0u8; (offset + bit_len).div_ceil(8) as usize];
+    for index in 0..bit_len {
+        let bit = (source[(index / 8) as usize] >> (7 - (index % 8))) & 1;
+        let target = offset + index;
+        out[(target / 8) as usize] |= bit << (7 - (target % 8));
+    }
+    Ok(Term::bitstring(out.into(), offset, bit_len))
+}
+
+// ---------------------------------------------------------------------------
 // size_shared/1, copy_shared/2
 // ---------------------------------------------------------------------------
 
@@ -445,23 +507,6 @@ pub fn bif_erts_debug_lcnt_collect_0() -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_lcnt_clear_0`.
 #[bif(module = "erts_debug", name = "lcnt_clear", arity = 0, cost = 1)]
 pub fn bif_erts_debug_lcnt_clear_0() -> Result<Term, Exception> {
-    Err(Exception::undef_no_interner())
-}
-
-/// `erts_debug:unaligned_bitstring/2` -- create an unaligned bitstring.
-///
-/// Test utility that creates bitstrings with a non-zero bit offset, used
-/// to exercise off-path binary matching code. No meaningful DREAM
-/// equivalent. Raises `error:undef`.
-///
-/// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_unaligned_bitstring_2`.
-#[bif(
-    module = "erts_debug",
-    name = "unaligned_bitstring",
-    arity = 2,
-    cost = 1
-)]
-pub fn bif_erts_debug_unaligned_bitstring_2(_bin: Term, _offset: Term) -> Result<Term, Exception> {
     Err(Exception::undef_no_interner())
 }
 

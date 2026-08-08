@@ -998,8 +998,20 @@ pub fn bif_binary_part_mod_3(subject: Term, start: Term, length: Term) -> Result
 //
 // OTP source: `lib/stdlib/src/binary.erl` `replace/4` (pure Erlang) over the
 // `binary:matches` NIF. `global`, `{scope, Part}`, and
-// `{insert_replaced, Pos | [Pos]}` are supported. Fun-based replacement is not
-// (badarg) -- no DREAM consumer exercises it.
+// `{insert_replaced, Pos | [Pos]}` are supported.
+//
+// Fun-based replacement (`binary:replace(S, P, fun(Match) -> ... end)`) raises
+// `badarg` where OTP calls the fun -- an open parity gap, found by
+// `binary_module_SUITE:interesting`. The reason is NOT that no consumer
+// exercises it: "no consumer yet" is explicitly not a valid parity deferral
+// (`docs/reference/otp-parity-gaps.md`). Closing it needs this to become a
+// higher-order BIF, because calling a fun requires a `BifProcess`, which the
+// `#[bif]` macro's plain form does not provide. The synchronous
+// `BifProcess::apply_fun` would suffice -- at most one call per match -- but
+// reaching it means either the `NativeOutcome::ApplyFunCall` protocol, whose
+// resume arm lives in `dreamvm-interp`'s dispatch loop, or a macro form that
+// hands a `BifProcess` to the body. OTP has it easier: its `replace/4` is pure
+// Erlang over the `binary:matches` NIF, so the fun call happens in BEAM code.
 
 /// `binary:replace/3`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "replace", arity = 3, cost = 1)]

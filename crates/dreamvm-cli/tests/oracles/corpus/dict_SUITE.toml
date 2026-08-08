@@ -19,7 +19,7 @@
 
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-budget_secs = 921
+budget_secs = 453
 
 [[suite]]
 name = "dict_SUITE"
@@ -48,15 +48,4 @@ name = "dict_SUITE"
 "init_per_suite" = "ok"
 "iterate" = "ok"
 "remove" = "ok"
-"store" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "store"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"store" = "ok"
