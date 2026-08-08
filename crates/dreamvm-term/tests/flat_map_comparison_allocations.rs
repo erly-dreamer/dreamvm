@@ -38,8 +38,9 @@ fn assert_no_allocations(stats: stats_alloc::Stats, operation: &str) {
 
 #[test]
 fn full_flat_map_value_operations_do_not_allocate() {
-    // Registry order deliberately opposes lexical storage order. OTP compares
-    // atom keys by registry index, so the first atom controls value ordering.
+    // Registry order deliberately opposes lexical storage order. Observable
+    // map comparison uses lexical atom order, so the second atom's value is
+    // compared first.
     let first_atom = atom("dreamvm_f0026_z_first");
     let second_atom = atom("dreamvm_f0026_a_second");
     assert!(
@@ -48,8 +49,8 @@ fn full_flat_map_value_operations_do_not_allocate() {
 
     let left = full_flat_map(&first_atom, &second_atom, [0, 1]);
     let equal = full_flat_map(&first_atom, &second_atom, [0, 1]);
-    let greater = full_flat_map(&first_atom, &second_atom, [1, 0]);
-    assert_eq!(left.cmp(&greater), Ordering::Less);
+    let smaller = full_flat_map(&first_atom, &second_atom, [1, 0]);
+    assert_eq!(left.cmp(&smaller), Ordering::Greater);
 
     let region = Region::new(GLOBAL);
     let ordering = black_box(&left).cmp(black_box(&equal));

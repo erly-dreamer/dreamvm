@@ -153,13 +153,10 @@ impl Ord for AtomIndex {
     /// atom-table-index (NOT string order) -- see `utils.c:1999`: "All keys are
     /// sorted in term order except atoms which are sorted by atom index." The map
     /// comparison function (`compare_flatmap_atom_keys`, `utils.c:1536`) advances
-    /// both key arrays in parallel by atom index, which is an efficient
-    /// positional scan over index-sorted arrays. This is a quirk of OTP's
-    /// internal map layout, not a change to the visible term ordering of atoms.
-    ///
-    /// In DREAM, `compare_maps_sorted` / `otp_map_key_cmp` implement this
-    /// flatmap-key path by calling `AtomIndex::index()` directly. That path
-    /// does NOT use this `Ord` impl.
+    /// those physical arrays by index, but tracks the lexically smallest unique
+    /// atom with `erts_cmp_atoms`. This recovers ordinary atom term order for
+    /// observable map comparison. DREAM stores flat-map keys in semantic term
+    /// order, so map comparison uses this `Ord` implementation directly.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.atom.cmp(&other.atom)
     }
@@ -262,8 +259,8 @@ mod tests {
     // byte-by-byte -- i.e., lexicographic on UTF-8 bytes.
     //
     // The flatmap atom-key path (compare_flatmap_atom_keys, utils.c:1536)
-    // uses atom-table-index order, but that is handled separately in
-    // dreamvm-term::otp_map_key_cmp and does NOT go through this Ord impl.
+    // reads an atom-index-sorted internal layout but recovers this lexical
+    // order for observable map comparison.
     // ------------------------------------------------------------------
 
     #[test]

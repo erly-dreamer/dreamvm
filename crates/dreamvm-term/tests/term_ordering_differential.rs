@@ -462,6 +462,64 @@ fn map_size_then_two_phase_key_value() {
     );
 }
 
+/// Map atom keys use atom term order, not the registry index used by OTP's
+/// private flat-map layout.
+///
+/// The names are interned in reverse lexical order so the two orders disagree.
+/// The pinned OTP 29.0.5 oracle reports:
+///
+/// ```text
+/// erts_internal:cmp_term(#{zzz_persistent_map_probe => 1},
+///                         #{aaa_persistent_map_probe => 1}) = 1
+/// ```
+///
+/// OTP source: `erts/emulator/beam/erl_utils.h` limits
+/// `erts_cmp_flatmap_keys` to internal storage order, while
+/// `erts/emulator/beam/utils.c::compare_flatmap_atom_keys` recovers lexical
+/// atom order for observable map comparison.
+#[test]
+fn map_atom_keys_use_lexical_order_when_registry_order_differs() {
+    let zed = atom("zzz_term_ordering_differential_atom_key");
+    let ann = atom("aaa_term_ordering_differential_atom_key");
+
+    let ReprView::Atom(zed_atom) = zed.view() else {
+        unreachable!("atom helper constructs an atom")
+    };
+    let ReprView::Atom(ann_atom) = ann.view() else {
+        unreachable!("atom helper constructs an atom")
+    };
+    assert!(
+        zed_atom.index() < ann_atom.index(),
+        "reverse interning must make registry and lexical order disagree"
+    );
+    assert_eq!(zed.cmp(&ann), Ordering::Greater, "atoms order lexically");
+
+    let small_zed = Term::map_from_pairs(vec![(zed.clone(), Term::int(1))]);
+    let small_ann = Term::map_from_pairs(vec![(ann.clone(), Term::int(1))]);
+    assert_eq!(
+        small_zed.cmp(&small_ann),
+        Ordering::Greater,
+        "flat maps must compare atom keys in lexical term order"
+    );
+
+    let common: Vec<_> = (0..32)
+        .map(|key| (Term::int(key), Term::int(key)))
+        .collect();
+    let mut zed_pairs = common.clone();
+    zed_pairs.push((zed, Term::int(1)));
+    let mut ann_pairs = common;
+    ann_pairs.push((ann, Term::int(1)));
+    let large_zed = Term::map_from_pairs(zed_pairs);
+    let large_ann = Term::map_from_pairs(ann_pairs);
+    assert!(matches!(large_zed.view(), ReprView::HamtMap(_)));
+    assert!(matches!(large_ann.view(), ReprView::HamtMap(_)));
+    assert_eq!(
+        large_zed.cmp(&large_ann),
+        Ordering::Greater,
+        "HAMTs must compare atom keys in lexical term order"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Bitstrings: bits MSB-first, then bit length
 // ---------------------------------------------------------------------------

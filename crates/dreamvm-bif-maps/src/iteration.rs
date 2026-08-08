@@ -325,6 +325,33 @@ mod tests {
     }
 
     #[test]
+    fn iterator_2_ordered_uses_lexical_atom_order_not_registry_order() {
+        // Pinned OTP 29.0.5 returns the `aaa` key before `zzz` after the names
+        // are interned in the opposite order. `maps:iterator/2` implements this
+        // with `erts_internal:cmp_term`, not the flat-map storage comparator.
+        let zed = atom("zzz_ordered_iterator_atom_key");
+        let ann = atom("aaa_ordered_iterator_atom_key");
+        let ReprView::Atom(zed_atom) = zed.view() else {
+            unreachable!("atom helper constructs an atom")
+        };
+        let ReprView::Atom(ann_atom) = ann.view() else {
+            unreachable!("atom helper constructs an atom")
+        };
+        assert!(
+            zed_atom.index() < ann_atom.index(),
+            "reverse interning must make registry and lexical order disagree"
+        );
+
+        let m = map_of(vec![(zed.clone(), int(1)), (ann.clone(), int(2))]);
+        let r = maps_iterator_2_inner(m, atom("ordered")).unwrap();
+        let ReprView::Cons(path, _) = r.view() else {
+            panic!("expected ordered iterator")
+        };
+        let keys = crate::helpers::list_to_vec(path).expect("path must be a proper list");
+        assert_eq!(keys, vec![ann, zed]);
+    }
+
+    #[test]
     fn iterator_2_empty_ordered_returns_nil_key_list() {
         // OTP: maps:iterator(#{}, ordered) -> [[] | #{}].
         let m = map_from_int_pairs(vec![]);
