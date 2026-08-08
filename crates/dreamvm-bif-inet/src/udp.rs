@@ -672,6 +672,14 @@ fn io_error_term(e: &std::io::Error) -> Term {
     ) {
         return Term::atom(atom_einval());
     }
+    // Prefer the errno the host actually set: `std::io::ErrorKind` is coarser
+    // than `erl_errno_id` (`EPERM` and `EACCES` share `PermissionDenied`), and
+    // an unnamed code would otherwise fall through to `closed`. Same ordering
+    // as `tcp.rs`'s `io_error_term`.
+    #[cfg(unix)]
+    if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
+        return Term::atom(atom);
+    }
     let atom = match e.kind() {
         ErrorKind::AddrInUse => crate::atoms::atom_eaddrinuse(),
         ErrorKind::ConnectionRefused => crate::atoms::atom_econnrefused(),
@@ -1288,6 +1296,7 @@ pub fn bif_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
     let _handle = tokio_handle()?;
     let o = parse_open_opts(&opts)?;
+    let netns = crate::tcp::opts_netns_path(&opts);
 
     // A `{local, Path}` bind address -- or the bare `local` family option --
     // selects an `AF_UNIX` `SOCK_DGRAM` socket. OTP's `local_udp:translate_ip`
@@ -1338,10 +1347,27 @@ fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
     // matching OTP's `gen_udp:open` error convention. `{reuseport, true}` must
     // reach SO_REUSEPORT before bind for two sockets to share the port; the
     // default path keeps the untouched std fast bind.
-    let bind_result = if o.reuseport {
-        crate::resource::reuseport_bound_udp_socket(addr)
-    } else {
-        std::net::UdpSocket::bind(addr)
+    // `{netns, Path}` fixes the descriptor's network namespace at `socket(2)`,
+    // so it is resolved before the bind. An unreachable namespace fails the
+    // open with the host's own reason, as OTP reports; accepting the option and
+    // binding in the default namespace would silently put the socket on the
+    // wrong network.
+    let bind_result = match netns.as_deref() {
+        Some(path) => crate::resource::namespace_socket(
+            path,
+            socket2::Domain::for_address(addr),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .and_then(|socket| {
+            if o.reuseport {
+                socket.set_reuse_port(true)?;
+            }
+            socket.bind(&addr.into())?;
+            Ok(socket.into())
+        }),
+        None if o.reuseport => crate::resource::reuseport_bound_udp_socket(addr),
+        None => std::net::UdpSocket::bind(addr),
     };
     let std_socket = match bind_result {
         Ok(s) => s,
@@ -2832,6 +2858,14 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                         })
                         .map_err(|_| badarg())?;
                     }
+                    // A datagram descriptor has no read half, so there is no
+                    // live `SocketInner::exit_on_close` for it; OTP still
+                    // stores and answers the flag, so it lands in the soft
+                    // store the datagram `getopts` reads.
+                    crate::tcp::SetoptsEntry::ExitOnClose(value) => {
+                        res.with_value(|us| us.update_soft_opts(|so| so.exit_on_close = value))
+                            .map_err(|_| badarg())?;
+                    }
                     // `{raw, Protocol, OptNum, ValBin}` -- pass-through to
                     // setsockopt(2) on the UDP socket fd.
                     crate::tcp::SetoptsEntry::RawSocket {
@@ -3148,6 +3182,39 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     if let ReprView::Atom(v) = elems[1].view() {
                         let on = v.atom().as_str() == "true";
                         udp_apply_kernel(inner, |fd| crate::resource::socket_set_dontroute(fd, on));
+                    }
+                    Ok(None)
+                }
+                // The remaining `SOL_SOCKET` flags. `getopts` reads all three
+                // back off the live fd, so accepting the set without the write
+                // -- which the UDP path did -- reported the old value on the
+                // next read. They are socket-level, so the kernel takes them on
+                // a datagram descriptor exactly as on a stream one.
+                "reuseaddr" => {
+                    if let ReprView::Atom(v) = elems[1].view() {
+                        let on = v.atom().as_str() == "true";
+                        udp_apply_kernel(inner, |fd| crate::resource::socket_set_reuseaddr(fd, on));
+                    }
+                    Ok(None)
+                }
+                "keepalive" => {
+                    if let ReprView::Atom(v) = elems[1].view() {
+                        let on = v.atom().as_str() == "true";
+                        udp_apply_kernel(inner, |fd| crate::resource::socket_set_keepalive(fd, on));
+                    }
+                    Ok(None)
+                }
+                "linger" => {
+                    if let ReprView::Tuple(l) = elems[1].view()
+                        && l.len() == 2
+                        && let ReprView::Atom(onoff) = l[0].view()
+                        && let ReprView::Int(seconds) = l[1].view()
+                        && seconds >= 0
+                    {
+                        let on = onoff.atom().as_str() == "true";
+                        udp_apply_kernel(inner, |fd| {
+                            crate::resource::socket_set_linger(fd, on, seconds as u32)
+                        });
                     }
                     Ok(None)
                 }

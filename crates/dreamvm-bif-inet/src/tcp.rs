@@ -338,6 +338,14 @@ fn data_path_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Excep
 /// OTP source: `erts/emulator/beam/erl_errno_str.c` (`erl_errno_id`);
 /// `lib/kernel/src/inet.erl` (`posix_error`).
 fn io_error_term(e: &std::io::Error) -> Term {
+    // Prefer the errno the host actually set. `std::io::ErrorKind` is coarser
+    // than `erl_errno_id`: `EPERM` and `EACCES` share `PermissionDenied`, so
+    // deciding on the kind alone renamed an `EPERM` -- what `setns(2)` answers
+    // an unprivileged caller -- as `eacces`.
+    #[cfg(unix)]
+    if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
+        return Term::atom(atom);
+    }
     let atom = match e.kind() {
         std::io::ErrorKind::AddrInUse => atom_eaddrinuse(),
         std::io::ErrorKind::ConnectionRefused => atom_econnrefused(),
@@ -364,16 +372,6 @@ fn io_error_term(e: &std::io::Error) -> Term {
                 && code == libc::EMSGSIZE
             {
                 return Term::atom(atom_emsgsize());
-            }
-            // The remaining errno names ERTS produces for socket failures.
-            // Unix-domain addressing in particular reaches `EINVAL` (an
-            // address too long for `sun_path`), `ENOENT` (no socket file at
-            // that path), `ENOTDIR`, and `ELOOP`, none of which has a
-            // `std::io::ErrorKind`; reporting them as `closed` describes a
-            // socket that was never opened.
-            #[cfg(unix)]
-            if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
-                return Term::atom(atom);
             }
             // An address the builder rejected before any syscall carries no
             // errno. `inet_drv.c:inet_set_address` refuses those with
@@ -768,6 +766,30 @@ pub(crate) fn opts_request_reuseport(opts: &Term) -> bool {
     false
 }
 
+/// The `{netns, Path}` open option's path bytes, if present.
+///
+/// OTP accepts the path as a `string()` or a binary and hands the bytes to
+/// `open(2)`; the option is meaningful only at socket creation, which is why it
+/// is read off the *open* options rather than the setopts store.
+pub(crate) fn opts_netns_path(opts: &Term) -> Option<Vec<u8>> {
+    let mut cur = opts;
+    while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+        if let ReprView::Tuple(elems) = cell_h.view()
+            && elems.len() == 2
+            && let ReprView::Atom(key) = elems[0].view()
+            && key.atom().as_str() == "netns"
+        {
+            return match elems[1].view() {
+                ReprView::Binary(bytes) => Some(bytes.to_vec()),
+                ReprView::Cons(_, _) | ReprView::Nil => collect_list_bytes(&elems[1]).ok(),
+                _ => None,
+            };
+        }
+        cur = cell_t;
+    }
+    None
+}
+
 /// The address family selected by `inet:tcp_module/1` for `listen/2`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ListenFamily {
@@ -1084,10 +1106,31 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     // `{reuseport, true}` must reach SO_REUSEPORT *before* bind for two listeners
     // to share a port, as they do under OTP. The default path keeps the untouched
     // std fast bind; only a reuseport listen takes the socket2 before-bind route.
-    let std_listener_result = if opts_request_reuseport(&opts) {
-        crate::resource::reuseport_bound_tcp_listener(addr)
-    } else {
-        std::net::TcpListener::bind(addr)
+    // `{netns, Path}` fixes the descriptor's network namespace at `socket(2)`,
+    // so it is resolved before the bind rather than applied afterwards. An
+    // unreachable namespace fails the open with the host's own reason, which is
+    // what OTP reports; leaving the option accepted and binding in the default
+    // namespace instead would silently put the listener on the wrong network.
+    let netns = opts_netns_path(&opts);
+    let std_listener_result = match netns.as_deref() {
+        Some(path) => crate::resource::namespace_socket(
+            path,
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .and_then(|socket| {
+            if opts_request_reuseport(&opts) {
+                socket.set_reuse_port(true)?;
+            }
+            socket.bind(&addr.into())?;
+            socket.listen(128)?;
+            Ok(socket.into())
+        }),
+        None if opts_request_reuseport(&opts) => {
+            crate::resource::reuseport_bound_tcp_listener(addr)
+        }
+        None => crate::resource::bound_tcp_listener(addr),
     };
     let listener_result = std_listener_result.and_then(|std_listener| {
         std_listener.set_nonblocking(true)?;
@@ -1647,6 +1690,9 @@ pub fn bif_connect_3(
     // arm the reader at connect time -- see `register_and_arm_connected_socket`.
     let active_mode = active_mode_from_connect_opts(&opts);
 
+    // `{netns, Path}` fixes the descriptor's namespace at `socket(2)`, so it is
+    // read on the slot and carried into the connect future.
+    let netns = opts_netns_path(&opts);
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
@@ -1658,7 +1704,7 @@ pub fn bif_connect_3(
         let result: Result<AcceptedStream, ConnectError> = match host {
             ConnectHost::Ip(ip) => {
                 // A literal address: a single connect attempt.
-                tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
+                connect_tcp(netns.as_deref(), SocketAddr::new(ip, port))
                     .await
                     .map(AcceptedStream::Tcp)
                     .map_err(ConnectError::Io)
@@ -1681,7 +1727,7 @@ pub fn bif_connect_3(
                             let mut last_err = None;
                             let mut connected = None;
                             for addr in addrs {
-                                match tokio::net::TcpStream::connect(addr).await {
+                                match connect_tcp(netns.as_deref(), addr).await {
                                     Ok(s) => {
                                         connected = Some(s);
                                         break;
@@ -1772,6 +1818,7 @@ pub fn bif_connect_4(
     // `register_and_arm_connected_socket`.
     let active_mode = active_mode_from_connect_opts(&opts);
 
+    let netns = opts_netns_path(&opts);
     let owner = async_bif::owning_pid_attribution();
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
     let registry = current_or_standalone_tcp_registry();
@@ -1779,7 +1826,7 @@ pub fn bif_connect_4(
     trap_io(async move {
         let connect_fut = async {
             match host {
-                ConnectHost::Ip(ip) => tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
+                ConnectHost::Ip(ip) => connect_tcp(netns.as_deref(), SocketAddr::new(ip, port))
                     .await
                     .map(AcceptedStream::Tcp)
                     .map_err(ConnectError::Io),
@@ -1794,7 +1841,7 @@ pub fn bif_connect_4(
                                 let mut last_err = None;
                                 let mut connected = None;
                                 for addr in addrs {
-                                    match tokio::net::TcpStream::connect(addr).await {
+                                    match connect_tcp(netns.as_deref(), addr).await {
                                         Ok(s) => {
                                             connected = Some(s);
                                             break;
@@ -1845,6 +1892,52 @@ pub fn bif_connect_4(
     })
 }
 
+/// Connect a TCP stream, honouring a `{netns, Path}` open option.
+///
+/// Without `netns` this is `tokio::net::TcpStream::connect`. With it the
+/// descriptor must be created inside the named namespace before the connect --
+/// the namespace is fixed at `socket(2)` -- so the socket comes from
+/// `namespace_socket` and the connect is driven on the reactor here.
+async fn connect_tcp(
+    netns: Option<&[u8]>,
+    addr: SocketAddr,
+) -> Result<tokio::net::TcpStream, std::io::Error> {
+    let Some(path) = netns else {
+        return tokio::net::TcpStream::connect(addr).await;
+    };
+    let socket = crate::resource::namespace_socket(
+        path,
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_nonblocking(true)?;
+    let pending = match socket.connect(&addr.into()) {
+        Ok(()) => false,
+        Err(ref error) if error.raw_os_error() == Some(libc::EISCONN) => false,
+        Err(error) if tcp_connect_in_progress(&error) => true,
+        Err(error) => return Err(error),
+    };
+    let std_stream: std::net::TcpStream = socket.into();
+    let stream = tokio::net::TcpStream::from_std(std_stream)?;
+    if pending {
+        stream.writable().await?;
+        if let Some(error) = stream.take_error()? {
+            return Err(error);
+        }
+    }
+    Ok(stream)
+}
+
+/// Whether a `connect(2)` errno means "still running on the reactor".
+fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EINPROGRESS) | Some(libc::EALREADY)
+        )
+}
+
 /// Connect a Unix-domain (`{local, Path}`) stream socket. `connect(2)` on an
 /// `AF_UNIX` address is a single attempt with no name resolution; a failure (no
 /// listener, missing path, permission) surfaces as its raw OS error, exactly as
@@ -1855,8 +1948,8 @@ pub fn bif_connect_4(
 /// the leading NUL of a Linux abstract address. The connecting end stays
 /// unbound, which is what OTP reports as `{local, <<>>}` from `sockname`.
 async fn connect_unix(path: &[u8]) -> Result<AcceptedStream, ConnectError> {
-    let socket = crate::resource::bound_unix_socket(&[], socket2::Type::STREAM)
-        .map_err(ConnectError::Io)?;
+    let socket =
+        crate::resource::bound_unix_socket(&[], socket2::Type::STREAM).map_err(ConnectError::Io)?;
     let address = crate::resource::classic_unix_sockaddr(path).map_err(ConnectError::Io)?;
     let pending = match rustix::net::connect(&socket, &address) {
         Ok(()) => false,
@@ -3141,6 +3234,15 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     // buffer in order, so duplicate active entries take effect right-to-left.
     // Keep every entry: numeric updates accumulate and intermediate zeroes each
     // emit their own passive notification.
+    // Apply one soft mutation to whichever store this descriptor owns.
+    let apply_soft_here = |set: &SoftOptSet| {
+        if let Some(res) = socket_res_opt.as_ref() {
+            let _ = res.with_value(|ss| ss.update_soft_opts(|so| apply_soft_opt(so, set)));
+        } else if let Some(res) = listener_res_opt.as_ref() {
+            let _ = res.with_value(|ls| ls.update_soft_opts(|so| apply_soft_opt(so, set)));
+        }
+    };
+
     let mut active_sets: Vec<ParsedActiveOpt> = Vec::new();
     // send_timeout: Some(None) means "clear it" (infinity), Some(Some(ms)) sets it.
     let mut send_timeout: Option<Option<u64>> = None;
@@ -3182,23 +3284,27 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
                     }
                     SetoptsEntry::Active(a) => active_sets.push(a),
-                    SetoptsEntry::SendTimeout(ms) => send_timeout = Some(ms),
-                    SetoptsEntry::SendTimeoutClose(v) => send_timeout_close = Some(v),
-                    SetoptsEntry::ExitOnClose(v) => exit_on_close = Some(v),
+                    // Recorded twice on purpose. A connected socket keeps the
+                    // live value in its `SocketState`, where the send path and
+                    // the FIN handler read it; the soft store is the copy a
+                    // listener answers from and every socket it accepts
+                    // inherits, which is what OTP does with these three.
+                    SetoptsEntry::SendTimeout(ms) => {
+                        send_timeout = Some(ms);
+                        apply_soft_here(&SoftOptSet::SendTimeout(ms));
+                    }
+                    SetoptsEntry::SendTimeoutClose(v) => {
+                        send_timeout_close = Some(v);
+                        apply_soft_here(&SoftOptSet::SendTimeoutClose(v));
+                    }
+                    SetoptsEntry::ExitOnClose(v) => {
+                        exit_on_close = Some(v);
+                        apply_soft_here(&SoftOptSet::ExitOnClose(v));
+                    }
                     // Apply soft inet-driver options to the store immediately,
                     // in list order (OTP applies opts left-to-right, last write
                     // wins per key). No kernel syscall -- these are driver-local.
-                    SetoptsEntry::Soft(set) => {
-                        if let Some(res) = socket_res_opt.as_ref() {
-                            let _ = res.with_value(|ss| {
-                                ss.update_soft_opts(|so| apply_soft_opt(so, &set))
-                            });
-                        } else if let Some(res) = listener_res_opt.as_ref() {
-                            let _ = res.with_value(|ls| {
-                                ls.update_soft_opts(|so| apply_soft_opt(so, &set))
-                            });
-                        }
-                    }
+                    SetoptsEntry::Soft(set) => apply_soft_here(&set),
                     SetoptsEntry::Other => {}
                     // OTP rejects the whole `setopts` call on the first
                     // unrecognised option (prim_inet:enc_opt_val -> throw(einval)).
@@ -3588,6 +3694,30 @@ pub(crate) enum SoftOptSet {
     /// OTP: `INET_LOPT_LINE_DELIM` (`inet_drv.c`);
     /// `prim_inet:type_opt_1(line_delimiter) -> byte` (`prim_inet.erl:1776`).
     LineDelimiter(u8),
+    /// `{exit_on_close, Bool}` -- stored for the socket kinds with no read
+    /// half; a connected TCP socket also writes `SocketInner::exit_on_close`,
+    /// which is what its FIN handler consults.
+    ExitOnClose(bool),
+    /// `{high_msgq_watermark, N}`.
+    HighMsgqWatermark(u32),
+    /// `{low_msgq_watermark, N}`.
+    LowMsgqWatermark(u32),
+    /// `{read_packets, N}`.
+    ReadPackets(u32),
+    /// `{show_econnreset, Bool}`.
+    ShowEconnreset(bool),
+    /// `{read_ahead, Bool}`.
+    ReadAhead(bool),
+    /// `{user_timeout, N}`.
+    UserTimeout(u32),
+    /// `{debug, Bool}`.
+    Debug(bool),
+    /// `{nopush, Bool}`.
+    Nopush(bool),
+    /// `{send_timeout, N | infinity}` -- `None` is infinity.
+    SendTimeout(Option<u64>),
+    /// `{send_timeout_close, Bool}`.
+    SendTimeoutClose(bool),
 }
 
 /// Apply one parsed [`SoftOptSet`] mutation to a [`SoftOpts`] store.
@@ -3626,6 +3756,17 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
         SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
         SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
         SoftOptSet::LineDelimiter(b) => so.line_delimiter = *b,
+        SoftOptSet::HighMsgqWatermark(n) => so.high_msgq_watermark = *n,
+        SoftOptSet::LowMsgqWatermark(n) => so.low_msgq_watermark = *n,
+        SoftOptSet::ReadPackets(n) => so.read_packets = *n,
+        SoftOptSet::ShowEconnreset(b) => so.show_econnreset = *b,
+        SoftOptSet::ReadAhead(b) => so.read_ahead = *b,
+        SoftOptSet::UserTimeout(n) => so.user_timeout = *n,
+        SoftOptSet::Debug(b) => so.debug = *b,
+        SoftOptSet::Nopush(b) => so.nopush = *b,
+        SoftOptSet::ExitOnClose(b) => so.exit_on_close = *b,
+        SoftOptSet::SendTimeout(ms) => so.send_timeout_ms = *ms,
+        SoftOptSet::SendTimeoutClose(b) => so.send_timeout_close = *b,
     }
 }
 
@@ -3635,6 +3776,20 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
 /// nor a 2-tuple). Bad VALUES for recognised options produce the corresponding
 /// error variant (e.g. `BadActive` for an out-of-range `{active, Val}`), not a
 /// raised exception, matching OTP's `prim_inet:setopts` error model.
+/// Parse a `true` / `false` option value. `None` for anything else, which the
+/// callers turn into `SetoptsEntry::Other` (silently ignored, as the driver's
+/// boolean decoder does).
+fn parse_bool_opt(value: &Term) -> Option<bool> {
+    match value.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
     match opt.view() {
         // Bare-atom options. `binary` / `list` are the ONLY valid bare atoms:
@@ -3705,6 +3860,54 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
                     };
                     Ok(SetoptsEntry::ExitOnClose(v))
                 }
+                // The driver-local store-only options. Each is a real driver
+                // flag OTP answers from `getopts`, so accepting the set and
+                // then reporting `{error, einval}` on the read -- which is what
+                // DREAM did -- is the accept-and-ignore shape this crate must
+                // not have. They do not reach the kernel: the busy-port flow
+                // control, the read-ahead heuristic, and the driver's own
+                // trace flag have no DREAM equivalent, and `getopts` answering
+                // the stored value is exactly what OTP does with them.
+                "high_msgq_watermark" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n > 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::HighMsgqWatermark(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                "low_msgq_watermark" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n > 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::LowMsgqWatermark(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                "read_packets" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::ReadPackets(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                "show_econnreset" => Ok(match parse_bool_opt(&elems[1]) {
+                    Some(v) => SetoptsEntry::Soft(SoftOptSet::ShowEconnreset(v)),
+                    None => SetoptsEntry::Other,
+                }),
+                "read_ahead" => Ok(match parse_bool_opt(&elems[1]) {
+                    Some(v) => SetoptsEntry::Soft(SoftOptSet::ReadAhead(v)),
+                    None => SetoptsEntry::Other,
+                }),
+                "user_timeout" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::UserTimeout(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                "debug" => Ok(match parse_bool_opt(&elems[1]) {
+                    Some(v) => SetoptsEntry::Soft(SoftOptSet::Debug(v)),
+                    None => SetoptsEntry::Other,
+                }),
+                "nopush" => Ok(match parse_bool_opt(&elems[1]) {
+                    Some(v) => SetoptsEntry::Soft(SoftOptSet::Nopush(v)),
+                    None => SetoptsEntry::Other,
+                }),
                 // `{mode, binary|list}`. OTP: type_opt_1(mode) enum
                 // (prim_inet.erl:1765). A non-enum value is silently ignored
                 // (matches OTP rejecting it, but DREAM stays lenient here).
@@ -4105,6 +4308,14 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         }
     }
 
+    // Which descriptor kind this is. OTP answers a different *set* of names on
+    // a datagram descriptor than on a stream one, omitting each kind's
+    // irrelevant driver-local options rather than reporting a default.
+    let datagram = match socket_term.view() {
+        ReprView::Resource(r) => crate::udp::is_live_udp_socket(r),
+        _ => false,
+    };
+
     // Resolve the live active-mode state so `{active, _}` reports reality.
     // Check TCP first, then UDP.
     let active = lookup_active_socket(&socket_term)
@@ -4169,18 +4380,15 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
             }
             None
         });
-    let send_timeout_ms = socket_res_opt
+    // A connected socket answers from its live `SocketState`; a listener (and
+    // any other kind) answers from the soft store its `setopts` wrote, which is
+    // also what each accepted socket inherits. Resolved after `soft_opts` below.
+    let connected_send_timeout = socket_res_opt
         .as_ref()
-        .and_then(|res| res.with_value(|ss| ss.send_timeout_ms()).ok())
-        .flatten();
-    let send_timeout_close = socket_res_opt
+        .and_then(|res| res.with_value(|ss| ss.send_timeout_ms()).ok());
+    let connected_send_timeout_close = socket_res_opt
         .as_ref()
-        .and_then(|res| res.with_value(|ss| ss.send_timeout_close()).ok())
-        .unwrap_or(false);
-    let exit_on_close_val = socket_res_opt
-        .as_ref()
-        .and_then(|res| res.with_value(|ss| ss.exit_on_close()).ok())
-        .unwrap_or(true); // default true per OTP
+        .and_then(|res| res.with_value(|ss| ss.send_timeout_close()).ok());
     // The soft-option store (`buffer`, `priority`, watermarks, `{mode, _}`, ...).
     // Resolve from whichever kind owns one: connected TCP, the listen socket
     // (its open-time inherited set), or the UDP socket (its own `SoftOpts`).
@@ -4203,6 +4411,20 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         })
         .unwrap_or_default();
 
+    let send_timeout_ms = match connected_send_timeout {
+        Some(ms) => ms,
+        None => soft_opts.send_timeout_ms,
+    };
+    let send_timeout_close = connected_send_timeout_close.unwrap_or(soft_opts.send_timeout_close);
+
+    // A connected TCP socket keeps the live flag in `SocketInner` (its FIN
+    // handler consults it); every other kind stores it in `SoftOpts`, which is
+    // where a `setopts` on a datagram descriptor or a listener leaves it.
+    let exit_on_close_val = socket_res_opt
+        .as_ref()
+        .and_then(|res| res.with_value(|ss| ss.exit_on_close()).ok())
+        .unwrap_or(soft_opts.exit_on_close);
+
     // UDP `{mode, _}` also lives on a live atomic shared with the reader task;
     // reflect it so `getopts([mode])` reports the current (possibly mid-stream
     // re-set) mode even if the `SoftOpts` snapshot lagged.
@@ -4220,6 +4442,16 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     let raw_fd_opt: Option<Arc<std::os::fd::OwnedFd>> = socket_res_opt
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
+
+    let getopt_state = GetoptState {
+        active,
+        kernel: kernel_opts.as_ref(),
+        send_timeout_ms,
+        send_timeout_close,
+        exit_on_close: exit_on_close_val,
+        soft_opts: &soft_opts,
+        datagram,
+    };
 
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
@@ -4324,15 +4556,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                 // whose kernel read is not applicable to this socket family is
                 // silently OMITTED (matching OTP's `{ok, []}` for e.g. `tclass` on
                 // an IPv4 socket), NOT an error.
-                match getopts_pair(
-                    cell_h,
-                    active,
-                    kernel_opts.as_ref(),
-                    send_timeout_ms,
-                    send_timeout_close,
-                    exit_on_close_val,
-                    &soft_opts,
-                ) {
+                match getopts_pair(cell_h, &getopt_state) {
                     GetoptOutcome::Value(pair) => pairs.push(pair),
                     GetoptOutcome::Omit => {}
                     GetoptOutcome::Unknown => {
@@ -4502,15 +4726,33 @@ enum GetoptOutcome {
     Unknown,
 }
 
-fn getopts_pair(
-    name: &Term,
+/// The descriptor-level facts one `getopts` call resolves once and every name
+/// in the list is answered from.
+struct GetoptState<'a> {
     active: ActiveMode,
-    kernel: Option<&crate::resource::KernelOptSnapshot>,
+    /// Live kernel options, or `None` when the descriptor could not be read.
+    kernel: Option<&'a crate::resource::KernelOptSnapshot>,
+    /// `{send_timeout, _}`: `None` is `infinity`.
     send_timeout_ms: Option<u64>,
     send_timeout_close: bool,
     exit_on_close: bool,
-    soft_opts: &crate::resource::SoftOpts,
-) -> GetoptOutcome {
+    soft_opts: &'a crate::resource::SoftOpts,
+    /// Whether this is a datagram descriptor. OTP answers a different *set* of
+    /// names on one, omitting each kind's irrelevant driver-local options.
+    datagram: bool,
+}
+
+fn getopts_pair(name: &Term, state: &GetoptState<'_>) -> GetoptOutcome {
+    let GetoptState {
+        active,
+        kernel,
+        send_timeout_ms,
+        send_timeout_close,
+        exit_on_close,
+        soft_opts,
+        datagram,
+    } = *state;
+
     let name_str = match name.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return GetoptOutcome::Unknown,
@@ -4578,7 +4820,38 @@ fn getopts_pair(
             Some(on) => bool_term(on),
             None => return GetoptOutcome::Omit,
         },
+        // A handful of driver-local options belong to one descriptor kind, and
+        // OTP omits each from the other's reply rather than reporting a
+        // default. Verified against OTP 29.0.5 on a listener, a connected
+        // socket, and a UDP socket.
+        "delay_send" | "send_timeout" | "send_timeout_close" | "high_watermark"
+        | "low_watermark" | "show_econnreset" | "read_ahead" | "user_timeout" | "nopush"
+            if datagram =>
+        {
+            return GetoptOutcome::Omit;
+        }
+        "read_packets" if !datagram => return GetoptOutcome::Omit,
+        // `{netns, _}` is a creation-time option: OTP's `dec_opt` recognises
+        // the name but the driver reports nothing back, so `getopts` answers
+        // `{ok, []}`.
+        "netns" => return GetoptOutcome::Omit,
         "delay_send" => bool_term(soft_opts.delay_send),
+        // The driver's message-queue watermarks, distinct from the send-queue
+        // pair above and answered on every descriptor kind.
+        "high_msgq_watermark" => Term::from(soft_opts.high_msgq_watermark as i64),
+        "low_msgq_watermark" => Term::from(soft_opts.low_msgq_watermark as i64),
+        "read_packets" => Term::from(soft_opts.read_packets as i64),
+        "show_econnreset" => bool_term(soft_opts.show_econnreset),
+        "read_ahead" => bool_term(soft_opts.read_ahead),
+        "user_timeout" => Term::from(soft_opts.user_timeout as i64),
+        "debug" => bool_term(soft_opts.debug),
+        "nopush" => bool_term(soft_opts.nopush),
+        // `{non_block_send, Bool}` reads back `false` whatever was set. That is
+        // OTP 29.0.5's own behaviour on the classic driver -- the option is
+        // accepted by `setopts` and `getopts` always answers `false` -- and
+        // BEAM compatibility outranks the crate's usual "reject what you do not
+        // implement" rule for a difference OTP itself has.
+        "non_block_send" => bool_term(false),
         // `{header, N}` -- binary-mode leading-list size (default 0).
         "header" => Term::from(soft_opts.header as i64),
         // `{deliver, port | term}` -- default term.

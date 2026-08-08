@@ -118,6 +118,13 @@ per-socket wire counters for listeners, TCP connections, and UDP sockets. Its
 sockets); `inet:monitor/1` watchers are the separate `monitored_by` relation.
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.
+A `gen_tcp` listener does not carry `SO_REUSEADDR` unless the caller passes
+`{reuseaddr, true}`, matching OTP: address reuse changes which binds succeed
+against a port in `TIME_WAIT`, so it is not enabled by default.
+`inet:getopts(L, [active])` on a listener reports the setting each accepted
+socket inherits, not the listener's (nonexistent) delivery state, and
+`exit_on_close`, `send_timeout`, and `send_timeout_close` set on a listener are
+stored, reported, and inherited alongside the other options.
 TCP listeners follow OTP's address-family selection rules: the first explicit
 `inet` or `inet6` option chooses the family, an IPv6 `{ip, Address}` infers
 `inet6` when no family was named, and the last `{ip, Address}` wins. The `any`
@@ -141,6 +148,15 @@ fixes it as the default peer for `send/2` and as `inet:peername/1`'s answer.
 Binding a path that already exists fails with `{error, eaddrinuse}`; DREAM does
 not unlink it first.
 
+On Linux a `{local, Path}` whose first byte is NUL names an *abstract* address:
+it lives in a kernel namespace with no filesystem entry, no permissions, and no
+unlink on close. Listen, connect, open, send, and the endpoint queries all take
+one, and `sockname` / `peername` report it with the leading NUL retained.
+Address length follows the driver's own rule: a pathname is capped at 107 bytes
+because it needs a NUL terminator, an abstract address may use all 108 because
+it is already NUL-led, and an over-long address is `{error, einval}` before any
+syscall.
+
 IP-level options are refused on a Unix-domain socket exactly where OTP's inet
 driver refuses them. `tos`, `ttl`, `multicast_if`, `add_membership`,
 `drop_membership`, and the `recvtos` / `recvttl` / `recvtclass` receive enables
@@ -150,7 +166,17 @@ deliberately does not propagate theirs. The `SOL_SOCKET` options (`recbuf`,
 `sndbuf`, `priority`, `broadcast`, `dontroute`, `reuseaddr`) apply normally.
 `inet:getopts` omits any name the descriptor cannot answer rather than inventing
 a value, so a Unix-domain socket simply has no `tos`, `ttl`, `nodelay`, or
-multicast entries.
+multicast entries. That applies to a Unix-domain *listener* too: it reads its
+own descriptor, so `broadcast`, `dontroute`, and the negotiated
+`recbuf`/`sndbuf` sizes are live values rather than defaults.
+
+`{netns, Path}` is a creation-time option, so it is applied at `socket(2)`:
+the descriptor is created on a short-lived thread that has entered the named
+network namespace, which keeps the scheduler thread out of it entirely.
+Entering a namespace needs `CAP_SYS_ADMIN`, so an ordinary process gets the
+host's `eperm`, and a path that names no namespace file gets `enoent`. Those
+are the reasons OTP reports, because both reach the same two syscalls. `getopts`
+answers nothing for `netns`, as OTP does.
 
 TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary
@@ -159,6 +185,11 @@ active budgets, and `packet_size` limits share the same framing implementation.
 Known HTTP header names are matched case-insensitively against their borrowed
 wire bytes. Canonical owned name bytes are allocated only for unknown headers,
 where the returned `{http_header, 0, Name, ...}` value requires them.
+An `{active, false}` `setopts` stops the socket consuming data on the owner's
+behalf: for a datagram socket the reader parks and leaves everything in the
+kernel receive queue, which is where the next `gen_udp:recv/2,3` reads it from,
+and a re-arm resumes with the arrival order across the passive window intact.
+
 An oversized framed TCP packet returns `{error, emsgsize}` in passive mode or
 delivers `tcp_error` followed by `tcp_closed` in active mode, then closes the
 read side. DREAM checks a non-zero limit from the framing header before it
@@ -301,9 +332,13 @@ term.
 ### Modern `socket`
 
 The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
-sockets, plus Unix-domain streams: open, bind, connect, listen, accept, send,
-receive, sendto, recvfrom, shutdown, close, endpoint queries, live-socket
-metadata, and common host-backed options.
+sockets, plus Unix-domain streams and datagrams: open, bind, connect, listen,
+accept, send, receive, sendto, recvfrom, sendmsg, recvmsg, shutdown, close,
+endpoint queries, live-socket metadata, and common host-backed options. A
+datagram socket of either family can be connected: `connect` records the
+default peer without turning the descriptor into a stream, after which
+`peername` reports it, `send` and `recv` address it, and `socket:info/1`
+reports the `connected` write state.
 
 All four POSIX socket types can be named, and the host owns the
 domain/type/protocol matrix: DREAM passes the request to `socket(2)` and
@@ -473,13 +508,22 @@ claims that the behavior is permanently out of scope.
   - `delay_send`: a driver-local send-batching hint; no kernel syscall in OTP
     either and no correctness divergence. Faithful application against a Tokio
     stream has no clean equivalent (sub-follow-on, low value).
-  - `high_watermark` / `low_watermark`: the driver's busy-port send-queue flow
-    control. Modeling them needs a busy-port backpressure model DREAM does not
-    have (sub-follow-on, design-gated).
+  - `high_watermark` / `low_watermark`: the values round-trip through
+    `getopts` and are inherited by accepted sockets exactly as OTP reports
+    them, but nothing consumes them. Honouring them means modelling the
+    driver's busy-port send-queue backpressure, which DREAM does not have
+    (sub-follow-on, design-gated).
+  Every other classic `setopts` name round-trips through `getopts`, including
+  the driver-local `low_msgq_watermark`, `high_msgq_watermark`, `read_packets`,
+  `show_econnreset`, `read_ahead`, `user_timeout`, `debug`, and `nopush`.
+  `getopts` answers a different *set* of names per descriptor kind, matching the
+  driver: the send-queue watermarks, `send_timeout`, `send_timeout_close`,
+  `delay_send`, `show_econnreset`, `read_ahead`, `user_timeout`, and `nopush`
+  are omitted on a datagram descriptor, and `read_packets` on a stream one.
+  `non_block_send` always reads back `false` whatever was set, which is OTP's
+  own behaviour on the classic driver.
   The modern `socket` host is already apply-or-reject (unsupported setopts return
-  OTP's structured `invalid`); its store-only cases are the `open` opts `netns`
-  (silent no-move; needs privileged `setns(2)`, design-gated) and `debug`
-  (diagnostic-only, trivially acceptable).
+  OTP's structured `invalid`).
 
 ### Resolution and host integration
 
@@ -532,9 +576,8 @@ claims that the behavior is permanently out of scope.
 - `prim_socket:open/4` validates the requested protocol through the host socket
   call, including named, numeric, and default protocols. Its option map is
   partially applied: `use_registry` selects registry participation and is
-  inherited by accepted sockets, while `debug` and `netns` do not change
-  DREAM's behavior. In particular, a valid `netns` path does not move the open
-  into that Linux network namespace.
+  inherited by accepted sockets, while `debug` does not change DREAM's
+  behavior.
 - `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
   `tcp:nodelay`, `{ipv6, v6only}`, receive/send buffer sizing, linger, IPv4
   `ttl`, IPv4 `tos`, IPv6 `unicast_hops`, IPv6 `tclass`, and the IPv6 multicast
@@ -671,7 +714,8 @@ Behavior that must match OTP needs a real differential through the CLI test
 suite. Current coverage includes address parsing, DNS codecs and resolver
 configuration, hostname lookup, socket options and statistics, packet framing,
 HTTP active mode, controlling-process mailbox transfer, modern `socket`
-operations and live metadata, pathname and Linux abstract Unix-domain streams,
+operations and live metadata, pathname and Linux abstract Unix-domain streams
+and datagrams, the classic active-mode ladder, the full classic option sweep,
 modern select/nowait behavior, and `net`
 operations. Relevant test files live under `crates/dreamvm-cli/tests/` with
 `dream_inet_*`,

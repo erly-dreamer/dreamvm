@@ -1160,6 +1160,67 @@ pub struct SoftOpts {
     /// OTP: `erts/preloaded/src/prim_inet.erl:1776`
     /// `type_opt_1(line_delimiter) -> byte`.
     pub line_delimiter: u8,
+    /// `{exit_on_close, Bool}` -- half-close policy.
+    ///
+    /// A connected TCP socket keeps the *live* value in
+    /// [`SocketInner::exit_on_close`], where the read-half FIN handler consults
+    /// it; this copy is the store for the socket kinds that have no read half
+    /// (a datagram descriptor, a listener), which is where OTP still answers
+    /// the option from its stored driver flag.
+    ///
+    /// OTP: `INET_LOPT_EXITONCLOSE`; default `true`.
+    pub exit_on_close: bool,
+    /// `{high_msgq_watermark, N}` -- the driver's *message-queue* high
+    /// watermark, distinct from the send-queue `high_watermark`. Store-only:
+    /// DREAM does not model the driver's busy-port flow control. Default 8192.
+    ///
+    /// OTP: `INET_LOPT_MSGQ_HIWTRMRK`.
+    pub high_msgq_watermark: u32,
+    /// `{low_msgq_watermark, N}` -- the message-queue low watermark.
+    /// Store-only; default 4096.
+    ///
+    /// OTP: `INET_LOPT_MSGQ_LOWTRMRK`.
+    pub low_msgq_watermark: u32,
+    /// `{read_packets, N}` -- how many datagrams the driver reads per
+    /// readiness event on a UDP descriptor. Store-only against the reader
+    /// task's own loop. Default 5, matching the inet driver; answered only on
+    /// a datagram descriptor, as OTP does.
+    ///
+    /// OTP: `INET_LOPT_READ_PACKETS`.
+    pub read_packets: u32,
+    /// `{show_econnreset, Bool}` -- whether an RST surfaces as
+    /// `{error, econnreset}` rather than a plain close. Default false.
+    ///
+    /// OTP: `INET_LOPT_TCP_SHOW_ECONNRESET`; TCP-only.
+    pub show_econnreset: bool,
+    /// `{read_ahead, Bool}` -- whether the driver may read past the current
+    /// packet. Store-only: DREAM's reader frames from its own buffer. Default
+    /// true.
+    ///
+    /// OTP: `INET_LOPT_TCP_READ_AHEAD`; TCP-only.
+    pub read_ahead: bool,
+    /// `{user_timeout, N}` -- `TCP_USER_TIMEOUT` in milliseconds. Default 0
+    /// (the host default, "use the system setting").
+    ///
+    /// OTP: `prim_inet:type_opt_1(user_timeout)`; TCP-only.
+    pub user_timeout: u32,
+    /// `{debug, Bool}` -- the driver's own trace flag, not `SO_DEBUG`.
+    /// Store-only. Default false.
+    ///
+    /// OTP: `INET_LOPT_DEBUG`.
+    pub debug: bool,
+    /// `{nopush, Bool}` -- `TCP_NOPUSH` / `TCP_CORK`. Store-only against a
+    /// tokio stream; default false.
+    ///
+    /// OTP: `prim_inet:type_opt_1(nopush)`; TCP-only.
+    pub nopush: bool,
+    /// `{send_timeout, N | infinity}` -- `None` is infinity. A connected socket
+    /// keeps the live value in [`SocketState`], where the send path consults
+    /// it; this copy is the listen-time store each accepted socket inherits,
+    /// and the value a listener's own `getopts` answers.
+    pub send_timeout_ms: Option<u64>,
+    /// `{send_timeout_close, Bool}`, stored alongside [`Self::send_timeout_ms`].
+    pub send_timeout_close: bool,
 }
 
 impl Default for SoftOpts {
@@ -1186,6 +1247,17 @@ impl Default for SoftOpts {
             low_watermark: 4096,
             // OTP inet_drv.c `INET_LOPT_LINE_DELIM` default is 0x0a (`\n`).
             line_delimiter: b'\n',
+            exit_on_close: true,
+            high_msgq_watermark: 8192,
+            low_msgq_watermark: 4096,
+            read_packets: 5,
+            show_econnreset: false,
+            read_ahead: true,
+            user_timeout: 0,
+            debug: false,
+            nopush: false,
+            send_timeout_ms: None,
+            send_timeout_close: false,
         }
     }
 }
@@ -1370,6 +1442,14 @@ impl SocketState {
     /// reader-visible mirrors (`packet_mode`, `binary_mode`, `header`) stay in
     /// lock-step.
     pub(crate) fn set_soft_opts(&self, opts: SoftOpts) {
+        // Three of the stored options also drive live behaviour on a connected
+        // socket -- the send path reads `send_timeout`, the FIN handler reads
+        // `exit_on_close` -- so installing an inherited store must seed those
+        // too. Without this an accepted socket answered the listener's stored
+        // values but behaved as if they were the defaults.
+        self.set_send_timeout_ms(opts.send_timeout_ms);
+        self.set_send_timeout_close(opts.send_timeout_close);
+        self.set_exit_on_close(opts.exit_on_close);
         self.update_soft_opts(|so| *so = opts);
     }
 
@@ -3145,6 +3225,70 @@ pub fn reuseport_bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::ne
         Some(socket2::Protocol::TCP),
     )?;
     socket.set_reuse_port(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+/// Create a socket inside the network namespace named by `path`.
+///
+/// `{netns, Path}` asks for a descriptor that belongs to another network
+/// namespace, which is a property fixed at `socket(2)` time. `setns(2)` moves
+/// the *calling thread*, so the whole creation runs on a short-lived scoped
+/// thread: the scheduler thread is never left in a foreign namespace, not even
+/// transiently, and there is no restore step an early return could skip.
+///
+/// The reasons match OTP's, because both reach the same two syscalls: a path
+/// that names no namespace file is `enoent` from the `open(2)`, and an
+/// unprivileged `setns(2)` is `eperm` -- which is what an ordinary process gets
+/// on any host, since entering a network namespace needs `CAP_SYS_ADMIN`.
+///
+/// OTP: `inet_drv.c` `INET_LOPT_NETNS` -> `open(nsbuf)` + `setns(current_ns,
+/// CLONE_NEWNET)` around the `socket(2)`.
+pub fn namespace_socket(
+    path: &[u8],
+    domain: socket2::Domain,
+    kind: socket2::Type,
+    protocol: Option<socket2::Protocol>,
+) -> std::io::Result<socket2::Socket> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let namespace = rustix::fs::open(
+        std::ffi::OsStr::from_bytes(path),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                rustix::thread::move_into_link_name_space(
+                    rustix::fd::AsFd::as_fd(&namespace),
+                    Some(rustix::thread::LinkNameSpaceType::Network),
+                )?;
+                socket2::Socket::new(domain, kind, protocol)
+            })
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("network-namespace thread panicked")))
+    })
+}
+
+/// Bind and listen without `SO_REUSEADDR`.
+///
+/// `std::net::TcpListener::bind` sets `SO_REUSEADDR` on Unix before binding.
+/// OTP does not: `gen_tcp:listen/2` sets it only when the caller passes
+/// `{reuseaddr, true}`, and `inet:getopts(L, [reuseaddr])` on a plain listener
+/// answers `false`. The difference is observable twice over -- through
+/// `getopts`, and through a bind that succeeds against a port still in
+/// `TIME_WAIT` where OTP reports `eaddrinuse` -- so the listener is built
+/// explicitly and the option is left to the caller.
+///
+/// The backlog matches `std`'s.
+pub fn bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
     socket.bind(&addr.into())?;
     socket.listen(128)?;
     Ok(socket.into())

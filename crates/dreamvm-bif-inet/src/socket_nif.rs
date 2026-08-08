@@ -2354,9 +2354,7 @@ impl SendAddr {
             }
             SocketEndpoint::Local(path) => {
                 use std::os::unix::ffi::OsStrExt;
-                Self::Unix(
-                    UnixAddr::new(std::ffi::OsStr::from_bytes(path)).map_err(nix_io_error)?,
-                )
+                Self::Unix(UnixAddr::new(std::ffi::OsStr::from_bytes(path)).map_err(nix_io_error)?)
             }
         })
     }
@@ -3032,7 +3030,10 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
         // caller with exactly the descriptor it had, which is what the
         // message-oriented branch above already does.
         SockState::Raw(sock) => {
-            if let Err(e) = sock.listen(backlog).and_then(|()| sock.set_nonblocking(true)) {
+            if let Err(e) = sock
+                .listen(backlog)
+                .and_then(|()| sock.set_nonblocking(true))
+            {
                 return Ok(io_err(&e));
             }
             let owned = std::mem::replace(&mut *st, SockState::Closed);
@@ -4069,9 +4070,7 @@ fn ps_sendto(
             // writable readiness bit, explicitly consume it before arming the
             // next wait; otherwise a still-full socket could spin through
             // select messages without another host readiness edge.
-            let _ = udp.try_write_io(|| {
-                Err::<(), _>(io::ErrorKind::WouldBlock.into())
-            });
+            let _ = udp.try_write_io(|| Err::<(), _>(io::ErrorKind::WouldBlock.into()));
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -4358,9 +4357,7 @@ fn ps_sendmsg(
             returned(ok_tuple(Term::binary(data[written..].to_vec())))
         }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            let _ = udp.try_write_io(|| {
-                Err::<(), _>(io::ErrorKind::WouldBlock.into())
-            });
+            let _ = udp.try_write_io(|| Err::<(), _>(io::ErrorKind::WouldBlock.into()));
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
@@ -4888,7 +4885,13 @@ pub fn bif_ps_recvmsg_5(
     // borrows the fd for the call; it never closes it.
     let direct = {
         use std::os::fd::AsFd;
-        udp_recvmsg_once(slot.domain, udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
+        udp_recvmsg_once(
+            slot.domain,
+            udp.as_fd(),
+            want.max(1),
+            ctrl_want.max(1),
+            flags,
+        )
     };
     match direct {
         Ok(parts) => {
@@ -5005,7 +5008,13 @@ pub fn bif_ps_recvmmsg_6(
     while messages.len() < vlen {
         let direct = {
             use std::os::fd::AsFd;
-            udp_recvmsg_once(slot.domain, udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
+            udp_recvmsg_once(
+                slot.domain,
+                udp.as_fd(),
+                want.max(1),
+                ctrl_want.max(1),
+                flags,
+            )
         };
         match direct {
             Ok(parts) => {

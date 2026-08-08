@@ -39,7 +39,7 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   address into a `MaybeUninit` and then calls `SockaddrLike::set_length` with
   the kernel's `msg_namelen`. `SockaddrStorage::set_length` reaches the
   `AF_UNIX` length field through `as_unix_addr_mut`, whose sanity check *reads*
-  the very length it is about to write -- still uninitialised. The check
+  the very length it is about to write, which is still uninitialised. The check
   usually fails, `set_length` returns an error the caller ignores, and the
   later `as_unix_addr()` refuses the address for the same reason. The result
   is that a `msg_name` the kernel really did fill (`strace` shows

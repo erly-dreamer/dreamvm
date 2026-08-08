@@ -505,53 +505,14 @@ first, and then rebuild DREAM against the result.
   addressed by their own lane. Sequencing belongs to the
   [OTP parity closure plan](../plans/otp-parity-closure.md), which runs this with
   the raw/seqpacket, SCTP, and modern-option lanes over one shared seam.
-- **A `gen_udp` active->passive `setopts` transition loses datagrams.**
-  `try_udp_setopts` re-arms the delivery registration with `ActiveMode::Passive`
-  but never stops `spawn_udp_reader`'s task, which keeps draining the
-  descriptor into the delivery channel. A `gen_udp:recv/3` issued after
-  `inet:setopts(S, [{active, false}])` therefore times out while the datagram
-  sits in the (now unread) active channel; OTP returns it. Family-independent --
-  reproduced on a plain inet UDP socket. The TCP reader solves the same problem
-  with `SocketInner::active_budget` (frame nothing, hold the remainder raw) plus
-  the `rearm` notify; the datagram reader has no equivalent, and a datagram
-  cannot be "held raw" in a buffer the passive path reads, so the fix is either
-  to park the reader on a passive arm or to have the passive `recv` drain the
-  delivery channel first. Decide which before implementing.
-- **Classic Unix-domain sockets cannot use Linux abstract addresses.**
-  `gen_tcp:listen`/`connect` and `gen_udp:open` build their `sockaddr_un`
-  through `std`'s path API, which rejects the interior NUL of an abstract
-  address (`{local, <<0, "name">>}`); OTP binds it and reports it back from
-  `sockname` verbatim. DREAM answers `{error, closed}` -- doubly wrong, since
-  `std` reported `InvalidInput` and `io_error_term`'s fallthrough arm renamed
-  it. Affects the stream and datagram paths identically (`unix_addr_path` reads
-  `as_pathname`, which is also `None` for an abstract peer). The modern
-  `prim_socket` host already handles abstract addresses, so the fix is to build
-  the address the same way there and back, not to special-case one call site.
-- **Unix-domain listener `getopts` reports no kernel options.**
-  `ListenerState::kernel_opts()` answers `None` for a `ListenerKind::Unix`
-  listener, so `inet:getopts` on a `gen_tcp:listen(0,[{ifaddr,{local,_}}])`
-  socket omits `broadcast` and reports the 4096 fallbacks for `recbuf`/`sndbuf`
-  instead of the live `SOL_SOCKET` values OTP returns. `ListenerKind` already
-  implements `AsFd` and `read_kernel_opts` already omits the names an `AF_UNIX`
-  descriptor cannot answer, so the fix is to read the fd rather than short-circuit.
-  The same probe also shows `{active, _}` differing on a Unix listener; check
-  whether that is the same root cause before closing.
-- **A failed modern `socket:listen` destroys a stream descriptor.** The
-  `SockState::Raw` arm of `bif_ps_listen_2` takes the socket out of the slot
-  before calling `listen(2)`, and every failure path (the call itself,
-  `set_nonblocking`, and the Tokio `from_std` registration) leaves
-  `SockState::Closed` behind, so the caller's handle is silently dead while OTP
-  leaves the descriptor open and retryable. The message-oriented branch added
-  with the SCTP work already promotes only after the host accepts; give the
-  stream arm the same shape and cover it with a differential that retries a
-  listen after a rejected one.
-- **Socket-option residue.** Accepted sockets already inherit their listener's
-  hosted descriptor options; `{deliver,port}` is implemented for TCP and UDP;
-  and `buffer` is observably faithful. Remaining correctness gaps are classic
-  `high_watermark`/`low_watermark` busy-port flow control and modern `netns`,
-  which accepts a path without entering the namespace. `delay_send` is only a
-  batching hint and remains outside the parity verdict. The broader modern
-  option/ancillary tail is enumerated in the inet crate scope and parity register.
+- **Classic `high_watermark`/`low_watermark` busy-port flow control.** Both
+  watermarks are stored, reported, and inherited exactly as OTP reports them,
+  but nothing consumes them: DREAM has no send-queue depth to compare against,
+  so a port never goes busy and a sender is never suspended. Closing this needs
+  a modelled send queue on the connected socket, not an option fix. `delay_send`
+  is only a batching hint and stays outside the parity verdict. The remaining
+  modern-host operation tail is enumerated in the inet crate scope and the
+  parity register.
 - **Stock-CLI full-parity forwarding feature (design required).** ADRs 0026 and
   0027 keep `c-openssl` and `c-pcre2` default-off. The optional suites prove the
   C tails, but the stock CLI does not forward either feature. If a single
