@@ -1,9 +1,22 @@
 # DREAM task runner
 #
-# `just gate`      -- fast pre-commit check: formatting, clippy, architecture
-#                     and generated-surface checks, fixture provenance, trace
-#                     oracle, agent-pool cache relocation, standalone Rust
-#                     consumers, and native SDK lints.
+# Tiers. Each answers one question, and `just preflight` composes them.
+#
+# `just integrity` -- are the repo's cross-cutting invariants intact? Layer
+#                     rules, version stamps, BIF duplicates, shim and
+#                     process-exit callers, toolchain resolution, compat
+#                     matrix, doc links and style, surface inventory, fixture
+#                     provenance, trace oracle. Seconds for the whole set, and
+#                     it runs FIRST everywhere -- it used to run last, which
+#                     made a broken doc link a 36-minute discovery.
+# `just corpus`    -- does DREAM behave the way the upstream project's own test
+#                     suite says? Per-case verdicts against a committed
+#                     baseline. `just corpus-regen SUITE` re-records one.
+#
+# `just gate`      -- fast pre-commit check: the integrity tier plus
+#                     formatting, clippy, generated-surface checks, agent-pool
+#                     cache relocation, standalone Rust consumers, and native
+#                     SDK lints.
 # `just check`     -- gate + fast tests (lib + integration). Catches
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
@@ -58,8 +71,36 @@ _guard-cargo-target:
 _agent-pool-cache-test:
     bash scripts/test-agent-pool-relocated-cache.sh
 
+# The integrity tier: cross-cutting repo invariants, seconds for the whole set.
+#
+# Split out as its own entry point because it answers a question that depends on
+# nothing else -- run it first and a broken doc link or stale version stamp
+# costs seconds instead of surfacing after a full build and test sweep.
+integrity: _guard-cargo-target
+    cargo xtask check-layers
+    cargo xtask check-version-stamps
+    cargo xtask check-bif-duplicates
+    cargo xtask check-shim-callers
+    cargo xtask check-process-exit-callers
+    cargo xtask check-toolchain-resolution
+    cargo xtask check-compat-matrix
+    cargo xtask check-doc-links
+    cargo xtask check-doc-style
+    cargo xtask surface-inventory
+    cargo xtask check-fixture-provenance
+    cargo xtask check-trace-oracle
+
+# The conformance corpus tier: does DREAM behave the way the upstream project's
+# own suite says it should? Compares per-case verdicts against the committed
+# baseline; `just corpus-regen SUITE` re-records one deliberately.
+corpus SUITE="lists_SUITE": _guard-cargo-target
+    cargo xtask corpus run {{SUITE}}
+
+corpus-regen SUITE="lists_SUITE": _guard-cargo-target
+    cargo xtask corpus regen {{SUITE}}
+
 # Fast pre-commit gate. Keep this list in sync with xtask preflight.
-gate: _guard-cargo-target _agent-pool-cache-test
+gate: _guard-cargo-target _agent-pool-cache-test integrity
     python3 -B -m unittest scripts/test_perf_process_density.py
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -75,18 +116,6 @@ gate: _guard-cargo-target _agent-pool-cache-test
     cargo --config 'build.rustdocflags=["-D","warnings"]' doc -p rustler --features serde --lib --no-deps
     cargo test -p rustler --test nif_ui
     cargo test -p rustler --features serde
-    cargo xtask check-layers
-    cargo xtask check-version-stamps
-    cargo xtask check-bif-duplicates
-    cargo xtask check-shim-callers
-    cargo xtask check-process-exit-callers
-    cargo xtask check-toolchain-resolution
-    cargo xtask check-compat-matrix
-    cargo xtask check-doc-links
-    cargo xtask check-doc-style
-    cargo xtask surface-inventory
-    cargo xtask check-fixture-provenance
-    cargo xtask check-trace-oracle
     cargo xtask check-sdk-consumer
     cargo test --benches -p dreamvm-native
     cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/erlang-interop/native/counter/src examples/gleam-interop/native/counter/src examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-extension/native/extension/src examples/native-supervision/src examples/ported-nif/native/dream/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src

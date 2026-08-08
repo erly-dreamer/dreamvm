@@ -1,5 +1,4 @@
-# The BEAM toolchain version manifest (mirrors erly's ADR 0039 and
-# erly/docs/design/version-stamp-and-matrix.md).
+# The BEAM toolchain version manifest.
 #
 # `[canonical]` is the single source of truth for the toolchain DREAM is
 # developed and tested against. `mise.toml` mirrors it (mise needs a readable

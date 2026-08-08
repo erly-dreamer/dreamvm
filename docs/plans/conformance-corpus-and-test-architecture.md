@@ -139,15 +139,22 @@ mechanism.
 
 ### Tier restructure
 
-- [ ] Name the tiers — integrity, check, unit, differential, corpus, assembly,
-      release — each with its question, budget, and entry point.
-- [ ] Run integrity first. Four seconds, currently last; moving it turns a
-      half-hour discovery into a four-second one at no cost.
+- [x] Name the tiers and report each one's question and elapsed time, so "what
+      did this prove?" has an answer short of reading all 38 stages.
+- [x] Run integrity first, and give it its own entry point (`just integrity`,
+      **measured 4.8s**). It ran last, which made a broken doc link a
+      half-hour discovery. It earned that immediately: the first run of the new
+      tier caught a cross-repo doc reference in `otp-matrix.toml` that had been
+      committed two commits earlier.
+- [x] Make `just gate` depend on the integrity tier rather than repeating its
+      twelve checks, so the two cannot drift.
 - [ ] Give each distinct feature resolution its own target subdirectory. The
       sweep is serial because concurrent cargo invocations contend on the shared
       target-dir lock, and those stages also thrash each other's incremental
-      cache.
-- [ ] Measure the restructured sweep against the recorded baseline before
+      cache. **Deferred deliberately**: this is the invasive half, it touches a
+      surface another in-flight program also builds against, and the projected
+      win is unproven. Measure the restructured sweep first.
+- [ ] Measure the restructured sweep against the 2,153s baseline before
       claiming any improvement.
 
 The single largest stage rebuilds a NIF against stock BEAM every run for a result

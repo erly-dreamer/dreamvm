@@ -860,6 +860,13 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
+    ];
+
+    // The integrity tier: cross-cutting repo invariants. Cheap (seconds for
+    // the whole set) and it runs FIRST, because it used to run last -- which
+    // made a broken doc link or a stale version stamp a 36-minute discovery
+    // instead of a 4-second one.
+    let integrity: &[(&str, &[&str], Option<&str>)] = &[
         // The full integrity-gate set that `just gate` runs (justfile gate
         // recipe). preflight is documented as the full local CI sweep and
         // prints "all required gates green", so it must run every gate `just
@@ -917,6 +924,23 @@ fn cmd_preflight() -> Result<(), String> {
     ];
 
     let total_start = Instant::now();
+
+    // Integrity first. These are seconds for the whole set and they answer a
+    // question that does not depend on anything below: are the repo's
+    // cross-cutting invariants intact? Running them last -- as this did --
+    // meant a broken doc link surfaced after the 36-minute build and test
+    // sweep rather than before it.
+    let integrity_start = Instant::now();
+    for (label, args, rustflags) in integrity {
+        run_preflight_stage(label, args, *rustflags)?;
+    }
+    report_tier(
+        "integrity",
+        "are the repo invariants intact?",
+        integrity_start,
+    );
+
+    let harness_start = Instant::now();
     run_external_preflight_stage(
         "process-density harness tests",
         "python3",
@@ -927,9 +951,24 @@ fn cmd_preflight() -> Result<(), String> {
             "scripts/test_perf_process_density.py",
         ],
     )?;
+    report_tier(
+        "harness",
+        "does the measurement harness itself still work?",
+        harness_start,
+    );
+
+    let build_start = Instant::now();
     for (label, args, rustflags) in stages {
         run_preflight_stage(label, args, *rustflags)?;
     }
+    report_tier(
+        "build, test, and assembly",
+        "does it compile, pass, and assemble?",
+        build_start,
+    );
+
+    #[cfg(unix)]
+    let unix_start = Instant::now();
 
     #[cfg(unix)]
     run_preflight_stage(
@@ -968,6 +1007,13 @@ fn cmd_preflight() -> Result<(), String> {
         None,
     )?;
 
+    #[cfg(unix)]
+    report_tier(
+        "Unix-only differentials",
+        "do the PTY and launcher paths match OTP?",
+        unix_start,
+    );
+
     #[cfg(not(unix))]
     eprintln!(
         "preflight: pinned launcher and interactive IEx differentials not applicable on {}; \
@@ -980,6 +1026,19 @@ fn cmd_preflight() -> Result<(), String> {
         total_start.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+/// Close one tier with its question and elapsed time.
+///
+/// Naming the question each tier answers is not decoration: the sweep was a
+/// flat list of 38 stages, so "what did this prove?" had no answer short of
+/// reading the whole thing. The elapsed line is what makes a budget
+/// enforceable later -- there is no point setting one before it is measured.
+fn report_tier(name: &str, question: &str, start: Instant) {
+    eprintln!(
+        "preflight: [{name}] {question} -- {:.1}s",
+        start.elapsed().as_secs_f32()
+    );
 }
 
 fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> Result<(), String> {
