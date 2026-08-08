@@ -25135,13 +25135,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // A custom handler replaces `undefined_function/3` wholesale,
                 // so it is consulted first; only the DEFAULT handler goes on
                 // to the module's own `'$handle_undefined_function'/2`.
-                let dispatched_to_handler = self
-                    .try_dispatch_error_handler(&target_module, &target_function, dest_arity)
-                    || self.try_dispatch_module_undefined_handler(
-                        &target_module,
-                        &target_function,
-                        dest_arity,
-                    );
+                let dispatched_to_handler =
+                    self.try_dispatch_error_handler(&target_module, &target_function, dest_arity)
+                        || self.try_dispatch_module_undefined_handler(
+                            &target_module,
+                            &target_function,
+                            dest_arity,
+                        );
 
                 if dispatched_to_handler {
                     // error_handler dispatch succeeded; continue the dispatch loop.

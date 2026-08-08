@@ -6476,6 +6476,36 @@ fn has_erl_remsh_arg(
         .any(|flag| flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()))
 }
 
+/// The name DREAM was invoked as, for `init:get_argument(progname)`.
+///
+/// `argv[0]`'s basename, matching OTP's launcher exactly: `erl.src.src` exports
+/// `PROGNAME="${0##*/}"`, and `erlexec.c` falls back to the literal `"erl"`.
+///
+/// Deliberately NOT `std::env::current_exe()`, which resolves symlinks. DREAM
+/// ships multi-call `erl` / `erlc` / `escript` / `elixir` / `mix` entries that
+/// dispatch on `argv[0]`, so resolving the link would report `dreamvm` for
+/// every one of them and lose the distinction OTP's own rule preserves.
+fn invoked_program_name() -> String {
+    // `erlexec.c::get_parameters` reads PROGNAME from the environment before
+    // anything else; the `erl` script is simply what usually exports it. Any
+    // launcher can therefore name the program, and honouring it here is what
+    // lets a wrapper present itself the way OTP's own wrappers do.
+    if let Some(name) = std::env::var_os("PROGNAME") {
+        let name = name.to_string_lossy().into_owned();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    std::env::args_os()
+        .next()
+        .map(std::path::PathBuf::from)
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "dreamvm".to_owned())
+}
+
 fn configure_init_args(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
@@ -6588,23 +6618,32 @@ fn configure_init_args(
     // through to `default_erts()` (spawning a child via `erlexec` that does not
     // exist in a DREAM deployment).
     //
-    // We use the absolute path of the running daemon binary from
-    // `std::env::current_exe()`, mirroring what OTP's argv[0]-derived
-    // `progname` gives peer.erl. If `current_exe()` fails (a rare but possible
-    // edge case on some platforms), fall back to the string "dreamvm" -- the same
-    // sentinel OTP uses when its own executable lookup fails.
+    // The value is the BASENAME of the running binary, not its path. OTP's
+    // launcher is explicit about this: `erts/etc/unix/erl.src.src` exports
+    // `PROGNAME="${0##*/}"`, and `erlexec.c` falls back to the literal `"erl"`
+    // (`DEFAULT_PROGNAME`) when the variable is unset -- so `progname` is a
+    // program *name* on every OTP path, never a filesystem path.
+    //
+    // DREAM used to pass the absolute `current_exe()` here, which broke any
+    // consumer that compares the value rather than merely executing it.
+    // `argparse:format_help/2` drops the leading command-path element only
+    // when it equals `progname`, so an absolute path made it descend into a
+    // command named after the launcher and raise `{badkey, "erl"}` where OTP
+    // rendered usage text. `peer.erl` is unaffected: `exec/0` resolves the
+    // value through `os:find_executable/1`, which is a PATH lookup for a bare
+    // name and the identity for a path -- a name is what it was written for.
+    //
+    // If `current_exe()` fails (rare, platform-dependent), fall back to
+    // "dreamvm", the same shape as OTP's own `DEFAULT_PROGNAME` sentinel.
     //
     // OTP reference: `erts/etc/common/erlexec.c::setup` (add_Eargs("-progname")
-    // followed by add_Eargs(progname)); `lib/stdlib/src/peer.erl::exec/0` for
-    // how `{ok, [[Prog]]}` is consumed.
+    // followed by add_Eargs(progname)); `erts/etc/unix/erl.src.src`;
+    // `lib/stdlib/src/peer.erl::exec/0` for how `{ok, [[Prog]]}` is consumed.
     let progname_already_set = pairs
         .iter()
         .any(|(name, _)| name == "-progname" || name == "progname");
     if !progname_already_set {
-        let progname = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "dreamvm".to_owned());
-        pairs.insert(0, ("-progname".to_string(), vec![progname]));
+        pairs.insert(0, ("-progname".to_string(), vec![invoked_program_name()]));
     }
 
     // Synthesise `-home <$HOME>` when the operator has not already supplied it.
@@ -15802,16 +15841,25 @@ mod tests {
     }
 
     /// `configure_init_args` always seeds `progname` when no `-progname` flag
-    /// was supplied by the operator. The value must be a non-empty string (the
-    /// absolute path of the running test binary, or the "dreamvm" fallback).
+    /// was supplied by the operator, and the value is a bare program NAME
+    /// rather than a path.
     ///
-    /// OTP contract: `init:get_argument(progname)` must return `{ok, [[Path]]}`
-    /// where `Path` is the program that started the Erlang system. Without this
-    /// injection, `peer.erl::exec/0` gets `error` and falls through to
-    /// `default_erts()`, which tries to spawn via `erlexec` -- absent in DREAM.
+    /// OTP contract: `init:get_argument(progname)` returns `{ok, [[Name]]}`
+    /// where `Name` is the program that started the Erlang system. OTP's
+    /// launcher sets it from `PROGNAME="${0##*/}"`
+    /// (`erts/etc/unix/erl.src.src`) and defaults to the literal `"erl"`
+    /// (`DEFAULT_PROGNAME` in `erlexec.c`), so it is never a filesystem path.
+    /// Consumers rely on that: `argparse:format_help/2` compares it against the
+    /// head of the command path, and emitting a path there raised
+    /// `{badkey, _}` where OTP rendered usage text.
+    ///
+    /// Without the injection, `peer.erl::exec/0` gets `error` and falls through
+    /// to `default_erts()`, which tries to spawn via `erlexec` -- absent in
+    /// DREAM. A name still satisfies it, because `exec/0` resolves through
+    /// `os:find_executable/1`.
     ///
     /// Reference: `erts/etc/common/erlexec.c` (add_Eargs("-progname")),
-    /// `lib/stdlib/src/peer.erl::exec/0`.
+    /// `erts/etc/unix/erl.src.src`, `lib/stdlib/src/peer.erl::exec/0`.
     #[test]
     fn configure_init_args_seeds_progname_when_absent() {
         let args = bare_daemon_args();
@@ -15842,12 +15890,17 @@ mod tests {
             values
         );
 
-        // The value is a real path: non-empty and either absolute (the happy
-        // path from current_exe) or the "dreamvm" fallback sentinel.
-        let path = &values[0];
+        // A program NAME, never a path: OTP's launcher passes the basename of
+        // argv[0], and consumers compare the value rather than only executing
+        // it.
+        let progname = &values[0];
         assert!(
-            !path.is_empty(),
+            !progname.is_empty(),
             "progname value must not be empty, got empty string"
+        );
+        assert!(
+            !progname.contains(std::path::MAIN_SEPARATOR),
+            "progname must be a bare program name, got {progname:?}"
         );
     }
 
@@ -17146,12 +17199,17 @@ mod tests {
     // `integration.rs` (the env-var sink requires a real subprocess; the unit
     // crate is `#![forbid(unsafe_code)]`, so it cannot `set_var` the global env).
 
-    /// `configure_init_args` seeds a real filesystem path (or the "dreamvm"
-    /// sentinel), not a placeholder. In the test binary context,
-    /// `std::env::current_exe()` almost always succeeds and returns an absolute
-    /// path; we verify it is either absolute or exactly "dreamvm".
+    /// `configure_init_args` seeds the real running binary's name, not a
+    /// placeholder and not a path. In a test binary `std::env::current_exe()`
+    /// resolves to the harness executable, so the value is its file name; the
+    /// "dreamvm" sentinel covers the platforms where `current_exe()` fails.
+    ///
+    /// The no-separator half is the contract that matters. OTP's launcher
+    /// exports `PROGNAME="${0##*/}"` and `erlexec.c` defaults to `"erl"`, so
+    /// consumers that *compare* the value -- `argparse:format_help/2` against
+    /// the command path head -- only work against a bare name.
     #[test]
-    fn configure_init_args_progname_is_real_path_or_sentinel() {
+    fn configure_init_args_progname_is_a_bare_program_name() {
         let args = bare_daemon_args();
         let mut sched = test_scheduler();
 
@@ -17159,14 +17217,20 @@ mod tests {
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
         let init_args = sched.init_args();
-        let path = &init_args.get("progname").unwrap()[0][0];
+        let progname = &init_args.get("progname").unwrap()[0][0];
 
-        let is_absolute = std::path::Path::new(path.as_str()).is_absolute();
-        let is_fallback = path == "dreamvm";
         assert!(
-            is_absolute || is_fallback,
-            "progname must be an absolute path or the \"dreamvm\" sentinel, got {:?}",
-            path
+            !std::path::Path::new(progname.as_str()).is_absolute(),
+            "progname must not be a path, got {progname:?}"
+        );
+        assert!(
+            !progname.contains(std::path::MAIN_SEPARATOR),
+            "progname must be a bare program name, got {progname:?}"
+        );
+        assert_eq!(
+            progname,
+            &invoked_program_name(),
+            "progname must be the name DREAM was invoked as (argv[0] basename)"
         );
     }
 

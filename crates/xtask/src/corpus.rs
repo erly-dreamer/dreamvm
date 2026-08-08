@@ -23,9 +23,9 @@
 //! that discipline the baseline quietly becomes the place parity bugs retire.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::oracle::workspace_root;
 use crate::otp_matrix::OtpMatrix;
@@ -276,6 +276,15 @@ fn run_suite(
         .arg(work.join("logs"))
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
+        // Equalise the launcher identity across engines. `erlexec` reads
+        // PROGNAME from the environment and falls back to "erl", so OTP's
+        // escript presents as `erl` while DREAM's presents as `dreamvm` --
+        // a difference in how the harness starts them, not in the VM.
+        // `argparse:format_help/2` compares `progname` against the command
+        // path head, so leaving it unequal makes a suite fail for the
+        // launcher's name. Set it explicitly on both sides so any remaining
+        // asymmetry is DREAM's.
+        .env("PROGNAME", "erl")
         .current_dir(&work);
     let output = crate::run_command_bounded(&mut command, budget)
         .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
