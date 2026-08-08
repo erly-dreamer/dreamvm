@@ -179,11 +179,19 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
             holder_ledger_inc!(self.holder_ledger, holder_acquire_rejections);
             return Err(CompactTokenError::CounterOverflow);
         };
+        let next_memory = match self.memory_ledger.with_holder_acquired::<P>(phase) {
+            Ok(next) => next,
+            Err(error) => {
+                holder_ledger_inc!(self.holder_ledger, holder_acquire_rejections);
+                return Err(error);
+            }
+        };
         let holders = &mut self.entry_mut(key)?.holders;
         holders.total = next_total;
         holders.set_phase(phase, next_phase);
         debug_assert_eq!(holders.phases_checked(), Some(holders.total));
         self.live_holder_count = next_live_holders;
+        self.memory_ledger = next_memory;
         holder_ledger_inc!(self.holder_ledger, holder_acquires);
         self.holder_ledger.peak_live_holders =
             self.holder_ledger.peak_live_holders.max(next_live_holders);
@@ -222,6 +230,13 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
                 CompactTokenError::IllegalTransition
             });
         }
+        let next_memory = match self.memory_ledger.with_holder_transferred::<P>(from, to) {
+            Ok(next) => next,
+            Err(error) => {
+                holder_ledger_inc!(self.holder_ledger, holder_transfer_rejections);
+                return Err(error);
+            }
+        };
         let holders = &mut self.entry_mut(key)?.holders;
         holders.set_phase(from, source - 1);
         holders.set_phase(
@@ -229,6 +244,7 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
             next_destination.expect("checked holder destination is present"),
         );
         debug_assert_eq!(holders.phases_checked(), Some(holders.total));
+        self.memory_ledger = next_memory;
         holder_ledger_inc!(self.holder_ledger, holder_transfers);
         match (from, to) {
             (HolderPhase::Active, HolderPhase::Suspended) => {
@@ -250,21 +266,25 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
         key: P::Key,
         phase: HolderPhase,
     ) -> Result<bool, CompactTokenError> {
+        let holders = self.entry(key)?.holders;
+        let phase_value = holders.phase(phase);
+        if phase_value == 0 || holders.total == 0 {
+            return Err(CompactTokenError::IllegalTransition);
+        }
+        let next_live_holders = self
+            .live_holder_count
+            .checked_sub(1)
+            .ok_or(CompactTokenError::IllegalTransition)?;
+        let next_memory = self.memory_ledger.with_holder_released::<P>(phase)?;
         let should_reclaim = {
             let entry = self.entry_mut(key)?;
-            let phase_value = entry.holders.phase(phase);
-            if phase_value == 0 || entry.holders.total == 0 {
-                return Err(CompactTokenError::IllegalTransition);
-            }
             entry.holders.set_phase(phase, phase_value - 1);
             entry.holders.total -= 1;
             debug_assert_eq!(entry.holders.phases_checked(), Some(entry.holders.total));
             entry.holders.total == 0 && entry.state == BindingState::Purging
         };
-        self.live_holder_count = self
-            .live_holder_count
-            .checked_sub(1)
-            .ok_or(CompactTokenError::IllegalTransition)?;
+        self.live_holder_count = next_live_holders;
+        self.memory_ledger = next_memory;
         Ok(should_reclaim)
     }
 }
@@ -337,7 +357,7 @@ fn release_holder<P: CompactTokenPolicy>(
     }
 }
 
-struct DirectOwned<P: CompactTokenPolicy> {
+pub(super) struct DirectOwned<P: CompactTokenPolicy> {
     table: Arc<CompactTableShared<P>>,
     key: P::Key,
 }

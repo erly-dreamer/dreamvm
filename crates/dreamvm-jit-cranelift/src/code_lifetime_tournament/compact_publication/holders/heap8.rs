@@ -25,7 +25,7 @@ pub type Heap8ActiveLease<'run> = CompactActiveLease<'run, Heap8TokenPolicy>;
 ///
 /// The eight-byte claim covers this outer token on supported 64-bit targets.
 /// Its unique allocation retains the exact table `Arc` and packed key, and
-/// remains an explicit cost for the later tournament accounting slice.
+/// remains an explicit charge in the tournament memory accounting.
 ///
 /// It is `Send` but deliberately not `Sync` or `Clone`.
 ///

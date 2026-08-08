@@ -1,8 +1,9 @@
 //! Compact publication and route authority for the RA-7 shadow experiment.
 //!
-//! This module reports protocol state only. It does not report mutex costs,
-//! reference-count traffic, allocator traffic, or the lifetime of text
-//! references held outside the table.
+//! The state snapshot reports protocol events. The separate memory snapshot
+//! reports shared capacity and live holder ownership, but does not claim
+//! operation costs, reference-count traffic, allocator-private overhead, or
+//! the lifetime of text references held outside the table.
 
 use core::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -15,7 +16,15 @@ use super::{
     VmLifecycle, lock,
 };
 
+mod accounting;
 mod holders;
+
+pub use accounting::{
+    CompactAuthorityMemoryLayout, CompactAuthorityMemorySnapshot,
+    CompactAuthorityMemoryUnavailable, CompactRetainedAuthorityMemorySnapshot,
+    CompactSharedMemorySnapshot,
+};
+use accounting::{CompactMemoryLedger, initial_shared_bytes, segment_capacity_bytes};
 
 pub use holders::{
     Compact16ActiveLease, Compact16ExactGenerationLease, Compact16ExitLease,
@@ -51,6 +60,8 @@ pub trait CompactTokenPolicy: sealed::Sealed + fmt::Debug + Send + Sync + 'stati
     const NAME: &'static str;
     #[doc(hidden)]
     const MAX_SLOT: u64;
+    #[doc(hidden)]
+    const HEAP_BACKED_STOPPED_OWNER: bool;
 
     #[doc(hidden)]
     fn generation(seed: u64) -> Option<Self::Generation>;
@@ -96,13 +107,14 @@ fn packed_key(slot: u64, generation: NonZeroU32) -> Option<NonZeroU64> {
 }
 
 macro_rules! impl_packed_policy {
-    ($policy:ty, $name:literal) => {
+    ($policy:ty, $name:literal, $heap_backed_stopped_owner:literal) => {
         impl CompactTokenPolicy for $policy {
             type Generation = NonZeroU32;
             type Key = NonZeroU64;
 
             const NAME: &'static str = $name;
             const MAX_SLOT: u64 = u32::MAX as u64;
+            const HEAP_BACKED_STOPPED_OWNER: bool = $heap_backed_stopped_owner;
 
             fn generation(seed: u64) -> Option<Self::Generation> {
                 packed_generation(seed)
@@ -132,8 +144,8 @@ macro_rules! impl_packed_policy {
     };
 }
 
-impl_packed_policy!(Heap8TokenPolicy, "heap8_stopped_owner");
-impl_packed_policy!(Compact16TokenPolicy, "compact16_route_key");
+impl_packed_policy!(Heap8TokenPolicy, "heap8_stopped_owner", true);
+impl_packed_policy!(Compact16TokenPolicy, "compact16_route_key", false);
 
 /// Full-width key used only by the twenty-four-byte correctness control.
 #[doc(hidden)]
@@ -149,6 +161,7 @@ impl CompactTokenPolicy for Wide24TokenPolicy {
 
     const NAME: &'static str = "wide24_route_key";
     const MAX_SLOT: u64 = u64::MAX;
+    const HEAP_BACKED_STOPPED_OWNER: bool = false;
 
     fn generation(seed: u64) -> Option<Self::Generation> {
         NonZeroU64::new(seed)
@@ -204,6 +217,8 @@ pub enum CompactTokenError {
     SlotCapacity,
     #[error("compact publication table reached its bounded route capacity")]
     RouteCapacity,
+    #[error("compact publication table could not reserve bounded storage")]
+    AllocationFailed,
     #[error("publication token belongs to another compact publication table allocation")]
     ForeignPublicationToken,
     #[error("publication token no longer names the exact module route epoch")]
@@ -395,7 +410,7 @@ pub(super) struct CompactTableInner<P: CompactTokenPolicy> {
     generation_seed: P::Generation,
     route_epoch_seed: NonZeroU64,
     next_binding_generation: u64,
-    segments: Vec<Box<[CompactSlot<P>]>>,
+    segments: Vec<Vec<CompactSlot<P>>>,
     free_slots: Vec<u64>,
     routes: Vec<CompactRoute<P>>,
     occupied_count: u64,
@@ -404,6 +419,7 @@ pub(super) struct CompactTableInner<P: CompactTokenPolicy> {
     fault_next_publication_generation_exhausted: bool,
     ledger: CompactStateLedger,
     holder_ledger: CompactHolderLedger,
+    memory_ledger: CompactMemoryLedger,
 }
 
 pub(super) struct CompactTableShared<P: CompactTokenPolicy> {
@@ -567,6 +583,30 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
             P::generation(generation_seed).ok_or(CompactTokenError::InvalidLimits)?;
         let route_epoch_seed =
             NonZeroU64::new(route_epoch_seed).ok_or(CompactTokenError::InvalidLimits)?;
+        let segment_capacity =
+            usize::try_from(limits.max_segments).map_err(|_| CompactTokenError::InvalidLimits)?;
+        let free_slot_capacity =
+            usize::try_from(limits.max_free_slots).map_err(|_| CompactTokenError::InvalidLimits)?;
+        let route_capacity =
+            usize::try_from(limits.max_routes).map_err(|_| CompactTokenError::InvalidLimits)?;
+        let mut segments = Vec::new();
+        segments
+            .try_reserve_exact(segment_capacity)
+            .map_err(|_| CompactTokenError::AllocationFailed)?;
+        let mut free_slots = Vec::new();
+        free_slots
+            .try_reserve_exact(free_slot_capacity)
+            .map_err(|_| CompactTokenError::AllocationFailed)?;
+        let mut routes = Vec::new();
+        routes
+            .try_reserve_exact(route_capacity)
+            .map_err(|_| CompactTokenError::AllocationFailed)?;
+        let shared_bytes = initial_shared_bytes::<P>(
+            segments.capacity(),
+            free_slots.capacity(),
+            routes.capacity(),
+        )?;
+        let memory_ledger = CompactMemoryLedger::with_shared_bytes(shared_bytes)?;
         Ok(Self {
             shared: Arc::new(CompactTableShared {
                 inner: Mutex::new(CompactTableInner {
@@ -576,15 +616,16 @@ impl<P: CompactTokenPolicy> CompactCodeBindingTable<P> {
                     generation_seed,
                     route_epoch_seed,
                     next_binding_generation: 1,
-                    segments: Vec::with_capacity(limits.max_segments as usize),
-                    free_slots: Vec::with_capacity(limits.max_free_slots as usize),
-                    routes: Vec::with_capacity(limits.max_routes as usize),
+                    segments,
+                    free_slots,
+                    routes,
                     occupied_count: 0,
                     live_holder_count: 0,
                     fault_next_holder_overflow: None,
                     fault_next_publication_generation_exhausted: false,
                     ledger: CompactStateLedger::default(),
                     holder_ledger: CompactHolderLedger::default(),
+                    memory_ledger,
                 }),
             }),
         })
@@ -851,9 +892,12 @@ fn validate_limits<P: CompactTokenPolicy>(
     let slots = u64::from(limits.max_segments)
         .checked_mul(u64::from(limits.slots_per_segment))
         .ok_or(CompactTokenError::InvalidLimits)?;
+    let max_slot = slots
+        .checked_sub(1)
+        .ok_or(CompactTokenError::InvalidLimits)?;
     if slots == 0
         || slots > MAX_COMPACT_PUBLICATION_SLOTS
-        || slots.saturating_sub(1) > P::MAX_SLOT
+        || max_slot > P::MAX_SLOT
         || u64::from(limits.max_free_slots) > slots
     {
         return Err(CompactTokenError::InvalidLimits);
@@ -1137,8 +1181,13 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
                 }
                 let absolute = u64::try_from(segment_index)
                     .expect("bounded segment index fits")
-                    .saturating_mul(slots_per_segment)
-                    .saturating_add(u64::try_from(slot_index).expect("bounded slot index fits"));
+                    .checked_mul(slots_per_segment)
+                    .and_then(|base| {
+                        base.checked_add(
+                            u64::try_from(slot_index).expect("bounded slot index fits"),
+                        )
+                    })
+                    .expect("validated compact-table geometry fits u64");
                 let generation = self.segments[segment_index][slot_index].generation;
                 let key = P::key(absolute, generation)
                     .expect("validated geometry and live generation form a key");
@@ -1152,17 +1201,27 @@ impl<P: CompactTokenPolicy> CompactTableInner<P> {
             return Err(CompactTokenError::SlotCapacity);
         }
         let segment_index = self.segments.len();
-        let mut slots = Vec::with_capacity(self.limits.slots_per_segment as usize);
+        let slot_capacity = usize::try_from(self.limits.slots_per_segment)
+            .expect("validated slot count fits usize");
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(slot_capacity)
+            .map_err(|_| CompactTokenError::AllocationFailed)?;
         for _ in 0..self.limits.slots_per_segment {
             slots.push(CompactSlot {
                 generation: self.generation_seed,
                 state: CompactSlotState::Vacant,
             });
         }
-        self.segments.push(slots.into_boxed_slice());
+        let next_memory = self
+            .memory_ledger
+            .with_added_shared_bytes(segment_capacity_bytes::<P>(slots.capacity())?)?;
+        self.segments.push(slots);
+        self.memory_ledger = next_memory;
         let absolute = u64::try_from(segment_index)
             .expect("bounded segment index fits")
-            .saturating_mul(slots_per_segment);
+            .checked_mul(slots_per_segment)
+            .expect("validated compact-table geometry fits u64");
         let generation = self.segments[segment_index][0].generation;
         let key = P::key(absolute, generation)
             .expect("validated geometry and live generation form a key");

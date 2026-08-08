@@ -134,6 +134,11 @@ fn publish<P: CompactTokenPolicy>(
         .expect("model publication commits")
 }
 
+fn assert_memory_conserves<P: CompactTokenPolicy>(table: &CompactCodeBindingTable<P>) {
+    let memory = table.memory_snapshot().expect("checked memory snapshot");
+    assert!(memory.conserves());
+}
+
 #[test]
 fn close_racing_current_admission_never_admits_after_close() {
     loom::model(|| {
@@ -162,6 +167,7 @@ fn close_racing_current_admission_never_admits_after_close() {
         assert_eq!(store.snapshot().live_binding_leases, 0);
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&table);
     });
 }
 
@@ -203,6 +209,7 @@ fn resume_racing_hard_purge_preserves_authority_until_release() {
         assert_eq!(snapshot.logically_resident_bindings, 0);
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&table);
     });
 }
 
@@ -243,6 +250,7 @@ fn reload_racing_current_admission_either_acquires_exact_current_or_rejects_old(
         let snapshot = table.snapshot();
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&table);
     });
 }
 
@@ -290,6 +298,7 @@ fn soft_purge_racing_stopped_release_commits_or_aborts_without_losing_authority(
         let snapshot = table.snapshot();
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&table);
     });
 }
 
@@ -329,6 +338,7 @@ fn opaque_authority_release_racing_close_completes_once() {
         assert_eq!(store.snapshot().live_binding_leases, 0);
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&table);
     });
 }
 
@@ -376,6 +386,7 @@ fn heap8_resume_racing_hard_purge_preserves_exactly_one_holder() {
         assert_eq!(snapshot.logically_resident_bindings, 0);
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&table);
     });
 }
 
@@ -427,5 +438,7 @@ fn heap8_foreign_resume_racing_source_close_releases_source_once() {
         assert!(source_snapshot.holder_ledger_conserves());
         assert!(target_snapshot.state_ledger_conserves());
         assert!(target_snapshot.holder_ledger_conserves());
+        assert_memory_conserves(&source);
+        assert_memory_conserves(&target);
     });
 }
