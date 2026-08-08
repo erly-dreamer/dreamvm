@@ -87,7 +87,7 @@ thread_local! {
 }
 use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
 use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream};
 use tokio::task::AbortHandle;
 
 use crate::trap::trap_io;
@@ -616,13 +616,88 @@ impl ModernStream {
     }
 }
 
+/// A message-oriented descriptor registered with the reactor.
+///
+/// The host does its own `sendto`/`recvfrom`/`sendmsg`/`recvmsg` syscalls
+/// directly on the fd -- so that a real syscall, not tokio's cached readiness
+/// edge, decides whether a datagram is there -- and uses the tokio type only
+/// for the readiness future the select lifecycle parks on. That is family-
+/// independent, so the two variants differ only in which tokio type owns the
+/// registration and in how a local address reads back.
+enum ModernDatagram {
+    /// An `AF_INET` / `AF_INET6` `dgram`, `seqpacket`, or `raw` descriptor.
+    Inet(UdpSocket),
+    /// An `AF_UNIX` `dgram`, `seqpacket`, or `raw` descriptor.
+    Unix(UnixDatagram),
+}
+
+impl AsFd for ModernDatagram {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Inet(socket) => socket.as_fd(),
+            Self::Unix(socket) => socket.as_fd(),
+        }
+    }
+}
+
+impl ModernDatagram {
+    /// Register `socket` with the reactor under the tokio type for `domain`.
+    ///
+    /// The descriptor must already be non-blocking: both tokio types require
+    /// it, and neither sets it.
+    fn from_socket(domain: SockDomain, socket: socket2::Socket) -> io::Result<Self> {
+        match domain {
+            SockDomain::Inet | SockDomain::Inet6 => {
+                let std_socket: std::net::UdpSocket = socket.into();
+                UdpSocket::from_std(std_socket).map(Self::Inet)
+            }
+            SockDomain::Local => {
+                let std_socket: std::os::unix::net::UnixDatagram = socket.into();
+                UnixDatagram::from_std(std_socket).map(Self::Unix)
+            }
+        }
+    }
+
+    async fn readable(&self) -> io::Result<()> {
+        match self {
+            Self::Inet(socket) => socket.readable().await,
+            Self::Unix(socket) => socket.readable().await,
+        }
+    }
+
+    async fn writable(&self) -> io::Result<()> {
+        match self {
+            Self::Inet(socket) => socket.writable().await,
+            Self::Unix(socket) => socket.writable().await,
+        }
+    }
+
+    /// Run `operation` once the reactor agrees the descriptor is writable,
+    /// clearing tokio's readiness on `WouldBlock` so the next poll re-arms.
+    fn try_write_io<R>(&self, operation: impl FnMut() -> io::Result<R>) -> io::Result<R> {
+        match self {
+            Self::Inet(socket) => socket.try_io(tokio::io::Interest::WRITABLE, operation),
+            Self::Unix(socket) => socket.try_io(tokio::io::Interest::WRITABLE, operation),
+        }
+    }
+
+    /// The bound local address, or `None` when the host has not assigned one.
+    fn local_endpoint(&self) -> Option<SocketEndpoint> {
+        socket2::SockRef::from(self)
+            .local_addr()
+            .ok()
+            .as_ref()
+            .and_then(endpoint_from_sockaddr)
+    }
+}
+
 enum SockState {
     /// Freshly `open`ed or `bind`ed: still owns the raw `socket2` handle, from
     /// which `listen` builds a `TcpListener` and `connect` builds a `TcpStream`.
     Raw(socket2::Socket),
     Listener(Arc<ModernListener>),
     Stream(StreamState),
-    Udp(Arc<UdpSocket>),
+    Udp(Arc<ModernDatagram>),
     /// A non-blocking connect awaiting writability and caller-side finalize.
     Connecting(ModernStream),
     Closed,
@@ -1714,12 +1789,88 @@ fn arm_send_ready(
     arm_queued_send_ready(socket_ref, registration, wr);
 }
 
+/// Resolve a message-oriented descriptor, promoting a still-`Raw` one into the
+/// reactor first.
+///
+/// `sendto`, `connect`, `send`, and `recv` all reach a datagram descriptor that
+/// may not have been promoted yet: nothing before the first use requires it.
+/// Promotion is done under the state mutex so two concurrent first users cannot
+/// each build a registration.
+fn datagram_descriptor(slot: &Arc<Slot>) -> Result<Arc<ModernDatagram>, Term> {
+    let mut state = slot.state.lock().expect("slot lock");
+    match &mut *state {
+        SockState::Udp(socket) => Ok(Arc::clone(socket)),
+        SockState::Raw(socket) if slot.typ.is_message_oriented() => {
+            if let Err(error) = socket.set_nonblocking(true) {
+                return Err(io_err(&error));
+            }
+            let raw = std::mem::replace(&mut *state, SockState::Closed);
+            let SockState::Raw(raw) = raw else {
+                unreachable!("checked Raw above")
+            };
+            match ModernDatagram::from_socket(slot.domain, raw) {
+                Ok(socket) => {
+                    let socket = Arc::new(socket);
+                    *state = SockState::Udp(Arc::clone(&socket));
+                    Ok(socket)
+                }
+                Err(error) => Err(io_err(&error)),
+            }
+        }
+        SockState::Closed => Err(err_atom("closed")),
+        _ => Err(err_atom("einval")),
+    }
+}
+
+/// Arm a readability watcher for a `recv` on a connected datagram descriptor.
+///
+/// The datagram sibling of `arm_queued_recv_ready`: it registers in
+/// `pending_recv` so `socket:cancel/2` and close route a `{recv, Ref}` the same
+/// way they do for a stream, but the readiness edge is the descriptor's, not a
+/// buffered read half's.
+fn arm_datagram_recv_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    udp: Arc<ModernDatagram>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(registration) = insert_select_registration(&slot.pending_recv, handle, owner) else {
+        return;
+    };
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let message = match udp.readable().await {
+            Ok(()) => socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            ),
+            Err(error) => socket_async_msg(
+                socket_ref.as_term(),
+                "abort",
+                Term::tuple(vec![
+                    registration_task.handle.as_term().clone(),
+                    atom(io_reason(&error)),
+                ]),
+            ),
+        };
+        queue_select_notification(&registration_task, message);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
 fn arm_sendto_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
     handle: &Term,
     owner: Pid,
-    udp: Arc<UdpSocket>,
+    udp: Arc<ModernDatagram>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1756,7 +1907,7 @@ fn arm_recvfrom_ready(
     socket_ref: &Term,
     handle: &Term,
     owner: Pid,
-    udp: Arc<UdpSocket>,
+    udp: Arc<ModernDatagram>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1798,7 +1949,7 @@ fn arm_recvmsg_ready(
     socket_ref: &Term,
     handle: &Term,
     owner: Pid,
-    udp: Arc<UdpSocket>,
+    udp: Arc<ModernDatagram>,
 ) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -2165,11 +2316,86 @@ fn parse_socket_endpoint(m: &Term) -> Result<SocketEndpoint, SockaddrParseError>
     }
 }
 
+/// Parse an inet-only `socket:sockaddr()` map. Test-only: the production paths
+/// go through `parse_socket_endpoint`, which also carries the local family.
+#[cfg(test)]
 fn parse_sockaddr(m: &Term) -> Option<SocketAddr> {
     match parse_socket_endpoint(m).ok()? {
         SocketEndpoint::Inet(address) => Some(address),
         SocketEndpoint::Local(_) => None,
     }
+}
+
+/// A destination address for the message-oriented send syscalls.
+///
+/// `nix` types the two families separately -- `SockaddrStorage` has no
+/// `From<UnixAddr>` -- and its `sendto` / `sendmsg` are generic over one
+/// `SockaddrLike`, so the family is resolved once here and dispatched at the
+/// syscall.
+enum SendAddr {
+    Inet(nix::sys::socket::SockaddrStorage),
+    Unix(nix::sys::socket::UnixAddr),
+}
+
+impl SendAddr {
+    /// Resolve a parsed endpoint to its kernel address.
+    ///
+    /// The `AF_UNIX` split is the kernel's own `sun_path` split, the same one
+    /// `resource::unix_sockaddr` applies for the classic entry points: an empty
+    /// address is unnamed, a leading NUL is a Linux abstract name, anything
+    /// else is a filesystem pathname.
+    fn resolve(endpoint: &SocketEndpoint) -> io::Result<Self> {
+        use nix::sys::socket::{SockaddrStorage, UnixAddr};
+        Ok(match endpoint {
+            SocketEndpoint::Inet(address) => Self::Inet(SockaddrStorage::from(*address)),
+            SocketEndpoint::Local(path) if path.is_empty() => Self::Unix(UnixAddr::new_unnamed()),
+            SocketEndpoint::Local(path) if path[0] == 0 => {
+                Self::Unix(UnixAddr::new_abstract(&path[1..]).map_err(nix_io_error)?)
+            }
+            SocketEndpoint::Local(path) => {
+                use std::os::unix::ffi::OsStrExt;
+                Self::Unix(
+                    UnixAddr::new(std::ffi::OsStr::from_bytes(path)).map_err(nix_io_error)?,
+                )
+            }
+        })
+    }
+
+    /// `sendto(2)` to this address.
+    fn sendto(
+        &self,
+        fd: std::os::fd::RawFd,
+        data: &[u8],
+        flags: nix::sys::socket::MsgFlags,
+    ) -> io::Result<usize> {
+        match self {
+            Self::Inet(address) => nix::sys::socket::sendto(fd, data, address, flags),
+            Self::Unix(address) => nix::sys::socket::sendto(fd, data, address, flags),
+        }
+        .map_err(nix_io_error)
+    }
+}
+
+/// `sendmsg(2)` to `dest` (or to the connected peer when it is `None`).
+fn sendmsg_to(
+    fd: std::os::fd::RawFd,
+    iov: &[std::io::IoSlice<'_>],
+    cmsgs: &[nix::sys::socket::ControlMessage<'_>],
+    flags: nix::sys::socket::MsgFlags,
+    dest: Option<&SendAddr>,
+) -> io::Result<usize> {
+    match dest {
+        None => nix::sys::socket::sendmsg::<nix::sys::socket::SockaddrStorage>(
+            fd, iov, cmsgs, flags, None,
+        ),
+        Some(SendAddr::Inet(address)) => {
+            nix::sys::socket::sendmsg(fd, iov, cmsgs, flags, Some(address))
+        }
+        Some(SendAddr::Unix(address)) => {
+            nix::sys::socket::sendmsg(fd, iov, cmsgs, flags, Some(address))
+        }
+    }
+    .map_err(nix_io_error)
 }
 
 /// Build a public `socket:sockaddr()` map from a cached host endpoint.
@@ -2206,6 +2432,7 @@ fn endpoint_term(endpoint: &SocketEndpoint) -> Term {
     }
 }
 
+#[cfg(test)]
 fn sockaddr_term(address: &SocketAddr) -> Term {
     endpoint_term(&SocketEndpoint::Inet(*address))
 }
@@ -2571,9 +2798,6 @@ fn ps_open_4(
         Some("raw") => SockType::Raw,
         _ => return returned(err_invalid(Term::tuple(vec![atom("type"), typ]))),
     };
-    if domain == SockDomain::Local && typ != SockType::Stream {
-        return returned(err_atom("eafnosupport"));
-    }
     let protocol = match protocol_number(&protocol) {
         Ok(protocol) => protocol,
         Err(error) => return returned(error),
@@ -2706,8 +2930,7 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
                 let SockState::Raw(sock) = owned else {
                     unreachable!("checked Raw above")
                 };
-                let std_udp: std::net::UdpSocket = sock.into();
-                match UdpSocket::from_std(std_udp) {
+                match ModernDatagram::from_socket(slot.domain, sock) {
                     Ok(u) => *st = SockState::Udp(Arc::new(u)),
                     Err(e) => return Ok(io_err(&e)),
                 }
@@ -2721,10 +2944,7 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
             // host decide whether that descriptor is still bindable. After a
             // successful implicit bind, bind(2) returns `EINVAL` as it does for
             // OTP's descriptor.
-            let SocketEndpoint::Inet(address) = sa else {
-                return Ok(err_atom("eafnosupport"));
-            };
-            match socket2::SockRef::from(socket.as_ref()).bind(&address.into()) {
+            match bind_endpoint(&socket2::SockRef::from(socket.as_ref()), &sa) {
                 Ok(()) => {
                     slot.bound.store(true, Ordering::Release);
                     Ok(ok())
@@ -2779,7 +2999,7 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
                         let SockState::Raw(owned) = owned else {
                             unreachable!("checked Raw above")
                         };
-                        match UdpSocket::from_std(owned.into()) {
+                        match ModernDatagram::from_socket(slot.domain, owned) {
                             Ok(udp) => {
                                 *st = SockState::Udp(Arc::new(udp));
                                 Ok(())
@@ -2804,16 +3024,21 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
     }
 
     let mut st = slot.state.lock().expect("slot lock");
-    match std::mem::replace(&mut *st, SockState::Closed) {
+    match &mut *st {
+        // Ask the host first and only then take the descriptor out of its slot.
+        // Taking it up front and leaving `Closed` on every failure path killed
+        // a descriptor OTP leaves retryable: a `listen(2)` the host refuses --
+        // `EADDRINUSE`, `EOPNOTSUPP` on an unbound raw socket -- must leave the
+        // caller with exactly the descriptor it had, which is what the
+        // message-oriented branch above already does.
         SockState::Raw(sock) => {
-            if let Err(e) = sock.listen(backlog) {
-                *st = SockState::Closed;
+            if let Err(e) = sock.listen(backlog).and_then(|()| sock.set_nonblocking(true)) {
                 return Ok(io_err(&e));
             }
-            if let Err(e) = sock.set_nonblocking(true) {
-                *st = SockState::Closed;
-                return Ok(io_err(&e));
-            }
+            let owned = std::mem::replace(&mut *st, SockState::Closed);
+            let SockState::Raw(sock) = owned else {
+                unreachable!("checked Raw above")
+            };
             // `from_std` registers with the reactor; we are on the scheduler
             // thread which already runs inside the daemon's tokio runtime.
             let listener = match slot.domain {
@@ -2837,10 +3062,8 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
                 }
             }
         }
-        other => {
-            *st = other;
-            Ok(err_atom("einval"))
-        }
+        SockState::Closed => Ok(err_atom("closed")),
+        _ => Ok(err_atom("einval")),
     }
 }
 
@@ -3063,6 +3286,23 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
     ) {
         return Ok(NativeOutcome::Return(err_atom("eafnosupport")));
     }
+    // A message-oriented descriptor stays a datagram descriptor: `connect(2)`
+    // only records the default peer, there is no handshake to wait for, and
+    // `sendto`/`recvfrom` keep working alongside `send`/`recv`. OTP answers
+    // `ok` straight from the NIF for this case.
+    if slot.typ.is_message_oriented() {
+        let udp = match datagram_descriptor(&slot) {
+            Ok(udp) => udp,
+            Err(error) => return Ok(NativeOutcome::Return(error)),
+        };
+        return Ok(NativeOutcome::Return(
+            match connect_endpoint(&socket2::SockRef::from(udp.as_ref()), &sa) {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            },
+        ));
+    }
+
     let owner = async_bif::owning_pid_attribution();
     // Take the raw socket out; leave a closed marker until the converted stream
     // is installed so a concurrent operation never observes a missing fd.
@@ -3197,6 +3437,13 @@ pub fn bif_ps_send_4(
         match &*st {
             SockState::Stream(s) => s.wr.clone(),
             SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            // A connected datagram descriptor sends with `send(2)`; there is no
+            // write half to buffer through, and its readiness edge is the
+            // descriptor's own.
+            SockState::Udp(_) | SockState::Raw(_) if slot.typ.is_message_oriented() => {
+                drop(st);
+                return ps_send_datagram(&slot, &sref, &bin, flags, &sendref);
+            }
             _ => return Ok(NativeOutcome::Return(err_atom("enotconn"))),
         }
     };
@@ -3307,6 +3554,149 @@ fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i
     }
 }
 
+/// `prim_socket:send/4` on a connected message-oriented descriptor.
+///
+/// `send(2)` with no destination: a datagram either goes whole or not at all,
+/// so there is no partial-write continuation, and a full socket buffer arms the
+/// same writability watcher `sendto` uses.
+fn ps_send_datagram(
+    slot: &Arc<Slot>,
+    sref: &Term,
+    bin: &Term,
+    flags: i32,
+    sendref: &Term,
+) -> Result<NativeOutcome, Exception> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let udp = match datagram_descriptor(slot) {
+        Ok(udp) => udp,
+        Err(error) => return Ok(NativeOutcome::Return(error)),
+    };
+    let data = match iodata_bytes(bin) {
+        Some(data) => data,
+        None => {
+            return Ok(NativeOutcome::Return(err_invalid(Term::tuple(vec![atom(
+                "data",
+            )]))));
+        }
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_send, owner.as_ref());
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    // `prim_socket.erl` uses the encoded flag integer as opaque continuation
+    // data, exactly as the stream path does.
+    let continuation = Term::from(flags as i64);
+    match nix::sys::socket::send(
+        udp.as_fd().as_raw_fd(),
+        &data,
+        nix::sys::socket::MsgFlags::from_bits_retain(flags),
+    )
+    .map_err(nix_io_error)
+    {
+        Ok(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            Ok(NativeOutcome::Return(ok()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            // Consume any stale writable readiness so the next wait needs a
+            // fresh host edge, the same guard `sendto` applies.
+            let _ = udp.try_write_io(|| Err::<(), _>(io::ErrorKind::WouldBlock.into()));
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            match (owner, select_handle(sendref)) {
+                (Some(owner), Some(handle)) => {
+                    arm_sendto_ready(slot, sref, &handle, owner, udp);
+                    Ok(NativeOutcome::Return(Term::tuple(vec![
+                        atom("select"),
+                        continuation,
+                    ])))
+                }
+                _ => Ok(NativeOutcome::Return(err_atom("eagain"))),
+            }
+        }
+        Err(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            Ok(NativeOutcome::Return(io_err(&error)))
+        }
+    }
+}
+
+/// `prim_socket:recv/4` on a connected message-oriented descriptor.
+///
+/// One `recvmsg(2)` returns one whole datagram, so `Length` only sizes the
+/// buffer and there is no `{select, PartialBin}` case the stream path has. The
+/// direct syscall (rather than a tokio receive) is the same choice `recvfrom`
+/// documents: tokio's cached readiness can report `WouldBlock` while a datagram
+/// is already queued.
+fn ps_recv_datagram(
+    slot: &Arc<Slot>,
+    sref: &Term,
+    length: &Term,
+    flags: i32,
+    recvref: &Term,
+) -> Result<NativeOutcome, Exception> {
+    use std::os::fd::AsFd;
+
+    let udp = match datagram_descriptor(slot) {
+        Ok(udp) => udp,
+        Err(error) => return Ok(NativeOutcome::Return(error)),
+    };
+    let want = match length.view() {
+        ReprView::Int(n) if n > 0 => n as usize,
+        _ => 65536,
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_recv, owner.as_ref());
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
+    match udp_recvmsg_once(slot.domain, udp.as_fd(), want.max(1), 1, flags) {
+        Ok((_source, _ctrl, data, _flags)) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_success(data.len());
+            Ok(NativeOutcome::Return(ok_tuple(Term::binary(data))))
+        }
+        Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
+            match (owner, select_handle(recvref)) {
+                (Some(owner), Some(handle)) => {
+                    slot.counters
+                        .lock()
+                        .expect("socket counters poisoned")
+                        .read_waits += 1;
+                    arm_datagram_recv_ready(slot, sref, &handle, owner, udp);
+                    Ok(NativeOutcome::Return(atom("select")))
+                }
+                (_, Some(handle)) => {
+                    let _ = handle;
+                    Ok(NativeOutcome::Return(atom("select")))
+                }
+                _ => Ok(NativeOutcome::Return(atom("timeout"))),
+            }
+        }
+        Err(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            Ok(NativeOutcome::Return(io_err(&error)))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // prim_socket:recv/4  (select protocol)
 // ---------------------------------------------------------------------------
@@ -3347,6 +3737,12 @@ pub fn bif_ps_recv_4(
         match &*st {
             SockState::Stream(s) => s.rd.clone(),
             SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            // A datagram is received whole by one `recv(2)`; there is no
+            // partial-read continuation and no buffered read half.
+            SockState::Udp(_) | SockState::Raw(_) if slot.typ.is_message_oriented() => {
+                drop(st);
+                return ps_recv_datagram(&slot, &sref, &length, flags, &recvref);
+            }
             _ => return Ok(NativeOutcome::Return(err_atom("enotconn"))),
         }
     };
@@ -3582,14 +3978,10 @@ fn ps_sendto(
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
     };
-    let dest = match parse_sockaddr(to) {
-        Some(sa) => sa,
-        None => {
-            return Ok(NativeOutcome::Return(err_invalid(Term::tuple(vec![
-                atom("sockaddr"),
-                to.clone(),
-            ]))));
-        }
+    let dest = match parse_socket_endpoint(to) {
+        Ok(sa) => sa,
+        Err(SockaddrParseError::Return(error)) => return Ok(NativeOutcome::Return(error)),
+        Err(SockaddrParseError::Raise(exception)) => return Err(exception),
     };
     let data = match iodata_bytes(bin) {
         Some(d) => d,
@@ -3628,7 +4020,7 @@ fn ps_sendto(
                 let SockState::Raw(raw) = raw else {
                     unreachable!("checked Raw above")
                 };
-                let udp = match UdpSocket::from_std(raw.into()) {
+                let udp = match ModernDatagram::from_socket(slot.domain, raw) {
                     Ok(socket) => Arc::new(socket),
                     Err(error) => return Ok(NativeOutcome::Return(io_err(&error))),
                 };
@@ -3646,15 +4038,15 @@ fn ps_sendto(
         .expect("socket counters poisoned")
         .write_tries += 1;
     use std::os::fd::{AsFd, AsRawFd};
-    let destination = nix::sys::socket::SockaddrStorage::from(dest);
-    match nix::sys::socket::sendto(
+    let destination = match SendAddr::resolve(&dest) {
+        Ok(destination) => destination,
+        Err(error) => return Ok(NativeOutcome::Return(io_err(&error))),
+    };
+    match destination.sendto(
         udp.as_fd().as_raw_fd(),
         &data,
-        &destination,
         nix::sys::socket::MsgFlags::from_bits_retain(flags),
-    )
-    .map_err(nix_io_error)
-    {
+    ) {
         Ok(written) if written == data.len() => {
             slot.counters
                 .lock()
@@ -3677,7 +4069,7 @@ fn ps_sendto(
             // writable readiness bit, explicitly consume it before arming the
             // next wait; otherwise a still-full socket could spin through
             // select messages without another host readiness edge.
-            let _ = udp.try_io(tokio::io::Interest::WRITABLE, || {
+            let _ = udp.try_write_io(|| {
                 Err::<(), _>(io::ErrorKind::WouldBlock.into())
             });
             slot.counters
@@ -3870,9 +4262,13 @@ fn ps_sendmsg(
     }
     // OTP's `addr` is optional; a connected socket may omit it.
     let dest = match map_get(msg, "addr") {
-        Some(addr_term) => match parse_sockaddr(&addr_term) {
-            Some(sa) => Some(sa),
-            None => return returned(sendmsg_field_invalid("addr", addr_term)),
+        Some(addr_term) => match parse_socket_endpoint(&addr_term)
+            .ok()
+            .as_ref()
+            .map(SendAddr::resolve)
+        {
+            Some(Ok(sa)) => Some(sa),
+            _ => return returned(sendmsg_field_invalid("addr", addr_term)),
         },
         None => None,
     };
@@ -3906,7 +4302,7 @@ fn ps_sendmsg(
                 let SockState::Raw(raw) = raw else {
                     unreachable!("checked Raw above")
                 };
-                let udp = match UdpSocket::from_std(raw.into()) {
+                let udp = match ModernDatagram::from_socket(slot.domain, raw) {
                     Ok(socket) => Arc::new(socket),
                     Err(error) => return returned(io_err(&error)),
                 };
@@ -3932,20 +4328,19 @@ fn ps_sendmsg(
             SendCmsg::PktInfo(info) => nix::sys::socket::ControlMessage::Ipv6PacketInfo(info),
         })
         .collect();
-    let dest_storage = dest.map(nix::sys::socket::SockaddrStorage::from);
+    let dest_storage = dest;
     let send_result = {
         use std::io::IoSlice;
         use std::os::fd::AsFd;
         use std::os::unix::io::AsRawFd;
         let iov = [IoSlice::new(&data)];
-        nix::sys::socket::sendmsg(
+        sendmsg_to(
             udp.as_fd().as_raw_fd(),
             &iov,
             &cmsgs,
             nix::sys::socket::MsgFlags::from_bits_retain(flags),
             dest_storage.as_ref(),
         )
-        .map_err(nix_io_error)
     };
     match send_result {
         Ok(written) if written == data.len() => {
@@ -3963,7 +4358,7 @@ fn ps_sendmsg(
             returned(ok_tuple(Term::binary(data[written..].to_vec())))
         }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            let _ = udp.try_io(tokio::io::Interest::WRITABLE, || {
+            let _ = udp.try_write_io(|| {
                 Err::<(), _>(io::ErrorKind::WouldBlock.into())
             });
             slot.counters
@@ -4108,7 +4503,7 @@ pub fn bif_ps_recvfrom_4(
     // in safe Rust, unlike socket2's uninitialized-buffer receive API.
     let direct = {
         use std::os::fd::AsFd;
-        udp_recvmsg_once(udp.as_fd(), want.max(1), 1, flags).and_then(
+        udp_recvmsg_once(slot.domain, udp.as_fd(), want.max(1), 1, flags).and_then(
             |(source, _ctrl, data, _returned_flags)| {
                 source
                     .map(|source| (data, source))
@@ -4124,7 +4519,7 @@ pub fn bif_ps_recvfrom_4(
                 .expect("socket counters poisoned")
                 .read_success(n);
             Ok(NativeOutcome::Return(ok_tuple(Term::tuple(vec![
-                sockaddr_term(&src),
+                endpoint_term(&src),
                 Term::binary(data),
             ]))))
         }
@@ -4305,20 +4700,79 @@ fn encode_msg_flags(flags: nix::sys::socket::MsgFlags) -> Term {
     term_list(out)
 }
 
+/// Decode the inet `msg_name` a `recvmsg(2)` filled in.
+fn recv_inet_source(address: &nix::sys::socket::SockaddrStorage) -> Option<SocketEndpoint> {
+    if let Some(v4) = address.as_sockaddr_in() {
+        return Some(SocketEndpoint::Inet(SocketAddr::from(v4.to_owned())));
+    }
+    let v6 = address.as_sockaddr_in6()?;
+    Some(SocketEndpoint::Inet(SocketAddr::from(v6.to_owned())))
+}
+
+/// Decode the `AF_UNIX` `msg_name` a `recvmsg(2)` filled in.
+///
+/// The sender's bound address is a pathname, a Linux abstract name (reported
+/// with the leading NUL that names it, as OTP does), or nothing at all for a
+/// sender that never bound -- which OTP reports as the empty path.
+fn recv_unix_source(address: &nix::sys::socket::UnixAddr) -> Option<SocketEndpoint> {
+    if let Some(name) = address.as_abstract() {
+        let mut path = Vec::with_capacity(name.len() + 1);
+        path.push(0);
+        path.extend_from_slice(name);
+        return Some(SocketEndpoint::Local(path));
+    }
+    if let Some(path) = address.path() {
+        use std::os::unix::ffi::OsStrExt;
+        return Some(SocketEndpoint::Local(path.as_os_str().as_bytes().to_vec()));
+    }
+    Some(SocketEndpoint::Local(Vec::new()))
+}
+
 /// A completed `recvmsg(2)`: the optional source address (absent on a
 /// connected socket), the decoded control messages, the datagram payload, and
 /// the encoded message-flags list.
-type RecvMsgParts = (Option<SocketAddr>, Vec<CtrlEntry>, Vec<u8>, Term);
+type RecvMsgParts = (Option<SocketEndpoint>, Vec<CtrlEntry>, Vec<u8>, Term);
 
 /// One non-blocking `recvmsg(2)` collecting the datagram, its source address,
 /// its control messages, and the returned message flags.
 fn udp_recvmsg_once(
+    domain: SockDomain,
     fd: std::os::fd::BorrowedFd<'_>,
     bufsz: usize,
     ctrlsz: usize,
     flags: i32,
 ) -> io::Result<RecvMsgParts> {
-    use nix::sys::socket::{MsgFlags, SockaddrStorage, recvmsg};
+    // The address type is chosen per family rather than always using `nix`'s
+    // `SockaddrStorage`. `recvmsg` receives into a `MaybeUninit` address and
+    // then calls `set_length`, and `SockaddrStorage::set_length` reaches the
+    // `AF_UNIX` length field through `as_unix_addr_mut`, whose sanity check
+    // reads the *uninitialised* length it is about to write. So an `AF_UNIX`
+    // `msg_name` the kernel really did fill in decodes as absent; recovering it
+    // needs the concrete `UnixAddr`. Recorded in `upstream-footguns.md`.
+    match domain {
+        SockDomain::Local => {
+            udp_recvmsg_generic::<nix::sys::socket::UnixAddr>(fd, bufsz, ctrlsz, flags, |address| {
+                recv_unix_source(address)
+            })
+        }
+        SockDomain::Inet | SockDomain::Inet6 => udp_recvmsg_generic::<
+            nix::sys::socket::SockaddrStorage,
+        >(fd, bufsz, ctrlsz, flags, |address| {
+            recv_inet_source(address)
+        }),
+    }
+}
+
+/// The family-independent body of [`udp_recvmsg_once`]: one non-blocking
+/// `recvmsg(2)` whose `msg_name` is decoded by `source`.
+fn udp_recvmsg_generic<S: nix::sys::socket::SockaddrLike>(
+    fd: std::os::fd::BorrowedFd<'_>,
+    bufsz: usize,
+    ctrlsz: usize,
+    flags: i32,
+    source: impl Fn(&S) -> Option<SocketEndpoint>,
+) -> io::Result<RecvMsgParts> {
+    use nix::sys::socket::{MsgFlags, recvmsg};
     use std::io::IoSliceMut;
     use std::os::fd::AsRawFd;
 
@@ -4328,7 +4782,7 @@ fn udp_recvmsg_once(
     // `truncate` below; `message` borrows `iov`, so both are dropped here.
     let (peer, entries, flags, bytes) = {
         let mut iov = [IoSliceMut::new(&mut buffer)];
-        let message = recvmsg::<SockaddrStorage>(
+        let message = recvmsg::<S>(
             fd.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
@@ -4338,17 +4792,7 @@ fn udp_recvmsg_once(
 
         // OTP's `addr` is optional: a connected datagram socket omits the
         // source address. Present it only when the kernel filled `msg_name`.
-        let peer = match message.address {
-            Some(address) => address
-                .as_sockaddr_in()
-                .map(|v4| SocketAddr::from(v4.to_owned()))
-                .or_else(|| {
-                    address
-                        .as_sockaddr_in6()
-                        .map(|v6| SocketAddr::from(v6.to_owned()))
-                }),
-            None => None,
-        };
+        let peer = message.address.as_ref().and_then(&source);
 
         let mut entries = Vec::new();
         for control in message.cmsgs().map_err(nix_io_error)? {
@@ -4380,7 +4824,7 @@ fn recv_msg_map((peer, entries, data, flags): RecvMsgParts) -> Term {
         (atom("flags"), flags),
     ];
     if let Some(peer) = peer {
-        pairs.push((atom("addr"), sockaddr_term(&peer)));
+        pairs.push((atom("addr"), endpoint_term(&peer)));
     }
     Term::map_from_pairs(pairs)
 }
@@ -4444,7 +4888,7 @@ pub fn bif_ps_recvmsg_5(
     // borrows the fd for the call; it never closes it.
     let direct = {
         use std::os::fd::AsFd;
-        udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
+        udp_recvmsg_once(slot.domain, udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
     };
     match direct {
         Ok(parts) => {
@@ -4561,7 +5005,7 @@ pub fn bif_ps_recvmmsg_6(
     while messages.len() < vlen {
         let direct = {
             use std::os::fd::AsFd;
-            udp_recvmsg_once(udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
+            udp_recvmsg_once(slot.domain, udp.as_fd(), want.max(1), ctrl_want.max(1), flags)
         };
         match direct {
             Ok(parts) => {
@@ -4735,7 +5179,7 @@ fn local_addr_of(slot: &Slot) -> Option<SocketEndpoint> {
             .as_ref()
             .and_then(endpoint_from_sockaddr),
         SockState::Stream(s) => Some(s.local.clone()),
-        SockState::Udp(u) => u.local_addr().ok().map(SocketEndpoint::Inet),
+        SockState::Udp(socket) => socket.local_endpoint(),
         SockState::Raw(sock) => sock
             .local_addr()
             .ok()
@@ -4773,6 +5217,16 @@ pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
     match &*st {
         SockState::Stream(s) => Ok(ok_tuple(endpoint_term(&s.peer))),
         SockState::Closed => Ok(err_atom("closed")),
+        // A datagram descriptor has a peer only once `connect(2)` recorded one,
+        // and the host is the authority on whether it did: `getpeername(2)`
+        // answers `ENOTCONN` until then, which is what OTP reports.
+        SockState::Udp(socket) => match socket2::SockRef::from(socket.as_ref()).peer_addr() {
+            Ok(address) => match endpoint_from_sockaddr(&address) {
+                Some(endpoint) => Ok(ok_tuple(endpoint_term(&endpoint))),
+                None => Ok(err_atom("einval")),
+            },
+            Err(error) => Ok(io_err(&error)),
+        },
         _ => Ok(err_atom("enotconn")),
     }
 }
@@ -5217,14 +5671,22 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
             ),
             SockState::Listener(_) => (atom_list(&["bound", "listening"]), Term::nil()),
             SockState::Stream(_) => (Term::nil(), atom_list(&["connected"])),
-            SockState::Udp(_) => (
+            SockState::Udp(socket) => (
                 match (bound, slot.listening.load(Ordering::Acquire)) {
                     (true, true) => atom_list(&["bound", "listening"]),
                     (true, false) => atom_list(&["bound"]),
                     (false, true) => atom_list(&["listening"]),
                     (false, false) => Term::nil(),
                 },
-                Term::nil(),
+                // A `connect(2)` on a datagram descriptor records a default
+                // peer, which OTP reports as a `connected` write state. The
+                // host is the authority: `getpeername(2)` answers `ENOTCONN`
+                // until the peer is recorded.
+                if socket2::SockRef::from(socket.as_ref()).peer_addr().is_ok() {
+                    atom_list(&["connected"])
+                } else {
+                    Term::nil()
+                },
             ),
             SockState::Connecting(_) => (Term::nil(), atom_list(&["connecting"])),
             SockState::Closed => (
@@ -6591,11 +7053,25 @@ mod tests {
         );
     }
 
+    /// Receive one datagram on an inet test descriptor.
+    async fn test_udp_recv_from(
+        socket: &ModernDatagram,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        match socket {
+            ModernDatagram::Inet(socket) => socket.recv_from(buf).await,
+            ModernDatagram::Unix(_) => panic!("expected an inet UDP descriptor"),
+        }
+    }
+
     fn udp_local_addr(socket: &Term) -> SocketAddr {
         let slot = get_slot(socket).expect("live UDP slot");
         let state = slot.state.lock().expect("slot");
         match &*state {
-            SockState::Udp(udp) => udp.local_addr().expect("UDP local address"),
+            SockState::Udp(udp) => match udp.local_endpoint() {
+                Some(SocketEndpoint::Inet(address)) => address,
+                other => panic!("expected a bound inet UDP socket, got {other:?}"),
+            },
             _ => panic!("expected bound UDP socket"),
         }
     }
@@ -7387,7 +7863,10 @@ mod tests {
             let slot = get_slot(&receiver).expect("receiver slot");
             let state = slot.state.lock().expect("receiver state");
             match &*state {
-                SockState::Udp(udp) => Arc::clone(udp),
+                SockState::Udp(udp) => match udp.as_ref() {
+                    ModernDatagram::Inet(_) => Arc::clone(udp),
+                    ModernDatagram::Unix(_) => panic!("expected an inet UDP receiver"),
+                },
                 _ => panic!("expected UDP receiver"),
             }
         };
@@ -7404,7 +7883,7 @@ mod tests {
         );
         let mut first = [0u8; 16];
         let (first_len, _) = runtime
-            .block_on(receiver_udp.recv_from(&mut first))
+            .block_on(test_udp_recv_from(&receiver_udp, &mut first))
             .expect("receive initial sendto");
         assert_eq!(&first[..first_len], b"first");
 
@@ -7420,7 +7899,7 @@ mod tests {
         );
         let mut continued = [0u8; 16];
         let (continued_len, _) = runtime
-            .block_on(receiver_udp.recv_from(&mut continued))
+            .block_on(test_udp_recv_from(&receiver_udp, &mut continued))
             .expect("receive continued sendto");
         assert_eq!(&continued[..continued_len], b"continued");
 

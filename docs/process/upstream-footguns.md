@@ -27,6 +27,35 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   a single local open/close instead of asserting process-global absolute
   values.
 
+## Receiving an `AF_UNIX` source address through `nix`
+
+### `nix`'s `SockaddrStorage` silently loses a `recvmsg` `msg_name`
+
+- **Audit:** when a `recvmsg(2)` wrapper hands back an address type that can
+  hold any family, does that type's length bookkeeping survive being received
+  into? On `AF_UNIX` the answer decides whether a datagram's sender is
+  reported at all.
+- **What bit us:** `nix::sys::socket::recvmsg::<SockaddrStorage>` receives the
+  address into a `MaybeUninit` and then calls `SockaddrLike::set_length` with
+  the kernel's `msg_namelen`. `SockaddrStorage::set_length` reaches the
+  `AF_UNIX` length field through `as_unix_addr_mut`, whose sanity check *reads*
+  the very length it is about to write -- still uninitialised. The check
+  usually fails, `set_length` returns an error the caller ignores, and the
+  later `as_unix_addr()` refuses the address for the same reason. The result
+  is that a `msg_name` the kernel really did fill (`strace` shows
+  `msg_namelen=128 => 17` with the sender's `sun_path`) decodes as "no source
+  address". The inet families are unaffected: their lengths are static.
+- **Mitigation:** choose the concrete address type per family.
+  `recvmsg::<UnixAddr>` writes `sun_len` directly and decodes correctly, so
+  DREAM's modern datagram receive picks `UnixAddr` for the local domain and
+  `SockaddrStorage` otherwise.
+- **Test:** `dream_socket_local_datagram_diff` reads a local datagram's source
+  address back and compares it to OTP's; the failure mode is an
+  address-less receive reported as `{error, einval}`, not a wrong address.
+- **Real upstream bug?** Yes, in `nix` rather than OTP: reading an
+  uninitialised field to validate the write that initialises it. Worth
+  reporting if it survives a check against `nix` main.
+
 ## Mutable local identity and ordered collections
 
 ### Starting distribution can invalidate retained pid key order
