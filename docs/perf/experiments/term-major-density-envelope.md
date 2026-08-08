@@ -2,7 +2,7 @@
 
 ## Outcome
 
-The selected migration word now has a safe, feature-gated evidence packet for
+The selected execution word now has a safe, feature-gated evidence packet for
 repeated major collection, Rust structural borrows, and checked process-density
 envelopes. The packet compares two identical logical workloads:
 
@@ -13,9 +13,9 @@ envelopes. The packet compares two identical logical workloads:
   borrowed heap slice remains live. It validates stable addresses and releases
   empty pages only after the borrow ends.
 
-Both arms use the real eight-byte `MigrationHeapWord`, direct process words,
-owner-relative fragment references, concrete 64-word blocks, and the same
-application object and word demand. They run three full cycles for empty,
+Both arms use the real eight-byte proof `ObjectStorageWord`, direct process
+words, owner-relative fragment references, concrete 64-word blocks, and the
+same application object and word demand. They run three full cycles for empty,
 immediate-only, one-cons, one-tuple, fragment-bearing, and transient-peak
 scenarios. Every row preserves its semantic digest, sharing, fragment edges,
 and root graph.

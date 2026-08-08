@@ -2,7 +2,7 @@
 
 Status: Selected by the
 [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md),
-with implementation not started.
+with the C0 inventory closed and implementation not started.
 
 This is the C0 ledger for unsafe runtime seams that C1, C3, C4, and C5 must
 delete or recertify. It records current code, not permission to add unsafe
@@ -16,20 +16,19 @@ This ledger deliberately does not repeat normal safe entry routes:
 - The [execution-word holder and detachment inventory](term/execution-word-holder-inventory.md)
   owns ordinary `Term`, `OwnedTerm`, `OffHeapTerm`, message, task, and root
   holders. This page records only the unsafe kernels under those routes.
-- The selected process companion home is
-  `docs/design/process/process-ingress-control-frontier-inventory.md`. It is
-  pending integration on this branch. That inventory owns normal ingress,
-  control, ordering, generation, domain, and close routes; process records here
-  cover only unsafe movement or raw execution adapters.
-- The selected native companion home is
-  `docs/design/native/native-publication-frontier-inventory.md`. It is also
-  pending integration. That inventory owns normal artifact, manifest,
-  generation, binding, and publication entry routes. This page records only
-  executable memory, raw ABI, raw context, materialization, invocation, and
-  statepoint replacement seams.
+- The integrated
+  [process ingress and control frontier inventory](process/process-ingress-control-frontier-inventory.md)
+  owns normal ingress, control, ordering, generation, domain, and close routes.
+  Process records here cover only unsafe movement or raw execution adapters.
+- The integrated
+  [native publication frontier inventory](native/native-publication-frontier-inventory.md)
+  owns normal artifact, manifest, generation, binding, and publication entry
+  routes. This page records only executable memory, raw ABI, raw context,
+  materialization, invocation, and statepoint replacement seams.
 
-The broader C0 inventory row therefore remains open. This page closes no
-implementation, evidence, deletion, or production-adoption gate.
+Together, this ledger and its integrated companions close the broader C0
+inventory row. Implementation, evidence, deletion, and production-adoption
+gates remain open.
 
 Necessary OS and library FFI unsafe governed by
 [ADR 0021](../decisions/0021-necessary-ffi-unsafe-carve-out.md) is outside
@@ -210,21 +209,23 @@ Flags: `GATED`.
   `crates/dreamvm-term/src/lib.rs` (`unsafe-arena` cfg and feature conflict),
   and `crates/dreamvm-term/Cargo.toml`.
 
-### U05: migration-word address candidate and future projection
+### U05: execution-word address candidate and future projection
 
 Flags: `PLANNED`, `FEATURE-OPEN`.
 
-- Current operation and invariant: `MigrationWord::direct` preserves a
-  `NonNull` address as a structural direct-word candidate; decoding checks
-  tags, null, alignment, widths, owner slots, and offsets. It deliberately
-  does not derive provenance or dereference the candidate. The GC proof backend
-  exercises schema and owner extents without becoming production projection.
+- Current operation and invariant: the private `ExecutionWord` proof facade
+  preserves a `NonNull` address as a structural direct-word candidate;
+  decoding checks tags, null, alignment, widths, owner slots, and offsets. It
+  deliberately does not derive provenance or dereference the candidate. The
+  GC proof backend exercises schema and owner extents without becoming
+  production projection.
 - Current gate and default: `dreamvm-term/term-heap-kernel-migration` is off by
   default and cannot coexist with `unsafe-arena`. The current implementation is
   safe Rust. No production projection feature has been selected.
-- Present owner and evidence: `dreamvm-term::migration_word` owns the schema;
-  `dreamvm-gc::migration_word_proof` owns rejection-only proof exercises. ADR
-  0041 explicitly withholds production authority from these probes.
+- Present owner and evidence: the private `dreamvm-term::execution_word`
+  module owns the schema; `dreamvm-gc::execution_word_proof` owns
+  rejection-only proof exercises. ADR 0041 explicitly withholds production
+  authority from these probes.
 - Selected future owner or capability: `ExecutionWord` plus the owning
   `RegionSet` must validate allocation kind, live extent, generation, and
   external-owner descriptor before projection. The exact owner is selected;
@@ -235,18 +236,18 @@ Flags: `PLANNED`, `FEATURE-OPEN`.
   performance-unsafe direct projection needs fresh ADR 0009 evidence against
   the safe backend.
 - Deletion or recertification condition: the proof feature remains
-  non-production until C1 replaces `MigrationWord` with the selected private
-  word and one owner-scoped projection capability. Delete direct address
-  candidates that cannot be validated by that capability.
+  non-production until C1 binds the selected private word to one owner-scoped
+  projection capability. Delete direct address candidates that cannot be
+  validated by that capability.
 - Trust, multi-VM, and density risk: alignment and shape are not liveness.
   Treating a candidate as a pointer before owner validation would permit
   cross-VM or stale-generation UB. A VM-global address registry is forbidden;
   projection must stay O(1) without per-word ownership inflation.
-- Exact source evidence: `crates/dreamvm-term/src/migration_word.rs`
-  (`MigrationWord::direct`, `direct_address`, `from_raw`, `decode`, and owner
-  descriptor validation), `crates/dreamvm-term/src/lib.rs` (feature conflict),
+- Exact source evidence: `crates/dreamvm-term/src/execution_word.rs`
+  (`ExecutionWord::direct`, `direct_address`, `from_raw`, and `decode`),
+  `crates/dreamvm-term/src/lib.rs` (feature conflict),
   `crates/dreamvm-term/Cargo.toml` (`term-heap-kernel-migration`), and
-  `crates/dreamvm-gc/src/migration_word_proof.rs`.
+  `crates/dreamvm-gc/src/execution_word_proof.rs`.
 
 ### U05A: shadow tagged-pointer address resolver
 

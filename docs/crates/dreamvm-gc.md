@@ -147,10 +147,10 @@ them with owner-level descriptors retained by a real `RegionSet` or manifest;
 an owning value never becomes a process or Fragment payload word.
 
 The same migration feature compiles a test-only safe backend for the selected
-64-bit execution word. Stable boxed word slices stand in for future process
-and external owners. A higher-ranked process callback mints the only direct
-projection scope, validates heap identity, generation, extent, object start,
-and shape, then derives the candidate from the live allocation base with
+private 64-bit `ExecutionWord`. Stable boxed word slices stand in for future
+process and external owners. A higher-ranked process callback mints the only
+direct projection scope, validates heap identity, generation, extent, object
+start, and shape, then derives the candidate from the live allocation base with
 strict-provenance `with_addr`. External resolution requires an owner-minted
 table ticket and rejects a stale generation or replacement epoch before
 probing a slot. Its completion calls model caller-supplied complete root,
@@ -161,8 +161,9 @@ exhaustion terminalizes reuse. Checked local counters prove a direct projection
 does one direct-owner probe and zero external-table probes; counter overflow is
 a typed failure rather than a saturated observation. This backend does not
 change `ProcessHeap`, the current collector, or any production term path. Its
-proof-only `MigrationWord` becomes the private production `ExecutionWord` only
-when the whole V1a holder slice and root adapter are ready. See the
+explicit proof facade is the only mint and raw-classification seam; no
+production holder accepts the word until the whole V1a holder slice and root
+adapter are ready. See the
 [word proof packet](../perf/experiments/term-heap-word-proof.md).
 
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
@@ -401,7 +402,7 @@ cargo test -p dreamvm-gc --doc
 cargo test -p dreamvm-gc --features unsafe-arena
 cargo test -p dreamvm-gc --features unsafe-arena --doc
 cargo test -p dreamvm-gc --features term-heap-kernel-migration \
-  --lib migration_word_proof
+  --lib execution_word_proof
 cargo test -p dreamvm-gc --features term-major-density-packet \
   --lib migration_major_packet
 ```

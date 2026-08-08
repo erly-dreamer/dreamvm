@@ -2476,6 +2476,7 @@ dependencies = [
  "proptest",
  "smallvec",
  "stats_alloc",
+ "trybuild",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 //! Safe, counter-first major-collection and density-envelope packet.
 //!
-//! This maintainer-only module uses the selected [`MigrationHeapWord`] bits in
+//! This maintainer-only module uses the selected [`ObjectStorageWord`] bits in
 //! concrete fixed-size word blocks. It never constructs a production `Term`,
 //! mutates [`crate::ProcessHeap`], or enters either production collector.
 
@@ -11,9 +11,43 @@ use std::collections::VecDeque;
 use std::ptr::NonNull;
 
 use dreamvm_term::{
-    MigrationDecodedWord, MigrationDirectKind, MigrationExternalKind, MigrationHeapControl,
-    MigrationHeapWord, MigrationObjectKind, MigrationWord, MigrationWordError,
+    DecodedExecutionWord, DirectKind, ExecutionWord, ExecutionWordError, ExecutionWordProof,
+    ExternalKind, ObjectKind, ObjectStorageControl, ObjectStorageWord, execution_word_proof,
 };
+
+fn word_proof() -> ExecutionWordProof {
+    execution_word_proof()
+}
+
+trait ProofExecutionWordExt {
+    fn raw(self) -> u64;
+}
+
+impl ProofExecutionWordExt for ExecutionWord {
+    fn raw(self) -> u64 {
+        word_proof().execution_bits(self)
+    }
+}
+
+trait ProofObjectStorageWordExt {
+    fn raw(self) -> u64;
+    fn decode_control(self) -> Result<ObjectStorageControl, ExecutionWordError>;
+    fn decode_execution(self) -> Result<ExecutionWord, ExecutionWordError>;
+}
+
+impl ProofObjectStorageWordExt for ObjectStorageWord {
+    fn raw(self) -> u64 {
+        word_proof().object_bits(self)
+    }
+
+    fn decode_control(self) -> Result<ObjectStorageControl, ExecutionWordError> {
+        word_proof().classify_control(self)
+    }
+
+    fn decode_execution(self) -> Result<ExecutionWord, ExecutionWordError> {
+        word_proof().classify_execution_storage(self)
+    }
+}
 
 const SCHEMA: &str = "dreamvm-term-major-density-v1";
 const WORD_BYTES: u64 = 8;
@@ -31,7 +65,7 @@ const MAX_BLOCKS: usize = 8;
 const DENSITY_POPULATIONS: [u64; 2] = [10_000, 100_000];
 
 const _: () = {
-    assert!(size_of::<MigrationHeapWord>() == 8);
+    assert!(size_of::<ObjectStorageWord>() == 8);
     assert!(BLOCK_WORDS == 64);
     assert!(BLOCK_WORDS_U64 == 64);
     assert!(BLOCK_BYTES == 512);
@@ -195,14 +229,14 @@ pub enum WorkRejection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MajorPacketError {
-    Encoding(MigrationWordError),
+    Encoding(ExecutionWordError),
     CounterOverflow(WorkCounter),
     MemoryOverflow(MemoryField),
     Work(WorkRejection),
 }
 
-impl From<MigrationWordError> for MajorPacketError {
-    fn from(value: MigrationWordError) -> Self {
+impl From<ExecutionWordError> for MajorPacketError {
+    fn from(value: ExecutionWordError) -> Self {
         Self::Encoding(value)
     }
 }
@@ -862,7 +896,7 @@ struct MovingBlockMeta {
 // the descriptor Vec reallocates while the process grows.
 #[allow(clippy::vec_box)]
 struct MovingBlockPool {
-    words: Vec<Box<[MigrationHeapWord; BLOCK_WORDS]>>,
+    words: Vec<Box<[ObjectStorageWord; BLOCK_WORDS]>>,
     metadata: Vec<MovingBlockMeta>,
     limit: usize,
     next_id: u16,
@@ -907,7 +941,7 @@ impl MovingBlockPool {
             if self.words.len() >= self.limit || self.words.len() >= MAX_BLOCKS {
                 return Err(MajorPacketError::Work(WorkRejection::TooManyBlocks));
             }
-            let words = Box::new([MigrationHeapWord::uninitialized(); BLOCK_WORDS]);
+            let words = Box::new([word_proof().uninitialized(); BLOCK_WORDS]);
             self.words.push(words);
             self.metadata.push(MovingBlockMeta {
                 id: self.next_id,
@@ -947,10 +981,10 @@ impl MovingBlockPool {
         &mut self,
         block: usize,
         start: usize,
-        kind: MigrationDirectKind,
-    ) -> Result<MigrationWord, MajorPacketError> {
+        kind: DirectKind,
+    ) -> Result<ExecutionWord, MajorPacketError> {
         let pointer = NonNull::from(&mut self.words[block][start]);
-        Ok(MigrationWord::direct(pointer, kind)?)
+        Ok(word_proof().direct(pointer, kind)?)
     }
 
     fn allocated_words(&self) -> Result<usize, MajorPacketError> {
@@ -967,7 +1001,7 @@ impl MovingBlockPool {
         let words = checked_mul(
             memory_usize(self.words.capacity(), MemoryField::SideMetadata)?,
             memory_usize(
-                size_of::<Box<[MigrationHeapWord; BLOCK_WORDS]>>(),
+                size_of::<Box<[ObjectStorageWord; BLOCK_WORDS]>>(),
                 MemoryField::SideMetadata,
             )?,
             MemoryField::SideMetadata,
@@ -1000,7 +1034,7 @@ struct NonmovingPageMeta {
 // reallocation, so each concrete page has its own Box owner.
 #[allow(clippy::vec_box)]
 struct NonmovingPagePool {
-    words: Vec<Box<[MigrationHeapWord; BLOCK_WORDS]>>,
+    words: Vec<Box<[ObjectStorageWord; BLOCK_WORDS]>>,
     metadata: Vec<NonmovingPageMeta>,
     limit: usize,
     next_id: u16,
@@ -1046,7 +1080,7 @@ impl NonmovingPagePool {
             return Err(MajorPacketError::Work(WorkRejection::TooManyBlocks));
         }
         self.words
-            .push(Box::new([MigrationHeapWord::free(); BLOCK_WORDS]));
+            .push(Box::new([word_proof().free(); BLOCK_WORDS]));
         self.metadata.push(NonmovingPageMeta {
             id: self.next_id,
             allocated_words: 0,
@@ -1105,10 +1139,10 @@ impl NonmovingPagePool {
         &mut self,
         page: usize,
         start: usize,
-        kind: MigrationDirectKind,
-    ) -> Result<MigrationWord, MajorPacketError> {
+        kind: DirectKind,
+    ) -> Result<ExecutionWord, MajorPacketError> {
         let pointer = NonNull::from(&mut self.words[page][start]);
-        Ok(MigrationWord::direct(pointer, kind)?)
+        Ok(word_proof().direct(pointer, kind)?)
     }
 
     fn allocated_words(&self) -> Result<usize, MajorPacketError> {
@@ -1127,7 +1161,7 @@ impl NonmovingPagePool {
         let words = checked_mul(
             memory_usize(self.words.capacity(), MemoryField::SideMetadata)?,
             memory_usize(
-                size_of::<Box<[MigrationHeapWord; BLOCK_WORDS]>>(),
+                size_of::<Box<[ObjectStorageWord; BLOCK_WORDS]>>(),
                 MemoryField::SideMetadata,
             )?,
             MemoryField::SideMetadata,
@@ -1199,7 +1233,7 @@ fn word_mask(start: usize, words: usize) -> Result<u64, MajorPacketError> {
 
 #[derive(Debug)]
 struct FragmentOwner {
-    words: Box<[MigrationHeapWord]>,
+    words: Box<[ObjectStorageWord]>,
     live_words: usize,
     owner_slot: u32,
     generation: u64,
@@ -1207,11 +1241,11 @@ struct FragmentOwner {
 
 impl FragmentOwner {
     fn new(work: &mut WorkBank) -> Result<Self, MajorPacketError> {
-        let mut words = vec![MigrationHeapWord::free(); FRAGMENT_RETAINED_WORDS].into_boxed_slice();
-        words[0] = MigrationHeapWord::header(MigrationObjectKind::Tuple, 3)?;
-        words[1] = MigrationHeapWord::execution(MigrationWord::small(101)?);
-        words[2] = MigrationHeapWord::execution(MigrationWord::small(103)?);
-        words[3] = MigrationHeapWord::execution(MigrationWord::small(107)?);
+        let mut words = vec![word_proof().free(); FRAGMENT_RETAINED_WORDS].into_boxed_slice();
+        words[0] = word_proof().object_header(ObjectKind::Tuple, 3)?;
+        words[1] = word_proof().execution_storage(word_proof().small(101)?);
+        words[2] = word_proof().execution_storage(word_proof().small(103)?);
+        words[3] = word_proof().execution_storage(word_proof().small(107)?);
         work.add(WorkCounter::FragmentAllocations, 1)?;
         work.add(
             WorkCounter::FragmentBytesRequested,
@@ -1229,12 +1263,8 @@ impl FragmentOwner {
         })
     }
 
-    fn reference(&self) -> Result<MigrationWord, MajorPacketError> {
-        Ok(MigrationWord::external(
-            MigrationExternalKind::Boxed,
-            self.owner_slot,
-            0,
-        )?)
+    fn reference(&self) -> Result<ExecutionWord, MajorPacketError> {
+        Ok(word_proof().external(ExternalKind::Boxed, self.owner_slot, 0)?)
     }
 }
 
@@ -1254,15 +1284,15 @@ struct StableBorrowToken {
 
 #[derive(Debug)]
 struct CallFragmentOwner {
-    words: Box<[MigrationHeapWord]>,
+    words: Box<[ObjectStorageWord]>,
 }
 
 impl CallFragmentOwner {
     fn new(cycle: usize, work: &mut WorkBank) -> Result<Self, MajorPacketError> {
         let words = vec![
-            MigrationHeapWord::header(MigrationObjectKind::Tuple, 2)?,
-            MigrationHeapWord::execution(MigrationWord::small(cycle_value(1_000, cycle)?)?),
-            MigrationHeapWord::execution(MigrationWord::small(cycle_value(2_000, cycle)?)?),
+            word_proof().object_header(ObjectKind::Tuple, 2)?,
+            word_proof().execution_storage(word_proof().small(cycle_value(1_000, cycle)?)?),
+            word_proof().execution_storage(word_proof().small(cycle_value(2_000, cycle)?)?),
         ]
         .into_boxed_slice();
         work.add(WorkCounter::CallFragmentAllocations, 1)?;
@@ -1310,7 +1340,7 @@ fn checked_usize_mul(left: usize, right: usize) -> Result<usize, MajorPacketErro
 
 fn address_u64(address: usize) -> Result<u64, MajorPacketError> {
     u64::try_from(address)
-        .map_err(|_| MajorPacketError::Encoding(MigrationWordError::UnsupportedPointerWidth))
+        .map_err(|_| MajorPacketError::Encoding(ExecutionWordError::UnsupportedPointerWidth))
 }
 
 fn cycle_value(base: i64, cycle: usize) -> Result<i64, MajorPacketError> {
@@ -1324,7 +1354,7 @@ fn cycle_value(base: i64, cycle: usize) -> Result<i64, MajorPacketError> {
 #[derive(Debug)]
 struct MovingHeap {
     pool: MovingBlockPool,
-    roots: Vec<MigrationWord>,
+    roots: Vec<ExecutionWord>,
     fragment: Option<FragmentOwner>,
     generation: u64,
 }
@@ -1388,14 +1418,14 @@ impl MovingHeap {
         }
     }
 
-    fn first_direct_root(&self) -> Result<MigrationWord, MajorPacketError> {
+    fn first_direct_root(&self) -> Result<ExecutionWord, MajorPacketError> {
         self.roots
             .iter()
             .copied()
             .find(|root| {
                 matches!(
-                    MigrationWord::decode_raw(root.raw()),
-                    Ok(MigrationDecodedWord::Direct(_))
+                    word_proof().classify_raw(root.raw()),
+                    Ok(DecodedExecutionWord::Direct(_))
                 )
             })
             .ok_or(MajorPacketError::Work(WorkRejection::BorrowSourceMissing))
@@ -1405,7 +1435,7 @@ impl MovingHeap {
         &mut self,
         call: &CallFragmentOwner,
         work: &mut WorkBank,
-    ) -> Result<MigrationWord, MajorPacketError> {
+    ) -> Result<ExecutionWord, MajorPacketError> {
         if call.words.len() != 3 {
             return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
         }
@@ -1417,9 +1447,7 @@ impl MovingHeap {
         )?;
         let end = checked_usize_add(start, call.words.len())?;
         self.pool.words[block][start..end].copy_from_slice(&call.words);
-        let result = self
-            .pool
-            .pointer_word(block, start, MigrationDirectKind::Boxed)?;
+        let result = self.pool.pointer_word(block, start, DirectKind::Boxed)?;
         let slot = self
             .roots
             .last_mut()
@@ -1433,23 +1461,21 @@ impl MovingHeap {
         cycle: usize,
         work: &mut WorkBank,
     ) -> Result<(), MajorPacketError> {
-        let shared = self.roots.get(1).copied().unwrap_or(MigrationWord::nil());
+        let shared = self.roots.get(1).copied().unwrap_or(word_proof().nil());
         let (block, start) =
             self.pool
                 .allocate(Generation::Young, 3, AllocationKind::Application, work)?;
-        self.pool.words[block][start] = MigrationHeapWord::header(MigrationObjectKind::Tuple, 2)?;
+        self.pool.words[block][start] = word_proof().object_header(ObjectKind::Tuple, 2)?;
         let field_one = checked_usize_add(start, 1)?;
         let field_two = checked_usize_add(start, 2)?;
-        self.pool.words[block][field_one] = MigrationHeapWord::execution(shared);
+        self.pool.words[block][field_one] = word_proof().execution_storage(shared);
         self.pool.words[block][field_two] =
-            MigrationHeapWord::execution(MigrationWord::small(cycle_value(3_000, cycle)?)?);
-        let link = self
-            .pool
-            .pointer_word(block, start, MigrationDirectKind::Boxed)?;
+            word_proof().execution_storage(word_proof().small(cycle_value(3_000, cycle)?)?);
+        let link = self.pool.pointer_word(block, start, DirectKind::Boxed)?;
         let root = self.first_direct_root()?;
         let object = resolve_direct_in_blocks(&self.pool.words, root)?;
         let (_, field_start) = object_extent(&self.pool.words[object.block], object)?;
-        self.pool.words[object.block][field_start] = MigrationHeapWord::execution(link);
+        self.pool.words[object.block][field_start] = word_proof().execution_storage(link);
         Ok(())
     }
 
@@ -1482,8 +1508,8 @@ fn write_object_moving(
     let field_start = match object.shape {
         ObjectShape::Cons => location.start,
         ObjectShape::Tuple => {
-            heap.pool.words[location.block][location.start] = MigrationHeapWord::header(
-                MigrationObjectKind::Tuple,
+            heap.pool.words[location.block][location.start] = word_proof().object_header(
+                ObjectKind::Tuple,
                 counter_usize(object.fields.len(), WorkCounter::FieldsScanned)?,
             )?;
             checked_usize_add(location.start, 1)?
@@ -1492,7 +1518,7 @@ fn write_object_moving(
     for (index, field) in object.fields.iter().copied().enumerate() {
         let word = resolve_logical_moving(heap, field, locations)?;
         let slot = checked_usize_add(field_start, index)?;
-        heap.pool.words[location.block][slot] = MigrationHeapWord::execution(word);
+        heap.pool.words[location.block][slot] = word_proof().execution_storage(word);
     }
     Ok(())
 }
@@ -1501,10 +1527,10 @@ fn resolve_logical_moving(
     heap: &mut MovingHeap,
     value: LogicalValue,
     locations: &[Option<ObjectLocation>; MAX_OBJECTS],
-) -> Result<MigrationWord, MajorPacketError> {
+) -> Result<ExecutionWord, MajorPacketError> {
     match value {
-        LogicalValue::Small(value) => Ok(MigrationWord::small(value)?),
-        LogicalValue::Nil => Ok(MigrationWord::nil()),
+        LogicalValue::Small(value) => Ok(word_proof().small(value)?),
+        LogicalValue::Nil => Ok(word_proof().nil()),
         LogicalValue::Fragment => heap
             .fragment
             .as_ref()
@@ -1517,8 +1543,8 @@ fn resolve_logical_moving(
                 location.block,
                 location.start,
                 match location.shape {
-                    ObjectShape::Cons => MigrationDirectKind::Cons,
-                    ObjectShape::Tuple => MigrationDirectKind::Boxed,
+                    ObjectShape::Cons => DirectKind::Cons,
+                    ObjectShape::Tuple => DirectKind::Boxed,
                 },
             )
         }
@@ -1528,7 +1554,7 @@ fn resolve_logical_moving(
 #[derive(Debug)]
 struct NonmovingHeap {
     pool: NonmovingPagePool,
-    roots: Vec<MigrationWord>,
+    roots: Vec<ExecutionWord>,
     fragment: Option<FragmentOwner>,
     generation: u64,
 }
@@ -1592,14 +1618,14 @@ impl NonmovingHeap {
         }
     }
 
-    fn first_direct_root(&self) -> Result<MigrationWord, MajorPacketError> {
+    fn first_direct_root(&self) -> Result<ExecutionWord, MajorPacketError> {
         self.roots
             .iter()
             .copied()
             .find(|root| {
                 matches!(
-                    MigrationWord::decode_raw(root.raw()),
-                    Ok(MigrationDecodedWord::Direct(_))
+                    word_proof().classify_raw(root.raw()),
+                    Ok(DecodedExecutionWord::Direct(_))
                 )
             })
             .ok_or(MajorPacketError::Work(WorkRejection::BorrowSourceMissing))
@@ -1609,20 +1635,18 @@ impl NonmovingHeap {
         &mut self,
         cycle: usize,
         work: &mut WorkBank,
-    ) -> Result<MigrationWord, MajorPacketError> {
+    ) -> Result<ExecutionWord, MajorPacketError> {
         let (page, start) =
             self.pool
                 .allocate(Generation::Young, 3, AllocationKind::Application, work)?;
-        self.pool.words[page][start] = MigrationHeapWord::header(MigrationObjectKind::Tuple, 2)?;
+        self.pool.words[page][start] = word_proof().object_header(ObjectKind::Tuple, 2)?;
         let field_one = checked_usize_add(start, 1)?;
         let field_two = checked_usize_add(start, 2)?;
         self.pool.words[page][field_one] =
-            MigrationHeapWord::execution(MigrationWord::small(cycle_value(1_000, cycle)?)?);
+            word_proof().execution_storage(word_proof().small(cycle_value(1_000, cycle)?)?);
         self.pool.words[page][field_two] =
-            MigrationHeapWord::execution(MigrationWord::small(cycle_value(2_000, cycle)?)?);
-        let result = self
-            .pool
-            .pointer_word(page, start, MigrationDirectKind::Boxed)?;
+            word_proof().execution_storage(word_proof().small(cycle_value(2_000, cycle)?)?);
+        let result = self.pool.pointer_word(page, start, DirectKind::Boxed)?;
         let slot = self
             .roots
             .last_mut()
@@ -1636,23 +1660,21 @@ impl NonmovingHeap {
         cycle: usize,
         work: &mut WorkBank,
     ) -> Result<(), MajorPacketError> {
-        let shared = self.roots.get(1).copied().unwrap_or(MigrationWord::nil());
+        let shared = self.roots.get(1).copied().unwrap_or(word_proof().nil());
         let (page, start) =
             self.pool
                 .allocate(Generation::Young, 3, AllocationKind::Application, work)?;
-        self.pool.words[page][start] = MigrationHeapWord::header(MigrationObjectKind::Tuple, 2)?;
+        self.pool.words[page][start] = word_proof().object_header(ObjectKind::Tuple, 2)?;
         let field_one = checked_usize_add(start, 1)?;
         let field_two = checked_usize_add(start, 2)?;
-        self.pool.words[page][field_one] = MigrationHeapWord::execution(shared);
+        self.pool.words[page][field_one] = word_proof().execution_storage(shared);
         self.pool.words[page][field_two] =
-            MigrationHeapWord::execution(MigrationWord::small(cycle_value(3_000, cycle)?)?);
-        let link = self
-            .pool
-            .pointer_word(page, start, MigrationDirectKind::Boxed)?;
+            word_proof().execution_storage(word_proof().small(cycle_value(3_000, cycle)?)?);
+        let link = self.pool.pointer_word(page, start, DirectKind::Boxed)?;
         let root = self.first_direct_root()?;
         let object = resolve_direct_in_blocks(&self.pool.words, root)?;
         let (_, field_start) = object_extent(&self.pool.words[object.block], object)?;
-        self.pool.words[object.block][field_start] = MigrationHeapWord::execution(link);
+        self.pool.words[object.block][field_start] = word_proof().execution_storage(link);
         Ok(())
     }
 
@@ -1685,8 +1707,8 @@ fn write_object_nonmoving(
     let field_start = match object.shape {
         ObjectShape::Cons => location.start,
         ObjectShape::Tuple => {
-            heap.pool.words[location.block][location.start] = MigrationHeapWord::header(
-                MigrationObjectKind::Tuple,
+            heap.pool.words[location.block][location.start] = word_proof().object_header(
+                ObjectKind::Tuple,
                 counter_usize(object.fields.len(), WorkCounter::FieldsScanned)?,
             )?;
             checked_usize_add(location.start, 1)?
@@ -1695,7 +1717,7 @@ fn write_object_nonmoving(
     for (index, field) in object.fields.iter().copied().enumerate() {
         let word = resolve_logical_nonmoving(heap, field, locations)?;
         let slot = checked_usize_add(field_start, index)?;
-        heap.pool.words[location.block][slot] = MigrationHeapWord::execution(word);
+        heap.pool.words[location.block][slot] = word_proof().execution_storage(word);
     }
     Ok(())
 }
@@ -1704,10 +1726,10 @@ fn resolve_logical_nonmoving(
     heap: &mut NonmovingHeap,
     value: LogicalValue,
     locations: &[Option<ObjectLocation>; MAX_OBJECTS],
-) -> Result<MigrationWord, MajorPacketError> {
+) -> Result<ExecutionWord, MajorPacketError> {
     match value {
-        LogicalValue::Small(value) => Ok(MigrationWord::small(value)?),
-        LogicalValue::Nil => Ok(MigrationWord::nil()),
+        LogicalValue::Small(value) => Ok(word_proof().small(value)?),
+        LogicalValue::Nil => Ok(word_proof().nil()),
         LogicalValue::Fragment => heap
             .fragment
             .as_ref()
@@ -1720,8 +1742,8 @@ fn resolve_logical_nonmoving(
                 location.block,
                 location.start,
                 match location.shape {
-                    ObjectShape::Cons => MigrationDirectKind::Cons,
-                    ObjectShape::Tuple => MigrationDirectKind::Boxed,
+                    ObjectShape::Cons => DirectKind::Cons,
+                    ObjectShape::Tuple => DirectKind::Boxed,
                 },
             )
         }
@@ -1732,17 +1754,17 @@ fn resolve_logical_nonmoving(
 struct ResolvedObject {
     block: usize,
     start: usize,
-    kind: MigrationDirectKind,
+    kind: DirectKind,
 }
 
 trait HeapView {
-    fn roots(&self) -> &[MigrationWord];
+    fn roots(&self) -> &[ExecutionWord];
     fn fragment(&self) -> Option<&FragmentOwner>;
-    fn blocks(&self) -> &[Box<[MigrationHeapWord; BLOCK_WORDS]>];
+    fn blocks(&self) -> &[Box<[ObjectStorageWord; BLOCK_WORDS]>];
 }
 
 impl HeapView for MovingHeap {
-    fn roots(&self) -> &[MigrationWord] {
+    fn roots(&self) -> &[ExecutionWord] {
         &self.roots
     }
 
@@ -1750,13 +1772,13 @@ impl HeapView for MovingHeap {
         self.fragment.as_ref()
     }
 
-    fn blocks(&self) -> &[Box<[MigrationHeapWord; BLOCK_WORDS]>] {
+    fn blocks(&self) -> &[Box<[ObjectStorageWord; BLOCK_WORDS]>] {
         &self.pool.words
     }
 }
 
 impl HeapView for NonmovingHeap {
-    fn roots(&self) -> &[MigrationWord] {
+    fn roots(&self) -> &[ExecutionWord] {
         &self.roots
     }
 
@@ -1764,16 +1786,16 @@ impl HeapView for NonmovingHeap {
         self.fragment.as_ref()
     }
 
-    fn blocks(&self) -> &[Box<[MigrationHeapWord; BLOCK_WORDS]>] {
+    fn blocks(&self) -> &[Box<[ObjectStorageWord; BLOCK_WORDS]>] {
         &self.pool.words
     }
 }
 
 fn resolve_direct_in_blocks(
-    blocks: &[Box<[MigrationHeapWord; BLOCK_WORDS]>],
-    word: MigrationWord,
+    blocks: &[Box<[ObjectStorageWord; BLOCK_WORDS]>],
+    word: ExecutionWord,
 ) -> Result<ResolvedObject, MajorPacketError> {
-    let MigrationDecodedWord::Direct(reference) = MigrationWord::decode_raw(word.raw())? else {
+    let DecodedExecutionWord::Direct(reference) = word_proof().classify_raw(word.raw())? else {
         return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
     };
     for (block, words) in blocks.iter().enumerate() {
@@ -1811,11 +1833,11 @@ fn resolve_direct_in_blocks(
 }
 
 fn object_extent(
-    words: &[MigrationHeapWord; BLOCK_WORDS],
+    words: &[ObjectStorageWord; BLOCK_WORDS],
     object: ResolvedObject,
 ) -> Result<(usize, usize), MajorPacketError> {
     match object.kind {
-        MigrationDirectKind::Cons => {
+        DirectKind::Cons => {
             let end = object
                 .start
                 .checked_add(2)
@@ -1825,11 +1847,11 @@ fn object_extent(
             }
             Ok((2, object.start))
         }
-        MigrationDirectKind::Boxed => {
-            let MigrationHeapControl::Header(header) = words[object.start].decode_control()? else {
+        DirectKind::Boxed => {
+            let ObjectStorageControl::Header(header) = words[object.start].decode_control()? else {
                 return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
             };
-            if header.kind() != MigrationObjectKind::Tuple {
+            if header.kind() != ObjectKind::Tuple {
                 return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
             }
             let total = usize::try_from(header.total_words()?)
@@ -1861,23 +1883,23 @@ fn semantic_snapshot(heap: &impl HeapView) -> Result<SemanticSnapshot, MajorPack
         queue.push_back(root);
     }
     while let Some(word) = queue.pop_front() {
-        match MigrationWord::decode_raw(word.raw())? {
-            MigrationDecodedWord::Small(value) => {
+        match word_proof().classify_raw(word.raw())? {
+            DecodedExecutionWord::Small(value) => {
                 snapshot.digest = mix(
                     snapshot.digest,
                     u64::from_ne_bytes(value.to_ne_bytes()) ^ 0x11,
                 );
             }
-            MigrationDecodedWord::Atom(index) => {
+            DecodedExecutionWord::Atom(index) => {
                 snapshot.digest = mix(snapshot.digest, u64::from(index) ^ 0x22);
             }
-            MigrationDecodedWord::Nil => {
+            DecodedExecutionWord::Nil => {
                 snapshot.digest = mix(snapshot.digest, 0x33);
             }
-            MigrationDecodedWord::NonValue => {
+            DecodedExecutionWord::NonValue => {
                 return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
             }
-            MigrationDecodedWord::External(reference) => {
+            DecodedExecutionWord::External(reference) => {
                 let fragment = heap
                     .fragment()
                     .ok_or(MajorPacketError::Work(WorkRejection::ExternalOwnerMismatch))?;
@@ -1898,15 +1920,15 @@ fn semantic_snapshot(heap: &impl HeapView) -> Result<SemanticSnapshot, MajorPack
                 snapshot.digest = mix(snapshot.digest, fragment.generation);
                 for field in &fragment.words[1..fragment.live_words] {
                     let decoded = field.decode_execution()?;
-                    let MigrationDecodedWord::Small(value) =
-                        MigrationWord::decode_raw(decoded.raw())?
+                    let DecodedExecutionWord::Small(value) =
+                        word_proof().classify_raw(decoded.raw())?
                     else {
                         return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
                     };
                     snapshot.digest = mix(snapshot.digest, u64::from_ne_bytes(value.to_ne_bytes()));
                 }
             }
-            MigrationDecodedWord::Direct(reference) => {
+            DecodedExecutionWord::Direct(reference) => {
                 if let Some((_, ordinal)) = seen
                     .iter()
                     .find(|(address, _)| *address == reference.address())
@@ -1935,13 +1957,13 @@ fn semantic_snapshot(heap: &impl HeapView) -> Result<SemanticSnapshot, MajorPack
                 snapshot.digest = mix(
                     snapshot.digest,
                     match object.kind {
-                        MigrationDirectKind::Boxed => 0x77,
-                        MigrationDirectKind::Cons => 0x88,
+                        DirectKind::Boxed => 0x77,
+                        DirectKind::Cons => 0x88,
                     },
                 );
                 let fields = match object.kind {
-                    MigrationDirectKind::Cons => object_words,
-                    MigrationDirectKind::Boxed => object_words
+                    DirectKind::Cons => object_words,
+                    DirectKind::Boxed => object_words
                         .checked_sub(1)
                         .ok_or(MajorPacketError::Work(WorkRejection::InvalidObjectKind))?,
                 };
@@ -2117,7 +2139,7 @@ fn memory_point(input: MemoryPointInput<'_>) -> Result<MemoryPoint, MajorPacketE
         ))?;
     let root_payload_bytes = checked_mul(
         memory_usize(root_capacity, MemoryField::RootPayload)?,
-        memory_usize(size_of::<MigrationWord>(), MemoryField::RootPayload)?,
+        memory_usize(size_of::<ExecutionWord>(), MemoryField::RootPayload)?,
         MemoryField::RootPayload,
     )?;
     let fragment_live_bytes = checked_mul(
@@ -2247,7 +2269,7 @@ fn moving_transient_memory(
                 destination.side_payload_bytes()?,
                 MemoryField::SideMetadata,
             )?,
-            memory_usize(size_of::<Vec<MigrationWord>>(), MemoryField::SideMetadata)?,
+            memory_usize(size_of::<Vec<ExecutionWord>>(), MemoryField::SideMetadata)?,
             MemoryField::SideMetadata,
         )?
     } else {
@@ -2314,12 +2336,12 @@ fn keep_larger_peak(current: &mut MemoryPoint, candidate: MemoryPoint) {
 fn collection_queue_metadata_bytes(capacity: usize) -> Result<u64, MajorPacketError> {
     checked_add(
         memory_usize(
-            size_of::<VecDeque<MigrationWord>>(),
+            size_of::<VecDeque<ExecutionWord>>(),
             MemoryField::TransientMetadata,
         )?,
         checked_mul(
             memory_usize(capacity, MemoryField::TransientMetadata)?,
-            memory_usize(size_of::<MigrationWord>(), MemoryField::TransientMetadata)?,
+            memory_usize(size_of::<ExecutionWord>(), MemoryField::TransientMetadata)?,
             MemoryField::TransientMetadata,
         )?,
         MemoryField::TransientMetadata,
@@ -2364,10 +2386,10 @@ fn pause_sample(work: WorkBank) -> Result<PauseWorkSample, MajorPacketError> {
 
 fn resolve_moving_source(
     pool: &MovingBlockPool,
-    word: MigrationWord,
+    word: ExecutionWord,
     work: &mut WorkBank,
 ) -> Result<ResolvedObject, MajorPacketError> {
-    let MigrationDecodedWord::Direct(reference) = MigrationWord::decode_raw(word.raw())? else {
+    let DecodedExecutionWord::Direct(reference) = word_proof().classify_raw(word.raw())? else {
         return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
     };
     for (block, words) in pool.words.iter().enumerate() {
@@ -2408,8 +2430,8 @@ fn resolve_moving_source(
 fn destination_word(
     destination: &mut MovingBlockPool,
     global_offset: u64,
-    kind: MigrationDirectKind,
-) -> Result<MigrationWord, MajorPacketError> {
+    kind: DirectKind,
+) -> Result<ExecutionWord, MajorPacketError> {
     let offset = usize::try_from(global_offset).map_err(|_| {
         MajorPacketError::Work(WorkRejection::InvalidForwardingOffset(global_offset))
     })?;
@@ -2428,7 +2450,7 @@ fn destination_word(
 struct MovingCollectionState<'a> {
     source: &'a mut MovingBlockPool,
     destination: MovingBlockPool,
-    queue: VecDeque<MigrationWord>,
+    queue: VecDeque<ExecutionWord>,
     work: WorkBank,
     locality: LocalityTracker,
     live_old_words: usize,
@@ -2436,13 +2458,13 @@ struct MovingCollectionState<'a> {
 }
 
 impl MovingCollectionState<'_> {
-    fn evacuate(&mut self, word: MigrationWord) -> Result<MigrationWord, MajorPacketError> {
-        match MigrationWord::decode_raw(word.raw())? {
-            MigrationDecodedWord::Direct(reference) => {
+    fn evacuate(&mut self, word: ExecutionWord) -> Result<ExecutionWord, MajorPacketError> {
+        match word_proof().classify_raw(word.raw())? {
+            DecodedExecutionWord::Direct(reference) => {
                 self.work.add(WorkCounter::ForwardingProbes, 1)?;
                 let object = resolve_moving_source(self.source, word, &mut self.work)?;
                 let first = self.source.words[object.block][object.start];
-                if let Ok(MigrationHeapControl::Forwarding {
+                if let Ok(ObjectStorageControl::Forwarding {
                     to_space_word_offset,
                 }) = first.decode_control()
                 {
@@ -2504,7 +2526,7 @@ impl MovingCollectionState<'_> {
                     .ok_or(MajorPacketError::Work(
                         WorkRejection::InvalidForwardingOffset(u64::MAX),
                     ))?;
-                self.source.words[object.block][object.start] = MigrationHeapWord::forwarding(
+                self.source.words[object.block][object.start] = word_proof().forwarding(
                     counter_usize(global_offset, WorkCounter::ForwardingInserts)?,
                 )?;
                 let copied = self.destination.pointer_word(
@@ -2515,14 +2537,14 @@ impl MovingCollectionState<'_> {
                 self.queue.push_back(copied);
                 Ok(copied)
             }
-            MigrationDecodedWord::External(_) => {
+            DecodedExecutionWord::External(_) => {
                 self.work.add(WorkCounter::ExternalReferencesPreserved, 1)?;
                 Ok(word)
             }
-            MigrationDecodedWord::Small(_)
-            | MigrationDecodedWord::Atom(_)
-            | MigrationDecodedWord::Nil => Ok(word),
-            MigrationDecodedWord::NonValue => {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => Ok(word),
+            DecodedExecutionWord::NonValue => {
                 Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind))
             }
         }
@@ -2534,8 +2556,8 @@ impl MovingCollectionState<'_> {
             let (object_words, field_start) =
                 object_extent(&self.destination.words[object.block], object)?;
             let fields = match object.kind {
-                MigrationDirectKind::Cons => object_words,
-                MigrationDirectKind::Boxed => object_words
+                DirectKind::Cons => object_words,
+                DirectKind::Boxed => object_words
                     .checked_sub(1)
                     .ok_or(MajorPacketError::Work(WorkRejection::InvalidObjectKind))?,
             };
@@ -2546,22 +2568,22 @@ impl MovingCollectionState<'_> {
             for index in 0..fields {
                 let slot = checked_usize_add(field_start, index)?;
                 let value = self.destination.words[object.block][slot].decode_execution()?;
-                match MigrationWord::decode_raw(value.raw())? {
-                    MigrationDecodedWord::Direct(_) => {
+                match word_proof().classify_raw(value.raw())? {
+                    DecodedExecutionWord::Direct(_) => {
                         self.work.add(WorkCounter::ReferenceFieldsScanned, 1)?;
                         let rewritten = self.evacuate(value)?;
                         self.destination.words[object.block][slot] =
-                            MigrationHeapWord::execution(rewritten);
+                            word_proof().execution_storage(rewritten);
                         self.work.add(WorkCounter::InteriorReferencesRewritten, 1)?;
                     }
-                    MigrationDecodedWord::External(_) => {
+                    DecodedExecutionWord::External(_) => {
                         self.work.add(WorkCounter::ReferenceFieldsScanned, 1)?;
                         self.work.add(WorkCounter::ExternalReferencesPreserved, 1)?;
                     }
-                    MigrationDecodedWord::Small(_)
-                    | MigrationDecodedWord::Atom(_)
-                    | MigrationDecodedWord::Nil => {}
-                    MigrationDecodedWord::NonValue => {
+                    DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::Nil => {}
+                    DecodedExecutionWord::NonValue => {
                         return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
                     }
                 }
@@ -2573,7 +2595,7 @@ impl MovingCollectionState<'_> {
 
 struct MovingCollectionResult {
     pool: MovingBlockPool,
-    roots: Vec<MigrationWord>,
+    roots: Vec<ExecutionWord>,
     work: WorkBank,
     locality_digest: u64,
     queue_capacity: usize,
@@ -2670,11 +2692,11 @@ fn collect_moving_major(heap: &mut MovingHeap) -> Result<MovingCollectionResult,
 }
 
 fn resolve_nonmoving_source(
-    words: &[Box<[MigrationHeapWord; BLOCK_WORDS]>],
-    word: MigrationWord,
+    words: &[Box<[ObjectStorageWord; BLOCK_WORDS]>],
+    word: ExecutionWord,
     work: &mut WorkBank,
 ) -> Result<ResolvedObject, MajorPacketError> {
-    let MigrationDecodedWord::Direct(reference) = MigrationWord::decode_raw(word.raw())? else {
+    let DecodedExecutionWord::Direct(reference) = word_proof().classify_raw(word.raw())? else {
         return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
     };
     for (block, owner) in words.iter().enumerate() {
@@ -2713,16 +2735,16 @@ fn resolve_nonmoving_source(
 }
 
 fn object_at_start(
-    words: &[MigrationHeapWord; BLOCK_WORDS],
+    words: &[ObjectStorageWord; BLOCK_WORDS],
     block: usize,
     start: usize,
 ) -> Result<ResolvedObject, MajorPacketError> {
     let kind = match words[start].decode_control() {
-        Ok(MigrationHeapControl::Header(header)) if header.kind() == MigrationObjectKind::Tuple => {
-            MigrationDirectKind::Boxed
+        Ok(ObjectStorageControl::Header(header)) if header.kind() == ObjectKind::Tuple => {
+            DirectKind::Boxed
         }
         Ok(_) => return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind)),
-        Err(MigrationWordError::NotHeapControl) => MigrationDirectKind::Cons,
+        Err(ExecutionWordError::NotHeapControl) => DirectKind::Cons,
         Err(error) => return Err(MajorPacketError::Encoding(error)),
     };
     Ok(ResolvedObject { block, start, kind })
@@ -2736,9 +2758,9 @@ struct NonmovingCollectionResult {
 }
 
 fn collect_nonmoving_major_parts(
-    words: &[Box<[MigrationHeapWord; BLOCK_WORDS]>],
+    words: &[Box<[ObjectStorageWord; BLOCK_WORDS]>],
     metadata: &mut [NonmovingPageMeta],
-    roots: &[MigrationWord],
+    roots: &[ExecutionWord],
 ) -> Result<NonmovingCollectionResult, MajorPacketError> {
     let allocated_objects = metadata.iter().try_fold(0_usize, |total, page| {
         let objects = usize::try_from(page.object_starts.count_ones())
@@ -2755,8 +2777,8 @@ fn collect_nonmoving_major_parts(
         queue.push_back(root);
     }
     while let Some(word) = queue.pop_front() {
-        match MigrationWord::decode_raw(word.raw())? {
-            MigrationDecodedWord::Direct(_) => {
+        match word_proof().classify_raw(word.raw())? {
+            DecodedExecutionWord::Direct(_) => {
                 work.add(WorkCounter::MarkProbes, 1)?;
                 let object = resolve_nonmoving_source(words, word, &mut work)?;
                 let start_bit = word_mask(object.start, 1)?;
@@ -2784,8 +2806,8 @@ fn collect_nonmoving_major_parts(
                     counter_usize(object_words, WorkCounter::WordsVisited)?,
                 )?;
                 let fields = match object.kind {
-                    MigrationDirectKind::Cons => object_words,
-                    MigrationDirectKind::Boxed => object_words
+                    DirectKind::Cons => object_words,
+                    DirectKind::Boxed => object_words
                         .checked_sub(1)
                         .ok_or(MajorPacketError::Work(WorkRejection::InvalidObjectKind))?,
                 };
@@ -2796,31 +2818,31 @@ fn collect_nonmoving_major_parts(
                 let field_end = checked_usize_add(field_start, fields)?;
                 for field in &words[object.block][field_start..field_end] {
                     let value = field.decode_execution()?;
-                    match MigrationWord::decode_raw(value.raw())? {
-                        MigrationDecodedWord::Direct(_) => {
+                    match word_proof().classify_raw(value.raw())? {
+                        DecodedExecutionWord::Direct(_) => {
                             work.add(WorkCounter::ReferenceFieldsScanned, 1)?;
                             queue.push_back(value);
                         }
-                        MigrationDecodedWord::External(_) => {
+                        DecodedExecutionWord::External(_) => {
                             work.add(WorkCounter::ReferenceFieldsScanned, 1)?;
                             work.add(WorkCounter::ExternalReferencesPreserved, 1)?;
                         }
-                        MigrationDecodedWord::Small(_)
-                        | MigrationDecodedWord::Atom(_)
-                        | MigrationDecodedWord::Nil => {}
-                        MigrationDecodedWord::NonValue => {
+                        DecodedExecutionWord::Small(_)
+                        | DecodedExecutionWord::Atom(_)
+                        | DecodedExecutionWord::Nil => {}
+                        DecodedExecutionWord::NonValue => {
                             return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
                         }
                     }
                 }
             }
-            MigrationDecodedWord::External(_) => {
+            DecodedExecutionWord::External(_) => {
                 work.add(WorkCounter::ExternalReferencesPreserved, 1)?;
             }
-            MigrationDecodedWord::Small(_)
-            | MigrationDecodedWord::Atom(_)
-            | MigrationDecodedWord::Nil => {}
-            MigrationDecodedWord::NonValue => {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => {}
+            DecodedExecutionWord::NonValue => {
                 return Err(MajorPacketError::Work(WorkRejection::InvalidObjectKind));
             }
         }
@@ -2898,7 +2920,7 @@ fn release_nonmoving_empty_pages(
     Ok(())
 }
 
-fn extent_digest(words: &[MigrationHeapWord]) -> u64 {
+fn extent_digest(words: &[ObjectStorageWord]) -> u64 {
     words
         .iter()
         .fold(0x6578_7465_6e74_0001_u64, |digest, word| {
@@ -2968,7 +2990,7 @@ fn run_moving_scenario(
                         MemoryField::TransientMetadata,
                     )?,
                     memory_usize(
-                        size_of::<&[MigrationHeapWord]>(),
+                        size_of::<&[ObjectStorageWord]>(),
                         MemoryField::TransientMetadata,
                     )?,
                     memory_usize(
@@ -3060,7 +3082,7 @@ fn run_moving_scenario(
                 checked_usize_add(source_root_capacity, result.roots.capacity())?,
                 MemoryField::RootPayload,
             )?,
-            memory_usize(size_of::<MigrationWord>(), MemoryField::RootPayload)?,
+            memory_usize(size_of::<ExecutionWord>(), MemoryField::RootPayload)?,
             MemoryField::RootPayload,
         )?;
         if !collection_peak.conserves() || collection_peak.root_payload_bytes != expected_root_bytes
@@ -3083,8 +3105,8 @@ fn run_moving_scenario(
             ))?;
         if let Some(old_address) = borrowed_address {
             let new_root = heap.first_direct_root()?;
-            let MigrationDecodedWord::Direct(new_reference) =
-                MigrationWord::decode_raw(new_root.raw())?
+            let DecodedExecutionWord::Direct(new_reference) =
+                word_proof().classify_raw(new_root.raw())?
             else {
                 return Err(MajorPacketError::Work(WorkRejection::BorrowSourceMissing));
             };
@@ -3227,7 +3249,7 @@ fn run_nonmoving_scenario(
                     MemoryField::TransientMetadata,
                 )?,
                 memory_usize(
-                    size_of::<&[MigrationHeapWord]>(),
+                    size_of::<&[ObjectStorageWord]>(),
                     MemoryField::TransientMetadata,
                 )?,
             ]

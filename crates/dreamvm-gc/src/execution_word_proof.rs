@@ -1,4 +1,4 @@
-//! Counter-first safe-backend proof for the selected migration word.
+//! Counter-first safe-backend proof for the selected execution word.
 //!
 //! This module is test-only. It owns stable boxed word blocks, mints fresh
 //! process projection scopes, models caller-supplied complete stopped scans
@@ -12,15 +12,19 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use dreamvm_term::{
-    MAX_MIGRATION_EXTERNAL_OWNER_SLOT, MigrationDecodedWord, MigrationDirectKind,
-    MigrationDirectReference, MigrationExternalKind, MigrationHeapControl, MigrationHeapWord,
-    MigrationObjectKind, MigrationPrimaryTag, MigrationWord, MigrationWordError,
+    DecodedExecutionWord, DirectKind, DirectReference, ExecutionPrimaryTag, ExecutionWord,
+    ExecutionWordError, ExecutionWordProof, ExternalKind, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+    ObjectKind, ObjectStorageControl, ObjectStorageWord, execution_word_proof,
 };
+
+fn word_proof() -> ExecutionWordProof {
+    execution_word_proof()
+}
 
 type ScopeBrand<'scope> = PhantomData<fn(&'scope mut ()) -> &'scope mut ()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MigrationObservationCounter {
+enum ExecutionObservationCounter {
     StructuralDecodes,
     DirectBlockProbes,
     DirectProjections,
@@ -35,7 +39,7 @@ enum MigrationObservationCounter {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct MigrationWordObservation {
+struct ExecutionWordObservation {
     structural_decodes: u64,
     direct_block_probes: u64,
     direct_projections: u64,
@@ -49,8 +53,8 @@ struct MigrationWordObservation {
     stale_rejections: u64,
 }
 
-impl MigrationWordObservation {
-    fn add(counter: &mut u64, kind: MigrationObservationCounter) -> Result<(), SafeBackendError> {
+impl ExecutionWordObservation {
+    fn add(counter: &mut u64, kind: ExecutionObservationCounter) -> Result<(), SafeBackendError> {
         *counter = counter
             .checked_add(1)
             .ok_or(SafeBackendError::ObservationOverflow(kind))?;
@@ -60,77 +64,77 @@ impl MigrationWordObservation {
     fn structural_decode(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.structural_decodes,
-            MigrationObservationCounter::StructuralDecodes,
+            ExecutionObservationCounter::StructuralDecodes,
         )
     }
 
     fn direct_probe(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.direct_block_probes,
-            MigrationObservationCounter::DirectBlockProbes,
+            ExecutionObservationCounter::DirectBlockProbes,
         )
     }
 
     fn direct_projection(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.direct_projections,
-            MigrationObservationCounter::DirectProjections,
+            ExecutionObservationCounter::DirectProjections,
         )
     }
 
     fn external_ticket_check(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.external_ticket_checks,
-            MigrationObservationCounter::ExternalTicketChecks,
+            ExecutionObservationCounter::ExternalTicketChecks,
         )
     }
 
     fn external_slot_probe(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.external_slot_probes,
-            MigrationObservationCounter::ExternalSlotProbes,
+            ExecutionObservationCounter::ExternalSlotProbes,
         )
     }
 
     fn external_projection(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.external_projections,
-            MigrationObservationCounter::ExternalProjections,
+            ExecutionObservationCounter::ExternalProjections,
         )
     }
 
     fn header_decode(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.header_decodes,
-            MigrationObservationCounter::HeaderDecodes,
+            ExecutionObservationCounter::HeaderDecodes,
         )
     }
 
     fn forwarding_decode(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.forwarding_decodes,
-            MigrationObservationCounter::ForwardingDecodes,
+            ExecutionObservationCounter::ForwardingDecodes,
         )
     }
 
     fn malformed_rejection(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.malformed_rejections,
-            MigrationObservationCounter::MalformedRejections,
+            ExecutionObservationCounter::MalformedRejections,
         )
     }
 
     fn authority_rejection(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.authority_rejections,
-            MigrationObservationCounter::AuthorityRejections,
+            ExecutionObservationCounter::AuthorityRejections,
         )
     }
 
     fn stale_rejection(&mut self) -> Result<(), SafeBackendError> {
         Self::add(
             &mut self.stale_rejections,
-            MigrationObservationCounter::StaleRejections,
+            ExecutionObservationCounter::StaleRejections,
         )
     }
 
@@ -152,16 +156,16 @@ impl MigrationWordObservation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SafeBackendError {
-    ObservationOverflow(MigrationObservationCounter),
-    Word(MigrationWordError),
+    ObservationOverflow(ExecutionObservationCounter),
+    Word(ExecutionWordError),
     EmptyBlock,
     BoundaryLengthMismatch,
     WrongWordClass,
     OutsideProcessBlock(u64),
     NotObjectStart(u64),
     WrongDirectKind {
-        expected: MigrationDirectKind,
-        actual: MigrationDirectKind,
+        expected: DirectKind,
+        actual: DirectKind,
     },
     ForeignProcessOwner,
     StaleProcessGeneration {
@@ -205,10 +209,11 @@ enum SafeBackendError {
 
 fn decode_execution_observed(
     raw: u64,
-    observation: &mut MigrationWordObservation,
-) -> Result<MigrationDecodedWord, SafeBackendError> {
+    observation: &mut ExecutionWordObservation,
+) -> Result<DecodedExecutionWord, SafeBackendError> {
     observation.structural_decode()?;
-    MigrationWord::decode_raw(raw)
+    word_proof()
+        .classify_raw(raw)
         .map_err(SafeBackendError::Word)
         .or_else(|error| observation.reject_malformed(error))
 }
@@ -221,23 +226,23 @@ struct ProcessAccessTicket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProjectedProcessWord<'heap> {
     index: usize,
-    word: &'heap MigrationHeapWord,
-    pointer: std::ptr::NonNull<MigrationHeapWord>,
+    word: &'heap ObjectStorageWord,
+    pointer: std::ptr::NonNull<ObjectStorageWord>,
 }
 
-struct SafeMigrationHeap {
+struct SafeExecutionHeap {
     owner: Arc<()>,
     generation: NonZeroU64,
     replacement_terminal: bool,
-    words: Box<[MigrationHeapWord]>,
-    starts: Box<[Option<MigrationDirectKind>]>,
+    words: Box<[ObjectStorageWord]>,
+    starts: Box<[Option<DirectKind>]>,
 }
 
-impl SafeMigrationHeap {
+impl SafeExecutionHeap {
     fn new(
         generation: NonZeroU64,
-        words: Vec<MigrationHeapWord>,
-        starts: Vec<Option<MigrationDirectKind>>,
+        words: Vec<ObjectStorageWord>,
+        starts: Vec<Option<DirectKind>>,
     ) -> Result<Self, SafeBackendError> {
         if words.is_empty() {
             return Err(SafeBackendError::EmptyBlock);
@@ -274,21 +279,21 @@ impl SafeMigrationHeap {
 
     fn project_with_ticket<'heap>(
         &'heap self,
-        word: MigrationWord,
+        word: ExecutionWord,
         ticket: &ProcessAccessTicket,
-        observation: &mut MigrationWordObservation,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<ProjectedProcessWord<'heap>, SafeBackendError> {
-        self.project_raw_with_ticket(word.raw(), ticket, observation)
+        self.project_raw_with_ticket(word_proof().execution_bits(word), ticket, observation)
     }
 
     fn project_raw_with_ticket<'heap>(
         &'heap self,
         raw: u64,
         ticket: &ProcessAccessTicket,
-        observation: &mut MigrationWordObservation,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<ProjectedProcessWord<'heap>, SafeBackendError> {
         let decoded = decode_execution_observed(raw, observation)?;
-        let MigrationDecodedWord::Direct(reference) = decoded else {
+        let DecodedExecutionWord::Direct(reference) = decoded else {
             return observation.reject_authority(SafeBackendError::WrongWordClass);
         };
         if !Arc::ptr_eq(&self.owner, &ticket.owner) {
@@ -305,8 +310,8 @@ impl SafeMigrationHeap {
 
     fn project_reference<'heap>(
         &'heap self,
-        reference: MigrationDirectReference,
-        observation: &mut MigrationWordObservation,
+        reference: DirectReference,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<ProjectedProcessWord<'heap>, SafeBackendError> {
         observation.direct_probe()?;
         let base_pointer = self.words.as_ptr();
@@ -371,8 +376,8 @@ impl SafeMigrationHeap {
     fn replace_quiescent(
         &mut self,
         proof: ProcessQuiescence,
-        words: Vec<MigrationHeapWord>,
-        starts: Vec<Option<MigrationDirectKind>>,
+        words: Vec<ObjectStorageWord>,
+        starts: Vec<Option<DirectKind>>,
     ) -> Result<(), SafeBackendError> {
         if self.replacement_terminal {
             return Err(SafeBackendError::ProcessReplacementTerminal);
@@ -398,19 +403,20 @@ impl SafeMigrationHeap {
 }
 
 struct ProcessProjectionScope<'heap, 'scope> {
-    heap: &'heap SafeMigrationHeap,
+    heap: &'heap SafeExecutionHeap,
     ticket: ProcessAccessTicket,
     _scope: ScopeBrand<'scope>,
 }
 
 impl ProcessProjectionScope<'_, '_> {
-    fn direct_word_at(&self, index: usize) -> Result<MigrationWord, SafeBackendError> {
+    fn direct_word_at(&self, index: usize) -> Result<ExecutionWord, SafeBackendError> {
         let kind = self.starts_kind(index)?;
-        MigrationWord::direct(std::ptr::NonNull::from(&self.heap.words[index]), kind)
+        word_proof()
+            .direct(std::ptr::NonNull::from(&self.heap.words[index]), kind)
             .map_err(SafeBackendError::Word)
     }
 
-    fn starts_kind(&self, index: usize) -> Result<MigrationDirectKind, SafeBackendError> {
+    fn starts_kind(&self, index: usize) -> Result<DirectKind, SafeBackendError> {
         self.heap
             .starts
             .get(index)
@@ -423,8 +429,8 @@ impl ProcessProjectionScope<'_, '_> {
 
     fn project<'heap>(
         &'heap self,
-        word: MigrationWord,
-        observation: &mut MigrationWordObservation,
+        word: ExecutionWord,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<ProjectedProcessWord<'heap>, SafeBackendError> {
         self.heap
             .project_with_ticket(word, &self.ticket, observation)
@@ -440,9 +446,10 @@ struct ProcessEdgeScan {
 }
 
 impl ProcessEdgeScan {
-    fn record_live_word(&mut self, word: MigrationWord) -> Result<(), SafeBackendError> {
-        let MigrationDecodedWord::Direct(reference) =
-            word.decode().map_err(SafeBackendError::Word)?
+    fn record_live_word(&mut self, word: ExecutionWord) -> Result<(), SafeBackendError> {
+        let DecodedExecutionWord::Direct(reference) = word_proof()
+            .classify(word)
+            .map_err(SafeBackendError::Word)?
         else {
             return Ok(());
         };
@@ -502,7 +509,7 @@ struct ExternalAccessTicket {
 
 struct SafeExternalOwner {
     generation: NonZeroU64,
-    words: Box<[MigrationHeapWord]>,
+    words: Box<[ObjectStorageWord]>,
 }
 
 struct SafeExternalTable {
@@ -515,9 +522,9 @@ struct SafeExternalTable {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProjectedExternalWord<'owner> {
-    kind: MigrationExternalKind,
+    kind: ExternalKind,
     owner_generation: NonZeroU64,
-    word: &'owner MigrationHeapWord,
+    word: &'owner ObjectStorageWord,
 }
 
 impl SafeExternalTable {
@@ -546,7 +553,7 @@ impl SafeExternalTable {
             .checked_add(1)
             .and_then(|slot| u32::try_from(slot).ok())
             .ok_or(SafeBackendError::ArithmeticOverflow)?;
-        if slot > MAX_MIGRATION_EXTERNAL_OWNER_SLOT {
+        if slot > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
             return Err(SafeBackendError::InvalidOwnerSlot(slot));
         }
         self.slots.push(Some(owner));
@@ -556,7 +563,7 @@ impl SafeExternalTable {
     fn validate_ticket(
         &self,
         ticket: &ExternalAccessTicket,
-        observation: &mut MigrationWordObservation,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<(), SafeBackendError> {
         observation.external_ticket_check()?;
         if !Arc::ptr_eq(&self.table, &ticket.table) {
@@ -579,12 +586,17 @@ impl SafeExternalTable {
 
     fn resolve<'owner>(
         &'owner self,
-        word: MigrationWord,
+        word: ExecutionWord,
         ticket: &ExternalAccessTicket,
         object_words: u64,
-        observation: &mut MigrationWordObservation,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<ProjectedExternalWord<'owner>, SafeBackendError> {
-        self.resolve_raw(word.raw(), ticket, object_words, observation)
+        self.resolve_raw(
+            word_proof().execution_bits(word),
+            ticket,
+            object_words,
+            observation,
+        )
     }
 
     fn resolve_raw<'owner>(
@@ -592,10 +604,10 @@ impl SafeExternalTable {
         raw: u64,
         ticket: &ExternalAccessTicket,
         object_words: u64,
-        observation: &mut MigrationWordObservation,
+        observation: &mut ExecutionWordObservation,
     ) -> Result<ProjectedExternalWord<'owner>, SafeBackendError> {
         let decoded = decode_execution_observed(raw, observation)?;
-        let MigrationDecodedWord::External(reference) = decoded else {
+        let DecodedExecutionWord::External(reference) = decoded else {
             return observation.reject_authority(SafeBackendError::WrongWordClass);
         };
         if object_words == 0 {
@@ -638,7 +650,7 @@ impl SafeExternalTable {
         &self,
         ticket: ExternalAccessTicket,
     ) -> Result<ExternalEdgeScan, SafeBackendError> {
-        let mut ignored = MigrationWordObservation::default();
+        let mut ignored = ExecutionWordObservation::default();
         self.validate_ticket(&ticket, &mut ignored)?;
         Ok(ExternalEdgeScan {
             ticket,
@@ -655,7 +667,7 @@ impl SafeExternalTable {
         if self.replacement_terminal {
             return Err(SafeBackendError::ExternalReplacementTerminal);
         }
-        let mut ignored = MigrationWordObservation::default();
+        let mut ignored = ExecutionWordObservation::default();
         self.validate_ticket(&proof.ticket, &mut ignored)
             .map_err(|_| SafeBackendError::StaleExternalQuiescence)?;
         let index =
@@ -680,9 +692,10 @@ struct ExternalEdgeScan {
 }
 
 impl ExternalEdgeScan {
-    fn record_live_word(&mut self, word: MigrationWord) -> Result<(), SafeBackendError> {
-        let MigrationDecodedWord::External(reference) =
-            word.decode().map_err(SafeBackendError::Word)?
+    fn record_live_word(&mut self, word: ExecutionWord) -> Result<(), SafeBackendError> {
+        let DecodedExecutionWord::External(reference) = word_proof()
+            .classify(word)
+            .map_err(SafeBackendError::Word)?
         else {
             return Ok(());
         };
@@ -740,18 +753,18 @@ struct ExternalQuiescence {
 }
 
 fn resolve_forwarding(
-    word: MigrationHeapWord,
+    word: ObjectStorageWord,
     to_space_words: u64,
-    observation: &mut MigrationWordObservation,
+    observation: &mut ExecutionWordObservation,
 ) -> Result<u64, SafeBackendError> {
     observation.forwarding_decode()?;
-    let control = match word.decode_control() {
+    let control = match word_proof().classify_control(word) {
         Ok(control) => control,
         Err(error) => {
             return observation.reject_malformed(SafeBackendError::Word(error));
         }
     };
-    let MigrationHeapControl::Forwarding {
+    let ObjectStorageControl::Forwarding {
         to_space_word_offset,
     } = control
     else {
@@ -769,21 +782,21 @@ fn resolve_forwarding(
 }
 
 fn scan_header(
-    words: &[MigrationHeapWord],
+    words: &[ObjectStorageWord],
     index: usize,
-    observation: &mut MigrationWordObservation,
+    observation: &mut ExecutionWordObservation,
 ) -> Result<u64, SafeBackendError> {
     observation.header_decode()?;
     let Some(word) = words.get(index) else {
         return observation.reject_authority(SafeBackendError::ArithmeticOverflow);
     };
-    let control = match word.decode_control() {
+    let control = match word_proof().classify_control(*word) {
         Ok(control) => control,
         Err(error) => {
             return observation.reject_malformed(SafeBackendError::Word(error));
         }
     };
-    let MigrationHeapControl::Header(header) = control else {
+    let ObjectStorageControl::Header(header) = control else {
         return observation.reject_authority(SafeBackendError::WrongWordClass);
     };
     let Ok(index) = u64::try_from(index) else {
@@ -802,14 +815,14 @@ fn nz(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).expect("test generation is nonzero")
 }
 
-fn tuple_block(generation: u64) -> SafeMigrationHeap {
-    SafeMigrationHeap::new(
+fn tuple_block(generation: u64) -> SafeExecutionHeap {
+    SafeExecutionHeap::new(
         nz(generation),
         vec![
-            MigrationHeapWord::header(MigrationObjectKind::Tuple, 1).unwrap(),
-            MigrationHeapWord::execution(MigrationWord::nil()),
+            word_proof().object_header(ObjectKind::Tuple, 1).unwrap(),
+            word_proof().execution_storage(word_proof().nil()),
         ],
-        vec![Some(MigrationDirectKind::Boxed), None],
+        vec![Some(DirectKind::Boxed), None],
     )
     .unwrap()
 }
@@ -817,12 +830,15 @@ fn tuple_block(generation: u64) -> SafeMigrationHeap {
 #[test]
 fn direct_projection_uses_owner_provenance_and_zero_external_work() {
     let heap = tuple_block(7);
-    let mut observation = MigrationWordObservation::default();
+    let mut observation = ExecutionWordObservation::default();
     heap.with_projection_scope(|scope| {
         let word = scope.direct_word_at(0).unwrap();
         let projection = scope.project(word, &mut observation).unwrap();
         assert_eq!(projection.index, 0);
-        assert_eq!(projection.word.raw(), heap.words[0].raw());
+        assert_eq!(
+            word_proof().object_bits(*projection.word),
+            word_proof().object_bits(heap.words[0])
+        );
         assert_eq!(projection.pointer, std::ptr::NonNull::from(&heap.words[0]));
     });
 
@@ -838,14 +854,14 @@ fn direct_projection_uses_owner_provenance_and_zero_external_work() {
 fn observation_overflow_invalidates_the_packet_before_backend_work() {
     let heap = tuple_block(7);
     let word = heap.with_projection_scope(|scope| scope.direct_word_at(0).unwrap());
-    let mut observation = MigrationWordObservation {
+    let mut observation = ExecutionWordObservation {
         structural_decodes: u64::MAX,
-        ..MigrationWordObservation::default()
+        ..ExecutionWordObservation::default()
     };
     assert_eq!(
         heap.project_with_ticket(word, &heap.access_ticket(), &mut observation),
         Err(SafeBackendError::ObservationOverflow(
-            MigrationObservationCounter::StructuralDecodes,
+            ExecutionObservationCounter::StructuralDecodes,
         ))
     );
     assert_eq!(observation.structural_decodes, u64::MAX);
@@ -855,15 +871,15 @@ fn observation_overflow_invalidates_the_packet_before_backend_work() {
 #[test]
 fn malformed_and_wrong_class_attempts_have_exact_rejection_denominators() {
     let heap = tuple_block(7);
-    let malformed_execution = (2_u64 << 3) | MigrationPrimaryTag::Special.bits();
-    let mut execution_observation = MigrationWordObservation::default();
+    let malformed_execution = (2_u64 << 3) | ExecutionPrimaryTag::Special.bits();
+    let mut execution_observation = ExecutionWordObservation::default();
     assert_eq!(
         heap.project_raw_with_ticket(
             malformed_execution,
             &heap.access_ticket(),
             &mut execution_observation,
         ),
-        Err(SafeBackendError::Word(MigrationWordError::UnknownSpecial(
+        Err(SafeBackendError::Word(ExecutionWordError::UnknownSpecial(
             2
         )))
     );
@@ -872,44 +888,40 @@ fn malformed_and_wrong_class_attempts_have_exact_rejection_denominators() {
     assert_eq!(execution_observation.authority_rejections, 0);
     assert_eq!(execution_observation.direct_block_probes, 0);
 
-    let malformed_control = MigrationHeapWord::from_raw(MigrationPrimaryTag::HeapControl.bits());
-    let mut header_observation = MigrationWordObservation::default();
+    let malformed_control = word_proof().object_word(ExecutionPrimaryTag::HeapControl.bits());
+    let mut header_observation = ExecutionWordObservation::default();
     assert_eq!(
         scan_header(&[malformed_control], 0, &mut header_observation),
         Err(SafeBackendError::Word(
-            MigrationWordError::UnknownObjectKind(0),
+            ExecutionWordError::UnknownObjectKind(0),
         ))
     );
     assert_eq!(header_observation.header_decodes, 1);
     assert_eq!(header_observation.malformed_rejections, 1);
     assert_eq!(header_observation.authority_rejections, 0);
 
-    let mut forwarding_observation = MigrationWordObservation::default();
+    let mut forwarding_observation = ExecutionWordObservation::default();
     assert_eq!(
         resolve_forwarding(malformed_control, 1, &mut forwarding_observation),
         Err(SafeBackendError::Word(
-            MigrationWordError::UnknownObjectKind(0),
+            ExecutionWordError::UnknownObjectKind(0),
         ))
     );
     assert_eq!(forwarding_observation.forwarding_decodes, 1);
     assert_eq!(forwarding_observation.malformed_rejections, 1);
     assert_eq!(forwarding_observation.authority_rejections, 0);
 
-    let mut wrong_header_observation = MigrationWordObservation::default();
+    let mut wrong_header_observation = ExecutionWordObservation::default();
     assert_eq!(
-        scan_header(
-            &[MigrationHeapWord::free()],
-            0,
-            &mut wrong_header_observation,
-        ),
+        scan_header(&[word_proof().free()], 0, &mut wrong_header_observation,),
         Err(SafeBackendError::WrongWordClass)
     );
     assert_eq!(wrong_header_observation.header_decodes, 1);
     assert_eq!(wrong_header_observation.malformed_rejections, 0);
     assert_eq!(wrong_header_observation.authority_rejections, 1);
 
-    let header = MigrationHeapWord::header(MigrationObjectKind::Tuple, 0).unwrap();
-    let mut wrong_forward_observation = MigrationWordObservation::default();
+    let header = word_proof().object_header(ObjectKind::Tuple, 0).unwrap();
+    let mut wrong_forward_observation = ExecutionWordObservation::default();
     assert_eq!(
         resolve_forwarding(header, 1, &mut wrong_forward_observation),
         Err(SafeBackendError::WrongWordClass)
@@ -924,7 +936,7 @@ fn direct_projection_rejects_foreign_nonboundary_and_wrong_kind_words() {
     let first = tuple_block(1);
     let second = tuple_block(1);
     let foreign = first.with_projection_scope(|scope| scope.direct_word_at(0).unwrap());
-    let mut observation = MigrationWordObservation::default();
+    let mut observation = ExecutionWordObservation::default();
     second.with_projection_scope(|scope| {
         assert!(matches!(
             scope.project(foreign, &mut observation),
@@ -932,33 +944,29 @@ fn direct_projection_rejects_foreign_nonboundary_and_wrong_kind_words() {
         ));
     });
 
-    let interior = MigrationWord::direct(
-        std::ptr::NonNull::from(&first.words[1]),
-        MigrationDirectKind::Boxed,
-    )
-    .unwrap();
+    let interior = word_proof()
+        .direct(std::ptr::NonNull::from(&first.words[1]), DirectKind::Boxed)
+        .unwrap();
     first.with_projection_scope(|scope| {
         assert!(matches!(
             scope.project(interior, &mut observation),
             Err(SafeBackendError::NotObjectStart(_))
         ));
-        let wrong = MigrationWord::direct(
-            std::ptr::NonNull::from(&first.words[0]),
-            MigrationDirectKind::Cons,
-        )
-        .unwrap();
+        let wrong = word_proof()
+            .direct(std::ptr::NonNull::from(&first.words[0]), DirectKind::Cons)
+            .unwrap();
         assert_eq!(
             scope.project(wrong, &mut observation),
             Err(SafeBackendError::WrongDirectKind {
-                expected: MigrationDirectKind::Boxed,
-                actual: MigrationDirectKind::Cons,
+                expected: DirectKind::Boxed,
+                actual: DirectKind::Cons,
             })
         );
     });
 
     let second_word = second.with_projection_scope(|scope| scope.direct_word_at(0).unwrap());
     let foreign_ticket = first.access_ticket();
-    let mut foreign_observation = MigrationWordObservation::default();
+    let mut foreign_observation = ExecutionWordObservation::default();
     assert_eq!(
         second.project_with_ticket(second_word, &foreign_ticket, &mut foreign_observation),
         Err(SafeBackendError::ForeignProcessOwner)
@@ -990,14 +998,14 @@ fn direct_block_reuse_requires_complete_quiescence_and_rejects_stale_scope() {
     heap.replace_quiescent(
         proof,
         vec![
-            MigrationHeapWord::execution(MigrationWord::nil()),
-            MigrationHeapWord::execution(MigrationWord::nil()),
+            word_proof().execution_storage(word_proof().nil()),
+            word_proof().execution_storage(word_proof().nil()),
         ],
-        vec![Some(MigrationDirectKind::Cons), None],
+        vec![Some(DirectKind::Cons), None],
     )
     .unwrap();
 
-    let mut observation = MigrationWordObservation::default();
+    let mut observation = ExecutionWordObservation::default();
     assert_eq!(
         heap.project_with_ticket(word, &old_ticket, &mut observation),
         Err(SafeBackendError::StaleProcessGeneration {
@@ -1012,7 +1020,7 @@ fn direct_block_reuse_requires_complete_quiescence_and_rejects_stale_scope() {
 #[test]
 fn process_generation_exhaustion_is_terminal_without_replacement() {
     let mut heap = tuple_block(u64::MAX);
-    let original = heap.words[0].raw();
+    let original = word_proof().object_bits(heap.words[0]);
     let proof = heap
         .begin_root_and_interior_scan()
         .complete_root_and_interior_scan()
@@ -1021,34 +1029,37 @@ fn process_generation_exhaustion_is_terminal_without_replacement() {
     assert_eq!(
         heap.replace_quiescent(
             proof,
-            vec![MigrationHeapWord::execution(MigrationWord::nil())],
-            vec![Some(MigrationDirectKind::Cons)],
+            vec![word_proof().execution_storage(word_proof().nil())],
+            vec![Some(DirectKind::Cons)],
         ),
         Err(SafeBackendError::ProcessGenerationExhausted)
     );
-    assert_eq!(heap.words[0].raw(), original);
+    assert_eq!(word_proof().object_bits(heap.words[0]), original);
     assert!(heap.replacement_terminal);
 }
 
 #[test]
 fn external_projection_checks_ticket_slot_bounds_and_identical_words() {
     let mut table = SafeExternalTable::new(nz(11), nz(17));
-    let header = MigrationHeapWord::header(MigrationObjectKind::Tuple, 1).unwrap();
+    let header = word_proof().object_header(ObjectKind::Tuple, 1).unwrap();
     let slot = table
         .attach(SafeExternalOwner {
             generation: nz(u64::MAX),
-            words: vec![header, MigrationHeapWord::execution(MigrationWord::nil())]
+            words: vec![header, word_proof().execution_storage(word_proof().nil())]
                 .into_boxed_slice(),
         })
         .unwrap();
-    let word = MigrationWord::external(MigrationExternalKind::Boxed, slot, 0).unwrap();
-    let mut observation = MigrationWordObservation::default();
+    let word = word_proof().external(ExternalKind::Boxed, slot, 0).unwrap();
+    let mut observation = ExecutionWordObservation::default();
     let projected = table
         .resolve(word, &table.ticket(), 2, &mut observation)
         .unwrap();
-    assert_eq!(projected.kind, MigrationExternalKind::Boxed);
+    assert_eq!(projected.kind, ExternalKind::Boxed);
     assert_eq!(projected.owner_generation, nz(u64::MAX));
-    assert_eq!(projected.word.raw(), header.raw());
+    assert_eq!(
+        word_proof().object_bits(*projected.word),
+        word_proof().object_bits(header)
+    );
     assert_eq!(observation.structural_decodes, 1);
     assert_eq!(observation.external_ticket_checks, 1);
     assert_eq!(observation.external_slot_probes, 1);
@@ -1061,7 +1072,7 @@ fn external_projection_checks_ticket_slot_bounds_and_identical_words() {
 
     let mut stale_generation = table.ticket();
     stale_generation.generation = nz(10);
-    let mut stale_observation = MigrationWordObservation::default();
+    let mut stale_observation = ExecutionWordObservation::default();
     assert_eq!(
         table.resolve(word, &stale_generation, 1, &mut stale_observation),
         Err(SafeBackendError::StaleExternalGeneration {
@@ -1074,7 +1085,7 @@ fn external_projection_checks_ticket_slot_bounds_and_identical_words() {
     assert_eq!(stale_observation.external_slot_probes, 0);
 
     let foreign_table = SafeExternalTable::new(nz(11), nz(17));
-    let mut rejected = MigrationWordObservation::default();
+    let mut rejected = ExecutionWordObservation::default();
     assert_eq!(
         table.resolve(word, &foreign_table.ticket(), 1, &mut rejected),
         Err(SafeBackendError::ForeignExternalTable)
@@ -1082,16 +1093,18 @@ fn external_projection_checks_ticket_slot_bounds_and_identical_words() {
     assert_eq!(rejected.external_ticket_checks, 1);
     assert_eq!(rejected.external_slot_probes, 0);
 
-    let missing = MigrationWord::external(MigrationExternalKind::Boxed, slot + 1, 0).unwrap();
-    let mut missing_observation = MigrationWordObservation::default();
+    let missing = word_proof()
+        .external(ExternalKind::Boxed, slot + 1, 0)
+        .unwrap();
+    let mut missing_observation = ExecutionWordObservation::default();
     assert_eq!(
         table.resolve(missing, &table.ticket(), 1, &mut missing_observation),
         Err(SafeBackendError::MissingOwnerSlot(slot + 1))
     );
     assert_eq!(missing_observation.external_slot_probes, 1);
 
-    let overflow_word = MigrationWord::external(MigrationExternalKind::Boxed, slot, 1).unwrap();
-    let mut overflow_observation = MigrationWordObservation::default();
+    let overflow_word = word_proof().external(ExternalKind::Boxed, slot, 1).unwrap();
+    let mut overflow_observation = ExecutionWordObservation::default();
     assert_eq!(
         table.resolve(
             overflow_word,
@@ -1109,10 +1122,10 @@ fn external_slot_reuse_requires_complete_quiescence_and_rejects_stale_ticket() {
     let slot = table
         .attach(SafeExternalOwner {
             generation: nz(101),
-            words: vec![MigrationHeapWord::execution(MigrationWord::nil())].into_boxed_slice(),
+            words: vec![word_proof().execution_storage(word_proof().nil())].into_boxed_slice(),
         })
         .unwrap();
-    let word = MigrationWord::external(MigrationExternalKind::Cons, slot, 0).unwrap();
+    let word = word_proof().external(ExternalKind::Cons, slot, 0).unwrap();
     let old_ticket = table.ticket();
 
     let mut live_scan = table
@@ -1140,12 +1153,12 @@ fn external_slot_reuse_requires_complete_quiescence_and_rejects_stale_ticket() {
             proof,
             SafeExternalOwner {
                 generation: nz(102),
-                words: vec![MigrationHeapWord::execution(MigrationWord::nil())].into_boxed_slice(),
+                words: vec![word_proof().execution_storage(word_proof().nil())].into_boxed_slice(),
             },
         )
         .unwrap();
 
-    let mut observation = MigrationWordObservation::default();
+    let mut observation = ExecutionWordObservation::default();
     assert_eq!(
         table.resolve(word, &old_ticket, 1, &mut observation),
         Err(SafeBackendError::StaleExternalEpoch {
@@ -1163,7 +1176,7 @@ fn external_epoch_exhaustion_is_terminal_without_replacement() {
     let slot = table
         .attach(SafeExternalOwner {
             generation: nz(1),
-            words: vec![MigrationHeapWord::execution(MigrationWord::nil())].into_boxed_slice(),
+            words: vec![word_proof().execution_storage(word_proof().nil())].into_boxed_slice(),
         })
         .unwrap();
     let proof = table
@@ -1177,7 +1190,7 @@ fn external_epoch_exhaustion_is_terminal_without_replacement() {
             proof,
             SafeExternalOwner {
                 generation: nz(2),
-                words: vec![MigrationHeapWord::execution(MigrationWord::nil())].into_boxed_slice(),
+                words: vec![word_proof().execution_storage(word_proof().nil())].into_boxed_slice(),
             },
         ),
         Err(SafeBackendError::ExternalEpochExhausted)
@@ -1188,27 +1201,19 @@ fn external_epoch_exhaustion_is_terminal_without_replacement() {
 #[test]
 fn header_and_forwarding_scans_use_checked_owner_arithmetic() {
     let words = vec![
-        MigrationHeapWord::header(MigrationObjectKind::Tuple, 1).unwrap(),
-        MigrationHeapWord::execution(MigrationWord::nil()),
+        word_proof().object_header(ObjectKind::Tuple, 1).unwrap(),
+        word_proof().execution_storage(word_proof().nil()),
     ];
-    let mut observation = MigrationWordObservation::default();
+    let mut observation = ExecutionWordObservation::default();
     assert_eq!(scan_header(&words, 0, &mut observation), Ok(2));
     assert_eq!(observation.header_decodes, 1);
 
     assert_eq!(
-        resolve_forwarding(
-            MigrationHeapWord::forwarding(7).unwrap(),
-            8,
-            &mut observation,
-        ),
+        resolve_forwarding(word_proof().forwarding(7).unwrap(), 8, &mut observation,),
         Ok(56)
     );
     assert_eq!(
-        resolve_forwarding(
-            MigrationHeapWord::forwarding(8).unwrap(),
-            8,
-            &mut observation,
-        ),
+        resolve_forwarding(word_proof().forwarding(8).unwrap(), 8, &mut observation,),
         Err(SafeBackendError::ForwardOutsideToSpace {
             offset: 8,
             to_space_words: 8,
@@ -1219,13 +1224,13 @@ fn header_and_forwarding_scans_use_checked_owner_arithmetic() {
 
 #[test]
 fn safe_backend_words_are_exactly_one_aligned_u64() {
-    assert_eq!(std::mem::size_of::<MigrationWord>(), 8);
-    assert_eq!(std::mem::align_of::<MigrationWord>(), 8);
-    assert_eq!(std::mem::size_of::<MigrationHeapWord>(), 8);
-    assert_eq!(std::mem::align_of::<MigrationHeapWord>(), 8);
-    let execution = MigrationWord::small(123).unwrap();
+    assert_eq!(std::mem::size_of::<ExecutionWord>(), 8);
+    assert_eq!(std::mem::align_of::<ExecutionWord>(), 8);
+    assert_eq!(std::mem::size_of::<ObjectStorageWord>(), 8);
+    assert_eq!(std::mem::align_of::<ObjectStorageWord>(), 8);
+    let execution = word_proof().small(123).unwrap();
     assert_eq!(
-        MigrationHeapWord::execution(execution).raw(),
-        execution.raw()
+        word_proof().object_bits(word_proof().execution_storage(execution)),
+        word_proof().execution_bits(execution)
     );
 }

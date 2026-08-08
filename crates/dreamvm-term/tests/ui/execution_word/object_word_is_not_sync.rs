@@ -1,0 +1,7 @@
+use dreamvm_term::ObjectStorageWord;
+
+fn assert_sync<T: Sync>() {}
+
+fn main() {
+    assert_sync::<ObjectStorageWord>();
+}

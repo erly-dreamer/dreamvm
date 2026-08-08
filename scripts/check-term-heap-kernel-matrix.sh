@@ -87,6 +87,17 @@ cargo test -p dreamvm-process --no-default-features \
     --features term-heap-kernel-migration --lib \
     process::tests::process_hot_record_stays_compact -- --exact
 
+# Exercise the proof modules behind the migration feature. A feature-only
+# `cargo check` does not compile their unit, property, or trybuild tests.
+cargo test -p dreamvm-term --no-default-features \
+    --features term-heap-kernel-migration --lib execution_word
+cargo test -p dreamvm-term --no-default-features \
+    --features term-heap-kernel-migration --test execution_word_ui
+cargo test -p dreamvm-gc --no-default-features \
+    --features term-heap-kernel-migration --lib execution_word_proof
+cargo test -p dreamvm-gc --no-default-features \
+    --features term-major-density-packet --lib migration_major_packet
+
 expect_failure \
     migration_with_old_arena \
     '`term-heap-kernel-migration` and the legacy `unsafe-arena` heap authority cannot coexist' \

@@ -207,7 +207,7 @@ spills, and side exits can carry any family.
 
 | Bridge | Current value | Owner | Delete or replace when |
 | --- | --- | --- | --- |
-| `MigrationWord` and safe word backend | Proves the selected bit encoding, strict-provenance projection, stale-ticket rejection, and complete-scan reuse premise. | `dreamvm-term` and `dreamvm-gc` | Rename or replace with the private production `ExecutionWord`; no proof-only constructor remains reachable from production. |
+| Private `ExecutionWord` and safe proof backend | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, and complete-scan reuse premise without a production mint. | `dreamvm-term` and `dreamvm-gc` | Bind the word to the production `RegionSet`; no proof-only constructor becomes reachable from production. |
 | `legacy_family_bridge` | Exhaustively classifies families and their trace or manifest obligations. | `dreamvm-term` | Retain the classifier, but replace owning per-object payloads with the closed descriptor child forms and persistent-root HAMT store before V1a. Delete each family arm after its migration. |
 | `LegacyProcessTerm` and `LegacyDetachedTerm` | Move-only wrappers around current `Term` and `OffHeapTerm`. | `dreamvm-gc` | Replace, rather than embed, them with the closed RegionSet or immutable-range descriptors and typed manifest leases before a production word constructor. |
 | Zero-sized migration witness in `ProcessHeap` | Proves feature composition without changing layout or production storage. | `dreamvm-gc` | Replace with real `region-set-v1` authority in V1a. |

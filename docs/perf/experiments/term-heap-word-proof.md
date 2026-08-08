@@ -1,28 +1,36 @@
 # Term heap word representation proof
 
-Status: authoritative feature-gated V0 encoding, no production path change
+Status: authoritative feature-gated private C1 prerequisite, no production
+path change
 
 ## Outcome
 
 The selected hybrid address contract fits in one exact 64-bit word without an
 address ownership flag or exposed-provenance reconstruction. The migration
-feature now has one central encoding implementation in `dreamvm-term`, not a
-second representation tournament or an integration-test-local candidate.
+feature now has one central private `ExecutionWord` and `object-header-v1`
+implementation in `dreamvm-term`, not a second representation tournament or
+an integration-test-local candidate.
 
 The packet fixes:
 
 - every primary execution tag;
 - the external owner-slot and word-offset partition;
 - flat header, forwarding, and allocator-control fields;
-- one exact transitional descriptor kind for every current owning family;
+- one closed owner-descriptor metadata code for every current owning family,
+  outside execution and object storage;
 - canonical malformed and reserved rejection; and
 - the 64-bit target boundary.
 
-A test-only `dreamvm-gc` safe backend stores those identical words in stable
-`Box<[MigrationHeapWord]>` owners. It mints fresh branded process scopes,
-recovers direct pointers only from an owning allocation's provenance, models
-the reuse algorithm under caller-supplied complete root and manifest scan
-premises, validates external generations and epochs, and records exact
+The exact words are `Copy`, have no drop glue, occupy and align to eight bytes,
+and are deliberately neither `Send` nor `Sync`. Their raw constructors and
+decoders are private. A doc-hidden explicit proof facade is the only mint and
+raw-classification seam, and no production holder accepts either word type.
+
+A test-only `dreamvm-gc` safe backend stores those identical object words in
+stable `Box<[ObjectStorageWord]>` owners. It mints fresh branded process
+scopes, recovers direct pointers only from an owning allocation's provenance,
+models the reuse algorithm under caller-supplied complete root and manifest
+scan premises, validates external generations and epochs, and records exact
 structural-work counters.
 
 No current `Term` constructor, `Clone`, `Drop`, projection, collector, mailbox,
@@ -57,10 +65,10 @@ constants.
 
 ## Direct address provenance
 
-A direct word is an address candidate, not a pointer capability.
-`MigrationWord::direct` reads the numeric address with `ptr.addr()`. It does
-not expose allocation provenance. Structural decoding returns only the address
-and boxed-or-cons class.
+A direct word is an address candidate, not a pointer capability. The proof
+facade's direct mint reads the numeric address with `ptr.addr()`. It does not
+expose allocation provenance. Structural decoding returns only the address and
+boxed-or-cons class.
 
 The safe proof backend owns a stable boxed word slice and its exact object-start
 map. Its higher-ranked callback creates a fresh invariant process-scope brand.
@@ -150,7 +158,7 @@ If the production authorities cannot prove that no old word survives, V0 must
 reopen the partition for an in-word generation instead of weakening stale-word
 rejection.
 
-## Heap words and transitional descriptors
+## Object storage and owner-descriptor metadata
 
 Primary tag `111` is heap-private. Bits `[5:3]` select one class.
 
@@ -176,21 +184,18 @@ descriptor, binary shell, bit-binary shell, match context, and native record.
 The kind decoder exhaustively tests all 256 byte values. Zero and every unused
 code are malformed.
 
-Transitional legacy descriptors occupy `0x80..=0x8f` in the exact current
-family order: cons, bignum, float, reference, magic reference, fun, port,
-resource, pid, tuple, flat map, HAMT, binary, bit binary, match context, and
-native record. Every descriptor is exactly two words:
+`object-header-v1` rejects every `0x80..=0x8f` code. Those codes remain only as
+the closed `OwnerDescriptorFamilyCode` metadata table in the legacy-family
+bridge, in the exact current family order: cons, bignum, float, reference,
+magic reference, fun, port, resource, pid, tuple, flat map, HAMT, binary, bit
+binary, match context, and native record. They never enter process or Fragment
+word storage and never prefix an opaque owning `Term` payload.
 
-```text
-[family-specific header with payload_words=1][opaque current owning Term word]
-```
-
-Compile-time layout checks pin that opaque slot to the current eight-byte,
-eight-aligned `Term`. The packet does not construct, clone, drop, transmute, or
-project that owner. The family bridge owns those operations. Immediate values
-cannot receive a legacy descriptor, and any legacy header with a payload count
-other than one is malformed. The exact family code makes deletion monotonic:
-each migrated family removes one descriptor kind and its bridge arm.
+Immediate values have no owner-descriptor code. Every non-immediate family has
+exactly one code, but that metadata carries no raw-word constructor, storage
+layout, owner capability, or projection operation. The exact family code keeps
+deletion monotonic: each migrated family removes one compatibility arm without
+leaving a legacy object kind in the word schema.
 
 ## Counter evidence
 
@@ -238,15 +243,17 @@ block.
 ## Supported targets
 
 This migration encoding is an explicit 64-bit pointer contract. Compile-time
-assertions require `u64`, `usize`, pointers, `MigrationWord`, and
-`MigrationHeapWord` to be eight bytes, with word alignment of eight. The bits
-are not a serialized format, so host endianness does not affect classification.
+assertions require `u64`, `usize`, pointers, `ExecutionWord`, and
+`ObjectStorageWord` to be eight bytes, with word alignment of eight. Unit and
+compile-fail tests also pin `Copy`, no drop glue, private raw operations, and
+the absence of `Send` and `Sync`. The bits are not a serialized format, so host
+endianness does not affect classification.
 
 Selecting `term-heap-kernel-migration` on a non-64-bit pointer target produces
 one feature-scoped compile diagnostic. The default build does not select the
 feature and does not change its current target set. DREAM will not maintain a
-second migration word for narrower targets without a new product and design
-decision.
+second execution-word encoding for narrower targets without a new product and
+design decision.
 
 ## Mechanical evidence
 
@@ -254,16 +261,19 @@ Run the encoding and safe-backend packets with:
 
 ```console
 cargo test -p dreamvm-term --features term-heap-kernel-migration \
-  --lib migration_word
+  --lib execution_word
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --test execution_word_ui
 cargo test -p dreamvm-gc --features term-heap-kernel-migration \
-  --lib migration_word_proof
+  --lib execution_word_proof
 cargo clippy -p dreamvm-term -p dreamvm-gc --all-targets \
   --features term-heap-kernel-migration -- -D warnings
 just term-heap-kernel-matrix
 ```
 
-The first production constructor remains blocked on the complete root
-inventory, concrete manifest and storage adapters, and a real `ProcessHeap`
-safe owner backend. Exact per-family payload and trace-slot layouts also remain
-family migration work. Those are authority and integration prerequisites, not
-open questions in the 64-bit bit allocation.
+The first production constructor remains blocked on a real `RegionSet`, exact
+owner descriptors, concrete manifest and storage adapters, the complete
+production root adapter, and a real `ProcessHeap` safe owner backend. Exact
+per-family payload and trace-slot layouts also remain family migration work.
+Those are authority and integration prerequisites, not open questions in the
+64-bit bit allocation.

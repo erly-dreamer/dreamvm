@@ -61,11 +61,11 @@
 //!   address-mode, collector/root-authority, and fragment-ownership
 //!   experiments. It does not change the production `Term`, mailbox, or
 //!   collector.
-//! - `term-heap-kernel-migration` selects the temporary V0 authority boundary
+//! - `term-heap-kernel-migration` selects the proof-only authority boundary
 //!   for the non-owning kernel. It is mutually exclusive with the old arena
 //!   authority and every native entry that still consumes the owning `Term`
-//!   ABI. On 64-bit targets it also exposes the authoritative future execution
-//!   word and heap-control encoding without changing any production term path.
+//!   ABI. On 64-bit targets it exposes the private `ExecutionWord` and
+//!   `object-header-v1` proof facade without changing a production term path.
 //!
 //! # BEAM term ordering
 //!
@@ -133,6 +133,8 @@ pub mod fragment_tournament;
 #[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
 #[allow(unsafe_code)]
 mod cons_pool;
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+mod execution_word;
 mod float_fmt;
 mod identity;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -141,8 +143,6 @@ mod legacy_family_bridge;
 mod legacy_owning_term_abi;
 mod magic;
 pub mod match_context;
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-mod migration_word;
 #[allow(unsafe_code)]
 mod off_heap;
 pub mod portable_hash;
@@ -201,6 +201,15 @@ pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 #[doc(hidden)]
 pub use binary_storage::BinaryRefcInfo;
 pub use bit_binary::{BitBinary, BitstringBoundsError};
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[doc(hidden)]
+pub use execution_word::{
+    DecodedExecutionWord, DirectKind, DirectReference, ExecutionPrimaryTag, ExecutionWord,
+    ExecutionWordError, ExecutionWordProof, ExternalKind, ExternalReference,
+    MAX_EXECUTION_EXTERNAL_OFFSET_WORDS, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+    MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind, ObjectStorageControl,
+    ObjectStorageWord, execution_word_proof,
+};
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{
     LocalPidIdentityKey, LocalRefIdentityKey, NodeName, Pid, Port, Ref, magic_ref_counter_words,
@@ -210,22 +219,13 @@ pub use identity::{
 #[doc(hidden)]
 pub use legacy_family_bridge::{
     LegacyExternalManifestKind, LegacyFamilyBridge, LegacyFamilyObligation, LegacyTraceFailure,
-    MigrationTermFamily,
+    MigrationTermFamily, OwnerDescriptorFamilyCode,
 };
 #[cfg(feature = "legacy-owning-term-abi")]
 #[doc(hidden)]
 pub use legacy_owning_term_abi::LegacyOwningTermAbi;
 pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-#[doc(hidden)]
-pub use migration_word::{
-    MAX_MIGRATION_EXTERNAL_OFFSET_WORDS, MAX_MIGRATION_EXTERNAL_OWNER_SLOT,
-    MAX_MIGRATION_HEADER_PAYLOAD_WORDS, MigrationDecodedWord, MigrationDirectKind,
-    MigrationDirectReference, MigrationExternalKind, MigrationExternalReference,
-    MigrationHeapControl, MigrationHeapWord, MigrationObjectHeader, MigrationObjectKind,
-    MigrationPrimaryTag, MigrationWord, MigrationWordError,
-};
 pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};

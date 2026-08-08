@@ -506,11 +506,11 @@ contains its audited tagged-pointer kernel.
   exactly-once binary/resource/literal manifest release, and bounded escaped
   subterm retention. All packets remain shadow-only and make no production
   representation selection.
-- `term-heap-kernel-migration` selects the temporary safe V0 build authority.
-  It changes no constructor yet and is rejected if Cargo also selects either
-  `unsafe-arena` or the internal `legacy-owning-term-abi` requirement. Every
-  generated native entry forwards the latter requirement. Safe lowering and
-  AOT object inspection remain available. The
+- `term-heap-kernel-migration` selects the proof-only C1 word authority. It
+  changes no production constructor and is rejected if Cargo also selects
+  either `unsafe-arena` or the internal `legacy-owning-term-abi` requirement.
+  Every generated native entry forwards the latter requirement. Safe lowering
+  and AOT object inspection remain available. The
   [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
   records the complete composition matrix and deletion condition.
   The same feature exposes a doc-hidden zero-sized legacy-family adapter. Its
@@ -521,15 +521,16 @@ contains its audited tagged-pointer kernel.
   the exact obligations and deletion rule. The current owning process and
   detached wrappers are classification evidence only. Before a production
   constructor, they become `owner-descriptor-v1` authorities outside process
-  and Fragment word storage. On 64-bit pointer targets, this feature also
-  exposes the doc-hidden future execution word and heap-control encoding. One
-  central table fixes the direct process-address, i61, atom, external
-  owner-relative, special, header, forwarding, and allocator-control classes.
-  Direct words preserve the complete address and require an owner-minted
-  projection scope; external words carry a 28-bit one-based owner slot and
-  33-bit word offset and require a live owner ticket. `object-header-v1`
-  contains only flat object kinds; an owning `Term` is never a payload word.
-  The
+  and Fragment word storage. The closed `0x80..=0x8f` family codes are metadata
+  on that bridge and are rejected by `object-header-v1`. On 64-bit pointer
+  targets, this feature also exposes a doc-hidden proof facade for the private
+  `ExecutionWord` and `ObjectStorageWord`. One central table fixes the direct
+  process-address, i61, atom, external owner-relative, special, header,
+  forwarding, and allocator-control classes. Direct words preserve the
+  complete address and require an owner-minted projection scope; external
+  words carry a 28-bit one-based owner slot and 33-bit word offset and require
+  a live owner ticket. Raw constructors and decoders remain private, the words
+  are thread-bound, and no production holder accepts either type. The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
   production integration.
@@ -755,7 +756,9 @@ cargo test -p dreamvm-term
 cargo test -p dreamvm-term --features safe-cons-box
 cargo test -p dreamvm-term --features unsafe-arena
 cargo test -p dreamvm-term --features term-heap-kernel-migration \
-  --lib migration_word
+  --lib execution_word
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --test execution_word_ui
 cargo test -p dreamvm-term --doc
 ```
 

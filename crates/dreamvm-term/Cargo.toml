@@ -15,10 +15,10 @@ test-observability = []
 # collector/root authority, and message-fragment ownership. These never change
 # production `Term`, mailboxes, or GC.
 term-address-tournament = []
-# Temporary V0 compile-time boundary for the selected non-owning term and heap
-# kernel. On 64-bit targets it adds the authoritative future word plus authority
-# and family-transition scaffolding. Constructors remain on the legacy
-# representation until the V1 vertical crosses them once.
+# Temporary proof boundary for the selected non-owning term and heap kernel.
+# On 64-bit targets it adds the private ExecutionWord and object-header-v1
+# proof plus authority and family-transition scaffolding. Constructors remain
+# on the legacy representation until the atomic V1a vertical crosses them.
 term-heap-kernel-migration = []
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
@@ -47,6 +47,7 @@ bytes = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+trybuild = { workspace = true }
 criterion = { workspace = true }
 stats_alloc = "0.1"
 

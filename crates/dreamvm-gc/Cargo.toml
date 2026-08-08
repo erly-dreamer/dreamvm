@@ -13,13 +13,13 @@ default = []
 # Enabling it forwards the matching term representation feature and permits the
 # two audited unsafe boundaries described below. See ADR 0009.
 unsafe-arena = ["dreamvm-term/unsafe-arena"]
-# Temporary V0 proof that the safe ProcessHeap is the only heap authority while
-# the non-owning term-family migration is selected. Feature tests also exercise
-# the selected word through a safe branded backend. Mutually exclusive with
-# `unsafe-arena` through dreamvm-term's feature-unification guard.
+# Proof that the safe ProcessHeap is the only heap authority while the
+# non-owning term-family migration is selected. Feature tests exercise the
+# private ExecutionWord through a safe branded backend. Mutually exclusive
+# with `unsafe-arena` through dreamvm-term's feature-unification guard.
 term-heap-kernel-migration = ["dreamvm-term/term-heap-kernel-migration"]
 # Maintainer-only, counter-first major/full-collection and process-density
-# envelope over the selected migration word. This is a safe shadow packet and
+# envelope over the selected execution word. This is a safe shadow packet and
 # does not alter ProcessHeap or either production collector.
 term-major-density-packet = ["term-heap-kernel-migration"]
 # Caller-thread counters for focused collection and term-storage measurements.

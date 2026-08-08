@@ -1,0 +1,1426 @@
+//! Private proof encoding for `execution-word-v1` and `object-header-v1`.
+//!
+//! This module is available only under `term-heap-kernel-migration`. It fixes
+//! one representation contract without changing the current [`crate::Term`]
+//! constructors, projections, ownership, or collector paths. All minting and
+//! raw classification stays behind [`ExecutionWordProof`]. Decoding a direct
+//! word yields an address candidate only. A heap owner must validate that
+//! candidate against its live allocation and recover provenance from the
+//! allocation's own pointer before any dereference.
+
+use core::marker::PhantomData;
+use core::mem::{align_of, size_of};
+use core::ptr::NonNull;
+use std::rc::Rc;
+
+const TAG_BITS: u32 = 3;
+const TAG_MASK: u64 = 0b111;
+const WORD_BYTES: u64 = 8;
+
+const SPECIAL_NIL: u64 = 0;
+const SPECIAL_NON_VALUE: u64 = 1;
+
+const ATOM_INDEX_BITS: u32 = 24;
+const MAX_ATOM_INDEX: u32 = (1_u32 << ATOM_INDEX_BITS) - 1;
+
+const OWNER_SLOT_BITS: u32 = 28;
+const OWNER_SLOT_SHIFT: u32 = TAG_BITS;
+const OWNER_SLOT_MASK: u64 = (1_u64 << OWNER_SLOT_BITS) - 1;
+const EXTERNAL_OFFSET_SHIFT: u32 = OWNER_SLOT_SHIFT + OWNER_SLOT_BITS;
+const EXTERNAL_OFFSET_BITS: u32 = 64 - EXTERNAL_OFFSET_SHIFT;
+
+const CONTROL_CLASS_SHIFT: u32 = TAG_BITS;
+const CONTROL_CLASS_BITS: u32 = 3;
+const CONTROL_CLASS_MASK: u64 = (1_u64 << CONTROL_CLASS_BITS) - 1;
+const CONTROL_HEADER: u64 = 0;
+const CONTROL_FORWARD: u64 = 1;
+const CONTROL_UNINITIALIZED: u64 = 2;
+const CONTROL_FREE: u64 = 3;
+
+const HEADER_KIND_SHIFT: u32 = CONTROL_CLASS_SHIFT + CONTROL_CLASS_BITS;
+const HEADER_KIND_BITS: u32 = 8;
+const HEADER_KIND_MASK: u64 = (1_u64 << HEADER_KIND_BITS) - 1;
+const HEADER_PAYLOAD_SHIFT: u32 = HEADER_KIND_SHIFT + HEADER_KIND_BITS;
+const HEADER_PAYLOAD_BITS: u32 = 64 - HEADER_PAYLOAD_SHIFT;
+const FORWARD_PAYLOAD_SHIFT: u32 = CONTROL_CLASS_SHIFT + CONTROL_CLASS_BITS;
+
+const SMALL_MIN: i64 = -(1_i64 << 60);
+const SMALL_MAX: i64 = (1_i64 << 60) - 1;
+
+/// Largest one-based external owner slot carried by an execution word.
+pub const MAX_EXECUTION_EXTERNAL_OWNER_SLOT: u32 = OWNER_SLOT_MASK as u32;
+/// Largest word offset carried by an external execution word.
+pub const MAX_EXECUTION_EXTERNAL_OFFSET_WORDS: u64 = (1_u64 << EXTERNAL_OFFSET_BITS) - 1;
+/// Largest payload count carried by one flat object header.
+pub const MAX_OBJECT_HEADER_PAYLOAD_WORDS: u64 = (1_u64 << HEADER_PAYLOAD_BITS) - 1;
+
+const MAX_PROCESS_HEAP_WORDS: u64 = 1_u64 << HEADER_PAYLOAD_BITS;
+const MAX_FORWARD_OFFSET_WORDS: u64 = MAX_PROCESS_HEAP_WORDS - 1;
+
+#[cfg(test)]
+pub(crate) const PRIMARY_DESIGN_ANCHOR: &str = "execution-word-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control-invalid";
+#[cfg(test)]
+pub(crate) const EXTERNAL_DESIGN_ANCHOR: &str =
+    "execution-word-external-v1: owner-slot=28,word-offset=33,generation-and-epoch=scope-u64";
+#[cfg(test)]
+pub(crate) const HEADER_DESIGN_ANCHOR: &str = "object-header-v1: control=3,kind=8,payload-words=50";
+#[cfg(test)]
+pub(crate) const KIND_DESIGN_ANCHOR: &str = "object-kinds-v1: 01:tuple,02:float,03:big-int,04:ref,05:magic-ref,06:fun,07:port,08:resource,09:pid,0a:flat-map,0b:hamt-map,0c:binary,0d:bit-binary,0e:match-context,0f:native-record";
+
+/// Primary three-bit class of `execution-word-v1`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExecutionPrimaryTag {
+    /// Direct address of a process-local headered object.
+    DirectBoxed = 0b000,
+    /// Direct address of a process-local cons cell.
+    DirectCons = 0b001,
+    /// Signed small integer in the remaining 61 bits.
+    Small = 0b010,
+    /// Canonical 24-bit atom registry index.
+    Atom = 0b011,
+    /// Owner-slot-relative headered object.
+    ExternalBoxed = 0b100,
+    /// Owner-slot-relative cons cell.
+    ExternalCons = 0b101,
+    /// Nil or the interpreter-private non-value sentinel.
+    Special = 0b110,
+    /// Heap-private header, forwarding, or allocator state.
+    HeapControl = 0b111,
+}
+
+impl ExecutionPrimaryTag {
+    /// Every primary tag in exact bit order.
+    pub const ALL: [Self; 8] = [
+        Self::DirectBoxed,
+        Self::DirectCons,
+        Self::Small,
+        Self::Atom,
+        Self::ExternalBoxed,
+        Self::ExternalCons,
+        Self::Special,
+        Self::HeapControl,
+    ];
+
+    /// Raw three-bit value.
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self as u64
+    }
+}
+
+const _: () = {
+    assert!(size_of::<u64>() == 8);
+    assert!(size_of::<usize>() == 8);
+    assert!(size_of::<*const ()>() == 8);
+    assert!(align_of::<u64>() == 8);
+    assert!(ExecutionPrimaryTag::DirectBoxed.bits() == crate::tagged::TAG_BOXED);
+    assert!(ExecutionPrimaryTag::DirectCons.bits() == crate::tagged::TAG_CONS);
+    assert!(ExecutionPrimaryTag::Small.bits() == crate::tagged::TAG_SMALL);
+    assert!(ExecutionPrimaryTag::Atom.bits() == crate::tagged::TAG_ATOM);
+    assert!(ExecutionPrimaryTag::Special.bits() == crate::tagged::NIL_WORD & TAG_MASK);
+    assert!(ExecutionPrimaryTag::HeapControl.bits() == crate::tagged::TAG_MASK);
+    assert!(SMALL_MIN == crate::tagged::SMALL_MIN);
+    assert!(SMALL_MAX == crate::tagged::SMALL_MAX);
+    assert!(MAX_EXECUTION_EXTERNAL_OWNER_SLOT == crate::external_manifest::MAX_EXTERNAL_OWNER_SLOT);
+    assert!(MAX_PROCESS_HEAP_WORDS == 1_u64 << 50);
+    assert!(((1_u64 << 24) - 1 + 1) * WORD_BYTES < 64 * 1024 * 1024 * 1024);
+};
+
+/// Direct process-address shape.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectKind {
+    /// Headered object.
+    Boxed,
+    /// Headerless two-word cons cell.
+    Cons,
+}
+
+impl DirectKind {
+    const fn tag(self) -> ExecutionPrimaryTag {
+        match self {
+            Self::Boxed => ExecutionPrimaryTag::DirectBoxed,
+            Self::Cons => ExecutionPrimaryTag::DirectCons,
+        }
+    }
+}
+
+/// External owner-relative shape.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalKind {
+    /// Headered object.
+    Boxed,
+    /// Headerless two-word cons cell.
+    Cons,
+}
+
+impl ExternalKind {
+    const fn tag(self) -> ExecutionPrimaryTag {
+        match self {
+            Self::Boxed => ExecutionPrimaryTag::ExternalBoxed,
+            Self::Cons => ExecutionPrimaryTag::ExternalCons,
+        }
+    }
+}
+
+/// Structurally decoded direct address candidate.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectReference {
+    kind: DirectKind,
+    address: u64,
+}
+
+impl DirectReference {
+    /// Direct object shape.
+    #[must_use]
+    pub const fn kind(self) -> DirectKind {
+        self.kind
+    }
+
+    /// Numeric address candidate.
+    ///
+    /// This value carries no provenance or lifetime authority.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        self.address
+    }
+}
+
+/// Structurally decoded external owner-relative reference.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalReference {
+    kind: ExternalKind,
+    owner_slot: u32,
+    word_offset: u64,
+}
+
+impl ExternalReference {
+    /// External object shape.
+    #[must_use]
+    pub const fn kind(self) -> ExternalKind {
+        self.kind
+    }
+
+    /// One-based owner slot.
+    #[must_use]
+    pub const fn owner_slot(self) -> u32 {
+        self.owner_slot
+    }
+
+    /// Zero-based word offset within the owner.
+    #[must_use]
+    pub const fn word_offset(self) -> u64 {
+        self.word_offset
+    }
+}
+
+/// Structurally decoded execution word.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedExecutionWord {
+    /// Direct address candidate. An owner scope must validate it.
+    Direct(DirectReference),
+    /// Signed i61 immediate.
+    Small(i64),
+    /// Canonical atom registry index.
+    Atom(u32),
+    /// External owner-relative reference. A ticket must validate it.
+    External(ExternalReference),
+    /// Empty list.
+    Nil,
+    /// Interpreter-private non-value sentinel.
+    NonValue,
+}
+
+/// Exact private 64-bit non-owning execution word.
+///
+/// This proof-visible type has no public raw constructor or decoder. It is
+/// deliberately thread-bound even though it is `Copy`: a word may name one
+/// process owner whose provenance and lifetime exist only on its scheduler
+/// thread.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ExecutionWord {
+    raw: u64,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+const _: () = {
+    assert!(size_of::<ExecutionWord>() == 8);
+    assert!(align_of::<ExecutionWord>() == 8);
+};
+
+impl ExecutionWord {
+    const fn from_bits(raw: u64) -> Self {
+        Self {
+            raw,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    /// Encode a signed i61 immediate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionWordError::SmallOutOfRange`] when `value` requires a
+    /// bignum object.
+    fn small(value: i64) -> Result<Self, ExecutionWordError> {
+        if !(SMALL_MIN..=SMALL_MAX).contains(&value) {
+            return Err(ExecutionWordError::SmallOutOfRange(value));
+        }
+        Ok(Self::from_bits(
+            ((value as u64) << TAG_BITS) | ExecutionPrimaryTag::Small.bits(),
+        ))
+    }
+
+    /// Encode a canonical atom registry index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionWordError::AtomIndexOutOfRange`] above the 24-bit
+    /// registry ceiling.
+    fn atom(index: u32) -> Result<Self, ExecutionWordError> {
+        if index > MAX_ATOM_INDEX {
+            return Err(ExecutionWordError::AtomIndexOutOfRange(u64::from(index)));
+        }
+        Ok(Self::from_bits(
+            (u64::from(index) << TAG_BITS) | ExecutionPrimaryTag::Atom.bits(),
+        ))
+    }
+
+    /// Encode the empty list.
+    #[must_use]
+    const fn nil() -> Self {
+        Self::from_bits((SPECIAL_NIL << TAG_BITS) | ExecutionPrimaryTag::Special.bits())
+    }
+
+    /// Encode the interpreter-private non-value sentinel.
+    #[must_use]
+    const fn non_value() -> Self {
+        Self::from_bits((SPECIAL_NON_VALUE << TAG_BITS) | ExecutionPrimaryTag::Special.bits())
+    }
+
+    /// Encode a direct process address without exposing its provenance.
+    ///
+    /// The word is only an address token. A process owner must later recover a
+    /// pointer from its own live allocation anchor.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a null or non-eight-aligned pointer.
+    fn direct<T>(pointer: NonNull<T>, kind: DirectKind) -> Result<Self, ExecutionWordError> {
+        let address = u64::try_from(pointer.as_ptr().addr())
+            .map_err(|_| ExecutionWordError::UnsupportedPointerWidth)?;
+        Self::direct_address(address, kind)
+    }
+
+    fn direct_address(address: u64, kind: DirectKind) -> Result<Self, ExecutionWordError> {
+        if address == 0 {
+            return Err(ExecutionWordError::NullDirectAddress);
+        }
+        if address & TAG_MASK != 0 {
+            return Err(ExecutionWordError::UnalignedDirectAddress(address));
+        }
+        Ok(Self::from_bits(address | kind.tag().bits()))
+    }
+
+    /// Encode an owner-slot-relative external reference.
+    ///
+    /// # Errors
+    ///
+    /// Rejects slot zero, a slot above the 28-bit ceiling, or an offset above
+    /// the 33-bit ceiling.
+    fn external(
+        kind: ExternalKind,
+        owner_slot: u32,
+        word_offset: u64,
+    ) -> Result<Self, ExecutionWordError> {
+        if owner_slot == 0 {
+            return Err(ExecutionWordError::ZeroExternalOwnerSlot);
+        }
+        if owner_slot > MAX_EXECUTION_EXTERNAL_OWNER_SLOT {
+            return Err(ExecutionWordError::ExternalOwnerSlotOutOfRange(u64::from(
+                owner_slot,
+            )));
+        }
+        if word_offset > MAX_EXECUTION_EXTERNAL_OFFSET_WORDS {
+            return Err(ExecutionWordError::ExternalOffsetOutOfRange(word_offset));
+        }
+        Ok(Self::from_bits(
+            (word_offset << EXTERNAL_OFFSET_SHIFT)
+                | (u64::from(owner_slot) << OWNER_SLOT_SHIFT)
+                | kind.tag().bits(),
+        ))
+    }
+
+    /// Validate and retain one arbitrary raw execution word.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact structural error for malformed, reserved, or
+    /// heap-private encodings.
+    fn from_raw(raw: u64) -> Result<Self, ExecutionWordError> {
+        let word = Self::from_bits(raw);
+        Self::decode_raw(raw)?;
+        Ok(word)
+    }
+
+    /// Decode one arbitrary raw execution candidate without granting owner
+    /// authority.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed and heap-private bit patterns.
+    fn decode_raw(raw: u64) -> Result<DecodedExecutionWord, ExecutionWordError> {
+        decode_execution_word(raw)
+    }
+
+    /// Raw 64-bit encoding.
+    #[must_use]
+    const fn raw(self) -> u64 {
+        self.raw
+    }
+
+    /// Decode structure without granting dereference or owner authority.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed and heap-private bit patterns.
+    fn decode(self) -> Result<DecodedExecutionWord, ExecutionWordError> {
+        Self::decode_raw(self.raw)
+    }
+
+    /// Decode a BEAM-visible value.
+    ///
+    /// # Errors
+    ///
+    /// Rejects every malformed form and the interpreter-private non-value
+    /// sentinel.
+    fn decode_public(self) -> Result<DecodedExecutionWord, ExecutionWordError> {
+        match self.decode()? {
+            DecodedExecutionWord::NonValue => Err(ExecutionWordError::InternalNonValueEscaped),
+            value => Ok(value),
+        }
+    }
+}
+
+/// Explicit authority for the feature-gated execution-word proof.
+///
+/// This zero-sized facade is the only exported minting and raw-classification
+/// surface. It exists so `dreamvm-gc` can exercise owner validation without
+/// making constructors methods on [`ExecutionWord`] or
+/// [`ObjectStorageWord`]. The migration feature cannot coexist with the
+/// current process arena or owning native ABI, and no production holder
+/// accepts either proof word.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ExecutionWordProof {
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Claim the non-production execution-word proof facade.
+///
+/// The returned authority is thread-bound and carries no process, heap,
+/// Fragment, descriptor, or owner-table capability.
+#[doc(hidden)]
+#[must_use]
+pub const fn execution_word_proof() -> ExecutionWordProof {
+    ExecutionWordProof {
+        _thread_bound: PhantomData,
+    }
+}
+
+impl ExecutionWordProof {
+    /// Mint a proof-only signed i61 immediate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionWordError::SmallOutOfRange`] when `value` requires a
+    /// heap object.
+    pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
+        ExecutionWord::small(value)
+    }
+
+    /// Mint a proof-only canonical atom index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionWordError::AtomIndexOutOfRange`] when `index` uses
+    /// reserved upper payload bits.
+    pub fn atom(&self, index: u32) -> Result<ExecutionWord, ExecutionWordError> {
+        ExecutionWord::atom(index)
+    }
+
+    /// Mint the proof-only nil encoding.
+    #[must_use]
+    pub const fn nil(&self) -> ExecutionWord {
+        ExecutionWord::nil()
+    }
+
+    /// Mint the proof-only interpreter non-value encoding.
+    #[must_use]
+    pub const fn non_value(&self) -> ExecutionWord {
+        ExecutionWord::non_value()
+    }
+
+    /// Mint a proof-only direct address candidate.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unsupported pointer width or a null or unaligned address.
+    pub fn direct<T>(
+        &self,
+        pointer: NonNull<T>,
+        kind: DirectKind,
+    ) -> Result<ExecutionWord, ExecutionWordError> {
+        ExecutionWord::direct(pointer, kind)
+    }
+
+    /// Mint a proof-only external owner-relative reference.
+    ///
+    /// # Errors
+    ///
+    /// Rejects slot zero or a slot or word offset outside its selected field.
+    pub fn external(
+        &self,
+        kind: ExternalKind,
+        owner_slot: u32,
+        word_offset: u64,
+    ) -> Result<ExecutionWord, ExecutionWordError> {
+        ExecutionWord::external(kind, owner_slot, word_offset)
+    }
+
+    /// Classify arbitrary bits without granting owner or dereference authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact malformed, reserved, or heap-private classification.
+    pub fn classify_raw(&self, raw: u64) -> Result<DecodedExecutionWord, ExecutionWordError> {
+        ExecutionWord::decode_raw(raw)
+    }
+
+    /// Classify an already validated proof word.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact malformed or heap-private classification.
+    pub fn classify(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<DecodedExecutionWord, ExecutionWordError> {
+        word.decode()
+    }
+
+    /// Classify a proof word at a BEAM-visible boundary.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed forms and the interpreter-private non-value sentinel.
+    pub fn classify_public(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<DecodedExecutionWord, ExecutionWordError> {
+        word.decode_public()
+    }
+
+    /// Read proof bits for storage and comparison inside a shadow backend.
+    #[must_use]
+    pub const fn execution_bits(&self, word: ExecutionWord) -> u64 {
+        word.raw()
+    }
+
+    /// Retain arbitrary object-storage bits for proof-only classification.
+    #[must_use]
+    pub const fn object_word(&self, raw: u64) -> ObjectStorageWord {
+        ObjectStorageWord::from_raw(raw)
+    }
+
+    /// Store one proof execution word in a proof object field.
+    #[must_use]
+    pub const fn execution_storage(&self, word: ExecutionWord) -> ObjectStorageWord {
+        ObjectStorageWord::execution(word)
+    }
+
+    /// Mint one `object-header-v1` proof word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionWordError::HeaderPayloadOutOfRange`] when the payload
+    /// exceeds the selected 50-bit field.
+    pub fn object_header(
+        &self,
+        kind: ObjectKind,
+        payload_words: u64,
+    ) -> Result<ObjectStorageWord, ExecutionWordError> {
+        ObjectStorageWord::header(kind, payload_words)
+    }
+
+    /// Mint one collector-private forwarding proof word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionWordError::ForwardOffsetOutOfRange`] above the
+    /// process-heap ceiling.
+    pub fn forwarding(
+        &self,
+        to_space_word_offset: u64,
+    ) -> Result<ObjectStorageWord, ExecutionWordError> {
+        ObjectStorageWord::forwarding(to_space_word_offset)
+    }
+
+    /// Mint canonical unpublished allocator storage.
+    #[must_use]
+    pub const fn uninitialized(&self) -> ObjectStorageWord {
+        ObjectStorageWord::uninitialized()
+    }
+
+    /// Mint canonical allocator-owned free storage.
+    #[must_use]
+    pub const fn free(&self) -> ObjectStorageWord {
+        ObjectStorageWord::free()
+    }
+
+    /// Read proof object-storage bits.
+    #[must_use]
+    pub const fn object_bits(&self, word: ObjectStorageWord) -> u64 {
+        word.raw()
+    }
+
+    /// Classify a heap-private proof control word.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact non-control, malformed, or reserved classification.
+    pub fn classify_control(
+        &self,
+        word: ObjectStorageWord,
+    ) -> Result<ObjectStorageControl, ExecutionWordError> {
+        word.decode_control()
+    }
+
+    /// Classify a proof object field as one execution word.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact malformed or heap-control classification.
+    pub fn classify_execution_storage(
+        &self,
+        word: ObjectStorageWord,
+    ) -> Result<ExecutionWord, ExecutionWordError> {
+        word.decode_execution()
+    }
+}
+
+const _: () = assert!(size_of::<ExecutionWordProof>() == 0);
+
+fn decode_execution_word(raw: u64) -> Result<DecodedExecutionWord, ExecutionWordError> {
+    match raw & TAG_MASK {
+        tag if tag == ExecutionPrimaryTag::DirectBoxed.bits()
+            || tag == ExecutionPrimaryTag::DirectCons.bits() =>
+        {
+            let address = raw & !TAG_MASK;
+            if address == 0 {
+                return Err(ExecutionWordError::NullDirectAddress);
+            }
+            let kind = if tag == ExecutionPrimaryTag::DirectBoxed.bits() {
+                DirectKind::Boxed
+            } else {
+                DirectKind::Cons
+            };
+            Ok(DecodedExecutionWord::Direct(DirectReference {
+                kind,
+                address,
+            }))
+        }
+        tag if tag == ExecutionPrimaryTag::Small.bits() => {
+            Ok(DecodedExecutionWord::Small((raw as i64) >> TAG_BITS))
+        }
+        tag if tag == ExecutionPrimaryTag::Atom.bits() => {
+            let index = raw >> TAG_BITS;
+            if index > u64::from(MAX_ATOM_INDEX) {
+                return Err(ExecutionWordError::AtomIndexOutOfRange(index));
+            }
+            Ok(DecodedExecutionWord::Atom(index as u32))
+        }
+        tag if tag == ExecutionPrimaryTag::ExternalBoxed.bits()
+            || tag == ExecutionPrimaryTag::ExternalCons.bits() =>
+        {
+            let owner_slot = (raw >> OWNER_SLOT_SHIFT) & OWNER_SLOT_MASK;
+            if owner_slot == 0 {
+                return Err(ExecutionWordError::ZeroExternalOwnerSlot);
+            }
+            let kind = if tag == ExecutionPrimaryTag::ExternalBoxed.bits() {
+                ExternalKind::Boxed
+            } else {
+                ExternalKind::Cons
+            };
+            Ok(DecodedExecutionWord::External(ExternalReference {
+                kind,
+                owner_slot: owner_slot as u32,
+                word_offset: raw >> EXTERNAL_OFFSET_SHIFT,
+            }))
+        }
+        tag if tag == ExecutionPrimaryTag::Special.bits() => match raw {
+            value if value == SelfWord::NIL => Ok(DecodedExecutionWord::Nil),
+            value if value == SelfWord::NON_VALUE => Ok(DecodedExecutionWord::NonValue),
+            _ => Err(ExecutionWordError::UnknownSpecial(raw >> TAG_BITS)),
+        },
+        tag if tag == ExecutionPrimaryTag::HeapControl.bits() => {
+            Err(ExecutionWordError::HeapControlEscaped)
+        }
+        _ => unreachable!("the three-bit primary table is exhaustive"),
+    }
+}
+
+struct SelfWord;
+
+impl SelfWord {
+    const NIL: u64 = ExecutionWord::nil().raw();
+    const NON_VALUE: u64 = ExecutionWord::non_value().raw();
+}
+
+/// Exact `object-header-v1` kind for one flat object.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ObjectKind {
+    /// Flat tuple payload.
+    Tuple = 0x01,
+    /// Inline floating-point payload.
+    Float = 0x02,
+    /// Inline bignum digits.
+    BigInt = 0x03,
+    /// Canonical reference payload.
+    Ref = 0x04,
+    /// Reference shell with an external magic lease.
+    MagicRef = 0x05,
+    /// Closure shell and declared environment slots.
+    Fun = 0x06,
+    /// Canonical port payload.
+    Port = 0x07,
+    /// Resource shell with an external lease.
+    Resource = 0x08,
+    /// Canonical process identity payload.
+    Pid = 0x09,
+    /// Flat map payload.
+    FlatMap = 0x0a,
+    /// Explicit persistent-map descriptor.
+    HamtMap = 0x0b,
+    /// Binary shell with an external byte lease.
+    Binary = 0x0c,
+    /// Bitstring shell with an external byte lease.
+    BitBinary = 0x0d,
+    /// Unique or pinned match cursor.
+    MatchContext = 0x0e,
+    /// Native record shell and declared value slots.
+    NativeRecord = 0x0f,
+}
+
+impl ObjectKind {
+    /// Every admitted kind in exact code order.
+    pub const ALL: [Self; 15] = [
+        Self::Tuple,
+        Self::Float,
+        Self::BigInt,
+        Self::Ref,
+        Self::MagicRef,
+        Self::Fun,
+        Self::Port,
+        Self::Resource,
+        Self::Pid,
+        Self::FlatMap,
+        Self::HamtMap,
+        Self::Binary,
+        Self::BitBinary,
+        Self::MatchContext,
+        Self::NativeRecord,
+    ];
+
+    /// Exact eight-bit header code.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(code: u64) -> Result<Self, ExecutionWordError> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| u64::from(kind.code()) == code)
+            .ok_or(ExecutionWordError::UnknownObjectKind(code))
+    }
+}
+
+/// Decoded flat object header.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectHeader {
+    kind: ObjectKind,
+    payload_words: u64,
+}
+
+impl ObjectHeader {
+    fn new(kind: ObjectKind, payload_words: u64) -> Result<Self, ExecutionWordError> {
+        if payload_words > MAX_OBJECT_HEADER_PAYLOAD_WORDS {
+            return Err(ExecutionWordError::HeaderPayloadOutOfRange(payload_words));
+        }
+        Ok(Self {
+            kind,
+            payload_words,
+        })
+    }
+
+    /// Header kind.
+    #[must_use]
+    pub const fn kind(self) -> ObjectKind {
+        self.kind
+    }
+
+    /// Number of words after the header.
+    #[must_use]
+    pub const fn payload_words(self) -> u64 {
+        self.payload_words
+    }
+
+    /// Total object words including the header.
+    ///
+    /// # Errors
+    ///
+    /// Rejects arithmetic overflow.
+    pub fn total_words(self) -> Result<u64, ExecutionWordError> {
+        self.payload_words
+            .checked_add(1)
+            .ok_or(ExecutionWordError::ArithmeticOverflow)
+    }
+
+    /// Total object bytes including the header.
+    ///
+    /// # Errors
+    ///
+    /// Rejects arithmetic overflow.
+    pub fn total_bytes(self) -> Result<u64, ExecutionWordError> {
+        self.total_words()?
+            .checked_mul(WORD_BYTES)
+            .ok_or(ExecutionWordError::ArithmeticOverflow)
+    }
+
+    /// Checked exclusive object end in owner-word coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Rejects arithmetic overflow or an end beyond `owner_words`.
+    pub fn checked_end_word(
+        self,
+        start_word: u64,
+        owner_words: u64,
+    ) -> Result<u64, ExecutionWordError> {
+        let end = start_word
+            .checked_add(self.total_words()?)
+            .ok_or(ExecutionWordError::ArithmeticOverflow)?;
+        if end > owner_words {
+            return Err(ExecutionWordError::ObjectOutsideOwner {
+                start_word,
+                object_words: self.total_words()?,
+                owner_words,
+            });
+        }
+        Ok(end)
+    }
+}
+
+/// Heap-private control state.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectStorageControl {
+    /// Flat object header.
+    Header(ObjectHeader),
+    /// To-space word offset while the process is stopped.
+    Forwarding {
+        /// Zero-based word offset within the current to-space owner.
+        to_space_word_offset: u64,
+    },
+    /// Fresh storage not yet published as an object.
+    Uninitialized,
+    /// Allocator-owned free storage.
+    Free,
+}
+
+/// Exact 64-bit heap storage word.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ObjectStorageWord {
+    raw: u64,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+const _: () = {
+    assert!(size_of::<ObjectStorageWord>() == 8);
+    assert!(align_of::<ObjectStorageWord>() == 8);
+};
+
+impl ObjectStorageWord {
+    const fn from_bits(raw: u64) -> Self {
+        Self {
+            raw,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    /// Retain one arbitrary raw heap word for structural classification.
+    ///
+    /// This grants no execution or owner authority. Callers must use
+    /// [`Self::decode_control`] or [`Self::decode_execution`] before use.
+    #[must_use]
+    const fn from_raw(raw: u64) -> Self {
+        Self::from_bits(raw)
+    }
+
+    /// Store one execution word in a flat object field.
+    #[must_use]
+    const fn execution(word: ExecutionWord) -> Self {
+        Self::from_bits(word.raw())
+    }
+
+    /// Encode one selected flat object header.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an oversized payload.
+    fn header(kind: ObjectKind, payload_words: u64) -> Result<Self, ExecutionWordError> {
+        let header = ObjectHeader::new(kind, payload_words)?;
+        Ok(Self::from_bits(
+            (header.payload_words << HEADER_PAYLOAD_SHIFT)
+                | (u64::from(header.kind.code()) << HEADER_KIND_SHIFT)
+                | (CONTROL_HEADER << CONTROL_CLASS_SHIFT)
+                | ExecutionPrimaryTag::HeapControl.bits(),
+        ))
+    }
+
+    /// Encode one collector-private forwarding offset.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an offset outside the selected 50-bit process-heap ceiling.
+    fn forwarding(to_space_word_offset: u64) -> Result<Self, ExecutionWordError> {
+        if to_space_word_offset > MAX_FORWARD_OFFSET_WORDS {
+            return Err(ExecutionWordError::ForwardOffsetOutOfRange(
+                to_space_word_offset,
+            ));
+        }
+        Ok(Self::from_bits(
+            (to_space_word_offset << FORWARD_PAYLOAD_SHIFT)
+                | (CONTROL_FORWARD << CONTROL_CLASS_SHIFT)
+                | ExecutionPrimaryTag::HeapControl.bits(),
+        ))
+    }
+
+    /// Encode unpublished allocator storage.
+    #[must_use]
+    const fn uninitialized() -> Self {
+        Self::from_bits(
+            (CONTROL_UNINITIALIZED << CONTROL_CLASS_SHIFT)
+                | ExecutionPrimaryTag::HeapControl.bits(),
+        )
+    }
+
+    /// Encode allocator-owned free storage.
+    #[must_use]
+    const fn free() -> Self {
+        Self::from_bits(
+            (CONTROL_FREE << CONTROL_CLASS_SHIFT) | ExecutionPrimaryTag::HeapControl.bits(),
+        )
+    }
+
+    /// Raw 64-bit storage word.
+    #[must_use]
+    const fn raw(self) -> u64 {
+        self.raw
+    }
+
+    /// Decode one heap-private control word.
+    ///
+    /// # Errors
+    ///
+    /// Rejects execution values, unknown kinds, reserved classes, dirty
+    /// allocator sentinels, and oversized forwarding offsets.
+    fn decode_control(self) -> Result<ObjectStorageControl, ExecutionWordError> {
+        decode_heap_control(self.raw)
+    }
+
+    /// Decode one flat field as an execution word.
+    ///
+    /// # Errors
+    ///
+    /// Rejects heap-control words and every malformed execution form.
+    fn decode_execution(self) -> Result<ExecutionWord, ExecutionWordError> {
+        ExecutionWord::from_raw(self.raw)
+    }
+}
+
+fn decode_heap_control(raw: u64) -> Result<ObjectStorageControl, ExecutionWordError> {
+    if raw & TAG_MASK != ExecutionPrimaryTag::HeapControl.bits() {
+        return Err(ExecutionWordError::NotHeapControl);
+    }
+    let class = (raw >> CONTROL_CLASS_SHIFT) & CONTROL_CLASS_MASK;
+    match class {
+        CONTROL_HEADER => {
+            let kind_code = (raw >> HEADER_KIND_SHIFT) & HEADER_KIND_MASK;
+            let header = ObjectHeader::new(
+                ObjectKind::from_code(kind_code)?,
+                raw >> HEADER_PAYLOAD_SHIFT,
+            )?;
+            Ok(ObjectStorageControl::Header(header))
+        }
+        CONTROL_FORWARD => {
+            let offset = raw >> FORWARD_PAYLOAD_SHIFT;
+            if offset > MAX_FORWARD_OFFSET_WORDS {
+                return Err(ExecutionWordError::ForwardOffsetOutOfRange(offset));
+            }
+            Ok(ObjectStorageControl::Forwarding {
+                to_space_word_offset: offset,
+            })
+        }
+        CONTROL_UNINITIALIZED | CONTROL_FREE => {
+            let payload = raw >> FORWARD_PAYLOAD_SHIFT;
+            if payload != 0 {
+                return Err(ExecutionWordError::ReservedControlPayload { class, payload });
+            }
+            if class == CONTROL_UNINITIALIZED {
+                Ok(ObjectStorageControl::Uninitialized)
+            } else {
+                Ok(ObjectStorageControl::Free)
+            }
+        }
+        _ => Err(ExecutionWordError::UnknownControlClass(class)),
+    }
+}
+
+/// Structural encoding or bounds failure.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionWordError {
+    /// This target cannot represent one execution word in one pointer width.
+    UnsupportedPointerWidth,
+    /// A direct address was null.
+    NullDirectAddress,
+    /// A direct address did not preserve three low alignment bits.
+    UnalignedDirectAddress(u64),
+    /// Integer requires a bignum object.
+    SmallOutOfRange(i64),
+    /// Atom index used reserved upper payload bits.
+    AtomIndexOutOfRange(u64),
+    /// External owner slot zero is permanently invalid.
+    ZeroExternalOwnerSlot,
+    /// External owner slot exceeded its 28-bit field.
+    ExternalOwnerSlotOutOfRange(u64),
+    /// External word offset exceeded its 33-bit field.
+    ExternalOffsetOutOfRange(u64),
+    /// Special immediate code is reserved.
+    UnknownSpecial(u64),
+    /// Heap-private control state reached execution decoding.
+    HeapControlEscaped,
+    /// Interpreter-private non-value reached public decoding.
+    InternalNonValueEscaped,
+    /// Execution value reached heap-control decoding.
+    NotHeapControl,
+    /// Heap-control class is reserved.
+    UnknownControlClass(u64),
+    /// Header kind is zero or reserved.
+    UnknownObjectKind(u64),
+    /// Header payload exceeded 50 bits.
+    HeaderPayloadOutOfRange(u64),
+    /// Forwarding offset exceeded the process-heap ceiling.
+    ForwardOffsetOutOfRange(u64),
+    /// Uninitialized or free control state carried nonzero payload.
+    ReservedControlPayload {
+        /// Control class.
+        class: u64,
+        /// Rejected nonzero payload.
+        payload: u64,
+    },
+    /// Checked arithmetic overflowed.
+    ArithmeticOverflow,
+    /// A headered object exceeded its owning block.
+    ObjectOutsideOwner {
+        /// Header position in owner words.
+        start_word: u64,
+        /// Header plus payload words.
+        object_words: u64,
+        /// Complete owner capacity in words.
+        owner_words: u64,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use erly_symbols::Atom;
+    use proptest::prelude::*;
+
+    #[test]
+    fn primary_table_is_exact_disjoint_and_pinned_to_current_term() {
+        for (bits, tag) in ExecutionPrimaryTag::ALL.into_iter().enumerate() {
+            assert_eq!(u64::try_from(bits).unwrap(), tag.bits());
+            assert_eq!(tag.bits() & !TAG_MASK, 0);
+        }
+
+        for value in [SMALL_MIN, -1, 0, 1, SMALL_MAX] {
+            let current = crate::Term::int(value);
+            assert_eq!(
+                ExecutionWord::small(value).unwrap().raw(),
+                current.raw_word()
+            );
+        }
+        assert_eq!(ExecutionWord::nil().raw(), crate::Term::nil().raw_word());
+        assert_eq!(
+            ExecutionWord::non_value().raw(),
+            crate::Term::NON_VALUE.raw_word()
+        );
+
+        let current = crate::Term::atom(Atom::from_utf8(b"execution_word_contract").unwrap());
+        let index = current.raw_word() >> TAG_BITS;
+        assert_eq!(
+            ExecutionWord::atom(index as u32).unwrap().raw(),
+            current.raw_word()
+        );
+    }
+
+    #[test]
+    fn selected_design_contains_the_machine_checked_contract_anchors() {
+        let design = include_str!("../../../docs/design/term/term-heap-kernel-migration.md");
+        for anchor in [
+            PRIMARY_DESIGN_ANCHOR,
+            EXTERNAL_DESIGN_ANCHOR,
+            HEADER_DESIGN_ANCHOR,
+            KIND_DESIGN_ANCHOR,
+        ] {
+            assert!(design.contains(anchor), "missing design anchor: {anchor}");
+        }
+    }
+
+    #[test]
+    fn object_header_kinds_are_flat_only_and_exact() {
+        let codes = ObjectKind::ALL
+            .into_iter()
+            .map(ObjectKind::code)
+            .collect::<Vec<_>>();
+        assert_eq!(codes, (0x01_u8..=0x0f).collect::<Vec<_>>());
+
+        for code in 0x80_u64..=0x8f {
+            let raw = (code << HEADER_KIND_SHIFT) | ExecutionPrimaryTag::HeapControl.bits();
+            assert_eq!(
+                ObjectStorageWord::from_raw(raw).decode_control(),
+                Err(ExecutionWordError::UnknownObjectKind(code))
+            );
+        }
+    }
+
+    #[test]
+    fn execution_and_object_words_are_copy_without_drop_glue() {
+        fn assert_copy<T: Copy>() {}
+
+        assert_copy::<ExecutionWord>();
+        assert_copy::<ObjectStorageWord>();
+        assert_eq!(size_of::<ExecutionWord>(), 8);
+        assert_eq!(align_of::<ExecutionWord>(), 8);
+        assert_eq!(size_of::<ObjectStorageWord>(), 8);
+        assert_eq!(align_of::<ObjectStorageWord>(), 8);
+        assert!(!core::mem::needs_drop::<ExecutionWord>());
+        assert!(!core::mem::needs_drop::<ObjectStorageWord>());
+    }
+
+    #[test]
+    fn immediate_and_structural_boundaries_are_canonical() {
+        assert_eq!(
+            ExecutionWord::small(SMALL_MIN - 1),
+            Err(ExecutionWordError::SmallOutOfRange(SMALL_MIN - 1))
+        );
+        assert_eq!(
+            ExecutionWord::small(SMALL_MAX + 1),
+            Err(ExecutionWordError::SmallOutOfRange(SMALL_MAX + 1))
+        );
+        assert_eq!(
+            ExecutionWord::from_raw(
+                ((u64::from(MAX_ATOM_INDEX) + 1) << TAG_BITS) | ExecutionPrimaryTag::Atom.bits()
+            ),
+            Err(ExecutionWordError::AtomIndexOutOfRange(
+                u64::from(MAX_ATOM_INDEX) + 1
+            ))
+        );
+        assert_eq!(
+            ExecutionWord::from_raw((2 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
+            Err(ExecutionWordError::UnknownSpecial(2))
+        );
+        assert_eq!(
+            ExecutionWord::non_value().decode_public(),
+            Err(ExecutionWordError::InternalNonValueEscaped)
+        );
+        assert_eq!(
+            ExecutionWord::from_raw(ExecutionPrimaryTag::DirectBoxed.bits()),
+            Err(ExecutionWordError::NullDirectAddress)
+        );
+    }
+
+    #[test]
+    fn direct_encoding_retains_bit_48_and_every_higher_address_bit() {
+        for address in [1_u64 << 48, (1_u64 << 57) | (1_u64 << 48), !TAG_MASK] {
+            let word = ExecutionWord::direct_address(address, DirectKind::Cons).unwrap();
+            assert_eq!(
+                word.decode().unwrap(),
+                DecodedExecutionWord::Direct(DirectReference {
+                    kind: DirectKind::Cons,
+                    address,
+                })
+            );
+        }
+        assert_eq!(
+            ExecutionWord::direct_address(0x1001, DirectKind::Boxed),
+            Err(ExecutionWordError::UnalignedDirectAddress(0x1001))
+        );
+    }
+
+    #[test]
+    fn external_ranges_are_exact_and_realistic() {
+        let word = ExecutionWord::external(
+            ExternalKind::Boxed,
+            MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+            MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
+        )
+        .unwrap();
+        assert_eq!(
+            word.decode().unwrap(),
+            DecodedExecutionWord::External(ExternalReference {
+                kind: ExternalKind::Boxed,
+                owner_slot: MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+                word_offset: MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
+            })
+        );
+        assert_eq!(
+            (MAX_EXECUTION_EXTERNAL_OFFSET_WORDS + 1) * WORD_BYTES,
+            64 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            u64::from(MAX_EXECUTION_EXTERNAL_OWNER_SLOT) * 16,
+            4_294_967_280
+        );
+        assert_eq!(
+            ExecutionWord::external(ExternalKind::Cons, 0, 0),
+            Err(ExecutionWordError::ZeroExternalOwnerSlot)
+        );
+        assert_eq!(
+            ExecutionWord::external(ExternalKind::Cons, MAX_EXECUTION_EXTERNAL_OWNER_SLOT + 1, 0,),
+            Err(ExecutionWordError::ExternalOwnerSlotOutOfRange(
+                u64::from(MAX_EXECUTION_EXTERNAL_OWNER_SLOT) + 1,
+            ))
+        );
+        assert_eq!(
+            ExecutionWord::external(
+                ExternalKind::Cons,
+                1,
+                MAX_EXECUTION_EXTERNAL_OFFSET_WORDS + 1,
+            ),
+            Err(ExecutionWordError::ExternalOffsetOutOfRange(
+                MAX_EXECUTION_EXTERNAL_OFFSET_WORDS + 1,
+            ))
+        );
+    }
+
+    #[test]
+    fn headers_forwarding_and_reserved_controls_are_exact() {
+        let maximum =
+            ObjectStorageWord::header(ObjectKind::Tuple, MAX_OBJECT_HEADER_PAYLOAD_WORDS).unwrap();
+        let ObjectStorageControl::Header(header) = maximum.decode_control().unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(header.total_words().unwrap(), 1_u64 << 50);
+        assert_eq!(header.total_bytes().unwrap(), 1_u64 << 53);
+        assert_eq!(header.checked_end_word(0, 1_u64 << 50), Ok(1_u64 << 50));
+        assert!(matches!(
+            header.checked_end_word(1, 1_u64 << 50),
+            Err(ExecutionWordError::ObjectOutsideOwner { .. })
+        ));
+        assert_eq!(
+            header.checked_end_word(u64::MAX, u64::MAX),
+            Err(ExecutionWordError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            ObjectStorageWord::header(ObjectKind::Tuple, MAX_OBJECT_HEADER_PAYLOAD_WORDS + 1,),
+            Err(ExecutionWordError::HeaderPayloadOutOfRange(
+                MAX_OBJECT_HEADER_PAYLOAD_WORDS + 1,
+            ))
+        );
+        assert_eq!(
+            ObjectStorageWord::forwarding(MAX_FORWARD_OFFSET_WORDS + 1),
+            Err(ExecutionWordError::ForwardOffsetOutOfRange(
+                MAX_FORWARD_OFFSET_WORDS + 1,
+            ))
+        );
+        let noncanonical_forward = ObjectStorageWord::from_raw(
+            ((MAX_FORWARD_OFFSET_WORDS + 1) << FORWARD_PAYLOAD_SHIFT)
+                | (CONTROL_FORWARD << CONTROL_CLASS_SHIFT)
+                | ExecutionPrimaryTag::HeapControl.bits(),
+        );
+        assert_eq!(
+            noncanonical_forward.decode_control(),
+            Err(ExecutionWordError::ForwardOffsetOutOfRange(
+                MAX_FORWARD_OFFSET_WORDS + 1,
+            ))
+        );
+
+        let unknown = ObjectStorageWord::from_raw(
+            (0x10_u64 << HEADER_KIND_SHIFT) | ExecutionPrimaryTag::HeapControl.bits(),
+        );
+        assert_eq!(
+            unknown.decode_control(),
+            Err(ExecutionWordError::UnknownObjectKind(0x10))
+        );
+
+        for control in [
+            ObjectStorageWord::header(ObjectKind::Tuple, 0).unwrap(),
+            ObjectStorageWord::forwarding(0).unwrap(),
+            ObjectStorageWord::uninitialized(),
+            ObjectStorageWord::free(),
+        ] {
+            assert_eq!(
+                control.decode_execution(),
+                Err(ExecutionWordError::HeapControlEscaped)
+            );
+        }
+
+        let dirty = ObjectStorageWord::from_raw(
+            (1_u64 << FORWARD_PAYLOAD_SHIFT)
+                | (CONTROL_FREE << CONTROL_CLASS_SHIFT)
+                | ExecutionPrimaryTag::HeapControl.bits(),
+        );
+        assert_eq!(
+            dirty.decode_control(),
+            Err(ExecutionWordError::ReservedControlPayload {
+                class: CONTROL_FREE,
+                payload: 1,
+            })
+        );
+        for class in 4_u64..=7 {
+            let reserved = ObjectStorageWord::from_raw(
+                (class << CONTROL_CLASS_SHIFT) | ExecutionPrimaryTag::HeapControl.bits(),
+            );
+            assert_eq!(
+                reserved.decode_control(),
+                Err(ExecutionWordError::UnknownControlClass(class))
+            );
+        }
+    }
+
+    #[test]
+    fn every_header_kind_code_is_admitted_or_rejected_exhaustively() {
+        for code in 0_u64..=u64::from(u8::MAX) {
+            let selected = ObjectKind::ALL
+                .into_iter()
+                .find(|kind| u64::from(kind.code()) == code);
+            let payload = 0;
+            let word = ObjectStorageWord::from_raw(
+                (payload << HEADER_PAYLOAD_SHIFT)
+                    | (code << HEADER_KIND_SHIFT)
+                    | ExecutionPrimaryTag::HeapControl.bits(),
+            );
+            match selected {
+                Some(kind) => assert_eq!(
+                    word.decode_control(),
+                    Ok(ObjectStorageControl::Header(ObjectHeader {
+                        kind,
+                        payload_words: payload,
+                    }))
+                ),
+                None => assert_eq!(
+                    word.decode_control(),
+                    Err(ExecutionWordError::UnknownObjectKind(code))
+                ),
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn arbitrary_u64_classification_is_total(raw in any::<u64>()) {
+            if raw & TAG_MASK == ExecutionPrimaryTag::HeapControl.bits() {
+                let result = ObjectStorageWord::from_raw(raw).decode_control();
+                if let Ok(control) = result {
+                    let admitted = matches!(
+                        control,
+                        ObjectStorageControl::Header(_)
+                            | ObjectStorageControl::Forwarding { .. }
+                            | ObjectStorageControl::Uninitialized
+                            | ObjectStorageControl::Free
+                    );
+                    prop_assert!(admitted);
+                }
+            } else {
+                let result = ExecutionWord::from_raw(raw);
+                if let Ok(word) = result {
+                    prop_assert_eq!(word.raw(), raw);
+                    prop_assert!(word.decode().is_ok());
+                }
+            }
+        }
+
+        #[test]
+        fn every_i61_round_trips(value in SMALL_MIN..=SMALL_MAX) {
+            prop_assert_eq!(
+                ExecutionWord::small(value).unwrap().decode().unwrap(),
+                DecodedExecutionWord::Small(value)
+            );
+        }
+
+        #[test]
+        fn every_atom_index_round_trips(index in 0_u32..=MAX_ATOM_INDEX) {
+            prop_assert_eq!(
+                ExecutionWord::atom(index).unwrap().decode().unwrap(),
+                DecodedExecutionWord::Atom(index)
+            );
+        }
+
+        #[test]
+        fn every_external_payload_round_trips(
+            slot in 1_u32..=MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+            offset in 0_u64..=MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
+            cons in any::<bool>(),
+        ) {
+            let kind = if cons {
+                ExternalKind::Cons
+            } else {
+                ExternalKind::Boxed
+            };
+            let word = ExecutionWord::external(kind, slot, offset).unwrap();
+            prop_assert_eq!(
+                word.decode().unwrap(),
+                DecodedExecutionWord::External(ExternalReference {
+                    kind,
+                    owner_slot: slot,
+                    word_offset: offset,
+                })
+            );
+        }
+
+        #[test]
+        fn every_object_kind_and_header_size_round_trips(
+            kind_index in 0_usize..ObjectKind::ALL.len(),
+            payload in 0_u64..=MAX_OBJECT_HEADER_PAYLOAD_WORDS,
+        ) {
+            let kind = ObjectKind::ALL[kind_index];
+            let word = ObjectStorageWord::header(kind, payload).unwrap();
+            prop_assert_eq!(
+                word.decode_control().unwrap(),
+                ObjectStorageControl::Header(ObjectHeader {
+                    kind,
+                    payload_words: payload,
+                })
+            );
+        }
+    }
+}

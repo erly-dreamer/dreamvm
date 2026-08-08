@@ -81,8 +81,8 @@
 //! API for focused tests and feature-matrix builds. The audited unsafe code is
 //! confined to the arena and collection boundary.
 //!
-//! `term-heap-kernel-migration` selects the temporary V0 authority boundary for
-//! the non-owning kernel over the safe backend. `term-major-density-packet`
+//! `term-heap-kernel-migration` selects the proof-only authority boundary for
+//! the private execution word over the safe backend. `term-major-density-packet`
 //! depends on it and exposes one doc-hidden module for its example consumer.
 //! `test-observability` exposes caller-thread reset/take operations for exact
 //! collection counters. None of these changes production collector policy, and
@@ -102,6 +102,12 @@
 #[cfg(feature = "unsafe-arena")]
 #[allow(unsafe_code)]
 mod collector;
+#[cfg(all(
+    test,
+    feature = "term-heap-kernel-migration",
+    target_pointer_width = "64"
+))]
+mod execution_word_proof;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod family_migration;
 mod heap;
@@ -111,12 +117,6 @@ mod migration_authority;
 #[cfg(feature = "term-major-density-packet")]
 #[doc(hidden)]
 pub mod migration_major_packet;
-#[cfg(all(
-    test,
-    feature = "term-heap-kernel-migration",
-    target_pointer_width = "64"
-))]
-mod migration_word_proof;
 mod node_accounting;
 #[cfg(feature = "test-observability")]
 mod observability;

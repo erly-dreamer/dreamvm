@@ -1387,18 +1387,19 @@ smallest alternative that can satisfy it.
   sealed zero-root authorities, and refuses taskless collection when an opaque
   native execution owner remains resident. The focused evidence lives in the
   [collector and root packet](../../perf/experiments/term-collector-root-tournament.md).
-- One authoritative feature-gated 64-bit word fixes every primary tag,
-  external slot and offset field, flat header kind, family code, and
-  heap-control state. Direct projection derives provenance from an owner-minted
-  block scope, all narrower payloads require canonical upper zeros, and
-  arbitrary words are classified or rejected without panic. The safe proof
-  backend rejects stale generation and epoch tickets, makes the caller-supplied
+- One authoritative feature-gated private `ExecutionWord` fixes every primary
+  tag, external slot and offset field, flat header kind, and heap-control
+  state. Direct projection derives provenance from an owner-minted block
+  scope, all narrower payloads require canonical upper zeros, and arbitrary
+  words are classified or rejected without panic. The safe proof backend
+  rejects stale generation and epoch tickets, makes the caller-supplied
   complete-scan premise explicit before reuse, and records zero external
-  probes for direct projection. Its current `0x80..=0x8f` one-word legacy
-  headers are superseded: V0 retains those codes only as owner-descriptor
-  family ids outside word storage. The proof does not consume the production
-  `RootInventory` authority and is not production authority. The focused
-  evidence lives in the
+  probes for direct projection. `object-header-v1` rejects `0x80..=0x8f`; V0
+  retains those codes only as closed owner-descriptor family metadata outside
+  word storage. Raw construction and classification remain behind an explicit
+  proof facade, and no production holder accepts the word. The proof does not
+  consume the production `RootInventory` authority and is not production
+  authority. The focused evidence lives in the
   [term heap word packet](../../perf/experiments/term-heap-word-proof.md).
 - The one-way compile-time family boundary classifies ownership and scanner
   obligations for every current physical family. Process HAMTs fail admission
