@@ -365,6 +365,22 @@ fn io_error_term(e: &std::io::Error) -> Term {
             {
                 return Term::atom(atom_emsgsize());
             }
+            // The remaining errno names ERTS produces for socket failures.
+            // Unix-domain addressing in particular reaches `EINVAL` (an
+            // address too long for `sun_path`), `ENOENT` (no socket file at
+            // that path), `ENOTDIR`, and `ELOOP`, none of which has a
+            // `std::io::ErrorKind`; reporting them as `closed` describes a
+            // socket that was never opened.
+            #[cfg(unix)]
+            if let Some(atom) = e.raw_os_error().and_then(crate::atoms::posix_errno_atom) {
+                return Term::atom(atom);
+            }
+            // An address the builder rejected before any syscall carries no
+            // errno. `inet_drv.c:inet_set_address` refuses those with
+            // `str_einval`.
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                return Term::atom(atom_einval());
+            }
             atom_closed()
         }
     };
@@ -874,25 +890,31 @@ fn listen_local_path(opts: &Term) -> Option<Vec<u8>> {
 /// OTP binds an `AF_UNIX` listener when `gen_tcp:listen/2` is given a `{local,
 /// Path}` address; a pre-existing socket file makes `bind(2)` fail with
 /// `eaddrinuse` (DREAM surfaces the same errno rather than unlinking silently).
+/// A `{local, <<0, Name>>}` address is a Linux abstract name, which OTP binds
+/// and echoes back from `inet:sockname`; the address is built through
+/// [`crate::resource::bound_unix_socket`] rather than `std`'s path API, which
+/// refuses the interior NUL.
 fn listen_unix(
     path: Vec<u8>,
     listen_soft_opts: crate::resource::SoftOpts,
     opts: &Term,
 ) -> Result<Term, Exception> {
-    use std::os::unix::ffi::OsStrExt;
-
     // A tokio runtime handle is required to register the std listener with the
     // reactor (same "graceful fail" stance as the IP listen path).
     let _handle = tokio_handle()?;
 
-    let os_path = std::ffi::OsStr::from_bytes(&path);
-    let std_listener = match std::os::unix::net::UnixListener::bind(os_path) {
-        Ok(l) => l,
+    // `std::os::unix::net::UnixListener::bind` uses this backlog, and the IP
+    // listen path inherits the same value from `TcpListener::bind`; DREAM does
+    // not yet honour `{backlog, N}` at listen time on either family.
+    const UNIX_LISTEN_BACKLOG: libc::c_int = 128;
+
+    let socket = match crate::resource::bound_unix_socket(&path, socket2::Type::STREAM)
+        .and_then(|socket| socket.listen(UNIX_LISTEN_BACKLOG).map(|()| socket))
+    {
+        Ok(socket) => socket,
         Err(e) => return Ok(error_tuple(io_error_term(&e))),
     };
-    if let Err(e) = std_listener.set_nonblocking(true) {
-        return Ok(error_tuple(io_error_term(&e)));
-    }
+    let std_listener: std::os::unix::net::UnixListener = socket.into();
     let listener = match tokio::net::UnixListener::from_std(std_listener) {
         Ok(l) => l,
         Err(e) => return Ok(error_tuple(io_error_term(&e))),
@@ -1824,16 +1846,43 @@ pub fn bif_connect_4(
 }
 
 /// Connect a Unix-domain (`{local, Path}`) stream socket. `connect(2)` on an
-/// `AF_UNIX` path is a single attempt with no name resolution; a failure (no
+/// `AF_UNIX` address is a single attempt with no name resolution; a failure (no
 /// listener, missing path, permission) surfaces as its raw OS error, exactly as
 /// OTP's `prim_socket:connect` reports the errno.
+///
+/// The address is built through [`crate::resource::classic_unix_sockaddr`] rather
+/// than `tokio::net::UnixStream::connect`, whose `Path` argument cannot express
+/// the leading NUL of a Linux abstract address. The connecting end stays
+/// unbound, which is what OTP reports as `{local, <<>>}` from `sockname`.
 async fn connect_unix(path: &[u8]) -> Result<AcceptedStream, ConnectError> {
-    use std::os::unix::ffi::OsStrExt;
-    let os_path = std::ffi::OsStr::from_bytes(path);
-    tokio::net::UnixStream::connect(os_path)
-        .await
-        .map(AcceptedStream::Unix)
-        .map_err(ConnectError::Io)
+    let socket = crate::resource::bound_unix_socket(&[], socket2::Type::STREAM)
+        .map_err(ConnectError::Io)?;
+    let address = crate::resource::classic_unix_sockaddr(path).map_err(ConnectError::Io)?;
+    let pending = match rustix::net::connect(&socket, &address) {
+        Ok(()) => false,
+        // A full listen backlog is the one AF_UNIX case that does not complete
+        // in the call; finish it on the reactor exactly as tokio's own
+        // `UnixStream::connect` does.
+        Err(e) if connect_in_progress(e) => true,
+        Err(e) => return Err(ConnectError::Io(e.into())),
+    };
+    let std_stream: std::os::unix::net::UnixStream = socket.into();
+    let stream = tokio::net::UnixStream::from_std(std_stream).map_err(ConnectError::Io)?;
+    if pending {
+        stream.writable().await.map_err(ConnectError::Io)?;
+        if let Some(e) = stream.take_error().map_err(ConnectError::Io)? {
+            return Err(ConnectError::Io(e));
+        }
+    }
+    Ok(AcceptedStream::Unix(stream))
+}
+
+/// Whether a `connect(2)` errno means "still running on the reactor".
+fn connect_in_progress(e: rustix::io::Errno) -> bool {
+    matches!(
+        e,
+        rustix::io::Errno::INPROGRESS | rustix::io::Errno::AGAIN | rustix::io::Errno::ALREADY
+    )
 }
 
 /// Outcome of a `connect/3,4` attempt.

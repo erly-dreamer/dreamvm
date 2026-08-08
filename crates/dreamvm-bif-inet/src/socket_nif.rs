@@ -2248,14 +2248,14 @@ fn s2_domain(d: SockDomain) -> socket2::Domain {
     }
 }
 
+/// The modern host's `sockaddr_un` builder.
+///
+/// Shared with the classic entry points, minus the classic driver's own
+/// length rule: `prim_socket` validates a local address in Erlang and reports
+/// `{error, {invalid, {sockaddr, _}}}` rather than the driver's `einval`, so
+/// the two do not share a length policy.
 fn local_rustix_addr(path: &[u8]) -> io::Result<rustix::net::SocketAddrUnix> {
-    if path.is_empty() {
-        return Ok(rustix::net::SocketAddrUnix::new_unnamed());
-    }
-    if path[0] == 0 {
-        return rustix::net::SocketAddrUnix::new_abstract_name(&path[1..]).map_err(Into::into);
-    }
-    rustix::net::SocketAddrUnix::new(path).map_err(Into::into)
+    crate::resource::unix_sockaddr(path)
 }
 
 fn bind_endpoint(socket: &socket2::Socket, endpoint: &SocketEndpoint) -> io::Result<()> {

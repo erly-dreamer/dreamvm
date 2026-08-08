@@ -1378,17 +1378,15 @@ fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
 /// `AF_UNIX` descriptor, which surfaces as `{error, einval}` exactly as OTP's
 /// `inet_set_opts` does.
 fn open_unix_datagram(path: Vec<u8>, o: OpenOpts) -> Result<Term, Exception> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let std_socket = if path.is_empty() {
-        std::os::unix::net::UnixDatagram::unbound()
-    } else {
-        std::os::unix::net::UnixDatagram::bind(std::ffi::OsStr::from_bytes(&path))
-    };
-    let std_socket = match std_socket {
+    // Built through the shared address helper rather than
+    // `UnixDatagram::bind`, whose `Path` argument cannot express the leading
+    // NUL of a Linux abstract address (`{local, <<0, "name">>}`), which OTP
+    // binds and echoes back from `inet:sockname`.
+    let socket = match crate::resource::bound_unix_socket(&path, socket2::Type::DGRAM) {
         Ok(s) => s,
         Err(e) => return Ok(error_tuple(io_error_term(&e))),
     };
+    let std_socket: std::os::unix::net::UnixDatagram = socket.into();
     if let Err(e) = apply_common_open_opts(&std_socket, &o) {
         return Ok(error_tuple(e));
     }

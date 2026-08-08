@@ -135,14 +135,92 @@ impl Endpoint {
     }
 }
 
-/// Extract the pathname bytes from a Unix `SocketAddr`; an unnamed (autobound)
-/// socket yields an empty vector, exactly matching OTP's `{local, <<>>}`.
-fn unix_addr_path(addr: &tokio::net::unix::SocketAddr) -> Vec<u8> {
+/// Extract the address bytes from a Unix `SocketAddr` in OTP's `{local, Path}`
+/// shape.
+///
+/// Three cases, all of which OTP's `inet_get_address` renders as a plain
+/// `{local, Binary}`:
+///
+/// - a filesystem pathname, reported as its bytes;
+/// - a Linux *abstract* name, reported with its leading NUL retained -- the
+///   whole point of the abstract namespace is that the first `sun_path` byte is
+///   `\0` and the rest is an opaque name with no filesystem entry;
+/// - an unnamed (never-bound, or autobind) socket, reported as `<<>>`, which is
+///   what OTP answers for the connecting end of a Unix-domain stream.
+pub(crate) fn unix_addr_path(addr: &tokio::net::unix::SocketAddr) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
+    if let Some(name) = addr.as_abstract_name() {
+        let mut path = Vec::with_capacity(name.len() + 1);
+        path.push(0);
+        path.extend_from_slice(name);
+        return path;
+    }
     match addr.as_pathname() {
         Some(p) => p.as_os_str().as_bytes().to_vec(),
         None => Vec::new(),
     }
+}
+
+/// Build the kernel `sockaddr_un` for an address of the shape OTP's driver
+/// protocol carries, with no length policy of its own.
+///
+/// `std`'s path-based Unix APIs go through `Path`, which refuses the interior
+/// NUL that names a Linux abstract address, so every Unix-domain entry point
+/// builds its address here instead. An empty path is the unnamed address; a
+/// leading NUL selects the abstract namespace and the remaining bytes are the
+/// name; anything else is a filesystem pathname.
+pub(crate) fn unix_sockaddr(path: &[u8]) -> std::io::Result<rustix::net::SocketAddrUnix> {
+    if path.is_empty() {
+        return Ok(rustix::net::SocketAddrUnix::new_unnamed());
+    }
+    if path[0] == 0 {
+        return rustix::net::SocketAddrUnix::new_abstract_name(&path[1..]).map_err(Into::into);
+    }
+    rustix::net::SocketAddrUnix::new(path).map_err(Into::into)
+}
+
+/// `sizeof(struct sockaddr_un.sun_path)`, the bound `inet_drv.c` measures a
+/// classic `{local, Path}` address against.
+const SUN_PATH_BYTES: usize = 108;
+
+/// Build the `sockaddr_un` for a *classic* (`gen_tcp` / `gen_udp` / `inet`)
+/// `{local, Path}` address, applying the driver's own length rule first.
+///
+/// `inet_drv.c:inet_set_address`' `AF_UNIX` arm refuses the address with
+/// `EINVAL` before any syscall when it would not fit `sun_path`, and it counts
+/// the NUL terminator only for a filesystem pathname: a Linux abstract address
+/// already starts with `\0` and needs no terminator, so it may use the full
+/// 108 bytes while a pathname is capped at 107. Reproducing the check here
+/// keeps the reason `einval` rather than whatever errno the kernel or the
+/// address builder would otherwise pick (`ENAMETOOLONG`), which is what OTP
+/// 29.0.5 answers for both an over-long pathname and an over-long abstract
+/// name.
+pub(crate) fn classic_unix_sockaddr(path: &[u8]) -> std::io::Result<rustix::net::SocketAddrUnix> {
+    let terminator = usize::from(path.first().is_some_and(|&byte| byte != 0));
+    if path.len() + terminator > SUN_PATH_BYTES {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    unix_sockaddr(path)
+}
+
+/// Create an `AF_UNIX` socket of `kind` bound to `path` (unbound when `path` is
+/// empty), non-blocking and ready to hand to `from_std`.
+///
+/// Binding is skipped entirely for the unnamed address rather than issuing a
+/// `bind(2)` with a zero-length `sun_path`: on Linux that would *autobind* the
+/// socket to a kernel-chosen abstract name, which `inet:sockname` would then
+/// report instead of OTP's `{local, <<>>}`.
+pub(crate) fn bound_unix_socket(
+    path: &[u8],
+    kind: socket2::Type,
+) -> std::io::Result<socket2::Socket> {
+    let address = classic_unix_sockaddr(path)?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, kind, None)?;
+    if !path.is_empty() {
+        rustix::net::bind(&socket, &address)?;
+    }
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 /// A live listen socket, keyed by address family.
@@ -355,9 +433,16 @@ impl DatagramSocket {
     pub(crate) async fn send_to(&self, data: &[u8], dest: &Endpoint) -> std::io::Result<usize> {
         match (self, dest) {
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
+            // Not `UnixDatagram::send_to`: its destination goes through `Path`,
+            // which cannot express a Linux abstract address. The readiness
+            // handshake is the same one tokio's own `send_to` runs.
             (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
-                use std::os::unix::ffi::OsStrExt;
-                s.send_to(data, std::ffi::OsStr::from_bytes(path)).await
+                let address = classic_unix_sockaddr(path)?;
+                s.async_io(tokio::io::Interest::WRITABLE, || {
+                    rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), &address)
+                        .map_err(std::io::Error::from)
+                })
+                .await
             }
             (DatagramSocket::Sctp(_), _) => Err(unsupported_for_sctp()),
             _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
@@ -369,9 +454,12 @@ impl DatagramSocket {
     pub(crate) async fn connect(&self, dest: &Endpoint) -> std::io::Result<()> {
         match (self, dest) {
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.connect(*addr).await,
+            // `connect(2)` on a datagram socket only records the default peer,
+            // so this stays synchronous; it goes through the shared address
+            // builder so an abstract peer is expressible.
             (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
-                use std::os::unix::ffi::OsStrExt;
-                s.connect(std::ffi::OsStr::from_bytes(path))
+                let address = classic_unix_sockaddr(path)?;
+                rustix::net::connect(s, &address).map_err(Into::into)
             }
             (DatagramSocket::Sctp(_), _) => Err(unsupported_for_sctp()),
             _ => Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)),
