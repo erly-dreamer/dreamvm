@@ -73,10 +73,17 @@ budgets around it. A projection is not a measurement and is labelled as such.
       tooling and the one test that asserts DREAM's *own* shim dispatches by
       bare name — never a migration backlog.
 - [x] Route every remaining test-side engine spawn through the resolver.
-- [ ] Unify the two parallel test support modules
-      (`crates/dreamvm/tests/support/mod.rs` and
-      `crates/dreamvm-cli/tests/support/mod.rs`). Both already delegate to the
-      shared crate, so this is duplication rather than a correctness hazard.
+- [ ] Unify the two test support modules — **low value, assessed rather than
+      assumed**. `crates/dreamvm/tests/support/mod.rs` is a five-function
+      toolchain wrapper; `crates/dreamvm-cli/tests/support/mod.rs` is a much
+      richer harness (temp dirs, `dream_bin`, escript runners, PATH
+      composition). They overlap on `otp_root` / `elixir_root` / `ebin_dirs`
+      only, and both already delegate to `dreamvm-test-toolchain`, so there is
+      no correctness hazard left after the identity work — `check-toolchain-resolution`
+      enforces the part that mattered. Unifying means moving the richer helpers
+      into a shared crate and updating the imports of roughly 47 test files,
+      which is a large mechanical change for four duplicated functions. Do it
+      when something else needs that shared crate, not for its own sake.
 
 ### Corpus coordinates in the toolchain manifest
 
