@@ -12,7 +12,10 @@ compatibility matrix and the relevant crate's current-capability documentation.
 
 OTP pin: **29.0.5**.
 
-> **One intentional deviation.** `ssl:update_keys/2` on a TLS 1.2 socket: OTP
+> **Two intentional deviations**, both where OTP crashes rather than answering.
+> `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode
+> segfaults OTP 29.0.5; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
+> that OTP's own encoder built and stays up. `ssl:update_keys/2` on a TLS 1.2 socket: OTP
 > 29.0.5 crashes the caller (no version guard; a gen_statem exit) even though
 > the BIF is documented TLS-1.3-only. DREAM returns a clean
 > `{error, not_supported}` and keeps the connection usable, favouring
@@ -70,7 +73,7 @@ flagged inside a row is tracked in `backlog.md`.
 | Item | Where | Why it diverges | Notes |
 |---|---|---|---|
 | `erl_debugger` deep frame / x-register inspection | `dreamvm-interp` | `stack_frames/2`, `peek_stack_frame_slot/4`, `xregs_count/1`, and `peek_xreg/3` are unavailable. Attach, breakpoints, auto-hit, suspend, resume, `breakpoints/1,3` enumeration, and `breakpoint/3`'s line-level taxonomy are complete. | Previously classified DEFERRED. The executable-line table is landed: `debug_line` / `executable_line` markers are retained at lowering into `DreamModule::line_map` + `breakpoint_lines`. What remains is the suspend-point register snapshot and the interleaved stack view, both waiting on the register-storage and call-convention decisions in the runtime architecture program. Separately, `breakpoint/3`'s `{unsupported, Module}` needs OTP's load-time instrumentation-flag snapshot, which DREAM does not model (see `backlog.md`). |
-| Remaining modern-socket operations | `dreamvm-bif-inet` | Stream `recvmsg`/`sendmsg`, `sendmmsg`, `sendv`, ioctl, opening an existing descriptor, the `{socket, domain}` / `{socket, type}` option pair beyond `type`, IPv4 receive-ancillary controls, timeouts, and several IPv6 protocol toggles are absent on the modern `socket` host. | The classic option surface is closed: every `setopts` name now round-trips through `getopts` on all three descriptor kinds, per-kind name omission matches the driver, and `netns` enters the namespace at `socket(2)` (or reports the host's own `eperm` / `enoent`) instead of being accepted and ignored. What remains is modern-host *operations* rather than options. `high_watermark`/`low_watermark` are stored and reported exactly; they still lack the driver's busy-port backpressure, which needs a send-queue model rather than an option fix. |
+| Remaining modern-socket option levels and multihoming entry points | `dreamvm-bif-inet` | The modern host's option table is still smaller than OTP's. `{socket, bindtodevice | debug | dontroute | oobinline | passcred | priority | rcvlowat | sndlowat | timestamp | timestampns}`, the `{ip, ...}` options beyond `tos`, `ttl`, and the receive-ancillary enables, `{tcp, congestion | cork | keepcnt | keepidle | keepintvl | maxseg | user_timeout}`, `{udp, cork}`, and the modern `{sctp, ...}` level all answer `{error, {invalid, {socket_option, _}}}` and report `false` from `is_supported(options, _)`, where OTP accepts them. `setopt_native/3`, `getopt_native/3`, `bind/3`, `peeloff/2`, `socknames/2`, and `peernames/2` are not intercepted, so they raise `error:notsup` from `prim_socket.erl`'s stub where OTP answers `ok`, `{ok, Value}`, `{error, enoprotoopt}`, `error:badarg`, and `{error, enotsup}` respectively. | Every named family from the previous row is closed and differential-locked in `dream_socket_modern_ops_diff`: `ioctl/2,3,4` with its request and flag capability tables, `open/1,2` fd adoption with `{socket, domain}`, `{socket, acceptconn}` and `{otp, fd}`, `sendv/3`, `sendmmsg/4`, stream `sendmsg`/`recvmsg`, the IPv4 receive-ancillary controls with live cmsg decode and encode, and the nine IPv6 protocol toggles. Two of the row's entries did not survive contact: `{socket, type}` already worked, and "timeouts" was not a gap at all, because OTP refuses `{socket, rcvtimeo}` and `{socket, sndtimeo}` itself (esock owns its own timing). Closing the rest is the same table-driven work, measured against live OTP the same way. |
 | `gen_sctp` address-bearing options and `connectx_init` | `dreamvm-bif-inet` | The classic module is hosted natively: open, listen, blocking `connect` on the `comm_up` notification, `connect_init`, send, receive, `eof`, `abort`, `peeloff`, notification decoding, the active `{sctp, ...}` message, and the scalar and fixed-layout `sctp_*` options all match OTP 29.0.5 on this host. `sctp_primary_addr`, `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and `sctp_get_peer_addr_info` answer `{error, einval}`, and `connectx_init/3,4,5` answers `{error, enotsup}`. | The five options embed a `sockaddr_storage` under a `packed, aligned(4)` attribute whose offsets DREAM does not reproduce; a mis-encoded value would be accepted by the kernel while meaning something else, so they refuse loudly. `connectx_init` needs `sctp_connectx(3)`, a libsctp helper with no `socket(2)` equivalent. Close them with live-association differentials. |
 | `peer:start_link/1` children die when the origin is a DREAM node | `dreamvm-node` distribution | A default-distribution peer child (`peer:start_link(#{name => _})`, which is what `?CT_PEER()` expands to) boots, connects back, and returns `{ok, Peer, Node}`, and then the child node disappears from `nodes()` and from EPMD within about 100 ms. OTP keeps it up for the origin's lifetime. | The defect is origin-side, not child-side: a C BEAM child under a DREAM origin dies the same way, while a DREAM child under a C BEAM origin survives. Not escript-specific (a `dreamvm erl -noinput` origin reproduces it). The child halts gracefully (`init exit code=0`), and an instrumented `peer.erl` on the child proves neither `origin_link`'s DOWN-halt nor `start/0`'s catch-all halt fires, so the shutdown originates below `peer.erl`. That makes `?CT_PEER()`, Common Test's documented peer-node convention, unusable. Reproducer and the full engine matrix are in `backlog.md`. |
 | `erlang:set_cookie(node(), Cookie)` does not take effect | `dreamvm-node` distribution | The call returns `true`, but `erlang:get_cookie()` still reports the previous cookie and outgoing handshakes keep using it, so connecting to a node started with the new cookie fails authentication at `challenge_reply`. OTP applies it as the node's default cookie for all subsequent connections. | Three-line reproducer in `backlog.md`. Found while building the `ct_master` differential; every test harness that sets a cookie programmatically rather than via `-setcookie` hits it. |
@@ -167,11 +170,21 @@ Not parity gaps, but durable ownership boundaries:
 
 ### Intentional deviations: DREAM diverges deliberately
 
-BEAM-compat is the rule; this is the one consciously-chosen exception where DREAM
-does not match OTP because OTP's behaviour is a bug, not intended semantics. The
+BEAM-compat is the rule; these are the consciously-chosen exceptions where DREAM
+does not match OTP because OTP's behaviour is a bug, not intended semantics. Each
 deviation is documented in code, differential-locked to pin it, and reported
-upstream. Recorded here rather than decided silently: it touches the BEAM-compat
-non-negotiable.
+upstream. Recorded here rather than decided silently: they touch the BEAM-compat
+non-negotiable. Both are cases where OTP crashes; neither changes a result OTP
+actually returns.
+
+- `socket:ioctl(S, sifflags, Name, Flags)` with a flag map OTP cannot encode.
+  `prim_socket:ioctl/4` forwards `enc_ioctl_flags/1`'s own
+  `{error, {invalid, {ioctl_flag, _}}}` to the NIF as if it were the flag map,
+  and OTP 29.0.5 segfaults on both an unknown flag name and a non-boolean flag
+  value. DREAM returns that error and stays up. There is no oracle to diff
+  against, so
+  `dream_socket_modern_ops_diff::dream_rejects_unencodable_sifflags_where_otp_crashes`
+  pins DREAM's own answer; recorded in `upstream-issues.md`.
 
 - `ssl:update_keys/2` on a TLS1.2 socket. OTP 29.0.5 crashes the caller (no
   version guard; gen_statem exit) despite `update_keys/2` being documented

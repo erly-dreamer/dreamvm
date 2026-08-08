@@ -2760,16 +2760,16 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     ));
     let option_pairs = match (reuseport, tos) {
         (true, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (true, false) => {
-            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, false) => {
-            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,pktinfo},{ip,recvopts},{ip,recvorigdstaddr},{ip,recvtos},{ip,recvttl},{ip,retopts},{ip,ttl},{ipv6,add_membership},{ipv6,addrform},{ipv6,authhdr},{ipv6,drop_membership},{ipv6,dstopts},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,hopopts},{ipv6,mtu},{ipv6,mtu_discover},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recverr},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,router_alert},{ipv6,rthdr},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
     };
     let socket_options = if reuseport {
@@ -2777,7 +2777,11 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     } else {
         "[acceptconn,broadcast,domain,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
     };
-    let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
+    let ip_options = if tos {
+        "[pktinfo,recvopts,recvorigdstaddr,recvtos,recvttl,retopts,tos,ttl]"
+    } else {
+        "[pktinfo,recvopts,recvorigdstaddr,recvtos,recvttl,retopts,ttl]"
+    };
     let msg_flags = if cfg!(target_os = "linux") {
         "[{cmsg_cloexec,true},{confirm,true},{ctrunc,true},{dontroute,true},{eor,true},{errqueue,true},{more,true},{nosignal,true},{oob,true},{peek,true},{trunc,true},{notification,false}]"
     } else {
@@ -2808,7 +2812,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         )
     };
     let expected_contract = format!(
-        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},{ioctl_requests},{ioctl_flags},{dream_has_sctp},true,{},{nread_supported}}}",
+        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},[add_membership,addrform,authhdr,drop_membership,dstopts,flowinfo,hoplimit,hopopts,mtu,mtu_discover,multicast_hops,multicast_if,multicast_loop,recverr,recvhoplimit,recvpktinfo,recvtclass,router_alert,rthdr,tclass,unicast_hops,v6only],{msg_flags},{ioctl_requests},{ioctl_flags},{dream_has_sctp},true,{},{nread_supported}}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(

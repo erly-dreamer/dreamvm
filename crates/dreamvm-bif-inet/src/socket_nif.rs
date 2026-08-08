@@ -4461,6 +4461,9 @@ enum SendCmsg {
     TClass(libc::c_int),
     HopLimit(libc::c_int),
     PktInfo(libc::in6_pktinfo),
+    Tos(u8),
+    Ttl(libc::c_int),
+    Ipv4PktInfo(libc::in_pktinfo),
 }
 
 /// Why a `sendmsg` control list could not be encoded, mapped to OTP's two
@@ -4546,6 +4549,50 @@ fn send_cmsg_pktinfo(entry: &Term) -> Option<libc::in6_pktinfo> {
     None
 }
 
+/// Decode an IPv4 `pktinfo` control message from its `value`
+/// (`#{addr, ifindex, spec_dst}`) or `data` (a 12-byte `in_pktinfo`) field.
+fn send_cmsg_ipv4_pktinfo(entry: &Term) -> Option<libc::in_pktinfo> {
+    let make = |ifindex: i32, spec_dst: Ipv4Addr, addr: Ipv4Addr| libc::in_pktinfo {
+        ipi_ifindex: ifindex,
+        ipi_spec_dst: libc::in_addr {
+            s_addr: u32::from(spec_dst).to_be(),
+        },
+        ipi_addr: libc::in_addr {
+            s_addr: u32::from(addr).to_be(),
+        },
+    };
+    if let Some(value) = map_get(entry, "value")
+        && matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_))
+    {
+        let addr = parse_v4(map_get(&value, "addr").as_ref())?;
+        let ifindex = map_get(&value, "ifindex")
+            .as_ref()
+            .and_then(socket_option_int)?;
+        let spec_dst = parse_v4(map_get(&value, "spec_dst").as_ref())?;
+        return Some(make(ifindex, spec_dst, addr));
+    }
+    if let Some(data) = map_get(entry, "data")
+        && let ReprView::Binary(bytes) = data.view()
+        && bytes.len() >= size_of::<libc::in_pktinfo>()
+    {
+        let word = |at: usize| {
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(&bytes[at..at + 4]);
+            buf
+        };
+        return Some(libc::in_pktinfo {
+            ipi_ifindex: i32::from_ne_bytes(word(0)),
+            ipi_spec_dst: libc::in_addr {
+                s_addr: u32::from_ne_bytes(word(4)),
+            },
+            ipi_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(word(8)),
+            },
+        });
+    }
+    None
+}
+
 /// Parse a `sendmsg` `ctrl` list into owned cmsg values. Mirrors the IPv6 half
 /// of OTP's send-side cmsg decoding: an unknown atom protocol level is a
 /// `{protocol, Level}` error; a known level whose type/value DREAM cannot
@@ -4558,24 +4605,47 @@ fn parse_send_ctrl(ctrl: &Term) -> Result<Vec<SendCmsg>, CtrlError> {
             return Err(CtrlError::Ctrl);
         }
         let level = map_get(entry, "level");
-        match level.as_ref().and_then(atom_name) {
-            Some("ipv6") => {}
-            // Known protocol levels DREAM does not yet encode on the modern
-            // send path (IP-level ancillary is its own lane).
-            Some("ip" | "tcp" | "udp" | "socket") => return Err(CtrlError::Ctrl),
+        let level = match level.as_ref().and_then(atom_name) {
+            Some(level @ ("ipv6" | "ip")) => level,
+            // Known protocol levels with no send-side ancillary DREAM encodes.
+            Some("tcp" | "udp" | "socket") => return Err(CtrlError::Ctrl),
             // Unknown atom level: OTP's `enc_cmsgs` throws `{protocol, Level}`.
             Some(_) => return Err(CtrlError::Protocol(level.expect("atom_name matched"))),
             None => return Err(CtrlError::Ctrl),
-        }
-        match map_get(entry, "type").as_ref().and_then(atom_name) {
-            Some("tclass") => out.push(SendCmsg::TClass(
+        };
+        let typ = map_get(entry, "type");
+        match (level, typ.as_ref().and_then(atom_name)) {
+            ("ipv6", Some("tclass")) => out.push(SendCmsg::TClass(
                 send_cmsg_int(entry).ok_or(CtrlError::Ctrl)?,
             )),
-            Some("hoplimit") => out.push(SendCmsg::HopLimit(
+            ("ipv6", Some("hoplimit")) => out.push(SendCmsg::HopLimit(
                 send_cmsg_int(entry).ok_or(CtrlError::Ctrl)?,
             )),
-            Some("pktinfo") => out.push(SendCmsg::PktInfo(
+            ("ipv6", Some("pktinfo")) => out.push(SendCmsg::PktInfo(
                 send_cmsg_pktinfo(entry).ok_or(CtrlError::Ctrl)?,
+            )),
+            // `IP_TOS` carries a single byte outbound, unlike its `int`-valued
+            // socket option, and accepts the same DSCP and service-class atoms.
+            ("ip", Some("tos")) => {
+                let value = map_get(entry, "value")
+                    .as_ref()
+                    .and_then(socket_option_ip_tos)
+                    .or_else(|| {
+                        map_get(entry, "data").and_then(|data| match data.view() {
+                            ReprView::Binary(bytes) => bytes.first().map(|b| i32::from(*b)),
+                            _ => None,
+                        })
+                    })
+                    .ok_or(CtrlError::Ctrl)?;
+                out.push(SendCmsg::Tos(
+                    u8::try_from(value).map_err(|_| CtrlError::Ctrl)?,
+                ));
+            }
+            ("ip", Some("ttl")) => {
+                out.push(SendCmsg::Ttl(send_cmsg_int(entry).ok_or(CtrlError::Ctrl)?))
+            }
+            ("ip", Some("pktinfo")) => out.push(SendCmsg::Ipv4PktInfo(
+                send_cmsg_ipv4_pktinfo(entry).ok_or(CtrlError::Ctrl)?,
             )),
             _ => return Err(CtrlError::Ctrl),
         }
@@ -4590,6 +4660,9 @@ fn send_cmsg(value: &SendCmsg) -> nix::sys::socket::ControlMessage<'_> {
         SendCmsg::TClass(tc) => nix::sys::socket::ControlMessage::Ipv6TClass(tc),
         SendCmsg::HopLimit(hops) => nix::sys::socket::ControlMessage::Ipv6HopLimit(hops),
         SendCmsg::PktInfo(info) => nix::sys::socket::ControlMessage::Ipv6PacketInfo(info),
+        SendCmsg::Tos(tos) => nix::sys::socket::ControlMessage::Ipv4Tos(tos),
+        SendCmsg::Ttl(ttl) => nix::sys::socket::ControlMessage::Ipv4Ttl(ttl),
+        SendCmsg::Ipv4PktInfo(info) => nix::sys::socket::ControlMessage::Ipv4PacketInfo(info),
     }
 }
 
@@ -5484,10 +5557,76 @@ fn cmsg_entry(control: nix::sys::socket::ControlMessageOwned) -> Option<CtrlEntr
             data: unknown.data_bytes,
             value: None,
         }),
-        // Other typed controls (IP-level, error queue) are not reachable
-        // through the modern host's supported receive options.
+        // IPv4 ancillary. `data` is the raw payload OTP reports, which is one
+        // byte for `tos` and a native `int` for `ttl`; the decoded `value`
+        // follows `esock_encode_cmsg`.
+        C::Ipv4Tos(tos) => Some(CtrlEntry {
+            level: atom("ip"),
+            typ: atom("tos"),
+            data: vec![tos],
+            value: Some(socket_option_ip_tos_term(i32::from(tos))),
+        }),
+        C::Ipv4Ttl(ttl) => Some(CtrlEntry {
+            level: atom("ip"),
+            typ: atom("ttl"),
+            data: (ttl as libc::c_int).to_ne_bytes().to_vec(),
+            value: Some(Term::from(i64::from(ttl))),
+        }),
+        C::Ipv4PacketInfo(info) => {
+            let mut data = Vec::with_capacity(size_of::<libc::in_pktinfo>());
+            data.extend_from_slice(&info.ipi_ifindex.to_ne_bytes());
+            data.extend_from_slice(&info.ipi_spec_dst.s_addr.to_ne_bytes());
+            data.extend_from_slice(&info.ipi_addr.s_addr.to_ne_bytes());
+            let value = Term::map_from_pairs(vec![
+                (
+                    atom("addr"),
+                    ipv4_octets_term(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr))),
+                ),
+                (atom("ifindex"), Term::from(i64::from(info.ipi_ifindex))),
+                (
+                    atom("spec_dst"),
+                    ipv4_octets_term(Ipv4Addr::from(u32::from_be(info.ipi_spec_dst.s_addr))),
+                ),
+            ]);
+            Some(CtrlEntry {
+                level: atom("ip"),
+                typ: atom("pktinfo"),
+                data,
+                value: Some(value),
+            })
+        }
+        C::Ipv4OrigDstAddr(address) => {
+            let mut data = Vec::with_capacity(size_of::<libc::sockaddr_in>());
+            data.extend_from_slice(&address.sin_family.to_ne_bytes());
+            data.extend_from_slice(&address.sin_port.to_ne_bytes());
+            data.extend_from_slice(&address.sin_addr.s_addr.to_ne_bytes());
+            data.extend_from_slice(&address.sin_zero);
+            let endpoint = SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
+                u16::from_be(address.sin_port),
+            )));
+            Some(CtrlEntry {
+                level: atom("ip"),
+                typ: atom("origdstaddr"),
+                data,
+                value: Some(endpoint_term(&endpoint)),
+            })
+        }
+        // Other typed controls (the error queue) are not reachable through the
+        // modern host's supported receive options.
         _ => None,
     }
+}
+
+/// An IPv4 address as OTP's `{A, B, C, D}` tuple.
+fn ipv4_octets_term(address: Ipv4Addr) -> Term {
+    Term::tuple(
+        address
+            .octets()
+            .iter()
+            .map(|octet| Term::from(i64::from(*octet)))
+            .collect(),
+    )
 }
 
 /// Encode returned `recvmsg` message flags into OTP's `[msg_flag() |
@@ -6227,7 +6366,16 @@ fn supported_protocols() -> &'static [&'static str] {
     target_os = "illumos",
     target_os = "haiku"
 )))]
-const SUPPORTED_IP_OPTIONS: &[&str] = &["tos", "ttl"];
+const SUPPORTED_IP_OPTIONS: &[&str] = &[
+    "pktinfo",
+    "recvopts",
+    "recvorigdstaddr",
+    "recvtos",
+    "recvttl",
+    "retopts",
+    "tos",
+    "ttl",
+];
 #[cfg(any(
     target_os = "fuchsia",
     target_os = "redox",
@@ -6235,7 +6383,15 @@ const SUPPORTED_IP_OPTIONS: &[&str] = &["tos", "ttl"];
     target_os = "illumos",
     target_os = "haiku"
 ))]
-const SUPPORTED_IP_OPTIONS: &[&str] = &["ttl"];
+const SUPPORTED_IP_OPTIONS: &[&str] = &[
+    "pktinfo",
+    "recvopts",
+    "recvorigdstaddr",
+    "recvtos",
+    "recvttl",
+    "retopts",
+    "ttl",
+];
 #[cfg(all(
     unix,
     not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
@@ -6271,15 +6427,24 @@ const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
 ];
 const SUPPORTED_IPV6_OPTIONS: &[&str] = &[
     "add_membership",
+    "addrform",
+    "authhdr",
     "drop_membership",
+    "dstopts",
     "flowinfo",
     "hoplimit",
+    "hopopts",
+    "mtu",
+    "mtu_discover",
     "multicast_hops",
     "multicast_if",
     "multicast_loop",
+    "recverr",
     "recvhoplimit",
     "recvpktinfo",
     "recvtclass",
+    "router_alert",
+    "rthdr",
     "tclass",
     "unicast_hops",
     "v6only",
@@ -6939,6 +7104,43 @@ fn read_int_sockopt(fd: impl std::os::fd::AsFd, level: i32, optname: i32) -> io:
 /// The `IPPROTO_IPV6` option number for a receive-enable boolean option.
 ///
 /// OTP: `prim_socket_nif.c` IPv6 setopt table (`esock_setopt_bool_opt`).
+/// The `IPPROTO_IP` option behind each IPv4 receive-ancillary enable.
+///
+/// Enabling one of these is the only way the matching control message reaches
+/// `recvmsg`, so an option that is accepted but never written is the same as
+/// an option that does nothing.
+fn ip_recv_optname(name: &str) -> i32 {
+    match name {
+        "recvtos" => libc::IP_RECVTOS,
+        "recvttl" => libc::IP_RECVTTL,
+        "pktinfo" => libc::IP_PKTINFO,
+        "recvorigdstaddr" => libc::IP_RECVORIGDSTADDR,
+        "recvopts" => libc::IP_RECVOPTS,
+        "retopts" => libc::IP_RETOPTS,
+        _ => unreachable!("guarded by the option match"),
+    }
+}
+
+/// The `IPPROTO_IPV6` option behind each boolean protocol toggle.
+fn ipv6_bool_optname(name: &str) -> i32 {
+    match name {
+        "authhdr" => libc::IPV6_AUTHHDR,
+        "dstopts" => libc::IPV6_DSTOPTS,
+        "hopopts" => libc::IPV6_HOPOPTS,
+        "recverr" => libc::IPV6_RECVERR,
+        "rthdr" => libc::IPV6_RTHDR,
+        _ => unreachable!("guarded by the option match"),
+    }
+}
+
+/// OTP's `mtu_discover` names and their `IPV6_PMTUDISC_*` values.
+const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
+    ("want", libc::IPV6_PMTUDISC_WANT),
+    ("dont", libc::IPV6_PMTUDISC_DONT),
+    ("do", libc::IPV6_PMTUDISC_DO),
+    ("probe", libc::IPV6_PMTUDISC_PROBE),
+];
+
 fn ipv6_recv_optname(name: &str) -> i32 {
     match name {
         "recvtclass" => libc::IPV6_RECVTCLASS,
@@ -7386,6 +7588,103 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        (
+            Some("ip"),
+            Some(
+                recv_opt @ ("recvtos" | "recvttl" | "pktinfo" | "recvorigdstaddr" | "recvopts"
+                | "retopts"),
+            ),
+        ) => {
+            let bool_value = match atom_name(&value) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return returned(invalid_value()),
+            };
+            let optname = ip_recv_optname(recv_opt);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IP, optname, bool_value as i32)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
+        (
+            Some("ipv6"),
+            Some(bool_opt @ ("authhdr" | "dstopts" | "hopopts" | "recverr" | "rthdr")),
+        ) => {
+            let bool_value = match atom_name(&value) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return returned(invalid_value()),
+            };
+            let optname = ipv6_bool_optname(bool_opt);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname, bool_value as i32)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ipv6"), Some(int_opt @ ("router_alert" | "mtu"))) => {
+            let Some(int_value) = socket_option_int(&value) else {
+                return returned(invalid_value());
+            };
+            let optname = if int_opt == "mtu" {
+                libc::IPV6_MTU
+            } else {
+                libc::IPV6_ROUTER_ALERT
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname, int_value)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ipv6"), Some("mtu_discover")) => {
+            let Some(mode) = atom_name(&value).and_then(|name| {
+                IPV6_MTU_DISCOVER_MODES
+                    .iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .map(|(_, mode)| *mode)
+            }) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, mode)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ipv6"), Some("addrform")) => {
+            // Write-only, and only `inet`: `IPV6_ADDRFORM` demotes a connected
+            // v4-mapped IPv6 socket to `AF_INET`. Reading it is
+            // `{invalid, {socket_option, _}}` on OTP too.
+            let Some(family) = atom_name(&value).and_then(|name| match name {
+                "inet" => Some(libc::AF_INET),
+                "inet6" => Some(libc::AF_INET6),
+                _ => None,
+            }) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_ADDRFORM, family)
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
         (Some("socket"), Some("acceptconn")) => {
             // Read-only at the kernel. OTP does not special-case it either: the
             // write reaches `setsockopt(2)` and reports its `enoprotoopt`.
@@ -7488,6 +7787,67 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             SockDomain::Inet6 => "inet6",
             SockDomain::Local => "local",
         }))),
+        (
+            Some("ip"),
+            Some(
+                recv_opt @ ("recvtos" | "recvttl" | "pktinfo" | "recvorigdstaddr" | "recvopts"
+                | "retopts"),
+            ),
+        ) => {
+            let optname = ip_recv_optname(recv_opt);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IP, optname)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
+                Err(error) => io_err(&error),
+            })
+        }
+        (
+            Some("ipv6"),
+            Some(bool_opt @ ("authhdr" | "dstopts" | "hopopts" | "recverr" | "rthdr")),
+        ) => {
+            let optname = ipv6_bool_optname(bool_opt);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ipv6"), Some(int_opt @ ("router_alert" | "mtu"))) => {
+            let optname = if int_opt == "mtu" {
+                libc::IPV6_MTU
+            } else {
+                libc::IPV6_ROUTER_ALERT
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, optname)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(Term::from(i64::from(value))),
+                Err(error) => io_err(&error),
+            })
+        }
+        (Some("ipv6"), Some("mtu_discover")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(
+                    IPV6_MTU_DISCOVER_MODES
+                        .iter()
+                        .find(|(_, mode)| *mode == value)
+                        .map_or_else(|| Term::from(i64::from(value)), |(name, _)| atom(name)),
+                ),
+                Err(error) => io_err(&error),
+            })
+        }
         (Some("socket"), Some("acceptconn")) => {
             let state = slot.state.lock().expect("slot");
             let result = with_host_socket(&state, |socket| {

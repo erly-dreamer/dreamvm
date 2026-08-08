@@ -47,6 +47,33 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
+### Map term ordering compares values before keys
+
+`dreamvm-term`'s comparison for maps of two or more entries, and for
+single-entry maps whose keys differ, does not follow BEAM term order. OTP
+compares two maps by size, then by keys in ascending term order, then by the
+values in that same key order. DREAM reaches the values first, so a pair whose
+keys already decide the answer is ordered by an unrelated value.
+
+```erlang
+#{a => 9} < #{b => 1}.                              % OTP true,  DREAM false
+#{a => 1, b => 9} < #{a => 2, b => 1}.              % OTP true,  DREAM false
+#{data => <<0>>, value => 99} <
+    #{data => <<1>>, value => 1}.                   % OTP true,  DREAM false
+erts_internal:cmp_term(#{a => 1, b => 9},
+                       #{a => 2, b => 1}).          % OTP -1,    DREAM 1
+```
+
+Single-entry maps with the same key (`#{a => 1} < #{a => 2}`) and maps of
+different sizes are ordered correctly, which is why the defect survived: the
+comparisons a unit test reaches for first are the ones that work.
+
+Every ordering consumer inherits it: `lists:sort/1`, `lists:max/min`,
+`ordsets`, `gb_trees`, `gb_sets`, and `ets` `ordered_set` all order maps by
+this comparison. Found while diffing `socket:recvmsg` control messages against
+OTP 29.0.5, where `lists:sort/1` on the decoded `#{level, type, data, value}`
+maps produced the exact reverse of OTP's order.
+
 <a id="1-the-interop-buildout"></a>
 
 ### The interop buildout

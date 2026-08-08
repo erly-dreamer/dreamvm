@@ -444,6 +444,25 @@ complete the metadata triple alongside `{socket, type}` and
 `{socket, protocol}`; both are read-only, and a write to `acceptconn` reaches
 `setsockopt(2)` and reports its `enoprotoopt` exactly as OTP does.
 
+The IPv4 receive-ancillary controls (`recvtos`, `recvttl`, `pktinfo`,
+`recvorigdstaddr`, `recvopts`, `retopts`) are enabled on the live descriptor,
+so the traffic class, time to live, packet info, and original destination
+address arrive in `recvmsg`'s `ctrl` list decoded to OTP's shapes: `tos` as its
+service-class and DSCP map, `pktinfo` as `#{addr, ifindex, spec_dst}`, and
+`origdstaddr` as a `sockaddr()`. `sendmsg` encodes the symmetric IPv4 side, so
+a datagram can carry a per-message `tos`, `ttl`, or packet info without
+changing the socket defaults; the outbound `tos` cmsg is the single byte
+`IP_TOS` expects, not the option's `int`.
+
+The IPv6 protocol toggles (`authhdr`, `dstopts`, `hopopts`, `recverr`,
+`rthdr`, `router_alert`, `mtu`, `mtu_discover`, `addrform`) apply to the live
+descriptor. Several are refused by an ordinary socket, and the refusal is the
+host's: `dstopts` and `hopopts` need `CAP_NET_RAW` and report `eperm`,
+`authhdr` and `router_alert` report `enoprotoopt`, `rthdr` reports `einval`,
+and reading `mtu` on an unconnected socket reports `enotconn`, each matching
+OTP on the same kernel. `mtu_discover` uses OTP's `want` / `dont` / `do` /
+`probe` names, and `addrform` is write-only, as it is under OTP.
+
 `sendv`, `sendmmsg`, and the stream halves of `sendmsg` / `recvmsg` complete
 the send and receive surface. `sendv` gathers an `erlang:iovec()` into one
 send and reports the unsent tail as an I/O vector; `sendmmsg` sends whole
@@ -670,6 +689,24 @@ claims that the behavior is permanently out of scope.
   subsequent NIF call can report the errno for that call's own bytes but wrap
   the earlier would-block chunk one level deeper than OTP: a bounded edge of
   an already-pathological interleaving.
+  Option levels the modern host still refuses outright, each answering
+  `{error, {invalid, {socket_option, _}}}` and reporting `false` from
+  `socket:is_supported(options, _)` where OTP accepts them: `{socket,
+  bindtodevice | debug | dontroute | oobinline | passcred | priority | rcvlowat
+  | sndlowat | timestamp | timestampns}`, the `{ip, ...}` options beyond `tos`,
+  `ttl`, and the receive-ancillary enables, `{tcp, congestion | cork | keepcnt |
+  keepidle | keepintvl | maxseg | user_timeout}`, `{udp, cork}`, and the modern
+  `{sctp, ...}` level. The refusal is loud and the capability query is honest,
+  so nothing is accepted and dropped, but a program that sets one of these under
+  OTP does not get the same effect under DREAM.
+- `prim_socket:setopt_native/3`, `getopt_native/3`, `bind/3`, `peeloff/2`,
+  `socknames/2`, and `peernames/2` are not intercepted, so they reach
+  `prim_socket.erl`'s stubs and raise `error:notsup`. On this host OTP answers
+  `ok` and `{ok, Value}` for the two native option calls, `{error, enoprotoopt}`
+  for `bind/3` on a TCP socket, `error:badarg` for `peeloff/2`, and
+  `{error, enotsup}` for the two multihoming name queries. The native option
+  pair is the escape hatch for every option level above, so it is the first of
+  these to close.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
   ctrl, addr, flags}` message map, and the same select-handle protocol as

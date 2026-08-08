@@ -49,8 +49,105 @@ main(_) ->
     fd_adoption(),
     vectored_sends(),
     stream_messages(),
+    ipv4_ancillary(),
+    ipv6_toggles(),
     timeouts(),
     halt(0).
+
+%% ---- IPv4 receive-ancillary --------------------------------------------
+%% Enabling one of these is the only way the matching control message reaches
+%% `recvmsg`, so the probe reads the live control list rather than just the
+%% option: an enable that is stored but never written to the descriptor looks
+%% identical through `getopt` and produces nothing on the wire.
+ipv4_ancillary() ->
+    [p("ip_" ++ atom_to_list(N),
+       fun() -> {ok, S} = socket:open(inet, dgram, udp),
+                R = {socket:setopt(S, ip, N, true), socket:getopt(S, ip, N),
+                     socket:is_supported(options, {ip, N})},
+                socket:close(S), R end)
+     || N <- [recvtos, recvttl, pktinfo, recvorigdstaddr, recvopts, retopts]],
+    {ok, R} = socket:open(inet, dgram, udp),
+    ok = socket:bind(R, #{family => inet, addr => loopback, port => 0}),
+    {ok, #{port := P}} = socket:sockname(R),
+    [socket:setopt(R, ip, N, true)
+     || N <- [recvtos, recvttl, pktinfo, recvorigdstaddr]],
+    {ok, W} = socket:open(inet, dgram, udp),
+    Dest = #{family => inet, addr => loopback, port => P},
+    ok = socket:sendto(W, <<"anc">>, Dest),
+    p("ip_ctrl_delivered",
+      fun() -> case socket:recvmsg(R, 2000) of
+                   {ok, #{ctrl := C}} -> bytype(C);
+                   O -> O end end),
+    %% The send side: a per-datagram tos and ttl the receiver reads back.
+    p("ip_sendmsg_tos",
+      fun() -> socket:sendmsg(W, #{addr => Dest, iov => [<<"t">>],
+                                   ctrl => [#{level => ip, type => tos,
+                                              value => 8}]}) end),
+    p("ip_sendmsg_tos_arrives",
+      fun() -> case socket:recvmsg(R, 2000) of
+                   {ok, #{ctrl := C}} -> bytype([X || X = #{type := tos} <- C]);
+                   O -> O end end),
+    p("ip_sendmsg_ttl",
+      fun() -> socket:sendmsg(W, #{addr => Dest, iov => [<<"u">>],
+                                   ctrl => [#{level => ip, type => ttl,
+                                              value => 33}]}) end),
+    p("ip_sendmsg_ttl_arrives",
+      fun() -> case socket:recvmsg(R, 2000) of
+                   {ok, #{ctrl := C}} -> bytype([X || X = #{type := ttl} <- C]);
+                   O -> O end end),
+    p("ip_sendmsg_unknown_type",
+      fun() -> socket:sendmsg(W, #{addr => Dest, iov => [<<"v">>],
+                                   ctrl => [#{level => ip, type => nosuch,
+                                              value => 1}]}) end),
+    socket:close(R), socket:close(W).
+
+%% ---- IPv6 protocol toggles ----------------------------------------------
+%% Several of these are refused by the kernel on an ordinary socket. That is
+%% the point: the refusal is the host's, so DREAM reports `eperm`, `einval` or
+%% `enoprotoopt` where OTP does rather than inventing a success.
+ipv6_toggles() ->
+    [p("v6_" ++ atom_to_list(N),
+       fun() -> {ok, S} = socket:open(inet6, dgram, udp),
+                ok = socket:bind(S, #{family => inet6, addr => loopback,
+                                      port => 0}),
+                R = {socket:setopt(S, ipv6, N, V), socket:getopt(S, ipv6, N),
+                     socket:is_supported(options, {ipv6, N})},
+                socket:close(S), R end)
+     || {N, V} <- [{authhdr, true}, {dstopts, true}, {hopopts, true},
+                   {mtu_discover, want}, {recverr, true}, {router_alert, 0},
+                   {rthdr, true}, {mtu, 1280}, {addrform, inet}]],
+    p("v6_mtu_discover_modes",
+      fun() -> {ok, S} = socket:open(inet6, dgram, udp),
+               R = [{V, socket:setopt(S, ipv6, mtu_discover, V),
+                     socket:getopt(S, ipv6, mtu_discover)}
+                    || V <- [want, dont, do, probe]],
+               socket:close(S), R end),
+    p("v6_mtu_connected",
+      fun() -> {ok, S} = socket:open(inet6, dgram, udp),
+               ok = socket:connect(S, #{family => inet6, addr => loopback,
+                                        port => 9}),
+               R = {socket:setopt(S, ipv6, mtu, 1280),
+                    socket:getopt(S, ipv6, mtu)},
+               socket:close(S), R end),
+    p("v6_addrform_unconnected",
+      fun() -> {ok, S} = socket:open(inet6, stream, tcp),
+               R = socket:setopt(S, ipv6, addrform, inet),
+               socket:close(S), R end),
+    p("v6_bad_mtu_discover",
+      fun() -> {ok, S} = socket:open(inet6, dgram, udp),
+               R = socket:setopt(S, ipv6, mtu_discover, nosuchmode),
+               socket:close(S), R end).
+
+%% Order control messages by their type rather than by the maps themselves:
+%% `lists:sort/1` on maps depends on map term ordering, which the two runtimes
+%% do not currently agree on (recorded in `docs/process/backlog.md`). The
+%% `origdstaddr` port is the receiver's own ephemeral port, so it is dropped.
+bytype(C) ->
+    [norm(M) || {_, M} <- lists:sort([{maps:get(type, M), scrub(M)} || M <- C])].
+
+scrub(#{type := origdstaddr, value := V} = M) ->
+    M#{data => scrubbed, value => maps:remove(port, V)};
+scrub(M) -> M.
 
 %% ---- sendv / sendmmsg ---------------------------------------------------
 %% Malformed input is where these two differ most from their neighbours: OTP
@@ -371,8 +468,8 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 
 /// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
 /// 27 fd-adoption probes, 23 vectored-send probes, 9 stream-message probes,
-/// and 6 timeout probes.
-const PROBE_LINES: usize = 23 + 10 + 12 + 27 + 23 + 9 + 6;
+/// 12 IPv4-ancillary probes, 13 IPv6-toggle probes, and 6 timeout probes.
+const PROBE_LINES: usize = 23 + 10 + 12 + 27 + 23 + 9 + 12 + 13 + 6;
 
 /// The modern `socket` operation surface produces byte-identical results on
 /// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
