@@ -387,38 +387,58 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **`:crypto` deadlocks the Elixir runner.** Any call into the `crypto`
-  module from `dreamvm elixir` hangs forever with every thread parked. The
-  same call through `dreamvm erl` returns normally, so the crypto BIFs are
-  fine; the fault is in the Elixir runner path. Reproduces on both debug and
-  release binaries against the pinned OTP 29.0.5 + Elixir 1.20.x:
+- **Synchronous `on_load` wedges when the hook needs another process.**
+  `code:ensure_loaded(crypto)` never returns, on both the Erlang and Elixir
+  runners, debug and release, and on both OTP 29.0.1 and 29.0.5 with both
+  Elixir 1.20.2 and 1.20.3 -- so it is neither runner-specific nor a
+  toolchain-pin regression:
 
   ```bash
-  # deadlocks (no output, no CPU, killed by timeout)
-  dreamvm elixir -e ':crypto.hash(:sha256,"m"); System.halt(43)'
-  # returns 32
-  dreamvm erl -noshell -eval 'B=crypto:hash(sha256,<<"m">>), erlang:halt(byte_size(B)).'
+  dreamvm erl -noshell -eval 'code:ensure_loaded(crypto), erlang:halt(43).'   # wedges
+  dreamvm erl -noshell -eval 'application:load(crypto),
+                              R=code:ensure_loaded(crypto), erlang:halt(46).' # works
   ```
 
-  It is the `crypto` module specifically, not NIF interception in general:
-  from the same Elixir runner, `:erlang.md5/1` and `:zlib.compress/1` (also
-  an intercepted NIF package) both return. `:crypto.hash/2` and
-  `:crypto.strong_rand_bytes/1` both hang, and iteration count is irrelevant
-  -- a one-iteration `pbkdf2_hmac` hangs identically, so this is a lost
-  wakeup rather than slow work. `Application.ensure_all_started(:crypto)`
-  *succeeds*; only the first call into the module blocks. Under `/proc`
-  inspection every thread sits in `futex_do_wait` (schedulers, tokio workers)
-  or `do_epoll_wait`, at zero CPU. The last log line is the `prim_tty` NIF
-  interception the Elixir runner emits during boot, which makes a lock
-  ordering between the runner's IO-tree setup and the crypto module's first
-  load the obvious place to look.
+  Mechanism. `Scheduler::run_on_load_for_module`
+  (`crates/dreamvm-sched/src/run_loop/module_load.rs`) spawns the on_load
+  runner and then drives a *nested* run loop, `self.run_one()`, on the calling
+  scheduler thread. OTP's `crypto:on_load/0` (`crypto.erl:4132`) opens with
+  `application:load(crypto)`, a `gen_server:call` into the
+  `application_controller` that on a first load must locate and read
+  `crypto.app`. That work never completes from inside the nested loop, so
+  `run_one()` parks instead of returning. Both intended escapes are therefore
+  dead: the `RunResult::Drained` arm never sees a drained queue and the
+  100_000-slot budget never advances, so a case the code explicitly tries to
+  surface as a diagnostic becomes an unbounded hang. Every thread sits in
+  `futex_do_wait`/`do_epoll_wait` at zero CPU.
 
-  This is a BEAM-compatibility divergence: OTP runs the same script fine.
-  It surfaced through `dream_plug_crypto_pubsub_diff`, whose two tests are
+  Scope, from bisecting the trace. `asn1rt_nif` -- also `-on_load` and also an
+  intercepted NIF package -- loads cleanly, because its hook does not call
+  into another process. So this is not crypto-specific and not about NIF
+  interception; it is any on_load whose body needs a second process to run.
+  The asymmetry that made it look Elixir-specific: the *implicit* autoload arm
+  (`crypto:hash/2` with crypto unloaded) parks the caller and runs the hook as
+  an ordinary process on the normal schedulers, which works, while the
+  explicit `code:ensure_loaded/1` arm takes the nested-loop path. The Elixir
+  runner reaches the wedging arm during boot; `erl -noshell -eval` reaches the
+  working one.
+
+  Fix direction: run the synchronous arm through the same flight/park
+  mechanism the autoload arm uses, so on_load is always an ordinary
+  concurrent process (which is what OTP does, and what the comment in
+  `run_on_load_for_module` already claims). Failing that, the nested loop
+  needs a bounded wait so the existing `Drained` and slot-budget diagnostics
+  can actually fire instead of the thread parking forever. Still unproven:
+  whether the blocker is a lock held up-stack by the `ensure_loaded` BIF or
+  simply a process that cannot be scheduled onto the nested loop's thread;
+  that determines whether the flight rework alone is sufficient.
+
+  This is a BEAM-compatibility divergence -- OTP runs the same call fine. It
+  surfaced through `dream_plug_crypto_pubsub_diff`, whose tests are
   skip-guarded on the `just acceptance-fixtures` ebins and so passed as
-  no-ops on any machine that had never built that fixture. Fixing the
-  deadlock should come with a check that the guard's absence is visible,
-  since a silent skip is what let a hard hang look green.
+  no-ops on any machine that had never built that fixture. Fixing the wedge
+  should come with making that skip visible, since a silent skip is what let
+  a hard hang look green.
 - **Version-stamp tooling (mirrors erly ADR 0039).** The OTP 29.0.1 ->
   29.0.5 bump's hardest bug was a stale `PINNED_ERTS_VERSION` silently
   producing an apparent io_lib divergence, and the bump needed a large
