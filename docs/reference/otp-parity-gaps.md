@@ -52,11 +52,13 @@ parity deferral, citing ADR 0005.
 
 The stock `dreamvm` CLI defaults to `unsafe-jit`, the arena, jemalloc, and the
 embedded OTP/Elixir bundle. The curated C backends are different: ADRs 0026 and
-0027 deliberately keep `c-openssl` and `c-pcre2` default-off leaf features.
-Consequently the C-only crypto and regular-expression tails are genuine
-out-of-box gaps today, even though explicit feature builds cover them. A future
-single "full parity" forwarding feature needs an ADR-aware packaging design;
-the current manifests do not silently promise one.
+0027 deliberately keep `c-openssl` and `c-pcre2` default-off, and
+[ADR 0041](../decisions/0041-cli-c-backend-forwarding.md) forwards them to the
+CLI as `c-openssl`, `c-pcre2`, and the aggregate `c-backends`, still default-off.
+So the C-only crypto and regular-expression tails are reachable by opt-in rather
+than unreachable, while the ordinary build stays pure Rust for both. Enabling
+them is not "full parity" and the aggregate feature is deliberately not named
+that: the DEFERRED and OUT-OF-DOMAIN rows below are untouched by it.
 
 ## Detailed register
 
