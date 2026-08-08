@@ -28,7 +28,23 @@ use loom::sync::{Arc, Mutex, MutexGuard};
 #[cfg(not(feature = "code-lifetime-tournament-loom"))]
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod compact_density;
 mod compact_publication;
+
+pub use compact_density::{
+    CompactAuthorityAccountedRetainedStateBounds, CompactAuthorityAccountedRetainedStateCandidate,
+    CompactAuthorityAccountedRetainedStateCandidatePacket,
+    CompactAuthorityAccountedRetainedStateCounts, CompactAuthorityAccountedRetainedStateError,
+    CompactAuthorityAccountedRetainedStateExcluded,
+    CompactAuthorityAccountedRetainedStateHolderBytes, CompactAuthorityAccountedRetainedStatePhase,
+    CompactAuthorityAccountedRetainedStatePhaseEvidence,
+    CompactAuthorityAccountedRetainedStatePopulation, CompactAuthorityAccountedRetainedStateRow,
+    CompactAuthorityAccountedRetainedStateSharedBytes,
+    CompactAuthorityAccountedRetainedStateTournamentPacket,
+    CompactAuthorityAccountedRetainedStateTrace,
+    MAX_COMPACT_AUTHORITY_ACCOUNTED_RETAINED_STATE_POPULATIONS,
+    capture_compact_authority_accounted_retained_state_tournament,
+};
 
 pub use compact_publication::{
     Compact16ActiveLease, Compact16BindingRef, Compact16CodeBindingTable,
