@@ -94,6 +94,37 @@ impl CodeOperationQueue {
         });
     }
 
+    /// Pull every read-only query this scheduler submitted, regardless of
+    /// whether a mutating operation currently holds the lane.
+    ///
+    /// The lane exists to order code-server *mutations*. A load that is running
+    /// its `on_load` hook still occupies the lane while executing arbitrary
+    /// BEAM code, and that code may legitimately query the code path -- OTP's
+    /// `crypto:on_load/0` reaches `code:where_is_file/1` through
+    /// `application:load/1`. Holding those queries behind the load deadlocks:
+    /// the load cannot finish until the hook returns, and the hook cannot
+    /// return until the query is answered. Queries take no staging token and
+    /// commit no generation, so they need no ordering against the load.
+    fn claim_concurrent_queries(&mut self, owner: SchedulerId) -> Vec<QueuedOperation> {
+        let mut claimed = Vec::new();
+        let mut index = 0;
+        while index < self.waiting.len() {
+            let take = self.waiting[index].origin == owner
+                && !self.waiting[index].reply.is_closed()
+                && is_concurrent_query(&self.waiting[index].operation);
+            if take {
+                claimed.push(
+                    self.waiting
+                        .remove(index)
+                        .expect("index checked against len while the queue was locked"),
+                );
+            } else {
+                index += 1;
+            }
+        }
+        claimed
+    }
+
     fn claim(
         &mut self,
         owner: SchedulerId,
@@ -348,6 +379,28 @@ fn code_error(reason: &str) -> Term {
 
 fn code_service_exception(reason: &str) -> Exception {
     Exception::error(tuple(vec![atom("code_service"), atom(reason)]))
+}
+
+/// Whether an operation only reads code state and can therefore run beside an
+/// in-flight load rather than queueing behind it.
+///
+/// Every arm here resolves to [`PreparedCodeOperation::Reply`] inside
+/// [`prepare_query`]: it takes no staging token, publishes no generation, and
+/// needs no scheduler-side application step, so its answer can go straight back
+/// to the caller. `StickDir`, `AddPath`, and `ReplacePath` are deliberately
+/// excluded even though `prepare_query` also handles them -- they mutate the
+/// code path an in-flight load is resolving against, so they keep their place
+/// in the lane.
+fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
+    matches!(
+        operation,
+        CodeServiceOperation::AllAvailable
+            | CodeServiceOperation::ModuleStatus(_)
+            | CodeServiceOperation::ModifiedModules
+            | CodeServiceOperation::Which(_)
+            | CodeServiceOperation::WhereIsFile(_)
+            | CodeServiceOperation::ReleaseInstallCheck { .. }
+    )
 }
 
 fn error_list(errors: Vec<(Atom, &'static str)>) -> Term {
@@ -1029,6 +1082,10 @@ impl Scheduler {
     pub(super) fn drive_code_operations(&mut self) {
         self.cancel_code_operation_if_needed();
         self.drain_code_operation_preparations();
+        // Answer read-only queries before the lane gate below, so a load that
+        // is running its `on_load` hook cannot starve them. See
+        // `claim_concurrent_queries` for why that ordering is a deadlock.
+        self.dispatch_concurrent_queries();
         if self.code_operations.is_active() {
             return;
         }
@@ -1064,6 +1121,68 @@ impl Scheduler {
             phase: ActivePhase::Preparing,
         });
         self.submit_code_operation(id, queued.operation);
+    }
+
+    /// Run every read-only query this scheduler owns on a blocking worker,
+    /// outside the serialized lane.
+    ///
+    /// These never become the active operation, so they take no `ActiveClaim`
+    /// and need no `complete` bookkeeping: the worker answers the caller's
+    /// oneshot directly and wakes the origin scheduler.
+    fn dispatch_concurrent_queries(&mut self) {
+        let claimed = {
+            let mut queue = self
+                .env
+                .code_operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.claim_concurrent_queries(self.id)
+        };
+        for queued in claimed {
+            let code_server = Arc::clone(&self.env.code_server);
+            let path = self
+                .env
+                .code_path
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let accounting = Arc::clone(&self.env.vm_registries.blocking_pool);
+            let QueuedOperation {
+                operation,
+                reply,
+                origin_notify,
+                ..
+            } = queued;
+            let work = move || {
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    accounting.run_tracked(|| prepare_query(operation, &code_server, &path))
+                }));
+                let answer = match prepared {
+                    Ok(Some(PreparedCodeOperation::Reply(reply))) => reply,
+                    // `is_concurrent_query` admits only arms that
+                    // `prepare_query` answers with `Reply`; anything else means
+                    // the two lists drifted apart.
+                    Ok(_) => code_reply(
+                        Err(code_service_exception("unrecognized code query")),
+                        0,
+                    ),
+                    Err(_) => code_reply(
+                        Err(code_service_exception("code query worker panicked")),
+                        0,
+                    ),
+                };
+                let _ = reply.send(answer);
+                origin_notify.notify_one();
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(work);
+            } else if let Err(error) = std::thread::Builder::new()
+                .name("dreamvm-code-query".to_string())
+                .spawn(work)
+            {
+                tracing::warn!(%error, "could not start code-query worker");
+            }
+        }
     }
 
     fn submit_code_operation(&self, id: OperationId, operation: CodeServiceOperation) {

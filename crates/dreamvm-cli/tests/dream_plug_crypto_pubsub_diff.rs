@@ -464,3 +464,46 @@ fn plug_crypto_cross_vm_token_interop() {
         d_verify.stdout
     );
 }
+
+/// An `on_load` hook may query the code path while its own load is in flight.
+///
+/// `crypto:on_load/0` (OTP `crypto.erl`) opens with `application:load(crypto)`,
+/// which reaches `application_controller` and then `code:where_is_file/1`. Both
+/// the load and that query travel through DREAM's code-operation lane, and the
+/// lane used to serialize every operation behind the active one: the load could
+/// not finish until its hook returned, and the hook could not return until the
+/// query was answered. Every scheduler parked and the VM wedged at zero CPU
+/// with no output and no timeout.
+///
+/// This is the smallest end-to-end statement of that invariant. It uses the
+/// Erlang runner rather than Elixir because the wedge was never Elixir-specific
+/// -- both runners hung, and only the arm that reaches this hook differed. Left
+/// unguarded, any regression re-appears as a hang rather than a failure, which
+/// is exactly what let the two differentials above look green while silently
+/// skipped.
+#[test]
+fn on_load_hook_may_query_the_code_path_while_loading() {
+    let Some(otp) = otp_root() else {
+        return;
+    };
+    let mut cmd = Command::new(dream_bin());
+    cmd.arg("erl")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg("{module,crypto} = code:ensure_loaded(crypto), erlang:halt(43).")
+        .env("DREAM_OTP_ROOT", &otp)
+        .env("RUST_LOG", "off");
+    let run = run_bounded(cmd, Duration::from_secs(60));
+    assert!(
+        !run.timed_out,
+        "code:ensure_loaded(crypto) wedged: the on_load hook's code-path query \
+         was starved behind its own load.\nstderr:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.code, 43,
+        "code:ensure_loaded(crypto) did not return {{module, crypto}}.\n\
+         stdout:\n{}\nstderr:\n{}",
+        run.stdout, run.stderr
+    );
+}
