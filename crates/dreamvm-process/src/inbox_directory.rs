@@ -1,360 +1,432 @@
 //! Cross-scheduler process addressing.
 //!
-//! Each live process publishes its owning scheduler and cloneable
-//! [`InboxProducer`] here. A sender on another scheduler can clone the producer
-//! without borrowing the owner's `ProcessTable`, release the shard lock, and
-//! stage the delivery directly into the process inbox.
+//! Each live process in a multi-scheduler VM publishes its owning scheduler
+//! and cloneable [`InboxProducer`] through this facade. [`InboxDirectory`] and
+//! [`crate::LiveSet`] share the same sixteen publication shards, so fresh
+//! publication and close change route and liveness under one exact-pid lock.
+//! Migration changes the home only after validating the stable producer under
+//! that same lock.
 //!
-//! Entries are published synchronously at spawn and migration installation,
-//! updated when ownership moves, and removed at process exit. The map is
-//! sharded by pid. A single-scheduler VM does not install the directory, so it
-//! never pays a lookup or shard-lock cost.
+//! A single-scheduler VM does not construct this facade. Its shared live set
+//! therefore allocates neither route maps nor producer entries.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-use dreamvm_term::{Pid, VmIdentityDomain};
+use dreamvm_term::Pid;
 
 use crate::inbox::InboxProducer;
+use crate::live_set::{PreparedRouteHomeUpdate, RouteUpdateError, SharedLiveSet};
 
-/// Number of shards. A small power of two keeps the index (`pid.id() % SHARDS`)
-/// a cheap mask and bounds lock contention. Mirrors `MigrationOverride`'s
-/// `OVERRIDE_SHARDS`.
-const DIRECTORY_SHARDS: usize = 16;
+/// Failure to seed or update a cross-scheduler process route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboxDirectoryUpdateError {
+    /// The exact local pid has no live membership in this publication domain.
+    NotLive,
+    /// A migration update found no existing route for the live pid.
+    MissingRoute,
+    /// The update supplied a different producer from the migration-stable one.
+    StaleProducer,
+    /// Route storage was not enabled for this publication domain.
+    RoutesDisabled,
+    /// The route map could not reserve space for a new entry.
+    Capacity,
+}
 
-/// A directory entry: the process's `(home_scheduler_index, producer_handle)`.
-/// The `home` is published synchronously with the producer (see [`InboxDirectory`]).
-type DirectoryEntry = (usize, Arc<InboxProducer>);
+impl std::fmt::Display for InboxDirectoryUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::NotLive => "the pid is not live in this publication domain",
+            Self::MissingRoute => "the live pid has no cross-scheduler route",
+            Self::StaleProducer => "the route update supplied a stale inbox producer",
+            Self::RoutesDisabled => "cross-scheduler routes are disabled",
+            Self::Capacity => "the route map could not reserve an entry",
+        };
+        f.write_str(message)
+    }
+}
 
-/// The sharded local-pid identity -> `Arc<InboxProducer>` cross-scheduler map.
+impl std::error::Error for InboxDirectoryUpdateError {}
+
+impl From<RouteUpdateError> for InboxDirectoryUpdateError {
+    fn from(value: RouteUpdateError) -> Self {
+        match value {
+            RouteUpdateError::NotLive => Self::NotLive,
+            RouteUpdateError::MissingRoute => Self::MissingRoute,
+            RouteUpdateError::StaleProducer => Self::StaleProducer,
+            RouteUpdateError::RoutesDisabled => Self::RoutesDisabled,
+            RouteUpdateError::Capacity => Self::Capacity,
+        }
+    }
+}
+
+/// The cross-scheduler routing facade for one VM publication domain.
 ///
-/// `Arc`-shared across every sibling `ProcessTable` via the scheduler
-/// `Environment`. See the module docs for the lifecycle and the N=1 fast path.
+/// Construction takes the VM's existing live-set handle rather than a bare
+/// identity domain. That makes it impossible for scheduler assembly to create
+/// an independently locked route mirror for the same pids.
 pub struct InboxDirectory {
-    domain: VmIdentityDomain,
-    /// Per-shard `(id, serial) -> (home, producer)` maps. Empty until the first cross-
-    /// scheduler-reachable process is published (never, at `+S 1`).
-    ///
-    /// The `home` is the 0-based owning-scheduler index of the process, published
-    /// SYNCHRONOUSLY with the producer (at spawn and at migration-install), so it
-    /// is authoritative the instant the process exists -- UNLIKE the pure-resolver
-    /// `home_of` + the `MigrationOverride`, whose spawn-residency entry lags until
-    /// the slot-tail `drain_spawn_intents`. Decoupled delivery posts a `Wake` to
-    /// THIS home so the hint reaches the scheduler the process is actually resident
-    /// on, closing the spawn-window race (a message to a just-spawned child whose
-    /// pure home is a different scheduler would otherwise wake the wrong one and
-    /// strand the parked child).
-    // This directory contains local processes only, so the key deliberately
-    // matches the VM's internal-pid identity: `(id, serial)`. A local pid that
-    // crossed distribution may carry a wire node alias and live creation, but
-    // OTP decodes it back to the same internal pid. Keeping node/creation out
-    // of this local-only index preserves that identity across the wire seam.
-    shards: Vec<RwLock<HashMap<u64, DirectoryEntry>>>,
-    /// Total live entries across all shards, used for diagnostics and the
-    /// removal fast path. Lookup always consults its shard because insertion
-    /// publishes the map entry immediately before incrementing this count.
-    len: AtomicUsize,
+    live_set: SharedLiveSet,
 }
 
 impl InboxDirectory {
+    /// Enable and expose routes on the supplied VM-shared live set.
+    pub fn new(live_set: SharedLiveSet) -> Self {
+        live_set.enable_routes();
+        Self { live_set }
+    }
+
     /// Compile-time ownership contract for cross-scheduler inbox addressing.
     pub(crate) fn assert_detached_root_contract(&self) {
-        let Self {
-            domain,
-            shards,
-            len,
-        } = self;
-        let _: &VmIdentityDomain = domain;
-        let _: &Vec<RwLock<HashMap<u64, DirectoryEntry>>> = shards;
-        let _: &AtomicUsize = len;
+        let Self { live_set } = self;
+        let _: &SharedLiveSet = live_set;
+        let _: fn(&crate::live_set::LiveSet) = crate::live_set::LiveSet::assert_gc_field_contract;
         let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
     }
 
-    /// Create an empty directory (no entries; the resident fast path applies).
-    pub fn new(domain: VmIdentityDomain) -> Self {
-        let mut shards = Vec::with_capacity(DIRECTORY_SHARDS);
-        for _ in 0..DIRECTORY_SHARDS {
-            shards.push(RwLock::new(HashMap::new()));
-        }
-        InboxDirectory {
-            domain,
-            shards,
-            len: AtomicUsize::new(0),
-        }
+    pub(crate) fn shares_live_set(&self, live_set: &SharedLiveSet) -> bool {
+        Arc::ptr_eq(&self.live_set, live_set)
     }
 
-    #[inline]
-    fn shard_index(pid: &Pid) -> usize {
-        (pid.id() as usize) % DIRECTORY_SHARDS
-    }
-
-    #[inline]
-    fn local_key(&self, pid: &Pid) -> Option<u64> {
-        let (id, serial) = pid.local_parts(&self.domain)?;
-        Some((id as u64) | ((serial as u64) << 32))
-    }
-
-    /// `true` when the aggregate entry count is zero.
+    /// `true` when the aggregate route count is zero.
     ///
-    /// This is diagnostic and supports the owner-serialized removal fast path;
-    /// callers must not use it as a concurrent lookup publication barrier.
+    /// This count is diagnostic. Lookup always consults the exact shard and
+    /// never treats the count as a publication barrier.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len.load(Ordering::Acquire) == 0
+        self.live_set.route_len() == 0
     }
 
-    /// Total live producer entries (diagnostics / tests).
+    /// Total live producer routes (diagnostics and tests).
     pub fn len(&self) -> usize {
-        self.len.load(Ordering::Acquire)
+        self.live_set.route_len()
     }
 
-    /// The receiver's `(home, producer)`, or `None` when no entry exists (the
-    /// resident path applies, or the pid is gone). Clones the entry out so the
-    /// caller stages + posts the `Wake` without holding the shard lock.
+    /// Return the receiver's `(home, producer)`, if the exact pid is live and
+    /// cross-scheduler reachable.
     ///
-    /// This deliberately does not speculate from [`Self::is_empty`]. A setter
-    /// inserts under the shard write lock before incrementing the diagnostic
-    /// count, so the shard lock is the publication boundary.
+    /// The producer is cloned while holding the pid's shared publication shard
+    /// and returned after releasing it. Fresh publication and close update
+    /// membership and this route under that same lock.
     #[inline]
-    pub fn get(&self, pid: &Pid) -> Option<DirectoryEntry> {
-        let key = self.local_key(pid)?;
-        let shard = &self.shards[Self::shard_index(pid)];
-        let guard = shard
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&key).cloned()
+    pub fn get(&self, pid: &Pid) -> Option<(usize, Arc<InboxProducer>)> {
+        self.live_set.route(pid)
     }
 
-    /// Publish the local pid's `(id, serial) -> (home, producer)` entry (at
-    /// spawn / `install_migrated`).
-    /// Overwrites a prior entry; the producer handle is migration-stable, so a
-    /// re-publish on migration re-inserts the SAME `Arc` and refreshes `home` to
-    /// the new owning scheduler.
+    /// Seed a route for an already-live process or refresh its home.
     ///
-    /// # Panics
+    /// Scheduler-set assembly uses the insertion form for processes created
+    /// before cross-scheduler wiring. A later update is accepted only for the
+    /// same migration-stable producer. Fresh runtime spawn uses the prepared
+    /// joint publication transaction instead of this method.
     ///
-    /// Panics if `pid` carries local parts from a different VM identity
-    /// domain than the one this directory is bound to. Every pid published
-    /// here is a spawn or migration target of this VM, so a foreign-domain
-    /// pid indicates a caller bug upstream, not a reachable runtime
-    /// condition.
-    pub fn set(&self, pid: &Pid, home: usize, producer: Arc<InboxProducer>) {
-        let key = self
-            .local_key(pid)
-            .expect("an inbox directory only accepts its VM's exact local pids");
-        let shard = &self.shards[Self::shard_index(pid)];
-        let mut guard = shard
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.insert(key, (home, producer)).is_none() {
-            self.len.fetch_add(1, Ordering::AcqRel);
-        }
+    /// # Errors
+    ///
+    /// Returns [`InboxDirectoryUpdateError`] when the pid is not live, route
+    /// storage is disabled, a prior route has a different producer, or the
+    /// route map cannot reserve capacity.
+    pub fn set(
+        &self,
+        pid: &Pid,
+        home: usize,
+        producer: Arc<InboxProducer>,
+    ) -> Result<(), InboxDirectoryUpdateError> {
+        self.live_set
+            .set_route(pid, home, producer)
+            .map_err(Into::into)
     }
 
-    /// Scrub `pid`'s entry at process exit (the same path that removes the
-    /// `Process` from its table). A no-op for a pid that was never published
-    /// (e.g. every pid at `+S 1`).
-    pub fn remove(&self, pid: &Pid) {
-        // Fast path: nothing to scrub if no entry was ever published. Avoids a
-        // write lock on every process exit at N=1.
-        if self.is_empty() {
-            return;
-        }
-        let Some(key) = self.local_key(pid) else {
-            return;
-        };
-        let shard = &self.shards[Self::shard_index(pid)];
-        let mut guard = shard
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.remove(&key).is_some() {
-            self.len.fetch_sub(1, Ordering::AcqRel);
-        }
+    /// Update a migrated process's home without admitting a missing route.
+    #[cfg(test)]
+    pub(crate) fn update_home(
+        &self,
+        pid: &Pid,
+        home: usize,
+        producer: &Arc<InboxProducer>,
+    ) -> Result<(), InboxDirectoryUpdateError> {
+        self.live_set
+            .prepare_route_home_update(pid, producer)
+            .map_err(InboxDirectoryUpdateError::from)?
+            .publish(home);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_home_update(
+        &self,
+        pid: &Pid,
+        producer: &Arc<InboxProducer>,
+    ) -> Result<PreparedRouteHomeUpdate<'_>, InboxDirectoryUpdateError> {
+        self.live_set
+            .prepare_route_home_update(pid, producer)
+            .map_err(Into::into)
+    }
+
+    /// Remove live membership and the optional route as one shard transition.
+    ///
+    /// Process exit normally enters through [`crate::LiveSet::remove`] while
+    /// holding the alias-registry lifecycle lock. This facade retains the same
+    /// complete removal operation for direct directory users and tests.
+    pub fn remove(&self, pid: &Pid) -> bool {
+        self.live_set.remove(pid)
     }
 }
 
 impl std::fmt::Debug for InboxDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InboxDirectory")
-            .field("entries", &self.len.load(Ordering::Acquire))
-            .field("shards", &self.shards.len())
+            .field("entries", &self.len())
+            .field("shards", &crate::LiveSet::NUM_SHARDS)
             .finish()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Term;
+    use crate::live_set::{PublicationReservationError, new_shared};
+    use dreamvm_term::{Term, VmIdentityDomain};
 
     fn pid(domain: &VmIdentityDomain, n: u32) -> Pid {
         domain.mint_pid(n, 0).expect("valid local test pid")
     }
 
-    /// A contained panic that unwound while holding a shard lock must not make
-    /// the directory unusable for every later caller.
-    ///
-    /// The directory is on the cross-scheduler delivery path, so the next
-    /// acquisition is a scheduler thread outside any `catch_unwind`. Its
-    /// critical sections are plain map operations, which is why recovery is
-    /// correct rather than a guess; see the "Mutex poisoning" section of
-    /// `docs/stewardship/resilience.md`.
-    #[test]
-    fn a_poisoned_shard_still_publishes_and_resolves_entries() {
-        let domain = VmIdentityDomain::new();
-        let dir = Arc::new(InboxDirectory::new(domain.clone()));
-        let target = pid(&domain, 3);
-        dir.set(&target, 0, crate::inbox::Inbox::new().producer());
+    fn publication_views(domain: &VmIdentityDomain) -> (SharedLiveSet, Arc<InboxDirectory>) {
+        let live_set = new_shared(domain.clone());
+        let directory = Arc::new(InboxDirectory::new(Arc::clone(&live_set)));
+        (live_set, directory)
+    }
 
-        let poisoner = Arc::clone(&dir);
-        let poisoned = pid(&domain, 3);
-        let panicked = std::thread::spawn(move || {
-            let _guard = poisoner.shards[InboxDirectory::shard_index(&poisoned)]
-                .write()
-                .unwrap();
-            panic!("contained panic while holding an inbox directory shard");
-        })
-        .join();
+    fn publish(live_set: &SharedLiveSet, target: &Pid, home: usize, producer: Arc<InboxProducer>) {
+        live_set
+            .prepare_publication(target, Some((home, producer)))
+            .expect("fresh publication reserves both entries")
+            .publish();
+    }
+
+    #[test]
+    fn prepared_publication_is_visible_through_both_facades() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 7);
+        let inbox = crate::inbox::Inbox::new();
+        let producer = inbox.producer();
+
+        publish(&live_set, &target, 2, Arc::clone(&producer));
+
+        assert!(live_set.contains(&target));
+        assert_eq!(live_set.publication_presence(&target), (true, true));
+        assert_eq!(directory.len(), 1);
+        let (home, found) = directory.get(&target).expect("route published");
+        assert_eq!(home, 2);
+        assert!(Arc::ptr_eq(&found, &producer));
+    }
+
+    #[test]
+    fn a_poisoned_publication_shard_still_serves_both_facades() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 8);
+        let producer = crate::inbox::Inbox::new().producer();
+        publish(&live_set, &target, 0, Arc::clone(&producer));
+
+        let poisoner = Arc::clone(&live_set);
+        let poisoned = target.clone();
+        let panicked =
+            std::thread::spawn(move || poisoner.poison_publication_shard(&poisoned)).join();
         assert!(panicked.is_err(), "the helper thread must have panicked");
 
-        assert!(dir.get(&target).is_some());
-        dir.set(&pid(&domain, 4), 1, crate::inbox::Inbox::new().producer());
-        assert_eq!(dir.len(), 2);
-        dir.remove(&target);
-        assert!(dir.get(&target).is_none());
-        assert_eq!(dir.len(), 1);
+        assert!(live_set.contains(&target));
+        directory
+            .update_home(&target, 1, &producer)
+            .expect("route update recovers the poisoned shard");
+        assert_eq!(directory.get(&target).map(|(home, _)| home), Some(1));
+        assert!(directory.remove(&target));
+        assert_eq!(live_set.publication_presence(&target), (false, false));
     }
 
     #[test]
-    fn empty_directory_is_the_resident_fast_path() {
+    fn failed_reservation_publishes_neither_half() {
         let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        assert!(dir.is_empty());
-        assert!(dir.get(&pid(&domain, 1)).is_none());
-        assert_eq!(dir.len(), 0);
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 11);
+        live_set.fail_next_publication_reservation();
+
+        let result =
+            live_set.prepare_publication(&target, Some((0, crate::inbox::Inbox::new().producer())));
+
+        assert!(matches!(result, Err(PublicationReservationError::Capacity)));
+        assert_eq!(live_set.publication_presence(&target), (false, false));
+        assert_eq!(live_set.len(), 0);
+        assert_eq!(directory.len(), 0);
     }
 
     #[test]
-    fn lookup_does_not_treat_the_entry_count_as_a_publication_barrier() {
+    fn dropping_a_prepared_publication_publishes_nothing() {
         let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let target = pid(&domain, 17);
-        let key = dir.local_key(&target).expect("local pid");
-        let shard = &dir.shards[InboxDirectory::shard_index(&target)];
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 12);
+        let prepared = live_set
+            .prepare_publication(&target, Some((0, crate::inbox::Inbox::new().producer())))
+            .expect("reservation succeeds");
+        drop(prepared);
+
+        assert_eq!(live_set.publication_presence(&target), (false, false));
+        assert!(directory.is_empty());
+    }
+
+    #[test]
+    fn scheduler_seed_requires_live_membership() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 3);
         let producer = crate::inbox::Inbox::new().producer();
 
-        // Reproduce set's short window after the map insert and before the
-        // diagnostic count increment. A lookup must consult the shard rather
-        // than incorrectly reporting the published target absent.
-        shard
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, (3, Arc::clone(&producer)));
-        assert_eq!(dir.len(), 0, "the simulated setter has not counted yet");
-        let (home, found) = dir.get(&target).expect("map entry is authoritative");
+        assert_eq!(
+            directory.set(&target, 0, Arc::clone(&producer)),
+            Err(InboxDirectoryUpdateError::NotLive)
+        );
+        live_set.insert(target.clone());
+        directory
+            .set(&target, 0, Arc::clone(&producer))
+            .expect("assembly seeds an already-live process");
+        assert_eq!(live_set.publication_presence(&target), (true, true));
+    }
+
+    #[test]
+    fn migration_updates_home_and_rejects_a_stale_producer() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory) = publication_views(&domain);
+        let observer = InboxDirectory::new(Arc::clone(&live_set));
+        let target = pid(&domain, 5);
+        let inbox = crate::inbox::Inbox::new();
+        let producer = inbox.producer();
+        publish(&live_set, &target, 0, Arc::clone(&producer));
+
+        directory
+            .update_home(&target, 3, &producer)
+            .expect("migration retains the stable producer");
+        assert_eq!(observer.get(&target).map(|(home, _)| home), Some(3));
+        assert_eq!(directory.len(), 1, "migration does not add a route");
+
+        let stale = crate::inbox::Inbox::new().producer();
+        assert_eq!(
+            directory.update_home(&target, 1, &stale),
+            Err(InboxDirectoryUpdateError::StaleProducer)
+        );
+        let (home, found) = directory.get(&target).expect("old route retained");
         assert_eq!(home, 3);
         assert!(Arc::ptr_eq(&found, &producer));
     }
 
     #[test]
-    fn set_then_get_returns_the_same_producer_handle() {
+    fn close_removes_membership_and_route_together() {
         let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let inbox = crate::inbox::Inbox::new();
-        let producer = inbox.producer();
-        dir.set(&pid(&domain, 7), 0, Arc::clone(&producer));
-        assert!(!dir.is_empty());
-        assert_eq!(dir.len(), 1);
-        let (home, got) = dir.get(&pid(&domain, 7)).expect("entry present");
-        assert_eq!(home, 0, "the published home is returned");
-        assert!(
-            Arc::ptr_eq(&got, &producer),
-            "the directory hands back the same producer Arc",
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 9);
+        publish(&live_set, &target, 1, crate::inbox::Inbox::new().producer());
+
+        assert!(directory.remove(&target));
+        assert_eq!(live_set.publication_presence(&target), (false, false));
+        assert!(live_set.is_empty());
+        assert!(directory.is_empty());
+        assert!(!directory.remove(&target));
+    }
+
+    #[test]
+    fn cross_scheduler_facade_observes_publication_from_another_thread() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory_a) = publication_views(&domain);
+        let directory_b = Arc::new(InboxDirectory::new(Arc::clone(&live_set)));
+        let target = pid(&domain, 17);
+        let producer = crate::inbox::Inbox::new().producer();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let published = Arc::new(std::sync::Barrier::new(2));
+
+        let writer_live = Arc::clone(&live_set);
+        let writer_target = target.clone();
+        let writer_producer = Arc::clone(&producer);
+        let writer_start = Arc::clone(&start);
+        let writer_published = Arc::clone(&published);
+        let writer = std::thread::spawn(move || {
+            writer_start.wait();
+            publish(&writer_live, &writer_target, 4, writer_producer);
+            writer_published.wait();
+        });
+
+        start.wait();
+        published.wait();
+        let (home, found) = directory_b.get(&target).expect("sibling route visible");
+        assert_eq!(home, 4);
+        assert!(Arc::ptr_eq(&found, &producer));
+        assert!(directory_a.shares_live_set(&live_set));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_readers_observe_no_half_visible_transition() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 21);
+        let producer = crate::inbox::Inbox::new().producer();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let live_set = Arc::clone(&live_set);
+                let target = target.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..10_000 {
+                        let (live, routed) = live_set.publication_presence(&target);
+                        assert_eq!(live, routed, "one shard read cannot see half state");
+                    }
+                })
+            })
+            .collect();
+
+        barrier.wait();
+        for _ in 0..2_000 {
+            publish(&live_set, &target, 0, Arc::clone(&producer));
+            assert!(directory.remove(&target));
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert_eq!(live_set.publication_presence(&target), (false, false));
+    }
+
+    #[test]
+    fn exact_current_source_erased_pid_uses_the_same_route() {
+        let domain = VmIdentityDomain::new();
+        let (live_set, directory) = publication_views(&domain);
+        let internal = pid(&domain, 25);
+        publish(
+            &live_set,
+            &internal,
+            2,
+            crate::inbox::Inbox::new().producer(),
         );
-        // Staging through the fetched handle reaches the owning inbox.
-        got.stage_message(Term::int(42), None);
-        let mut inbox = inbox;
-        inbox.ingest();
-        assert_eq!(inbox.message_len(), 1);
-    }
-
-    #[test]
-    fn remove_scrubs_and_restores_the_fast_path() {
-        let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let inbox = crate::inbox::Inbox::new();
-        dir.set(&pid(&domain, 3), 0, inbox.producer());
-        assert_eq!(dir.len(), 1);
-        dir.remove(&pid(&domain, 3));
-        assert!(dir.is_empty(), "scrub restores the empty fast path");
-        assert!(dir.get(&pid(&domain, 3)).is_none());
-    }
-
-    #[test]
-    fn re_set_same_pid_does_not_double_count() {
-        let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let inbox = crate::inbox::Inbox::new();
-        dir.set(&pid(&domain, 5), 0, inbox.producer());
-        dir.set(&pid(&domain, 5), 1, inbox.producer()); // re-publish (e.g. migration install) refreshes home
-        assert_eq!(dir.len(), 1, "overwrite does not bump the live count");
-        dir.remove(&pid(&domain, 5));
-        assert_eq!(dir.len(), 0);
-    }
-
-    #[test]
-    fn exact_current_source_erased_pid_uses_the_same_directory_entry() {
-        let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let inbox = crate::inbox::Inbox::new();
-        let internal = pid(&domain, 9);
-        dir.set(&internal, 2, inbox.producer());
 
         let source_erased = domain
             .classify_pid(internal.to_erly(), None)
             .expect("exact-current source-erased pid");
-        assert_eq!(
-            dir.get(&source_erased).map(|(home, _)| home),
-            Some(2),
-            "VM-bound classification recovers the existing local directory key"
-        );
-        dir.remove(&source_erased);
-        assert!(dir.is_empty());
+        assert_eq!(directory.get(&source_erased).map(|(home, _)| home), Some(2));
     }
 
     #[test]
-    fn distinct_pids_route_to_their_own_producers() {
+    fn fetched_producer_stages_into_the_owning_inbox() {
         let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let a = crate::inbox::Inbox::new();
-        let b = crate::inbox::Inbox::new();
-        dir.set(&pid(&domain, 1), 0, a.producer());
-        dir.set(&pid(&domain, 2), 1, b.producer());
-        assert_eq!(dir.len(), 2);
-        // A message for pid(1) reaches a, not b.
-        dir.get(&pid(&domain, 1))
-            .expect("a")
+        let (live_set, directory) = publication_views(&domain);
+        let target = pid(&domain, 31);
+        let mut inbox = crate::inbox::Inbox::new();
+        let producer = inbox.producer();
+        publish(&live_set, &target, 0, producer);
+
+        directory
+            .get(&target)
+            .expect("route exists")
             .1
-            .stage_message(Term::int(1), None);
-        let (mut a, mut b) = (a, b);
-        a.ingest();
-        b.ingest();
-        assert_eq!(a.message_len(), 1);
-        assert_eq!(b.message_len(), 0);
-    }
-
-    #[test]
-    fn remove_of_unpublished_pid_is_a_noop() {
-        let domain = VmIdentityDomain::new();
-        let dir = InboxDirectory::new(domain.clone());
-        let inbox = crate::inbox::Inbox::new();
-        dir.set(&pid(&domain, 1), 0, inbox.producer());
-        dir.remove(&pid(&domain, 99)); // never published
-        assert_eq!(dir.len(), 1, "scrubbing an absent pid leaves the count");
+            .stage_message(Term::int(42), None);
+        inbox.ingest();
+        assert_eq!(inbox.message_len(), 1);
     }
 }

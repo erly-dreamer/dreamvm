@@ -37528,6 +37528,7 @@ mod tests {
             std::sync::Arc::clone(&atom_table),
             process_table.identity_domain().clone(),
         );
+        receiver_table.set_live_set(process_table.live_set_handle());
         let receiver = receiver_table.spawn(SpawnOpts::default());
         // A process may trace to the receiver itself. This is the case that
         // would deadlock if prepare held the receiver's producer mutex across
@@ -37535,17 +37536,18 @@ mod tests {
         // directly observable in one mailbox.
         let process_tracer = receiver.clone();
         let sequence_tracer = process_table.spawn(SpawnOpts::default());
-        let directory =
-            std::sync::Arc::new(InboxDirectory::new(process_table.identity_domain().clone()));
-        directory.set(
-            &receiver,
-            1,
-            receiver_table
-                .get(&receiver)
-                .expect("receiver")
-                .inbox
-                .producer(),
-        );
+        let directory = std::sync::Arc::new(InboxDirectory::new(process_table.live_set_handle()));
+        directory
+            .set(
+                &receiver,
+                1,
+                receiver_table
+                    .get(&receiver)
+                    .expect("receiver")
+                    .inbox
+                    .producer(),
+            )
+            .expect("receiver is live");
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
         let receiver_home = receiver.clone();

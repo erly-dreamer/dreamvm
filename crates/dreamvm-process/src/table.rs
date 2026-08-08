@@ -121,7 +121,7 @@ use erly_symbols::{Atom as ErlAtom, NodeName};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
-use crate::live_set::SharedLiveSet;
+use crate::live_set::{PublicationReservationError, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
@@ -2696,13 +2696,12 @@ pub struct ProcessTable {
     /// sibling scheduler reports `false`, and [`Self::try_route_cross_sched`]
     /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
     cross_sched: Option<CrossSchedOutbox>,
-    /// The shared `pid -> Arc<InboxProducer>` cross-scheduler addressing map.
-    /// `None` at `+S 1` (the resident `&mut` delivery path is authoritative,
-    /// zero population cost);
-    /// `Some` when the `Environment` installs the shared directory at N>1. This
-    /// table publishes its resident processes' producer handles here at spawn /
-    /// `install_migrated` and scrubs them at exit, so any sender on any scheduler
-    /// can reach a receiver's `Inbox` without `&mut` on this table.
+    /// The cross-scheduler addressing facade over this table's shared live-set
+    /// publication shards. `None` at `+S 1`, where the resident `&mut` delivery
+    /// path is authoritative and route storage stays disabled. `Some` when the
+    /// scheduler set enables routes at N>1. Fresh publication and exit change
+    /// liveness plus the `(home, producer)` route together; migration changes
+    /// only the home after the destination seats the process.
     inbox_directory: Option<Arc<InboxDirectory>>,
     /// Optional ordinary receive-trace hook, called after a term becomes
     /// visible in a traced process's mailbox.
@@ -5208,13 +5207,14 @@ impl ProcessTable {
         // delivery path" rule prevents. It would break per-sender FIFO across a
         // co-residency-flip migration.
         //
-        // Gated on a directory being installed: at `+S 1` no producer is ever
-        // staged into (`inbox_directory` is `None`), so this is skipped and the
-        // path stays byte-identical. At N>1 the fold is a single relaxed atomic
-        // load on the overwhelmingly-common nothing-staged path (`take_staged`),
-        // and only touches the producer lock when a cross-scheduler entry is
-        // genuinely in flight. `ingest` is a no-op when the target is absent
-        // (dead) -- the OTP dead-pid drop below is unaffected.
+        // Gated on a directory being installed: at `+S 1` the producer slot
+        // remains uninitialized (`inbox_directory` is `None`), so this is
+        // skipped and the path stays byte-identical. At N>1 an uninitialized
+        // slot also bypasses `InboxProducer::take_staged`; once initialized, an
+        // empty producer performs one Acquire load and avoids its mutex. The
+        // mutex is touched only when a cross-scheduler entry is genuinely in
+        // flight. `ingest` is a no-op when the target is absent (dead), so the
+        // OTP dead-pid drop below is unaffected.
         if self.inbox_directory.is_some() {
             self.ingest(&target);
         }
@@ -5568,10 +5568,19 @@ impl ProcessTable {
     /// a clone into every sibling table at N>1, so a sender on any scheduler can
     /// resolve a receiver's `Arc<InboxProducer>` without `&mut` on the owning
     /// table. Not installed at `+S 1` (the resident path is authoritative; no
-    /// population cost). Idempotent re-publish is safe (the producer handle is
-    /// migration-stable). Must be called before spawning into this table for the
-    /// directory to see those processes.
+    /// population cost). The directory must use this table's exact live-set
+    /// backing. Must be called before spawning into this table; scheduler-set
+    /// assembly explicitly seeds routes for any process created earlier.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `directory` does not use this table's exact live-set
+    /// backing. Scheduler assembly must wire both facades from one VM handle.
     pub fn install_inbox_directory(&mut self, directory: Arc<InboxDirectory>) {
+        assert!(
+            directory.shares_live_set(&self.live_set),
+            "an inbox directory must share this table's live publication backing"
+        );
         self.inbox_directory = Some(directory);
     }
 
@@ -6020,9 +6029,10 @@ impl ProcessTable {
     /// - Signals fold verbatim (arrival-ordered against the messages).
     ///
     /// Called at every point a process is about to observe its inbox (the interp
-    /// signal drain) and when a `Wake` hint schedules it. Nothing-staged is the
-    /// fast path (one relaxed atomic load in `take_staged`); at `+S 1` no producer
-    /// is ever written, so this is a no-op -- byte-identical to the pre-split path.
+    /// signal drain) and when a `Wake` hint schedules it. With an initialized
+    /// producer, the empty path performs one Acquire load and avoids the producer
+    /// mutex. At `+S 1`, the producer slot remains uninitialized, so
+    /// `Inbox::take_staged` bypasses `InboxProducer::take_staged` entirely.
     pub fn ingest(&mut self, pid: &Pid) {
         let _ = self.ingest_with_activity(pid);
     }
@@ -6447,10 +6457,12 @@ impl ProcessTable {
     /// the per-scheduler `PortTable`, not on `Process`) before granting a
     /// `MigrateRequest`.
     ///
-    /// The override directory write (`pid -> thief_home`) and the `Task` pack are
-    /// the caller's responsibility -- this method moves only the `Process` record;
+    /// The migration-override write (`pid -> thief_home`) and the `Task` pack are
+    /// the caller's responsibility. This method moves only the `Process` record;
     /// the scheduler sequences the full handoff (pack task, pack process, publish
     /// override, route the `Migrate` signal) in one drain pass under its `&mut`.
+    /// [`Self::install_migrated`] updates the shared producer route only after
+    /// the destination process record is seated.
     pub fn pack_for_migration(&mut self, pid: &Pid) -> Option<MigratingProcess> {
         let key = self.packed_local_pid_key(pid)?;
         match self.processes.get_by_key(key) {
@@ -6501,16 +6513,13 @@ impl ProcessTable {
     ///
     /// # Panics
     ///
-    /// Panics on any of four same-VM / handoff invariants a legitimate
-    /// migration handoff always satisfies: `migrating`'s pid carries this
-    /// VM's local parts (a process only ever migrates within its own VM's
-    /// identity domain); its admission reservation `belongs_to`
-    /// this table's `process_admission`; any carried dist-spawn-reply
-    /// migration state's registry is this table's `dist_spawn_cleanup`
-    /// (`Arc::ptr_eq`); and no resident process already occupies the pid's
-    /// slot (the origin's [`Self::pack_for_migration`] removed it before
-    /// handoff, so a live occupant here would mean the pid was reused or
-    /// migrated twice).
+    /// Panics when a same-VM or handoff invariant is broken: `migrating`'s pid
+    /// does not carry this VM's local parts; its admission reservation does not
+    /// belong to this table's `process_admission`; carried distributed-spawn
+    /// reply state names a different cleanup registry; or a resident process
+    /// already occupies the pid's slot. With a multi-scheduler directory
+    /// installed, it also panics when assembly omitted the scheduler home or
+    /// the process no longer has its exact migration-stable route and producer.
     pub fn install_migrated(&mut self, migrating: MigratingProcess) {
         let (mut process, admission, dist_spawn_migration) = migrating.into_parts();
         let pid = process.pid.clone();
@@ -6531,18 +6540,24 @@ impl ProcessTable {
             self.processes.get_by_key(key).is_none(),
             "a migrated process cannot replace a resident process"
         );
+        let directory = self.inbox_directory.as_ref().map(Arc::clone);
+        let home = self.cross_sched_home();
+        let route_update = directory.as_ref().map(|directory| {
+            let home = home.expect("an installed inbox directory requires a scheduler home");
+            let producer = process.inbox.producer();
+            (
+                directory
+                    .prepare_home_update(&pid, &producer)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "a migrated process must retain its exact live route and producer: {error}"
+                        )
+                    }),
+                home,
+            )
+        });
         if !process.pending_work_limits().is_empty() {
             self.pending_work_limited_processes.insert(key);
-        }
-        // Decoupled-delivery (ADR 0022): re-publish the migrated process's
-        // producer into the shared directory + REFRESH its home to this scheduler
-        // (the process just moved here), so a `Wake` posted after this reaches the
-        // right scheduler. Idempotent -- the producer handle is migration-stable,
-        // so this re-inserts the SAME `Arc` (the directory's re-set does not
-        // double-count).
-        let home = self.cross_sched_home();
-        if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
-            dir.set(&process.pid, home, process.inbox.producer());
         }
         // Re-arm a migrated `receive ... after T` timer on THIS scheduler's wheel.
         // `pack_for_migration` cancelled the origin entry and cleared the ref but
@@ -6562,6 +6577,13 @@ impl ProcessTable {
             process.receive_timer = Some(timer_ref);
         }
         self.processes.insert(key, process);
+        if let Some((route_update, home)) = route_update {
+            // The exact publication shard remains locked from validation until
+            // the destination resident is seated. Readers therefore resolve
+            // either the old complete home or the new complete home, never a
+            // route whose destination table is not ready.
+            route_update.publish(home);
+        }
         if dist_spawn_migration.is_some() {
             // Node-down may have crossed the migration handoff through the
             // separate distribution inbox. The reservation keeps quarantine
@@ -6609,16 +6631,23 @@ impl ProcessTable {
             permit.belongs_to(&self.process_admission),
             "a reserved process can only be installed in its originating VM"
         );
+        let publication_owner = Arc::clone(&self.live_set);
+        let route = self.inbox_directory.as_ref().map(|_| {
+            let home = self
+                .cross_sched_home()
+                .expect("an installed inbox directory requires a scheduler home");
+            (home, process.inbox.producer())
+        });
+        let publication = publication_owner
+            .prepare_publication(&pid, route)
+            .unwrap_or_else(|error| {
+                panic!("a reserved process requires a fresh publication slot: {error:?}")
+            });
         if !process.pending_work_limits().is_empty() {
             self.pending_work_limited_processes.insert(key);
         }
-        let home = self.cross_sched_home();
-        if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
-            dir.set(&process.pid, home, process.inbox.producer());
-        }
-        let exact_pid = process.pid.clone();
         self.processes.insert(key, process);
-        self.live_set.insert(exact_pid);
+        publication.publish();
         permit.commit();
     }
 
@@ -7197,35 +7226,31 @@ impl ProcessTable {
             process.rare_mut().links.insert(p_pid.clone());
         }
 
-        // Decoupled-delivery (ADR 0022): publish the new process's producer
-        // handle + its home (THIS scheduler -- spawn is local) into the shared
-        // directory so a cross-scheduler send can reach it, AND wake the right
-        // scheduler, the instant it exists. Publishing the home here (synchronously
-        // at spawn) is what closes the spawn-window Wake-drop race: the pure
-        // `home_of` resolver would name the child's `pid.id() % N` home, which is
-        // NOT necessarily this scheduler, and its residency override does not
-        // publish until the slot-tail `drain_spawn_intents`. No-op at +S 1
-        // (directory not installed).
-        let spawn_home = self.cross_sched_home();
-        if let (Some(dir), Some(home)) = (&self.inbox_directory, spawn_home) {
-            dir.set(&pid, home, process.inbox.producer());
-        }
+        // Reserve both shared publication entries before installing any local
+        // state. The returned guard owns this pid's exact shard and mutates
+        // neither view until the complete local process state is ready.
+        let publication_owner = Arc::clone(&self.live_set);
+        let route = self.inbox_directory.as_ref().map(|_| {
+            let home = self
+                .cross_sched_home()
+                .expect("an installed inbox directory requires a scheduler home");
+            (home, process.inbox.producer())
+        });
+        let publication = match publication_owner.prepare_publication(&pid, route) {
+            Ok(publication) => publication,
+            Err(PublicationReservationError::Capacity) => return Err(SpawnLimitError),
+            Err(error) => {
+                panic!("a freshly minted pid must have a vacant publication slot: {error:?}")
+            }
+        };
 
         self.processes.insert(local_key, process);
         if pending_spawn {
             self.pending_work.spawn_intents.publish(&pid);
         }
-        admission.commit();
         if has_pending_work_limits {
             self.pending_work_limited_processes.insert(local_key);
         }
-
-        // Record the pid in the node-global live set (K-A chunk 5f), so a
-        // cross-scheduler `is_process_alive` sees it even when it is later homed
-        // on / stolen onto a sibling. Removed at exit; migration leaves it in
-        // place. The pid is local-node (minted from this node's generator).
-        // The set is sharded so this locks only the pid's own shard.
-        self.live_set.insert(pid.clone());
 
         // Inherit group leader from the parent at spawn time
         // (`erl_create_process` in OTP sets `child->group_leader =
@@ -7287,6 +7312,13 @@ impl ProcessTable {
         {
             parent_proc.rare_mut().links.insert(pid.clone());
         }
+
+        // This is the only fresh-spawn visibility point. Both inserts were
+        // reserved and are now infallible under the retained shard guard. A
+        // one-scheduler table publishes membership only; a scheduler set
+        // publishes membership and its stable-producer route together.
+        publication.publish();
+        admission.commit();
 
         Ok(pid)
     }
@@ -9909,8 +9941,10 @@ impl ProcessTable {
 
             // Keep monitor registration and exit atomic across sibling
             // schedulers: registration checks this live set while holding the
-            // same alias lock. Once the pid leaves the set, a later call reports
-            // `noproc` instead of installing a monitor that can never fire.
+            // same alias lock. Removing it also scrubs the shared route under
+            // the pid's publication shard. Once the pid leaves the set, a later
+            // call reports `noproc` instead of installing a monitor that can
+            // never fire.
             self.live_set.remove(&exact_pid);
             callers
         };
@@ -9929,12 +9963,6 @@ impl ProcessTable {
             self.process_admission.release();
         }
         self.pending_work_limited_processes.remove(&pid_key);
-        // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
-        // the shared directory in the same path that removes the `Process`. No-op
-        // at +S 1, and for a never-published pid.
-        if let Some(dir) = &self.inbox_directory {
-            dir.remove(&exact_pid);
-        }
     }
 
     /// Remove a halt-caller process from the table WITHOUT delivering exit
@@ -10071,12 +10099,6 @@ impl ProcessTable {
             self.process_admission.release();
         }
         self.pending_work_limited_processes.remove(&pid_key);
-        // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
-        // the shared directory in the same path that removes the `Process`. No-op
-        // at +S 1, and for a never-published pid.
-        if let Some(dir) = &self.inbox_directory {
-            dir.remove(&exact_pid);
-        }
     }
 
     fn queue_fiber_apply_cancel(&mut self, pid: &Pid) {
@@ -10597,7 +10619,18 @@ impl ProcessTable {
     /// freshly-created sibling table joins the primary's node-global live set
     /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
     /// single table keeps the set it was constructed with).
+    ///
+    /// # Panics
+    ///
+    /// Panics when a previously installed inbox directory does not use
+    /// `live_set` as its exact publication backing.
     pub fn set_live_set(&mut self, live_set: SharedLiveSet) {
+        if let Some(directory) = &self.inbox_directory {
+            assert!(
+                directory.shares_live_set(&live_set),
+                "a table cannot detach its live set from an installed inbox directory"
+            );
+        }
         self.live_set = live_set;
     }
 
@@ -11678,7 +11711,7 @@ mod tests {
         // outbox home is what spawn publishes as each process's directory home.
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
         t.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
-        let dir = Arc::new(InboxDirectory::new(t.identity_domain().clone()));
+        let dir = Arc::new(InboxDirectory::new(t.live_set_handle()));
         t.install_inbox_directory(Arc::clone(&dir));
 
         // Spawn publishes the resident process's producer into the directory.
@@ -11705,6 +11738,79 @@ mod tests {
         t.exit_process(&pid, ExitReason::Normal);
         assert!(dir.is_empty(), "exit scrubs the producer");
         assert!(dir.get(&pid).is_none());
+    }
+
+    #[test]
+    fn failed_publication_reservation_leaves_no_process_or_route() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let mut table = table();
+        table.set_max_processes(1);
+        let (tx, _rx) = Channel::<CrossSchedSignal>::new();
+        table.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
+        let directory = Arc::new(InboxDirectory::new(table.live_set_handle()));
+        table.install_inbox_directory(Arc::clone(&directory));
+        table.live_set.fail_next_publication_reservation();
+
+        assert_eq!(table.try_spawn(SpawnOpts::default()), Err(SpawnLimitError));
+        assert_eq!(table.len(), 0);
+        assert!(table.live_set.is_empty());
+        assert!(directory.is_empty());
+
+        let pid = table
+            .try_spawn(SpawnOpts::default())
+            .expect("failed publication returns its admission slot");
+        assert!(table.get(&pid).is_some());
+        assert!(table.live_set.contains(&pid));
+        assert!(directory.get(&pid).is_some());
+    }
+
+    #[test]
+    fn migration_publishes_the_new_home_after_destination_seating() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut origin = ProcessTable::new(Arc::clone(&atoms));
+        let mut destination = ProcessTable::with_arc_pid_gen_in_domain(
+            origin.arc_pid_gen(),
+            atoms,
+            origin.identity_domain().clone(),
+        );
+        destination.share_process_admission_with(&origin);
+        destination.set_live_set(origin.live_set_handle());
+        let (origin_tx, _origin_rx) = Channel::<CrossSchedSignal>::new();
+        let (destination_tx, _destination_rx) = Channel::<CrossSchedSignal>::new();
+        origin.install_cross_sched_outbox(
+            0,
+            vec![origin_tx.clone(), destination_tx.clone()],
+            Box::new(|_| 0),
+        );
+        destination.install_cross_sched_outbox(1, vec![origin_tx, destination_tx], Box::new(|_| 1));
+        let directory = Arc::new(InboxDirectory::new(origin.live_set_handle()));
+        origin.install_inbox_directory(Arc::clone(&directory));
+        destination.install_inbox_directory(Arc::clone(&directory));
+
+        let pid = origin.spawn(SpawnOpts::default());
+        let producer = origin.get(&pid).expect("origin resident").inbox.producer();
+        let (home, published) = directory.get(&pid).expect("fresh route");
+        assert_eq!(home, 0);
+        assert!(Arc::ptr_eq(&published, &producer));
+
+        let migrating = origin
+            .pack_for_migration(&pid)
+            .expect("ordinary process can migrate");
+        destination.install_migrated(migrating);
+
+        assert!(origin.get(&pid).is_none());
+        assert!(destination.get(&pid).is_some());
+        assert!(origin.live_set.contains(&pid));
+        assert_eq!(origin.live_set.len(), 1);
+        assert_eq!(directory.len(), 1);
+        let (home, migrated) = directory.get(&pid).expect("migrated route");
+        assert_eq!(home, 1);
+        assert!(Arc::ptr_eq(&migrated, &producer));
     }
 
     #[test]
@@ -12360,7 +12466,8 @@ mod tests {
             atoms,
             sender_table.identity_domain().clone(),
         );
-        let directory = Arc::new(InboxDirectory::new(sender_table.identity_domain().clone()));
+        receiver_table.set_live_set(sender_table.live_set_handle());
+        let directory = Arc::new(InboxDirectory::new(sender_table.live_set_handle()));
         sender_table.install_inbox_directory(Arc::clone(&directory));
         receiver_table.install_inbox_directory(directory);
         let target = receiver_table.spawn(SpawnOpts::default());
@@ -13280,13 +13387,15 @@ mod tests {
             .identity_domain()
             .mint_pid(4242, 0)
             .expect("valid nonresident sibling pid");
+        t.live_set.insert(owner.clone());
 
         // Install a directory so the non-resident branch is reachable, and publish
         // the owner's producer into it (as spawn does at N>1).
         let owner_inbox = Inbox::new();
         let producer = owner_inbox.producer();
-        let dir = std::sync::Arc::new(InboxDirectory::new(t.identity_domain().clone()));
-        dir.set(&owner, 1, std::sync::Arc::clone(&producer));
+        let dir = std::sync::Arc::new(InboxDirectory::new(t.live_set_handle()));
+        dir.set(&owner, 1, std::sync::Arc::clone(&producer))
+            .expect("owner is live");
         t.install_inbox_directory(std::sync::Arc::clone(&dir));
 
         let alias = t
@@ -13352,14 +13461,17 @@ mod tests {
             .identity_domain()
             .mint_pid(4243, 0)
             .expect("valid nonresident sibling pid");
+        sender_table.live_set.insert(owner.clone());
         let alias = sender_table
             .identity_domain()
             .mint_ref([10, 0, 0])
             .expect("valid local alias");
 
         let mut owner_inbox = Inbox::new();
-        let directory = Arc::new(InboxDirectory::new(sender_table.identity_domain().clone()));
-        directory.set(&owner, 1, owner_inbox.producer());
+        let directory = Arc::new(InboxDirectory::new(sender_table.live_set_handle()));
+        directory
+            .set(&owner, 1, owner_inbox.producer())
+            .expect("owner is live");
         sender_table.install_inbox_directory(directory);
         sender_table.insert_alias(alias.clone(), owner);
 
@@ -16919,6 +17031,7 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -16927,14 +17040,15 @@ mod tests {
 
         // The shared producer directory: publish B's receiver so any scheduler
         // resolves its migration-stable producer without B's &mut table.
-        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
         let receiver_producer = sched_b
             .get(&receiver)
             .expect("receiver on B")
             .inbox
             .producer();
         // Publish the receiver at home 1 (B) -- the Wake is posted to THIS home.
-        dir.set(&receiver, 1, Arc::clone(&receiver_producer));
+        dir.set(&receiver, 1, Arc::clone(&receiver_producer))
+            .expect("receiver is live");
 
         // A homes the receiver on B (index 1); install the SAME directory on A.
         let receiver_for_resolver = receiver.clone();
@@ -17003,11 +17117,14 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
         let caller = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
         let producer = sched_b.get(&target).unwrap().inbox.producer();
-        let directory = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
-        directory.set(&target, 1, Arc::clone(&producer));
+        let directory = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        directory
+            .set(&target, 1, Arc::clone(&producer))
+            .expect("target is live");
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
         let target_for_home = target.clone();
@@ -17070,19 +17187,22 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
         let watcher = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
-        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
         dir.set(
             &watcher,
             0,
             sched_a.get(&watcher).expect("watcher").inbox.producer(),
-        );
+        )
+        .expect("watcher is live");
         dir.set(
             &target,
             1,
             sched_b.get(&target).expect("target").inbox.producer(),
-        );
+        )
+        .expect("target is live");
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
         let target_for_home = target.clone();
@@ -17154,6 +17274,7 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17165,13 +17286,14 @@ mod tests {
         assert!(sched_b.send(&receiver, ordinary.clone()));
 
         // Shared producer directory: publish B's receiver at home 1.
-        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
         let receiver_producer = sched_b
             .get(&receiver)
             .expect("receiver on B")
             .inbox
             .producer();
-        dir.set(&receiver, 1, Arc::clone(&receiver_producer));
+        dir.set(&receiver, 1, Arc::clone(&receiver_producer))
+            .expect("receiver is live");
 
         let receiver_for_resolver = receiver.clone();
         sched_a.install_cross_sched_outbox(
@@ -17224,13 +17346,15 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
 
         // The target actually lives on B; publish it in the shared directory at
         // home 1 (B) with its migration-stable producer.
         let target = sched_b.spawn(SpawnOpts::default());
         let target_producer = sched_b.get(&target).expect("target on B").inbox.producer();
-        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
-        dir.set(&target, 1, Arc::clone(&target_producer));
+        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        dir.set(&target, 1, Arc::clone(&target_producer))
+            .expect("target is live");
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17318,6 +17442,7 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
         // One node-global alias table across both siblings (as `new_sibling` wires
         // it in production), so an alias armed by a process on B resolves from a send
         // running on A.
@@ -17336,9 +17461,10 @@ mod tests {
         sched_a.insert_alias(alias_ref.clone(), owner.clone());
 
         // Publish P's migration-stable producer at its CURRENT home (B, index 1).
-        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
         let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
-        dir.set(&owner, 1, Arc::clone(&owner_producer));
+        dir.set(&owner, 1, Arc::clone(&owner_producer))
+            .expect("owner is live");
 
         // A's outbox homes the owner on B (index 1) and everything else on A -- the
         // override-wrapped resolver's post-migration answer for the stolen owner.
@@ -17425,6 +17551,7 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
         sched_a.set_alias_registry(sched_b.alias_registry_handle());
 
         // The owner actually lives on B; a decoy lives on A (the sender).
@@ -17437,9 +17564,10 @@ mod tests {
             .expect("valid local alias");
         sched_a.insert_alias(alias_ref.clone(), owner.clone());
 
-        let dir = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
         let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
-        dir.set(&owner, 1, Arc::clone(&owner_producer));
+        dir.set(&owner, 1, Arc::clone(&owner_producer))
+            .expect("owner is live");
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17521,8 +17649,9 @@ mod tests {
         // receiver to THIS scheduler (index 0), and the receiver is physically
         // resident, so `home_is_local(receiver)` is true -> the resident
         // direct-push arm of `deliver_to_local_pid_routed` is taken.
-        let dir = Arc::new(InboxDirectory::new(sched_b.identity_domain().clone()));
-        dir.set(&receiver, 0, Arc::clone(&receiver_producer));
+        let dir = Arc::new(InboxDirectory::new(sched_b.live_set_handle()));
+        dir.set(&receiver, 0, Arc::clone(&receiver_producer))
+            .expect("receiver is live");
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
         sched_b.install_cross_sched_outbox(0, vec![b_tx], Box::new(|_pid: &Pid| 0));
         sched_b.install_inbox_directory(Arc::clone(&dir));
@@ -17589,8 +17718,9 @@ mod tests {
         // scheduler (index 0); the observer is resident, so the exit-walk's
         // monitor-DOWN takes the resident push_signal arm (not the cross route),
         // where the fold now runs.
-        let dir = Arc::new(InboxDirectory::new(sched.identity_domain().clone()));
-        dir.set(&observer, 0, Arc::clone(&observer_producer));
+        let dir = Arc::new(InboxDirectory::new(sched.live_set_handle()));
+        dir.set(&observer, 0, Arc::clone(&observer_producer))
+            .expect("observer is live");
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
         sched.install_cross_sched_outbox(0, vec![tx], Box::new(|_pid: &Pid| 0));
         sched.install_inbox_directory(dir);
@@ -17626,6 +17756,7 @@ mod tests {
             atoms,
             sched_a.identity_domain().clone(),
         );
+        sched_b.set_live_set(sched_a.live_set_handle());
 
         let child = sched_a.spawn(SpawnOpts::default());
         let parent = sched_b.spawn(SpawnOpts::default());
@@ -17642,9 +17773,11 @@ mod tests {
             .links
             .insert(child.clone());
 
-        let directory = Arc::new(InboxDirectory::new(sched_a.identity_domain().clone()));
+        let directory = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
         let parent_producer = sched_b.get(&parent).expect("parent on B").inbox.producer();
-        directory.set(&parent, 1, parent_producer);
+        directory
+            .set(&parent, 1, parent_producer)
+            .expect("parent is live");
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();

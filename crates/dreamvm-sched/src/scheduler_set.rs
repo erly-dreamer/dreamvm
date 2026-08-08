@@ -469,7 +469,6 @@ fn wire_scheduler_refs(
     // signals resolve through it without mutably borrowing the owning process
     // table, and the producer remains stable when the process migrates.
     // Scheduler-control traffic continues to use the per-scheduler inboxes.
-    let inbox_directory = Arc::new(InboxDirectory::new(scheds[0].vm_identity_domain().clone()));
     let dist_spawn_cleanup = scheds[0].process_table().dist_spawn_cleanup_registry();
     scheds[0]
         .process_table()
@@ -480,6 +479,9 @@ fn wire_scheduler_refs(
             .install_dist_spawn_cleanup_registry(Arc::clone(&dist_spawn_cleanup));
     }
     if scheds.len() > 1 {
+        let inbox_directory = Arc::new(InboxDirectory::new(
+            scheds[0].process_table().live_set_handle(),
+        ));
         let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {
             sched.install_dist_inbox_routes(Arc::clone(&dist_routes));
@@ -513,7 +515,9 @@ fn wire_scheduler_refs(
             let existing_pids: Vec<DreamPid> = sched.process_table().iter_pids().collect();
             for pid in existing_pids {
                 if let Some(proc) = sched.process_table().get(&pid) {
-                    inbox_directory.set(&proc.pid, i, proc.inbox.producer());
+                    inbox_directory
+                        .set(&proc.pid, i, proc.inbox.producer())
+                        .expect("scheduler assembly seeds a live process route");
                 }
             }
             // Wake a destination after queueing scheduler-control traffic so a

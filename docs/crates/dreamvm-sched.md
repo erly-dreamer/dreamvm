@@ -141,6 +141,15 @@ term-domain lease. This shared state admits cold `TermPublicationGuard` values,
 but it never owns, discovers, or projects process RegionSets. Each
 `RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
 
+At multi-scheduler wiring, the scheduler set constructs `InboxDirectory` from
+the primary process table's already-shared `LiveSet` handle. Both facades then
+use one sixteen-shard publication backing. Existing helper processes receive
+routes before the completed scheduler set is exposed to traffic; later fresh
+spawns publish liveness and route together. A one-scheduler set does not
+construct the directory facade, so route maps remain disabled only in this
+joined backing. The separate sixteen-shard migration override directory
+remains allocated until the later C3 routing transition.
+
 Primary and sibling construction injects one term-owned `VmIdentityDomain`
 into every process table, port table, reply scope, live-node view, eval handle,
 and host-facing VM scope. This lets a retained Rustler `LocalPid` address any

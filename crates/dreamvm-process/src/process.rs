@@ -4506,8 +4506,9 @@ impl Process {
     pub fn resolve_mailbox_await(&mut self) -> Option<MailboxAwaitResolution> {
         let mut state = self.mailbox_await.take()?;
         // Fold staged cross-scheduler arrivals so the scan sees them (the same
-        // ingest a bytecode `receive` runs before scanning). Cheap when nothing
-        // is staged (a single relaxed atomic load).
+        // ingest a bytecode `receive` runs before scanning). An uninitialized
+        // producer slot bypasses `InboxProducer::take_staged`; once initialized,
+        // an empty producer performs one Acquire load and avoids its mutex.
         self.inbox.ingest();
         let removals_now = self.inbox.removals();
         // A removal below the watermark shifted the entry it addresses; restart

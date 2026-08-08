@@ -17902,6 +17902,7 @@ mod tests {
             Arc::clone(&atoms),
             requester_table.identity_domain().clone(),
         );
+        target_table.set_live_set(requester_table.live_set_handle());
 
         let caller_erl = requester_table.spawn(SpawnOpts::default());
         let caller = caller_erl.clone();
@@ -17920,10 +17921,10 @@ mod tests {
             .get_mut(&target_erl)
             .expect("target")
             .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
-        let directory = Arc::new(InboxDirectory::new(
-            requester_table.identity_domain().clone(),
-        ));
-        directory.set(&target_erl, 0, Arc::clone(&target_producer));
+        let directory = Arc::new(InboxDirectory::new(requester_table.live_set_handle()));
+        directory
+            .set(&target_erl, 0, Arc::clone(&target_producer))
+            .expect("target remains live during the modeled close window");
         let (self_tx, self_rx) = Channel::new();
         requester_table.install_cross_sched_outbox(0, vec![self_tx], Box::new(|_| 0));
         requester_table.install_inbox_directory(directory);

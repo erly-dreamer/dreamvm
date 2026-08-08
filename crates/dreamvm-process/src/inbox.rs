@@ -821,13 +821,9 @@ pub struct InboxProducer {
     /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
     /// producer-arrival (lock-acquisition) order.
     staged: Mutex<Vec<StagedEntry>>,
-    /// Count of staged entries, maintained UNDER `staged`'s lock and read
-    /// lock-free by [`Self::take_staged`] so the nothing-staged path (every
-    /// ingest at `+S 1`, and every ingest of a process no sibling is sending to)
-    /// is a single relaxed atomic load, never a lock. This guards the invariant
-    /// that a new `ingest()` of an empty Vec is the only `+S 1` cost, and it
-    /// mirrors [`crate::inbox_directory::InboxDirectory::len`]'s
-    /// `is_empty` fast path exactly.
+    /// Count of staged entries, maintained UNDER `staged`'s lock. Once this
+    /// producer is initialized, [`Self::take_staged`] reads the count before
+    /// locking so an empty staging buffer returns after one atomic load.
     staged_len: AtomicUsize,
     /// Staged messages awaiting the owning scheduler's next fold.
     staged_messages: AtomicUsize,
@@ -1053,13 +1049,13 @@ impl InboxProducer {
     /// routing then runs lock-free on the returned `Vec` -- the single-lock shape
     /// the loom-proven prototype (`dreamvm_resources::decoupled_inbox`) models.
     ///
-    /// The nothing-staged fast path (the overwhelming majority of ingests: every
-    /// one at `+S 1`, and every one for a process no sibling happens to be
-    /// sending to right now) reads `staged_len` and returns an empty, un-allocated
-    /// `Vec` WITHOUT taking the lock -- so an empty ingest costs one relaxed
-    /// atomic load, not a lock acquisition. A stager publishes the count under the
-    /// lock (Release) after pushing, so a reader that sees a non-zero count and
-    /// then locks is guaranteed to observe the staged entry.
+    /// For an initialized producer whose buffer is empty, the fast path reads
+    /// `staged_len` with Acquire ordering and returns an empty, unallocated
+    /// `Vec` without taking the producer mutex. At `+S 1`, the producer slot
+    /// remains uninitialized, so [`Inbox::take_staged`] bypasses this method. A
+    /// stager publishes the count under the mutex (Release) after pushing, so a
+    /// reader that sees a non-zero count and then locks is guaranteed to observe
+    /// the staged entry.
     fn take_staged(&self) -> Vec<StagedEntry> {
         if self.staged_len.load(Ordering::Acquire) == 0 {
             return Vec::new();
@@ -1354,9 +1350,10 @@ impl Inbox {
     /// `{io_reply, Ref, Reply}` message can hit the `io_reply_waiters` trap-slot
     /// intercept (which needs `&mut` table state, above this layer) instead of
     /// landing in the mailbox. [`Inbox::ingest`] is the blind-fold counterpart for
-    /// callers with no intercept concern (the inbox unit tests). The nothing-
-    /// staged fast path returns an empty un-allocated `Vec` after one relaxed
-    /// atomic load (see `InboxProducer::take_staged`).
+    /// callers with no intercept concern (the inbox unit tests). An
+    /// uninitialized producer slot, including at `+S 1`, returns an empty
+    /// `Vec` without calling `InboxProducer::take_staged`. Once initialized, an
+    /// empty producer performs one Acquire load and avoids its mutex.
     pub fn take_staged(&self) -> Vec<StagedEntry> {
         self.producer
             .get()

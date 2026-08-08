@@ -56,10 +56,16 @@ terminalized and destroyed by its final-thread owner before that thread exits.
 The complete boxed-resident contract is not current production state. Its first
 production admission slice is integrated: local BEAM spawn BIFs and inbound
 distributed spawn requests construct a detached `SpawnIntent` before publishing
-the child through the inbox directory, process table, and live set. The child is
-observable as `Created` until the scheduler consumes that intent and installs
-its task. Direct scheduler, runtime-helper, Rust-host, native, and fiber
-admission retain the current split paths until their C3 migrations.
+the child. The child is observable as `Created` until the scheduler consumes
+that intent and installs its task. A second bounded precursor joins live-pid
+membership and the optional cross-scheduler producer route behind one shared
+publication shard. Fresh table admission prepares capacity for both entries,
+finishes local installation while holding the exact shard, then publishes both
+in one infallible tail. Direct scheduler, runtime-helper, Rust-host, native, and
+fiber execution ownership retain the current split paths until their C3
+migrations. The publication precursor has no directory generation, stable
+`ArrivalCell`, boxed resident, `RunLease`, or reuse/reclamation protocol and is
+not the complete C3 lifecycle.
 
 Host child construction uses that same lifecycle. Owner acceptance creates one
 private `Reserved` slot, seating enters `PendingSpawn`, and complete execution
@@ -84,7 +90,8 @@ Sibling tables in one VM share the state that must have node-wide meaning:
 - the term-owned VM identity domain shared with retained Rustler handles and
   sibling runtime components;
 - registered-name and alias registries;
-- the live-pid set and inbox directory;
+- the shared process-publication backing exposed through live-set and inbox-
+  directory facades;
 - process spawn defaults and pending-work limits;
 - process admission and its configured live-process limit;
 - OS-signal ingress and scheduler routing hooks.
@@ -386,23 +393,44 @@ or the named fiber fields.
 ### Cross-scheduler delivery
 
 Every inbox can expose a stable `InboxProducer` for staged delivery. The shared
-`InboxDirectory` maps a local pid's `(id, serial)` identity to its current
-scheduler home and producer. The directory entry is published at spawn,
-updated during migration, and removed at exit. Node and creation are excluded
-because this is a VM-local index, and excluding them lets a wire-round-tripped
-pid address the same producer.
+publication backing stores a local pid's live membership and, in a
+multi-scheduler VM, its current scheduler home and producer in one of sixteen
+exact-pid shards. `LiveSet` and `InboxDirectory` are API facades over that one
+backing. Node and creation are excluded because this is a VM-local index, and
+excluding them lets a wire-round-tripped pid address the same producer.
 
-The inbox creates its producer lazily on first publication, and the handle then
-remains stable while the process moves between tables. The shared directory is
-installed only for a scheduler set that needs cross-scheduler addressing. A
-process that never publishes a producer avoids the allocation; an allocated but
-empty producer avoids its staging lock.
+Fresh process publication first locks the pid's shard, rejects an occupied live
+or route key, and uses `try_reserve` for membership plus the optional route.
+Dropping that preparation changes neither view. After the local process record,
+pending-work index, inheritance, and relationship state are ready, the
+infallible tail inserts membership and route before releasing the lock. A
+lookup therefore observes the state before or after that complete shard
+transition. An individual caller still has to tolerate an exit between two
+separate lookup calls; the facade results are observations, not lifecycle
+leases.
 
-Directory lookup synchronizes through the pid's shard lock. Its aggregate entry
-count is diagnostic rather than a publication barrier: insertion places the
-producer in the shard immediately before incrementing that count, so a
-concurrent sender cannot skip the authoritative map during that window. A
-single-scheduler VM avoids the directory altogether.
+Exit removes membership and route under the same shard lock. Migration leaves
+membership present, validates the migration-stable producer, retains the exact
+shard while the destination seats the process, and then changes its home before
+unlocking. A stale producer or missing route is an invariant failure rather
+than permission to replace another arrival path.
+
+The inbox creates its producer lazily on first route publication, and the handle
+then remains stable while the process moves between tables. The shared
+directory facade is installed only for a scheduler set that needs cross-
+scheduler addressing. Constructing that facade lazily enables boxed route maps
+inside the existing shards. A one-scheduler VM retains disabled route storage
+in this joined backing, publishes membership only, and allocates no joined
+route map, route entry, producer, or route lock. The separate sixteen-shard
+`MigrationOverride` remains allocated until the later C3 routing transition.
+An allocated but empty producer avoids its staging lock.
+
+Directory lookup synchronizes through the same pid shard as liveness. Its
+aggregate route count is a diagnostic sum across shard snapshots rather than a
+publication barrier, and lookup always consults the exact shard. Scheduler-set
+assembly constructs the directory from the primary table's live-set handle and
+seeds routes for processes created before wiring, so it cannot install an
+independently locked mirror.
 
 Every route that leaves a table also advances that table's source-owned
 activity generation. The generation cells are cache-line-separated in the
@@ -558,21 +586,21 @@ and mismatched-domain references cannot resolve local alias rights. The
 reference exposed to BEAM code and distribution projects its current public
 node identity only at that outward boundary.
 
-`LiveSet` is a read-heavy, sharded view used when a caller needs to distinguish
-a live local pid from a stale or remote one without borrowing every sibling
-table. It is updated at lifecycle boundaries and is not a second owner of a
-process. Its snapshot operation supports VM-wide fan-out such as code purge.
-The shards are read sequentially: a process alive for the whole walk is
-included, while lifecycle races are resolved again when the owning scheduler
-admits the per-process request. Hard purge also uses per-pid membership as its
-terminal barrier: a victim leaves the set only when exit cleanup has reaped its
+`LiveSet` is the read-heavy liveness facade used when a caller needs to
+distinguish a live local pid from a stale or remote one without borrowing every
+sibling table. It is not a second owner of a process. Its snapshot operation
+supports VM-wide fan-out such as code purge. The shared publication shards are
+read sequentially: a process alive for the whole walk is included, while
+lifecycle races are resolved again when the owning scheduler admits the per-
+process request. Hard purge also uses per-pid membership as its terminal
+barrier: a victim leaves the set only when exit cleanup has reaped its
 lifecycle record. This lets the purger wait without sharing process records or
 blocking a scheduler thread.
 
 Every shared lock in this crate guards a critical section that only performs
-plain container operations: the name and alias registries, the live-set shards,
-the inbox-directory shards, the cross-scheduler staging mutex, and the
-spawn-defaults writer. A poisoned guard is therefore recovered with
+plain container operations: the name and alias registries, the joined process-
+publication shards, the cross-scheduler staging mutex, and the spawn-defaults
+writer. A poisoned guard is therefore recovered with
 `PoisonError::into_inner` and the operation proceeds, per the "Mutex poisoning"
 section of `resilience.md`. None of them panics on poison: these locks are
 acquired by every scheduler, so resolving one with `unwrap` would re-raise a
@@ -701,13 +729,16 @@ features:
 - `ProcessRareState` groups cold collections behind one lazy allocation.
 - Rare signal payloads and sequence tokens are boxed so the ordinary inbox
   entry remains small.
-- `InboxProducer` is created on first publication; an empty producer avoids its
-  staging lock, and a single-scheduler runtime does not populate the shared
-  inbox directory.
+- `InboxProducer` is created on first route publication; an empty producer
+  avoids its staging lock. A single-scheduler runtime keeps route maps disabled
+  only in the joined `LiveSet` and `InboxDirectory` backing while using the same
+  membership facade. The separate sixteen-shard `MigrationOverride` remains
+  allocated until the later C3 routing transition.
 - Resident lookup packs a local pid's id and serial into `LocalPidKey` and uses
   an identity hasher; the node component has already been checked before that
   hot lookup.
-- `LiveSet` uses several shards to reduce contention among scheduler threads.
+- `LiveSet` and `InboxDirectory` share several publication shards, removing a
+  second lock acquisition and half-state window from fresh spawn and exit.
 - `SpawnDefaultsStore` publishes immutable snapshots and caches them per thread
   by store identity and generation.
 
