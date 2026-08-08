@@ -593,6 +593,29 @@ lifecycle test, a pinned OTP/DREAM standalone round trip, and a grammar
 differential that runs every `-daemon`/pipe-form combination on both
 implementations cover these entries.
 
+On Unix the compatibility directory also carries `heart`, the watchdog OTP's
+`heart.erl` starts when a node is given `-heart`. `heart.erl` runs
+`open_port({spawn, "heart -pid <ospid> [-ht Seconds]"}, [{packet, 2}])` and
+beats it every few seconds; if the beats stop, the watchdog kills whatever is
+left of the VM and executes `HEART_COMMAND`, which conventionally starts the
+node again. `HEART_BEAT_TIMEOUT` (11 seconds and above) sets how long a gap is
+tolerated, `heart:set_cmd/1` overrides the command for the running node,
+`HEART_NO_KILL=TRUE` suppresses the kill, and `HEART_KILL_SIGNAL=SIGABRT`
+replaces `SIGKILL`. With no command anywhere the watchdog reports
+`Would reboot. Terminating.` and stops rather than pretending to restart
+anything.
+
+A deliberate stop must not reboot. `init:stop/0,1` hands the watchdog OTP's
+`SHUT_DOWN`; `halt/0`, `init:reboot/0`, a killed VM, and a wedged VM all reach
+the reboot path. DREAM answers `init:stop/0,1` in the interpreter rather than
+in `init.beam`'s request loop, and DREAM's boot driver (not OTP's `init`) runs
+the boot script's `kernelProcess` directives, so `init.erl`'s own
+`stop_heart/1` has no kernel-process list to consult; the shutdown message is
+sent from that intercept instead. The watchdog is Unix-only: it reboots by
+`kill(2)` and `/bin/sh -c`, so elsewhere `-heart` is withheld with a warning
+and OTP takes its "not configured" path rather than registering a watchdog
+that cannot watch.
+
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution
 transport and connects to `MASTER` before the OTP boot script starts

@@ -491,16 +491,10 @@ first, and then rebuild DREAM against the result.
   use installed `run_erl`/`to_erl` entries, which now cover run_erl's whole
   command grammar (foreground and detached, directory and explicit pipe names).
   Releases that bundle C ERTS are covered by `dreamvm link --release-root`,
-  which overlays the bundled `erts-<vsn>/bin` and can be reverted. Remaining
-  work is: full standalone `erl_call` compatibility, and the real `heart`
-  watchdog below. Keep these as separate sub-lanes rather than reopening
+  which overlays the bundled `erts-<vsn>/bin` and can be reverted. The `heart`
+  watchdog is real on Unix. Remaining work is full standalone `erl_call`
+  compatibility. Keep it as its own sub-lane rather than reopening
   generated-script execution generally.
-- **`heart` real watchdog.** Heartbeat-monitored auto-restart supervisor: needs a
-  `HEART_COMMAND` exec + heartbeat-timeout substrate and the reboot-sentinel exit
-  path (partial: the exit-1 reboot sentinel already exists for systemd/Docker).
-  Today `-heart` is withheld from init_args, so `heart.erl` takes its "not
-  configured" path with one startup warning (accept-and-warn, no hard error).
-  Substrate item.
 - **`gen_sctp` address-bearing options and `connectx_init`.** The classic
   module is hosted (open/listen/connect/send/recv/eof/abort/peeloff/close,
   notification decoding, the active `{sctp, ...}` message, and the scalar and

@@ -4077,6 +4077,67 @@ impl Default for InitStartedGate {
 /// Returns `Some(Term)` for handled `init:*` MFAs; `None` falls through to
 /// the regular dispatch chain (autoload then user-module), which is what
 /// happens for any sibling `init:*` we have not modelled yet.
+/// Tell the `heart` watchdog that this stop is deliberate.
+///
+/// `init.erl::do_stop/2` calls `stop_heart/1` before `halt/0,1` on the
+/// `stop` paths and *not* on the `reboot` path. `stop_heart` sends the
+/// registered heart process the `{'EXIT', Init, shutdown}` message its loop
+/// answers with `no_reboot_shutdown/1`, which hands the port program
+/// `SHUT_DOWN` so it exits without running `HEART_COMMAND`.
+///
+/// DREAM answers `init:stop/0,1` here rather than in `init.beam`'s request
+/// loop, and DREAM's boot driver -- not OTP's `init` -- runs the boot script's
+/// `kernelProcess` directives, so `init`'s own kernel-process list is empty and
+/// its `stop_heart/1` would find nothing. Sending the message here is what
+/// keeps a deliberate `init:stop/0` from being read by the watchdog as a dead
+/// node and answered with a reboot. `init:reboot/0` deliberately does not call
+/// this: the reboot is the point.
+///
+/// The halt is armed only after this, and `init:stop/0` is asynchronous in OTP
+/// too, so heart runs during the halt drain like any other runnable process.
+fn stop_heart(ctx: &mut ProcessBifCtx<'_>) {
+    let registered_pid = |ctx: &mut ProcessBifCtx<'_>, name: &str| -> Option<Pid> {
+        match ctx
+            .atom_table
+            .intern(name)
+            .ok()
+            .and_then(|atom| ctx.table.whereis_name(&atom))
+        {
+            Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+            _ => None,
+        }
+    };
+    let Some(heart) = registered_pid(ctx, "heart") else {
+        return;
+    };
+
+    // `heart.erl` captures `whereis(init)` when the boot script starts it and
+    // matches `{'EXIT', Parent, shutdown}` against exactly that value. DREAM's
+    // `init` is a message sink registered after the boot script runs, so the
+    // value heart captured is the atom `undefined`; a DREAM that registers the
+    // sink earlier would give it a pid instead. Both shapes are sent, in that
+    // order. `heart.erl`'s loop ends with a catch-all that drops any message it
+    // does not recognise, so the one that does not match is discarded, and the
+    // one that does reaches `no_reboot_shutdown/1`.
+    let exit_atom = Term::atom(erly_symbols::Atom::from_utf8(b"EXIT").expect("static atom"));
+    let shutdown_atom =
+        Term::atom(erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"));
+    let mut parents = vec![Term::atom(
+        erly_symbols::Atom::from_utf8(b"undefined").expect("static atom"),
+    )];
+    if let Some(init) = registered_pid(ctx, "init") {
+        parents.push(Term::pid(init));
+    }
+    let mut delivered = false;
+    for parent in parents {
+        let message = Term::tuple(vec![exit_atom.clone(), parent, shutdown_atom.clone()]);
+        delivered |= ctx.table.send(&heart, message);
+    }
+    if delivered {
+        ctx.wakeups.push(Wake::plain(heart));
+    }
+}
+
 fn dispatch_init<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
@@ -4282,6 +4343,7 @@ fn dispatch_init<P: SchedulingPolicy>(
         // process; we intercept at the dispatch level and set the halt
         // request directly.
         ("stop", 0) => {
+            stop_heart(ctx);
             if let Some(req) = ctx.halt_request.as_deref_mut() {
                 *req = Some(0);
             }
@@ -4306,6 +4368,7 @@ fn dispatch_init<P: SchedulingPolicy>(
         // OTP source: erts/preloaded/src/init.erl stop/1, is_bytelist/1.
         ("stop", 1) => {
             let status = &args[0];
+            stop_heart(ctx);
             match status.view() {
                 ReprView::Int(n) if n >= 0 => {
                     if let Some(req) = ctx.halt_request.as_deref_mut() {
@@ -19490,6 +19553,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "heart" {
+            return None;
+        }
+        // A node started with `-heart` runs the real `heart.erl` and a real
+        // watchdog. Its `set_cmd`/`get_cmd`/`clear_cmd` must reach that
+        // process, whose command the watchdog actually uses; intercepting
+        // them would answer `ok` while the watchdog kept the old command.
+        // The no-op below is only for a node with no heart at all.
+        if let Some(ctx) = self.proc_ctx.as_ref()
+            && ctx
+                .atom_table
+                .intern("heart")
+                .ok()
+                .and_then(|name| ctx.table.whereis_name(&name))
+                .is_some()
+        {
             return None;
         }
         let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));

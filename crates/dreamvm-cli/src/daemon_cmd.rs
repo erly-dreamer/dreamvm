@@ -6341,17 +6341,20 @@ fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
 /// Reference: `erts/etc/common/erlexec.c::setup` (the `add_Eargs("-progname")`
 /// block) and `lib/stdlib/src/peer.erl::exec/0`.
 ///
-/// ## `-heart` stub handling
+/// ## `-heart`
 ///
-/// `-heart` is intentionally **not** forwarded to `init_args`. OTP's
-/// `heart.erl::check_start_heart/0` calls `init:get_argument(heart)` at
-/// startup: if the result is `{ok, [[]]}` (flag present), it tries to
-/// `open_port({spawn, 'heart'}, ...)` to start the external heart binary,
-/// which does not exist in a DREAM deployment. By withholding the flag from
-/// `init_args`, `check_start_heart` gets `error` instead, throws `no_heart`,
-/// and heart.erl silently does not start -- the OTP-idiomatic "heart not
-/// configured" path. The daemon emits a single warning at startup so the
-/// operator knows auto-restart is disabled for this session.
+/// `-heart` is forwarded to `init_args` on Unix. OTP's
+/// `heart.erl::check_start_heart/0` reads `init:get_argument(heart)` at
+/// startup and, when the flag is present, runs
+/// `open_port({spawn, "heart -pid <ospid> ..."}, [{packet, 2}])`. DREAM ships
+/// that program as a compatibility entry on the VM-owned `PATH`, so the real
+/// `heart.beam` starts, beats a real watchdog, and that watchdog executes
+/// `HEART_COMMAND` if the beats stop.
+///
+/// Off Unix the flag is withheld. `heart` reboots by signalling the VM and
+/// running a shell command, neither of which DREAM implements there, so
+/// `check_start_heart` throws `no_heart` and OTP takes its "not configured"
+/// path rather than registering a watchdog that cannot watch.
 ///
 /// B-DIST: resolve the host part for qualifying a bare `-sname`/`-name` node
 /// name into the `name@host` form the native `DreamNode` requires.
@@ -6505,6 +6508,9 @@ fn configure_init_args(
         for flag in &parsed.flags {
             if flag.name == "-heart" {
                 heart_seen = true;
+                if cfg!(unix) {
+                    pairs.push((flag.name.clone(), flag.args.clone()));
+                }
             } else if flag.name == "-extra" {
                 plain_args.extend(flag.args.iter().cloned());
             } else if withhold_dist_flag(&flag.name) {
@@ -6518,6 +6524,9 @@ fn configure_init_args(
         for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
             if flag.name == "-heart" {
                 heart_seen = true;
+                if cfg!(unix) {
+                    pairs.push((flag.name.clone(), flag.args.clone()));
+                }
             } else if flag.name == "-extra" {
                 plain_args.extend(flag.args.iter().cloned());
             } else if withhold_dist_flag(&flag.name) {
@@ -6533,14 +6542,13 @@ fn configure_init_args(
         }
     }
 
-    // Warn once if -heart was present. The flag is not forwarded to init_args
-    // (see the function-level doc for the full rationale). One warning per
-    // boot is enough; a production release script passes -heart every time.
-    if heart_seen {
+    // The watchdog is a Unix capability. Off Unix the flag is withheld, and an
+    // operator who asked for auto-restart must be told they did not get it.
+    if heart_seen && !cfg!(unix) {
         tracing::warn!(
-            "-heart flag received; heart not yet implemented -- auto-restart disabled. \
-             DREAM will run without a watchdog; use systemd/Docker restart policies instead. \
-             (v0.7 target: real heart process)"
+            "-heart flag received; the heart watchdog is only supported on Unix, so \
+             auto-restart is disabled for this session. Use the platform's own service \
+             restart policy instead."
         );
     }
 

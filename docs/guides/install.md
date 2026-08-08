@@ -143,9 +143,11 @@ uses `dreamvm link` for every compatibility command DREAM implements, so
 system BEAM. On Unix it also installs `run_erl` and `to_erl`: generated release
 daemon commands can own their PTY, FIFO pair, and rotating log without a system
 ERTS, and operators can attach through the standard version-1 pipe protocol.
-`erl_call` and `heart` are not installed. The `epmd` entry is an
-external-daemon compatibility shim; DREAM nodes can use their embedded EPMD
-without it.
+On Unix it also installs `heart`, the watchdog OTP's `heart.erl` starts when a
+node is given `-heart`: if the node stops beating, the watchdog kills what is
+left of it and runs `HEART_COMMAND`. `erl_call` is not installed. The `epmd`
+entry is an external-daemon compatibility shim; DREAM nodes can use their
+embedded EPMD without it.
 
 A normal Mix release includes C ERTS and its generated script selects that
 bundled runtime. To make the unmodified `bin/<app>` script select DREAM from

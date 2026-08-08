@@ -250,9 +250,26 @@ item is the same class in two other places.
   `Erlang closed the connection.`; and `run_erl` accepts operands after the
   command string, handing them to `/bin/sh -c` as positional parameters.
 - [ ] The full standalone `erl_call` interface.
-- [ ] A real `heart` watchdog: command execution, heartbeat timeout, and the
-  reboot-sentinel exit path. The sentinel exists; the flag is currently withheld
-  so the OTP module takes its unconfigured path.
+- [x] A real `heart` watchdog: command execution, heartbeat timeout, and the
+  reboot-sentinel exit path. DREAM ships the watchdog program as a
+  compatibility entry, `heart.erl` starts it over the standard `{packet, 2}`
+  protocol, and `-heart` now reaches `init_args` on Unix. Locked by a
+  differential that measures six shutdown shapes on the pinned `erl` and on
+  DREAM's, including a killed VM and a `SIGSTOP`-wedged one, plus the
+  `set_cmd`/`get_cmd`/`clear_cmd` round trip.
+
+  Two corrections to the original framing. The hard part was not the watchdog
+  but the *quiet* stop: `heart.erl` reaches `no_reboot_shutdown/1` through
+  `{'EXIT', Parent, shutdown}` from `init`, and DREAM has neither half of that
+  path. `init:stop/0,1` is answered in the interpreter rather than by
+  `init.beam`'s request loop, so `stop_heart/1` never runs, and DREAM's boot
+  driver rather than OTP's `init` runs the boot script's `kernelProcess`
+  directives, so `init`'s kernel-process list is empty anyway. Without the fix
+  a deliberate `init:stop/0` looked to the watchdog exactly like a dead node
+  and rebooted it. Second: DREAM's `init` is a message sink registered *after*
+  the boot script runs, so the `Parent` `heart.erl` captured is the atom
+  `undefined`; the intercept sends both that shape and the registered-pid
+  shape, and `heart.erl`'s catch-all drops the one that does not match.
 
 ### Distributed application takeover
 

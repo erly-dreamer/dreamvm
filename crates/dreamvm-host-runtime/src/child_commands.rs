@@ -18,8 +18,8 @@ use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 /// can expose any subset of these names. [`ChildCommandPolicy::current_executable`]
 /// selects the complete set.
 pub const DREAM_COMPAT_COMMANDS: &[&str] = &[
-    "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "elixir",
-    "elixirc", "iex", "mix",
+    "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "heart",
+    "elixir", "elixirc", "iex", "mix",
 ];
 
 /// Commands which a VM should resolve to the embedding application executable.

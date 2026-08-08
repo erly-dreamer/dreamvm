@@ -1266,6 +1266,8 @@ pub(crate) mod lint_cmd;
 // The `cluster` operator-probe subcommand (v0.5 Z1).
 mod cluster_cmd;
 mod compat_help;
+// The `heart` watchdog OTP's `heart.erl` starts as a port program.
+mod heart_cmd;
 #[cfg(unix)]
 mod pipe_to;
 #[cfg(feature = "test-observability")]
@@ -1674,6 +1676,7 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
             eprintln!("dream: {tool}: this compatibility command is only supported on Unix");
             ExitCode::FAILURE
         }
+        "heart" => heart_cmd::run(&user_args),
         "elixir" => {
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(

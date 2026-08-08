@@ -155,8 +155,8 @@ fn compat_path_symlink_dir() -> tempfile::TempDir {
     let tmp = tempfile::TempDir::new().expect("create compat PATH tempdir");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     for name in [
-        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "elixir",
-        "elixirc", "iex", "mix",
+        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "heart",
+        "elixir", "elixirc", "iex", "mix",
     ] {
         symlink(&bin, tmp.path().join(name))
             .unwrap_or_else(|e| panic!("create {name} compat symlink: {e}"));
