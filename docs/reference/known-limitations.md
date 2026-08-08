@@ -9,6 +9,31 @@ Compatibility statements below use the OTP version pinned in `mise.toml`
 (currently OTP 29.0.5). APIs and packaging may change before the stability
 gate; see [versioning and stability](../decisions/0007-versioning-and-stability.md).
 
+## The five most likely to affect you
+
+The rest of this page is exhaustive and ordered by subsystem. These five stop
+the most people, so check them against your plans first.
+
+1. **You build DREAM from source.** Nothing is published to crates.io and there
+   are no prebuilt archives, so you need the source workspace and a sibling
+   `erly` checkout. See [Availability](#availability).
+2. **Existing C NIF binaries will not load.** DREAM implements no general C NIF
+   ABI, so a dependency that ships a compiled `.so` needs a DREAM-native
+   implementation or a curated Rust backend. Crypto, password hashing, JSON,
+   regex, zlib, and zstd already have first-party surfaces. See
+   [Native extension compatibility](#native-extension-compatibility).
+3. **A Rustler crate runs only to the extent the 0.37.4 shim covers it.** Check
+   your crate against the
+   [compatibility ledger](../plans/rustler-shim-ledger.md) before planning
+   around it. See [Migrating Rustler NIFs](../guides/migrating-nifs.md).
+4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
+   default features to get a Rust-only runtime also removes ETS, ports,
+   distribution, code loading, and bytecode execution. Budget for that before
+   choosing it. See [Rust interoperability](#rust-interoperability).
+5. **The Rust API will change before 1.0.** Pin a commit for anything you
+   depend on, and expect to update. See
+   [Upgrades and acceptance](#upgrades-and-acceptance).
+
 ## Availability
 
 - DREAM is built from source. Crates are not published to crates.io and there

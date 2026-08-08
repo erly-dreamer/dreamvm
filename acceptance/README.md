@@ -25,7 +25,16 @@ acceptance/
                                Rule-1.3 rollout executable
   tokenboard-dev.dream.build.toml
                                Filesystem-backed development executable
+  tokenboard*.dream.build.lock Committed Cargo lock, one per manifest
 ```
+
+Each manifest carries its own committed lock named after its stem, and assembly
+passes `--locked`, so a manifest without a lock fails before it builds. The
+three locks here are currently byte-identical, because these manifests differ
+only in their Mix projects and one cargo feature on a path crate — neither
+changes the Rust dependency graph. Keep them separate anyway: the naming rule
+exists so one directory can hold manifests whose graphs genuinely diverge, as
+`examples/ported-nif/` does across its native and Rustler assemblies.
 
 The Rust harness is in
 [`crates/dreamvm-acceptance/`](../crates/dreamvm-acceptance/). The

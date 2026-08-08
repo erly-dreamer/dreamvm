@@ -261,24 +261,36 @@ just gate        # fmt-check + clippy + check-layers + check-version-stamps -- r
 just preflight   # full local CI sweep -- run before push or when in doubt
 ```
 
-`just preflight` delegates to `cargo xtask preflight`, which runs:
+`just preflight` delegates to `cargo xtask preflight`, which runs 37 stages
+after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
+the authoritative list; the groups are:
 
-```bash
-cargo xtask check-preflight-prerequisites
-cargo fmt --check --all
-cargo build --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace
-cargo test -p dreamvm-process --lib
-cargo test --workspace --doc
-cargo xtask check-sdk-consumer
-cargo test -p dreamvm-cli --test integration \
-  compatibility_ -- --ignored
-cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff \
-  iex_ctrlc_raises_break_menu_and_a_halts -- --ignored --exact
-cargo xtask check-layers
-cargo xtask check-version-stamps
+```text
+build and lint      fmt, build, clippy, strict rustdoc (bins), strict
+                    rustdoc, acceptance-cfg clippy
+Rustler surface     serde clippy, serde strict rustdoc, default-feature UI,
+                    serde tests
+tests               test (nextest), dreamvm-process standalone default
+                    tests, doctest, native boundary benchmark smoke
+SDK consumers       default, native-only, and feature-unified Rust
+                    consumers; native SDK lints
+worked examples     supervised counter, Erlang interop, native extension,
+                    ported NIF differential, Gleam interop
+JIT                 unsafe-jit clippy, unsafe-jit test, sieve
+                    stack-overflow regression (release, unsafe-jit)
+integrity           check-layers, check-version-stamps,
+                    check-bif-duplicates, check-shim-callers,
+                    check-process-exit-callers, check-compat-matrix,
+                    check-doc-links, check-doc-style, surface-inventory,
+                    check-fixture-provenance, check-trace-oracle
+Unix-only           pinned launcher compatibility differential, interactive
+                    IEx Ctrl+C differential (both ignored tests,
+                    single-threaded; skipped with a notice off Unix)
 ```
+
+The worked-example stages each assemble a real executable, so preflight is
+much longer than `just gate`. When something fails, run that one stage
+directly rather than re-running the sweep.
 
 The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, Gleam,
 and cargo-nextest installs, Hex and rebar3, all packages pinned by CLI fixture

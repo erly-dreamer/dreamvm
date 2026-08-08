@@ -9,7 +9,7 @@ classified as supported with evidence or permanently declined with a clear
 compile-time diagnostic and migration path.
 
 The authoritative item-by-item ledger and dependency notes live in the
-[Rustler shim roadmap](../plans/rustler-shim-ledger.md). The
+[Rustler shim ledger](rustler-shim-ledger.md). The
 [crate scope](../crates/dreamvm-rustler-shim.md) owns the current API contract,
 and ADR 0025 owns the Rust-native boundary. This plan only fixes the program
 order and completion bar.

@@ -222,8 +222,8 @@ With `dreamvm` on your path, try one of these:
 - Read the [guides](README.md) to learn how to build with DREAM,
   starting from your background ([Rust](coming-from-rust.md) or
   [Erlang/Elixir](coming-from-beam.md)).
-- Browse the [example directory](../README.md#choose-an-example) for more
-  runnable starting points.
+- Browse the [example directory](../../examples/README.md) for more runnable
+  starting points.
 
 ## What is not available yet
 

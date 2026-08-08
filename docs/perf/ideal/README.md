@@ -39,15 +39,15 @@ Cross-VM counter caveats (learned 2026-07-09):
 
 Scenario docs:
 
-- `recursion-rows.md`: fib / rec_mutual / tailchain: the typed
-  continuation-stack design vs OTP's native-stack call/ret, measured budgets,
-  the fat list, and the ideal sequences.
-- `process-rows.md`: ring / gen_server: the scheduler slot seam and the
-  receive/send path vs OTP's c_p-centered model; the current-process slot
-  design this program commits to.
-- `reduction-model.md`: reduction accounting under monomorphization:
-  bulk pre-baked charges, weight fidelity, and what fully disabling
-  preemption buys (measured upper bound), with the fairness contract.
+- [`recursion-rows.md`](recursion-rows.md): fib / rec_mutual / tailchain: the
+  typed continuation-stack design vs OTP's native-stack call/ret, measured
+  budgets, the fat list, and the ideal sequences.
+- [`process-rows.md`](process-rows.md): ring / gen_server: the scheduler slot
+  seam and the receive/send path vs OTP's c_p-centered model; the
+  current-process slot design this program commits to.
+- [`reduction-model.md`](reduction-model.md): reduction accounting under
+  monomorphization: bulk pre-baked charges, weight fidelity, and what fully
+  disabling preemption buys (measured upper bound), with the fairness contract.
 
 Prior art that constrains this study (do not re-run): packed continuation
 words REJECTED (`../runs/jit-packed-continuation-negative-2026-07-08.md`),

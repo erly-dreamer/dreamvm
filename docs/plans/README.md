@@ -15,7 +15,12 @@ The current portfolio is:
 
 - [Rustler compatibility](rustler-compatibility.md): preserve the certified
   high-level Rustler 0.37.4 surface and its explicit VM identity-provenance
-  foundation up to DREAM's permanent semantic boundaries.
+  foundation up to DREAM's permanent semantic boundaries. It owns *sequencing*
+  and gates; the per-surface support facts live in the ledger below.
+- [Rustler shim ledger](rustler-shim-ledger.md): the authoritative per-surface
+  record of what the compatibility shim supports, consulted by
+  `dreamvm inspect rustler-compatibility` through the `LEDGER_AUTHORITY`
+  constant in `crates/dreamvm-cli/src/rustler_compatibility.rs`.
 - [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
   authoring and advisory-measurement surface coherent; further cost automation
   is paused at the empty-overlay boundary.

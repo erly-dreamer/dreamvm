@@ -690,6 +690,17 @@ impl<S> CallSet<S> for NoMessage {
 
 /// Build the request set handled by a [`TypedGenServer`].
 ///
+/// This expands to a *type*, so it belongs in type position — almost always the
+/// associated type on the trait implementation:
+///
+/// ```ignore
+/// type Calls = calls![Increment, Get];
+/// ```
+///
+/// It builds nothing at runtime and cannot be used as an expression. An empty
+/// `calls![]` means the service answers no calls, and is the same as writing
+/// [`NoMessage`].
+///
 /// Requests are tried in declaration order. Prefer wire shapes that cannot
 /// decode as one another, just as with an untagged enum.
 #[macro_export]

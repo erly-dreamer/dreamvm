@@ -47,6 +47,14 @@ evidence does not derive reductions or change runtime costs. The
 current pause boundary. Startup work is sequenced in the
 [boot performance plan](../plans/boot-performance.md).
 
+This directory is organised as method, standing, levers, and evidence:
+[`status.md`](status.md) is where things stand now,
+[`experiments/`](experiments/README.md) holds one file per lever including the
+negative results, [`runs/`](runs/README.md) holds dated immutable measurement
+records with their sidecar data, and [`ideal/`](ideal/README.md) is a bounded
+study. The rigs those runs execute are executables and live in
+`scripts/perf-rigs/`.
+
 Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
 samples. Cross-VM counter comparisons must use matched scheduler settings and
 subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)

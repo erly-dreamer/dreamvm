@@ -559,22 +559,34 @@ OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
 - Catch stale `dream.build.lock` files before the late preflight stages do.
-  The seven committed build locks (`examples/*/dream.build.lock`,
-  `examples/ported-nif/dream.build.rustler.lock`,
-  `acceptance/tokenboard.dream.build.lock`) are generated artifacts whose
+  The nine committed build locks (`examples/*/dream.build.lock`,
+  `examples/ported-nif/dream.build.rustler.lock`, and one per manifest under
+  `acceptance/`) are generated artifacts whose
   content is a function of the live erly checkout, so one erly dependency edge
   that moves invalidates all of them at once. Assembly passes `--locked`, so a
-  stale lock is a hard failure, and each is checked by a separate late
-  preflight stage -- meaning they fail one at a time, a full assembly apart.
-  Two rounds of this happened in one day: `ported-nif`'s two, then the other
-  five, all missing the same `erly-erpc-host-core` entry. Nothing in
-  `just gate` looks at them, and neither does anything early in preflight.
-  Wanted: one check that assembles nothing and just compares each lock's
-  package set against the current workspace resolution, early enough to fail
-  in seconds rather than after the full test stage. Note the second round only
-  surfaced because the pg quarantine let preflight reach those stages at all;
-  before that it always died in `test (nextest)` first, which is exactly the
-  kind of masking that lets a whole class go stale unnoticed.
+  stale lock is a hard failure, and the six under `examples/` are each checked
+  by a separate late preflight stage -- meaning they fail one at a time, a full
+  assembly apart. Two rounds of this happened in one day: `ported-nif`'s two,
+  then the other five, all missing the same `erly-erpc-host-core` entry.
+  Nothing in `just gate` looks at them, and neither does anything early in
+  preflight. Wanted: one check that assembles nothing and just compares each
+  lock's package set against the current workspace resolution, early enough to
+  fail in seconds rather than after the full test stage. Note the second round
+  only surfaced because the pg quarantine let preflight reach those stages at
+  all; before that it always died in `test (nextest)` first, which is exactly
+  the kind of masking that lets a whole class go stale unnoticed.
+  Two constraints on the check. It must enumerate from the repo root
+  (`git ls-files | grep 'dream\.build.*\.lock$'`) rather than walking
+  `examples/`: the three under `acceptance/` go stale on the same erly edges,
+  and preflight never reaches them because Tokenboard assembles under
+  `just acceptance`. It also needs its own message.
+  A stale lock surfaces today as Cargo's bare `cannot update the lock file
+  <scratch>/build/assembled/Cargo.lock because --locked was passed`, which
+  names the generated, gitignored copy and says nothing about the committed
+  one; the first hypothesis it suggests is leftover build state, which is
+  wrong. The missing-lock path already gets this right -- `--locked requires a
+  readable <path>` names the committed file and the remedy -- so the stale path
+  should say the matching thing.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.
@@ -1149,10 +1161,26 @@ The remaining items share the current `DistEvent::SpawnRequest` /
 - Backfill `Status:` headers on the `docs/design/` pages that lack one (26 of
   43). The vocabulary is in `docs/stewardship/documentation.md`; `archive/` and
   `future/` are already done. Consider a checker rule once the backfill lands.
-- Add the reachability half of `cargo xtask check-doc-links`: every tracked
-  `docs/**.md` should be reachable from `docs/README.md`. Roughly 130 files
-  fail today, mostly generated or evidence pages that want a generated index
-  rather than hand-written links. The code-reference half is already gated.
+- Extend `cargo xtask check-doc-links` from code references to markdown. Three
+  separate checks, none of them gated today:
+  - **Relative links between markdown files.** A sweep over the 429 tracked
+    `*.md` files currently reports zero broken, so this one lands clean and
+    stays that way.
+  - **Heading anchors.** Same sweep found one real breakage
+    (`otp-parity-gaps.md` pointing at `#intentional-deviations` while the
+    heading read `Intentional deviations: DREAM diverges deliberately`) and one
+    wrong-depth link (`guides/install.md` reaching for `../README.md` when the
+    heading was in the root README). Both are fixed. Note the checker must
+    honour explicit `<a id="...">` tags: `upstream-issues.md` already uses
+    seven of them precisely so its short stable IDs survive heading rewording,
+    and a checker that only slugifies headings reports all seven as broken.
+    Prefer that convention over slug-matching for anything cited from
+    elsewhere.
+  - **Reachability**: every tracked `docs/**.md` reachable from
+    `docs/README.md`. This was ~130 orphans and is now zero, so gating it locks
+    in the current state rather than requiring a sweep first. Generated trees
+    (`perf/runs/`, `perf/experiments/`) are covered by generated indexes, which
+    need regenerating when their directories grow.
 - `examples/interop-testing/fixtures/factorial-oracle.toml` still records
   `otp_version = "29.0.1"`; it was not regenerated when the pin moved to
   29.0.5. The values are patch-stable so no test is wrong, but the provenance

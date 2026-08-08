@@ -39,9 +39,9 @@ consequential enough that improvising is expensive.
 
 ## Upstream
 
-- [Upstream issues](../upstream-issues.md) — findings worth reporting to OTP,
+- [Upstream issues](upstream-issues.md) — findings worth reporting to OTP,
   with the reproducer and reference release for each.
-- [Ecosystem footguns](../upstream-footguns.md) — surprising BEAM-ecosystem
+- [Ecosystem footguns](upstream-footguns.md) — surprising BEAM-ecosystem
   behaviour discovered the hard way, recorded so it is discovered only once.
 
 ## Related

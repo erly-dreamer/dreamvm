@@ -41,35 +41,38 @@ document to complete a supported workflow.
 
 ## Before you rely on it
 
-- [What works end-to-end today](reference/what-works.md) — verified scenarios, each with
-  the test or example that proves it.
-- [Known limitations](reference/known-limitations.md) — user-visible gaps and what is not
-  supported.
-- [OTP parity gaps](reference/otp-parity-gaps.md) — every known behavioral difference
-  from the pinned OTP release.
-- [Troubleshooting](guides/troubleshooting.md) — build, assembly, and first-run
-  problems.
+Four registers answer four different questions. Pick by the question you have.
+
+| Your question | Open |
+| --- | --- |
+| Will this work for my project at all? | [Known limitations](reference/known-limitations.md) — the gaps, with the five that stop most people first |
+| Has anyone run the thing I want to build? | [What works end-to-end today](reference/what-works.md) — verified scenarios, each naming the test or example that proves it |
+| Is this specific OTP module covered? | [BEAM compatibility matrix](reference/beam-compat-matrix.md) — per-module coverage, machine-checked against the dispatch tables |
+| Will this behave exactly like OTP? | [OTP parity gaps](reference/otp-parity-gaps.md) — every known behavioral difference from the pinned release |
+
+When a build, an assembly, or a first run fails, go to
+[troubleshooting](guides/troubleshooting.md) instead.
 
 ## Contribute and understand the implementation
 
 The rest of the tree is written primarily for maintainers and contributors:
 
 - [Contributing guide](../CONTRIBUTING.md)
-- [Architecture](design/architecture.md), the target
-  [runtime authority protocols](design/runtime-authority-protocols.md), and
-  [roadmap](design/roadmap.md)
+- [Design](design/README.md) — implementation architecture grouped by
+  subsystem, each page carrying a status so a closed program is
+  distinguishable from a live one. Start with
+  [architecture](design/architecture.md) and the target
+  [runtime authority protocols](design/runtime-authority-protocols.md).
 - [Architecture decisions](decisions/README.md)
+- [Per-crate scope documents](crates/README.md) — what each crate owns and
+  refuses, indexed by architectural layer.
+- [Process](process/README.md) — [orientation](process/bootstrap.md),
+  [current work](process/plan.md), [backlog](process/backlog.md), the
+  [working loop](process/loop.md), and the runbooks.
+- [Focused maintainer plans](plans/README.md)
 - [Project stewardship](stewardship/README.md), including the
   [documentation standard](stewardship/documentation.md)
-- [Per-crate scope documents](crates/README.md)
 - [Performance methods and evidence](perf/README.md)
-- [Repository orientation](process/bootstrap.md),
-  [current work](process/plan.md), [focused maintainer plans](plans/),
-  [backlog](process/backlog.md), and the [working loop](process/loop.md)
-- [Checkpoint and restore research contract](design/future/checkpoint-restore.md), a
-  later-wave design rather than a currently supported feature
-- [Upstream issues](process/upstream-issues.md) and
-  [ecosystem footguns](process/upstream-footguns.md)
 
 ## Adding a page
 

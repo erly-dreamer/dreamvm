@@ -152,6 +152,8 @@ Not parity gaps, but durable ownership boundaries:
 - C-BEAM internal observability: `runnable_ports`, lock counting,
   DTrace/SystemTap (ADR 0016).
 
+<a id="intentional-deviations"></a>
+
 ### Intentional deviations: DREAM diverges deliberately
 
 BEAM-compat is the rule; this is the one consciously-chosen exception where DREAM

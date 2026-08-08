@@ -11,6 +11,26 @@ steps, the [concepts index](../concepts/README.md) explains the process model,
 the codec, and the interop choices. Unfamiliar terms are defined in the
 [glossary](../reference/glossary.md).
 
+## Two tracks
+
+The full list below is a catalogue. If you would rather be handed an order,
+take the track that matches what you already know. Five pages each, and they
+converge.
+
+**You know Rust, and BEAM is new.** Start at
+[Coming from Rust](coming-from-rust.md) for the vocabulary, then
+[your first DREAM service](getting-started.md),
+[messages and terms](messages-and-terms.md),
+[process homes](process-homes.md), and
+[supervision](supervision.md).
+
+**You know Erlang, Elixir, or Gleam, and Rust is new.** Start at
+[Coming from Erlang or Elixir](coming-from-beam.md), then add a service to a
+project you already have — [Elixir](elixir-with-rust.md),
+[Erlang](erlang-with-rust.md), or [Gleam](gleam-with-rust.md) — then
+[messaging](messaging.md), [typed imports](imports.md), and
+[application assembly](assembly.md).
+
 ## Start here
 
 - [Getting the source](getting-the-source.md): clone both repositories, install
@@ -67,6 +87,9 @@ share the same terms, pids, and processes.
   application, using `gen_server:call/3`.
 - [Gleam with Rust](gleam-with-rust.md): share ordinary tagged BEAM messages
   between Gleam and a Rust service.
+- [Move a hot path to Rust](move-a-hot-path-to-rust.md): reimplement one slow
+  function in Rust without changing its callers, and prove it returns the same
+  answers.
 - [Phoenix and LiveView](phoenix-liveview.md): run a clustered Phoenix
   application, optionally with LiveViews implemented in Rust.
 - [Migrating Rustler NIFs](migrating-nifs.md): run an existing Rustler crate on

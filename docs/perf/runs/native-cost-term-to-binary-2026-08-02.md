@@ -73,8 +73,10 @@ scheduler-semantics and fairness evidence plus explicit review.
   pinned OTP oracle match.
 - `native-cost-term-to-binary-verification-2026-08-02.json` records both fit
   gates and the accepted observational disposition.
-- `native-cost-term-to-binary-diagnostic-2026-08-02.txt` is the empty
-  diagnostic stream from the successful collector.
+- `native-cost-term-to-binary-diagnostic-2026-08-02.txt` is the diagnostic
+  stream from the collector. It is zero bytes, and that is the evidence: the
+  collector emitted no diagnostics. Keep the file. An empty artifact here
+  records a clean run, while a missing one records nothing at all.
 
 The evidence packet has file SHA-256
 `b51b00220af94c8abb0453c00b154e94f16bd084bfd09710f934447be230be04`
