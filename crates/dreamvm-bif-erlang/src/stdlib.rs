@@ -7159,6 +7159,8 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
     let mut rest: Term = Term::nil();
 
     'outer: loop {
+        // The cell we are looking at, kept for `SAVE_E` (see the `e`/`E` arm).
+        let here = cur.clone();
         let (head_cp, tail) = match cur.into_repr_owned() {
             ReprOwned::Nil => {
                 // End of list: roll back ambiguous exponent if needed.
@@ -7219,16 +7221,27 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
             (State::Int, b'0'..=b'9') => {
                 buf.push(c);
             }
-            (State::Int, b'.') => {
+            // `.` OR `,`: OTP's `IS_DOT` macro is
+            // `(x == '.' || x == ',')` (bif.c), and `sys_chars_to_double`
+            // accepts either radix character, retrying `strtod` with the other
+            // one when the first does not consume the whole buffer. The comma
+            // is normalised to `.` here because Rust's `f64::from_str` only
+            // accepts a point -- the accepted INPUT is what has to match OTP,
+            // not the intermediate buffer.
+            (State::Int, b'.' | b',') => {
                 state = State::Frac;
-                buf.push(c);
+                buf.push(b'.');
             }
             (State::Frac, b'0'..=b'9') => {
                 buf.push(c);
             }
             (State::Frac, b'e' | b'E') => {
-                // Save position before e in case exponent is malformed.
-                saved_e = Some((buf.len(), tail.clone()));
+                // OTP's `SAVE_E` records `list` -- the cell whose CAR is the
+                // `e` -- so a later `LOAD_E` leaves the `e` itself in the
+                // unconsumed tail. Saving `tail` instead swallowed it:
+                // `string:to_float("7.9e")` answered `{7.9, ""}` where OTP
+                // answers `{7.9, "e"}`, and `"7.9ee"` lost one of its two.
+                saved_e = Some((buf.len(), here.clone()));
                 state = State::ExpSign;
                 buf.push(c);
             }
@@ -10501,19 +10514,67 @@ mod phase4_iter_tests {
         assert_eq!(r, Term::tuple(vec![atom("error"), atom("not_a_list")]));
     }
 
-    #[test]
-    fn string_list_to_float_exponent_without_digits_excludes_e() {
-        // OTP: "1.0e foo" -> {1.0, "e foo"} -- the e is rolled back
-        let input = list_of_ints(&"1.0e foo".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match r.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.0).abs() < 1e-10));
-                // rest starts with 'e' (104 in ascii)
-                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
+    /// `string:list_to_float(S)` as `(Float, Rest)`; panics unless it matched.
+    fn to_float_parts(input: &str) -> (f64, String) {
+        let term = list_of_ints(&input.chars().map(|c| c as i64).collect::<Vec<_>>());
+        let r = bif_string_list_to_float_1_inner(term).unwrap();
+        let ReprView::Tuple(elems) = r.view() else {
+            panic!("expected a 2-tuple for {input:?}, got {r:?}");
+        };
+        assert_eq!(
+            elems.len(),
+            2,
+            "expected a 2-tuple for {input:?}, got {r:?}"
+        );
+        let ReprView::Float(f) = elems[0].view() else {
+            panic!("expected a float for {input:?}, got {r:?}");
+        };
+        let mut rest = String::new();
+        let mut cur = elems[1].clone();
+        while let ReprOwned::Cons(head, tail) = cur.into_repr_owned() {
+            match head.view() {
+                ReprView::Int(n) => {
+                    rest.push(char::from_u32(n as u32).expect("charlist codepoint"));
+                }
+                other => panic!("rest element is not an integer: {other:?}"),
             }
-            _ => panic!("expected {{1.0, \"e foo\"}}, got {:?}", r),
+            cur = tail;
         }
+        (f, rest)
+    }
+
+    /// The rolled-back `e` must stay in the REST, not be swallowed.
+    ///
+    /// OTP's `SAVE_E` records the cell whose CAR is the `e`, so `LOAD_E`
+    /// restores the position of the `e` itself. Saving the tail after it
+    /// instead still produced a plausible `{Float, Cons}` shape, which is why
+    /// the previous assertion (rest is a cons) could not see the defect.
+    ///
+    /// OTP 29.0.5: `string:to_float("7.9e")` -> `{7.9, "e"}`,
+    /// `string:to_float("7.9ee")` -> `{7.9, "ee"}`,
+    /// `string:to_float("1.0e foo")` -> `{1.0, "e foo"}`.
+    #[test]
+    fn string_list_to_float_rolled_back_exponent_stays_in_the_rest() {
+        assert_eq!(to_float_parts("1.0e foo"), (1.0, "e foo".to_owned()));
+        assert_eq!(to_float_parts("7.9e"), (7.9, "e".to_owned()));
+        assert_eq!(to_float_parts("7.9ee"), (7.9, "ee".to_owned()));
+        assert_eq!(to_float_parts("7.9e+"), (7.9, "e+".to_owned()));
+        assert_eq!(to_float_parts("7.9e-"), (7.9, "e-".to_owned()));
+    }
+
+    /// A comma is a decimal separator, exactly like a point.
+    ///
+    /// OTP's `IS_DOT` macro is `(x == '.' || x == ',')`
+    /// (`erts/emulator/beam/bif.c`), and `sys_chars_to_double` retries `strtod`
+    /// with the other radix character when the first does not consume the whole
+    /// buffer. DREAM rejected every comma form as `{error, no_float}`.
+    #[test]
+    fn string_list_to_float_accepts_a_comma_decimal_separator() {
+        assert_eq!(to_float_parts("1,2"), (1.2, String::new()));
+        assert_eq!(to_float_parts("+1,2e2"), (120.0, String::new()));
+        assert_eq!(to_float_parts("-1,2e+2"), (-120.0, String::new()));
+        assert_eq!(to_float_parts("-1,53e-1+2"), (-0.153, "+2".to_owned()));
+        assert_eq!(to_float_parts("-1,53foo"), (-1.53, "foo".to_owned()));
     }
 
     #[test]
