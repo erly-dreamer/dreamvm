@@ -674,7 +674,17 @@ fn cmd_preflight() -> Result<(), String> {
         // doctests stay on `cargo test --doc` so coverage is preserved.
         // Doctests are few and not the throughput sink, so the split has no
         // perf cost worth chasing.
-        ("test (nextest)", &["nextest", "run", "--workspace"], None),
+        // `--no-fail-fast` because the default cancels the run on the first
+        // failure. A preflight sweep is a diagnosis, not a tripwire: stopping
+        // early left 181 of 13371 tests unrun and hid whether the failure was
+        // one flaky differential or a whole subsystem. Running to completion
+        // costs the remaining wall time once and answers that in the same
+        // report.
+        (
+            "test (nextest)",
+            &["nextest", "run", "--workspace", "--no-fail-fast"],
+            None,
+        ),
         // The workspace enables `dreamvm-process/unsafe-arena` through the
         // top-level VM. Cargo feature unification therefore cannot prove that
         // the process crate's own documented default test command works. Keep

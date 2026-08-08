@@ -387,6 +387,38 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **`:crypto` deadlocks the Elixir runner.** Any call into the `crypto`
+  module from `dreamvm elixir` hangs forever with every thread parked. The
+  same call through `dreamvm erl` returns normally, so the crypto BIFs are
+  fine; the fault is in the Elixir runner path. Reproduces on both debug and
+  release binaries against the pinned OTP 29.0.5 + Elixir 1.20.x:
+
+  ```bash
+  # deadlocks (no output, no CPU, killed by timeout)
+  dreamvm elixir -e ':crypto.hash(:sha256,"m"); System.halt(43)'
+  # returns 32
+  dreamvm erl -noshell -eval 'B=crypto:hash(sha256,<<"m">>), erlang:halt(byte_size(B)).'
+  ```
+
+  It is the `crypto` module specifically, not NIF interception in general:
+  from the same Elixir runner, `:erlang.md5/1` and `:zlib.compress/1` (also
+  an intercepted NIF package) both return. `:crypto.hash/2` and
+  `:crypto.strong_rand_bytes/1` both hang, and iteration count is irrelevant
+  -- a one-iteration `pbkdf2_hmac` hangs identically, so this is a lost
+  wakeup rather than slow work. `Application.ensure_all_started(:crypto)`
+  *succeeds*; only the first call into the module blocks. Under `/proc`
+  inspection every thread sits in `futex_do_wait` (schedulers, tokio workers)
+  or `do_epoll_wait`, at zero CPU. The last log line is the `prim_tty` NIF
+  interception the Elixir runner emits during boot, which makes a lock
+  ordering between the runner's IO-tree setup and the crypto module's first
+  load the obvious place to look.
+
+  This is a BEAM-compatibility divergence: OTP runs the same script fine.
+  It surfaced through `dream_plug_crypto_pubsub_diff`, whose two tests are
+  skip-guarded on the `just acceptance-fixtures` ebins and so passed as
+  no-ops on any machine that had never built that fixture. Fixing the
+  deadlock should come with a check that the guard's absence is visible,
+  since a silent skip is what let a hard hang look green.
 - **Version-stamp tooling (mirrors erly ADR 0039).** The OTP 29.0.1 ->
   29.0.5 bump's hardest bug was a stale `PINNED_ERTS_VERSION` silently
   producing an apparent io_lib divergence, and the bump needed a large
