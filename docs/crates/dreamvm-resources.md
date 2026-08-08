@@ -45,11 +45,18 @@ The exact consumers and deletion owners for these transport, activity,
 directory, reply, and owner-grant primitives are frozen in the
 [process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
 
-`MigrationOverride` is the shared physical authority for post-migration
-`pid -> home` entries. With `test-observability`, it counts exact directory
-lookups and their hit, miss, and empty fast-path outcomes, valid publications
-and replacements, and valid removal attempts and successful scrubs. The
-observer uses atomics because the directory itself is shared. A runtime owner
+`MigrationOverride` is the shared physical authority for placement and
+post-migration `pid -> home` entries. `prepare_fresh_set` retains one exact
+shard and reserves a fresh map slot before returning a move-only
+`PreparedMigrationOverride`.
+Dropping the token writes nothing; consuming it publishes without a fallible
+branch. Ordinary direct scheduler admission uses this token when the child is
+resident away from its pure PID home. This is a current-map precursor, not the
+generation-stamped route authority selected by C3. With
+`test-observability`, it counts exact directory lookups and their hit, miss,
+and empty fast-path outcomes, valid publications and replacements, and valid
+removal attempts and successful scrubs. The observer uses atomics because the
+directory itself is shared. A runtime owner
 reads or takes it once only after every sibling scheduler stops; per-scheduler
 copies must not be merged. The directory stores no route epoch, so the snapshot
 does not name or infer one. `CrossSchedulerActivity` generations remain

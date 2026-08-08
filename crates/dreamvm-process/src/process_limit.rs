@@ -110,6 +110,11 @@ impl ProcessAdmission {
         Self::unpack(self.state.load(Ordering::Acquire)).0
     }
 
+    #[cfg(feature = "fault-inject")]
+    pub(crate) fn count(&self) -> u32 {
+        Self::unpack(self.state.load(Ordering::Acquire)).1
+    }
+
     pub(crate) fn set_limit(&self, limit: u32) {
         let mut state = self.state.load(Ordering::Acquire);
         loop {

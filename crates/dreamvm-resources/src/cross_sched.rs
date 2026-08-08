@@ -29,7 +29,7 @@ use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 
 #[cfg(not(loom))]
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, RwLock, RwLockWriteGuard,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -39,7 +39,7 @@ use std::sync::{
 // pattern.
 #[cfg(loom)]
 use loom::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, RwLock, RwLockWriteGuard,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -1156,6 +1156,56 @@ struct LocalMigrationPid {
     serial: u32,
 }
 
+/// Failure to retain the exact migration-override publication shard.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationOverrideReservationError {
+    /// The pid does not belong to this override directory's VM.
+    ForeignPid,
+    /// The exact pid already has an override entry.
+    AlreadyPresent,
+    /// The exact shard could not retain capacity for a fresh entry.
+    Capacity,
+}
+
+/// A move-only migration override whose fallible allocation is complete.
+///
+/// The token retains the exact pid shard from validation through publication.
+/// Dropping it writes nothing. [`Self::publish`] has no fallible branch and is
+/// suitable for the no-error tail of a larger admission transaction.
+#[doc(hidden)]
+#[must_use = "dropping a prepared migration override publishes nothing"]
+pub struct PreparedMigrationOverride<'a> {
+    owner: &'a MigrationOverride,
+    guard: RwLockWriteGuard<'a, std::collections::HashMap<LocalMigrationPid, usize>>,
+    key: LocalMigrationPid,
+    home: usize,
+}
+
+impl PreparedMigrationOverride<'_> {
+    /// Publish the retained exact-shard update.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fresh key became occupied despite this token holding its
+    /// exclusive write guard.
+    pub fn publish(mut self) {
+        let replaced = self.guard.insert(self.key, self.home).is_some();
+        assert!(
+            !replaced,
+            "a retained fresh migration-override key cannot change before publication"
+        );
+        self.owner.len.fetch_add(1, Ordering::AcqRel);
+        #[cfg(feature = "test-observability")]
+        {
+            self.owner
+                .observation
+                .publications
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl LocalMigrationPid {
     fn from_pid(pid: &Pid, domain: &dreamvm_term::VmIdentityDomain) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
@@ -1400,6 +1450,37 @@ impl MigrationOverride {
             self.observation.misses.fetch_add(1, Ordering::Relaxed);
         }
         result
+    }
+
+    /// Retain the exact shard and capacity needed to publish a fresh override.
+    ///
+    /// Dropping the returned token changes neither the directory nor its
+    /// non-empty fast-path guard. The fresh key is validated and one slot is
+    /// reserved while retaining the shard write lock.
+    #[doc(hidden)]
+    pub fn prepare_fresh_set(
+        &self,
+        pid: &Pid,
+        home: usize,
+    ) -> Result<PreparedMigrationOverride<'_>, MigrationOverrideReservationError> {
+        let key = LocalMigrationPid::from_pid(pid, &self.identity_domain)
+            .ok_or(MigrationOverrideReservationError::ForeignPid)?;
+        let shard = &self.shards[Self::shard_index(key)];
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains_key(&key) {
+            return Err(MigrationOverrideReservationError::AlreadyPresent);
+        }
+        guard
+            .try_reserve(1)
+            .map_err(|_| MigrationOverrideReservationError::Capacity)?;
+        Ok(PreparedMigrationOverride {
+            owner: self,
+            guard,
+            key,
+            home,
+        })
     }
 
     /// Publish `pid -> home` (the victim writes this when it packs the process,
@@ -1904,6 +1985,29 @@ mod tests {
         // without taking a shard lock, so the pure pid.id() % N resolver applies.
         assert_eq!(ov.get(&test_pid(1)), None);
         assert_eq!(ov.get(&test_pid(999)), None);
+    }
+
+    #[test]
+    fn prepared_migration_override_publishes_only_when_consumed() {
+        let ov = MigrationOverride::new(test_domain().clone());
+        let pid = test_pid(9);
+
+        drop(
+            ov.prepare_fresh_set(&pid, 2)
+                .expect("fresh exact-shard capacity"),
+        );
+        assert!(ov.is_empty());
+        assert_eq!(ov.get(&pid), None);
+
+        ov.prepare_fresh_set(&pid, 2)
+            .expect("dropped preparation retained no entry")
+            .publish();
+        assert!(!ov.is_empty());
+        assert_eq!(ov.get(&pid), Some(2));
+        assert!(matches!(
+            ov.prepare_fresh_set(&pid, 3),
+            Err(MigrationOverrideReservationError::AlreadyPresent)
+        ));
     }
 
     #[test]

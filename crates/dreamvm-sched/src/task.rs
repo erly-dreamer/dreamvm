@@ -94,7 +94,7 @@ impl<P: SchedulingPolicy> Task<P> {
     /// Lifecycle state for this process lives in `ProcessTable`; `Task` does
     /// not own a `Process` copy. The scheduler accesses lifecycle state via
     /// `process_table().get(pid)`.
-    pub fn new(
+    pub(crate) fn new(
         pid: Pid,
         interp: ProcessImpl<P>,
         module: Arc<DreamModule>,

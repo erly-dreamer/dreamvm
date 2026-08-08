@@ -71,8 +71,10 @@ non-PID owner remains separate.
   `PreparedProcessPublication`, `PublicationReservationError`, and the shared
   process-publication backing;
   `crates/dreamvm-process/src/table.rs`:
+  `ReservedProcess` and
   `ProcessTable::{set_max_processes, share_process_admission_with,
-  process_admission_handle, spawn, try_spawn, try_spawn_from, spawn_link,
+  process_admission_handle, reserve_direct_process, spawn, try_spawn,
+  try_spawn_from, spawn_link,
   try_spawn_link, try_spawn_beam, try_spawn_beam_from, try_spawn_beam_link,
   spawn_impl, try_install_process, install_reserved_process}`.
 - **Current authority:** one VM-shared atomic PID generator and one VM-shared
@@ -86,7 +88,13 @@ non-PID owner remains separate.
   publication shard, checks key vacancy, and uses `try_reserve` for live
   membership plus the optional route. The guard changes neither map when
   dropped and publishes both entries in one infallible tail after local
-  installation. This joins two current mirrors, not admission itself:
+  installation. Parentless direct scheduler admission additionally retains
+  exact resident-map, conditional pending-limit, and joined publication-shard
+  capacity in a move-only `ReservedProcess`. It acquires `+P` only after local
+  capacity succeeds, keeps the process private with no `SpawnIntent`, and
+  returns exactly the admission slot when dropped. PID numbers remain monotonic
+  and are not rolled back. This joins preparation across current mirrors, not
+  admission itself:
   reservation drop and `release_many` still return counts independently of PID
   state, off-scheduler permits remain free-standing, and the generator can
   eventually wrap its serial. There is no directory generation, lifecycle
@@ -106,7 +114,9 @@ non-PID owner remains separate.
   Limit changes and sibling assembly cannot detach the admission count from the
   directory domain or install a permit into a different VM.
 - **Bridge or deletion:** retain the joined current-map preparation as a
-  monotonic precursor, then replace wrapping `PidGenerator::next`, the
+  monotonic precursor. The infallible direct `spawn` wrappers remain owned
+  migration bridges over typed scheduler `try_spawn`, not permission for a new
+  caller to bypass preparation. Then replace wrapping `PidGenerator::next`, the
   scheduler-local table, current-key publication, and separate admission with
   one fallible lifecycle transaction and pending-spawn resident. Retire
   `ProcessAdmissionHandle`,
@@ -208,7 +218,8 @@ non-PID owner remains separate.
   `InboxDirectoryUpdateError`, and
   `InboxDirectory::{new, get, set, prepare_home_update, remove}`;
   `crates/dreamvm-resources/src/cross_sched.rs`:
-  `MigrationOverride`, `MigrationOverride::{get, set, remove}`, and
+  `MigrationOverride`, `PreparedMigrationOverride`,
+  `MigrationOverride::{get, prepare_fresh_set, set, remove}`, and
   `CrossSchedSignal::target`; `crates/dreamvm-process/src/table.rs`:
   `CrossSchedOutbox` fields `home`, `senders`, `home_of`, `wake_home`, and
   `activity`, plus `ProcessTable::{install_cross_sched_outbox,
@@ -229,7 +240,9 @@ non-PID owner remains separate.
   wiring helpers. This is still a current-key map rather than a lifecycle
   directory. The separate sixteen-shard `MigrationOverride` remains allocated
   and separately publishes migrated home until the later C3 routing
-  transition. The boxed resolver supplies initial home, and per-table
+  transition. Its move-only direct-admission preparation retains exact shard
+  capacity and writes nothing when dropped, but still has no route epoch or
+  lifecycle generation. The boxed resolver supplies initial home, and per-table
   installation methods separately inject sibling senders, source activity,
   directory, and a type-erased wake callback. No directory generation, route
   epoch, stable arrival cell, lookup pin, or reuse fence exists.
@@ -852,8 +865,10 @@ non-PID owner remains separate.
   `ProcessTable::{take_pending_wakeups, restore_wakeups_buffer,
   expire_timers, take_receive_timeout_resume_ip}`;
   `crates/dreamvm-sched/src/pool.rs`:
-  `Pool::{enqueue, enqueue_front, insert_parked, dequeue, reenqueue, park,
-  wake, wake_preflipped, reenqueue_stolen}` and its `in_queue` membership set;
+  `PreparedDirectTaskAdmission`, `SeatedDirectTask`,
+  `Pool::{prepare_direct_task_admission, enqueue, enqueue_front, insert_parked,
+  dequeue, reenqueue, park, wake, wake_preflipped, reenqueue_stolen}` and its
+  `in_queue` membership set;
   `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields `wakeups_scratch` and
   `signal_wakeups_scratch`, plus
   `Scheduler::{wake_for_signal, resume_after_timeout, sync_task_priority,
@@ -874,7 +889,11 @@ non-PID owner remains separate.
   status-to-queue transition. `resume_after_timeout` separately consumes the
   table's resume IP and edits the task continuation, while
   `set_process_priority` mutates process flags and then synchronizes the
-  separately owned task priority.
+  separately owned task priority. Parentless direct admission now retains pool
+  map capacity before process admission and pushes its crossbeam token last,
+  but status, task storage, membership, and deque publication are still
+  distinct statements. Crossbeam exposes no capacity reservation for that
+  final push, so this precursor does not establish the final C3 queue flip.
 - **C3 authority:** one owner-local queue-membership field and one monotonic
   arrival-to-drain frontier determine runnable publication. Notification is
   only a prompt. `RunLease` is minted only after the owner has reconciled
@@ -970,16 +989,20 @@ non-PID owner remains separate.
 - **Current entries:** `crates/dreamvm-process/src/table.rs`: `LocalPidMap` and
   `ProcessTable`, including the resident access and iteration methods in P02;
   `crates/dreamvm-sched/src/beam.rs`:
-  `Scheduler::{process_table, process_table_mut}`;
+  `DirectSpawnError` and `Scheduler::{process_table, process_table_mut}`;
   `crates/dreamvm-sched/src/process_kernel.rs`:
   `ProcessKernel::{process_table, process_table_mut}`;
   `crates/dreamvm-interp/src/lib.rs`: public `ProcessBifCtx::table`;
   `crates/dreamvm-sched/src/pool.rs`: `Pool`, its `tasks`,
   `in_queue`, and `run_queue` fields, and
-  `Pool::{get_task_mut, split_task_gc_roots, remove_task, pack_task,
-  install_migrated}`; `crates/dreamvm-sched/src/task.rs`: `Task`;
+  `PreparedDirectTaskAdmission`, `SeatedDirectTask`, and
+  `Pool::{prepare_direct_task_admission, get_task_mut, split_task_gc_roots,
+  remove_task, pack_task, install_migrated}`;
+  `crates/dreamvm-sched/src/task.rs`: `Task`;
   `crates/dreamvm-sched/src/run_loop/mod.rs`:
-  `Scheduler::{run_one_gated, run_one}`;
+  `ReservedBeamProcess` and
+  `Scheduler::{try_spawn, try_spawn_module_arc, spawn, spawn_module_arc,
+  run_one_gated, run_one}`;
   shadow types in `pid_layout_tournament.rs`:
   `ArrivalCellLayout`, `BoxedResidentEntryLayout`, and
   `ResidentBodyLayout`; shadow types in `run_transfer_tournament.rs`:
@@ -989,7 +1012,11 @@ non-PID owner remains separate.
   mutable borrows by convention; no production `RunLease` exists. Scheduler,
   native kernel, and process-aware BIF contexts expose the whole process table,
   so a caller can mint resident mutation, lifecycle, timer, routing, or registry
-  authority unrelated to the operation it was given.
+  authority unrelated to the operation it was given. Ordinary direct admission
+  now composes move-only exact table, pool, joined publication-shard, and
+  optional migration-override reservations until a private task is ready. Its
+  no-error tail still installs those separate stores sequentially and therefore
+  is a foundation for, not completion of, the boxed-resident transaction.
 - **C3 authority:** one scheduler-local box owns the complete process and one
   exhaustive execution kind: `PendingSpawn`, `BeamTask`, `Taskless`, `Native`,
   `RustHost`, or `Fiber`. One local exact-generation entry owns the box and

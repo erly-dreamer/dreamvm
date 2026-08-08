@@ -121,7 +121,7 @@ use erly_symbols::{Atom as ErlAtom, NodeName};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
-use crate::live_set::{PublicationReservationError, SharedLiveSet};
+use crate::live_set::{PreparedProcessPublication, PublicationReservationError, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
@@ -148,13 +148,13 @@ const NON_DISTRIBUTED_NODE: &str = "nonode@nohost";
 // SpawnLimitError -- error from try_spawn / try_spawn_link
 // ---------------------------------------------------------------------------
 
-/// The `+P` process-table limit prevented a process from being created.
+/// The `+P` limit or exact process-publication capacity prevented creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpawnLimitError;
 
 impl std::fmt::Display for SpawnLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "process-table limit reached (system_limit)")
+        write!(f, "process admission capacity reached (system_limit)")
     }
 }
 
@@ -2133,6 +2133,10 @@ impl LocalPidMap {
         self.inner.insert(key.0, proc)
     }
 
+    fn try_reserve(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+
     fn remove_by_key(&mut self, key: PackedLocalPidKey) -> Option<Process> {
         self.inner.remove(&key.0)
     }
@@ -2766,6 +2770,88 @@ impl std::ops::Deref for MigratingProcess {
     }
 }
 
+/// A fresh parentless process whose fallible publication work is complete.
+///
+/// This move-only token is the process-table half of direct BEAM admission. It
+/// retains exclusive access to one exact table, the VM-wide `+P` reservation,
+/// and the exact joined live/route publication shard. The process record stays
+/// private and [`ProcessStatus::Created`] while the scheduler prepares its
+/// execution task. Dropping the token returns the admission slot and publishes
+/// no resident, live, route, or pending-work state.
+///
+/// [`Self::publish`] begins an operationally infallible tail: every map insert
+/// has retained capacity and the joined shared publication holds its exact
+/// shard lock. It deliberately returns no `Result`, so a caller cannot start
+/// publication and then recover through a partially visible state.
+#[doc(hidden)]
+#[must_use = "dropping a reserved process returns admission and publishes nothing"]
+pub struct ReservedProcess<'table, 'publication> {
+    table: &'table mut ProcessTable,
+    process: Process,
+    key: PackedLocalPidKey,
+    has_pending_work_limits: bool,
+    admission: crate::process_limit::ProcessAdmissionReservation,
+    publication: PreparedProcessPublication<'publication>,
+}
+
+impl ReservedProcess<'_, '_> {
+    /// The exact VM-domain pid owned by this still-private candidate.
+    pub fn pid(&self) -> &Pid {
+        &self.process.pid
+    }
+
+    /// Seat and publish the prepared process after its execution owner is ready.
+    ///
+    /// This method has no fallible branch. The caller must finish every typed
+    /// preparation before entering it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if internal ownership was corrupted and the fresh pid already has
+    /// a resident or pending-limit entry, carries a spawn intent, or stopped
+    /// being private and `Created` while this token retained the exact table.
+    pub fn publish(self) -> Pid {
+        let Self {
+            table,
+            mut process,
+            key,
+            has_pending_work_limits,
+            admission,
+            publication,
+        } = self;
+        debug_assert_eq!(
+            process.status,
+            ProcessStatus::Created,
+            "a direct process remains private and Created until publication"
+        );
+        debug_assert!(
+            process.spawn_intent.is_none(),
+            "ordinary direct admission must not manufacture a SpawnIntent"
+        );
+
+        let pid = process.pid.clone();
+        process.status = ProcessStatus::Runnable;
+        let replaced = table.processes.insert(key, process);
+        assert!(
+            replaced.is_none(),
+            "a freshly reserved pid cannot replace a resident process"
+        );
+        if has_pending_work_limits {
+            let inserted = table.pending_work_limited_processes.insert(key);
+            assert!(
+                inserted,
+                "a fresh direct process has no pending-limit entry"
+            );
+        }
+
+        // This is the first shared visibility point. The retained shard guard
+        // publishes liveness and the optional stable-producer route together.
+        publication.publish();
+        admission.commit();
+        pid
+    }
+}
+
 /// How this process table reaches sibling scheduler inboxes.
 ///
 /// A [`ProcessTable`] is per-scheduler. A send/signal whose target pid is owned
@@ -3120,6 +3206,17 @@ impl ProcessTable {
     /// The configured process limit.
     pub fn max_processes(&self) -> u32 {
         self.process_admission.limit()
+    }
+
+    /// Current VM-wide `+P` admission count for fault-injection assertions.
+    ///
+    /// This is not a process-discovery API. It exists only in fault-injection
+    /// builds so scheduler transaction tests can prove an abandoned private
+    /// candidate returns exactly the slot it reserved.
+    #[cfg(feature = "fault-inject")]
+    #[doc(hidden)]
+    pub fn fault_inject_admitted_process_count(&self) -> u32 {
+        self.process_admission.count()
     }
 
     /// Join another table's VM-wide process admission state.
@@ -6665,6 +6762,97 @@ impl ProcessTable {
     // -----------------------------------------------------------------------
     // Spawn
     // -----------------------------------------------------------------------
+
+    /// Prepare a parentless ordinary process without publishing its pid.
+    ///
+    /// This is the narrow process-side foundation used by direct scheduler
+    /// admission. It is intentionally not the BEAM `spawn` path: a BEAM child
+    /// whose executable payload is not ready must use the already-published
+    /// [`SpawnIntent`] protocol instead.
+    ///
+    /// Exact resident-map and conditional pending-limit capacity is retained
+    /// before the VM-wide `+P` slot is reserved. The pid is minted only after
+    /// those typed allocations succeed. The returned [`ReservedProcess`] then
+    /// holds the exact joined live/route shard while the scheduler constructs
+    /// the interpreter task. A failed later preparation can drop the token to
+    /// restore the admission count without making the minted pid discoverable.
+    /// PID numbers themselves are monotonic and are not reused after an
+    /// abandoned private candidate.
+    ///
+    /// `publication_owner` must be a clone of this table's shared live-set
+    /// handle. Passing it explicitly gives the returned shard guard a lifetime
+    /// independent of the token's exclusive table borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when capacity cannot be retained or the
+    /// VM-wide `+P` limit has been reached. No pid is externally visible and no
+    /// admission slot remains consumed on error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `publication_owner` is not this table's exact shared live set,
+    /// or a newly minted pid already occupies its joined publication shard.
+    #[doc(hidden)]
+    pub fn reserve_direct_process<'table, 'publication>(
+        &'table mut self,
+        opts: SpawnOpts,
+        publication_owner: &'publication SharedLiveSet,
+    ) -> Result<ReservedProcess<'table, 'publication>, SpawnLimitError> {
+        assert!(
+            Arc::ptr_eq(publication_owner, &self.live_set),
+            "direct process reservation must retain this table's live-set shard"
+        );
+
+        let has_pending_work_limits = !opts.pending_work_limits.is_empty();
+        self.processes.try_reserve(1).map_err(|_| SpawnLimitError)?;
+        if has_pending_work_limits {
+            self.pending_work_limited_processes
+                .try_reserve(1)
+                .map_err(|_| SpawnLimitError)?;
+        }
+
+        // Capacity is already retained, so +P admission cannot be stranded by
+        // a later typed resident-map allocation.
+        let admission = self
+            .process_admission
+            .try_reserve()
+            .ok_or(SpawnLimitError)?;
+        let number = self.pid_gen.next();
+        let pid = self
+            .identity_domain
+            .mint_pid(number.id, number.serial)
+            .expect("an active process table owns a live VM identity domain");
+        let key = PackedLocalPidKey::from_parts(number.id, number.serial);
+        let defaults = self.spawn_defaults.get();
+        let process =
+            Process::new_with_defaults(self.identity_domain.clone(), pid.clone(), opts, &defaults);
+        debug_assert_eq!(process.status, ProcessStatus::Created);
+        debug_assert!(process.spawn_intent.is_none());
+
+        let route = self.inbox_directory.as_ref().map(|_| {
+            let home = self
+                .cross_sched_home()
+                .expect("an installed inbox directory requires a scheduler home");
+            (home, process.inbox.producer())
+        });
+        let publication = match publication_owner.prepare_publication(&pid, route) {
+            Ok(publication) => publication,
+            Err(PublicationReservationError::Capacity) => return Err(SpawnLimitError),
+            Err(error) => {
+                panic!("a freshly minted pid must have a vacant publication slot: {error:?}")
+            }
+        };
+
+        Ok(ReservedProcess {
+            table: self,
+            process,
+            key,
+            has_pending_work_limits,
+            admission,
+            publication,
+        })
+    }
 
     /// Spawn a new process with default options.
     ///

@@ -500,13 +500,59 @@ enum OnLoadOutcome {
 ///
 /// Carries the resolved `AtomIndex` of the function name and the argument
 /// terms loaded into `X[0..args.len()]` before the slot begins.
-#[derive(Clone)]
 pub struct EntryPoint {
     /// Atom index of the function name within the module.
     pub function: AtomIndex,
     /// Arguments to place in `X[0..args.len()]`.
     pub args: Vec<Term>,
 }
+
+/// A typed failure before a direct BEAM child becomes observable.
+///
+/// Direct scheduler admission resolves the exact module entry and retains all
+/// fallible capacity before publishing a pid. BEAM `spawn` BIFs use the
+/// separate [`dreamvm_process::SpawnIntent`] path and retain their ordinary
+/// asynchronous `undef` semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectSpawnError {
+    /// The argument vector cannot be represented by BEAM's `u32` arity.
+    ArityOverflow {
+        /// Host-side argument count that overflowed the BEAM arity field.
+        arity: usize,
+    },
+    /// The requested function and arity do not exist in this module.
+    UndefinedFunction {
+        /// Module whose function index was consulted.
+        module: AtomIndex,
+        /// Requested function atom.
+        function: AtomIndex,
+        /// Checked BEAM arity.
+        arity: u32,
+    },
+    /// `+P` or an exact backing-store reservation could not be retained.
+    SystemLimit,
+}
+
+impl std::fmt::Display for DirectSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ArityOverflow { arity } => {
+                write!(f, "direct entry arity {arity} exceeds BEAM's u32 arity")
+            }
+            Self::UndefinedFunction {
+                module,
+                function,
+                arity,
+            } => write!(
+                f,
+                "direct entry {module:?}:{function:?}/{arity} is undefined"
+            ),
+            Self::SystemLimit => write!(f, "direct process admission reached system_limit"),
+        }
+    }
+}
+
+impl std::error::Error for DirectSpawnError {}
 
 // ---------------------------------------------------------------------------
 // RunResult
@@ -5226,6 +5272,155 @@ mod tests {
         );
     }
 
+    /// Every direct-admission authority is still private at its injected stop.
+    /// The process reservation may consume a monotonic pid number, but it must
+    /// restore exactly the `+P` count and leave that pid undiscoverable.
+    #[cfg(feature = "fault-inject")]
+    #[test]
+    fn direct_admission_failpoints_leave_no_publication_residue() {
+        use crate::run_loop::{
+            DirectAdmissionFailpoint, arm_direct_admission_failpoint,
+            take_abandoned_direct_pid,
+        };
+
+        for stage in [
+            DirectAdmissionFailpoint::AfterPoolCapacity,
+            DirectAdmissionFailpoint::AfterProcessReservation,
+            DirectAdmissionFailpoint::AfterMigrationReservation,
+            DirectAdmissionFailpoint::BeforePublication,
+        ] {
+            let atom_table = AtomTable::default();
+            let (module, function) = trivial_module(&atom_table, "reserved_direct", 42);
+            let set = SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2);
+            let mut schedulers = set.into_schedulers();
+            let mut scheduler = schedulers.remove(0);
+            let baseline_live = scheduler.process_table().live_pids();
+            let baseline_admission = scheduler
+                .process_table()
+                .fault_inject_admitted_process_count();
+            let baseline_tasks = scheduler.process_count();
+            let baseline_pending_limits = scheduler
+                .process_table()
+                .has_pending_work_limited_processes();
+            let opts = SpawnOpts {
+                pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                    .try_with_pending_messages(1)
+                    .expect("one is a finite pending-message limit"),
+                ..SpawnOpts::default()
+            };
+            scheduler
+                .process_table()
+                .set_max_processes(baseline_admission + 1);
+
+            arm_direct_admission_failpoint(stage);
+            let error = scheduler
+                .try_spawn(
+                    module.clone(),
+                    EntryPoint {
+                        function: function.clone(),
+                        args: vec![],
+                    },
+                    opts.clone(),
+                )
+                .expect_err("the selected direct-admission stage must stop");
+            assert_eq!(error, DirectSpawnError::SystemLimit);
+            assert_eq!(
+                scheduler
+                    .process_table()
+                    .fault_inject_admitted_process_count(),
+                baseline_admission,
+                "{stage:?} must return exactly its +P reservation"
+            );
+            assert_eq!(
+                scheduler.process_table().live_pids(),
+                baseline_live,
+                "{stage:?} must publish no live pid"
+            );
+            assert_eq!(scheduler.process_count(), baseline_tasks);
+            assert!(!scheduler.has_runnable_work());
+            assert_eq!(
+                scheduler
+                    .process_table()
+                    .has_pending_work_limited_processes(),
+                baseline_pending_limits
+            );
+            assert!(scheduler
+                .process_table_mut()
+                .pids_with_spawn_intents()
+                .is_empty());
+
+            if let Some(abandoned) = take_abandoned_direct_pid() {
+                assert!(!scheduler.process_table().contains(&abandoned));
+                assert!(!scheduler.process_table().is_alive(&abandoned));
+                assert_eq!(scheduler.process_table().inbox_owner(&abandoned), None);
+                assert!(!scheduler.has_task(&abandoned));
+                assert_eq!(scheduler.migration_override().get(&abandoned), None);
+                if matches!(
+                    stage,
+                    DirectAdmissionFailpoint::AfterMigrationReservation
+                        | DirectAdmissionFailpoint::BeforePublication
+                ) {
+                    let home = scheduler
+                        .process_table()
+                        .scheduler_home()
+                        .expect("scheduler set installs a home");
+                    assert_ne!(
+                        crate::scheduler_set::home_index(
+                            &abandoned,
+                            scheduler.process_table().identity_domain(),
+                            2,
+                        ),
+                        Some(home),
+                        "the migration-stage probe must retain a real override shard"
+                    );
+                }
+            } else {
+                assert_eq!(stage, DirectAdmissionFailpoint::AfterPoolCapacity);
+            }
+
+            // A successful admission under the one remaining slot proves the
+            // failed private candidate returned capacity. Its pid number may
+            // advance past an abandoned number and is deliberately not reused.
+            let admitted = scheduler
+                .try_spawn(
+                    module,
+                    EntryPoint {
+                        function,
+                        args: vec![],
+                    },
+                    opts,
+                )
+                .expect("the returned +P slot must be immediately reusable");
+            assert_eq!(
+                scheduler
+                    .process_table()
+                    .fault_inject_admitted_process_count(),
+                baseline_admission + 1
+            );
+            let home = scheduler
+                .process_table()
+                .scheduler_home()
+                .expect("scheduler set installs a home");
+            assert!(scheduler.process_table().contains(&admitted));
+            assert!(scheduler.process_table().is_alive(&admitted));
+            assert_eq!(scheduler.process_table().inbox_owner(&admitted), Some(home));
+            assert!(scheduler.has_task(&admitted));
+            assert!(scheduler.has_runnable_work());
+            assert!(scheduler
+                .process_table()
+                .has_pending_work_limited_processes());
+            let base_home = crate::scheduler_set::home_index(
+                &admitted,
+                scheduler.process_table().identity_domain(),
+                2,
+            );
+            assert_eq!(
+                scheduler.migration_override().get(&admitted),
+                (base_home != Some(home)).then_some(home)
+            );
+        }
+    }
+
     /// Exercises the exact unsafe `Send` lifecycle: the interpreter record and
     /// its process-owned arena move to another OS thread together, are used
     /// there, and the drained scheduler moves back only after that thread ends.
@@ -5833,42 +6028,44 @@ mod tests {
     // Test (F-0005): spawn of an undefined function does not run at offset 0
     // -----------------------------------------------------------------------
 
-    /// Spawning an entry whose function is not present in the module must
-    /// exit the process with `undef` rather than silently executing whatever
-    /// instruction sits at bytecode offset 0. C BEAM raises `undef`
-    /// (`beam_emu.c:547-558`, `beam_common.c:1310-1314`); the old
-    /// `.unwrap_or(0)` enqueued a task that ran garbage.
+    /// A direct entry whose function is absent is rejected before admission.
+    /// BEAM-visible asynchronous `undef` remains owned by the SpawnIntent path;
+    /// a host-side direct call must not manufacture and then kill a fake child.
     #[test]
-    fn spawn_undefined_function_exits_undef_not_offset_zero() {
+    fn direct_spawn_undefined_function_publishes_no_pid_or_task() {
         let atom_table = AtomTable::default();
         let (module, _real_fn) = trivial_module(&atom_table, "has_run", 7);
         // Resolve an atom that is NOT a function in the module.
         let missing_fn = atom_table.intern("does_not_exist").unwrap();
+        let module_name = module.name.clone();
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
-        let pid = sched.spawn(
-            module,
-            EntryPoint {
+        let live_before = sched.process_table().live_pids();
+        let error = sched
+            .try_spawn(
+                module,
+                EntryPoint {
+                    function: missing_fn.clone(),
+                    args: vec![],
+                },
+                SpawnOpts::default(),
+            )
+            .expect_err("an undefined direct MFA must be rejected");
+        assert_eq!(
+            error,
+            DirectSpawnError::UndefinedFunction {
+                module: module_name,
                 function: missing_fn,
-                args: vec![],
-            },
-            SpawnOpts::default(),
+                arity: 0,
+            }
         );
 
-        // No task may be enqueued -- the process must never run at offset 0.
-        // The old `.unwrap_or(0)` enqueued a Task here (process_count == 1).
         assert_eq!(
             sched.process_count(),
             0,
             "undefined-function spawn must not enqueue a runnable task"
         );
-        // The process exited (abnormally, reason undef) and was removed from
-        // the table -- it never ran garbage at offset 0.
-        assert!(
-            !sched.process_table().contains(&pid),
-            "undefined-function spawn must exit the process, not leave it runnable"
-        );
-        // Driving the scheduler runs nothing and drains immediately.
+        assert_eq!(sched.process_table().live_pids(), live_before);
         assert!(matches!(sched.run_one(), RunResult::Drained));
     }
 

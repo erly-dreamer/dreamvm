@@ -61,11 +61,16 @@ that intent and installs its task. A second bounded precursor joins live-pid
 membership and the optional cross-scheduler producer route behind one shared
 publication shard. Fresh table admission prepares capacity for both entries,
 finishes local installation while holding the exact shard, then publishes both
-in one infallible tail. Direct scheduler, runtime-helper, Rust-host, native, and
-fiber execution ownership retain the current split paths until their C3
-migrations. The publication precursor has no directory generation, stable
-`ArrivalCell`, boxed resident, `RunLease`, or reuse/reclamation protocol and is
-not the complete C3 lifecycle.
+in one infallible tail. Ordinary parentless direct scheduler admission now has
+a second move-only precursor. `ReservedProcess` retains exact resident-map and
+conditional pending-limit capacity, one `+P` reservation, a private `Created`
+process with no `SpawnIntent`, and the exact live/route shard while the
+scheduler prepares execution ownership. Dropping it publishes nothing and
+returns exactly the admission slot; the monotonic PID number is not reused.
+Runtime-helper, Rust-host, native, and fiber execution ownership retain the
+current split paths until their C3 migrations. These precursors have no
+directory generation, stable `ArrivalCell`, boxed resident, `RunLease`, or
+reuse/reclamation protocol and are not the complete C3 lifecycle.
 
 Host child construction uses that same lifecycle. Owner acceptance creates one
 private `Reserved` slot, seating enters `PendingSpawn`, and complete execution
@@ -176,6 +181,15 @@ checked nonzero value used by the embedding facade, while low-level `+P` and
 daemon configuration update the same shared ceiling through `ProcessTable`.
 Standalone tables keep their own admission state unless runtime assembly joins
 them explicitly.
+
+For an ordinary direct scheduler child, `reserve_direct_process` retains table
+capacity before acquiring `+P`, then mints the PID and builds the process
+privately. The move-only result keeps its exact table and publication shard
+borrowed until the scheduler has prepared the task and any placement override.
+This is narrower than `spawn_impl` and deliberately cannot represent a parent,
+link, or pending BEAM spawn. Typed BEAM spawn remains the sole legitimate path
+that publishes a `Created` child before its task exists, because its process
+record already owns the complete detached `SpawnIntent`.
 
 Off-VM calls to remote BEAM servers use one reference as both the reply alias
 and the distribution monitor reference. The table keeps the request as one
@@ -409,6 +423,12 @@ transition. An individual caller still has to tolerate an exit between two
 separate lookup calls; the facade results are observations, not lifecycle
 leases.
 
+The direct scheduler precursor retains this same exact shard while its process
+record remains private. A preparation failure therefore cannot leave a live
+key or producer route. Its successful tail seats the already-capacity-backed
+record, publishes the joined shard, and commits `+P` without a recoverable
+branch.
+
 Exit removes membership and route under the same shard lock. Migration leaves
 membership present, validates the migration-stable producer, retains the exact
 shard while the destination seats the process, and then changes its home before
@@ -527,6 +547,11 @@ remain pending in this state. The spawn-intent drain consumes the intent,
 installs the task parked, only then changes the process to `Runnable`, and
 publishes its run-queue seat last. Failed MFA, badarity, and badfun intents
 instead consume the ordinary close path once.
+
+An ordinary direct scheduler child is different. Its temporary `Created` state
+is private inside `ReservedProcess`, carries no `SpawnIntent`, and is never a
+public pre-task lifecycle state. The scheduler resolves the entry and prepares
+all typed capacity before this reservation can publish `Runnable`.
 
 Whenever an operation changes a process to `Runnable`, it must also make that
 transition visible to the scheduler. Table methods either return a classified

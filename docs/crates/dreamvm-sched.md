@@ -81,7 +81,13 @@ ADR 0043 selects the replacement ownership contract. The complete boxed
 resident is not implemented, but the typed pending-BEAM-spawn admission slice
 is in production: the process table publishes a `Created` process with its
 detached intent already installed, and the scheduler consumes that intent to
-install a task before making the child runnable. One scheduler-local box
+install a task before making the child runnable. Ordinary parentless direct
+admission also has a bounded production precursor. Checked arity and exact
+module-entry resolution happen before admission; a private
+`ReservedBeamProcess` then joins move-only pool capacity, `ReservedProcess`,
+the built task, and any exact migration-override shard until one no-error tail.
+The existing panicking `spawn` wrappers are owned migration bridges over the
+typed `try_spawn` methods, not the final C3 API. One scheduler-local box
 eventually owns one `Process`, one
 queue-membership state, and one exhaustive `PendingSpawn`, `BeamTask`,
 `Taskless`, `Native`, `RustHost`, or `Fiber` execution kind. Exact-generation
@@ -380,6 +386,15 @@ migration protocol. `Pool` maintains a separate queue-membership set so two
 wakes cannot enqueue the same pid twice. A queue token without a corresponding
 task is skipped defensively, but creating one is an invariant failure.
 
+Direct admission retains exact task-map and membership-set capacity before
+`+P` or PID allocation. Its private candidate seats task storage, publishes any
+non-base-home override, publishes the process plus joined live/route state, and
+pushes the stealable queue token last. No `Result` branch exists after this tail
+starts. Crossbeam's `Worker::push` exposes no reserve operation, so the last
+push is not claimed allocation-free; it is operationally infallible under the
+current allocator-abort policy. A queue layout and resident transaction with a
+formally allocation-free final flip remain later C3 work.
+
 Reduction accounting includes the boundary operation that crosses zero. The
 calculation is `SLOT_BUDGET - fcalls`, without clamping a negative `fcalls`,
 matching OTP's schedule-out treatment in `erl_process.c`. BIFs and ETS scans
@@ -426,6 +441,12 @@ then uses one joined owner-local operation to install the task parked, publish
 `Runnable`, and publish the front run-queue seat in that order. Unresolved MFA
 intents and terminal badarity or badfun intents close through the canonical
 exit path.
+
+The private `Created` value inside direct `ReservedProcess` is not another
+allowed public pre-task state. It has no `SpawnIntent`, cannot be looked up, and
+is dropped with its exact `+P` and publication reservations if task or placement
+preparation stops. Direct undefined entry is a typed pre-admission error;
+BEAM-visible asynchronous `undef` remains on the SpawnIntent path.
 
 Ordinary arrival wakeups must use `Process::wake_eligible()`. It returns true
 only for:

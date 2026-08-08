@@ -26,12 +26,16 @@ use dreamvm_interp::{
     ProcessBifCtx, ProcessImpl, RunningSlotContext, SchedulerInfo, SchedulingPolicy,
 };
 use dreamvm_ir::DreamModule;
-use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
+use dreamvm_process::{
+    ExitReason, PendingApplyFun, Process, ProcessStatus, ReservedProcess, SpawnOpts,
+};
+use dreamvm_resources::cross_sched::MigrationOverrideReservationError;
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
-use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
+use crate::pool::PreparedDirectTaskAdmission;
+use crate::{DirectSpawnError, EntryPoint, Priority, RunResult, Scheduler, Task};
 #[cfg(feature = "test-observability")]
 use crate::fast_resume_observation::FastResumeDeclineReason;
 use crate::process_kernel::TaskGcOwnerParts;
@@ -54,6 +58,134 @@ use module_load::{AutoloadFailure, AutoloadRequest};
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 512;
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
+
+fn direct_migration_reservation_error(
+    error: MigrationOverrideReservationError,
+) -> DirectSpawnError {
+    match error {
+        MigrationOverrideReservationError::Capacity => DirectSpawnError::SystemLimit,
+        MigrationOverrideReservationError::ForeignPid => {
+            panic!("a freshly minted pid must belong to the migration-override VM domain")
+        }
+        MigrationOverrideReservationError::AlreadyPresent => {
+            panic!("a freshly minted pid cannot have an ABA-stale migration override")
+        }
+    }
+}
+
+#[cfg(test)]
+mod direct_admission_reservation_tests {
+    use super::*;
+
+    #[test]
+    fn direct_admission_migration_capacity_is_recoverable() {
+        assert_eq!(
+            direct_migration_reservation_error(MigrationOverrideReservationError::Capacity),
+            DirectSpawnError::SystemLimit
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "migration-override VM domain")]
+    fn direct_admission_foreign_migration_pid_is_an_invariant() {
+        let _ = direct_migration_reservation_error(MigrationOverrideReservationError::ForeignPid);
+    }
+
+    #[test]
+    #[should_panic(expected = "ABA-stale migration override")]
+    fn direct_admission_existing_migration_override_is_an_invariant() {
+        let _ =
+            direct_migration_reservation_error(MigrationOverrideReservationError::AlreadyPresent);
+    }
+}
+
+/// A fully prepared ordinary direct BEAM child.
+///
+/// Every member is move-only and retains one exact authority: a scheduler
+/// pool, process table plus joined live/route shard, and (when placement differs
+/// from the pure home) migration-override shard. Dropping this private candidate
+/// before [`Self::publish`] exposes nothing and returns the `+P` reservation.
+struct ReservedBeamProcess<'pool, 'table, 'publication, 'migration> {
+    task_admission: PreparedDirectTaskAdmission<'pool, LatencyPolicy>,
+    process: ReservedProcess<'table, 'publication>,
+    migration: Option<dreamvm_resources::cross_sched::PreparedMigrationOverride<'migration>>,
+    task: Task<LatencyPolicy>,
+}
+
+impl ReservedBeamProcess<'_, '_, '_, '_> {
+    /// Enter the no-error publication tail.
+    ///
+    /// Task storage is seated privately first. The optional routing override
+    /// precedes joined process liveness, and the stealable deque token is pushed
+    /// last. There is intentionally no `Result` after this method begins.
+    fn publish(self) -> DreamPid {
+        let Self {
+            task_admission,
+            process,
+            migration,
+            task,
+        } = self;
+        let pid = process.pid().clone();
+        let seated_task = task_admission.seat(pid.clone(), task);
+        if let Some(migration) = migration {
+            migration.publish();
+        }
+        let published_pid = process.publish();
+        assert_eq!(
+            published_pid, pid,
+            "direct process publication must retain its reserved identity"
+        );
+        seated_task.publish();
+        pid
+    }
+}
+
+#[cfg(all(test, feature = "fault-inject"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DirectAdmissionFailpoint {
+    AfterPoolCapacity,
+    AfterProcessReservation,
+    AfterMigrationReservation,
+    BeforePublication,
+}
+
+#[cfg(all(test, feature = "fault-inject"))]
+thread_local! {
+    static DIRECT_ADMISSION_FAILPOINT: std::cell::Cell<Option<DirectAdmissionFailpoint>> =
+        const { std::cell::Cell::new(None) };
+    static ABANDONED_DIRECT_PID: std::cell::RefCell<Option<DreamPid>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "fault-inject"))]
+fn direct_admission_failpoint(
+    stage: DirectAdmissionFailpoint,
+    pid: Option<&DreamPid>,
+) -> bool {
+    DIRECT_ADMISSION_FAILPOINT.with(|armed| {
+        if armed.get() != Some(stage) {
+            return false;
+        }
+        armed.set(None);
+        ABANDONED_DIRECT_PID.with(|captured| *captured.borrow_mut() = pid.cloned());
+        true
+    })
+}
+
+#[cfg(all(test, feature = "fault-inject"))]
+pub(crate) fn arm_direct_admission_failpoint(stage: DirectAdmissionFailpoint) {
+    DIRECT_ADMISSION_FAILPOINT.with(|armed| {
+        assert!(armed.replace(Some(stage)).is_none(), "direct failpoint already armed")
+    });
+    ABANDONED_DIRECT_PID.with(|captured| {
+        captured.borrow_mut().take();
+    });
+}
+
+#[cfg(all(test, feature = "fault-inject"))]
+pub(crate) fn take_abandoned_direct_pid() -> Option<DreamPid> {
+    ABANDONED_DIRECT_PID.with(|captured| captured.borrow_mut().take())
+}
 
 /// Pillar-3 virtual clock (testing-experience.md): the timer-park cap applied
 /// only while an enabled virtual clock is installed on this scheduler thread.
@@ -443,11 +575,37 @@ impl Scheduler {
     /// so the caller has a single consistent place to express scheduling intent.
     ///
     /// Returns the VM-domain PID of the new process.
+    ///
+    /// This infallible surface is an owned migration bridge for established
+    /// runtime call sites whose MFA and capacity are invariants. New callers
+    /// should use [`Self::try_spawn`] and handle [`DirectSpawnError`]. The
+    /// bridge is not the final C3 direct-admission API.
+    ///
+    /// # Panics
+    ///
+    /// Panics when direct entry resolution or capacity preparation fails.
     pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> DreamPid {
-        // Wrap the by-value module once; the shared path takes an `Arc` so a
-        // caller that already holds one (`env.modules`, the get_until applier)
-        // skips the deep copy.
-        self.spawn_module_arc(Arc::new(module), entry, opts)
+        self.try_spawn(module, entry, opts)
+            .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
+    }
+
+    /// Prepare and publish one ordinary direct BEAM child.
+    ///
+    /// The entry arity and module function are resolved before pool capacity,
+    /// `+P`, pid minting, or shared publication. Every later typed reservation
+    /// is retained by a move-only private candidate until the no-error tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectSpawnError`] without publishing a pid when the entry is
+    /// invalid or exact admission capacity cannot be retained.
+    pub fn try_spawn(
+        &mut self,
+        module: DreamModule,
+        entry: EntryPoint,
+        opts: SpawnOpts,
+    ) -> Result<DreamPid, DirectSpawnError> {
+        self.try_spawn_module_arc(Arc::new(module), entry, opts)
     }
 
     /// Spawn a new process against an already-`Arc`'d module.
@@ -461,27 +619,46 @@ impl Scheduler {
     /// spawns through this entry so starting a process does not copy every
     /// instruction of the entry module.
     ///
+    /// This infallible surface is an owned migration bridge over
+    /// [`Self::try_spawn_module_arc`]. It remains while association-specific
+    /// runtime callers migrate to the typed API; it is not the final C3 shape.
+    ///
     /// # Panics
     ///
-    /// Panics if the process this call just registered via
-    /// `self.kernel.table.spawn(opts)` is not resident when looked back up
-    /// one line later -- an internal invariant of `ProcessTable::spawn`
-    /// itself, not something a caller can trigger. Also panics if `entry`
-    /// does not resolve to a function in `module` (the `undef` case, mirrored
-    /// on OTP's own `call_error_handler`/`EXC_UNDEF` path) AND interning the
-    /// fixed literal `"undef"` fails; `"undef"` is one of BEAM's most common
-    /// exit reasons, so in practice it is already resident in this VM's atom
-    /// table well before any caller can reach a missing-function spawn, but a
-    /// VM configured with a pathologically small atom-table cap could still
-    /// observe this -- ordinary misuse (spawning against a stale or
-    /// mistyped MFA) reaches the `undef` branch, even though the panic
-    /// itself needs the atom table exhausted too.
+    /// Panics when direct entry resolution or capacity preparation fails.
     pub fn spawn_module_arc(
         &mut self,
         module: Arc<DreamModule>,
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> DreamPid {
+        self.try_spawn_module_arc(module, entry, opts)
+            .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
+    }
+
+    /// Fallible shared-module form of [`Self::try_spawn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectSpawnError`] before externally visible admission when
+    /// the entry is invalid or any exact typed capacity reservation fails.
+    pub fn try_spawn_module_arc(
+        &mut self,
+        module: Arc<DreamModule>,
+        entry: EntryPoint,
+        opts: SpawnOpts,
+    ) -> Result<DreamPid, DirectSpawnError> {
+        let EntryPoint { function, args } = entry;
+        let arity = u32::try_from(args.len())
+            .map_err(|_| DirectSpawnError::ArityOverflow { arity: args.len() })?;
+        let entry_ip = module.resolve_function(&function, arity).ok_or_else(|| {
+            DirectSpawnError::UndefinedFunction {
+                module: module.name.clone(),
+                function: function.clone(),
+                arity,
+            }
+        })?;
+
         // Derive run-queue priority from opts so the priority expressed by
         // the caller is consistent with what is recorded on the spawned
         // Process. Defaults to Normal when not specified.
@@ -489,78 +666,79 @@ impl Scheduler {
             opts.priority
                 .unwrap_or(dreamvm_process::ProcessPriority::Normal),
         );
+        let live_set = self.kernel.table.live_set_handle();
+        let identity_domain = self.kernel.table.identity_domain().clone();
+        let my_home = self.kernel.table.cross_sched_home();
+        let scheduler_count = self.scheduler_count() as usize;
+        let migration_override = Arc::clone(&self.env.migration_override);
 
-        // 1. Register in ProcessTable (sets status = Runnable).
-        let erl_pid = self.kernel.table.spawn(opts);
-        let pid = self
-            .kernel
-            .table
-            .get(&erl_pid)
-            .expect("just spawned; must be resident")
-            .pid
-            .clone();
-
-        // 2. Resolve entry function IP. If the function is not present in the
-        //    module, C BEAM raises `undef` rather than executing whatever
-        //    instruction sits at bytecode offset 0 (`beam_emu.c:547-558`
-        //    routes through `call_error_handler` with `am_undefined_function`;
-        //    `beam_common.c:1310-1314` sets `freason = EXC_UNDEF` when no
-        //    handler resolves). Mirror the `drain_spawn_intents` noproc path:
-        //    exit the freshly-registered process abnormally and return its pid
-        //    without enqueueing a Task, so no garbage runs.
-        let arity = entry.args.len() as u32;
-        let entry_ip = module
-            .functions
-            .iter()
-            .find(|f| f.name == entry.function && f.arity == arity)
-            .and_then(|f| module.label_offsets.get(&f.entry).copied());
-        let entry_ip = match entry_ip {
-            Some(ip) => ip,
-            None => {
-                let undef_reason = Term::atom_indexed(
-                    self.env
-                        .atom_table
-                        .intern("undef")
-                        .expect("atom table cap exceeded"),
-                );
-                self.terminate_process_immediately(&pid, ExitReason::Abnormal(undef_reason));
-                return pid;
-            }
-        };
-
-        // 3. Build the interpreter-side execution state.
-        let mut interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
-        interp.set_args(&entry.args);
-        interp.ip = entry_ip;
-
-        // 4. Build the Task and enqueue.
-        //
-        // Wrap the by-value `DreamModule` in `Arc` so that if `Scheduler::spawn`
-        // is called for multiple processes against the same module, each one
-        // shares the instruction stream rather than holding an independent deep
-        // copy. For the common path where the module was already held as
-        // `Arc<DreamModule>` in `env.modules` (cross-module spawns via
-        // `drain_spawn_intents`), that path passes the Arc directly; only the
-        // direct-API path (tests, `boot_executor`) arrives here with an owned
-        // value and pays the one-time wrapping cost in `spawn`.
-        let task = Task::new(pid.clone(), interp, module, priority);
-
-        // Direct spawns stay on the scheduler that owns this call. When that
-        // placement differs from the base `pid.id() % N` home, publish a
-        // residency override before the process can receive sibling traffic.
-        // Default-home residents need no entry, keeping the common lookup cheap.
-        // A one-scheduler runtime has no cross-scheduler home and skips this.
-        if let Some(my_home) = self.kernel.table.cross_sched_home() {
-            let n = self.scheduler_count() as usize;
-            if crate::scheduler_set::home_index(&pid, self.kernel.table.identity_domain(), n)
-                != Some(my_home)
-            {
-                self.env.migration_override.set(pid.clone(), my_home);
-            }
+        // Retain scheduler-local map capacity before +P or pid allocation. The
+        // token's exclusive pool borrow prevents another insert from consuming
+        // the exact retained slots.
+        let task_admission = self
+            .pool
+            .prepare_direct_task_admission()
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(DirectAdmissionFailpoint::AfterPoolCapacity, None) {
+            return Err(DirectSpawnError::SystemLimit);
         }
 
-        self.pool.enqueue(pid.clone(), task, priority);
-        pid
+        let process = self
+            .kernel
+            .table
+            .reserve_direct_process(opts, &live_set)
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+        let pid = process.pid().clone();
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::AfterProcessReservation,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        let migration = if let Some(home) = my_home
+            && crate::scheduler_set::home_index(&pid, &identity_domain, scheduler_count)
+                != Some(home)
+        {
+            Some(
+                migration_override
+                    .prepare_fresh_set(&pid, home)
+                    .map_err(direct_migration_reservation_error)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::AfterMigrationReservation,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        // All typed preparation is complete. Interpreter graph allocation uses
+        // the runtime's allocator-abort policy and introduces no recoverable
+        // failure after admission.
+        let mut interp = ProcessImpl::<LatencyPolicy>::new(pid.clone());
+        interp.set_args(&args);
+        interp.ip = entry_ip;
+        let task = Task::new(pid.clone(), interp, module, priority);
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::BeforePublication,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+        Ok(ReservedBeamProcess {
+            task_admission,
+            process,
+            migration,
+            task,
+        }
+        .publish())
     }
 
     /// Drive one process for one slot.

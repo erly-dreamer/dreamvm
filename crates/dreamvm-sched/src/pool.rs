@@ -41,6 +41,33 @@ impl std::hash::Hasher for PoolPidHasher {
 type PidHashSet = HashSet<u64, std::hash::BuildHasherDefault<PoolPidHasher>>;
 type PidHashMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PoolPidHasher>>;
 
+/// Failure to retain direct-admission task or queue-membership capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DirectTaskReservationError;
+
+/// A move-only reservation for one exact scheduler pool.
+///
+/// Both task storage and the run-queue membership mirror retain one slot while
+/// this token exists. Dropping it changes neither map and publishes no queue
+/// token.
+#[must_use = "dropping a direct-task reservation publishes nothing"]
+pub(crate) struct PreparedDirectTaskAdmission<'pool, P: SchedulingPolicy> {
+    pool: &'pool mut Pool<P>,
+}
+
+/// A direct task seated in private pool storage but not yet runnable.
+///
+/// This token exists only inside the no-error admission tail. Unexpected unwind
+/// before process publication removes the private task again. Normal publication
+/// consumes it and pushes the run-queue token last.
+#[must_use = "a seated direct task must publish its run-queue token"]
+pub(crate) struct SeatedDirectTask<'pool, P: SchedulingPolicy> {
+    pool: &'pool mut Pool<P>,
+    pid: Pid,
+    priority: Priority,
+    armed: bool,
+}
+
 /// Pack a local pid into its map key.
 ///
 /// `id` occupies the low bits because the identity hasher passes this value
@@ -88,6 +115,19 @@ impl<P: SchedulingPolicy> Pool<P> {
             #[cfg(feature = "test-observability")]
             wake_observation: crate::authority_observation::WakeMembershipCounters::default(),
         }
+    }
+
+    /// Retain every fallible map allocation needed by one direct BEAM task.
+    pub(crate) fn prepare_direct_task_admission(
+        &mut self,
+    ) -> Result<PreparedDirectTaskAdmission<'_, P>, DirectTaskReservationError> {
+        self.tasks
+            .try_reserve(1)
+            .map_err(|_| DirectTaskReservationError)?;
+        self.in_queue
+            .try_reserve(1)
+            .map_err(|_| DirectTaskReservationError)?;
+        Ok(PreparedDirectTaskAdmission { pool: self })
     }
 
     /// Enqueue a task at the given priority.
@@ -536,6 +576,68 @@ impl<P: SchedulingPolicy> Pool<P> {
     }
 }
 
+impl<'pool, P: SchedulingPolicy> PreparedDirectTaskAdmission<'pool, P> {
+    /// Seat the execution task without making it stealable or runnable.
+    pub(crate) fn seat(
+        self,
+        pid: Pid,
+        task: Task<P>,
+    ) -> SeatedDirectTask<'pool, P> {
+        let key = pool_key(&pid);
+        assert_eq!(
+            key,
+            pool_key(&task.pid),
+            "direct process and task identities must agree"
+        );
+        assert!(
+            !self.pool.tasks.contains_key(&key),
+            "a fresh direct pid cannot replace a resident task"
+        );
+        assert!(
+            !self.pool.in_queue.contains(&key),
+            "a fresh direct pid cannot already own a run-queue token"
+        );
+        let priority = task.priority;
+        let replaced = self.pool.tasks.insert(key, task);
+        assert!(replaced.is_none(), "a prepared direct task remains vacant");
+        SeatedDirectTask {
+            pool: self.pool,
+            pid,
+            priority,
+            armed: true,
+        }
+    }
+}
+
+impl<P: SchedulingPolicy> SeatedDirectTask<'_, P> {
+    /// Publish membership and then the stealable run-queue token.
+    ///
+    /// The membership insert uses retained capacity. Crossbeam's
+    /// [`crossbeam_deque::Worker::push`] has no reserve API, so the final queue
+    /// push is not allocation-free. It is operationally infallible under
+    /// Rust's current allocator-abort semantics; proving a queue layout with a
+    /// formally allocation-free publication flip remains later C3 work.
+    pub(crate) fn publish(mut self) {
+        let key = pool_key(&self.pid);
+        let inserted = self.pool.in_queue.insert(key);
+        assert!(inserted, "a fresh direct pid has no queue membership");
+        self.pool
+            .run_queue
+            .enqueue(self.pid.clone(), self.priority);
+        self.armed = false;
+    }
+}
+
+impl<P: SchedulingPolicy> Drop for SeatedDirectTask<'_, P> {
+    fn drop(&mut self) {
+        if self.armed {
+            let key = pool_key(&self.pid);
+            self.pool.in_queue.remove(&key);
+            self.pool.tasks.remove(&key);
+        }
+    }
+}
+
 impl<P: SchedulingPolicy> Default for Pool<P> {
     fn default() -> Self {
         Self::new()
@@ -608,6 +710,36 @@ mod tests {
         assert_eq!(dequeued, Some(erl_pid));
         // Task still in map after dequeue; only removed by remove_task.
         assert_eq!(pool.task_count(), 1);
+    }
+
+    #[test]
+    fn direct_task_reservations_publish_only_at_the_queue_tail() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        drop(
+            pool.prepare_direct_task_admission()
+                .expect("empty pool retains capacity"),
+        );
+        assert!(pool.is_empty());
+
+        let pid = make_pid(21);
+        let task = make_task(21, &atom_table, Priority::Normal);
+        let seated = pool
+            .prepare_direct_task_admission()
+            .expect("dropped reservation retained no state")
+            .seat(pid.clone(), task);
+        drop(seated);
+        assert_eq!(pool.task_count(), 0);
+        assert!(!pool.has_runnable());
+        assert!(pool.dequeue().is_none());
+
+        let task = make_task(21, &atom_table, Priority::Normal);
+        pool.prepare_direct_task_admission()
+            .expect("rolled-back seating retained no state")
+            .seat(pid.clone(), task)
+            .publish();
+        assert_eq!(pool.task_count(), 1);
+        assert_eq!(pool.dequeue(), Some(pid));
     }
 
     #[test]

@@ -221,5 +221,6 @@ pub use table::{
 };
 #[doc(hidden)]
 pub use table::{
-    OutboundDistributionRootAuthority, ProcessTableRootAuthorities, TableDetachedRootAuthority,
+    OutboundDistributionRootAuthority, ProcessTableRootAuthorities, ReservedProcess,
+    TableDetachedRootAuthority,
 };
