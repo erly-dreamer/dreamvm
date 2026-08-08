@@ -1025,9 +1025,15 @@ fn bif_send_3(
 /// returns the atom `noconnect` instead of delivering.
 ///
 /// Recognises the dist-routable target shapes: a `{Name, Node}` 2-tuple, a Pid,
-/// and a Port. A node atom is "remote" when it is neither the local node nor the
-/// `nonode@nohost` boot sentinel; it is "unconnected" when it is absent from the
-/// connection pool snapshot (always the case on a non-distributed / escript VM).
+/// and a Port. A node atom is "remote" when it differs from `node()`; it is
+/// "unconnected" when it is absent from the connection pool snapshot (always
+/// the case on a non-distributed / escript VM).
+///
+/// `nonode@nohost` needs no special case: it equals `node()` exactly while the
+/// node is not alive, which is when it must route locally. On a live node it is
+/// an ordinary never-connectable peer, and OTP's `bif.c::do_send` returns
+/// `SEND_NOCONNECT` -> the atom `noconnect` for it like any other. Exempting it
+/// here made `erlang:send/3` answer `ok` while still dropping the message.
 fn send_target_unconnected_remote(to: &Term, table: &ProcessTable) -> bool {
     let node_atom = match to.view() {
         // `{Name, Node}` registered-name-on-node form.
@@ -1039,11 +1045,10 @@ fn send_target_unconnected_remote(to: &Term, table: &ProcessTable) -> bool {
         ReprView::Port(p) => p.node_atom(),
         _ => return false,
     };
-    let node_str = node_atom.as_str();
-    if table.is_local_node(&node_atom) || node_str == "nonode@nohost" {
+    if table.is_local_node(&node_atom) {
         return false;
     }
-    !crate::lifecycle::is_node_connected_bif(node_str)
+    !crate::lifecycle::is_node_connected_bif(node_atom.as_str())
 }
 
 /// Whether `to`'s target node has an auto-connect in flight -- the condition
@@ -3375,11 +3380,13 @@ pub fn setup_remote_name_monitor(
     mref: &Ref,
 ) -> Result<(), Exception> {
     // Distribution must be started. OTP's `bif.c::monitor` applies a dedicated
-    // `!erts_is_this_node_alive()` -> badarg precheck to `{Name, RemoteNode}`.
-    // That check does not apply to an external pid, which reaches
-    // `erts_dsig_prepare` and resolves with noconnection instead. Without this
-    // tuple-form guard DREAM would queue a `PendingDistMonitor` the absent
-    // daemon never flushes.
+    // `tpl[2] != am_Noname && !erts_is_this_node_alive()` -> badarg precheck to
+    // `{Name, RemoteNode}`. The `am_Noname` exemption never reaches here: on a
+    // node that is not alive `nonode@nohost` IS `node()`, so the caller's
+    // local-node test already routed it to the registry path. That check does
+    // not apply to an external pid, which reaches `erts_dsig_prepare` and
+    // resolves with noconnection instead. Without this tuple-form guard DREAM
+    // would queue a `PendingDistMonitor` the absent daemon never flushes.
     if !crate::lifecycle::is_alive_override() {
         table.monitor_tags.remove(mref);
         return Err(Exception::badarg_no_interner());
@@ -3542,11 +3549,27 @@ pub(crate) fn monitor_setup(
             let ReprView::Atom(node_idx) = elems[1].view() else {
                 return Err(Exception::badarg_no_interner());
             };
-            // Check if Node is the local node (handles both the live
-            // daemon name and the `nonode@nohost` sentinel used in
-            // isolated test harnesses).
-            let is_local =
-                table.is_local_node(node_idx.atom()) || node_idx.atom().as_str() == "nonode@nohost";
+            // `Node` is local exactly when it equals `node()` -- OTP's
+            // `dep == erts_this_dist_entry` test, and nothing else.
+            //
+            // `nonode@nohost` is NOT a permanent alias for the local node: it
+            // is `erts_this_dist_entry->sysname` only while the node is not
+            // alive. Once `net_kernel` starts, `erts_find_or_insert_dist_entry`
+            // hands back a SEPARATE, never-connectable dist entry for it, and
+            // `erts_dsig_prepare`'s NOT_CONNECTED arm resolves the monitor with
+            // an immediate `noconnection` DOWN. Treating it as local on a live
+            // node resolved `{Name, 'nonode@nohost'}` against the local
+            // registry instead, so a monitor on a LIVE registered name never
+            // fired -- and `gen_server:multi_call/3` (default `infinity`
+            // timeout, no timer) blocked forever in `mc_recv/5` waiting for a
+            // DOWN that `erlang:send/3` had already declined to make
+            // unnecessary. `global:trans/4` reaches that through
+            // `set_lock_on_nodes`.
+            //
+            // The tuple form's `badarg` guard in `setup_remote_name_monitor`
+            // carries the matching `am_Noname` exemption, so the
+            // pre-distribution case stays local rather than raising.
+            let is_local = table.is_local_node(node_idx.atom());
             if !is_local {
                 // The cross-node `{Name, Node}` setup is shared with the native
                 // `Env::monitor_name` verb (v0.8 C6) via `setup_remote_name_monitor`
@@ -4432,9 +4455,11 @@ fn monitor_node_impl(
     // OTP: monitoring the current node itself is a no-op (the dist entry for
     // erts_this_node is never external; `dep == erts_this_dist_entry` -> break,
     // `dist.c:6561`) -- returns `true` and queues nothing, regardless of whether
-    // distribution is started. `nonode@nohost` is the local node on a
-    // non-distributed VM, so a self-monitor there is still the benign no-op.
-    let is_self = table.is_local_node(&node_atom) || node_atom.as_str() == "nonode@nohost";
+    // distribution is started. That test is `Node == node()` and nothing wider:
+    // `nonode@nohost` is the local node only while the VM is not alive, and on a
+    // live node it is an ordinary unreachable peer that gets the immediate
+    // `{nodedown, 'nonode@nohost'}`.
+    let is_self = table.is_local_node(&node_atom);
     if is_self {
         return Ok(cached_atom!("true"));
     }

@@ -787,16 +787,6 @@ trigger.
   is done: `global:trans`, `set_lock`, and `del_lock` run through the
   auto-loaded OTP `global.beam` and are covered by the contention, node-death,
   and three-node contended-takeover differentials.
-- **`gen_server:multi_call` to a node that is not alive.** DREAM hangs forever
-  where C BEAM returns the node in `BadNodes`. `mc_send/6` expects
-  `erlang:monitor(process, {Name, Node})` to either raise `badarg` for a
-  non-alive node or deliver a `noconnection` DOWN; DREAM appears to do neither,
-  so `mc_recv/5` blocks with no timeout. Found while a `global:trans` issued
-  before distribution came up captured `Nodes = [nonode@nohost]` and then
-  wedged in `del_lock`. `dreamvm_dist_ac` no longer reaches that state (it
-  gates its transaction on `node() =/= nonode@nohost`), but the underlying
-  divergence is unfixed and any caller passing a stale or down node name hits
-  it. Needs a `gen_server:multi_call` differential against C BEAM.
 - **Native pg acceptor oracle.** Revive the formal wire oracle only if the
   deliberately unwired native `PgHostBifDispatch` returns. Working `pg.beam`
   behavior already has cross-node coverage.

@@ -307,6 +307,18 @@ item is the same class in two other places.
   `dist_ac:takeover_application/2` drive it. Locked by a three-daemon
   placement, kill-9 failover, rejoin, and concurrent-takeover differential
   against a committed C BEAM oracle.
+- [x] Stop `gen_server:multi_call/3` hanging on `'nonode@nohost'`. The register's
+  diagnosis was wrong about which node: a non-alive node already raised `badarg`
+  and an unreachable named node already delivered `noconnection`. The defect was
+  that DREAM treated `'nonode@nohost'` as the local node unconditionally, where
+  OTP's `dep == erts_this_dist_entry` test makes it local only while the node is
+  not alive (`bif.c:872`). On a live node `monitor(process, {Name,
+  'nonode@nohost'})` resolved against the local registry and never fired, while
+  `erlang:send/3` dropped the message — no reply, no DOWN, and `mc_recv/5` has
+  no timer. `monitor/2,3`, `send/3`'s `noconnect`, and `monitor_node/2,3` now
+  all classify on `Node == node()` alone. Locked by a `multi_call` /
+  `global:trans` differential across the non-alive, live-unreachable, and
+  `'nonode@nohost'` cases.
 
 ### Debugger
 
