@@ -1,0 +1,10 @@
+error[E0382]: use of moved value: `fragment`
+ --> tests/ui/fragment_lifecycle/sealed_double_transfer.rs:8:19
+  |
+4 |     fragment: SealedUniqueFragment,
+  |     -------- move occurs because `fragment` has type `dreamvm_term::SealedUniqueFragment`, which does not implement the `Copy` trait
+...
+7 |     let _first = fragment.into_transit(destination.clone());
+  |                  -------- value moved here
+8 |     let _second = fragment.into_transit(destination);
+  |                   ^^^^^^^^ value used here after move

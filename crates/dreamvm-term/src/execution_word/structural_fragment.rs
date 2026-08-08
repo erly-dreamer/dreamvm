@@ -700,6 +700,11 @@ fn find_segment(directory: &[SegmentDirectoryNode], segment: u32) -> Option<usiz
 }
 
 impl FragmentStorageSealCandidate {
+    #[cfg(test)]
+    pub(super) fn install_drop_probe(&mut self, probe: Arc<()>) {
+        self.drop_probe = Some(probe);
+    }
+
     /// Consume and validate the unpublished structural storage.
     ///
     /// # Errors

@@ -726,6 +726,41 @@ struct VmIdentityState {
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
     magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
     local_ext_seed: u32,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fragment_generation: Mutex<FragmentGenerationCursor>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum FragmentGenerationCursor {
+    Running(std::num::NonZeroU64),
+    Exhausted,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl FragmentGenerationCursor {
+    fn mint(&mut self) -> Result<std::num::NonZeroU64, FragmentGenerationMintError> {
+        match *self {
+            Self::Running(next) => {
+                *self = match next
+                    .get()
+                    .checked_add(1)
+                    .and_then(std::num::NonZeroU64::new)
+                {
+                    Some(next) => Self::Running(next),
+                    None => Self::Exhausted,
+                };
+                Ok(next)
+            }
+            Self::Exhausted => Err(FragmentGenerationMintError::Exhausted),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FragmentGenerationMintError {
+    Terminal,
+    Exhausted,
 }
 
 #[derive(Debug)]
@@ -785,6 +820,10 @@ impl VmIdentityDomain {
             }),
             magic_reference_recovery: Mutex::new(Vec::new()),
             local_ext_seed: next_local_ext_seed(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
+                std::num::NonZeroU64::new(1).expect("one is nonzero"),
+            )),
         }))
     }
 
@@ -792,6 +831,43 @@ impl VmIdentityDomain {
     #[must_use]
     pub fn same_vm(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn mint_fragment_generation(
+        &self,
+    ) -> Result<std::num::NonZeroU64, FragmentGenerationMintError> {
+        let _transition = self
+            .0
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(
+            self.0.lifecycle.load().as_ref(),
+            VmIdentityLifecycle::Terminal { .. }
+        ) {
+            return Err(FragmentGenerationMintError::Terminal);
+        }
+
+        let mut cursor = self
+            .0
+            .fragment_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cursor.mint()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn accepts_fragment_publication(&self) -> bool {
+        let _transition = self
+            .0
+            .transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !matches!(
+            self.0.lifecycle.load().as_ref(),
+            VmIdentityLifecycle::Terminal { .. }
+        )
     }
 
     /// Bind this VM identity to its weak magic-reference recovery service.
@@ -1809,6 +1885,15 @@ mod tests {
             domain.classify_pid(ErlPid::new(nonode_atom(), 1, 0, 0), None),
             Err(IdentityClassificationError::Terminal)
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn fragment_generation_issues_maximum_once_then_terminalizes_exhaustion() {
+        let mut cursor = FragmentGenerationCursor::Running(std::num::NonZeroU64::MAX);
+        assert_eq!(cursor.mint().unwrap(), std::num::NonZeroU64::MAX);
+        assert_eq!(cursor.mint(), Err(FragmentGenerationMintError::Exhausted));
+        assert_eq!(cursor.mint(), Err(FragmentGenerationMintError::Exhausted));
     }
 
     #[test]

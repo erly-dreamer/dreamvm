@@ -423,12 +423,17 @@ impl ExternalManifestDomain {
         *cursor = GenerationCursor::Terminal;
     }
 
-    fn same_domain(&self, other: &Self) -> bool {
+    pub(crate) fn same_domain(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
     fn same_vm(&self, other: &Self) -> bool {
         self.0.vm.same_vm(&other.0.vm)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.0.vm.same_vm(vm)
     }
 
     fn record_acquired(&self, kind: ExternalLeaseKind) {

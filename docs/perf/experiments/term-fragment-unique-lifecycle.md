@@ -1,0 +1,169 @@
+# Unique Fragment lifecycle evidence
+
+Status: implemented C1 production-owner precursor through destination admission,
+RegionSet attachment remains unimplemented
+
+## Outcome
+
+The tuple and cons structural proof now joins an exact VM identity, one
+VM-wide nonzero Fragment owner generation, and one real external manifest.
+The resulting owner follows this consuming path:
+
+```text
+Building -> SealedUnique -> InTransit -> UniqueAttachmentCandidate
+```
+
+`UniqueAttachmentCandidate` is intentionally not ADR 0041
+`AttachedUnique`. It proves that one in-transit owner, transfer ticket, and
+observed destination claim agree. It reserves no RegionSet slot, exposes no
+root or word projection, and grants no integration authority. The later
+RegionSet packet must consume it in the same transaction that installs the
+backing plus manifest and mints the exact slot, generation, epoch, and root
+ticket.
+
+[ADR 0041](../../decisions/0041-separate-execution-words-from-term-ownership.md)
+defines real attachment as that atomic RegionSet installation. The
+[term and heap migration design](../../design/term/term-heap-kernel-migration.md)
+keeps the V1a attachment item open until the installation exists.
+
+## Owner and generation boundary
+
+The successful structural proof remains non-projecting. The Fragment owner
+moves it wholesale into private backing storage. No join operation recovers a
+segment vector, packed root, raw coordinate, or mutable word. The only
+available observation is the existing structural-seal report.
+
+Each VM identity domain owns one nonwrapping Fragment-generation cursor.
+Several Fragment protocol domains may bind different manifest protocol
+domains to the same VM, but they still draw from that one cursor. Therefore
+the ADR identity pair of VM plus Fragment generation cannot collide merely
+because runtime assembly accidentally created more than one protocol handle.
+VM terminalization and generation exhaustion at build admission reject before
+registration. Terminalization after Building creation rejects seal publication
+and retires the registered owner.
+
+One non-cloneable `FragmentVmOwner` controls new admission for its protocol
+domain. Closing it prevents new manifests and builds while existing owners
+retain ordinary terminal behavior. Every successful build owns one RAII
+lifecycle registration and increments an exact live counter. Final owner drop
+retires it exactly once. There is no live-generation registry, hash table, or
+lookup path; VM-wide cursor uniqueness makes one unnecessary.
+
+## Exact empty manifest
+
+The admitted scanner set contains only two-word cons cells and tuples whose
+payload is entirely term-bearing Fragment words. `fragment-word-v1` uses its
+boxed and cons reference classes for Fragment-local segment and word offsets.
+This family has no owner-descriptor position and therefore no external lease
+edge.
+
+The exact manifest is still present. Its carrier type is
+`ExternalManifest<Infallible>`, which cannot acquire an entry in safe Rust.
+Build admission also requires the exact manifest protocol domain bound to the
+Fragment domain and checks that the manifest is empty. A manifest from another
+protocol domain is retired and rejected before a Fragment generation or live
+registration is created. Compile-time evidence rejects substituting a
+carrier-capable manifest.
+
+This zero-entry contract is limited to the tuple and cons scanner family. It
+does not authorize binary, resource, magic, identity, literal, deferred, or
+other object layouts. Each such family still needs its descriptor location,
+closed concrete lease carrier, and one-to-one manifest seal check.
+
+## Destination admission
+
+Unique transfer binds a source VM, Fragment generation, manifest generation,
+and intended destination claim. The destination claim carries a VM identity,
+nonzero destination generation, and nonzero replacement epoch. It is metadata,
+not authority.
+
+Admission consumes `InTransit` and validates:
+
+- the presented source VM against the owner and original ticket;
+- the exact Fragment and manifest generations;
+- the presented destination against the transfer-bound destination; and
+- the observed VM, generation, and epoch against that destination.
+
+Every rejection consumes and retires the owner. Success produces one move-only
+`UniqueAttachmentCandidate`. Rust move checking prevents a second transfer,
+admission, or candidate retirement from the same authority.
+
+Admission cannot close a time-of-check to time-of-use window because it has no
+RegionSet authority. Live destination state may change immediately after the
+check. The RegionSet installer must atomically revalidate generation and epoch,
+reserve and publish one closed backing-plus-manifest slot, and consume the
+candidate before it may name the result `AttachedUnique`.
+
+## Accounting and failure law
+
+Load-tolerant cold-path observation records builds, seals, transfers,
+admission attempts,
+successful candidates, every post-registration transition rejection class,
+final retirements, live registrations, and live requested backing bytes.
+Requested backing bytes are the structural segment capacity plus retained
+packed-root bytes. They do not fabricate allocator metadata.
+
+Each counter is exact, while cross-field conservation checks require a
+quiescent snapshot. Lifecycle telemetry uses relaxed atomic updates. Only
+new-build admission uses the Fragment VM owner's close mutex. The fixed
+telemetry is nineteen `AtomicU64` values, 152 bytes on the supported 64-bit
+target. Seal, transfer, admission, and retirement perform no registry lookup,
+hash-table operation, or allocation for accounting.
+
+The owner stores the real empty manifest and calls its explicit retirement
+terminal from every final drop path. Tests establish:
+
+```text
+live registrations after final drop = 0
+live backing requested bytes after final drop = 0
+Fragment retirements = successful builds whose final owner ended
+manifest acquired carriers = 0
+manifest released carriers = 0
+manifest retired generations = terminal Fragment lineages
+payload words copied = 0
+references swizzled = 0
+```
+
+Drop probes prove that structural backing storage disappears on build
+rejection, transfer rejection, admission rejection, explicit retirement, and
+ordinary final drop. A thread-local test-only fault immediately after the
+unpublished owner joins its manifest, structural storage, and live registration
+proves that unwinding retires all three exactly once without a production
+branch or field. Negative cases cover manifest-domain mismatch, VM
+mismatch, Fragment-generation mismatch, manifest-generation mismatch,
+destination-generation mismatch, destination-epoch mismatch, closed domains,
+and terminal VMs.
+
+## Remaining production boundary
+
+This packet does not implement or claim:
+
+- RegionSet storage, slot reservation, publication, replacement, or teardown;
+- `AttachedUnique`, attached root projection, retention, or integration;
+- descriptor-bearing external references or the production `ExternalLease`
+  enum;
+- shared Fragment authority;
+- process mailbox, signal, `DetachedTerm`, or `OwnedTerm` conversion;
+- arbitrary detached graphs, persistent maps, carrier placement, or GC policy;
+  or
+- unsafe storage backends.
+
+The next attachment packet must consume `UniqueAttachmentCandidate` rather
+than recover backing storage through a parallel carrier. It must publish the
+backing and manifest atomically, revalidate the destination generation and
+epoch inside that publication, and preserve the same registration and
+manifest terminal law when installation fails.
+
+## Focused verification
+
+```console
+mise exec -- cargo test -p dreamvm-term \
+  --no-default-features --features term-heap-kernel-migration \
+  --lib fragment_lifecycle
+mise exec -- cargo test -p dreamvm-term \
+  --no-default-features --features term-heap-kernel-migration \
+  --test fragment_lifecycle_ui
+mise exec -- cargo clippy -p dreamvm-term \
+  --no-default-features --features term-heap-kernel-migration \
+  --lib --tests -- -D warnings
+```

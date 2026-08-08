@@ -1,7 +1,7 @@
 # Fragment structural seal evidence
 
-Status: implemented proof-only C1 packet, production Fragment authority remains
-unimplemented
+Status: implemented proof-only C1 packet, consumed by the minimum unique-owner
+lifecycle precursor
 
 ## Outcome
 
@@ -34,6 +34,12 @@ moved or shared safely as ordinary Rust data. That fact does not make it a
 BEAM value or a transferable Fragment carrier. The production join must still
 bind VM identity, owner generation, exact descriptors and manifest, and the
 `fragment-v1` consuming lifecycle.
+
+The first such join is now implemented for the exact tuple and cons family in
+the [unique Fragment lifecycle packet](term-fragment-unique-lifecycle.md). It
+consumes this proof without adding a storage projection. It stops at a
+pre-RegionSet `UniqueAttachmentCandidate`, so this structural packet still
+does not claim attachment or projection authority.
 
 ## Root contract
 
@@ -317,9 +323,10 @@ after detecting each malformed graph class.
 
 Panic containment, if the owning caller provides it, observes the same storage
 drop law. The structural candidate contains no external carrier whose
-destructor could be mistaken for lease retirement. The later production
-`Building` owner must repeat failure injection after concrete manifest
-acquisition and prove its separate exactly-once lease equation.
+destructor could be mistaken for lease retirement. The tuple and cons
+unique-owner join now repeats failure injection with its exact statically empty
+manifest and proves separate exactly-once retirement. Descriptor-bearing
+families must repeat that evidence after concrete carrier acquisition.
 
 ## Acceptance and handoff
 
@@ -336,11 +343,12 @@ mise exec -- cargo test -p dreamvm-term \
   --test execution_word_ui
 ```
 
-Passing those commands authorizes the next manifest and owner join, not a
-production constructor. The next join must:
+Passing those commands authorized the tuple and cons manifest and owner join,
+not a production constructor. That join now:
 
-1. consume the structural proof without weakening its root or graph laws;
-2. add exact VM identity and nonzero owner generation;
-3. pair every admitted descriptor edge with one concrete manifest entry;
-4. prove real `Building` failure and terminal manifest conservation; and
-5. mint `SealedUnique` only after all structural and authority checks succeed.
+1. consumes the structural proof without weakening its root or graph laws;
+2. adds exact VM identity and nonzero owner generation;
+3. proves that the admitted scanner has zero descriptor edges and pairs it
+   with an exact statically empty manifest;
+4. proves real `Building` failure and terminal manifest conservation; and
+5. mints `SealedUnique` only after all structural and authority checks succeed.

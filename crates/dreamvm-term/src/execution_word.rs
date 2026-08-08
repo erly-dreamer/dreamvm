@@ -9,6 +9,7 @@
 //! candidate against its live allocation and recover provenance from the
 //! allocation's own pointer before any dereference.
 
+mod fragment_lifecycle;
 mod fragment_storage;
 mod structural_fragment;
 
@@ -17,6 +18,13 @@ use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use std::rc::Rc;
 
+pub use fragment_lifecycle::{
+    FragmentAttachmentDestinationClaim, FragmentBuildRejection, FragmentLifecycleSnapshot,
+    FragmentOwnerGeneration, FragmentVmDomain, FragmentVmOwner, InTransitUniqueFragment,
+    SealedUniqueFragment, TupleConsFragmentBuilding, TupleConsFragmentManifest,
+    UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection, UniqueFragmentIdentity,
+    UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
+};
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
     FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,

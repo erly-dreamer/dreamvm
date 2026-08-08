@@ -208,15 +208,19 @@ pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use execution_word::{
     DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference,
     ExecutionPrimaryTag, ExecutionWord, ExecutionWordError, ExecutionWordProof, ExternalKind,
-    ExternalReference, FragmentObjectShape, FragmentObjectStart, FragmentReference,
-    FragmentReferenceKind, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
-    FragmentStorageWord, FragmentStorageWordError, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
+    ExternalReference, FragmentAttachmentDestinationClaim, FragmentBuildRejection,
+    FragmentLifecycleSnapshot, FragmentObjectShape, FragmentObjectStart, FragmentOwnerGeneration,
+    FragmentReference, FragmentReferenceKind, FragmentRootLocation, FragmentRootShape,
+    FragmentStorageSealCandidate, FragmentStorageWord, FragmentStorageWordError, FragmentVmDomain,
+    FragmentVmOwner, InTransitUniqueFragment, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind,
-    ObjectStorageControl, ObjectStorageWord, SegmentId, StorageCoordinateError,
-    StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
-    StructuralFragmentSegment, ValidatedFragmentStorageProof, WordCount, WordOffset,
-    execution_word_proof,
+    ObjectStorageControl, ObjectStorageWord, SealedUniqueFragment, SegmentId,
+    StorageCoordinateError, StructuralFragmentSealError, StructuralFragmentSealRejection,
+    StructuralFragmentSealReport, StructuralFragmentSegment, TupleConsFragmentBuilding,
+    TupleConsFragmentManifest, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
+    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
+    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

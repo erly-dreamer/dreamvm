@@ -185,6 +185,15 @@ external provenance. Every live and dead binary, resource, and literal
 manifest entry has one final release owner. Production remains blocked on a
 real fragment header, mailbox attachment, collector policy, and lease APIs.
 
+The feature-gated
+[unique Fragment lifecycle precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
+now joins the real tuple and cons structural backing to VM-wide owner
+generation and an exact statically empty manifest. Its consuming owner reaches
+`Building`, `SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`.
+The final state is pre-install evidence, not `AttachedUnique`: it reserves no
+RegionSet slot and grants no projection. Atomic RegionSet installation must
+consume it and revalidate live destination generation and epoch.
+
 The collector follow-on consumes that same shadow protocol for a nested
 multi-root call fragment. It does not define parallel builder, attachment,
 integration, ticket, or release states. Exact integration preserves cross-root

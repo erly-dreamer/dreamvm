@@ -33,6 +33,7 @@ standing are in [`../README.md`](../README.md) and
 - [ETS ordered next/prev detach-hoist: measured null](ets-ordered-detach-hoist.md)
 - [External manifest lease authority](external-manifest-lease-authority.md)
 - [Fragment structural seal evidence plan](term-fragment-structural-seal.md)
+- [Unique Fragment lifecycle evidence](term-fragment-unique-lifecycle.md)
 - [gravy-jit branch evaluation: one salvage, four discards](gravy-jit-evaluation.md)
 - [Interop perf regression net (PG-FAST / PG-DECODE / PG-ENCODE / PG-FULL)](interop-gates.md)
 - [Jiffy native JSON path](jiffy-native-json-path.md)

@@ -156,7 +156,7 @@ The proof-only coordinate substrate fixes `SegmentId` to
 requires `first + len <= segment_words <= 2^33` before any later directory or
 seal authority may use the coordinates.
 
-The implemented C1 precursor is a consuming structural seal below the
+The implemented C1 structural precursor is a consuming seal below the
 production Fragment lifecycle. It accepts one or more unpublished segment
 buffers, their exact published extents and object-start ledger, and an
 immutable nonempty root table. Each root-table entry is one packed 64-bit
@@ -184,6 +184,27 @@ result proves immutable local graph structure only. It is not a real
 `RegionSet`, transfer, attachment, integration, or production carrier
 authority. The focused contract and evidence matrix live in the
 [structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
+
+The minimum unique-owner precursor now consumes that proof for the tuple and
+cons family without projecting or reconstructing its storage. It joins one
+exact VM identity, one VM-wide nonwrapping Fragment owner generation, and one
+real `ExternalManifest<Infallible>`. That statically empty manifest is exact
+because the admitted scanners have no owner-descriptor positions. A manifest
+from another protocol domain is retired and rejected before registration.
+`Building`, `SealedUnique`, and `InTransit` are move-only states. Their final
+drop releases the manifest and retires one exact RAII lifecycle registration.
+No Fragment generation registry or lookup table is introduced.
+
+Destination admission consumes `InTransit` after checking source VM, Fragment
+generation, manifest generation, and the intended and observed destination VM,
+generation, and epoch. Success yields `UniqueAttachmentCandidate`, not
+`AttachedUnique`. The candidate reserves no RegionSet slot, exposes no storage
+or root projection, and grants no integration authority. A later RegionSet
+installation must consume it and atomically revalidate live generation and
+epoch while publishing the backing plus manifest. The admission check alone
+cannot close that time-of-check to time-of-use window. The focused contract
+lives in the
+[unique Fragment lifecycle packet](../perf/experiments/term-fragment-unique-lifecycle.md).
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
@@ -254,7 +275,7 @@ a shared Fragment root. Neither owner exposes an execution word or permits a
 borrowed process value to escape into async, dirty, cross-thread, or cross-VM
 work.
 
-V1a implements the minimum `fragment-v1` build, seal, unique transfer,
+V1a must complete the minimum `fragment-v1` build, seal, unique transfer,
 attachment-retention, and terminal-retire path required by migrated lists and
 tuples. Attachment installs an atomic backing-plus-manifest RegionSet slot and
 root ticket without rewriting Fragment words. Nested projection follows that
@@ -665,6 +686,11 @@ contains its audited tagged-pointer kernel.
   passes its focused evidence, and adds no production Fragment or carrier
   authority. The candidate remains `!Send + !Sync`; its immutable result is
   inert `Send + Sync` storage with observation but no word or root projection.
+  The tuple and cons
+  [unique-owner precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
+  then consumes that proof into VM-bound `Building`, `SealedUnique`, and
+  `InTransit` owners plus a pre-install `UniqueAttachmentCandidate`. It still
+  adds no RegionSet attachment or projection authority.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -894,6 +920,10 @@ cargo test -p dreamvm-term --features term-heap-kernel-migration \
   --lib execution_word
 cargo test -p dreamvm-term --features term-heap-kernel-migration \
   --test execution_word_ui
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --lib fragment_lifecycle
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --test fragment_lifecycle_ui
 cargo test -p dreamvm-term --doc
 ```
 

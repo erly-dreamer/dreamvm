@@ -60,6 +60,7 @@ The selection adjudicates these packets against the current production paths:
 - [collector and root tournament](../../perf/experiments/term-collector-root-tournament.md)
 - [fragment tournament](../../perf/experiments/term-fragment-tournament.md)
 - [Fragment structural seal](../../perf/experiments/term-fragment-structural-seal.md)
+- [unique Fragment lifecycle](../../perf/experiments/term-fragment-unique-lifecycle.md)
 - [runtime authority protocols](../runtime-authority-protocols.md)
 - [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
 
@@ -1095,6 +1096,19 @@ counter contract, and its authority exclusions. Passing that packet does not
 create `SealedUnique`, bind a VM or manifest, or authorize a production
 carrier.
 
+The
+[unique Fragment lifecycle packet](../../perf/experiments/term-fragment-unique-lifecycle.md)
+now consumes that proof for the descriptor-free tuple and cons scanner family.
+It joins exact VM identity, a VM-wide nonwrapping owner generation, and a real
+statically empty external manifest, then implements consuming `Building`,
+`SealedUnique`, and `InTransit` ownership. Destination admission validates the
+source, Fragment, manifest, and intended destination fields and produces
+`UniqueAttachmentCandidate`. That candidate is explicitly pre-install: it
+reserves no RegionSet slot, grants no projection, and is not `AttachedUnique`.
+The RegionSet packet must consume it and atomically revalidate live destination
+generation and epoch while installing backing plus manifest. Therefore the
+V1a attachment item remains open.
+
 The feature-gated
 [legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
 exhaustively classifies every current physical family, rejects process HAMTs,
@@ -1639,9 +1653,14 @@ work.
   and snapshot control.
 - The proof-only structural seal is implemented and proves nonempty typed
   roots, exact object coverage, complete reachability, acyclicity, iterative
-  bounded work, temporary-memory accounting, and zero payload copying. The
-  production Fragment join must consume that proof without widening its
-  authority or weakening those laws.
+  bounded work, temporary-memory accounting, and zero payload copying.
+- The first production-owner join now consumes that proof for descriptor-free
+  tuple and cons storage through `Building`, `SealedUnique`, `InTransit`, and a
+  destination-admitted `UniqueAttachmentCandidate`. It supplies VM-wide owner
+  generation uniqueness, an exact empty manifest, consuming terminals, and
+  registry-free lifecycle and retained-byte accounting. It does not install a
+  RegionSet slot or mint `AttachedUnique`; that atomic backing-plus-manifest
+  publication and its live generation and epoch revalidation remain blocking.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The fun, flat-map, and native-record
