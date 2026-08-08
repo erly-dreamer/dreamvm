@@ -578,6 +578,8 @@ resident, and the single ingress frontier is only a bounded control. The full
 counter packet, phase-to-location matrix, RA-2 and RA-6 mapping, unsafe review,
 and deletion prerequisites are in the
 [owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
+The production entry points which must consume that authority are frozen in the
+[process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
 
 The first production consumer remains post-term work. It begins only after
 ADR 0041's term and storage authorities exist in production. That slice

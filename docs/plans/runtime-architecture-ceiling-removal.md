@@ -97,16 +97,24 @@ production authority before the authorities it consumes are real.
   complete-generation seal, and late binding-open contract. The current
   statepoint schema remains rejection-only, and no placeholder fingerprint or
   ABI-major-2 product is selected.
-- [ ] Inventory every execution-word holder, detachment boundary, process
+- [x] Inventory every execution-word holder, detachment boundary, process
   ingress and control frontier, native publication entry point, and unsafe
   boundary. Give each temporary bridge one owner and the deletion row below.
   The [runtime unsafe boundary inventory](../design/runtime-unsafe-boundary-inventory.md)
-  records the replacement-unsafe portion and its fresh evidence gates; it does
-  not close this broader row. The
+  records the replacement-unsafe portion and its fresh evidence gates. The
   [native publication and binding frontier inventory](../design/native/native-publication-frontier-inventory.md)
   applies [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
   and the [native execution contract](../design/native/native-execution-contract.md)
   to the generated-code half of that row.
+  The term and process inventories are frozen and integrated by their packets.
+  Their records are the
+  [execution-word holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
+  and the
+  [process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
+  The native publication and cross-cutting unsafe inventories are frozen and
+  integrated by their independent packets. Production consumers and the open
+  joins recorded by these inventories remain later work; they do not keep this
+  inventory item open.
 - [x] Amend ADRs 0013, 0024, 0028, 0034, and 0038 through ADRs 0041 and 0042
   for the selected term and native contract corrections.
 - [ ] Amend or supersede ADRs 0014 and 0022 when process authority changes.
@@ -296,7 +304,7 @@ owned by a deletion row. A growing generic compatibility layer stops the wave.
 | Lists, tuples, heap | Real fixtures, OTP differential, minor, major, and full moving GC, exact rewrite poisoning, safe-versus-arena differential, allocator and pause counters | Old cons slab, shared-cons flag, tuple owner arm, tuple and stable-box ledgers, old constructors and scanners | Root inventory and family bridge exist; V1 through V3 are missing. |
 | Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; exhaustive V1a process and completion carriers; remaining C2 durable owners; large nested HAMTs and deep backlogs; descriptor, persistent-store, backing, cache, snapshot, `Arc`, queue, attachment, and recipe accounting; accepted resident-mailbox size and indirection bound; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists; canonical production authority, complete boundary adoption, memory ledger, and mailbox-entry bound are missing. |
 | PID and resident | Loom lifecycle and reuse, fault injection, one-owner conservation, safe transfer proof, local-path counters, process-density slopes | Split process and task owners, duplicate home and route keying, by-value resident transfer | Layout, move-only transport, demand, and owner-grant substrates exist; production join is missing. |
-| Ingress, wake, transfer | All-frontier ordering, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | Bounded shadow proofs exist; complete frontier mapping and scheduler consumers are missing. |
+| Ingress, wake, transfer | All-frontier ordering, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | The exact production frontier mapping is frozen. Bounded shadow proofs exist; production scheduler consumers and open joins remain missing. |
 | Text and binding | Real independently reclaimable pages, key-v2/manifest-v1 classification, exact-product-before-prefix validation, malformed and duplicate current rejection, lease conservation, separate identical-byte current/old bindings, reload and purge matrix, stale publication, compatible two-VM text identity or candidates with distinct binding isolation, stopped-token density | `LegacyPerHookBindingV1`, per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | ADR 0042 closes the contract and the shadow lifetime protocol exists; backend ownership, late opened bindings, and production adoption are missing. |
 | Statepoint and roots | Descriptor mutation rejection, exact dynamic root and spill counters, forced movement, arbitrary inputs, all typed exits, panic and failure injection | Permanent 1,024-word process X widening, broad allocation-extent scanning on admitted code, untyped frame status paths | Static schema precursor exists; runtime certificate and consumer are missing. |
 | Calls and re-entry | Nested and tail call fixtures, parent and child moving GC, yield, migration, exception, tracing, reload and purge while retained | Machine-stack-bound semantic continuation, bespoke recursion and re-entry status, whole-region replay | Detailed protocol is selected; same-process parent continuation is not implemented. |

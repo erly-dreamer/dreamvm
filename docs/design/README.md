@@ -53,6 +53,13 @@ row layout, and the reduction cost model.
   — crate-layout notes that belong inside the multi-scheduler design; folding
   them in is a pending cleanup.
 
+### [`process/`](process/)
+
+Process lifecycle and every frontier which can admit, wake, inspect, move, or
+close a resident.
+
+- [Process ingress and control frontier inventory](process/process-ingress-control-frontier-inventory.md)
+
 ### [`term/`](term/)
 
 Term representation and memory: the build arena, the heap kernel migration,

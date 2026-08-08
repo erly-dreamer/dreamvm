@@ -1,0 +1,1184 @@
+# Process ingress and control frontier inventory
+
+Status: Selected by the
+[runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
+
+## Purpose
+
+This is the process half of the C0 runtime-authority inventory. It names every
+current production entry that can allocate, admit, locate, wake, inspect, move,
+close, or publish work for a BEAM process. Each entry is mapped to the selected
+C3 PID, `ArrivalCell`, boxed resident, `RunLease`, and wake authorities, or is
+flagged when that mapping is not yet closed.
+
+The inventory records current code and selected authority separately. A row is
+not evidence that C3 is implemented. A row leaves this file only when its
+current bridge is deleted or the entry is proved to be outside process
+authority and linked to its exact VM-level owner.
+
+The term payload and native publication inventories have different owners.
+This page references, but does not repeat, the
+[execution-word holder and detachment inventory](../term/execution-word-holder-inventory.md)
+or the publication and statepoint details in the
+[native statepoint kernel](../native/native-statepoint-kernel.md). The
+[runtime authority protocols](../runtime-authority-protocols.md) define the
+selected state machines. This page supplies the concrete production frontier
+needed to adopt them.
+
+## Reading the rows
+
+Every row has the same fields:
+
+- **Current entries** names concrete source files, types, functions, or enum
+  variants. A named enum followed by its variants is exhaustive at this
+  revision.
+- **Current authority** identifies the object which can mutate or publish the
+  state today.
+- **C3 authority** maps the entry to the selected PID lifecycle slot,
+  `ArrivalCell`, scheduler-local `Box<ResidentBody { Process, Task }>`,
+  non-cloneable `RunLease`, or monotonic wake frontier.
+- **Required law** records VM domain, PID and route generation, admission, and
+  ordering requirements.
+- **Bridge or deletion** names what must disappear or become incapable of
+  bypassing the selected authority.
+- **VM and density risk** prevents a many-VM fix from taxing the common one-VM
+  path or growing every lightweight process.
+- **Evidence** points to the exact implementation, design, or test surface
+  which supports the current statement. It does not claim missing production
+  proof.
+
+`MAPPED` means the target authority is selected even though integration may be
+missing. `OPEN-JOIN` means C3 has selected the authorities but has not yet
+defined one exact join for the current entry. `OPEN-NON-PID` means the entry is
+VM, node, scheduler, or resource control and must first resolve its
+process-targeted consequences before it can enter a per-PID authority.
+
+## PID allocation, admission, residency, and close
+
+### P01. PID allocation and process admission (`OPEN-JOIN`)
+
+- **Current entries:** `crates/dreamvm-process/src/pid_gen.rs`:
+  `PidGenerator`, `PidNumber`, and `PidGenerator::next`;
+  `crates/dreamvm-process/src/process_limit.rs`: `ProcessLimit`,
+  `ProcessAdmission`, `ProcessAdmission::{try_reserve, release, release_many}`,
+  `ProcessAdmissionReservation`, `ProcessAdmissionHandle`,
+  `ProcessAdmissionHandle::try_reserve`, and `ProcessAdmissionPermit`;
+  `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{set_max_processes, share_process_admission_with,
+  process_admission_handle, spawn, try_spawn, try_spawn_from, spawn_link,
+  try_spawn_link, spawn_impl, try_install_process, install_reserved_process}`.
+- **Current authority:** one VM-shared atomic PID generator and one VM-shared
+  admission counter feed scheduler-local table installation. A cloneable
+  `ProcessAdmissionHandle` lets an off-scheduler producer reserve a slot before
+  table installation, while `share_process_admission_with` installs the same
+  counter into an empty sibling and `set_max_processes` changes its limit.
+  Reservation drop and `release_many` return counts independently of PID and
+  directory state. The generator eventually wraps its serial, and no directory
+  slot reservation is part of the same transaction.
+- **C3 authority:** one VM-local PID allocator reserves the exact vacant
+  directory generation and admission slot before publishing an active
+  `ArrivalCell`; installation seats one boxed resident at its exact owner. An
+  off-scheduler reservation is a move-only VM-domain capability for that same
+  transaction, not free-standing authority to publish a PID.
+- **Required law:** VM identity is validated before compact-key use. PID serial
+  and directory generation refuse wrap. Failed construction returns both
+  reservations exactly once. Publication orders the complete resident and
+  ingress cell before any name, live-set, spawn-reply, or runnable observation.
+  Limit changes and sibling assembly cannot detach the admission count from the
+  directory domain or install a permit into a different VM.
+- **Bridge or deletion:** replace wrapping `PidGenerator::next` and split table,
+  live-set, directory, and admission publication with one fallible lifecycle
+  transaction. Retire `ProcessAdmissionHandle`, `process_admission_handle`,
+  `share_process_admission_with`, and table-drop `release_many` once assembly
+  distributes the unified VM capability. Internal `spawn` may not bypass
+  exhaustion by panicking.
+- **VM and density risk:** allocator and admission state stay per VM. Lazy
+  directory segments and one entry per admitted PID replace multiple hash-map
+  entries; no host-global counter or per-process `Arc` is permitted.
+- **Evidence:** `pid_gen.rs`, `process_limit.rs`, and the spawn/install functions
+  above; [scheduler migration](../scheduler/scheduler-migration.md), section
+  "Shadow PID-directory and resident-layout selection";
+  `crates/dreamvm-resources/tests/loom_pid_directory_reclamation.rs`.
+
+### P02. Process-table lifecycle and side registries (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-process/src/table.rs`: `ProcessTable`,
+  `LocalPidMap`, `PackedLocalPidKey`, `LocalPidKey`,
+  `ProcessTable::{install_reserved_process, exit_process,
+  remove_process_halted, resident_pid, resident_pid_by_local_key, get,
+  get_by_local_key, get_mut, get_mut_by_local_key, local_pid_key, contains,
+  owns, is_alive, is_alive_observed, iter_pids, name_registry_handle,
+  set_name_registry, alias_registry_handle, set_alias_registry,
+  live_set_handle, set_live_set, register_name, register_port,
+  unregister_name, whereis_name, name_of_pid, name_of_port, unregister_port,
+  registered_names, insert_alias, insert_channel_alias,
+  insert_monitored_channel_alias, take_channel_alias,
+  complete_channel_alias_server_down, insert_priority_alias,
+  is_priority_alias, resolve_alias, revalidate_alias_message, remove_alias,
+  live_pids}`, and `Drop for ProcessTable`;
+  `crates/dreamvm-process/src/process.rs`: `Process`, `ProcessStatus`, and
+  `ProcessRareState`; `crates/dreamvm-process/src/live_set.rs`: `LiveSet` and
+  `LiveSet::{insert, remove, remove_for_vm_halt}`;
+  `name_registry.rs`: `NameRegistry::{register, unregister, unregister_id}`;
+  `alias_registry.rs`: `AliasRegistry::{insert, insert_priority,
+  insert_channel, insert_monitored_channel, remove, remove_owned_by}`.
+- **Current authority:** the scheduler-local `LocalPidMap` owns `Process` by
+  value. Its public lookup methods mint unrestricted shared or mutable resident
+  borrows, expose resident-presence and liveness predicates, and allow callers
+  to scan every PID without an execution or inspection lease. Cloneable
+  name-registry, alias-registry, and live-set handles are installed into sibling
+  tables as parallel lifecycle capabilities. The table wrappers also let any
+  full-table borrower mutate or enumerate node-global name, port-name, process
+  alias, priority-alias, channel-alias, and live-PID state. Channel completion
+  and monitored-channel cleanup can consume remote-monitor state while alias
+  revalidation decides receiver-side delivery. Admission, inbox-directory, and
+  migration maps remain separate mirrors updated procedurally.
+- **C3 authority:** the directory slot owns PID lifecycle and admission. One
+  scheduler-local boxed resident owns `Process` plus `Task`. Side registries
+  retain typed references to the exact PID generation but cannot extend or
+  resurrect lifecycle authority. Resident reads use an exact-generation scoped
+  view; mutation, iteration that pins residents, and lifecycle-sensitive
+  inspection require the non-cloneable `RunLease` or terminal close authority.
+  A VM-owned registry bundle supplies narrow name, alias, channel-completion,
+  port-registration, and live-set operations without exposing the resident
+  table. Each lifecycle-bound entry retains the exact PID or port generation
+  and its typed close authority.
+- **Required law:** an active-to-closing transition chooses one terminal owner.
+  New user admission then fails, accepted work is classified once, every side
+  registry is scrubbed before dead publication, and reuse waits for pins and
+  reservations. A liveness answer, name or alias lookup, cached `LocalPidKey`,
+  or iterator cannot become authority to mutate, wake, close, or address a
+  later PID generation. Name registration remains atomic and one-to-one for
+  names and targets. Alias send revalidates at the receiver-owned conversion
+  point. Channel reply, cancellation, remote DOWN, and node-down consume one
+  completion owner. A `live_pids` result is an address snapshot, never a lease.
+- **Bridge or deletion:** delete `LocalPidMap` as a separate resident owner and
+  the table-wide admission release fallback. Replace raw `get_mut` and full
+  iteration with lease-scoped operations, narrow ordinary reads to stable
+  snapshots, and remove the registry handle/setter pairs after VM assembly owns
+  one typed registry bundle. Replace the table-level registration and alias
+  wrappers with narrow typed services. Bind process names and aliases to exact
+  process close, port names to port close, and channel aliases to one reply or
+  terminal cleanup. Make side-registry cleanup part of the exact close
+  transaction rather than a caller convention; retain no wrapper that turns a
+  registry lookup or live-set snapshot into resident authority.
+- **VM and density risk:** preserve compact local keys and lazy rare process
+  state. Do not put names, aliases, registry locks, or lifecycle reference
+  counts in every resident.
+- **Evidence:** the named source files;
+  `crates/dreamvm-process/tests/identity_authority.rs`;
+  `crates/dreamvm-sched/tests/cross_sched_name_registry.rs`,
+  `cross_sched_alias_send.rs`, `local_alias_reply.rs`, and
+  `shutdown_drain.rs`; the process scope's exit cleanup contract.
+
+### P03. Stable ingress directory and route publication (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-process/src/inbox_directory.rs`:
+  `InboxDirectory`, its private `DirectoryEntry`, and
+  `InboxDirectory::{get, set, remove}`; `crates/dreamvm-resources/src/cross_sched.rs`:
+  `MigrationOverride`, `MigrationOverride::{get, set, remove}`, and
+  `CrossSchedSignal::target`; `crates/dreamvm-process/src/table.rs`:
+  `CrossSchedOutbox` fields `home`, `senders`, `home_of`, `wake_home`, and
+  `activity`, plus `ProcessTable::{install_cross_sched_outbox,
+  install_cross_sched_activity, install_inbox_directory,
+  inbox_directory_installed, inbox_owner, scheduler_home,
+  cross_sched_installed, set_cross_sched_waker, has_cross_sched_outbox,
+  cross_sched_home, resolve_home, route_migration_to}`;
+  `crates/dreamvm-sched/src/scheduler_set.rs`:
+  `home_index`, `wire_schedulers`, and `wire_scheduler_refs`.
+- **Current authority:** `InboxDirectory` publishes `(id, serial) -> (home,
+  Arc<InboxProducer>)`; `MigrationOverride` separately publishes migrated
+  home; the boxed resolver supplies initial home. Per-table installation
+  methods separately inject sibling senders, source activity, directory, and
+  a type-erased wake callback. `resolve_home`, `route_migration_to`, and
+  `CrossSchedSignal::target` then turn those coordinates into routing
+  authority. Neither shared map has a directory generation or route epoch.
+- **C3 authority:** one generation-stamped directory slot and stable
+  `ArrivalCell` own admission, lifecycle, exact owner, route epoch, wake
+  frontier, and reclamation pinning. The scheduler-local resident index is only
+  an exact-generation fast path.
+- **Required law:** lookup validates VM domain, PID serial, directory
+  generation, lifecycle, and route epoch. `Moving` accepts only staging or
+  retry. A scheduler index, resolver answer, signal target projection, or wake
+  callback is never sufficient resident authority. Reclamation waits for
+  lookup pins and accepted reservations. All generations terminalize before
+  wrap.
+- **Bridge or deletion:** delete `MigrationOverride`, directory home tuples,
+  pure-home fallback as post-spawn authority, direct migration-by-home routing,
+  and stale-home forwarding after every producer consumes `ArrivalCell`
+  routing. Replace the install/set collection with one VM-owned topology
+  capability whose scheduler-control and PID-arrival halves cannot be mixed.
+- **VM and density risk:** one-scheduler VMs allocate no shared arrival table or
+  route-hot atomics. Multi-scheduler storage is lazily segmented and sharded;
+  same-owner send and run do not touch its cache lines.
+- **Evidence:** `inbox_directory.rs`, `table.rs`, `cross_sched.rs`, and
+  `scheduler_set.rs`; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
+  `loom_pid_directory_reclamation.rs`; the selected layout packet in
+  [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md).
+
+## Message, signal, and cross-scheduler ingress
+
+### P04. Inbox publication, NIF reservations, and owner drain (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-process/src/inbox.rs`: `Inbox`,
+  `InboxEntry`, `StagedEntry`, `StagedSignal`, `StagedToken`, `InboxProducer`,
+  `NifSendReservation`,
+  `InboxProducer::{stage_message, stage_priority_message, stage_message_token,
+  try_stage_message_token, reserve_nif_send, stage_detached_message_token,
+  stage_signal, stage_relationship_signal, stage_detached_signal,
+  close_admission, close_and_take_staged}`,
+  `NifSendReservation::{stage_trace, commit}`, and
+  `StagedSignal::{exit_detached, down_detached}`;
+  `Inbox::{producer, take_staged, fold_entry, ingest, close_admission,
+  close_and_take_staged, push_message, push_message_with_residency,
+  push_priority_message, push_priority_message_with_residency, push_signal,
+  next_signal, pop_high_prio_signal, take_next_queued_signal,
+  convert_signal_in_place, convert_signal_in_place_with_residency,
+  convert_signal_in_place_many, restore_signal_in_place, discard_signal_slot,
+  flush_first_matching_message, flush_down_signal}`;
+  `crates/dreamvm-process/src/process.rs`:
+  `Process::{push_signal, push_with_token, push_priority_msg_token,
+  push_priority_msg_token_ref, push_with_nil_token, push_msg_token,
+  push_msg_token_ref, convert_signal_in_place_with_token}`;
+  `crates/dreamvm-process/src/signals.rs`:
+  `SignalDispatch::{link, unlink, monitor, demonitor, send,
+  deliver_exit_signal, deliver_exit_signal_with_token}` and
+  `flush_down_message`.
+- **Current authority:** a lazily allocated stable `InboxProducer` serializes
+  cross-thread staging and close. The resident `Inbox` separately owns folded
+  arrival order, priority prefix, selective-receive cursors, and signal drain.
+  A NIF reservation can outlive the producer lock while preserving
+  trace-before-payload order. Public resident `Inbox` and `Process` push,
+  conversion, priority, and flush methods also mutate the same queues directly
+  whenever a caller has `&mut Process`; those calls carry no proof that the
+  staged frontier was drained first.
+- **C3 authority:** `ArrivalCell` owns the admission reservation and one
+  monotonic staged frontier. The resident mailbox remains in `ResidentBody` and
+  is drained only under `RunLease`. Wake publication follows successful stage
+  publication and carries the accepted generation and route.
+- **Required law:** ordinary messages and signals share arrival order; EEP-76
+  priority and untrappable kill retain their defined exceptions. Close rejects
+  later work and deterministically drains or retires accepted entries. Park
+  rechecks the frontier after its final drain. A direct owner-local push or
+  relationship mutation is legal only under `RunLease`, after reconciling all
+  causally prior staged entries; flush and in-place conversion cannot erase or
+  overtake an accepted arrival. Payload ownership follows the separate V1a term
+  inventory.
+- **Bridge or deletion:** replace the producer close bit and unstamped staged
+  queue with the stable cell lifecycle and sequence. Make the direct inbox and
+  process push methods owner-private operations that require the reconciled
+  resident lease, and delete any call that cannot prove ordering with earlier
+  staged entries. Signal relationship helpers may compute effects, but may not
+  mint a second ingress path.
+- **VM and density risk:** retain lazy producer allocation, small empty inboxes,
+  and O(1) pending counts. Do not add a mandatory mutex, `Arc`, or wake atomic to
+  the one-scheduler local-send path.
+- **Evidence:** `inbox.rs`, `process.rs`, and `signals.rs`;
+  `crates/dreamvm-process` inbox and signal unit tests, including producer
+  close, NIF reservation, priority, FIFO, and selective-receive tests;
+  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs`.
+
+### P05. Process-table delivery, signal folding, and staged wakes (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{prepare_nif_send, prepare_nif_callback_send,
+  stage_prepared_nif_send_trace, commit_nif_send, deliver_send,
+  deliver_send_prio, try_deliver_local_pid_user_fast,
+  deliver_to_local_pid_routed, deliver_alias_msg_routed,
+  try_route_cross_sched, route_cross_sched, route_delivery_via_directory,
+  deliver_cross_sched_via_producer, deliver_noproc_down, post_wake, ingest,
+  ingest_with_activity, fold_staged,
+  ingest_by_local_key, ingest_by_local_key_and_check, ingest_and_check,
+  send, deliver_routed, deliver_off_vm_send, send_with_token,
+  send_msg_token_prio, deliver_external, deliver_external_alias,
+  deliver_external_user_prio, wake_external_delivery, deliver_exit_reset,
+  deliver_external_with_token, deliver_external_user, link,
+  mark_link_priority, unlink, monitor_by_name, mark_monitor_priority,
+  deliver_immediate_named_down, deliver_immediate_pid_down,
+  deliver_immediate_pid_down_reason, deliver_port_badsig, monitor, demonitor,
+  demonitor_without_pid, demonitor_target, flush_down, exit_process,
+  take_pending_wakeups}` and the `pending_wakeups` field;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `Scheduler::{apply_cross_sched_signal, apply_local_cross_sched_signal,
+  apply_host_op}`; `crates/dreamvm-sched/src/process_kernel.rs`:
+  `ProcessKernel::apply_host_op`; `crates/dreamvm-process/src/signals.rs`:
+  `SignalDispatch`; `crates/dreamvm-process/src/process.rs`:
+  `Process::wake_eligible`.
+- **Current authority:** resident-local delivery mutates `Process` directly;
+  sibling delivery stages through a stable producer and posts a separate
+  `CrossSchedSignal::Wake`. Signal handlers append PIDs to a table buffer that
+  the interpreter and scheduler later drain into the pool. Send, external,
+  token, priority, exit, immediate-DOWN, link, monitor, flush, and port-badsig
+  fronts choose among those paths independently. BEAM scheduler, cross-scheduler,
+  and native `ProcessKernel` host-op apply functions can each reach the table
+  without one typed ingress transaction.
+- **C3 authority:** same-owner delivery uses the exact resident only after
+  validating the current cell and draining causally prior staged entries.
+  Cross-owner delivery uses `ArrivalCell`. One wake frontier changes resident
+  status and queue membership under owner authority.
+- **Required law:** VM domain and exact PID generation are checked before local
+  lookup. Stage precedes wake. A local shortcut cannot overtake earlier staged
+  work. Repeated wake requests coalesce without losing a frontier advance or
+  creating duplicate runnable tokens. Relationship commits and their immediate
+  failure replies preserve source order, priority markings, sequence-trace
+  tokens, and exactly-once DOWN or EXIT semantics across resident, host, and
+  cross-scheduler callers.
+- **Bridge or deletion:** remove payload-free wake forwarding,
+  `pending_wakeups`, and status-plus-pool wake conventions after one resident
+  wake operation handles every caller. Collapse the parallel external, host,
+  cross-scheduler, and native-kernel apply fronts onto typed arrival operations;
+  leave only owner-local helpers which require `RunLease` and cannot bypass
+  ingress reconciliation.
+- **VM and density risk:** keep same-owner send to one local index lookup and no
+  shared-line access. Wake sequence storage belongs to the stable multi-scheduler
+  ingress allocation, not every N=1 process row.
+- **Evidence:** the named methods; `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
+  `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs`;
+  `migration_mailbox_strand.rs`.
+
+### P06. Cross-scheduler records and reply cells (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-resources/src/cross_sched.rs`:
+  `Channel<T>`, `Sender<T>::send`, `Receiver<T>::drain`, `CrossSchedSignal`
+  variants `Send`, `Link`, `Unlink`, `UnlinkAck`, `Monitor`, `Demonitor`,
+  `MonitorDown`, `Exit`, `GroupLeader`, `SystemTask`, `Wake`,
+  `IntrospectRequest`, `IntrospectReply`, `CheckProcessCode`,
+  `SuspendProcess`, `ResumeProcess`, `ReleaseSuspend`, `AccessTimer`,
+  `MigrateRequest`, `SetTraceFlags`, and `Migrate`; `StagedToken`,
+  `CrossSchedSystemTask`, `IntrospectItems`, `KeyListItem`,
+  `IntrospectReply::{new, deliver, take, is_delivered, routed_waiter_slot}`,
+  `MigrationPayload`, and `MigratePayload`;
+  `crates/dreamvm-sched/src/io.rs`: `SchedulerIo::{sched_inbox_tx,
+  sched_inbox_rx, sched_inbox_notify}`;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `drain_scheduler_inbox`, `apply_cross_sched_signal`,
+  `apply_local_cross_sched_signal`, and `is_forwardable_cross_sched`.
+- **Current authority:** one MPSC control lane per scheduler carries unrelated
+  process delivery, inspection, timer, tracing, suspension, and migration
+  records. `IntrospectReply` is a cloneable mutex cell locally and a routed
+  result at N>1. Migration erases a move-only payload behind a trait object.
+- **C3 authority:** every PID-targeted record reserves and stages against the
+  exact `ArrivalCell`; the owner drains it under `RunLease`. Reply completion
+  retains requester PID and generation and wakes through the same authority.
+  Scheduler-only control stays on a distinct scheduler-control lane.
+- **Required law:** source FIFO and BEAM signal priority are retained. A target
+  generation cannot be inferred from numeric PID coordinates. Reply delivery
+  has one fill and one consuming terminal. Migration ownership is move-only and
+  separately ordered before runnable publication.
+- **Bridge or deletion:** split scheduler-only control from PID ingress; delete
+  generic stale-home forwarding, cloneable shared reply ownership, and the
+  type-erased migration arm after exact arrival and transfer records exist.
+- **VM and density risk:** N=1 retains no sibling channels or reply-route maps.
+  Per-request cells remain cold and bounded; no reply cell or channel handle is
+  embedded in every resident.
+- **Evidence:** `cross_sched.rs`, `io.rs`, and `run_loop/drain.rs`;
+  `crates/dreamvm-resources/tests/loom_cross_sched_inbox.rs` and
+  `loom_introspect_reply.rs`; scheduler cross-scheduler signal and process-info
+  tests.
+
+## External and asynchronous ingress
+
+### P07. Rust host and substrate effects (`OPEN-JOIN`)
+
+- **Current entries:** `crates/dreamvm-node-substrate/src/host_op.rs`:
+  `HostOpSender::send`, `SendDest`, `ProcessEffectAck`, `QuiescenceAck`, and
+  `HostOp` variants `Reply`, `Send`, `OffVmSend`, `LargestProcessMemory`,
+  `Register`, `Unregister`, `TerminateLocal`, `BeginHostedExit`,
+  `CompleteHostedExit`, `Monitor`, `CommitMonitor`, `Demonitor`, `Link`,
+  `CommitLink`, `Unlink`, `MonitorNodes`, `TrapSignal`, `Exit`, `SpawnReply`,
+  `ApplyMfa`, `ApplyMfaNative`, `ApplyFunNative`, `ArmNativeTimer`,
+  `CommitNativeTimer`, `ArmSubstrateTimer`, `CancelNativeTimer`,
+  `CancelSubstrateTimer`, `ReadNativeTimer`, `Eval`, `CancelChannelAlias`,
+  `Call`, `Wait`, and `QuiescenceFence`; `crates/dreamvm-sched/src/process_kernel.rs`:
+  `HostOpRouter`, `ProcessKernel::{host_op_sender, raw_host_op_sender,
+  install_host_op_router, route_substrate_timer_op, take_host_ops,
+  drain_host_ops, apply_host_op, accept_quiescence_fence,
+  finish_quiescence_fences}`; `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `Scheduler::{drain_host_ops, apply_host_op}`.
+- **Current authority:** a trusted per-scheduler host channel plus router wakes
+  the scheduler. Both PID effects and VM-level queries or fences share the
+  enum. `ProcessKernel` and the BEAM scheduler have parallel apply paths.
+- **C3 authority:** PID-targeted effects resolve to an exact `ArrivalCell` and
+  are applied under the resident `RunLease`. VM-level operations retain
+  separate environment, registry, distribution, or quiescence authority and
+  may only emit PID consequences through arrival admission.
+- **Required law:** `HostOpSender` keeps its VM identity capability. Send and
+  relationship commit order is preserved. Acknowledgement means applied work,
+  not channel enqueue. Close and reuse reject stale targets. Native
+  quiescence observes accepted ingress and in-flight activation before transfer
+  or teardown.
+- **Bridge or deletion:** unify the duplicated BEAM and native-kernel
+  PID-effect apply contract. Replace raw per-home routing and reply cells with
+  exact target capabilities. Keep non-PID operations out of the resident API.
+- **VM and density risk:** host routes, reply scopes, and fences remain per VM
+  and cold. A VM without Rust hosts allocates no process-local host state.
+- **Evidence:** `host_op.rs`, both scheduler apply paths, and
+  `crates/dreamvm-sched/tests/host_op_cross_scheduler.rs`.
+
+### P08. Distribution ingress and node control (`OPEN-NON-PID`)
+
+- **Current entries:** `crates/dreamvm-resources/src/dist_inbox.rs`:
+  `DistInbox`, `DistInboxSender::push`, `DistInboxReceiver::drain`,
+  `DistInboxRouter::route`, and `DistEvent` variants `Send`, `Exit`, `Link`,
+  `Unlink`, `UnlinkAck`, `MonitorP`, `DemonitorP`, `MonitorPExit`, `RegSend`,
+  `NodeUp`, `NodeUpShard`, `SetGroupLeader`, `MonitorPName`, `RegExit`,
+  `AliasExit`, `DemonitorPName`, `AliasSend`, `SpawnRequest`, `SpawnReply`,
+  `NodeDownShard`, `BusyDistPort`, `SuspendDistSender`,
+  `ResumeDistSenders`, and `NodeDown`; `crates/dreamvm-sched/src/io.rs`:
+  `SchedulerIo::{dist_inbox_tx, dist_inbox_rx, dist_inbox_routes,
+  dist_inbox_notify, pending_dist_replies}`;
+  `crates/dreamvm-process/src/table.rs`: queues
+  `pending_dist_sends`, `pending_dist_monitors`,
+  `pending_off_vm_remote_channel_monitors`,
+  `established_off_vm_remote_channel_monitors`,
+  `pending_off_vm_remote_channel_demonitors`,
+  `pending_dist_name_monitor_binds`, `inbound_dist_name_monitors`,
+  `pending_dist_demonitors`, `pending_dist_links`, `pending_dist_exits`,
+  `pending_dist_link_exits`, `pending_dist_relationship_noprocs`,
+  `pending_dist_unlinks`, `pending_dist_spawn_requests`,
+  `pending_dist_spawn_links`, `pending_dist_spawn_req_replies`, and
+  `dist_spawn_cleanup`, plus the per-resident `dist_spawn_reply_state`;
+  `ProcessTable::{take_pending_dist_sends, take_pending_dist_monitors,
+  clear_pending_distribution_incarnation,
+  queue_off_vm_remote_channel_monitor,
+  take_pending_off_vm_remote_channel_monitors,
+  take_pending_off_vm_remote_channel_demonitors,
+  establish_off_vm_remote_channel_monitor,
+  forget_established_off_vm_remote_channel_monitor,
+  bind_inbound_dist_name_monitor, remember_inbound_dist_name_monitor,
+  cancel_inbound_dist_name_monitor,
+  cancel_inbound_dist_name_monitors_for_peer,
+  take_pending_dist_name_monitor_binds, cancel_pending_dist_gen_call,
+  take_pending_dist_demonitors,
+  take_pending_dist_links, take_pending_dist_exits,
+  take_pending_dist_link_exits, take_pending_dist_relationship_noprocs,
+  take_pending_dist_unlinks, take_pending_dist_spawn_requests,
+  take_pending_dist_spawn_links, take_pending_dist_spawn_req_replies,
+  record_dist_spawn_reply_state, take_dist_spawn_reply_state,
+  has_dist_spawn_reply_state, install_dist_spawn_cleanup_registry,
+  dist_spawn_cleanup_registry, set_dist_spawn_cleanup_scheduler_shards,
+  set_dist_spawn_cleanup_limit, dist_spawn_cleanup_limit,
+  record_dist_spawn_cleanup, take_dist_spawn_cleanup,
+  drop_dist_spawn_cleanup_for_node, take_dist_spawn_cleanup_quarantines,
+  take_dist_spawn_cleanup_quarantine,
+  dist_spawn_cleanup_peer_quarantined,
+  dist_spawn_cleanup_quarantined_peers, dist_spawn_cleanup_len,
+  has_dist_spawn_cleanup, resolve_dist_spawn_nodedown,
+  apply_dist_spawn_request, apply_dist_spawn_reply}`;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `drain_dist_inbox`, `apply_dist_events`,
+  `forward_dist_event_to_current_owner`, and
+  `reset_distribution_incarnation`.
+- **Current authority:** the distribution coordinator classifies wire input,
+  chooses a scheduler inbox, and wakes it. The scheduler may forward a
+  PID-targeted event after migration. Node, connection, and busy-port control
+  share the same event enum but do not name one resident. Per-table outbound
+  queues, scheduler reply queues, shared name and channel monitor maps,
+  per-resident spawn-reply state, and a VM-shared late-reply cleanup registry
+  each retain a different part of distribution progress and cleanup authority.
+- **C3 authority:** PID, alias, registered-name, and spawn-target consequences
+  resolve once to exact VM-domain PID generation and enter `ArrivalCell`.
+  Node and connection lifecycle remain distribution authority; their fanout
+  enters each affected cell separately.
+- **Required law:** wire creation and source node provenance are validated
+  before local admission. Per-connection FIFO, signal ordering, node-down
+  cleanup, and spawn request-reply correlation are preserved. Requester exit,
+  migration, late reply, peer-incarnation reset, and node down consume link,
+  monitor, alias, name-monitor, and cleanup ownership exactly once. An event
+  routed before movement either stages at the stable cell or retries the new
+  route.
+- **Bridge or deletion:** delete scheduler-home forwarding as delivery
+  authority. Split non-PID connection control from per-PID admission at the
+  apply boundary. Replace process-table queues and relationship maps with typed
+  connection-owned output and exact-generation arrival capabilities; retain
+  cold spawn cleanup only until every request, reply, and late cleanup has one
+  terminal owner. Registered-name and alias resolution must not retain a stale
+  numeric PID across close or reuse.
+- **VM and density risk:** distribution state stays per VM or connection and
+  absent when distribution is disabled. Fanout cost is proportional to actual
+  relationships, never all resident processes.
+- **Evidence:** `dist_inbox.rs`, `table.rs`, `io.rs`, `run_loop/drain.rs`;
+  `crates/dreamvm-sched/tests/kernel_nodes_delivery.rs`,
+  `busy_dist_port_suspend.rs`, and `busy_dist_port_monitor.rs`.
+
+### P09. Timer arm, access, expiry, and wake (`OPEN-JOIN`)
+
+- **Current entries:** `crates/dreamvm-timer/src/lib.rs`: `TimerWheel`;
+  `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{timers_mut, arm_native_timer, arm_native_timer_abs,
+  arm_native_timer_with_ref, prepare_native_timer_with_ref,
+  commit_prepared_native_timer, access_native_timer, has_due_timer,
+  expire_timers, next_timer_deadline, arm_receive_timer, arm_await_timeout,
+  arm_fiber_wake, clear_fiber_wake, cancel_receive_timer,
+  cancel_receive_timer_by_local_key, cancel_receive_timer_ref,
+  take_receive_timeout_resume_ip}`; `HostOp` timer variants from P07;
+  `CrossSchedSignal::AccessTimer` from P06.
+- **Current authority:** each `ProcessTable` owns a timer wheel. Receive timers
+  move with the lifecycle record; native and substrate timer preparation and
+  access can route through host or scheduler-home control. `timers_mut` exposes
+  the complete wheel, so a caller can arm, cancel, or inspect entries without
+  the table's PID, migration, admission, or wake rules.
+- **C3 authority:** the timer owner retains exact target PID and directory
+  generation. Fire reserves arrival, stages the timeout or message, and
+  advances the wake frontier. Process-local receive state is read or changed
+  only under `RunLease`.
+- **Required law:** fire, cancel, process close, migration, and VM teardown have
+  one terminal result. Stale wheel entries cannot address a reused PID. Timer
+  access ordering and OTP remaining-time behavior survive migration.
+- **Bridge or deletion:** remove home-derived timer access and any timer key
+  whose target generation is implicit. Delete `timers_mut` in favor of typed
+  receive, native, and VM-service timer operations. Decide whether non-receive
+  timer ownership follows the resident or stays in a separate per-VM service,
+  then join both choices to `ArrivalCell` before C3 closes.
+- **VM and density risk:** no timer metadata is added to a process without an
+  active timer. Wheel and preparation maps remain sharded or scheduler-local;
+  multi-VM timer state is never global.
+- **Evidence:** `dreamvm-timer/src/lib.rs`, the table methods above,
+  `crates/dreamvm-sched/tests/cross_sched_timer_access.rs` and
+  `cross_sched_timer_delivery.rs`.
+
+### P10. Socket, native-message, OS-signal, and port delivery (`OPEN-NON-PID`)
+
+- **Current entries:** `crates/dreamvm-resources/src/socket_delivery.rs`:
+  `SocketDeliveryRegistry`, `PendingDelivery`, `SocketDeliveryWaker`, and
+  `SocketDeliveryRegistry::{register, arm, notify_passive, set_owner,
+  drain_where, register_waker, waker}`, plus thread-local bridge functions
+  `set_current_registry`, `clear_current_registry`, `current_registry`,
+  `current_or_fallback`, `register`, `arm`, `notify_passive`, `set_owner`, and
+  `waker`; `native_message_inbox.rs`: `NativeMessageInbox` and
+  `NativeMessageInbox::{push, push_registered, drain_where,
+  drain_registered_where}`, plus `set_current_inbox`, `clear_current_inbox`,
+  `current_inbox`, `current_or_fallback`, `push`, `push_registered`,
+  `drain_where`, and `drain_registered_where`; `os_signal_inbox.rs`:
+  `OsSignalInbox` and
+  `OsSignalInbox::{push, drain, subscribe, subscribers_for}`;
+  `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{set_os_signal_inbox, subscribe_signal,
+  signal_subscribers_for, prune_signal_subscriber}`;
+  `crates/dreamvm-port/src/table.rs`:
+  `PortTable::{drain_port_messages, take_busy_suspends,
+  take_monitor_downs, close_ports_for_owner}`;
+  `crates/dreamvm-port/src/port.rs`: `PortMessage`;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `deliver_async_io_messages`.
+- **Current authority:** VM-shared registries and scheduler-local port tables
+  queue external completions. `deliver_async_io_messages` drains by actual
+  table residency and destructively keeps entries owned elsewhere. Ports pin
+  their owner to one scheduler. Socket and native-message free functions select
+  a slot-installed registry through TLS or create a per-thread fallback when no
+  VM is installed; OS signals bridge through a VM registry and table wrappers.
+  Per-thread fallbacks keep isolated unit calls usable, but are not an
+  embedding, VM-domain, or multi-VM isolation boundary because unrelated
+  off-slot callers on one OS thread share them.
+- **C3 authority:** registries remain resource or port authorities until they
+  resolve an exact target. Each PID-targeted completion then enters its
+  `ArrivalCell`, and owner-local conversion or close occurs under `RunLease`.
+- **Required law:** owner transfer, passive notifications, port exit, OS
+  subscription fanout, target close, and registry teardown preserve one
+  completion or one retirement. Registered names resolve at admission time.
+  A stale scheduler scan cannot consume another resident's completion.
+- **Bridge or deletion:** replace destructive per-scheduler residency filters
+  with exact target routing. Port pinning may remain until port state has a
+  selected transfer protocol, but it cannot create a parallel process
+  lifecycle. Replace production `current_or_fallback` selection with an
+  explicit VM capability at every embedding and native call boundary; retain a
+  clearly test-only fallback if still useful. OS signals remain VM fanout, not
+  one resident authority, and every subscriber delivery resolves through the
+  current PID generation.
+- **VM and density risk:** registry entries scale with active sockets, native
+  messages, subscriptions, or ports, not all processes. A process with none of
+  these features retains no new field. Separate VMs keep separate registries.
+- **Evidence:** the named sources; `crates/dreamvm-resources/tests/loom_socket_delivery.rs`;
+  `crates/dreamvm-sched/tests/async_io_delivery.rs`,
+  `port_bif_wiring.rs`, and `socket_holder_migration_pin.rs`.
+
+### P11. Trap and native completion ingress (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-resources/src/native_trap.rs`:
+  `TrapResumeSend`, `collect_resume_effects`, `stage_resume_send`,
+  `submit_blocking_with`, `trap_future_with`,
+  `trap_future_with_process_local_build`,
+  `trap_blocking_with`, and `store_and_wake`;
+  `crates/dreamvm-process/src/process.rs`:
+  `Process::has_pending_trap_interrupt_exit`;
+  `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{install_pending_trap, publish_pending_trap,
+  pids_with_pending_traps}`; `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `resume_completed_traps`, `resolve_ready_trap`, and
+  `interrupt_trap_with_exit_signal`.
+- **Current authority:** `Process` owns the pending trap and process status;
+  completion slots plus socket-delivery wake machinery notify the scheduler.
+  The table's pending-work index discovers candidates. Resume materializes the
+  result into resident state at a scheduler boundary. Blocking submission owns
+  a cancellation token, while ordinary completion polling and exit-signal
+  interruption independently decide when the future, result, and worker guard
+  are dropped.
+- **C3 authority:** the resident owns one pending completion recipe. External
+  completion publishes only owned data, reserves the exact `ArrivalCell`, and
+  advances wake. Poll, cancellation, result installation, GC, and close occur
+  under `RunLease`.
+- **Required law:** completion, cancellation, target close, panic, and drop
+  retire ownership exactly once. A completion for an old PID generation cannot
+  wake or install into its replacement. Publication precedes wake; re-entry
+  validates VM, PID, directory, and route generation. Direct and fatal exit
+  interruption match OTP trap-exit rules and cannot discard a completed result
+  after its effects became accepted.
+- **Bridge or deletion:** delete independent completion wake meanings and
+  table candidate publication after one arrival frontier owns them. Term
+  completion conversion is owned by V1a, not this row.
+- **VM and density risk:** pending trap state remains lazy and indexed. No
+  polling scan over all processes and no fixed native spill is added to every
+  resident.
+- **Evidence:** the named sources;
+  `crates/dreamvm-sched/tests/async_bif_trap.rs` and
+  `pending_trap_resume.rs`; the trap ownership row in the term inventory.
+
+### P12. Fiber and transient apply completion (`OPEN-JOIN`)
+
+- **Current entries:** `crates/dreamvm-sched/src/fiber.rs`:
+  `spawn_fiber`, `spawn_fiber_with_opts`,
+  `Scheduler::{track_pending_fiber_bootstrap,
+  finish_pending_fiber_bootstrap, reap_pending_fiber_bootstrap}`, and the
+  `pending_fiber_bootstraps` registry;
+  `crates/dreamvm-sched/src/process_kernel.rs`: `NativeFiber`,
+  `NativeFiberEntry`, `NativeFiberRegistry`, and
+  `ProcessKernel::{spawn_fiber, drive_fibers, resolve_fiber_wake}`;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `drain_fiber_apply_cancels`, `poll_fiber_trap`, `resolve_fiber_wake`,
+  `deliver_fiber_eval_return`,
+  `deliver_fiber_eval_raise`, `route_transient_apply_result`, and
+  `route_transient_apply_exception`; `crates/dreamvm-sched/src/io.rs`:
+  `ApplyResultRoute`, `FiberResolverPayload`, and
+  `FiberResolvedOperation`; `crates/dreamvm-process/src/process.rs`:
+  `FiberPark` and `FiberDeliver`; `crates/dreamvm-process/src/table.rs`:
+  `pending_fiber_apply_cancels` and
+  `ProcessTable::take_pending_fiber_apply_cancels`.
+- **Current authority:** `ProcessKernel` separately owns native fibers, while
+  `Process` owns BEAM-visible park and delivery state and `SchedulerIo` owns
+  transient apply routes. The BEAM scheduler also owns pre-bootstrap deposit
+  tokens and a pending cancellation queue. Fiber polling and drop are pinned
+  to one scheduler thread, but options, bootstrap claim or reap, apply-route
+  completion, and native-registry lifetime are separate transitions.
+- **C3 authority:** one boxed resident owns the BEAM lifecycle and parked
+  continuation. A specialized fiber owner may retain external stack payload,
+  but only `RunLease` may mutate resident state. Completion and transient apply
+  results return through exact arrival admission and wake.
+- **Required law:** final-thread polling and drop remain enforced. Every route
+  carries VM and PID generation. Completion, exception, cancellation, process
+  exit, route loss, and VM teardown consume one owner. A pinned external fiber
+  cannot become a second resident lifecycle.
+- **Bridge or deletion:** define the exact association and shutdown order
+  between the boxed resident, `NativeFiberRegistry`, and apply-result routes.
+  Make bootstrap finish or reap and pending-cancel drain terminals of that
+  association. Delete direct process mutation from a fiber registry or
+  route-map consumer and prevent spawn options from creating a second resident
+  lifecycle.
+- **VM and density risk:** external stacks and route cells exist only for
+  fibers or transient calls. Ordinary BEAM processes keep no fiber pointer or
+  fixed completion allocation.
+- **Evidence:** the named sources; `crates/dreamvm-sched/tests/fiber_effects.rs`,
+  `fiber_integration.rs`, `fiber_thread_pin.rs`, and
+  `eval_runner_migration.rs`.
+
+## Runnable publication, ownership, and control
+
+### P13. Status, queue membership, wake, notify, and source activity (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-interp/src/lib.rs`: `Wake`,
+  `Wake::{plain, preflipped}`, and `ProcessBifCtx` fields `table`, `wakeups`,
+  and `signal_wakeups`; `crates/dreamvm-process/src/process.rs`:
+  `ProcessStatus` and `Process::wake_eligible`;
+  `crates/dreamvm-process/src/table.rs`: `pending_wakeups` and
+  `ProcessTable::{take_pending_wakeups, restore_wakeups_buffer,
+  expire_timers, take_receive_timeout_resume_ip}`;
+  `crates/dreamvm-sched/src/pool.rs`:
+  `Pool::{enqueue, enqueue_front, insert_parked, dequeue, reenqueue, park,
+  wake, wake_preflipped, reenqueue_stolen}` and its `in_queue` membership set;
+  `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields `wakeups_scratch` and
+  `signal_wakeups_scratch`, plus
+  `Scheduler::{wake_for_signal, resume_after_timeout, sync_task_priority,
+  set_process_priority}`;
+  `crates/dreamvm-sched/src/run_loop/mod.rs`:
+  `Scheduler::schedule_timer_wake`;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `drain_table_signal_wakeups`, `unpark_if_pending_inbox`, and
+  `route_fiber_trap_wake`; `SchedulerIo` notify fields;
+  `crates/dreamvm-resources/src/cross_sched.rs`:
+  `CrossSchedulerActivity::{record, snapshot}`.
+- **Current authority:** runnable status, pending wake vectors, run-queue
+  membership, queue tokens, payload-free wake records, Tokio notification
+  permits, and source quiescence generations are separate facts. Queue
+  membership coalesces duplicates but does not encode an arrival frontier.
+  Interpreter slot vectors, scheduler scratch buffers and drains, signal wakes,
+  timer-expiry wakes, and preflipped priority wakes each perform part of the
+  status-to-queue transition. `resume_after_timeout` separately consumes the
+  table's resume IP and edits the task continuation, while
+  `set_process_priority` mutates process flags and then synchronizes the
+  separately owned task priority.
+- **C3 authority:** one owner-local queue-membership field and one monotonic
+  arrival-to-drain frontier determine runnable publication. Notification is
+  only a prompt. `RunLease` is minted only after the owner has reconciled
+  ingress and queue state.
+- **Required law:** stage-before-wake, drain-before-park, no double queue token,
+  no lost frontier advance, and no runnable publication before migration or
+  close reconciliation. Signal, timeout, and priority wakes converge on the
+  same exact-generation operation while preserving priority and whether the
+  status transition was already performed. Timeout continuation consumption
+  and process-to-task priority synchronization occur under the same resident
+  lease and cannot race close, movement, or queue publication.
+  Applied-quiescence compares source generations only after routed consequences
+  are visible.
+- **Bridge or deletion:** delete `pending_wakeups`, `CrossSchedSignal::Wake`,
+  stolen-token repair, and duplicate status-plus-membership transitions after
+  one wake operation is authoritative. Remove `ProcessBifCtx::wakeups`,
+  `signal_wakeups`, both scheduler scratch buffers, and restore-by-convention
+  when their producers call that operation directly. Fold
+  `resume_after_timeout`, `sync_task_priority`, and `set_process_priority` into
+  lease-scoped continuation and queue-policy operations over the joined
+  resident. Retain notifies as hints only.
+- **VM and density risk:** same-owner run and wake avoid a shared atomic. Source
+  activity cells stay one cache-line-separated vector per scheduler set, not
+  per process and not host-global.
+- **Evidence:** the named sources;
+  `crates/dreamvm-resources/tests/loom_current_routing_wake.rs` and
+  `loom_decoupled_inbox.rs`; scheduler bare-receive wake and real-thread stress
+  tests; the process-priority scheduling tests in `beam.rs` and
+  `crates/dreamvm-sched/tests/fairness_oracle.rs`.
+
+### P14. Demand and owner-granted transfer (`OPEN-JOIN`)
+
+- **Current entries:** `crates/dreamvm-resources/src/owner_grant.rs`:
+  `DemandCell`, `DemandTable`, `DemandTicket`, and
+  `DemandCell::{publish, offer, accept, cancel_open, cancel_accepted,
+  begin_flight, complete_flight, begin_closing_flight,
+  complete_closing_reusable, complete_closing_terminal,
+  fail_after_recovery, close_permanently}`;
+  `crates/dreamvm-resources/src/owner_grant_runtime.rs`:
+  `OwnerGrantSet`, `VmGrantAuthority`, `HomeGrantAuthority`,
+  `DestinationLifecycleAuthority`, `DemandPermit`, `OfferedGrant`,
+  `AcceptedGrant`, `FlightOwner`, `RecoveryOwner`, `SourceRecovery`,
+  `TerminalCleanup`, and
+  `HomeGrantAuthority::{publish_demand, offer, accept, begin_transfer,
+  complete_flight, restore}` plus
+  `VmGrantAuthority::{close_destination, take_recovery}`,
+  `TerminalCleanup::finish`, and `Drop` for `DemandPermit`, `OfferedGrant`,
+  `AcceptedGrant`, `FlightOwner`, `SourceRecovery`, and `TerminalCleanup`.
+- **Current authority:** the production-safe capability substrate owns demand,
+  grant, flight, recovery, and destination-close transitions for generic `T`.
+  Drop of pre-flight capabilities cancels the exact generation; drop of a
+  flight or taken recovery deposits its physical owner in the destination's
+  bounded recovery slot. Permanent close distinguishes an accepted source from
+  an in-flight owner, and `take_recovery` chooses source restoration or terminal
+  cleanup. No production scheduler calls it. It cannot prove that `T` is the
+  one resident or publish a runnable token.
+- **C3 authority:** the owner-grant set transfers the sealed boxed resident
+  after the source consumes its accepted grant and extraction authority.
+  Destination install reconciles `ArrivalCell`, route epoch, ingress, and wake
+  before queue publication.
+- **Required law:** VM, PID, directory, route, demand, and grant generations
+  match. Destination demand is coalesced and non-wrapping. `InFlight` has one
+  physical owner and bounded non-failing recovery. Cancellation advances only
+  its exact open or accepted generation. Closing flight recovery can finish
+  only through `TerminalCleanup::finish`; dropping any recovery token
+  re-deposits the same owner. Endpoint close never means process death.
+- **Bridge or deletion:** wire the substrate into fresh placement, pull, push,
+  and offline evacuation. Seal the resident payload type and make destination
+  close, `take_recovery`, source restore, terminal finish, and all cancellation
+  drops part of the VM teardown ledger. Delete the thief path only after
+  recovery and density evidence pass.
+- **VM and density risk:** one-scheduler VMs allocate no owner-grant set.
+  Topology arrays and one recovery slot per destination are VM overhead and
+  must be charged. No grant, demand, or recovery word enters every resident.
+- **Evidence:** the named sources;
+  `crates/dreamvm-resources/tests/loom_demand_cell.rs`,
+  `loom_owner_grant_runtime.rs`, and `loom_run_transfer_lease.rs`;
+  [owner-granted balancing tournament](../../perf/experiments/owner-granted-balancing-tournament.md)
+  and [owner/run-transfer lease tournament](../../perf/experiments/run-transfer-lease-tournament.md).
+
+### P15. Task, resident, queue, and execution ownership (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-process/src/table.rs`: `LocalPidMap` and
+  `ProcessTable`, including the resident access and iteration methods in P02;
+  `crates/dreamvm-sched/src/beam.rs`:
+  `Scheduler::{process_table, process_table_mut}`;
+  `crates/dreamvm-sched/src/process_kernel.rs`:
+  `ProcessKernel::{process_table, process_table_mut}`;
+  `crates/dreamvm-interp/src/lib.rs`: public `ProcessBifCtx::table`;
+  `crates/dreamvm-sched/src/pool.rs`: `Pool`, its `tasks`,
+  `in_queue`, and `run_queue` fields, and
+  `Pool::{get_task_mut, split_task_gc_roots, remove_task, pack_task,
+  install_migrated}`; `crates/dreamvm-sched/src/task.rs`: `Task`;
+  `crates/dreamvm-sched/src/run_loop/mod.rs`:
+  `Scheduler::{run_one_gated, run_one}`;
+  shadow types in `pid_layout_tournament.rs`:
+  `ArrivalCellLayout`, `BoxedResidentEntryLayout`, and
+  `ResidentBodyLayout`; shadow types in `run_transfer_tournament.rs`:
+  `ShadowResidentBody`, `ResidentOwner`, and `RunLease`.
+- **Current authority:** `Process` and `Task` live by value in separate hash
+  maps. Runnable membership is a third store. A scheduler slot coordinates
+  mutable borrows by convention; no production `RunLease` exists. Scheduler,
+  native kernel, and process-aware BIF contexts expose the whole process table,
+  so a caller can mint resident mutation, lifecycle, timer, routing, or registry
+  authority unrelated to the operation it was given.
+- **C3 authority:** one scheduler-local box owns `ResidentBody { Process,
+  Task }`; one local exact-generation entry owns the box and queue membership;
+  one non-cloneable thread-bound `RunLease` is the sole mutable execution,
+  collection, inspection, close, and transfer-quiescence borrow.
+- **Required law:** a PID generation has at most one resident box and one queue
+  membership state. `RunLease` excludes a second activation, GC, inspection,
+  close, or transfer. Same-owner lookup avoids the shared directory. Public
+  scheduler and BIF APIs receive narrow operation capabilities; none can turn a
+  table borrow into an untracked resident lease.
+- **Bridge or deletion:** replace both maps and independent membership with one
+  local resident index. Replace both `process_table_mut` accessors and
+  `ProcessBifCtx::table` with scoped process, registry, timer, and ingress
+  services; keep read-only stopped snapshots separate from live resident
+  access. Remove compatibility authority mints after every execution and GC
+  caller requires `RunLease`.
+- **VM and density risk:** charge box allocation, local index buckets, queue
+  membership, and first-destination cache or NUMA touches. Do not add stable
+  shared-owner access to each local slot. Preserve lazy rare process state.
+- **Evidence:** the named production and shadow sources;
+  `crates/dreamvm-sched/tests/gc_root_observation.rs`;
+  the two selected tournament documents cited in P14.
+
+### P16. Scheduler control and process-control signals (`OPEN-NON-PID`)
+
+- **Current entries:** process-control variants in `CrossSchedSignal`:
+  `SystemTask`, `IntrospectRequest`, `CheckProcessCode`, `SuspendProcess`,
+  `ResumeProcess`, `ReleaseSuspend`, `AccessTimer`, `SetTraceFlags`, and
+  `MigrateRequest`; `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{suspend_target, resume_target, release_suspends_by,
+  release_suspend_of, release_remote_suspends_by, suspend_on_dist_port,
+  resume_dist_port}` and the `dist_port_suspends` reverse index;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  the `SuspendProcess`, `ResumeProcess`, and `ReleaseSuspend` arms of
+  `apply_local_cross_sched_signal`; `crates/dreamvm-sched/src/beam.rs`:
+  `Scheduler::{set_steal_enabled, set_spawn_placement_enabled,
+  set_process_priority, online_scheduler_count, is_online,
+  request_global_halt}`;
+  `crates/dreamvm-sched/src/environment.rs`: `SharedHaltCell` and
+  `SharedHaltCell::{request, get, is_pending}`;
+  `crates/dreamvm-sched/src/scheduler_set.rs`:
+  `SchedulerSet::{build_with_online, notify, into_schedulers}`.
+- **Current authority:** PID controls share the cross-scheduler signal lane.
+  Table methods directly maintain per-process suspend counts, reverse
+  suspender relationships, distribution-port park sets, status, and pending
+  wakeups. Cross-scheduler apply arms route replies and repeat those mutations.
+  Scheduler online state, balancing flags, notify handles, and halt state are
+  VM or scheduler-set authority. `set_process_priority` is another direct
+  process-control front: it mutates resident flags and the separate scheduler
+  task without a typed resident lease. Offline schedulers still drive control
+  and teardown work.
+- **C3 authority:** each PID control enters the exact `ArrivalCell` and is
+  applied under `RunLease` or terminal close authority. Scheduler topology and
+  halt remain VM authority; they initiate evacuation or close transactions but
+  do not mutate resident state directly.
+- **Required law:** suspend, system task, inspection, trace, timer, migration,
+  and close order against earlier ingress. Offline transition cannot park while
+  owned runnable or control work remains. Ordinary suspends and busy-dist-port
+  holds remain independent, each release is exact and idempotent, and the final
+  release publishes one wake through the common frontier. Priority changes
+  serialize with activation and queue placement, preserving the OTP priority
+  chosen for the next scheduling decision. Halt publication cannot strand
+  accepted ingress or owner-grant recovery.
+- **Bridge or deletion:** split scheduler-set control from PID control at the
+  type boundary. Replace table-level suspend, resume, release, and dist-port
+  status mutation, plus scheduler-level priority mutation, with lease-scoped
+  control operations and typed port authority. Remove PID mutation from
+  topology and halt code. Define the exact final control drain which licenses
+  scheduler park and VM join.
+- **VM and density risk:** topology and halt cells are one per VM. Scheduler
+  flags and notifies are one per scheduler. No control word is added to every
+  process unless it is part of the selected resident membership field.
+- **Evidence:** the named sources;
+  `crates/dreamvm-sched/tests/schedulers_online_park.rs` and
+  `shutdown_liveness_migration.rs`.
+
+### P17. Pull, push, fresh placement, migration, and evacuation (`MAPPED`)
+
+- **Current entries:** `crates/dreamvm-sched/src/migration.rs`:
+  `MigratableProcess`, `StealState::{probe_for_victim,
+  probe_for_push_target}`; `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{set_spawn_intent, publish_spawn_intent,
+  take_spawn_intent, pids_with_spawn_intents}`;
+  `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields
+  `spawn_placement_enabled` and `spawn_placement_cursor`, plus
+  `Scheduler::set_spawn_placement_enabled`;
+  `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `drain_spawn_intents`,
+  `try_steal_on_idle`, `try_push_rebalance`,
+  `evacuate_offline_to_online`, `holds_scheduler_local_state`,
+  `grant_migration`, `pack_and_route_migration`,
+  `requeue_declined_steal`, and `install_migration`;
+  `crates/dreamvm-process/src/table.rs`:
+  `MigratingProcess`, `ProcessTable::{pack_for_migration,
+  install_migrated}`; `crates/dreamvm-sched/src/pool.rs`:
+  `Pool::{pack_task, install_migrated, reenqueue_stolen}`;
+  `CrossSchedSignal::{MigrateRequest, Migrate}` and `MigrationOverride`.
+- **Current authority:** a thief pops a victim queue token before the owner
+  grants transfer. The source then removes separate process and task records,
+  boxes the `MigratingProcess` and `Task` separately inside
+  `MigratableProcess`, publishes a home override, and sends that split-record
+  envelope behind a type-erased move-only payload. Refusal repairs the stolen
+  token. Spawn-intent drain both constructs tasks and uses a mutable
+  round-robin cursor to choose fresh placement. Push and offline evacuation
+  skip the request leg.
+- **C3 authority:** the destination publishes demand; the source owner selects
+  and seals one resident only after accepting the exact grant. A move-only
+  flight owner transfers the box. Destination installation advances route,
+  drains prior control and arrival work, then publishes one runnable state.
+- **Required law:** all four directions use the same generation and recovery
+  protocol. Close racing movement chooses one terminal owner. Source or
+  destination loss has bounded recovery. Spawn-intent task creation, route
+  publication, placement choice, and runnable publication cannot expose a
+  process with only one half of its resident state installed. Generation
+  exhaustion disables movement, not local execution.
+- **Bridge or deletion:** delete raw `Stealer` candidate removal,
+  `reenqueue_stolen`, split pack/install calls, `MigrationOverride`,
+  `MigratingProcess`, type-erased `MigratePayload`, and the separate boxed
+  `Process` plus boxed `Task` transfer after owner-grant integration passes.
+  Keep spawn-placement policy behind a replaceable selector, but make
+  `drain_spawn_intents` consume the same sealed resident and transfer protocol.
+- **VM and density risk:** preserve a zero-allocation and zero-shared-line local
+  run path. Charge demand tables, recovery slots, boxed resident movement,
+  destination cache warming, and pinned residue. Placement policy may evolve
+  later without changing ownership protocol.
+- **Evidence:** the named sources;
+  [scheduler migration](../scheduler/scheduler-migration.md);
+  `crates/dreamvm-sched/tests/migration_handoff.rs`,
+  `migration_mailbox_strand.rs`, and `shutdown_liveness_migration.rs`.
+
+## Inspection, collection, close, and teardown
+
+### P18. Inspection and garbage collection (`MAPPED`)
+
+- **Current entries:** `CrossSchedSignal::{IntrospectRequest,
+  IntrospectReply, CheckProcessCode, SystemTask}` and `IntrospectReply` from
+  P06; `crates/dreamvm-sched/src/run_loop/drain.rs`:
+  `reap_taskless_introspect`, `drain_taskless_process_work`,
+  `route_introspect_reply_back`, `serve_parked_check_process_code_requests`,
+  and `serve_introspect_from_task`;
+  `crates/dreamvm-sched/src/root_inventory.rs`: `RootScope`,
+  `RootInventory`, and `LegacyRootsetAdapter`;
+  `crates/dreamvm-sched/src/process_kernel.rs`:
+  `split_task_gc_owner`, `split_taskless_gc_owner`, and
+  `collect_taskless_process`; `crates/dreamvm-sched/src/run_loop/mod.rs`:
+  `plan_running_gc_roots`; `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{push_pending_introspect, pids_with_pending_introspect,
+  route_or_deliver_introspect_reply, process_snapshot,
+  process_summary, memory_stats,
+  authority_observation, take_authority_observation,
+  cross_scheduler_activity_observation,
+  take_cross_scheduler_activity_observation}`;
+  `crates/dreamvm-sched/src/beam.rs`:
+  `Scheduler::{render_process_snapshot, process_table, process_table_mut}`.
+- **Current authority:** the scheduler coordinates separate table and pool
+  borrows for running inspection and GC. Taskless inspection and collection
+  use process-kernel owner-absence proofs. Routed replies wake trapped callers
+  through separate registries. A table pending-work index publishes inspection
+  candidates, reply code chooses a local cell or routed signal, and live table
+  accessors coexist with stopped diagnostic and counter snapshots.
+  `process_summary` reads one live resident directly, while `memory_stats`
+  scans the entire local resident map and its callers aggregate scheduler
+  results into a node-wide view. Neither read carries an inspection lease.
+- **C3 authority:** `RunLease` is the only authority for running and stopped
+  inspection, root enumeration, GC, and taskless resident mutation. Reply
+  publication returns through the requester's exact `ArrivalCell`.
+- **Required law:** inspection never races activation, close, or transfer.
+  Root inventory remains exact across moving collection. Target death resolves
+  each accepted request once. Requester close retires the result without
+  waking a reused PID. A stopped snapshot cannot be taken from a live owner, and
+  a diagnostic or observation accessor cannot mint resident mutation or reset
+  shared counters while siblings still publish. A process summary names the
+  exact observed generation. A memory snapshot runs at an owner-safe point and
+  combines one contribution per scheduler without racing activation,
+  movement, or close or double-counting a transferred resident.
+- **Bridge or deletion:** make `RunLease` the root-scope mint and delete the C1
+  compatibility mint, separate taskless mutable path, and cloneable reply-cell
+  ownership once every caller uses the selected authority. Replace the pending
+  publish and route conventions with exact request capabilities; separate
+  stopped snapshots and observation reads from live `ProcessTable` access.
+  Replace `process_summary` with an exact-generation inspection operation and
+  `memory_stats` with owner-safe snapshots or maintained counters whose
+  aggregation protocol accounts for movement.
+- **VM and density risk:** root and inspection storage are activation or
+  request scoped. No permanent root vector, native spill, or inspection cell
+  is added to every process.
+- **Evidence:** the named sources;
+  `crates/dreamvm-sched/tests/process_info_cross_oracle.rs`,
+  `process_info_blocked_states_oracle.rs`, `oracle_gc.rs`, and
+  `gc_root_observation.rs`; the process-summary unit test in `table.rs` and
+  host-op memory aggregation coverage in `host_op_cross_scheduler.rs`.
+
+### P19. Process close and resource cleanup (`OPEN-JOIN`)
+
+- **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs`:
+  `ProcessKernel::{terminate_native_home, exit_process, terminate_process,
+  remove_process_halted, reap_failed_process_home_spawn,
+  reap_failed_hosted_service_start}`; `crates/dreamvm-sched/src/beam.rs`:
+  `Scheduler::terminate_process`; `crates/dreamvm-sched/src/run_loop/exit_policy.rs`:
+  `close_owned_ports`, `close_owned_ports_with_reason`,
+  `cleanup_owned_ets_tables`,
+  `cleanup_owned_resources`, and `terminate_process_immediately`;
+  `crates/dreamvm-port/src/table.rs`:
+  `PortTable::{close_port, remove_port, close_ports_for_owner}`;
+  `crates/dreamvm-process/src/table.rs`:
+  `ProcessTable::{exit_process, remove_process_halted}` and producer closure
+  from P04.
+- **Current authority:** process-table exit performs lifecycle relationships
+  and registry cleanup, while scheduler wrappers separately remove tasks,
+  routes, ports, sockets, ETS, resources, traps, timers, and native owners.
+  Failed native-home and hosted-service construction have additional rollback
+  methods. Port close, child-EOF removal, owner-close, immediate termination,
+  and rollback can each retire only part of that state. Low-level callers can
+  invoke table exit without the scheduler epilogue.
+- **C3 authority:** one terminal owner acquires close authority mutually
+  exclusive with `RunLease` and transfer. It closes arrival admission, drains
+  or retires accepted work, tears down resident and external owners, removes
+  queue membership, publishes dead, and finally permits reclamation.
+- **Required law:** close is idempotent, generation-aware, and ordered after
+  accepted ingress. Link, monitor, name, alias, timer, port, ETS, socket,
+  native-resource, fiber, trap, and admission terminals occur exactly once.
+  Migration-close races select one terminal home. Construction rollback uses
+  the same terminal ledger as ordinary exit, and every owned port closes before
+  resident reclamation without duplicating monitor-down or exit delivery.
+- **Bridge or deletion:** make raw `ProcessTable::exit_process` incapable of
+  leaving scheduler-owned state. Merge native, BEAM, failed-start rollback, and
+  port-owner teardown into one resident close transaction with typed optional
+  subsystem hooks; keep standalone port EOF as resource authority that emits
+  its PID consequence through the same close or arrival front.
+- **VM and density risk:** cleanup indexes remain proportional to owned
+  resources and relationships. Ordinary residents do not acquire empty
+  per-subsystem owner records merely to simplify close.
+- **Evidence:** the named sources;
+  `crates/dreamvm-sched/tests/kill_trap_parked_no_continuation.rs`,
+  `monitor_link_signal_battery.rs`, and `shutdown_drain.rs`.
+
+### P20. Applied quiescence, scheduler shutdown, and VM teardown (`OPEN-NON-PID`)
+
+- **Current entries:** `crates/dreamvm-node-substrate/src/host_op.rs`:
+  `QuiescenceAck` and `HostOp::QuiescenceFence`;
+  `crates/dreamvm-resources/src/cross_sched.rs`:
+  `CrossSchedulerActivity`; `crates/dreamvm-sched/src/environment.rs`:
+  `SharedHaltCell` and `Environment::halt_cell`;
+  `crates/dreamvm-sched/src/beam.rs`:
+  `request_global_halt`, `apply_kernel_shutdown_hooks_bounded`, and
+  `begin_shutdown_drain`; `crates/dreamvm-sched/src/process_kernel.rs`:
+  `apply_kernel_shutdown_hooks_bounded` and `begin_shutdown_drain`;
+  `crates/dreamvm-sched/src/run_loop/exit_policy.rs`:
+  `deliver_node_teardown`; `crates/dreamvm-sched/src/scheduler_set.rs`:
+  `SchedulerSet::into_schedulers`; `Drop for ProcessTable`;
+  `crates/dreamvm-host-runtime/src/scheduler_runtime.rs`:
+  `SchedulerRuntime::{quiesce, quiesce_state, shutdown,
+  shutdown_with_timeout, stop_and_join, stop_siblings_and_join,
+  release_runtime}` and `Drop for SchedulerRuntime`;
+  `crates/dreamvm-host-runtime/src/embed.rs`:
+  `Vm::{stop, stop_blocking}` and `Drop for Vm`;
+  `crates/dreamvm-host-runtime/src/native_embed.rs`:
+  `Vm::{stop, stop_blocking}` and its implicit `SchedulerRuntime` field drop;
+  `crates/dreamvm-host-runtime/src/blocking.rs`: `run` at the synchronous stop
+  boundary; `crates/dreamvm-cli/src/daemon_cmd.rs`:
+  `drive_scheduler_until_signal`, `drain_on_signal_shutdown`,
+  `run_until_signal`, and `ShimSiblings::shutdown`.
+- **Current authority:** halt state is VM-shared, while each scheduler drains
+  local process, host, distribution, timer, port, resource, and fence work.
+  `SchedulerRuntime` separately implements a host-ingress quiescence fence,
+  graceful bounded shutdown, immediate stop-and-join, sibling joins, Tokio
+  runtime release, and a Drop fallback. Embedded and native `Vm` wrappers choose
+  graceful async or synchronous stop versus immediate drop. The CLI owns a
+  parallel signal, deadline, wake, bounded-join, and detach sequence. Table drop
+  releases admission counts but is not a complete process or VM teardown
+  protocol.
+- **C3 authority:** VM teardown closes new external ingress, drains the source
+  and wake frontiers, closes or recovers every resident through its exact
+  terminal owner, drains owner-grant recovery, and only then releases
+  directories, registries, schedulers, and the VM identity domain.
+- **Required law:** a quiescence acknowledgement covers work ordered before
+  its marker and all routed consequences. Scheduler endpoint close does not
+  imply process close. Fiber drop remains on its final thread. No PID slot is
+  reclaimed while an accepted arrival, lookup pin, flight owner, reply, timer,
+  or external completion can still name it. Async cancellation, synchronous
+  stop, Drop, CLI signal teardown, scheduler panic, and deadline expiry all
+  transfer one teardown owner and join or explicitly terminalize every worker;
+  no path silently substitutes thread detachment for VM reclamation.
+- **Bridge or deletion:** define one teardown ledger spanning native and BEAM
+  runtimes and make `SchedulerRuntime`, both `Vm` facades, blocking stop, and
+  CLI teardown consume it. Remove table-drop admission repair as an ordinary
+  lifecycle path and prohibit worker drop or CLI detachment as a substitute for
+  resident close. Keep VM-level fences outside `RunLease`, but make their PID
+  consequences use it.
+- **VM and density risk:** teardown bookkeeping is VM and scheduler scoped and
+  may grow with live work only. It adds no normal-slot check beyond the
+  existing shared halt and source-frontier observations.
+- **Evidence:** the named sources;
+  `crates/dreamvm-sched/tests/shutdown_drain.rs` and
+  `shutdown_liveness_migration.rs`;
+  `crates/dreamvm-host-runtime/src/scheduler_runtime/shutdown_order_tests.rs`;
+  host-runtime lifecycle tests and scheduler-set ownership documentation.
+
+## Unsafe and feature-gate ledger
+
+These are the current unsafe process or resident seams which C3 must either
+retain with fresh ADR 0009 evidence or remove. Term-family and native-code
+emission unsafe are owned by their separate inventories.
+
+| Seam | Gate | Current safety claim | C3 disposition |
+| --- | --- | --- | --- |
+| `unsafe impl Send for Scheduler` in `crates/dreamvm-sched/src/beam.rs` | Always compiled, locally allowed under crate-level `deny` | The complete scheduler moves its process regions, raw terms, pool, and port table as one exclusive graph; it is not `Sync`. | Re-audit against the boxed resident and `RunLease`. Prefer a safe `Send` resident owner; retain only if the scheduler still contains a self-referential or raw-term ownership graph. |
+| `unsafe impl Send for ProcessKernel` in `crates/dreamvm-sched/src/process_kernel.rs` | Always compiled, locally allowed | The native kernel moves its table, regions, raw terms, hosts, and fibers as one exclusive graph; it is not `Sync`. | Re-audit or delete after native hosts and fibers attach to one resident lifecycle. It cannot certify a parallel process owner. |
+| `unsafe impl Send for MigratableProcess` in `crates/dreamvm-sched/src/migration.rs` | Always compiled, locally allowed | Separate boxed `Process` and `Task` records move together after migratability checks. | Delete with split-record migration. The sealed boxed resident and move-only owner grant should carry transfer without a bespoke unsafe certification if its fields are genuinely `Send`. |
+| `unsafe impl Send for FiberFuture` in `crates/dreamvm-fiber/src/future.rs` | Always compiled, locally allowed | Poll and drop stay on the final scheduler thread even though the unstarted owner can move. | Retain only for the external fiber stack owner, with the same thread-pin proof. It never grants resident mutation or migration. |
+| Arena resident construction and result installation in `dreamvm-process` and `dreamvm-sched` | `unsafe-arena` | Local annotations call process-arena allocation or install already-resident results while the scheduler owns the process graph. | C1 and C3 must expose these operations only under the exact heap authority and `RunLease`; replacement arena evidence is fresh, not inherited. |
+| `Pool::has_runnable_raw`, `SchedulerIo::cross_sched_quiet_raw`, `ProcessKernel::rust_hosts_empty_raw`, and `fast_resume_scheduler_quiet_erased` | `unsafe-jit` | A worker-local raw pointer reads fields disjoint from the slot's mutable task, table, port, and halt borrows during native resume. | Rebuild the quiet predicate from `RunLease` and explicit frontier capabilities. Delete raw projections if the resident join makes the disjoint borrows expressible safely. |
+
+The relevant feature boundaries are:
+
+- `dreamvm-process/unsafe-arena` and `dreamvm-sched/unsafe-arena`, off by
+  default in those internal crates and subject to ADR 0009;
+- `dreamvm-process/term-heap-kernel-migration` and
+  `dreamvm-sched/term-heap-kernel-migration`, the temporary whole-stack term
+  vertical rather than a per-process mode;
+- `dreamvm-sched/{balancing-tournament,pid-layout-tournament,
+  run-transfer-tournament}`, shadow evidence only and not production behavior;
+- `dreamvm-sched/unsafe-jit`, which installs the worker-local native-resume
+  probe and raw readers; and
+- `fault-inject` and `test-observability`, which compile race hooks or counters
+  out of ordinary production builds.
+
+## Open joins which block C3
+
+The inventory produces a bounded design list rather than an unstructured tail:
+
+1. **Allocation transaction:** join process admission, PID exhaustion,
+   directory generation, resident installation, side-registry publication,
+   and failure rollback in P01.
+2. **Non-PID fanout:** split host, distribution, OS-signal, port, scheduler,
+   and VM control from the exact PID consequences they emit in P07, P08, P10,
+   P16, and P20.
+3. **Timer ownership:** select whether non-receive timers follow the resident or
+   remain in a VM service, then make both fire through exact arrival admission
+   in P09.
+4. **Fiber association:** freeze the one-to-one association and close order
+   between a BEAM resident, external fiber stack, and transient apply routes in
+   P12.
+5. **Production owner grant:** seal the boxed resident as the generic transfer
+   payload and wire demand, recovery, routing, ingress drain, and runnable
+   publication in P14.
+6. **Unified close and teardown:** make table-only exit incapable of bypassing
+   scheduler and subsystem cleanup, then prove the VM-wide terminal ledger in
+   P19 and P20.
+
+Every other row has a selected authority mapping. These open joins are core C3
+work. Placement heuristics, NUMA policy, host-wide sharing, mailbox placement
+policy, and further scheduler tuning remain continuation work once the joins
+and deletion rows are closed.
+
+## Maintenance rule
+
+Any new path which can publish PID work, change process status, enqueue or
+remove a runnable token, retain a request or reply for a PID, inspect or collect
+a resident, move it, or close it must update this inventory in the same commit.
+It must either consume the selected authority or add an explicit open join and
+deletion owner. A new numeric-PID map, independent wake meaning, scheduler-home
+hint used as authority, or low-level close bypass is a C3 regression.

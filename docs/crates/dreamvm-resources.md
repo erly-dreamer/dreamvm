@@ -41,6 +41,10 @@ installed home. The multi-scheduler runtime creates the shared tracker. A
 single-scheduler runtime does not install cross-scheduler routing or pay the
 recording cost.
 
+The exact consumers and deletion owners for these transport, activity,
+directory, reply, and owner-grant primitives are frozen in the
+[process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
+
 `MigrationOverride` is the shared physical authority for post-migration
 `pid -> home` entries. With `test-observability`, it counts exact directory
 lookups and their hit, miss, and empty fast-path outcomes, valid publications

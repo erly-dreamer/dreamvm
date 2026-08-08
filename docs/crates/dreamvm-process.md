@@ -119,6 +119,14 @@ public surface covers:
 - migration handoff between scheduler tables;
 - transport-neutral pending operations for distributed targets.
 
+The selected C3 replacement and exact current entry points are tracked in the
+[process ingress and control frontier inventory](../design/process/process-ingress-control-frontier-inventory.md).
+That inventory is the authority for joining PID allocation, table admission,
+directory and inbox publication, signal drain, timers, native completion,
+inspection, migration, close, and teardown to one generation-stamped PID and
+boxed resident lifecycle. This scope continues to describe current production
+behavior until those rows are integrated and their bridges are deleted.
+
 The table also owns a `TimerWheel` for its resident processes. A migration
 moves the `Process` and its live receive timer together; leaving the timer on
 the old scheduler would make a legal receive timeout disappear.
