@@ -224,18 +224,50 @@ takeover back to the primary.
 
 ### Current distributed-application limits
 
-`dreamvm_dist_ac` implements the deterministic lifecycle above, not the whole
-OTP `dist_ac` protocol. It currently omits:
+`dreamvm_dist_ac` now runs the parts of OTP's protocol that decide *where* an
+application may run:
 
-- cluster-wide `global:trans/2` serialization of placement and takeover;
-- `sync_dacs` state exchange between distributed application controllers;
-- permission and weight handling beyond ordered reachable nodes; and
-- conformance for concurrent multi-application takeover during a partition and
-  heal.
+- `sync_dacs` at start-up inside the cluster-wide
+  `global:trans({dist_ac, sync_dacs}, Fun)`, with the `dist_ac_new_node`
+  introduction exchange, so a node joining a running cluster learns what is
+  already started instead of electing positionally in ignorance;
+- the local, non-blocking `global:set_lock({dist_ac, self()}, [node()], 0)`
+  guard with a 100 ms re-send on the placement request, which is the OTP
+  ordering that keeps placement from deadlocking against an in-flight takeover;
+- `{dist_ac_app_started, Node, Name, Res}` broadcast on every locally committed
+  start, so the previous holder stops its copy on a positive handoff rather
+  than by guessing; and
+- the `{get_nodes, _}` and `{takeover_application, _, _}` calls that OTP's own
+  `dist_ac:takeover_application/2` makes, so `application:takeover/2` works and
+  is serialized by OTP's code rather than a re-implementation of it.
 
-These omissions matter for larger clusters and competing transitions. The
-current evidence supports the basic two-node placement/failover/takeover case;
-it does not justify a general claim of full `dist_ac` compatibility.
+The transaction runs only once distribution is up. This controller is started
+as a pre-barrier boot instruction, when `node()` is still `nonode@nohost`, and
+`global:trans/2` captures its node set once — so a transaction begun there
+would lock, and later try to unlock, a node that no longer exists. OTP gates
+the same work behind `kernel_config`'s `{go, _}` message for the same reason
+(`dist_ac.erl:271-277`); DREAM has no `kernel_config`, so the controller waits
+for its own node name instead.
+
+Still omitted:
+
+- weight tie-break (`dist_ac_weight` / `find_any_node`), reachable only through
+  `{N1, N2}` equal-preference groups in the `distributed` config; a plain
+  ordered list elects positionally at every node, as OTP's `find_start_node/5`
+  also does;
+- the permission model (`permit_application`,
+  `permit_only_loaded_application`); and
+- partition-heal reconciliation, where DREAM's `{nodeup, _}` hand-back is
+  deliberately *more* eager than OTP, which has no `nodeup` clause at all. This
+  is a known divergence, tracked in the backlog, not a closed gap.
+
+Evidence now covers three nodes and contention: `r7_dist_app_takeover_contention`
+drives placement, failover with a genuine standby that must not win, rejoin, and
+two concurrent `application:takeover/2` calls, asserting the result against a
+committed C BEAM oracle. `global_trans_lock_diff` proves the lock underneath in
+both directions against a live C BEAM node in the same cluster. That supports
+the ordered placement, failover, and contended-takeover cases; it still does not
+justify a general claim of full `dist_ac` compatibility.
 
 The controller uses existing node-substrate mechanisms: node-up/down events,
 registered-name sends to the application controller, mailbox receive, and local

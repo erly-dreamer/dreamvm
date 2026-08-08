@@ -831,10 +831,26 @@ trigger.
   serves Mix and rebar3 cover.
 - **Rand handler closures.** Complete handler-map fun values when the BIF
   surface can mint callable funs; seeded reproducibility already works.
-- **Distributed application takeover.** Add `global:trans` serialization in a
-  global-host/coordination lane and lock it with a three-node partition/heal
-  rolling-upgrade differential. This is a major parity substrate, not
-  consumer-triggered work and not NodeSubstrate's responsibility.
+- **Distributed application partition heal.** DREAM's `dreamvm_dist_ac` hands
+  an application back on `{nodeup, HigherPriorityNode}`; OTP's `dist_ac` has no
+  `nodeup` clause and deliberately leaves both halves running after a heal
+  ("does _not_ handle partitioned nets"). DREAM is the more eager of the two.
+  Reconciling this needs a partition/heal differential that can sever and
+  restore a link between live daemons without the seed dialer redialing, which
+  the current `ClusterLab` cannot express. Cross-node lock serialization itself
+  is done: `global:trans`, `set_lock`, and `del_lock` run through the
+  auto-loaded OTP `global.beam` and are covered by the contention, node-death,
+  and three-node contended-takeover differentials.
+- **`gen_server:multi_call` to a node that is not alive.** DREAM hangs forever
+  where C BEAM returns the node in `BadNodes`. `mc_send/6` expects
+  `erlang:monitor(process, {Name, Node})` to either raise `badarg` for a
+  non-alive node or deliver a `noconnection` DOWN; DREAM appears to do neither,
+  so `mc_recv/5` blocks with no timeout. Found while a `global:trans` issued
+  before distribution came up captured `Nodes = [nonode@nohost]` and then
+  wedged in `del_lock`. `dreamvm_dist_ac` no longer reaches that state (it
+  gates its transaction on `node() =/= nonode@nohost`), but the underlying
+  divergence is unfixed and any caller passing a stale or down node name hits
+  it. Needs a `gen_server:multi_call` differential against C BEAM.
 - **Native pg acceptor oracle.** Revive the formal wire oracle only if the
   deliberately unwired native `PgHostBifDispatch` returns. Working `pg.beam`
   behavior already has cross-node coverage.
