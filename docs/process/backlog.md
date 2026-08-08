@@ -387,58 +387,20 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Synchronous `on_load` wedges when the hook needs another process.**
-  `code:ensure_loaded(crypto)` never returns, on both the Erlang and Elixir
-  runners, debug and release, and on both OTP 29.0.1 and 29.0.5 with both
-  Elixir 1.20.2 and 1.20.3 -- so it is neither runner-specific nor a
-  toolchain-pin regression:
-
-  ```bash
-  dreamvm erl -noshell -eval 'code:ensure_loaded(crypto), erlang:halt(43).'   # wedges
-  dreamvm erl -noshell -eval 'application:load(crypto),
-                              R=code:ensure_loaded(crypto), erlang:halt(46).' # works
-  ```
-
-  Mechanism. `Scheduler::run_on_load_for_module`
-  (`crates/dreamvm-sched/src/run_loop/module_load.rs`) spawns the on_load
-  runner and then drives a *nested* run loop, `self.run_one()`, on the calling
-  scheduler thread. OTP's `crypto:on_load/0` (`crypto.erl:4132`) opens with
-  `application:load(crypto)`, a `gen_server:call` into the
-  `application_controller` that on a first load must locate and read
-  `crypto.app`. That work never completes from inside the nested loop, so
-  `run_one()` parks instead of returning. Both intended escapes are therefore
-  dead: the `RunResult::Drained` arm never sees a drained queue and the
-  100_000-slot budget never advances, so a case the code explicitly tries to
-  surface as a diagnostic becomes an unbounded hang. Every thread sits in
-  `futex_do_wait`/`do_epoll_wait` at zero CPU.
-
-  Scope, from bisecting the trace. `asn1rt_nif` -- also `-on_load` and also an
-  intercepted NIF package -- loads cleanly, because its hook does not call
-  into another process. So this is not crypto-specific and not about NIF
-  interception; it is any on_load whose body needs a second process to run.
-  The asymmetry that made it look Elixir-specific: the *implicit* autoload arm
-  (`crypto:hash/2` with crypto unloaded) parks the caller and runs the hook as
-  an ordinary process on the normal schedulers, which works, while the
-  explicit `code:ensure_loaded/1` arm takes the nested-loop path. The Elixir
-  runner reaches the wedging arm during boot; `erl -noshell -eval` reaches the
-  working one.
-
-  Fix direction: run the synchronous arm through the same flight/park
-  mechanism the autoload arm uses, so on_load is always an ordinary
-  concurrent process (which is what OTP does, and what the comment in
-  `run_on_load_for_module` already claims). Failing that, the nested loop
-  needs a bounded wait so the existing `Drained` and slot-budget diagnostics
-  can actually fire instead of the thread parking forever. Still unproven:
-  whether the blocker is a lock held up-stack by the `ensure_loaded` BIF or
-  simply a process that cannot be scheduled onto the nested loop's thread;
-  that determines whether the flight rework alone is sufficient.
-
-  This is a BEAM-compatibility divergence -- OTP runs the same call fine. It
-  surfaced through `dream_plug_crypto_pubsub_diff`, whose tests are
-  skip-guarded on the `just acceptance-fixtures` ebins and so passed as
-  no-ops on any machine that had never built that fixture. Fixing the wedge
-  should come with making that skip visible, since a silent skip is what let
-  a hard hang look green.
+- **Free the code-operation lane across the whole `on_load` hook phase.** The
+  query-starvation half is fixed: read-only operations no longer queue behind
+  an in-flight load, which is what deadlocked `code:ensure_loaded(crypto)`.
+  A hook that issues a *mutating* code operation still wedges, because
+  `ActivePhase::Hook` keeps the lane while the hook runs arbitrary BEAM code.
+  Nothing on the OTP boot path does this today, so it is latent rather than
+  live. The complete fix is to stop treating a hook-phase operation as lane
+  occupancy at all -- it is waiting on BEAM execution, not on the code-service
+  worker -- and let the queue advance, which is what OTP's `code_server` does
+  across `schedule_on_load`. Per-module safety is already held by the autoload
+  flight registry and `stage_module`'s rejection of a second candidate. Care
+  needed around `HookContinuation::EnsureMany`, which currently reinstates the
+  operation as active while walking its remaining modules, and around
+  `cancel_code_operation_if_needed`, which assumes a single active slot.
 - **Version-stamp tooling (mirrors erly ADR 0039).** The OTP 29.0.1 ->
   29.0.5 bump's hardest bug was a stale `PINNED_ERTS_VERSION` silently
   producing an apparent io_lib divergence, and the bump needed a large
