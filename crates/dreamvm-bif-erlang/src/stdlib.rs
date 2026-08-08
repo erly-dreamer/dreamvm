@@ -170,27 +170,156 @@ pub fn bif_tl(list: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` on improper lists or non-list arguments.
 ///
-/// OTP source: `bif.c` `length_1`; the trapping walker
-/// `erts_trapping_length_1` (`erl_bif_guard.c:270`) walks at most
-/// `ERTS_BIF_REDS_LEFT(p) * 16` cons cells per slot and charges
-/// `BUMP_REDS(p, (saved_max_iter - max_iter) / 16)` on completion
-/// (`erl_bif_guard.c:280,311`) -- i.e. ~1 reduction per 16 elements. K3 Gap B:
-/// the cost DSL `len(arg1) / 16` reproduces that growth; the v0.6 charge is
-/// proportional-without-slice+trap (Gap C), so DREAM debits the full cost at
-/// the call and yields at the next boundary.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "length", arity = 1, cost = "len(arg1) / 16")]
-pub fn bif_length(list: Term) -> Result<Term, Exception> {
-    let mut count: i64 = 0;
-    let mut cur = list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok(Term::from(count)),
-            ReprOwned::Cons(_cell_h, cell_t) => {
-                count += 1;
-                cur = cell_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+/// OTP source: `erl_bif_guard.c` `length_1` / `erlang_length_trap` /
+/// `erts_trapping_length_1`, plus the `i_length_setup` + `i_length` pair in
+/// `emu/bif_instrs.tab`. `length/1` is the one guard BIF that is not
+/// constant-time, so OTP slices it: each activation walks at most
+/// `ERTS_BIF_REDS_LEFT(p) * 16` cons cells, then reschedules with the
+/// unvisited remainder. It charges `(cells walked) / 16` on completion --
+/// ~1 reduction per 16 elements.
+///
+/// The three values OTP keeps live across a slice (`reg[live+0]` the
+/// remainder, `reg[live+1]` the count, `reg[live+2]` the original list, "only
+/// used if an error is generated") are exactly this continuation's state. A
+/// long list therefore no longer occupies a scheduler thread for an unbounded
+/// stretch: it yields at slice boundaries and other processes run in between.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "length",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_length(list: Term) -> Result<NativeOutcome, Exception> {
+    Ok(start_length(list))
+}
+
+/// OTP's cells-per-reduction rate for `length/1`
+/// (`max_iter = ERTS_BIF_REDS_LEFT(p) * 16`).
+const LENGTH_CELLS_PER_REDUCTION: i64 = 16;
+/// Reductions one slice may consume. OTP sizes each activation from the
+/// process's *remaining* budget; a continuation cannot see `fcalls`, so DREAM
+/// uses the full slot budget, matching the other list-walking continuations.
+const LENGTH_REDUCTIONS_PER_SLICE: i64 = 4_000;
+/// Cons cells one slice may visit.
+const LENGTH_CELLS_PER_SLICE: i64 = LENGTH_CELLS_PER_REDUCTION * LENGTH_REDUCTIONS_PER_SLICE;
+
+/// Intern one of the fixed atoms in `length/1`'s synthesised error frame.
+fn length_frame_atom(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+}
+
+fn start_length(list: Term) -> NativeOutcome {
+    let mut continuation = Box::new(LengthContinuation {
+        original: list.clone(),
+        cursor: list,
+        count: 0,
+    });
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
         }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
+}
+
+struct LengthContinuation {
+    /// The BIF's original argument (OTP's `reg[live+2]`). Retained only so an
+    /// improper-list fault can name it in the top stack frame; the walk never
+    /// reads it.
+    original: Term,
+    /// The unvisited remainder of the cons spine (OTP's `reg[live+0]`).
+    cursor: Term,
+    /// Cells visited so far (OTP's `reg[live+1]`).
+    count: i64,
+}
+
+impl LengthContinuation {
+    /// Reductions this slice owes, given the running total already charged.
+    ///
+    /// Charging `count / 16` cumulatively (rather than rounding each slice up)
+    /// keeps the total for a list of length N at exactly `N / 16` however many
+    /// slices it took -- the same figure the pre-slicing dispatch charged in
+    /// one lump.
+    fn reductions_since(&self, already_charged: i64) -> u32 {
+        (self.count / LENGTH_CELLS_PER_REDUCTION - already_charged)
+            .try_into()
+            .expect("one length slice is bounded to LENGTH_REDUCTIONS_PER_SLICE")
+    }
+
+    /// `error:badarg` carrying OTP's `{erlang, length, [OriginalList]}` top
+    /// frame.
+    ///
+    /// The interpreter stamps that frame for a BIF that faults synchronously,
+    /// but it has no argument list once a continuation faults slices later, so
+    /// the continuation supplies the frame itself. `inject_erlang_bif_fault`
+    /// leaves an exception that already carries one untouched, so a fault in
+    /// the first slice reaches exactly the same shape by either route.
+    fn improper_list_badarg(&self) -> Exception {
+        Exception::badarg_no_interner()
+            .with_synthetic_top_frame(
+                length_frame_atom("erlang"),
+                length_frame_atom("length"),
+                Term::cons(self.original.clone(), Term::nil()),
+            )
+            .with_top_frame_error_info(Term::map_from_pairs(vec![(
+                length_frame_atom("module"),
+                length_frame_atom("erl_erts_errors"),
+            )]))
+    }
+}
+
+impl YieldingBifContinuation for LengthContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        // OTP's `while (is_list(list) && max_iter != 0) { list = CDR(...); }`
+        // followed by the three-way classification of what the walk stopped on.
+        // Classifying AFTER the loop is what makes a list of exactly one
+        // slice's length complete in that slice rather than yielding once more
+        // to discover its `[]`.
+        let already_charged = self.count / LENGTH_CELLS_PER_REDUCTION;
+        let mut max_iter = LENGTH_CELLS_PER_SLICE;
+        while max_iter > 0 {
+            let current = std::mem::replace(&mut self.cursor, Term::nil());
+            match current.into_repr_owned() {
+                ReprOwned::Cons(_cell_h, cell_t) => {
+                    self.cursor = cell_t;
+                    self.count += 1;
+                    max_iter -= 1;
+                }
+                other => {
+                    self.cursor = Term::from_repr_owned(other);
+                    break;
+                }
+            }
+        }
+        let reductions = self.reductions_since(already_charged);
+        match self.cursor.view() {
+            // Still a list: the iteration budget ran out, not the input.
+            ReprView::Cons(_, _) => YieldingBifStep::Yielded { reductions },
+            ReprView::Nil => YieldingBifStep::Complete {
+                result: Ok(Term::from(self.count)),
+                reductions,
+            },
+            _ => YieldingBifStep::Complete {
+                result: Err(self.improper_list_badarg()),
+                reductions,
+            },
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        Box::new([&mut self.original, &mut self.cursor].into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        2
     }
 }
 

@@ -1,8 +1,10 @@
 //! K3 Gap B: size-proportional BIF reduction costs -- differential probe.
 //!
 //! The size-proportional BIFs (`length/1`, `++/2`, `binary_to_list/1`,
-//! `list_to_binary/1`) charge reductions proportional to their input size via
-//! the cost DSL `len(argN) / D`. This pins the two *observable* properties the
+//! `list_to_binary/1`) charge reductions proportional to their input size --
+//! some through the cost DSL `len(argN) / D`, `length/1` and
+//! `binary_to_list/1` through their continuations. This pins the two
+//! *observable* properties the
 //! reduction-cost model decided matter -- and does so by SHAPE (growth slope +
 //! yielding), not exact reduction integers, per
 //! `docs/design/scheduler/reduction-cost-model.md` section 3.2:

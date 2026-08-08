@@ -3053,6 +3053,26 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// task.
     pub yielding_bif: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
 
+    /// Where the completed value of [`Self::yielding_bif`] must land.
+    ///
+    /// A `call_ext`-dispatched native call returns through `X[0]`, so that is
+    /// the resting value. A `bif` / `gc_bif` opcode instead names an arbitrary
+    /// destination -- `X(n)` *or* `Y(n)` -- in its operand, and the parked
+    /// continuation outlives the opcode handler that read it, so the choice has
+    /// to travel with the park. Scalar state, not a term: the scheduler's root
+    /// inventory has nothing to visit here.
+    pub yielding_bif_dst: Register,
+
+    /// Failure label of the `bif` / `gc_bif` opcode that parked
+    /// [`Self::yielding_bif`], or [`Label::NO_FAIL`] for a `call_ext` park.
+    ///
+    /// A guard-context BIF opcode *branches* on an exception instead of raising
+    /// it. The non-yielding arms resolve that label inline; a continuation that
+    /// faults in a later slice has to reach the same label from the resume
+    /// trampoline, so the label travels with the park alongside
+    /// [`Self::yielding_bif_dst`]. Scalar state, not a term.
+    pub yielding_bif_fail: Label,
+
     /// One-shot: on the next slot entry perform the
     /// [`APPLY_FUN_RETURN_SENTINEL`] return path with `x_regs[0]` as the closure
     /// result (B-CT-TRAP).
@@ -8776,6 +8796,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminate_on_resume: _terminate_on_resume,
             mailbox_await_parked: _mailbox_await_parked,
             yielding_bif: _yielding_bif,
+            yielding_bif_dst: _yielding_bif_dst,
+            yielding_bif_fail: _yielding_bif_fail,
             resume_via_sentinel_return: _resume_via_sentinel_return,
             hibernating: _hibernating,
             pending_apply_fun: _pending_apply_fun,
@@ -8934,6 +8956,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminate_on_resume: false,
             mailbox_await_parked: false,
             yielding_bif: None,
+            yielding_bif_dst: Register::X(0),
+            yielding_bif_fail: Label::NO_FAIL,
             resume_via_sentinel_return: false,
             hibernating: false,
             pending_apply_fun: Vec::new(),
@@ -10713,9 +10737,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return match outcome {
                     NativeOutcome::Return(t) => Ok(t),
                     NativeOutcome::Except(e) => Err(e),
-                    NativeOutcome::Yielding(_) => unreachable!(
-                        "a yielding BIF cannot run through synchronous apply_fun_inner"
-                    ),
+                    // A CPU continuation is pure work with no external
+                    // dependency, so unlike Trap and AwaitMailbox below it can
+                    // be finished here: drive it to completion, charging each
+                    // slice. This path has no scheduler to yield into (it is
+                    // the synchronous fun-apply re-entry, e.g. a `length/1`
+                    // passed to `lists:map/2`), so the call is as
+                    // uninterruptible as the pre-slicing body was -- but it
+                    // answers instead of aborting the VM. No collection can run
+                    // between slices here, so the continuation's roots need no
+                    // rewriting.
+                    NativeOutcome::Yielding(mut continuation) => loop {
+                        match continuation.resume() {
+                            dreamvm_error::YieldingBifStep::Yielded { reductions } => {
+                                self.charge_raw_reductions(reductions);
+                            }
+                            dreamvm_error::YieldingBifStep::Complete { result, reductions } => {
+                                self.charge_raw_reductions(reductions);
+                                break result;
+                            }
+                        }
+                    },
                     NativeOutcome::Trap(_) => {
                         // apply_fun_inner returns Result<Term, Exception>;
                         // a trapping BIF here cannot route its future out.
@@ -13505,8 +13547,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 dreamvm_error::YieldingBifStep::Complete { result, reductions } => {
                     self.process.charge_raw_reductions(reductions);
+                    // Restore the call-site's return convention. `call_ext`
+                    // parks leave the resting `X[0]` / `NO_FAIL` pair; a `bif`
+                    // / `gc_bif` park carries the opcode's own destination and
+                    // failure label. Reset both as they are consumed so a later
+                    // `call_ext` park cannot inherit this call site's operands.
+                    let dst = std::mem::replace(&mut self.process.yielding_bif_dst, Register::X(0));
+                    let fail =
+                        std::mem::replace(&mut self.process.yielding_bif_fail, Label::NO_FAIL);
                     match result {
-                        Ok(value) => self.process.x_regs[0] = value,
+                        Ok(value) => store_register(dst, value, self.process)?,
+                        // Guard context: the opcode branches instead of
+                        // raising, exactly as its non-yielding arms do. `ip`
+                        // was advanced past the opcode when the park was armed,
+                        // so the label resolution overwrites it here.
+                        Err(_) if fail != Label::NO_FAIL => {
+                            self.process.ip = resolve_label(&self.cur_module, fail)?;
+                        }
                         Err(exception) => self.process.exception = Some(exception),
                     }
                 }
@@ -24102,6 +24159,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         debug_assert!(self.process.yielding_bif.is_none());
         self.process.yielding_bif = Some(continuation);
+        // `call_ext` return convention: the value lands in `X[0]` and an
+        // exception is raised, never branched to a label.
+        self.process.yielding_bif_dst = Register::X(0);
+        self.process.yielding_bif_fail = Label::NO_FAIL;
 
         if !is_tail {
             self.process.ip += 1;
@@ -24126,6 +24187,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        self.save_dispatch_module();
+        Err(InterpError::Yielded {
+            resume_ip: self.process.ip,
+        })
+    }
+
+    /// A `bif` / `gc_bif` opcode's native body completed one bounded slice and
+    /// has more work.
+    ///
+    /// The sibling of [`Self::bif_yielding_step`] for the opcode call sites.
+    /// These are never tail calls -- a `bif` opcode is an inline operation, not
+    /// a call -- so the resume position is always `ip + 1`. What differs from
+    /// the `call_ext` convention is the *landing*: the opcode names its own
+    /// destination register (`X` or `Y`) and, in guard context, a failure label
+    /// that an exception branches to instead of raising. Both travel with the
+    /// park so the resume trampoline reproduces the opcode's own non-yielding
+    /// completion arms rather than the call-return convention.
+    fn bif_opcode_yielding_step(
+        &mut self,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation>,
+        dst: Register,
+        fail: Label,
+    ) -> Result<DispatchStep, InterpError> {
+        debug_assert!(self.process.yielding_bif.is_none());
+        self.process.yielding_bif = Some(continuation);
+        self.process.yielding_bif_dst = dst;
+        self.process.yielding_bif_fail = fail;
+        self.process.ip += 1;
         self.save_dispatch_module();
         Err(InterpError::Yielded {
             resume_ip: self.process.ip,
@@ -25344,8 +25433,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
+            NativeOutcome::Yielding(continuation) => {
+                return self.bif_opcode_yielding_step(continuation, *dst, *fail);
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont, execution } => {
@@ -25428,8 +25517,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
+            NativeOutcome::Yielding(continuation) => {
+                return self.bif_opcode_yielding_step(continuation, *dst, *fail);
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont, execution } => {
@@ -25495,8 +25584,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
+            NativeOutcome::Yielding(continuation) => {
+                return self.bif_opcode_yielding_step(continuation, *dst, *fail);
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont, execution } => {
@@ -25605,8 +25694,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("yielding native calls use call_ext, not a bif opcode destination")
+            NativeOutcome::Yielding(continuation) => {
+                return self.bif_opcode_yielding_step(continuation, *dst, *fail);
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont, execution } => {
@@ -25677,8 +25766,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("yielding native calls use call_ext, not a bif opcode destination")
+            NativeOutcome::Yielding(continuation) => {
+                return self.bif_opcode_yielding_step(continuation, *dst, *fail);
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont, execution } => {
@@ -25732,8 +25821,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("yielding native calls use call_ext, not a bif opcode destination")
+            NativeOutcome::Yielding(continuation) => {
+                return self.bif_opcode_yielding_step(continuation, *dst, *fail);
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont, execution } => {
@@ -50188,6 +50277,281 @@ mod tests {
             ),
             Err(e) => panic!("map_compare:run/0 raised exception: {e:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // `erlang:length/1` as a YIELDING `gc_bif` opcode.
+    //
+    // `length/1` is the only guard BIF that is not constant-time, so OTP
+    // slices it (`erts_trapping_length_1` + the `i_length` opcode pair). DREAM
+    // slices it through the process-owned continuation seam, which until now
+    // only served `call_ext` call sites: a `call_ext` return lands in `X[0]`
+    // and raises, where a `bif` / `gc_bif` opcode names its own destination
+    // register and may carry a fail label to branch to instead.
+    //
+    // The fixture covers the shapes the compiler actually emits; the
+    // constructed module covers the `Y` destination, which the compiler does
+    // not emit for `length/1` but which the opcode's `dst: Register` operand
+    // permits and the widened completion path must honour.
+    // -----------------------------------------------------------------------
+
+    /// A list long enough that `length/1` cannot finish in one slice.
+    ///
+    /// One slice is 4,000 reductions x 16 cells; 200,000 cells therefore takes
+    /// four, so the walk crosses at least three slot boundaries.
+    fn long_list(cells: usize, tail: Term) -> Term {
+        (0..cells).fold(tail, |acc, n| Term::cons(Term::int(n as i64), acc))
+    }
+
+    /// Drive a constructed module across yields the way the scheduler would.
+    fn run_constructed_preemptible(
+        process: &mut Process,
+        module: &DreamModule,
+        bif_table: &BifTable,
+    ) -> (Result<Term, InterpError>, usize) {
+        let mut yields = 0usize;
+        loop {
+            process.fcalls = LatencyPolicy::SLOT_BUDGET;
+            match Dispatcher::new(process, module, bif_table, None).run() {
+                Err(InterpError::Yielded { .. }) => {
+                    yields += 1;
+                    assert!(yields < 1_000, "the constructed module made no progress");
+                }
+                other => return (other, yields),
+            }
+        }
+    }
+
+    fn length_bif(bif_table: &BifTable) -> BifRef {
+        bif_table
+            .lookup("erlang", "length", 1)
+            .expect("erlang:length/1 must be registered")
+    }
+
+    /// A parked `gc_bif` resumes into an `X` destination.
+    ///
+    /// The control for the `Y` case below: before the completion path was
+    /// widened it wrote `x_regs[0]` unconditionally, so an `X(0)` destination
+    /// passed by accident. This one names `X(3)` so even the `X` arm depends on
+    /// the operand travelling with the park.
+    #[test]
+    fn parked_gc_bif_length_resumes_into_a_named_x_register() {
+        let bif_table = BifTable::new();
+        let length = length_bif(&bif_table);
+        let module = minimal_module(vec![
+            Instruction::GcBif1 {
+                fail: Label::NO_FAIL,
+                live: 1,
+                bif: length,
+                a: Operand::Register(Register::X(0)),
+                dst: Register::X(3),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(3)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = long_list(200_000, Term::nil());
+        process.ip = 0;
+
+        let (result, yields) = run_constructed_preemptible(&mut process, &module, &bif_table);
+
+        assert!(
+            yields >= 3,
+            "a 200,000-cell walk must span slices; got {yields}"
+        );
+        assert_eq!(result.expect("length/1 must return"), Term::int(200_000));
+    }
+
+    /// A parked `gc_bif` resumes into a `Y` destination.
+    ///
+    /// This is the reason the completion path needed widening at all: the
+    /// `call_ext` convention it used to hard-code cannot express a stack-frame
+    /// destination, and `store_register` resolves `Y(n)` against the live
+    /// `y_top` -- which the park must therefore leave untouched.
+    #[test]
+    fn parked_gc_bif_length_resumes_into_a_y_register() {
+        let bif_table = BifTable::new();
+        let length = length_bif(&bif_table);
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 1,
+            },
+            Instruction::GcBif1 {
+                fail: Label::NO_FAIL,
+                live: 1,
+                bif: length,
+                a: Operand::Register(Register::X(0)),
+                dst: Register::Y(0),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = long_list(200_000, Term::nil());
+        process.ip = 0;
+
+        let (result, yields) = run_constructed_preemptible(&mut process, &module, &bif_table);
+
+        assert!(
+            yields >= 3,
+            "a 200,000-cell walk must span slices; got {yields}"
+        );
+        assert_eq!(result.expect("length/1 must return"), Term::int(200_000));
+    }
+
+    /// A parked `gc_bif` that faults branches to its fail label.
+    ///
+    /// A guard-context BIF opcode never raises: it branches. The fault happens
+    /// slices after the opcode handler returned, so the label has to be
+    /// resolved from the resume trampoline instead.
+    #[test]
+    fn parked_gc_bif_length_takes_the_fail_label_instead_of_raising() {
+        let bif_table = BifTable::new();
+        let length = length_bif(&bif_table);
+        let not_a_list = Term::atom(erly_symbols::Atom::from_utf8(b"tail").expect("atom"));
+        let branched = Term::atom(erly_symbols::Atom::from_utf8(b"branched").expect("atom"));
+        let module = minimal_module(vec![
+            Instruction::GcBif1 {
+                fail: Label(7),
+                live: 1,
+                bif: length,
+                a: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 7 },
+            Instruction::Move {
+                src: lit!(branched.clone()),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        // 200,000 cells and then a non-list tail: the walk must yield at least
+        // three times BEFORE it can discover the improper tail, so the fault
+        // cannot be served by the opcode handler's own `Except` arm.
+        process.x_regs[0] = long_list(200_000, not_a_list);
+        process.ip = 0;
+
+        let (result, yields) = run_constructed_preemptible(&mut process, &module, &bif_table);
+
+        assert!(
+            yields >= 3,
+            "the fault must come after a park; got {yields}"
+        );
+        assert_eq!(
+            result.expect("a fail label must be branched to, not raised"),
+            branched
+        );
+    }
+
+    /// `fairness_length:measure/1` -- the real `gc_bif length` the OTP compiler
+    /// emits, driven across slot boundaries.
+    #[test]
+    fn fixture_length_over_a_long_list_yields_and_returns_the_length() {
+        let result = run_fixture_preemptible(
+            "fairness_length",
+            "measure",
+            &[long_list(200_000, Term::nil())],
+        );
+        match result {
+            Ok((term, yields)) => {
+                assert!(
+                    yields >= 3,
+                    "length/1 over 200,000 cells must cross slot boundaries; got {yields}"
+                );
+                assert_eq!(term, Term::int(200_000));
+            }
+            Err(e) => panic!("fairness_length:measure/1 raised: {e:?}"),
+        }
+    }
+
+    /// A partial walk that then meets a non-list tail must still raise
+    /// `badarg`, not report the cells it managed to count.
+    #[test]
+    fn fixture_length_over_a_long_improper_list_still_raises_badarg() {
+        let tail = Term::atom(erly_symbols::Atom::from_utf8(b"not_a_list").expect("atom"));
+        let result =
+            run_fixture_preemptible("fairness_length", "improper", &[long_list(200_000, tail)]);
+        match result {
+            Ok((term, yields)) => {
+                assert!(
+                    yields >= 3,
+                    "the fault must come after a park; got {yields}"
+                );
+                assert_eq!(
+                    term,
+                    Term::atom(erly_symbols::Atom::from_utf8(b"badarg").expect("atom")),
+                    "an improper list must raise badarg, never the partial count"
+                );
+            }
+            Err(e) => panic!("fairness_length:improper/1 raised through its catch: {e:?}"),
+        }
+    }
+
+    /// `length/1` in a guard compiles to a `gc_bif` with a real fail label.
+    /// The pinned OTP answers `other` for an improper list of any length.
+    #[test]
+    fn fixture_length_in_a_guard_branches_on_a_long_improper_list() {
+        let tail = Term::atom(erly_symbols::Atom::from_utf8(b"not_a_list").expect("atom"));
+        let other = Term::atom(erly_symbols::Atom::from_utf8(b"other").expect("atom"));
+        let big = Term::atom(erly_symbols::Atom::from_utf8(b"big").expect("atom"));
+
+        let improper =
+            run_fixture_preemptible("fairness_length", "guarded", &[long_list(200_000, tail)])
+                .expect("a guard must not raise");
+        assert!(
+            improper.1 >= 3,
+            "the guard fault must come after a park; got {}",
+            improper.1
+        );
+        assert_eq!(improper.0, other);
+
+        let proper = run_fixture_preemptible(
+            "fairness_length",
+            "guarded",
+            &[long_list(200_000, Term::nil())],
+        )
+        .expect("a guard must not raise");
+        assert_eq!(proper.0, big);
+    }
+
+    /// `apply_fun_inner` is the synchronous fun-apply re-entry -- how a
+    /// `fun erlang:length/1` reaches the BIF from inside `lists:map/2`. It has
+    /// no scheduler to yield into, so it drives the continuation to completion
+    /// instead. Answering uninterruptibly is the pre-slicing behaviour; the
+    /// alternative is aborting the VM on an ordinary program.
+    #[test]
+    fn a_yielding_bif_applied_through_a_fun_completes_synchronously() {
+        let atom_table = make_atom_table();
+        let bif_table = Arc::new(BifTable::new());
+        let mut process = Process::new(test_pid());
+        process.bif_table = Some(Arc::clone(&bif_table));
+        let length = external_fun(&atom_table, "erlang", "length", 1);
+
+        let before = process.fcalls;
+        let result = process
+            .apply_fun_inner(&length, &[long_list(200_000, Term::nil())], None)
+            .expect("erlang:length/1 applied as a fun must answer");
+
+        assert_eq!(result, Term::int(200_000));
+        assert_eq!(
+            before - process.fcalls,
+            200_000 / 16,
+            "every slice's charge must still be paid"
+        );
     }
 
     // -----------------------------------------------------------------------

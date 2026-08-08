@@ -446,6 +446,17 @@ part of the scheduler's GC root set. The scheduler temporarily pins a task while
 this non-`Send` state is installed. Tail calls and top-level spawned BIFs use the
 same continuation path rather than an asynchronous trap.
 
+A `bif` or `gc_bif` opcode may park the same way. Those opcodes do not follow
+the call return convention: each names its own destination register, which may
+be an `X` or a `Y` slot, and may carry a failure label that an exception
+branches to instead of raising. The park therefore records the destination and
+the label alongside the continuation, as scalar state carrying no term, and the
+resume trampoline reproduces the opcode's own completion arms rather than
+writing the call-return register. A call-form park records the resting `X[0]`
+and no-fail pair, so both call sites share one completion path.
+`erlang:length/1` is the BIF this exists for: OTP slices it, so DREAM must
+release the scheduler mid-walk and land the count wherever the opcode asked.
+
 ### Hibernate lifecycle
 
 Both hibernate forms cross the scheduler boundary through one typed

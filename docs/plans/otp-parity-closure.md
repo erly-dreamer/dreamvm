@@ -187,15 +187,19 @@ external calls; the gc_bif and plain-BIF opcode paths refuse it because the
 completion path writes to the first X register, which is the external-call return
 convention rather than an opcode's named destination and failure label.
 
-- [ ] Carry the destination register and failure label through the parked state
+The `length/1` half is done and its register row is closed; durable proof lives
+in the `dreamvm-bif-erlang` and `dreamvm-interp` scope documents. The remaining
+item is the same class in two other places.
+
+- [x] Carry the destination register and failure label through the parked state
   and branch on them at completion.
-- [ ] Replace every refusing arm across the gc_bif and plain-BIF opcode handlers.
-- [ ] Reimplement `length/1` as a yielding continuation with OTP's per-slot cons
+- [x] Replace every refusing arm across the gc_bif and plain-BIF opcode handlers.
+- [x] Reimplement `length/1` as a yielding continuation with OTP's per-slot cons
   bound. The reduction charge already follows OTP's shape; only the slicing is
   missing.
 - [ ] Fix the same class where it appears elsewhere: the module parse and lower
   loop in the finish-loading BIF, and the fused comprehension filter scan.
-- [ ] Lock with a fairness differential in which a long `length/1` must not
+- [x] Lock with a fairness differential in which a long `length/1` must not
   starve a co-scheduled process.
 
 ### Verification breadth

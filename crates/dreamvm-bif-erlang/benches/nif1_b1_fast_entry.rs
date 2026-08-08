@@ -28,11 +28,12 @@
 //                 a single boxed-term argument through the entry (vs two
 //                 immediates), a different extraction shape.
 //
-//   length     -- erlang:length/1. Len-cost body (`cost = "len(arg1) / 16"`),
-//                 list argument. Exercises the dynamic-cost slice path and a
-//                 heap-walking body, so the entry cost is a smaller fraction --
-//                 the control that shows a regression is entry-localized, not
-//                 body-wide.
+//   length     -- erlang:length/1. Size-proportional body (the continuation
+//                 charges one reduction per 16 cells), list argument. The
+//                 64-cell list finishes inside one slice, so this measures a
+//                 heap-walking body and no park: the entry cost is a smaller
+//                 fraction -- the control that shows a regression is
+//                 entry-localized, not body-wide.
 //
 // `lists:seq/2` (the design's named len-cost example) lives in a different
 // crate with the HO/generic dispatch path; `erlang:length/1` gives the same

@@ -99,7 +99,6 @@ Current source-backed dynamic charges include:
 
 | Operation | Additional raw cost |
 | --- | --- |
-| `erlang:length/1` | `len(arg1) / 16` |
 | `erlang:++/2`, `lists:append/1,2` | `len(arg1) / 32` |
 | `erlang:--/2` | `len(arg1) / 32` |
 | `erlang:list_to_binary/1` | `len(arg1) / 8` |
@@ -134,6 +133,16 @@ Resumable CPU BIFs report each completed slice through the same channel before
 returning a yielding outcome. `erlang:binary_to_list/1` charges exactly
 `ceil(bytes / 256)` for each chunk it builds rather than pre-walking or cloning
 its complete input to evaluate a descriptor.
+
+`erlang:length/1` reports the same way. It previously carried a
+`len(arg1) / 16` descriptor, which walked the cons spine once to price the call
+and once more to answer it, and the second walk ran to completion however long
+the list was. The continuation now walks the spine once, charges `count / 16`
+cumulatively so the total for a list of length N stays exactly `N / 16` however
+many slices it took, and yields between slices. Only lists past the descriptor's
+old 160,000-cell scan cap change what they are charged: they used to be capped
+at 10,000 reductions regardless of length, and are now charged for the cells
+actually walked.
 
 The channel is thread-local because one synchronous BIF body runs on a
 scheduler thread at a time. Every accounted exit drains it, including error
@@ -252,7 +261,13 @@ this protocol when their state can be made explicit and fully rooted.
 two roots, consumes from the end, and mirrors OTP's `(reds_left + 1) * 256`
 chunk rule. Under the 4,000-reduction context that is 1,024,256 bytes and 4,001
 charged reductions per exhausted activation; the next activation resumes with
-the earlier bytes.
+the earlier bytes. `erlang:length/1` walks at most 64,000 cons cells per
+activation under OTP's 16-cells-per-reduction rule, retaining the unvisited
+remainder and the original argument as roots. Those are the same two OTP keeps
+live in `i_length`, the second only so an improper tail can name the whole list
+in its `badarg`. It is the first user of this seam reached through a `bif` / `gc_bif`
+opcode rather than a call, so the park also carries the opcode's destination
+register and failure label.
 
 Do not add a guessed flat or proportional cost when the real missing behavior
 is an asynchronous gather or continuation. The backlog retains the runtime

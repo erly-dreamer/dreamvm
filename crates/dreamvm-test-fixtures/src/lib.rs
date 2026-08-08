@@ -349,6 +349,7 @@ static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench
 
 // Multi-scheduler fairness fixtures.
 static FAIRNESS_BALANCED_BEAM: &[u8] = include_bytes!("../fixtures/fairness_balanced.beam");
+static FAIRNESS_LENGTH_BEAM: &[u8] = include_bytes!("../fixtures/fairness_length.beam");
 static FAIRNESS_PRODUCER_CONSUMER_BEAM: &[u8] =
     include_bytes!("../fixtures/fairness_producer_consumer.beam");
 static FAIRNESS_SPAWN_BURST_BEAM: &[u8] = include_bytes!("../fixtures/fairness_spawn_burst.beam");
@@ -1967,6 +1968,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
+        "fairness_length" => FAIRNESS_LENGTH_BEAM,
         "fairness_producer_consumer" => FAIRNESS_PRODUCER_CONSUMER_BEAM,
         "fairness_spawn_burst" => FAIRNESS_SPAWN_BURST_BEAM,
         // User-written OTP callback modules.
@@ -2553,6 +2555,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "factorial",
         "factorial_no_type_opt",
         "fairness_balanced",
+        "fairness_length",
         "fairness_producer_consumer",
         "fairness_spawn_burst",
         "fib",

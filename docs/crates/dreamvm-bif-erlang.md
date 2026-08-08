@@ -530,19 +530,23 @@ binary retention, staging order, and late `badarg`. The real fixture compares
 flat, nested, seeded, late-error, and one-scheduler sibling-progress
 observations against pinned C BEAM.
 
-Other linear BIFs charge work in proportion to the input they inspect, but
-`erlang:length/1` still completes one Rust activation atomically. OTP's
-`erts_trapping_length_1` retains the unvisited tail, count, and original
-argument while yielding after at most 16 cells per remaining reduction.
+`erlang:length/1` follows OTP's `erts_trapping_length_1` and the `i_length`
+opcode pair. It retains the same three values OTP keeps live across a slice
+(the unvisited remainder, the count, and the original argument) and walks at
+most 16 cells per reduction. The original argument is kept for one reason, the
+same reason OTP keeps `reg[live+2]`: a non-`[]` final tail raises `badarg`
+naming the whole original list, and a walk that has already yielded no longer
+has it any other way, so the continuation stamps the
+`{erlang, length, [List]}` top frame and its EEP-54 `error_info` itself. A list
+of exactly one slice's length completes in that slice, matching OTP's
+classify-after-the-loop shape.
 
-DREAM cannot honestly return the existing `NativeOutcome::Yielding` from this
-BIF yet because compiled `length/1` uses `gc_bif1`, whose destination may be an
-arbitrary register and whose fail label must handle a late improper tail. The
-current continuation seam resumes only call-form BIFs into `X[0]`; every
-`gc_bif` path explicitly rejects a yielding result. Generalizing it must retain
-the destination, fail label, BIF identity, and original arguments (as GC roots)
-so both guard failure and raised `badarg` metadata remain correct. That generic
-`gc_bif` result context is the next prerequisite before bounding `length/1`.
+Compiled `length/1` is a `gc_bif`, not a call, so this depends on the
+interpreter carrying an opcode's destination register and failure label through
+the park; see the `dreamvm-interp` scope document. The declared descriptor cost
+is zero and the continuation charges `count / 16` cumulatively, so a list of
+length N is still charged exactly `N / 16` however many slices it took, and the
+spine is walked once rather than once to price the call and once to answer it.
 
 ## Verification
 

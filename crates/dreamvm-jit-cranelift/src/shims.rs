@@ -1039,9 +1039,12 @@ mod shims_impl {
             }
             NativeOutcome::Yielding(continuation) => {
                 // CPU continuations are process-owned and cannot cross this C
-                // ABI. Real yielding BIF calls are call_ext and deopt before a
-                // shim is entered; keep this defense-in-depth path symmetric
-                // with Trap for a future lowering mistake.
+                // ABI. Deopt: the interpreter re-dispatches the same opcode and
+                // parks the continuation on the process. `erlang:length/1` is a
+                // `gc_bif` and does yield, so this reaches a list long enough to
+                // exceed one slice; the BIF is pure, so re-running its first
+                // slice under the interpreter is observationally identical
+                // apart from that slice's reductions being charged twice.
                 drop(continuation);
                 // SAFETY: frame is valid.
                 unsafe {
@@ -1132,6 +1135,9 @@ mod shims_impl {
                 1
             }
             NativeOutcome::Yielding(continuation) => {
+                // See `shim_bif2`: deopt so the interpreter owns the park.
+                // `erlang:length/1` reaches here for a list longer than one
+                // slice.
                 drop(continuation);
                 // SAFETY: frame is valid.
                 unsafe {
@@ -3657,6 +3663,9 @@ mod tests {
         assert_eq!(frame.fcalls, 3982);
     }
 
+    /// The shim drains a continuation-reported charge, not just the
+    /// descriptor's. `erlang:length/1` reports the cells it walked
+    /// (`32 / 16 = 2`) rather than pre-walking the spine to price the call.
     #[test]
     fn bif_shim_charges_dynamic_registry_cost() {
         let bif_table = dreamvm_bif_erlang::BifTable::new();
@@ -3676,7 +3685,7 @@ mod tests {
 
         assert_eq!(status, 0);
         assert_eq!(x[1], Term::int(32));
-        assert_eq!(frame.fcalls, 3998, "len(arg1) / 16 must charge 2");
+        assert_eq!(frame.fcalls, 3998, "32 cells at 16 per reduction charge 2");
     }
 
     #[test]
