@@ -143,6 +143,12 @@ original traversal order for observable unresolved-proof ordering.
 Heap ensure effects describe capacity only. They do not duplicate a live prefix
 or override the statepoint root contract.
 
+`Exact` owns a `Vec<Register>` so bounded compiler producers can reserve and
+charge cloned root capacity fallibly without an implicit vector-to-box shrink
+allocation. Consumers read it as a slice and must not infer semantics from
+capacity. This transient execution-IR representation is not serialized into a
+native artifact and is not a stable ABI.
+
 The per-command `bs_match` statepoints are DREAM semantic locations. OTP 29's
 loader expands the command list and may hoist one aggregate `test_heap` before
 the first heap-needing command. The logical command sites do not claim that

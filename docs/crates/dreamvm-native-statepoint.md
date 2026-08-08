@@ -134,9 +134,20 @@ descriptor ordinal.
 Descriptor verification runs outside generated execution. Its work is linear
 or sorting-bounded in the exact semantic and compiler inventories. The
 backend-dataflow producer bounds one function to 100 million deterministic
-work units and 256 MiB of requested analysis storage, with checked counter and
-byte arithmetic. Schema counters, requested byte products and sums, and the
-primary verifier indexes use checked arithmetic and fallible reservation.
+work units and 256 MiB of analysis storage, with checked counter and byte
+arithmetic. It preflights logical payload before reservation, charges the
+allocator-visible `Vec` capacity only after a successful reservation, and
+retains a monotonic simultaneous-capacity peak while releasing completed
+analysis phases from the current-retained counter. Fixed dataflow matrices,
+indexes, predecessor storage, and worklists therefore stop contributing before
+verifier-only partial results are created. Schema counters, requested byte
+products and sums, and the primary verifier indexes use checked arithmetic and
+fallible reservation. Returned roots, returned sites, and verifier-only partial
+results remain vector-backed so no infallible shrink conversion is hidden at
+an ownership boundary. Input execution-IR capacity remains source ownership;
+each liveness-owned clone is reserved fallibly and charged by observed
+capacity. Allocator headers and byte rounding that Rust's safe collection API
+does not expose remain unavailable rather than fabricated.
 The blocker inventory reserves before every growth and retains an emergency
 slot for the typed allocation blocker, then omits later diagnostics. A
 terminal resource failure outside an active blocker pass, including checked

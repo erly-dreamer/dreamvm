@@ -19,22 +19,23 @@ use super::{
     StatepointSchemaRejection, verify_statepoint_schema,
 };
 
-/// Maximum analysis-owned memory requested by one shadow liveness pass.
+/// Maximum analysis-owned collection storage in one shadow liveness pass.
 ///
 /// The limit is independent of the loader's broader module limit because a
 /// rejected native analysis always retains interpreter execution as the
 /// semantic fallback. It bounds malformed sparse-register and graph products
 /// before the dense matrix is allocated.
-const MAX_ANALYSIS_REQUESTED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ANALYSIS_STORAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum deterministic work units spent by one shadow liveness pass.
 const MAX_ANALYSIS_WORK_UNITS: usize = 100_000_000;
 
-/// Exact counters and requested memory from one backend-dataflow audit.
+/// Exact counters and bounded storage from one backend-dataflow audit.
 ///
-/// Memory counters describe Rust owners and requested element payloads. They
-/// exclude allocator headers and rounding. Capacity payload is reported
-/// separately where the producer deliberately retains spare capacity.
+/// Per-region requested-byte counters describe logical element payloads. The
+/// aggregate retained and peak counters charge allocator-visible `Vec`
+/// capacities after reservation. All counters exclude allocator headers and
+/// byte-level rounding that Rust's collection APIs do not expose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BackendDataflowObservation {
     /// Canonical instructions, including unreachable residuals.
@@ -121,24 +122,36 @@ pub(super) struct BackendDataflowObservation {
     pub predecessor_payload_requested_bytes: usize,
     /// Requested bytes for pre-dedup predecessor payload reservations.
     pub predecessor_payload_reservation_bytes: usize,
-    /// Peak requested bytes while closing the sparse register vocabulary.
-    pub vocabulary_closure_peak_requested_bytes: usize,
+    /// Allocator-visible capacity peak while closing the register vocabulary.
+    pub vocabulary_closure_peak_capacity_bytes: usize,
     /// Requested bytes for the bounded work stack and membership bytes.
     pub worklist_requested_bytes: usize,
     /// Requested bytes for the reusable bitset scratch row.
     pub scratch_requested_bytes: usize,
     /// Requested bytes for returned site-root owners.
     pub output_owner_requested_bytes: usize,
+    /// Allocator-visible capacity for returned site-root owners.
+    pub output_owner_capacity_bytes: usize,
     /// Requested bytes for returned logical-root arrays.
     pub output_root_requested_bytes: usize,
+    /// Allocator-visible capacity for returned logical-root arrays.
+    pub output_root_capacity_bytes: usize,
     /// Requested bytes for verifier-only partial result owners.
     pub partial_result_owner_requested_bytes: usize,
+    /// Allocator-visible capacity for verifier-only partial result owners.
+    pub partial_result_owner_capacity_bytes: usize,
     /// Requested bytes cloned into verifier-only partial results.
     pub partial_result_payload_requested_bytes: usize,
-    /// Concurrent retained bytes at the latest accounting boundary.
-    pub retained_requested_bytes: usize,
-    /// Peak requested bytes checked against the analysis limit.
-    pub total_requested_bytes: usize,
+    /// Allocator-visible capacity cloned into verifier-only partial results.
+    pub partial_result_payload_capacity_bytes: usize,
+    /// Capacity retained while fixed analysis storage and output coexist.
+    pub analysis_phase_capacity_bytes: usize,
+    /// Capacity retained while returned sites and partial results coexist.
+    pub partial_phase_capacity_bytes: usize,
+    /// Concurrent allocator-visible capacity at the latest boundary.
+    pub retained_capacity_bytes: usize,
+    /// Monotonic allocator-visible capacity peak checked against the limit.
+    pub peak_capacity_bytes: usize,
 }
 
 impl BackendDataflowObservation {
@@ -186,16 +199,181 @@ impl BackendDataflowObservation {
             predecessor_count_requested_bytes: 0,
             predecessor_payload_requested_bytes: 0,
             predecessor_payload_reservation_bytes: 0,
-            vocabulary_closure_peak_requested_bytes: 0,
+            vocabulary_closure_peak_capacity_bytes: 0,
             worklist_requested_bytes: 0,
             scratch_requested_bytes: 0,
             output_owner_requested_bytes: 0,
+            output_owner_capacity_bytes: 0,
             output_root_requested_bytes: 0,
+            output_root_capacity_bytes: 0,
             partial_result_owner_requested_bytes: 0,
+            partial_result_owner_capacity_bytes: 0,
             partial_result_payload_requested_bytes: 0,
-            retained_requested_bytes: size_of::<Self>(),
-            total_requested_bytes: size_of::<Self>(),
+            partial_result_payload_capacity_bytes: 0,
+            analysis_phase_capacity_bytes: 0,
+            partial_phase_capacity_bytes: 0,
+            retained_capacity_bytes: size_of::<Self>(),
+            peak_capacity_bytes: size_of::<Self>(),
         }
+    }
+}
+
+/// Bounded accounting for analysis-owned allocations that are simultaneously
+/// live at one point in the shadow producer.
+///
+/// The owner records allocator-visible `Vec` capacity after a successful
+/// reservation. Admission is checked before a reservation, but it does not
+/// change retained state until that reservation has succeeded.
+#[derive(Debug, Clone, Copy)]
+struct AnalysisMemoryLedger {
+    retained_bytes: usize,
+    peak_bytes: usize,
+    limit_bytes: usize,
+    #[cfg(test)]
+    reservation_failure: Option<ReservationFailureInjection>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct ReservationFailureInjection {
+    region: &'static str,
+    successful_matches_before_failure: usize,
+}
+
+impl AnalysisMemoryLedger {
+    const fn new(observation_owner_bytes: usize, limit_bytes: usize) -> Self {
+        Self {
+            retained_bytes: observation_owner_bytes,
+            peak_bytes: observation_owner_bytes,
+            limit_bytes,
+            #[cfg(test)]
+            reservation_failure: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn inject_reservation_failure(
+        &mut self,
+        region: &'static str,
+        successful_matches_before_failure: usize,
+    ) {
+        self.reservation_failure = Some(ReservationFailureInjection {
+            region,
+            successful_matches_before_failure,
+        });
+    }
+
+    #[cfg(test)]
+    fn should_fail_reservation(&mut self, region: &'static str, requested_bytes: usize) -> bool {
+        if requested_bytes == 0 {
+            return false;
+        }
+        let Some(injection) = self.reservation_failure.as_mut() else {
+            return false;
+        };
+        if injection.region != region {
+            return false;
+        }
+        if injection.successful_matches_before_failure > 0 {
+            injection.successful_matches_before_failure -= 1;
+            return false;
+        }
+        self.reservation_failure = None;
+        true
+    }
+
+    fn preflight_add(
+        &self,
+        bytes: usize,
+        region: &'static str,
+    ) -> Result<(), BackendDataflowAnalysisBlocker> {
+        let retained = self
+            .retained_bytes
+            .checked_add(bytes)
+            .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow { region })?;
+        self.check_limit(retained)
+    }
+
+    fn retain_after_reservation(
+        &mut self,
+        bytes: usize,
+        region: &'static str,
+    ) -> Result<(), BackendDataflowAnalysisBlocker> {
+        let retained = self
+            .retained_bytes
+            .checked_add(bytes)
+            .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow { region })?;
+        self.peak_bytes = self.peak_bytes.max(retained);
+        self.check_limit(retained)?;
+        self.retained_bytes = retained;
+        Ok(())
+    }
+
+    fn release(
+        &mut self,
+        bytes: usize,
+        quantity: &'static str,
+    ) -> Result<(), BackendDataflowAnalysisBlocker> {
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_sub(bytes)
+            .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow { quantity })?;
+        Ok(())
+    }
+
+    fn replace_after_reallocation(
+        &mut self,
+        old_bytes: usize,
+        new_bytes: usize,
+        region: &'static str,
+    ) -> Result<(), BackendDataflowAnalysisBlocker> {
+        if old_bytes == new_bytes {
+            return Ok(());
+        }
+        let transient = self
+            .retained_bytes
+            .checked_add(new_bytes)
+            .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow { region })?;
+        self.peak_bytes = self.peak_bytes.max(transient);
+        self.check_limit(transient)?;
+        let retained = self
+            .retained_bytes
+            .checked_sub(old_bytes)
+            .and_then(|bytes| bytes.checked_add(new_bytes))
+            .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
+                quantity: "analysis allocation replacement",
+            })?;
+        self.retained_bytes = retained;
+        Ok(())
+    }
+
+    fn release_to(
+        &mut self,
+        retained_bytes: usize,
+        quantity: &'static str,
+    ) -> Result<(), BackendDataflowAnalysisBlocker> {
+        if self.retained_bytes < retained_bytes {
+            return Err(BackendDataflowAnalysisBlocker::CounterOverflow { quantity });
+        }
+        self.retained_bytes = retained_bytes;
+        Ok(())
+    }
+
+    fn check_limit(&self, bytes: usize) -> Result<(), BackendDataflowAnalysisBlocker> {
+        if bytes > self.limit_bytes {
+            return Err(
+                BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
+                    requested_bytes: bytes,
+                    limit_bytes: self.limit_bytes,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn record(self, observation: &mut BackendDataflowObservation) {
+        observation.retained_capacity_bytes = self.retained_bytes;
+        observation.peak_capacity_bytes = self.peak_bytes;
     }
 }
 
@@ -203,7 +381,7 @@ impl BackendDataflowObservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BackendDataflowSiteRoots {
     statepoint: ExecutionStatepoint,
-    roots: Box<[Register]>,
+    roots: Vec<Register>,
 }
 
 impl BackendDataflowSiteRoots {
@@ -213,7 +391,7 @@ impl BackendDataflowSiteRoots {
     }
 
     /// Return canonical X-then-Y roots live before the instruction.
-    pub(super) const fn roots(&self) -> &[Register] {
+    pub(super) fn roots(&self) -> &[Register] {
         &self.roots
     }
 }
@@ -392,7 +570,7 @@ pub(super) enum BackendDataflowAuditFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BackendDataflowAuditRejection {
     observation: BackendDataflowObservation,
-    sites: Box<[BackendDataflowSiteRoots]>,
+    sites: Vec<BackendDataflowSiteRoots>,
     failure: BackendDataflowAuditFailure,
 }
 
@@ -403,7 +581,7 @@ impl BackendDataflowAuditRejection {
     }
 
     /// Return roots produced before the mandatory schema rejection.
-    pub(super) const fn sites(&self) -> &[BackendDataflowSiteRoots] {
+    pub(super) fn sites(&self) -> &[BackendDataflowSiteRoots] {
         &self.sites
     }
 
@@ -481,22 +659,57 @@ impl BlockerCollector {
 pub(super) fn audit_backend_dataflow(
     execution: &CompilerExecutionIr,
 ) -> BackendDataflowAuditRejection {
-    let mut observation = BackendDataflowObservation::new(execution);
-    let sites = match analyze_backend_dataflow(execution, &mut observation) {
+    audit_backend_dataflow_with_memory_limit(execution, MAX_ANALYSIS_STORAGE_BYTES)
+}
+
+fn audit_backend_dataflow_with_memory_limit(
+    execution: &CompilerExecutionIr,
+    memory_limit_bytes: usize,
+) -> BackendDataflowAuditRejection {
+    let observation = BackendDataflowObservation::new(execution);
+    let memory = AnalysisMemoryLedger::new(observation.observation_owner_bytes, memory_limit_bytes);
+    audit_backend_dataflow_with_ledger(execution, observation, memory)
+}
+
+fn audit_backend_dataflow_with_ledger(
+    execution: &CompilerExecutionIr,
+    mut observation: BackendDataflowObservation,
+    mut memory: AnalysisMemoryLedger,
+) -> BackendDataflowAuditRejection {
+    let sites = match analyze_backend_dataflow(execution, &mut observation, &mut memory) {
         Ok(sites) => sites,
         Err(blockers) => {
+            memory
+                .release_to(
+                    observation.observation_owner_bytes,
+                    "analysis failure retained storage",
+                )
+                .expect("analysis failure still retains its observation owner");
+            memory.record(&mut observation);
             return BackendDataflowAuditRejection {
                 observation,
-                sites: Box::new([]),
+                sites: Vec::new(),
                 failure: BackendDataflowAuditFailure::Analysis(blockers),
             };
         }
     };
 
-    let results = match partial_results(execution, &sites, &mut observation) {
+    let results = match partial_results(execution, &sites, &mut observation, &mut memory) {
         Ok(results) => results,
         Err(blocker) => {
             observation.analysis_blockers = 1;
+            let retained_site_bytes = observation
+                .observation_owner_bytes
+                .checked_add(observation.output_owner_capacity_bytes)
+                .and_then(|bytes| bytes.checked_add(observation.output_root_capacity_bytes))
+                .expect("returned site capacity has a checked sum");
+            memory
+                .release_to(
+                    retained_site_bytes,
+                    "partial result failure retained storage",
+                )
+                .expect("partial-result failure retains its returned sites");
+            memory.record(&mut observation);
             return BackendDataflowAuditRejection {
                 observation,
                 sites,
@@ -506,24 +719,51 @@ pub(super) fn audit_backend_dataflow(
             };
         }
     };
-    match verify_statepoint_schema(execution, &results) {
-        Err(rejection) => BackendDataflowAuditRejection {
-            observation,
-            sites,
-            failure: BackendDataflowAuditFailure::IncompleteSchema(rejection),
-        },
-        Ok(_certificate) => BackendDataflowAuditRejection {
-            observation,
-            sites,
-            failure: BackendDataflowAuditFailure::VerifierAcceptedPartialEvidence,
-        },
+    // The liveness ledger covers the partial compiler evidence passed across
+    // this boundary. The schema verifier owns its separately bounded indexes
+    // and diagnostic packet; those allocations are not liveness storage.
+    let failure = match verify_statepoint_schema(execution, &results) {
+        Err(rejection) => BackendDataflowAuditFailure::IncompleteSchema(rejection),
+        Ok(_certificate) => BackendDataflowAuditFailure::VerifierAcceptedPartialEvidence,
+    };
+    drop(results);
+    let partial_bytes = observation
+        .partial_result_owner_capacity_bytes
+        .checked_add(observation.partial_result_payload_capacity_bytes)
+        .expect("retained partial result capacity has a checked sum");
+    memory
+        .release(partial_bytes, "partial result storage release")
+        .expect("partial result storage remains charged exactly once");
+    memory.record(&mut observation);
+    BackendDataflowAuditRejection {
+        observation,
+        sites,
+        failure,
     }
 }
 
 fn analyze_backend_dataflow(
     execution: &CompilerExecutionIr,
     observation: &mut BackendDataflowObservation,
-) -> Result<Box<[BackendDataflowSiteRoots]>, BackendDataflowAnalysisRejection> {
+    memory: &mut AnalysisMemoryLedger,
+) -> Result<Vec<BackendDataflowSiteRoots>, BackendDataflowAnalysisRejection> {
+    // Returning from the inner function is the ownership boundary: every
+    // fixed analysis Vec has dropped, while `sites` and their root Vecs move
+    // into this scope. Only then may their fixed-capacity charge be released.
+    let (sites, fixed_capacity_bytes) =
+        analyze_backend_dataflow_fixed_phase(execution, observation, memory)?;
+    memory
+        .release(fixed_capacity_bytes, "fixed analysis storage release")
+        .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    memory.record(observation);
+    Ok(sites)
+}
+
+fn analyze_backend_dataflow_fixed_phase(
+    execution: &CompilerExecutionIr,
+    observation: &mut BackendDataflowObservation,
+    memory: &mut AnalysisMemoryLedger,
+) -> Result<(Vec<BackendDataflowSiteRoots>, usize), BackendDataflowAnalysisRejection> {
     let mut blockers = BlockerCollector::new();
 
     for proof in execution.unresolved_outcomes() {
@@ -700,16 +940,8 @@ fn analyze_backend_dataflow(
     let raw_register_bytes =
         checked_bytes::<Register>(observation.register_fact_entries, "register fact entries")
             .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    let initial_requested = observation
-        .observation_owner_bytes
-        .checked_add(raw_register_bytes)
-        .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
-            region: "register vocabulary",
-        })
-        .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    observation.retained_requested_bytes = initial_requested;
-    observation.total_requested_bytes = observation.total_requested_bytes.max(initial_requested);
-    check_memory_limit(initial_requested)
+    memory
+        .preflight_add(raw_register_bytes, "register vocabulary")
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     let register_collection_visits = observation
         .canonical_instructions
@@ -721,9 +953,12 @@ fn analyze_backend_dataflow(
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, register_collection_visits)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    let mut registers =
-        reserved_vec::<Register>(observation.register_fact_entries, "register vocabulary")
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut registers = reserved_vec_tracked::<Register>(
+        memory,
+        observation.register_fact_entries,
+        "register vocabulary",
+    )
+    .map_err(|blocker| singleton_rejection(observation, blocker))?;
     for node in execution
         .instructions()
         .iter()
@@ -737,9 +972,8 @@ fn analyze_backend_dataflow(
     }
     spend_sort_and_dedup_work(observation, registers.len())
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    registers.sort_by_key(|register| register_key(*register));
-    registers.dedup();
-    close_vocabulary_under_frame_mappings(execution, &mut registers, observation)
+    canonicalize_registers(&mut registers);
+    close_vocabulary_under_frame_mappings(execution, &mut registers, observation, memory)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     observation.register_vocabulary_entries = registers.len();
     observation.register_vocabulary_requested_bytes =
@@ -848,25 +1082,33 @@ fn analyze_backend_dataflow(
             })
     })
     .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    observation.retained_requested_bytes = fixed_requested;
-    observation.total_requested_bytes = observation
-        .total_requested_bytes
-        .max(fixed_requested)
-        .max(observation.vocabulary_closure_peak_requested_bytes);
-    check_memory_limit(fixed_requested)
+    let fixed_additional_bytes = fixed_requested
+        .checked_sub(memory.retained_bytes)
+        .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
+            quantity: "fixed analysis storage accounting",
+        })
+        .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    memory
+        .preflight_add(fixed_additional_bytes, "fixed analysis storage")
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
 
     spend_work(observation, execution.instructions().len())
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, execution.instructions().len())
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    let mut row_by_local =
-        reserved_vec::<usize>(execution.instructions().len(), "source-to-row index")
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut row_by_local = reserved_vec_tracked::<usize>(
+        memory,
+        execution.instructions().len(),
+        "source-to-row index",
+    )
+    .map_err(|blocker| singleton_rejection(observation, blocker))?;
     row_by_local.resize(execution.instructions().len(), usize::MAX);
-    let mut local_by_row =
-        reserved_vec::<usize>(observation.reachable_instructions, "row-to-source index")
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut local_by_row = reserved_vec_tracked::<usize>(
+        memory,
+        observation.reachable_instructions,
+        "row-to-source index",
+    )
+    .map_err(|blocker| singleton_rejection(observation, blocker))?;
     for (local, node) in execution.instructions().iter().enumerate() {
         if matches!(node.reachability, InstructionReachability::Reachable(_)) {
             let row = local_by_row.len();
@@ -875,9 +1117,12 @@ fn analyze_backend_dataflow(
         }
     }
 
-    let mut predecessor_counts =
-        reserved_vec::<usize>(observation.reachable_instructions, "predecessor counts")
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut predecessor_counts = reserved_vec_tracked::<usize>(
+        memory,
+        observation.reachable_instructions,
+        "predecessor counts",
+    )
+    .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, observation.reachable_instructions)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     predecessor_counts.resize(observation.reachable_instructions, 0);
@@ -901,14 +1146,17 @@ fn analyze_backend_dataflow(
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
         }
     }
-    let mut predecessors =
-        reserved_vec::<Vec<usize>>(observation.reachable_instructions, "predecessor owners")
-            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut predecessors = reserved_vec_tracked::<Vec<usize>>(
+        memory,
+        observation.reachable_instructions,
+        "predecessor owners",
+    )
+    .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, observation.reachable_instructions)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     for &count in &predecessor_counts {
         predecessors.push(
-            reserved_vec::<usize>(count, "predecessor payload")
+            reserved_vec_tracked::<usize>(memory, count, "predecessor payload")
                 .map_err(|blocker| singleton_rejection(observation, blocker))?,
         );
     }
@@ -945,20 +1193,25 @@ fn analyze_backend_dataflow(
         checked_bytes::<usize>(predecessor_entries, "canonical predecessor payload")
             .map_err(|blocker| singleton_rejection(observation, blocker))?;
 
-    let mut live = reserved_vec::<u64>(live_words, "live-in bitset matrix")
+    let mut live = reserved_vec_tracked::<u64>(memory, live_words, "live-in bitset matrix")
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, live_words)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     live.resize(live_words, 0);
-    let mut scratch = reserved_vec::<u64>(words_per_set, "scratch bitset")
+    let mut scratch = reserved_vec_tracked::<u64>(memory, words_per_set, "scratch bitset")
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, words_per_set)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     scratch.resize(words_per_set, 0);
-    let mut work = reserved_vec::<usize>(observation.reachable_instructions, "work stack")
-        .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    let mut queued = reserved_vec::<u8>(observation.reachable_instructions, "work membership")
-        .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut work =
+        reserved_vec_tracked::<usize>(memory, observation.reachable_instructions, "work stack")
+            .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let mut queued = reserved_vec_tracked::<u8>(
+        memory,
+        observation.reachable_instructions,
+        "work membership",
+    )
+    .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, observation.reachable_instructions)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     queued.resize(observation.reachable_instructions, 1);
@@ -1098,23 +1351,20 @@ fn analyze_backend_dataflow(
         }
     }
 
-    observation.output_owner_requested_bytes = checked_bytes::<BackendDataflowSiteRoots>(
+    let output_owner_requested_bytes = checked_bytes::<BackendDataflowSiteRoots>(
         observation.backend_dataflow_sites,
         "site-root owners",
     )
     .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    let output_owner_requested_bytes = observation.output_owner_requested_bytes;
-    add_requested_memory(
-        observation,
-        output_owner_requested_bytes,
-        "site-root owners",
-    )
-    .map_err(|blocker| singleton_rejection(observation, blocker))?;
-    let mut sites = reserved_vec::<BackendDataflowSiteRoots>(
+    let mut sites = reserved_vec_tracked::<BackendDataflowSiteRoots>(
+        memory,
         observation.backend_dataflow_sites,
         "site-root owners",
     )
     .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    observation.output_owner_requested_bytes = output_owner_requested_bytes;
+    observation.output_owner_capacity_bytes = vec_capacity_bytes(&sites, "site-root owners")
+        .map_err(|blocker| singleton_rejection(observation, blocker))?;
     spend_work(observation, observation.reachable_instructions)
         .map_err(|blocker| singleton_rejection(observation, blocker))?;
     for (row, &local) in local_by_row.iter().enumerate() {
@@ -1139,15 +1389,6 @@ fn analyze_backend_dataflow(
                 .count();
             let root_bytes = checked_bytes::<Register>(root_count, "site roots")
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
-            add_requested_memory(observation, root_bytes, "site roots")
-                .map_err(|blocker| singleton_rejection(observation, blocker))?;
-            observation.output_root_requested_bytes = observation
-                .output_root_requested_bytes
-                .checked_add(root_bytes)
-                .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
-                    region: "site roots",
-                })
-                .map_err(|blocker| singleton_rejection(observation, blocker))?;
             observation.roots_emitted = observation
                 .roots_emitted
                 .checked_add(root_count)
@@ -1164,7 +1405,7 @@ fn analyze_backend_dataflow(
                     })
                     .map_err(|blocker| singleton_rejection(observation, blocker))?;
             }
-            let mut roots = reserved_vec::<Register>(root_count, "site roots")
+            let mut roots = reserved_vec_tracked::<Register>(memory, root_count, "site roots")
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
             spend_work(observation, registers.len())
                 .map_err(|blocker| singleton_rejection(observation, blocker))?;
@@ -1177,21 +1418,61 @@ fn analyze_backend_dataflow(
                         contains_bit(row_live, index).then_some(register)
                     }),
             );
+            observation.output_root_requested_bytes = observation
+                .output_root_requested_bytes
+                .checked_add(root_bytes)
+                .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
+                    region: "site roots",
+                })
+                .map_err(|blocker| singleton_rejection(observation, blocker))?;
+            observation.output_root_capacity_bytes = observation
+                .output_root_capacity_bytes
+                .checked_add(
+                    vec_capacity_bytes(&roots, "site roots")
+                        .map_err(|blocker| singleton_rejection(observation, blocker))?,
+                )
+                .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
+                    region: "site root capacity",
+                })
+                .map_err(|blocker| singleton_rejection(observation, blocker))?;
             sites.push(BackendDataflowSiteRoots {
-                statepoint: statepoint.clone(),
-                roots: roots.into_boxed_slice(),
+                statepoint: ExecutionStatepoint {
+                    source: statepoint.source,
+                    subsite: statepoint.subsite,
+                    reason: statepoint.reason,
+                    roots: StatepointRoots::BackendDataflow,
+                },
+                roots,
             });
         }
     }
 
-    Ok(sites.into_boxed_slice())
+    observation.analysis_phase_capacity_bytes = memory.retained_bytes;
+    let returned_capacity_bytes = observation
+        .observation_owner_bytes
+        .checked_add(observation.output_owner_capacity_bytes)
+        .and_then(|bytes| bytes.checked_add(observation.output_root_capacity_bytes))
+        .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
+            region: "returned site storage",
+        })
+        .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    let fixed_capacity_bytes = memory
+        .retained_bytes
+        .checked_sub(returned_capacity_bytes)
+        .ok_or(BackendDataflowAnalysisBlocker::CounterOverflow {
+            quantity: "fixed analysis storage boundary",
+        })
+        .map_err(|blocker| singleton_rejection(observation, blocker))?;
+    Ok((sites, fixed_capacity_bytes))
 }
 
 fn partial_results(
     execution: &CompilerExecutionIr,
     sites: &[BackendDataflowSiteRoots],
     observation: &mut BackendDataflowObservation,
-) -> Result<Box<[StatepointCompilerResult]>, BackendDataflowAnalysisBlocker> {
+    memory: &mut AnalysisMemoryLedger,
+) -> Result<Vec<StatepointCompilerResult>, BackendDataflowAnalysisBlocker> {
+    let retained_before_partial_results = memory.retained_bytes;
     let mut statepoint_count = 0usize;
     for node in execution.instructions() {
         spend_work(observation, 1)?;
@@ -1243,15 +1524,21 @@ fn partial_results(
         }
     }
     require_all_sites_consumed(sites, backend_site_index)?;
-    observation.partial_result_owner_requested_bytes = owner_bytes;
-    observation.partial_result_payload_requested_bytes = payload_bytes;
-    add_requested_memory(observation, owner_bytes, "partial result owners")?;
-    add_requested_memory(observation, payload_bytes, "partial result payload")?;
+    let partial_result_bytes = owner_bytes.checked_add(payload_bytes).ok_or(
+        BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
+            region: "partial result storage",
+        },
+    )?;
+    memory.preflight_add(partial_result_bytes, "partial result storage")?;
 
-    let mut results = reserved_vec::<StatepointCompilerResult>(
+    let mut results = reserved_vec_tracked::<StatepointCompilerResult>(
+        memory,
         statepoint_count,
         "partial statepoint result owners",
     )?;
+    observation.partial_result_owner_capacity_bytes =
+        vec_capacity_bytes(&results, "partial statepoint result owners")?;
+    memory.preflight_add(payload_bytes, "partial result payload")?;
     let mut backend_site_index = 0usize;
     for node in execution.instructions() {
         spend_work(observation, 1)?;
@@ -1268,7 +1555,12 @@ fn partial_results(
                     source: statepoint.source,
                     subsite: statepoint.subsite,
                     timing: CompilerDataflowRootTiming::BeforeInstruction,
-                    roots: site.roots.clone(),
+                    roots: clone_registers_tracked(
+                        &site.roots,
+                        memory,
+                        &mut observation.partial_result_payload_capacity_bytes,
+                        "partial backend roots",
+                    )?,
                 })
             } else {
                 None
@@ -1277,7 +1569,7 @@ fn partial_results(
                 spend_work(observation, registers.len())?;
             }
             results.push(StatepointCompilerResult {
-                statepoint: statepoint.clone(),
+                statepoint: clone_statepoint_tracked(statepoint, memory, observation)?,
                 backend_dataflow,
                 additional_term_roots: None,
                 storage: None,
@@ -1293,7 +1585,59 @@ fn partial_results(
         }
     }
     require_all_sites_consumed(sites, backend_site_index)?;
-    Ok(results.into_boxed_slice())
+    observation.partial_result_owner_requested_bytes = owner_bytes;
+    observation.partial_result_payload_requested_bytes = payload_bytes;
+    let expected_retained = retained_before_partial_results
+        .checked_add(observation.partial_result_owner_capacity_bytes)
+        .and_then(|bytes| bytes.checked_add(observation.partial_result_payload_capacity_bytes))
+        .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
+            region: "partial result retained storage",
+        })?;
+    if memory.retained_bytes != expected_retained {
+        return Err(BackendDataflowAnalysisBlocker::CounterOverflow {
+            quantity: "partial result retained storage",
+        });
+    }
+    observation.partial_phase_capacity_bytes = memory.retained_bytes;
+    memory.record(observation);
+    Ok(results)
+}
+
+fn clone_statepoint_tracked(
+    statepoint: &ExecutionStatepoint,
+    memory: &mut AnalysisMemoryLedger,
+    observation: &mut BackendDataflowObservation,
+) -> Result<ExecutionStatepoint, BackendDataflowAnalysisBlocker> {
+    let roots = match &statepoint.roots {
+        StatepointRoots::BackendDataflow => StatepointRoots::BackendDataflow,
+        StatepointRoots::LiveXPrefix(prefix) => StatepointRoots::LiveXPrefix(*prefix),
+        StatepointRoots::Exact(registers) => StatepointRoots::Exact(clone_registers_tracked(
+            registers,
+            memory,
+            &mut observation.partial_result_payload_capacity_bytes,
+            "partial semantic roots",
+        )?),
+    };
+    Ok(ExecutionStatepoint {
+        source: statepoint.source,
+        subsite: statepoint.subsite,
+        reason: statepoint.reason,
+        roots,
+    })
+}
+
+fn clone_registers_tracked(
+    registers: &[Register],
+    memory: &mut AnalysisMemoryLedger,
+    retained_capacity_bytes: &mut usize,
+    region: &'static str,
+) -> Result<Vec<Register>, BackendDataflowAnalysisBlocker> {
+    let mut cloned = reserved_vec_tracked::<Register>(memory, registers.len(), region)?;
+    *retained_capacity_bytes = retained_capacity_bytes
+        .checked_add(vec_capacity_bytes(&cloned, region)?)
+        .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow { region })?;
+    cloned.extend_from_slice(registers);
+    Ok(cloned)
 }
 
 fn next_canonical_site<'a>(
@@ -1334,6 +1678,7 @@ fn close_vocabulary_under_frame_mappings(
     execution: &CompilerExecutionIr,
     registers: &mut Vec<Register>,
     observation: &mut BackendDataflowObservation,
+    memory: &mut AnalysisMemoryLedger,
 ) -> Result<(), BackendDataflowAnalysisBlocker> {
     loop {
         spend_work(observation, observation.canonical_instructions)?;
@@ -1375,23 +1720,14 @@ fn close_vocabulary_under_frame_mappings(
             }
         }
 
-        let current_bytes =
-            checked_bytes::<Register>(registers.capacity(), "register vocabulary capacity")?;
         let candidate_bytes =
             checked_bytes::<Register>(candidate_count, "frame vocabulary candidates")?;
-        let candidate_peak = observation
-            .observation_owner_bytes
-            .checked_add(current_bytes)
-            .and_then(|bytes| bytes.checked_add(candidate_bytes))
-            .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
-                region: "frame vocabulary candidates",
-            })?;
-        observation.vocabulary_closure_peak_requested_bytes = observation
-            .vocabulary_closure_peak_requested_bytes
-            .max(candidate_peak);
-        observation.total_requested_bytes = observation.total_requested_bytes.max(candidate_peak);
-        check_memory_limit(candidate_peak)?;
-        let mut candidates = reserved_vec::<Register>(candidate_count, "frame vocabulary closure")?;
+        memory.preflight_add(candidate_bytes, "frame vocabulary candidates")?;
+        let mut candidates =
+            reserved_vec_tracked::<Register>(memory, candidate_count, "frame vocabulary closure")?;
+        observation.vocabulary_closure_peak_capacity_bytes = observation
+            .vocabulary_closure_peak_capacity_bytes
+            .max(memory.peak_bytes);
         spend_work(observation, observation.canonical_instructions)?;
         spend_work(observation, observation.cfg_actions)?;
         for node in execution
@@ -1426,12 +1762,18 @@ fn close_vocabulary_under_frame_mappings(
             }
         }
         spend_sort_and_dedup_work(observation, candidates.len())?;
-        candidates.sort_by_key(|register| register_key(*register));
-        candidates.dedup();
+        canonicalize_registers(&mut candidates);
         spend_binary_search_work(observation, registers.len(), candidates.len())?;
         spend_work(observation, candidates.len())?;
         candidates.retain(|register| register_index(registers, *register).is_none());
         if candidates.is_empty() {
+            let candidate_capacity_bytes =
+                vec_capacity_bytes(&candidates, "frame vocabulary candidates")?;
+            drop(candidates);
+            memory.release(
+                candidate_capacity_bytes,
+                "frame vocabulary candidate release",
+            )?;
             return Ok(());
         }
 
@@ -1441,31 +1783,37 @@ fn close_vocabulary_under_frame_mappings(
             },
         )?;
         let next_bytes = checked_bytes::<Register>(next_len, "frame-closed vocabulary")?;
-        let peak = frame_extension_peak_requested_bytes(
-            observation.observation_owner_bytes,
-            registers.capacity(),
-            candidates.capacity(),
-            next_len,
-        )?;
-        observation.vocabulary_closure_peak_requested_bytes = observation
-            .vocabulary_closure_peak_requested_bytes
-            .max(peak);
-        observation.total_requested_bytes = observation.total_requested_bytes.max(peak);
-        check_memory_limit(peak)?;
-
         let requested_bytes = next_bytes;
-        registers.try_reserve_exact(candidates.len()).map_err(|_| {
-            BackendDataflowAnalysisBlocker::AllocationUnavailable {
-                region: "frame-closed vocabulary",
-                requested_bytes,
-            }
-        })?;
+        let old_register_bytes = vec_capacity_bytes(registers, "register vocabulary capacity")?;
+        if next_len > registers.capacity() {
+            memory.preflight_add(requested_bytes, "frame-closed vocabulary")?;
+            registers.try_reserve_exact(candidates.len()).map_err(|_| {
+                BackendDataflowAnalysisBlocker::AllocationUnavailable {
+                    region: "frame-closed vocabulary",
+                    requested_bytes,
+                }
+            })?;
+            let new_register_bytes = vec_capacity_bytes(registers, "register vocabulary capacity")?;
+            memory.replace_after_reallocation(
+                old_register_bytes,
+                new_register_bytes,
+                "frame-closed vocabulary",
+            )?;
+        }
+        observation.vocabulary_closure_peak_capacity_bytes = observation
+            .vocabulary_closure_peak_capacity_bytes
+            .max(memory.peak_bytes);
         let added = candidates.len();
+        let candidate_capacity_bytes =
+            vec_capacity_bytes(&candidates, "frame vocabulary candidates")?;
         spend_work(observation, added)?;
         registers.extend(candidates);
         spend_sort_and_dedup_work(observation, registers.len())?;
-        registers.sort_by_key(|register| register_key(*register));
-        registers.dedup();
+        canonicalize_registers(registers);
+        memory.release(
+            candidate_capacity_bytes,
+            "frame vocabulary candidate release",
+        )?;
         debug_assert_eq!(registers.len(), next_len);
         observation.vocabulary_closure_entries = observation
             .vocabulary_closure_entries
@@ -1506,37 +1854,6 @@ fn closure_source_y(
         | FrameTransfer::Trim { .. }
         | FrameTransfer::ProofDependent { .. } => Ok(None),
     }
-}
-
-fn frame_extension_peak_requested_bytes(
-    observation_owner_bytes: usize,
-    current_capacity: usize,
-    candidate_capacity: usize,
-    next_len: usize,
-) -> Result<usize, BackendDataflowAnalysisBlocker> {
-    let current_bytes =
-        checked_bytes::<Register>(current_capacity, "register vocabulary capacity")?;
-    let candidate_bytes =
-        checked_bytes::<Register>(candidate_capacity, "frame vocabulary candidates")?;
-    let next_allocation_bytes = if next_len > current_capacity {
-        checked_bytes::<Register>(next_len, "frame-closed vocabulary")?
-    } else {
-        0
-    };
-    [
-        observation_owner_bytes,
-        current_bytes,
-        candidate_bytes,
-        next_allocation_bytes,
-    ]
-    .into_iter()
-    .try_fold(0usize, |total, bytes| {
-        total
-            .checked_add(bytes)
-            .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow {
-                region: "frame vocabulary closure",
-            })
-    })
 }
 
 fn transfer_defines(
@@ -1675,6 +1992,15 @@ fn register_key(register: Register) -> (u8, u16) {
     }
 }
 
+fn canonicalize_registers(registers: &mut Vec<Register>) {
+    // `register_key` is injective, so equal sort keys are identical values.
+    // Unstable ordering therefore cannot affect the canonical deduplicated
+    // X-then-Y sequence, and unlike stable slice sorting it allocates no
+    // scratch buffer.
+    registers.sort_unstable_by_key(|register| register_key(*register));
+    registers.dedup();
+}
+
 fn register_index(registers: &[Register], register: Register) -> Option<usize> {
     let key = register_key(register);
     registers
@@ -1806,30 +2132,22 @@ fn checked_bytes<T>(
 }
 
 fn check_memory_limit(bytes: usize) -> Result<(), BackendDataflowAnalysisBlocker> {
-    if bytes > MAX_ANALYSIS_REQUESTED_BYTES {
+    if bytes > MAX_ANALYSIS_STORAGE_BYTES {
         return Err(
             BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
                 requested_bytes: bytes,
-                limit_bytes: MAX_ANALYSIS_REQUESTED_BYTES,
+                limit_bytes: MAX_ANALYSIS_STORAGE_BYTES,
             },
         );
     }
     Ok(())
 }
 
-fn add_requested_memory(
-    observation: &mut BackendDataflowObservation,
-    bytes: usize,
+fn vec_capacity_bytes<T>(
+    values: &Vec<T>,
     region: &'static str,
-) -> Result<(), BackendDataflowAnalysisBlocker> {
-    let requested = observation
-        .retained_requested_bytes
-        .checked_add(bytes)
-        .ok_or(BackendDataflowAnalysisBlocker::RequestedMemoryOverflow { region })?;
-    observation.total_requested_bytes = observation.total_requested_bytes.max(requested);
-    check_memory_limit(requested)?;
-    observation.retained_requested_bytes = requested;
-    Ok(())
+) -> Result<usize, BackendDataflowAnalysisBlocker> {
+    checked_bytes::<T>(values.capacity(), region)
 }
 
 fn reserved_vec<T>(
@@ -1847,10 +2165,29 @@ fn reserved_vec<T>(
     Ok(values)
 }
 
-fn counter_overflow(
+fn reserved_vec_tracked<T>(
+    memory: &mut AnalysisMemoryLedger,
+    count: usize,
+    region: &'static str,
+) -> Result<Vec<T>, BackendDataflowAnalysisBlocker> {
+    let requested_bytes = checked_bytes::<T>(count, region)?;
+    memory.preflight_add(requested_bytes, region)?;
+    #[cfg(test)]
+    if memory.should_fail_reservation(region, requested_bytes) {
+        return Err(BackendDataflowAnalysisBlocker::AllocationUnavailable {
+            region,
+            requested_bytes,
+        });
+    }
+    let values = reserved_vec(count, region)?;
+    memory.retain_after_reservation(vec_capacity_bytes(&values, region)?, region)?;
+    Ok(values)
+}
+
+fn counter_overflow<T>(
     observation: &mut BackendDataflowObservation,
     quantity: &'static str,
-) -> Result<Box<[BackendDataflowSiteRoots]>, BackendDataflowAnalysisRejection> {
+) -> Result<T, BackendDataflowAnalysisRejection> {
     observation.analysis_blockers = 1;
     observation.omitted_analysis_blockers = 0;
     Err(BackendDataflowAnalysisRejection {
@@ -2023,12 +2360,17 @@ mod tests {
         assert_eq!(observation.backend_dataflow_sites, 1);
         assert_eq!(observation.roots_emitted, 3);
         assert!(observation.register_vocabulary_entries < 8);
-        assert!(observation.total_requested_bytes <= MAX_ANALYSIS_REQUESTED_BYTES);
+        assert!(observation.peak_capacity_bytes <= MAX_ANALYSIS_STORAGE_BYTES);
+        assert!(observation.peak_capacity_bytes >= observation.retained_capacity_bytes);
+        assert!(
+            observation.peak_capacity_bytes >= observation.vocabulary_closure_peak_capacity_bytes
+        );
         assert_eq!(
-            observation.total_requested_bytes,
-            observation
-                .vocabulary_closure_peak_requested_bytes
-                .max(observation.retained_requested_bytes)
+            observation.retained_capacity_bytes,
+            observation.observation_owner_bytes
+                + observation.output_owner_capacity_bytes
+                + observation.output_root_capacity_bytes,
+            "final retained storage is exactly the observation and returned sites"
         );
         assert!(observation.live_in_bitset_requested_bytes > 0);
         assert_eq!(
@@ -2041,6 +2383,112 @@ mod tests {
         );
         assert!(observation.partial_result_owner_requested_bytes > 0);
         assert!(observation.partial_result_payload_requested_bytes > 0);
+    }
+
+    #[test]
+    fn exact_peak_budget_separates_analysis_and_partial_result_lifetimes() {
+        let execution = fixture_execution("trace_events", "send_msg", 2);
+        let baseline = audit_backend_dataflow(&execution);
+        incomplete_schema(&baseline);
+        let baseline_observation = baseline.observation();
+        let exact_peak = baseline_observation.peak_capacity_bytes;
+        let formerly_double_charged = baseline_observation
+            .analysis_phase_capacity_bytes
+            .checked_add(baseline_observation.partial_result_owner_capacity_bytes)
+            .and_then(|bytes| {
+                bytes.checked_add(baseline_observation.partial_result_payload_capacity_bytes)
+            })
+            .expect("fixture accounting sum");
+
+        assert!(
+            formerly_double_charged > exact_peak,
+            "the regression fixture must distinguish sequential phase storage"
+        );
+        let exact = audit_backend_dataflow_with_memory_limit(&execution, exact_peak);
+        incomplete_schema(&exact);
+        assert_eq!(exact.observation().peak_capacity_bytes, exact_peak);
+
+        let below_peak = audit_backend_dataflow_with_memory_limit(&execution, exact_peak - 1);
+        let BackendDataflowAuditFailure::Analysis(rejection) = below_peak.failure() else {
+            panic!("a genuinely excessive simultaneous peak must fail closed");
+        };
+        let BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
+            requested_bytes,
+            limit_bytes,
+        } = rejection.primary()
+        else {
+            panic!("below-peak audit must report its exact memory request");
+        };
+        assert!(*requested_bytes > *limit_bytes && *limit_bytes == exact_peak - 1);
+        assert_eq!(
+            below_peak.observation().retained_capacity_bytes,
+            below_peak.observation().observation_owner_bytes
+                + below_peak.observation().output_owner_capacity_bytes
+                + below_peak.observation().output_root_capacity_bytes,
+            "failure observations must not retain dropped phase storage"
+        );
+    }
+
+    #[test]
+    fn partial_root_clone_failure_retains_only_completed_site_output() {
+        let execution = fixture_execution("bif_reduction_cost", "reds", 1);
+        let baseline = audit_backend_dataflow(&execution);
+        incomplete_schema(&baseline);
+        assert!(
+            baseline
+                .sites()
+                .iter()
+                .filter(|site| !site.roots().is_empty())
+                .count()
+                >= 2,
+            "the fixture must reach more than one non-empty partial root clone"
+        );
+
+        let observation = BackendDataflowObservation::new(&execution);
+        let mut memory = AnalysisMemoryLedger::new(
+            observation.observation_owner_bytes,
+            MAX_ANALYSIS_STORAGE_BYTES,
+        );
+        memory.inject_reservation_failure("partial backend roots", 1);
+        let rejected = audit_backend_dataflow_with_ledger(&execution, observation, memory);
+
+        let BackendDataflowAuditFailure::Analysis(rejection) = rejected.failure() else {
+            panic!("the injected partial clone failure must reject analysis");
+        };
+        assert!(matches!(
+            rejection.primary(),
+            BackendDataflowAnalysisBlocker::AllocationUnavailable {
+                region: "partial backend roots",
+                requested_bytes,
+            } if *requested_bytes > 0
+        ));
+        assert_eq!(
+            rejected.sites(),
+            baseline.sites(),
+            "a partial-result failure must return every completed backend site"
+        );
+
+        let observation = rejected.observation();
+        let returned_site_bytes = observation
+            .observation_owner_bytes
+            .checked_add(observation.output_owner_capacity_bytes)
+            .and_then(|bytes| bytes.checked_add(observation.output_root_capacity_bytes))
+            .expect("returned site capacity sum");
+        let abandoned_partial_bytes = observation
+            .partial_result_owner_capacity_bytes
+            .checked_add(observation.partial_result_payload_capacity_bytes)
+            .expect("partial allocation capacity sum");
+        assert!(observation.partial_result_owner_capacity_bytes > 0);
+        assert!(observation.partial_result_payload_capacity_bytes > 0);
+        assert_eq!(observation.partial_phase_capacity_bytes, 0);
+        assert_eq!(observation.retained_capacity_bytes, returned_site_bytes);
+        assert!(
+            observation.peak_capacity_bytes
+                >= returned_site_bytes
+                    .checked_add(abandoned_partial_bytes)
+                    .expect("partial clone peak sum")
+        );
+        assert!(observation.peak_capacity_bytes >= observation.analysis_phase_capacity_bytes);
     }
 
     #[test]
@@ -2125,6 +2573,11 @@ mod tests {
         assert!(audit.observation().omitted_analysis_blockers > 0);
         assert!(audit.sites().is_empty());
         assert_eq!(audit.observation().live_in_bitset_requested_bytes, 0);
+        assert_eq!(
+            audit.observation().retained_capacity_bytes,
+            audit.observation().observation_owner_bytes,
+            "failed analysis must not claim temporary storage after it drops"
+        );
 
         let proof = execution.unresolved_outcomes()[0].clone();
         let source = execution.instructions()[0].source;
@@ -2169,8 +2622,7 @@ mod tests {
             Register::Y(7),
             Register::X(u16::MAX),
         ];
-        registers.sort_by_key(|register| register_key(*register));
-        registers.dedup();
+        canonicalize_registers(&mut registers);
 
         assert_eq!(
             registers,
@@ -2183,28 +2635,128 @@ mod tests {
         );
         assert_eq!(registers.len().div_ceil(64), 1);
         assert!(matches!(
-            check_memory_limit(MAX_ANALYSIS_REQUESTED_BYTES + 1),
+            check_memory_limit(MAX_ANALYSIS_STORAGE_BYTES + 1),
             Err(BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
                 requested_bytes,
-                limit_bytes: MAX_ANALYSIS_REQUESTED_BYTES
-            }) if requested_bytes == MAX_ANALYSIS_REQUESTED_BYTES + 1
+                limit_bytes: MAX_ANALYSIS_STORAGE_BYTES
+            }) if requested_bytes == MAX_ANALYSIS_STORAGE_BYTES + 1
         ));
     }
 
     #[test]
-    fn frame_extension_peak_counts_only_a_real_reallocation_request() {
+    fn frame_extension_peak_counts_only_a_successful_reallocation() {
         let owner_bytes = 512;
         let register_bytes = size_of::<Register>();
+        let old_bytes = 8 * register_bytes;
+        let candidate_bytes = 2 * register_bytes;
+        let new_bytes = 11 * register_bytes;
+        let mut memory = AnalysisMemoryLedger::new(owner_bytes, usize::MAX);
+        memory
+            .retain_after_reservation(old_bytes, "test register vocabulary")
+            .expect("old register allocation fits");
+        memory
+            .retain_after_reservation(candidate_bytes, "test frame candidates")
+            .expect("candidate allocation fits");
 
+        memory
+            .replace_after_reallocation(old_bytes, old_bytes, "spare register capacity")
+            .expect("unchanged capacity needs no replacement allocation");
+        assert_eq!(memory.peak_bytes, owner_bytes + old_bytes + candidate_bytes);
+
+        memory
+            .replace_after_reallocation(old_bytes, new_bytes, "grown register capacity")
+            .expect("successful replacement fits");
         assert_eq!(
-            frame_extension_peak_requested_bytes(owner_bytes, 8, 2, 6)
-                .expect("spare-capacity peak"),
-            owner_bytes + (8 + 2) * register_bytes
+            memory.peak_bytes,
+            owner_bytes + old_bytes + candidate_bytes + new_bytes
         );
         assert_eq!(
-            frame_extension_peak_requested_bytes(owner_bytes, 8, 2, 11).expect("reallocation peak"),
-            owner_bytes + (8 + 2 + 11) * register_bytes
+            memory.retained_bytes,
+            owner_bytes + candidate_bytes + new_bytes
         );
+
+        let actual_peak = owner_bytes + old_bytes + candidate_bytes + new_bytes;
+        let mut rejected = AnalysisMemoryLedger::new(owner_bytes, actual_peak - 1);
+        rejected
+            .retain_after_reservation(old_bytes, "test register vocabulary")
+            .expect("old register allocation fits below replacement peak");
+        rejected
+            .retain_after_reservation(candidate_bytes, "test frame candidates")
+            .expect("candidate allocation fits below replacement peak");
+        assert!(
+            rejected
+                .replace_after_reallocation(old_bytes, new_bytes, "grown register capacity")
+                .is_err()
+        );
+        assert_eq!(
+            rejected.retained_bytes,
+            owner_bytes + old_bytes + candidate_bytes
+        );
+        assert_eq!(rejected.peak_bytes, actual_peak);
+    }
+
+    #[test]
+    fn memory_ledger_releases_fixed_storage_before_partial_results() {
+        const OWNER_BYTES: usize = 16;
+        const FIXED_BYTES: usize = 80;
+        const SITE_BYTES: usize = 24;
+        const PARTIAL_BYTES: usize = 30;
+        const LIMIT_BYTES: usize = 140;
+
+        let mut memory = AnalysisMemoryLedger::new(OWNER_BYTES, LIMIT_BYTES);
+        memory
+            .retain_after_reservation(FIXED_BYTES, "fixed test storage")
+            .expect("fixed analysis storage fits");
+        memory
+            .retain_after_reservation(SITE_BYTES, "site test storage")
+            .expect("sites coexist with fixed analysis storage");
+
+        assert!(matches!(
+            memory.preflight_add(PARTIAL_BYTES, "partial test storage"),
+            Err(
+                BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
+                    requested_bytes: 150,
+                    limit_bytes: LIMIT_BYTES,
+                }
+            )
+        ));
+        assert_eq!(memory.retained_bytes, 120);
+
+        memory
+            .release(FIXED_BYTES, "fixed test storage release")
+            .expect("fixed storage remains charged exactly once");
+        memory
+            .preflight_add(PARTIAL_BYTES, "partial test storage")
+            .expect("partial results fit after fixed analysis storage drops");
+        memory
+            .retain_after_reservation(PARTIAL_BYTES, "partial test storage")
+            .expect("successful reservation becomes retained storage");
+        assert_eq!(memory.retained_bytes, 70);
+        assert_eq!(memory.peak_bytes, 120);
+
+        assert!(matches!(
+            memory.preflight_add(71, "excessive simultaneous storage"),
+            Err(
+                BackendDataflowAnalysisBlocker::RequestedMemoryLimitExceeded {
+                    requested_bytes: 141,
+                    limit_bytes: LIMIT_BYTES,
+                }
+            )
+        ));
+        assert_eq!(memory.retained_bytes, 70);
+        assert!(
+            memory
+                .retain_after_reservation(71, "over-capacity successful reserve")
+                .is_err()
+        );
+        assert_eq!(memory.retained_bytes, 70);
+        assert_eq!(memory.peak_bytes, 141);
+
+        memory
+            .release(PARTIAL_BYTES, "partial test storage release")
+            .expect("temporary partial results remain charged exactly once");
+        assert_eq!(memory.retained_bytes, OWNER_BYTES + SITE_BYTES);
+        assert_eq!(memory.peak_bytes, 141);
     }
 
     #[test]
@@ -2232,9 +2784,25 @@ mod tests {
         let execution = fixture_execution("bif_reduction_cost", "reds", 1);
         let mut registers = vec![Register::Y(0)];
         let mut observation = BackendDataflowObservation::new(&execution);
+        let mut memory = AnalysisMemoryLedger::new(
+            observation.observation_owner_bytes,
+            MAX_ANALYSIS_STORAGE_BYTES,
+        );
+        memory
+            .retain_after_reservation(
+                vec_capacity_bytes(&registers, "test register vocabulary")
+                    .expect("test register allocation bytes"),
+                "test register vocabulary",
+            )
+            .expect("test register allocation fits");
 
-        close_vocabulary_under_frame_mappings(&execution, &mut registers, &mut observation)
-            .expect("checked trim closure");
+        close_vocabulary_under_frame_mappings(
+            &execution,
+            &mut registers,
+            &mut observation,
+            &mut memory,
+        )
+        .expect("checked trim closure");
 
         assert_eq!(
             registers,
@@ -2243,9 +2811,46 @@ mod tests {
         assert_eq!(observation.vocabulary_closure_entries, 2);
         assert_eq!(observation.vocabulary_closure_rounds, 2);
         assert!(observation.vocabulary_closure_visits > 0);
-        assert!(
-            observation.vocabulary_closure_peak_requested_bytes <= MAX_ANALYSIS_REQUESTED_BYTES
-        );
+        assert!(observation.vocabulary_closure_peak_capacity_bytes <= MAX_ANALYSIS_STORAGE_BYTES);
+    }
+
+    #[test]
+    fn vocabulary_closure_uses_spare_capacity_without_replacement_admission() {
+        let execution = fixture_execution("bif_reduction_cost", "reds", 1);
+
+        let run = |limit_bytes| {
+            let mut registers = Vec::with_capacity(3);
+            registers.push(Register::Y(0));
+            let initial_capacity = registers.capacity();
+            let mut observation = BackendDataflowObservation::new(&execution);
+            let mut memory =
+                AnalysisMemoryLedger::new(observation.observation_owner_bytes, limit_bytes);
+            memory
+                .retain_after_reservation(
+                    vec_capacity_bytes(&registers, "test register vocabulary")
+                        .expect("test register capacity bytes"),
+                    "test register vocabulary",
+                )
+                .expect("test register vocabulary fits");
+            close_vocabulary_under_frame_mappings(
+                &execution,
+                &mut registers,
+                &mut observation,
+                &mut memory,
+            )
+            .expect("spare-capacity closure must not request a replacement buffer");
+            assert_eq!(registers.capacity(), initial_capacity);
+            assert_eq!(
+                registers,
+                vec![Register::Y(0), Register::Y(1), Register::Y(2)]
+            );
+            memory
+        };
+
+        let baseline = run(usize::MAX);
+        let exact_peak = baseline.peak_bytes;
+        let bounded = run(exact_peak);
+        assert_eq!(bounded.peak_bytes, exact_peak);
     }
 
     #[test]
@@ -2396,8 +3001,22 @@ mod tests {
         ));
 
         let mut registers = vec![Register::Y(3)];
-        close_vocabulary_under_frame_mappings(&execution, &mut registers, &mut observation)
-            .expect("restore closure maps only valid overlap");
+        let register_bytes = vec_capacity_bytes(&registers, "test register vocabulary")
+            .expect("test register allocation bytes");
+        let mut memory = AnalysisMemoryLedger::new(
+            observation.observation_owner_bytes,
+            MAX_ANALYSIS_STORAGE_BYTES,
+        );
+        memory
+            .retain_after_reservation(register_bytes, "test register vocabulary")
+            .expect("test register allocation fits");
+        close_vocabulary_under_frame_mappings(
+            &execution,
+            &mut registers,
+            &mut observation,
+            &mut memory,
+        )
+        .expect("restore closure maps only valid overlap");
         assert!(registers.contains(&Register::Y(1)));
     }
 }

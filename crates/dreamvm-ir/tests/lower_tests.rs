@@ -2492,12 +2492,12 @@ fn catch_end_fixture_reports_collector_safe_conditional_sparse_statepoints() {
             LivenessInput {
                 subsite: InstructionSubsite::CatchEndStacktrace,
                 reason: StatepointReason::OpaqueRuntime,
-                roots: StatepointRoots::Exact(Box::from([Register::X(1), Register::X(2),])),
+                roots: StatepointRoots::Exact(vec![Register::X(1), Register::X(2)]),
             },
             LivenessInput {
                 subsite: InstructionSubsite::CatchEndExitTuple,
                 reason: StatepointReason::GarbageCollection,
-                roots: StatepointRoots::Exact(Box::from([Register::X(1)])),
+                roots: StatepointRoots::Exact(vec![Register::X(1)]),
             },
         ]
     );

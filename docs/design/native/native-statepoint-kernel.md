@@ -1133,9 +1133,14 @@ always passed to the complete verifier with every later compiler evidence
 family absent, so this slice can return only a typed rejection. That boundary
 collects real coverage without creating a second admission path.
 Its work bound covers every producer-owned unbounded scan, search, sort,
-fixed-point iteration, and packaging pass. Its requested-memory peak separates
-transient frame-mapping closure from concurrently retained analysis and output
-storage.
+fixed-point iteration, and packaging pass. Logical payload is preflighted
+before allocation. The enforced memory peak then charges allocator-visible
+collection capacity after each successful reservation, remains monotonic, and
+separates transient frame-mapping closure and fixed analysis storage from the
+later verifier-only partial-result phase. Current retained storage drops at
+real owner-drop boundaries without reducing the recorded peak. Vector-backed
+outputs retain exposed capacity across those boundaries, avoiding an
+infallible shrink allocation.
 
 ### Descriptor invariants
 

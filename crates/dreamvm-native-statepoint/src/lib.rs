@@ -627,7 +627,7 @@ struct CompilerDataflowRootResult {
     source: InstructionSource,
     subsite: InstructionSubsite,
     timing: CompilerDataflowRootTiming,
-    roots: Box<[Register]>,
+    roots: Vec<Register>,
 }
 
 /// Exact semantic phase owned by compiler dataflow roots.
@@ -639,7 +639,7 @@ enum CompilerDataflowRootTiming {
 
 #[cfg(test)]
 impl CompilerDataflowRootResult {
-    fn exact(statepoint: &ExecutionStatepoint, roots: impl Into<Box<[Register]>>) -> Self {
+    fn exact(statepoint: &ExecutionStatepoint, roots: impl Into<Vec<Register>>) -> Self {
         Self {
             source: statepoint.source,
             subsite: statepoint.subsite,
@@ -3981,10 +3981,10 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert!(sparse.iter().any(|statepoint| {
-            statepoint.roots == StatepointRoots::Exact(Box::from([Register::X(1), Register::X(2)]))
+            statepoint.roots == StatepointRoots::Exact(vec![Register::X(1), Register::X(2)])
         }));
         assert!(sparse.iter().any(|statepoint| {
-            statepoint.roots == StatepointRoots::Exact(Box::from([Register::X(1)]))
+            statepoint.roots == StatepointRoots::Exact(vec![Register::X(1)])
         }));
         assert!(sparse.iter().all(|statepoint| match &statepoint.roots {
             StatepointRoots::Exact(roots) => !roots.contains(&Register::X(0)),

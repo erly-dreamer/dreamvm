@@ -222,7 +222,7 @@ pub enum StatepointRoots {
     /// The opcode declares the exact live prefix `X(0)..X(n)`.
     LiveXPrefix(u32),
     /// The opcode declares an exact, potentially sparse register root set.
-    Exact(Box<[Register]>),
+    Exact(Vec<Register>),
 }
 
 /// One exact liveness input at an instruction or command subsite.
@@ -1548,12 +1548,12 @@ impl Instruction {
                 visit(LivenessInput {
                     subsite: InstructionSubsite::CatchEndStacktrace,
                     reason: StatepointReason::OpaqueRuntime,
-                    roots: StatepointRoots::Exact(Box::from([Register::X(1), Register::X(2)])),
+                    roots: StatepointRoots::Exact(vec![Register::X(1), Register::X(2)]),
                 });
                 visit(LivenessInput {
                     subsite: InstructionSubsite::CatchEndExitTuple,
                     reason: StatepointReason::GarbageCollection,
-                    roots: StatepointRoots::Exact(Box::from([Register::X(1)])),
+                    roots: StatepointRoots::Exact(vec![Register::X(1)]),
                 });
             }
             Instruction::Call { .. }
