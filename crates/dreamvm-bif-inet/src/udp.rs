@@ -50,7 +50,7 @@
 //! - Multicast setopts via `inet:setopts/2`
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io::{IoSlice, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -144,6 +144,35 @@ pub(crate) struct UdpInner {
     /// Wakes an active reader so a live receive-control option change takes
     /// effect before the next datagram is consumed.
     receive_control_changed: Arc<tokio::sync::Notify>,
+    /// Live active-mode delivery budget for the reader task: `-1` unlimited
+    /// (`{active, true}`), `0` passive, `N > 0` datagrams still deliverable.
+    ///
+    /// The datagram counterpart of [`crate::resource::SocketInner::active_budget`].
+    /// A TCP reader may keep draining the descriptor while passive because the
+    /// bytes it reads stay in the shared `recv_buf` a passive `recv` also reads
+    /// from. A datagram has no such shared holding area -- once `recvfrom(2)`
+    /// consumes it, it is out of the kernel queue -- so a UDP reader that kept
+    /// reading past an `{active, false}` `setopts` swallowed exactly the
+    /// datagrams the following `gen_udp:recv/3` was waiting for. The reader
+    /// therefore *parks* on a zero budget, leaving the datagram in the kernel
+    /// receive queue where the passive path finds it, which is also where OTP's
+    /// driver leaves it: `inet_drv.c` deselects `FD_READ` on a passive
+    /// descriptor and re-selects on the next `recv` command.
+    pub(crate) active_budget: Arc<std::sync::atomic::AtomicI64>,
+    /// Wakes a parked reader when [`Self::active_budget`] changes, so a
+    /// re-arm to an active mode resumes reading without waiting for a datagram
+    /// that the parked reader is not watching for.
+    arm_changed: Arc<tokio::sync::Notify>,
+    /// Datagrams the reader had already taken off the descriptor when the
+    /// socket went passive underneath it.
+    ///
+    /// The budget is re-read *after* the receive completes, so the one datagram
+    /// that can be in flight across an `{active, false}` `setopts` is handed to
+    /// the passive path here instead of being pushed into a delivery channel
+    /// that a passive registration no longer drains. Bounded by construction:
+    /// the reader parks immediately afterwards, so at most one datagram per
+    /// active-to-passive transition lands here.
+    parked: Arc<Mutex<VecDeque<ReceivedDatagram>>>,
     /// Reusable receive buffer for the passive path.
     ///
     /// A datagram has to land somewhere `recvfrom(2)` can write, and the
@@ -190,6 +219,67 @@ impl UdpInner {
                 .fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
         }
         self.receive_control_changed.notify_one();
+    }
+
+    /// Publish the reader's delivery budget for `mode` and wake a parked
+    /// reader. Called on every arm and re-arm, including the transition to
+    /// `Passive`, which is what makes the reader stop draining the descriptor.
+    pub(crate) fn arm_budget(&self, mode: ActiveMode) {
+        self.active_budget.store(
+            crate::resource::active_budget_for(mode),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.arm_changed.notify_one();
+    }
+
+    /// Hand a datagram the reader took off the descriptor to the passive path.
+    fn park_datagram(&self, datagram: ReceivedDatagram) {
+        self.parked
+            .lock()
+            .expect("udp parked-datagram mutex poisoned")
+            .push_back(datagram);
+    }
+
+    /// Take the oldest datagram a reader parked on an active-to-passive
+    /// transition, if any. The passive receive consults this before touching
+    /// the descriptor so the in-flight datagram keeps its arrival order.
+    fn take_parked(&self) -> Option<ReceivedDatagram> {
+        self.parked
+            .lock()
+            .expect("udp parked-datagram mutex poisoned")
+            .pop_front()
+    }
+
+    /// Build the delivery message for one received datagram, honouring the live
+    /// `{deliver, _}`, `{mode, _}`, and `{header, _}` options.
+    fn datagram_message(
+        &self,
+        (peer, ancillary, data): ReceivedDatagram,
+    ) -> socket_delivery::SocketMessage {
+        let port_peer_prefix = encode_udp_port_peer(&peer);
+        let from = match peer {
+            Endpoint::Inet(addr) => DatagramFrom::Inet(addr),
+            Endpoint::Unix(path) => DatagramFrom::Unix(path),
+        };
+        // Read the live `{mode, _}` flag so a `setopts({mode, _})` mid-stream
+        // is honoured on the next datagram.
+        let list_mode = !self.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
+        if self.deliver_term.load(std::sync::atomic::Ordering::Relaxed) {
+            socket_delivery::SocketMessage::Datagram {
+                from,
+                data,
+                ancillary,
+                list: list_mode,
+            }
+        } else {
+            let mut raw = port_peer_prefix;
+            raw.extend_from_slice(&data);
+            socket_delivery::SocketMessage::PortData {
+                data: raw,
+                list: list_mode,
+                header: self.header.load(std::sync::atomic::Ordering::Relaxed),
+            }
+        }
     }
 }
 
@@ -257,6 +347,9 @@ impl UdpSocketState {
                 stats,
                 receive_control: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 receive_control_changed: Arc::new(tokio::sync::Notify::new()),
+                active_budget: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                arm_changed: Arc::new(tokio::sync::Notify::new()),
+                parked: Arc::new(Mutex::new(VecDeque::new())),
                 recv_scratch: Arc::new(TokioMutex::new(recv_buffer())),
             },
             owner: Mutex::new(owner),
@@ -999,45 +1092,68 @@ fn spawn_udp_reader(
         // a `select!` arm leaves the buffer untouched: a datagram is consumed
         // by a single syscall, so there is no partially-read state to carry.
         let mut scratch = recv_buffer();
-        loop {
+        'reader: loop {
+            use std::sync::atomic::Ordering;
+
+            // Passive: do not touch the descriptor. The datagrams stay in the
+            // kernel receive queue, which is where `gen_udp:recv/2,3` reads
+            // them from and where OTP's driver leaves them while the port is
+            // passive. Wait for a re-arm (or close) instead.
+            if inner.active_budget.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.notified() => break,
+                    _ = inner.arm_changed.notified() => continue,
+                }
+            }
+
+            // Re-armed active with a datagram parked by the previous passive
+            // window: deliver it before reading a newer one, so arrival order
+            // across the transition is preserved. Each parked datagram spends
+            // one credit exactly as a fresh receive would.
+            loop {
+                let budget = inner.active_budget.load(Ordering::SeqCst);
+                if budget == 0 {
+                    continue 'reader;
+                }
+                let Some(datagram) = inner.take_parked() else {
+                    break;
+                };
+                if budget > 0 {
+                    inner.active_budget.store(budget - 1, Ordering::SeqCst);
+                }
+                if tx.send(inner.datagram_message(datagram)).is_err() {
+                    break 'reader;
+                }
+                waker.wake();
+            }
+
             let receive_control = inner.receives_control();
             let recv_result = tokio::select! {
                 biased;
                 _ = shutdown.notified() => break,
+                _ = inner.arm_changed.notified() => continue,
                 _ = inner.receive_control_changed.notified() => continue,
                 r = udp_recv_datagram(&socket_arc, receive_control, &mut scratch) => r,
             };
             match recv_result {
-                Ok((peer, ancillary, data)) => {
-                    let port_peer_prefix = encode_udp_port_peer(&peer);
-                    let from = match peer {
-                        Endpoint::Inet(addr) => DatagramFrom::Inet(addr),
-                        Endpoint::Unix(path) => DatagramFrom::Unix(path),
-                    };
-                    inner.stats.record_recv(data.len());
-                    // Read the live `{mode, _}` flag so a `setopts({mode, _})`
-                    // mid-stream is honoured on the next datagram.
-                    let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
-                    let msg = if inner
-                        .deliver_term
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        socket_delivery::SocketMessage::Datagram {
-                            from,
-                            data,
-                            ancillary,
-                            list: list_mode,
-                        }
-                    } else {
-                        let mut raw = port_peer_prefix;
-                        raw.extend_from_slice(&data);
-                        socket_delivery::SocketMessage::PortData {
-                            data: raw,
-                            list: list_mode,
-                            header: inner.header.load(std::sync::atomic::Ordering::Relaxed),
-                        }
-                    };
-                    if tx.send(msg).is_err() {
+                Ok(datagram) => {
+                    inner.stats.record_recv(datagram.2.len());
+                    // Re-read the budget now that the datagram is off the
+                    // descriptor: a `setopts({active, false})` may have landed
+                    // while this receive was in flight. Pushing it into the
+                    // delivery channel then would strand it, because a passive
+                    // registration is not drained. Park it for the passive
+                    // receive instead.
+                    let budget = inner.active_budget.load(Ordering::SeqCst);
+                    if budget == 0 {
+                        inner.park_datagram(datagram);
+                        continue;
+                    }
+                    if budget > 0 {
+                        inner.active_budget.store(budget - 1, Ordering::SeqCst);
+                    }
+                    if tx.send(inner.datagram_message(datagram)).is_err() {
                         break;
                     }
                     // Wake a parked scheduler so it drains this datagram
@@ -2250,6 +2366,13 @@ async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
 ) -> Result<ReceivedDatagram, std::io::Error> {
+    // A datagram the active-mode reader had already taken off the descriptor
+    // when the socket went passive underneath it comes first: it arrived before
+    // anything still queued in the kernel, and it is already counted in
+    // `stats`.
+    if let Some(datagram) = inner.take_parked() {
+        return Ok(datagram);
+    }
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
@@ -2779,11 +2902,20 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                 } else {
                     apply_udp_active_mode_inner(socket_term, next_mode, pid.clone())?;
                 }
-            } else if let Some(id) = res
-                .with_value(|us| us.delivery_id())
-                .map_err(|_| badarg())?
-            {
-                socket_delivery::arm(id, next_mode, pid.clone(), None);
+            } else {
+                if let Some(id) = res
+                    .with_value(|us| us.delivery_id())
+                    .map_err(|_| badarg())?
+                {
+                    socket_delivery::arm(id, next_mode, pid.clone(), None);
+                }
+                // Park the datagram reader. Without this it keeps draining the
+                // descriptor, and every datagram it takes is one the following
+                // `gen_udp:recv/2,3` never sees. SCTP runs its own reader and
+                // does not consult this budget.
+                if !is_sctp {
+                    inner.arm_budget(next_mode);
+                }
             }
             if notify_passive {
                 socket_delivery::notify_passive(pid, socket_term.clone(), kind);
@@ -3184,6 +3316,9 @@ fn apply_udp_active_mode_inner(
 
     if let Some(id) = existing_id {
         socket_delivery::arm(id, mode, owner, None);
+        // Publish the reader's budget after the registry accepts the arm, then
+        // wake it: a reader parked on the previous passive window resumes here.
+        inner.arm_budget(mode);
         return Ok(());
     }
 
@@ -3193,6 +3328,8 @@ fn apply_udp_active_mode_inner(
     let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Udp)
         .ok_or_else(badarg)?;
     socket_delivery::arm(id, mode, owner, Some(rx));
+    // Seed the reader's delivery budget before it starts reading.
+    inner.arm_budget(mode);
     spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
     res.with_value(|us| us.set_delivery_id(id))
         .map_err(|_| badarg())?;
