@@ -51,6 +51,10 @@ The current portfolio is:
   adopt the upstream test corpora as a conformance oracle fetched by immutable
   commit, make engine identity explicit so no differential can compare DREAM
   against itself, and give each test tier one question and one budget.
+- [Conformance corpus breadth](conformance-corpus-breadth.md): run every
+  feasible upstream suite rather than a token subset, generate the per-language
+  status and the user-facing support matrix from the baselines, and reach the
+  ecosystem packages that decide whether real code has a good time on DREAM.
 
 The process-convergence plan is the high-priority Rust interop consumer of the
 runtime plan's term, resident, statepoint, and binding authorities. The AOT arc

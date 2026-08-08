@@ -458,6 +458,18 @@ first, and then rebuild DREAM against the result.
   their own `corpus` table then, so running an older release's own suites
   needs no new mechanism.
 
+- **`gleam_stdlib` codegen and FFI are entirely uncovered.** The
+  `gleam-interop` example declares no dependencies at all (`packages = []` in
+  its manifest), so every Gleam test DREAM runs exercises the compiler's
+  codegen for hand-written modules plus a local Erlang FFI shim. Real Gleam
+  programs spend most of their time in `gleam_stdlib`, whose generated modules
+  are themselves a heavy Erlang FFI consumer (`binary`, `unicode`, `maps`,
+  `lists`, `re`). Adding the dependency to that example is the cheap fix and
+  the right first move: it covers the generated-module shapes and the FFI calls
+  without a new upstream version axis, a new runner, or a new per-case parser.
+  It is also a prerequisite for the `gleam-lang/stdlib` corpus rather than an
+  alternative to it: if the example cannot link stdlib, the corpus will not run
+  either. See `docs/plans/conformance-corpus-breadth.md`.
 - **Ejected example builds cache a vendored erly that nothing invalidates.**
   `dreamvm build --eject` extracts `dreamvm-cli`'s embedded source zip into
   `<eject>/.dreamvm/source/{dreamvm,erly}`, and the assembled workspace

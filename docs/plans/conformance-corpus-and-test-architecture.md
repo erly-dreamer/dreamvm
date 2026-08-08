@@ -105,8 +105,13 @@ budgets around it. A projection is not a measurement and is labelled as such.
       cone sparse-checkout, cached under the Cargo target directory. Measured
       cold: OTP 3.4s / 40M / 89 stdlib + 64 kernel suites, Elixir 1.6s / 6.7M /
       191 test files; warm 0.2s.
-- [ ] Add corpus re-resolution and baseline regeneration as `regen-canonical`
-      stages, so a bump stays one command.
+- [x] Add corpus re-resolution and baseline regeneration as `regen-canonical`
+      stages, so a bump stays one command. Refresh runs before the baselines
+      (which record against whatever commit it lands) and before
+      `check-version-stamps` (which fails on a tag that no longer derives from
+      the pin). The suite list is read from the committed baselines themselves
+      rather than carried separately — a second roster is a second place to
+      forget a suite, and that failure is silent.
 
 The peer rows already in the manifest can each carry a corpus table when the
 deferred matrix tier lands, so running an older OTP's own suites needs no new
@@ -139,10 +144,11 @@ mechanism.
       self-contained executable at all.
 - [x] Add the `snifs` system-info key. It gates every OTP suite's `error_info`
       testing, not just the one that surfaced it.
-- [ ] Land the `lists_SUITE` findings as register rows: the merge-path term
-      sharing gap, the absent literal-pool sharing, and the doctest execution
-      gap. Correct the compatibility matrix row that still calls `ct_peer` and
-      `ct_master` unparity when both are differential-locked.
+- [x] Land the `lists_SUITE` findings as register rows: the merge-path term
+      sharing gap, the absent literal-pool sharing, the doctest execution gap,
+      and the 33 BIF `error_info` mismatches. The compatibility matrix row that
+      called `ct_peer` and `ct_master` unparity is corrected; both are
+      differential-locked.
 
 ### Tier restructure
 
@@ -174,14 +180,30 @@ exists.
       rather than Common Test. `ExUnit.configure(trace: true)` is what makes a
       per-case baseline possible at all — the default output is a row of dots,
       which is the suite-level tally this tier exists to refuse.
-- [ ] **Gleam: pin `gleam-lang/stdlib` first, or decline.** The compiler
-      repository carries Rust tests, which are not a BEAM conformance oracle;
-      the useful corpus is a separate repository on its own version that
-      neither the manifest nor `mise.toml` pins. The real decision is therefore
-      whether to pin a second upstream version that no toolchain install
-      implies — not how to fetch it. Until that is made, a `[canonical.corpus.gleam]`
-      entry would have to invent a version literal, which is exactly what the
-      manifest's tag-derivation rule exists to prevent.
+- [x] **Gleam: not an `otp-matrix.toml` question at all.** Resolved by a
+      structural correction rather than by the cost argument this entry
+      originally carried. `[canonical]` pins the *toolchain*, and the corpora
+      under it are the toolchain's own test suites — `OTP-29.0.5`'s suites test
+      `OTP-29.0.5`, so their tags derive from the pin because they are the same
+      artifact. `gleam_stdlib`, like Phoenix, Ecto, and Rustler, is a different
+      kind of object: an ecosystem package expected to run unchanged across a
+      *range* of releases. That range is the package's published contract, not
+      drift to be eliminated, and filing it under `[canonical]` would encode
+      "this package belongs to OTP 29.0.5", which is false.
+
+      The earlier reasoning here was wrong at the root, and the way it was
+      wrong is worth keeping: it treated "independently versioned" as
+      disqualifying, which is inconsistent with what this repo already does.
+      Three committed `mix.lock` files pin 17 Hex packages by exact version and
+      content hash, `scripts/seed-hex-fixtures.sh` seeds them offline, and a
+      preflight prerequisite fails when one is absent. The manifest's real
+      invariant was never "one version axis" but *no orphan version literal
+      that nothing prompts anyone to bump*. An ecosystem entry satisfies it by
+      naming an in-tree anchor.
+
+      Ecosystem corpora are therefore in scope, in their own manifest with
+      their own rules. See [conformance corpus
+      breadth](conformance-corpus-breadth.md), which owns that work.
 
 ### Multi-VM harness
 

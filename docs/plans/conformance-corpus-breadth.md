@@ -1,0 +1,225 @@
+# Conformance corpus breadth
+
+Status: active.
+
+## Purpose
+
+The [conformance corpus tier](conformance-corpus-and-test-architecture.md) built
+the mechanism and proved it works. This plan owns the consequence: running
+everything feasible rather than a token subset, saying publicly which APIs DREAM
+supports and which it does not and why, and reaching the ecosystem packages that
+decide whether real code has a good time on DREAM.
+
+The [parity register](../reference/otp-parity-gaps.md) stays authoritative for
+what each deviation *is*; this plan feeds it and makes its residual measurable.
+
+## Outcome
+
+"How far along is DREAM?" has a generated answer per language rather than a
+hand-authored belief. A prospective user can read which APIs are supported,
+which are not, and why not — sourced from upstream's own suites rather than from
+what someone thought to claim. Divergence that only appears under DREAM is
+treated as a DREAM defect and found before a user finds it.
+
+## Why now
+
+The tier runs **two** suites. It has 153 OTP suites and 191 Elixir test files
+already materialized in its cache, and 104 more OTP suites one manifest edit
+away. The binding constraint is not policy, acquisition, or versioning — it is
+`locate_suite`'s hardcoded `for app in ["stdlib", "kernel"]`, which makes
+`erts/emulator/test` structurally unreachable.
+
+That directory is the emulator's own test suite: the people who define the
+behaviour DREAM reimplements, testing the thing DREAM reimplements. Two of its
+suites, run by hand against the existing recipe with no code changes, produced
+**nine divergences** — against four for the `lists_SUITE` run that justified
+building the tier at all:
+
+| Suite | C BEAM 29.0.5 | DREAM | Divergences |
+|---|---|---|---|
+| `bs_construct_SUITE` | 30 ok / 0 failed / 1 skipped | 24 ok / 6 failed / 1 skipped | 6 |
+| `num_bif_SUITE` | 10 ok / 0 failed | 7 ok / 3 failed | 3 |
+
+Two are already traced. `erts_debug:unaligned_bitstring/2` is missing on DREAM —
+OTP answers `<<"12">>`, DREAM exits — and causes two of the three `num_bif`
+failures. `num_bif_SUITE:t_float_to_string` fails with reason **`rust_panic`**,
+a Rust panic surfacing as a BEAM exception out of
+`rand:uniform() * math:pow(10, 50*rand:normal())`. It did not reproduce in a
+3,000-draw probe, so it is a rare-input path — the class hand-written tests
+never find, and a `resilience.md` violation rather than a parity row.
+
+These were measured against a binary that may not match committed main. They are
+directional until re-run through `cargo xtask corpus`.
+
+## Ordering principle
+
+Consume what is already reachable before acquiring more; acquire what needs no
+new mechanism before what does. Land the schema changes that get harder with
+scale *before* scaling. A projection is not a measurement and is labelled as
+such.
+
+## Packages
+
+### Schema and containment, before any widening
+
+These get materially more expensive to retrofit once hundreds of baselines
+exist, which is the whole reason they lead.
+
+- [ ] **Suite-level classification.** Per-case classification is reviewable at
+      four divergences and unenforceable at two thousand: the realistic failure
+      is someone bulk-stamping `OUT-OF-DOMAIN` to unblock CI, which converts the
+      tier's one discipline into a rubber stamp. A whole suite marked
+      OUT-OF-DOMAIN with one reason (`driver_SUITE`: ADR 0025) costs one human
+      decision, and per-case classification then applies only inside on-target
+      suites.
+- [ ] **`UNCLASSIFIED` fails `just integrity`.** Nothing currently enforces the
+      classification discipline that keeps a baseline from becoming the place
+      parity bugs retire. The integrity tier runs in 4.8s and already gates
+      `just gate`.
+- [ ] **Per-suite wall budget, recorded and enforced.** `lists_SUITE` took
+      minutes on DREAM because of one BIF at 115×. Sixty-nine more suites will
+      contain more of those, and some will look like hangs. nextest's
+      slow-timeout does not apply here — the corpus is an xtask, not a test
+      binary — so an unbounded run is the tier's first bad day.
+
+### Reach what is already on disk
+
+- [ ] **Baseline the cached-but-unrun suites**, cheapest first. `string_SUITE`,
+      `file_SUITE`, and `code_SUITE` are in the cache now and map onto the
+      compatibility matrix's thin `partial` rows for `string`, `file`, and
+      `code`. This is the cheapest coverage in the program: no acquisition, no
+      runner, no decision.
+- [ ] Same for the 191 Elixir test files, of which one is baselined.
+
+### Widen the OTP paths
+
+- [ ] **Add `erts/emulator/test` and `erts/test` to
+      `[canonical.corpus.otp].paths`.** No new runner, no new parser, no new
+      version axis — the tag already derives from the pin. Budget half a day,
+      not one line: `locate_suite` hardcodes `lib/{stdlib,kernel}/test`, and
+      `copy_suite_inputs` copies sibling helpers whose stem ends `_lib`, a
+      heuristic fitted to `lists_SUITE`'s `error_info_lib`. In erts the helpers
+      are `erts_test_utils.erl` (needed by 31 suites) and `trace_sessions.erl`
+      (13). Copy every sibling `.erl` that is not a `_SUITE`.
+- [ ] **Probe `ts_install_cth` against one C-data suite before widening.** It
+      calls `ts_lib:make_non_erlang(DataDir, Variables)`, which attempts to
+      *make* a data directory's C parts. 16 on-target erts suites have C data,
+      and whether that attempt fails cleanly, hangs, or poisons
+      `init_per_suite` is unverified on either engine. `binary_SUITE` is the
+      cheapest probe. If it hangs, the widening's first run looks like a broken
+      harness rather than a finding.
+- [ ] Then `lib/compiler/test` (49 suites). DREAM does not own the compiler, it
+      *runs* it, so these are the largest available bytecode-execution workload
+      and every failure is a DREAM failure by construction — no package-logic
+      confound at all.
+
+The erts triage, verified against the pinned commit: **19** hard OUT-OF-DOMAIN
+by construction (`driver`, `nif`, `dirty_nif`, `trace_nif`, `ddll`,
+`erl_drv_thread`, `async_ports`, `alloc`, `mtx`, `lcnt`, `dump`, `jit`, `lttng`,
+`estone`, `pseudoknot`, `smoke_test`, and `a`/`z`/`hello` which are CT ordering
+helpers); **69** pure Erlang with no `_data` C at all, runnable today; **14**
+mixed, which per-case verdicts contain because the C helper loads per case
+rather than in `init_per_suite`; **2** ambiguous. So 83 suites yield signal in
+whole or in part.
+
+### Generated status documents
+
+- [ ] **`cargo xtask corpus status` emits
+      `docs/reference/corpus-status-{otp,elixir,gleam}.md`** from the committed
+      baselines, with a staleness check in the integrity tier. Hand-maintained
+      status documents rot within two pin bumps — this project's own pitfall
+      list names that failure mode — and the baselines already carry the
+      verdicts and the classifications the document needs.
+- [ ] **Feed the user-facing compatibility matrix from the same data.** 86% of
+      `lists_SUITE`'s case names are literally a `lists` export (91% excluding
+      CT scaffolding), so the corpus yields near-per-function support statements
+      for free. The classification is what makes it publishable: OUT-OF-DOMAIN
+      renders as "DREAM does not do C-NIF ABI, by design, ADR 0025" — something
+      a user can plan around — where a bare `failed` reads as worse than the
+      current hand-authored doc. Granularity varies by suite: suites naming
+      cases after ticket numbers (`otp_6606`) will only ever support
+      module-level claims, so generate what is derivable and leave the rest
+      hand-written.
+
+### Ecosystem packages
+
+A separate `ecosystem-matrix.toml`, because these are a different kind of object
+from the toolchain corpora. Each entry names an **anchor** that already exists
+in-tree and that something already forces someone to bump — the Rustler shim's
+declared Cargo version, a `mix.lock` entry, a `gleam.toml` requirement — with a
+`check-ecosystem-anchors` integrity check in the shape of
+`check-version-stamps`. Where no anchor exists, create one by adding the
+dependency to an existing fixture.
+
+Each entry also records the package's own **claimed** support range beside what
+we **observed**. The range is not a test dimension — DREAM cannot run a second
+OTP, and the matrix tier is still deferred — but it is a cheap attribution
+prior: a package declaring OTP ≤ 27 that also fails on C BEAM 29 is skew,
+recorded once, no investigation opened.
+
+- [ ] **`rusterlium/rustler` → `rustler_tests/`, first and not close.** 25
+      `_test.exs` driving `native/rustler_test`, every case crossing the
+      Rust↔BEAM boundary DREAM wholly owns — a surface **no OTP suite reaches at
+      any point**. No new runner (ExUnit and mix are both already driven).
+      Anchor already exists: `crates/dreamvm-rustler-shim/Cargo.toml` declares
+      `version = "0.37.4"` and upstream tags `rustler-0.37.4`. And it *reduces*
+      maintenance: `examples/ported-nif` is ~4,400 lines of hand-written corpus
+      that is the in-house twin of this suite. Keep the hand-written one — it
+      also covers the DREAM-native leg upstream has no concept of.
+- [ ] **`gleam-lang/stdlib`.** 23 test `.gleam` files. Do the backlog's
+      `examples/gleam-interop` dependency fix first: it is a prerequisite, not
+      an alternative, since a stdlib the example cannot link is a corpus that
+      will not run. The runner cost may be lower than first estimated — gleeunit
+      on the Erlang target lands on eunit, and `dream_eunit_runtime_diff.rs`
+      shows DREAM already drives eunit's engine. **Unverified**; check before
+      budgeting.
+- [ ] **Phoenix.** 73 `_test.exs`; its `test_helper.exs` starts `plug_cowboy`,
+      which drags in cowboy/ranch — an HTTP stack DREAM has **never** run, since
+      the acceptance app is Bandit/thousand_island. Strongest adoption-readiness
+      argument of any candidate.
+- [ ] **Ecto: decline the core suite, and say why plainly.** Its
+      `test_helper.exs` loads a mock adapter; 46 files of query-building and
+      changeset logic, which is Elixir term manipulation with near-zero
+      VM-discriminating power. Ecto's real VM surface is `postgrex` — a binary
+      wire protocol over `gen_tcp`/`ssl` — and covering it means `ecto_sql` +
+      `postgrex` against a live database, which is a heavier admission question
+      than this entry.
+
+### Flakiness is a finding, not a filter
+
+An independent review proposed admitting ecosystem suites only after an N-run
+stability screen, excluding the noisy ones. **Keep the measurement, invert the
+purpose.** Phoenix, Plug, and Cowboy run these suites in CI on every release; if
+they were flaky against OTP their authors would be fixing them. So a suite that
+is stable on C BEAM across N runs and unstable on DREAM is a **DREAM defect**,
+and one in the areas where flakiness is most expensive and least reachable by a
+deterministic differential: socket lifecycle, scheduler fairness, timer
+accuracy, port handling, process teardown ordering. Treat it as a first-class
+finding class.
+
+A suite is excluded only when C BEAM itself is unstable, which for these
+packages should be rare and is itself worth recording. The one thing genuinely
+ours to prevent is collisions *we* create — parallel harness runs racing for a
+port or a temp path — which is a harness property, fixable by isolation.
+Residual flakiness after isolation is signal.
+
+## Guardrails
+
+- **The widened corpus does not enter preflight.** `just corpus` is correctly
+  its own tier; 69 erts suites is not a preflight budget, and preflight is
+  already 2,153s. At most a handful of smoke suites gate.
+- **Ecosystem suites are runnable and tracked, not gating**, per the same
+  reasoning — with the flakiness position above meaning "not gating" is about
+  cost and cadence, not about distrusting their signal.
+- **`regen-canonical` cost scales with the baseline count.** Several hundred
+  baselined suites means both engines run across all of them on every pin bump,
+  which is hours and requires C BEAM present. Make that path resumable and
+  per-suite parallel *before* the widening, not after.
+
+## Completion gates
+
+Each package is proven by running it. The widening closes when `erts` suites
+baseline from a cold cache with every non-pass classified. The status documents
+close when they regenerate byte-identically on an unchanged pin and the
+integrity tier fails on a stale one. The ecosystem manifest closes when an
+anchor edit makes `check-ecosystem-anchors` fail loudly rather than pass.
