@@ -45,10 +45,10 @@ use crate::socket_nif::{
     bif_ps_ioctl_3_shim, bif_ps_ioctl_4_shim, bif_ps_is_supported_1_shim,
     bif_ps_is_supported_2_shim, bif_ps_listen_2_shim, bif_ps_open_2_shim, bif_ps_open_4_shim,
     bif_ps_peername_1_shim, bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_recvmmsg_6_shim,
-    bif_ps_recvmsg_5_shim, bif_ps_send_4_shim, bif_ps_sendfile_5_shim, bif_ps_sendmsg_4_shim,
-    bif_ps_sendmsg_5_shim, bif_ps_sendto_4_shim, bif_ps_sendto_5_shim, bif_ps_setopt_3_shim,
-    bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim, bif_ps_supports_0_shim, bif_ps_supports_1_shim,
-    bif_ps_supports_2_shim,
+    bif_ps_recvmsg_5_shim, bif_ps_send_4_shim, bif_ps_sendfile_5_shim, bif_ps_sendmmsg_4_shim,
+    bif_ps_sendmsg_4_shim, bif_ps_sendmsg_5_shim, bif_ps_sendto_4_shim, bif_ps_sendto_5_shim,
+    bif_ps_sendv_3_shim, bif_ps_setopt_3_shim, bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim,
+    bif_ps_supports_0_shim, bif_ps_supports_1_shim, bif_ps_supports_2_shim,
 };
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
@@ -767,6 +767,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 5,
         cost: 15,
         func: bif_ps_sendto_5_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "sendv",
+        arity: 3,
+        cost: 15,
+        func: bif_ps_sendv_3_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "sendmmsg",
+        arity: 4,
+        cost: 25,
+        func: bif_ps_sendmmsg_4_shim,
     },
     BifEntry {
         module: "prim_socket",

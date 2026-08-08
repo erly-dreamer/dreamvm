@@ -444,6 +444,21 @@ complete the metadata triple alongside `{socket, type}` and
 `{socket, protocol}`; both are read-only, and a write to `acceptconn` reaches
 `setsockopt(2)` and reports its `enoprotoopt` exactly as OTP does.
 
+`sendv`, `sendmmsg`, and the stream halves of `sendmsg` / `recvmsg` complete
+the send and receive surface. `sendv` gathers an `erlang:iovec()` into one
+send and reports the unsent tail as an I/O vector; `sendmmsg` sends whole
+messages until the host stops taking them and reports how many it took, so the
+caller resends the tail. On a connected stream `sendmsg` is a gather write that
+also carries ancillary data, and a short write reports the byte tail exactly as
+`send/4` does; `recvmsg` returns `#{iov, ctrl, flags}` with no `addr`, because a
+stream's peer is fixed, and reports end of stream as `{error, closed}`. Both
+share the stream's own send and receive queues, so a queued `send` and a queued
+`sendmsg` cannot interleave on one descriptor. Malformed input raises what OTP
+raises: a bad I/O vector is `error:{case_clause, {invalid, iov}}`, a
+non-map `sendmmsg` address is `error:{invalid, {sockaddr, Addr}}`, an address
+map with no `family` is `throw:{invalid, {sockaddr, family, Map}}`, and an
+address map the host cannot use is `error:{case_clause, {invalid, addr}}`.
+
 `socket:ioctl/2,3,4` is hosted natively. `gifconf` lists the host's interfaces,
 `nread` reports readable bytes, `atmark` reports the out-of-band mark, and the
 `gif*` requests read one interface's index, name, flags, addresses, MTU,

@@ -47,8 +47,107 @@ main(_) ->
     ioctl_requests(),
     ioctl_capabilities(),
     fd_adoption(),
+    vectored_sends(),
+    stream_messages(),
     timeouts(),
     halt(0).
+
+%% ---- sendv / sendmmsg ---------------------------------------------------
+%% Malformed input is where these two differ most from their neighbours: OTP
+%% raises rather than returning, and the exact class and reason are part of the
+%% contract callers already depend on.
+vectored_sends() ->
+    {C, A} = pair(),
+    p("sendv_two_parts", fun() -> socket:sendv(C, [<<"he">>, <<"llo">>]) end),
+    p("sendv_arrives", fun() -> socket:recv(A, 5, 2000) end),
+    p("sendv_empty", fun() -> socket:sendv(C, []) end),
+    p("sendv_not_a_list", fun() -> socket:sendv(C, <<"x">>) end),
+    p("sendv_atom_element", fun() -> socket:sendv(C, [foo]) end),
+    p("sendv_improper_list", fun() -> socket:sendv(C, [<<"a">> | bad]) end),
+    p("sendv_nested_iolist", fun() -> socket:sendv(C, [[<<"a">>]]) end),
+    p("sendv_nowait", fun() -> socket:sendv(C, [<<"q">>], nowait) end),
+    p("sendv_nowait_arrives", fun() -> socket:recv(A, 1, 2000) end),
+    socket:close(C),
+    p("sendv_closed", fun() -> socket:sendv(C, [<<"z">>]) end),
+    socket:close(A),
+    U = udp(),
+    {ok, #{port := UPort}} = socket:sockname(U),
+    D = #{family => inet, addr => loopback, port => UPort},
+    p("sendmmsg_two", fun() -> socket:sendmmsg(U, [#{addr => D, iov => [<<"m1">>]},
+                                                   #{addr => D, iov => [<<"m2">>]}],
+                                               [], 2000) end),
+    p("sendmmsg_first", fun() -> socket:recv(U, 2, 2000) end),
+    p("sendmmsg_second", fun() -> socket:recv(U, 2, 2000) end),
+    p("sendmmsg_empty", fun() -> socket:sendmmsg(U, [], [], 2000) end),
+    p("sendmmsg_not_a_list", fun() -> socket:sendmmsg(U, notalist, [], 2000) end),
+    p("sendmmsg_msg_not_a_map", fun() -> socket:sendmmsg(U, [notamap], [], 2000) end),
+    p("sendmmsg_addr_not_a_map",
+      fun() -> socket:sendmmsg(U, [#{addr => bad, iov => [<<"x">>]}], [], 2000) end),
+    p("sendmmsg_addr_without_family",
+      fun() -> socket:sendmmsg(U, [#{addr => #{}, iov => [<<"x">>]}], [], 2000) end),
+    p("sendmmsg_addr_bogus_family",
+      fun() -> socket:sendmmsg(U, [#{addr => #{family => bogus}, iov => [<<"x">>]}],
+                               [], 2000) end),
+    p("sendmmsg_addr_defaults_to_any",
+      fun() -> socket:sendmmsg(U, [#{addr => #{family => inet}, iov => [<<"x">>]}],
+                               [], 2000) end),
+    p("sendmmsg_unknown_flag",
+      fun() -> socket:sendmmsg(U, [#{addr => D, iov => [<<"x">>]}], [nosuchflag], 2000) end),
+    p("sendmmsg_no_addr_unconnected",
+      fun() -> socket:sendmmsg(U, [#{iov => [<<"x">>]}], [], 2000) end),
+    socket:close(U),
+    p("sendmmsg_closed",
+      fun() -> socket:sendmmsg(U, [#{addr => D, iov => [<<"x">>]}], [], 2000) end).
+
+%% ---- stream sendmsg / recvmsg -------------------------------------------
+%% A stream's message map carries no `addr`: the peer is fixed. End of stream
+%% is `{error, closed}`, as it is for `recv/3`.
+stream_messages() ->
+    {C, A} = pair(),
+    p("stream_sendmsg", fun() -> socket:sendmsg(C, #{iov => [<<"ab">>, <<"cd">>]}) end),
+    p("stream_recvmsg",
+      fun() -> case socket:recvmsg(A, 2000) of
+                   {ok, M} -> {ok, maps:get(iov, M), maps:get(ctrl, M),
+                               maps:get(flags, M), maps:is_key(addr, M)};
+                   O -> O end end),
+    %% A connected stream ignores a destination rather than rejecting it.
+    p("stream_sendmsg_with_addr",
+      fun() -> socket:sendmsg(C, #{addr => #{family => inet, addr => loopback,
+                                             port => 9},
+                                   iov => [<<"z">>]}) end),
+    p("stream_recvmsg_after_addr",
+      fun() -> case socket:recvmsg(A, 2000) of
+                   {ok, M} -> {ok, maps:get(iov, M)};
+                   O -> O end end),
+    p("stream_sendmsg_empty_iov", fun() -> socket:sendmsg(C, #{iov => []}) end),
+    p("stream_sendmsg_no_iov", fun() -> socket:sendmsg(C, #{}) end),
+    p("stream_sendmsg_unknown_ctrl_level",
+      fun() -> socket:sendmsg(C, #{iov => [<<"q">>],
+                                   ctrl => [#{level => nosuch, type => 1,
+                                              data => <<0>>}]}) end),
+    p("stream_recvmsg_nowait",
+      fun() -> case socket:recvmsg(A, 0, 0, [], nowait) of
+                   {select, {select_info, Tag, Ref}} -> {select, Tag, is_reference(Ref)};
+                   O -> O end end),
+    socket:close(A),
+    p("stream_recvmsg_closed", fun() -> socket:recvmsg(A, 100) end),
+    socket:close(C).
+
+pair() ->
+    {ok, L} = socket:open(inet, stream, tcp),
+    ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(L),
+    {ok, #{port := P}} = socket:sockname(L),
+    {ok, C} = socket:open(inet, stream, tcp),
+    ok = socket:connect(C, #{family => inet, addr => loopback, port => P}),
+    {ok, A} = socket:accept(L),
+    socket:close(L),
+    {C, A}.
+
+udp() ->
+    {ok, U} = socket:open(inet, dgram, udp),
+    ok = socket:bind(U, #{family => inet, addr => loopback, port => 0}),
+    U.
 
 %% ---- opening an existing descriptor -------------------------------------
 %% `socket:open(FD, Opts)` adopts a descriptor the caller already owns. The
@@ -271,8 +370,9 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
-/// 27 fd-adoption probes, and 6 timeout probes.
-const PROBE_LINES: usize = 23 + 10 + 12 + 27 + 6;
+/// 27 fd-adoption probes, 23 vectored-send probes, 9 stream-message probes,
+/// and 6 timeout probes.
+const PROBE_LINES: usize = 23 + 10 + 12 + 27 + 23 + 9 + 6;
 
 /// The modern `socket` operation surface produces byte-identical results on
 /// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).

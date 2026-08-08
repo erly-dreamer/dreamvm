@@ -4583,6 +4583,16 @@ fn parse_send_ctrl(ctrl: &Term) -> Result<Vec<SendCmsg>, CtrlError> {
     Ok(out)
 }
 
+/// Borrow an owned outbound control value as the `nix` control message the
+/// `sendmsg(2)` call takes.
+fn send_cmsg(value: &SendCmsg) -> nix::sys::socket::ControlMessage<'_> {
+    match value {
+        SendCmsg::TClass(tc) => nix::sys::socket::ControlMessage::Ipv6TClass(tc),
+        SendCmsg::HopLimit(hops) => nix::sys::socket::ControlMessage::Ipv6HopLimit(hops),
+        SendCmsg::PktInfo(info) => nix::sys::socket::ControlMessage::Ipv6PacketInfo(info),
+    }
+}
+
 /// `{error, {invalid, {msg, Cause, #{Cause => Value}}}}` -- OTP's
 /// `sendmsg_invalid` shape for an `addr` or `ctrl` message field.
 fn sendmsg_field_invalid(cause: &str, value: Term) -> Term {
@@ -4591,6 +4601,103 @@ fn sendmsg_field_invalid(cause: &str, value: Term) -> Term {
         atom(cause),
         Term::map_from_pairs(vec![(atom(cause), value)]),
     ]))
+}
+
+/// One nonblocking `sendmsg(2)` on a connected stream's write half.
+///
+/// The stream path differs from the datagram one in the two ways the byte
+/// stream forces: a short write is a partial send whose tail the caller
+/// resends, and readiness is the shared stream write queue rather than the
+/// descriptor's own writability, so a queued `send` and a queued `sendmsg`
+/// cannot interleave on the same descriptor.
+fn ps_sendmsg_stream(
+    slot: &Arc<Slot>,
+    sref: &Term,
+    cmsg_values: &[SendCmsg],
+    data: Vec<u8>,
+    sendref: &Term,
+    wr: Arc<Mutex<Option<ModernWriteHalf>>>,
+    flags: i32,
+) -> Result<NativeOutcome, Exception> {
+    let returned = |term| Ok(NativeOutcome::Return(term));
+    let Some(handle) = select_handle(sendref) else {
+        return Err(Exception::badarg());
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let admission = match owner.clone() {
+        Some(owner) => match admit_operation(&slot.write_queue, &slot.pending_send, &handle, owner)
+        {
+            QueueAdmission::Waiting(registration) => {
+                arm_queued_send_ready(sref, registration, wr);
+                return returned(Term::tuple(vec![atom("select"), atom("undefined")]));
+            }
+            QueueAdmission::SystemLimit => return returned(err_atom("system_limit")),
+            QueueAdmission::Active(registration) => Some(registration),
+        },
+        None => None,
+    };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    let cmsgs: Vec<nix::sys::socket::ControlMessage<'_>> =
+        cmsg_values.iter().map(send_cmsg).collect();
+    let written = {
+        use std::io::IoSlice;
+        use std::os::fd::AsFd;
+        use std::os::unix::io::AsRawFd;
+        let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(write) = write.as_ref() else {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
+            return returned(err_atom("enotconn"));
+        };
+        let iov = [IoSlice::new(&data)];
+        sendmsg_to(
+            write.as_fd().as_raw_fd(),
+            &iov,
+            &cmsgs,
+            nix::sys::socket::MsgFlags::from_bits_retain(flags),
+            None,
+        )
+    };
+    match written {
+        Ok(written) if written == data.len() => {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            returned(ok())
+        }
+        Ok(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_byte += written as u64;
+            if let Some(registration) = admission {
+                arm_queued_send_ready(sref, registration, Arc::clone(&wr));
+            }
+            returned(ok_tuple(Term::binary(data[written..].to_vec())))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            if let Some(registration) = admission {
+                arm_queued_send_ready(sref, registration, wr);
+            }
+            returned(Term::tuple(vec![atom("select"), atom("undefined")]))
+        }
+        Err(error) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            returned(io_err(&error))
+        }
+    }
 }
 
 /// One nonblocking datagram `sendmsg(2)` carrying the flattened payload, its
@@ -4645,6 +4752,18 @@ fn ps_sendmsg(
     let Some(_handle) = select_handle(sendref) else {
         return Err(Exception::badarg());
     };
+    // A connected stream sends through its write half. `sendmsg(2)` on a stream
+    // is a gather write that also carries ancillary data, so a short write is a
+    // partial send with a byte tail, exactly as `send/4` reports.
+    if let Some(wr) = {
+        let state = slot.state.lock().expect("slot lock");
+        match &*state {
+            SockState::Stream(stream) => Some(stream.wr.clone()),
+            _ => None,
+        }
+    } {
+        return ps_sendmsg_stream(&slot, sref, &cmsg_values, data, sendref, wr, flags);
+    }
     let udp = {
         let mut state = slot.state.lock().expect("slot lock");
         match &mut *state {
@@ -4677,14 +4796,8 @@ fn ps_sendmsg(
         .expect("socket counters poisoned")
         .write_tries += 1;
 
-    let cmsgs: Vec<nix::sys::socket::ControlMessage<'_>> = cmsg_values
-        .iter()
-        .map(|value| match value {
-            SendCmsg::TClass(tc) => nix::sys::socket::ControlMessage::Ipv6TClass(tc),
-            SendCmsg::HopLimit(hops) => nix::sys::socket::ControlMessage::Ipv6HopLimit(hops),
-            SendCmsg::PktInfo(info) => nix::sys::socket::ControlMessage::Ipv6PacketInfo(info),
-        })
-        .collect();
+    let cmsgs: Vec<nix::sys::socket::ControlMessage<'_>> =
+        cmsg_values.iter().map(send_cmsg).collect();
     let dest_storage = dest;
     let send_result = {
         use std::io::IoSlice;
@@ -4795,6 +4908,353 @@ pub fn bif_ps_sendmsg_4(
         )));
     };
     ps_sendmsg(&sref, &msg, &flags, data, &sendref, continuation)
+}
+
+// ---------------------------------------------------------------------------
+// prim_socket:sendv/3 and sendmmsg/4  (vectored and multi-message sends)
+// ---------------------------------------------------------------------------
+
+/// A validated `erlang:iovec()`: the flattened payload plus the per-element
+/// sizes needed to rebuild the unsent tail.
+struct SendIov {
+    data: Vec<u8>,
+    sizes: Vec<usize>,
+}
+
+/// `error:{case_clause, {invalid, iov}}` -- what `socket:sendv/2,3` raises on
+/// a malformed I/O vector.
+///
+/// `nif_sendv` answers the bare tuple `{invalid, iov}` and
+/// `prim_socket:sendv_result/5` has no clause for it. Raising the same
+/// exception is the compatible behaviour: returning `{invalid, iov}` as a
+/// value instead would hand callers a term that appears in no spec, which
+/// they would silently mishandle.
+fn invalid_iov() -> Exception {
+    Exception::error(Term::tuple(vec![
+        atom("case_clause"),
+        Term::tuple(vec![atom("invalid"), atom("iov")]),
+    ]))
+}
+
+/// Flatten an `erlang:iovec()` (a proper list of binaries).
+///
+/// The elements are gathered into one buffer rather than handed to `writev(2)`
+/// as an iovec. On a stream socket the two are indistinguishable -- the kernel
+/// keeps no element boundaries -- and on a message-oriented socket both produce
+/// exactly one datagram from the concatenation. Flattening also sidesteps
+/// `IOV_MAX`, which OTP has to paper over by re-sending the tail.
+fn send_iov(iov: &Term) -> Option<SendIov> {
+    let elements = list_elements(iov)?;
+    let mut data = Vec::new();
+    let mut sizes = Vec::with_capacity(elements.len());
+    for element in &elements {
+        let ReprView::Binary(bytes) = element.view() else {
+            return None;
+        };
+        sizes.push(bytes.len());
+        data.extend_from_slice(bytes);
+    }
+    Some(SendIov { data, sizes })
+}
+
+/// Rebuild the unsent tail of an I/O vector, mirroring `prim_socket:rest_iov/2`.
+fn rest_iov(written: usize, iov: &SendIov) -> Term {
+    let mut remaining = written;
+    let mut offset = 0usize;
+    let mut tail = Vec::new();
+    for size in &iov.sizes {
+        if remaining >= *size {
+            remaining -= *size;
+            offset += *size;
+            continue;
+        }
+        tail.push(Term::binary(
+            iov.data[offset + remaining..offset + size].to_vec(),
+        ));
+        offset += size;
+        remaining = 0;
+    }
+    term_list(tail)
+}
+
+/// `prim_socket:sendv(SockRef, IOV, SendRef) ->`
+///     `ok | {select, undefined} | {select, RestIOV, undefined} | {error, _}`
+///
+/// The vectored counterpart to `send/4`. DREAM intercepts the public
+/// `prim_socket:sendv/3`, so it returns the shape `sendv_result/5` would have
+/// produced rather than the raw NIF form: the unsent tail is already an
+/// I/O vector, and the continuation slot is `undefined` because `sendv` does
+/// not use one.
+///
+/// OTP: `prim_socket.erl` `sendv/3` -> `nif_sendv/3` + `sendv_result/5`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendv", arity = 3, cost = 15)]
+pub fn bif_ps_sendv_3(sref: Term, iov: Term, sendref: Term) -> Result<NativeOutcome, Exception> {
+    let returned = |term| Ok(NativeOutcome::Return(term));
+    let slot = match get_slot(&sref) {
+        Some(slot) => slot,
+        None => return returned(err_atom("closed")),
+    };
+    let Some(vector) = send_iov(&iov) else {
+        return Err(invalid_iov());
+    };
+    let wr = {
+        let state = slot.state.lock().expect("slot lock");
+        match &*state {
+            SockState::Stream(stream) => stream.wr.clone(),
+            SockState::Closed => return returned(err_atom("closed")),
+            SockState::Udp(_) | SockState::Raw(_) if slot.typ.is_message_oriented() => {
+                drop(state);
+                let payload = Term::binary(vector.data);
+                return ps_send_datagram(&slot, &sref, &payload, 0, &sendref);
+            }
+            _ => return returned(err_atom("enotconn")),
+        }
+    };
+    let Some(handle) = select_handle(&sendref) else {
+        return Err(Exception::badarg());
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let admission = match owner.clone() {
+        Some(owner) => match admit_operation(&slot.write_queue, &slot.pending_send, &handle, owner)
+        {
+            QueueAdmission::Waiting(registration) => {
+                arm_queued_send_ready(&sref, registration, wr);
+                return returned(Term::tuple(vec![atom("select"), atom("undefined")]));
+            }
+            QueueAdmission::SystemLimit => return returned(err_atom("system_limit")),
+            QueueAdmission::Active(registration) => Some(registration),
+        },
+        None => None,
+    };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    match try_write_now(&wr, &vector.data, 0) {
+        WriteNow::Complete(written) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            returned(ok())
+        }
+        WriteNow::Partial(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_byte += written as u64;
+            if let Some(registration) = admission {
+                arm_queued_send_ready(&sref, registration, Arc::clone(&wr));
+            }
+            returned(Term::tuple(vec![
+                atom("select"),
+                rest_iov(written, &vector),
+                atom("undefined"),
+            ]))
+        }
+        WriteNow::WouldBlock => {
+            if let Some(registration) = admission {
+                arm_queued_send_ready(&sref, registration, wr);
+            }
+            returned(Term::tuple(vec![atom("select"), atom("undefined")]))
+        }
+        WriteNow::Error(error) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, owner.as_ref());
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            returned(io_err(&error))
+        }
+    }
+}
+
+/// Encode one `sendmmsg` destination, reproducing the three distinct failures
+/// `prim_socket:enc_sockaddr/1` and `nif_sendmmsg` raise between them.
+///
+/// A non-map address is `error:{invalid, {sockaddr, Addr}}` and a map with no
+/// `family` key is `throw:{invalid, {sockaddr, family, Map}}`, both from
+/// `enc_sockaddr`; a map that survives encoding but the host cannot use is
+/// `error:{case_clause, {invalid, addr}}`, because `nif_sendmmsg` answers
+/// `{invalid, addr}` and no caller has a clause for it. Matching an exception
+/// OTP raises on malformed input is the compatible behaviour: the shadowed
+/// Erlang code is what raises it.
+fn encode_sendmmsg_addr(addr: &Term) -> Result<SendAddr, Exception> {
+    if !matches!(addr.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return Err(Exception::error(Term::tuple(vec![
+            atom("invalid"),
+            Term::tuple(vec![atom("sockaddr"), addr.clone()]),
+        ])));
+    }
+    if map_get(addr, "family").is_none() {
+        return Err(Exception::throw(Term::tuple(vec![
+            atom("invalid"),
+            Term::tuple(vec![atom("sockaddr"), atom("family"), addr.clone()]),
+        ])));
+    }
+    match parse_socket_endpoint(addr)
+        .ok()
+        .as_ref()
+        .map(SendAddr::resolve)
+    {
+        Some(Ok(address)) => Ok(address),
+        _ => Err(Exception::error(Term::tuple(vec![
+            atom("case_clause"),
+            Term::tuple(vec![atom("invalid"), atom("addr")]),
+        ]))),
+    }
+}
+
+/// `prim_socket:sendmmsg(SockRef, Msgs, Flags, SendRef) ->`
+///     `ok | select | {select_write, SentCount} | {error, _}`
+///
+/// One `sendmsg(2)` per message until the host stops accepting them, which is
+/// what `sendmmsg(2)` reports: the count of *whole messages* it took. A run
+/// that stops on `EAGAIN` or an error after `N` messages reports `N` and lets
+/// `socket.erl` resend the tail; a run that stops on the very first message
+/// reports `select` or that message's error.
+///
+/// OTP: `prim_socket.erl` `sendmmsg/4` -> `enc_msg` + `nif_sendmmsg/4`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendmmsg", arity = 4, cost = 25)]
+pub fn bif_ps_sendmmsg_4(
+    sref: Term,
+    msgs: Term,
+    flags: Term,
+    sendref: Term,
+) -> Result<NativeOutcome, Exception> {
+    let returned = |term| Ok(NativeOutcome::Return(term));
+    let flags = match decode_msg_flags(&flags) {
+        MsgFlagsDecode::Flags(flags) => flags,
+        MsgFlagsDecode::Return(error) => return returned(error),
+        MsgFlagsDecode::Raise(error) => return Err(error),
+    };
+    let Some(messages) = list_elements(&msgs) else {
+        return Err(Exception::badarg());
+    };
+    let slot = match get_slot(&sref) {
+        Some(slot) => slot,
+        None => return returned(err_atom("closed")),
+    };
+    // Every message is encoded before any is sent, exactly as `enc_msg` is
+    // mapped over the whole list ahead of the NIF call: a malformed message
+    // must not leave earlier ones already on the wire.
+    let mut encoded = Vec::with_capacity(messages.len());
+    for message in &messages {
+        if !matches!(message.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+            return Err(Exception::error(Term::tuple(vec![
+                atom("invalid"),
+                Term::tuple(vec![atom("msg"), message.clone()]),
+            ])));
+        }
+        let dest = match map_get(message, "addr") {
+            Some(addr) => Some(encode_sendmmsg_addr(&addr)?),
+            None => None,
+        };
+        let iov = map_get(message, "iov").unwrap_or_else(Term::nil);
+        let Some(payload) = send_iov(&iov) else {
+            return returned(sendmsg_field_invalid("iov", iov));
+        };
+        let ctrl = map_get(message, "ctrl");
+        let cmsgs = match &ctrl {
+            Some(ctrl) => match parse_send_ctrl(ctrl) {
+                Ok(values) => values,
+                Err(CtrlError::Protocol(level)) => {
+                    return returned(err_invalid(Term::tuple(vec![atom("protocol"), level])));
+                }
+                Err(CtrlError::Ctrl) => {
+                    return returned(sendmsg_field_invalid("ctrl", ctrl.clone()));
+                }
+            },
+            None => Vec::new(),
+        };
+        encoded.push((dest, payload.data, cmsgs));
+    }
+    let udp = match datagram_descriptor(&slot) {
+        Ok(udp) => udp,
+        Err(error) => return returned(error),
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_send, owner.as_ref());
+
+    let mut sent = 0usize;
+    let mut blocked = false;
+    let mut failure = None;
+    for (dest, data, cmsg_values) in &encoded {
+        let cmsgs: Vec<nix::sys::socket::ControlMessage<'_>> =
+            cmsg_values.iter().map(send_cmsg).collect();
+        let result = {
+            use std::io::IoSlice;
+            use std::os::fd::AsFd;
+            use std::os::unix::io::AsRawFd;
+            let iov = [IoSlice::new(data)];
+            sendmsg_to(
+                udp.as_fd().as_raw_fd(),
+                &iov,
+                &cmsgs,
+                nix::sys::socket::MsgFlags::from_bits_retain(flags),
+                dest.as_ref(),
+            )
+        };
+        slot.counters
+            .lock()
+            .expect("socket counters poisoned")
+            .write_tries += 1;
+        match result {
+            Ok(written) => {
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .write_success(written);
+                sent += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                blocked = true;
+                break;
+            }
+            Err(error) => {
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .write_fails += 1;
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    if sent == encoded.len() {
+        return returned(ok());
+    }
+    if sent > 0 {
+        // `sendmmsg(2)` reports only how many whole messages it took; why it
+        // stopped surfaces on the caller's next attempt with the tail.
+        if blocked {
+            let _ = udp.try_write_io(|| Err::<(), _>(io::ErrorKind::WouldBlock.into()));
+            if let Some(owner) = owner
+                && let Some(handle) = select_handle(&sendref)
+            {
+                arm_sendto_ready(&slot, &sref, &handle, owner, udp);
+            }
+        }
+        return returned(Term::tuple(vec![
+            atom("select_write"),
+            Term::from(sent as i64),
+        ]));
+    }
+    if let Some(error) = failure {
+        return returned(io_err(&error));
+    }
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_waits += 1;
+    let _ = udp.try_write_io(|| Err::<(), _>(io::ErrorKind::WouldBlock.into()));
+    if let Some(owner) = owner
+        && let Some(handle) = select_handle(&sendref)
+    {
+        arm_sendto_ready(&slot, &sref, &handle, owner, udp);
+    }
+    returned(atom("select"))
 }
 
 // ---------------------------------------------------------------------------
@@ -5184,6 +5644,93 @@ fn recv_msg_map((peer, entries, data, flags): RecvMsgParts) -> Term {
     Term::map_from_pairs(pairs)
 }
 
+/// One nonblocking `recvmsg(2)` on a connected stream's read half.
+///
+/// A stream's `recvmsg` reports no source address -- the peer is fixed -- so
+/// the message map carries `iov`, `ctrl`, and `flags` only, and a clean
+/// end-of-stream is `{error, closed}` as it is for `recv/4`. Readiness uses the
+/// shared stream read queue, so a queued `recv` and a queued `recvmsg` observe
+/// the same one-current-plus-waiters discipline.
+#[allow(clippy::too_many_arguments)]
+fn ps_recvmsg_stream(
+    slot: &Arc<Slot>,
+    sref: &Term,
+    recvref: &Term,
+    rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
+    want: usize,
+    ctrl_want: usize,
+    flags: i32,
+) -> Result<NativeOutcome, Exception> {
+    let returned = |term| Ok(NativeOutcome::Return(term));
+    let owner = async_bif::owning_pid_attribution();
+    let handle = select_handle(recvref);
+    let admission = match (owner.clone(), handle.as_ref()) {
+        (Some(owner), Some(handle)) => {
+            match admit_operation(&slot.read_queue, &slot.pending_recv, handle, owner) {
+                QueueAdmission::Waiting(registration) => {
+                    arm_queued_recv_ready(sref, registration, rd);
+                    return returned(atom("select"));
+                }
+                QueueAdmission::SystemLimit => return returned(err_atom("system_limit")),
+                QueueAdmission::Active(registration) => Some(registration),
+            }
+        }
+        _ => None,
+    };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
+    let direct = {
+        let Ok(read) = rd.try_lock() else {
+            return returned(atom("select"));
+        };
+        use std::os::fd::AsFd;
+        udp_recvmsg_generic::<nix::sys::socket::SockaddrStorage>(
+            read.as_fd(),
+            want.max(1),
+            ctrl_want.max(1),
+            flags,
+            |_| None,
+        )
+    };
+    match direct {
+        Ok(parts) if parts.2.is_empty() => {
+            // `recvmsg(2)` reporting zero bytes on a stream is the peer's FIN.
+            complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+            returned(err_atom("closed"))
+        }
+        Ok(parts) => {
+            complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_success(parts.2.len());
+            returned(ok_tuple(recv_msg_map(parts)))
+        }
+        Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
+            if let Some(registration) = admission {
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_waits += 1;
+                arm_queued_recv_ready(sref, registration, rd);
+                returned(atom("select"))
+            } else {
+                returned(atom("timeout"))
+            }
+        }
+        Err(error) => {
+            complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            returned(io_err(&error))
+        }
+    }
+}
+
 /// `prim_socket:recvmsg(SockRef, BufSz, CtrlSz, Flags, RecvRef) ->
 ///      {ok, msg_recv()} | select | timeout | {error, _}`
 ///
@@ -5214,12 +5761,11 @@ pub fn bif_ps_recvmsg_5(
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
     };
-    let udp = {
+    let stream_read = {
         let st = slot.state.lock().expect("slot lock");
         match &*st {
-            SockState::Udp(u) => u.clone(),
-            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
-            _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
+            SockState::Stream(stream) => Some(stream.rd.clone()),
+            _ => None,
         }
     };
     let want = match bufsz.view() {
@@ -5229,6 +5775,17 @@ pub fn bif_ps_recvmsg_5(
     let ctrl_want = match ctrlsz.view() {
         ReprView::Int(n) if n > 0 => n as usize,
         _ => 8192,
+    };
+    if let Some(rd) = stream_read {
+        return ps_recvmsg_stream(&slot, &sref, &recvref, rd, want, ctrl_want, flags);
+    }
+    let udp = {
+        let st = slot.state.lock().expect("slot lock");
+        match &*st {
+            SockState::Udp(u) => u.clone(),
+            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
+        }
     };
     let owner = async_bif::owning_pid_attribution();
     retire_owner_select(&slot.pending_recvmsg, owner.as_ref());
