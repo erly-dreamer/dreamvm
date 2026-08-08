@@ -253,6 +253,16 @@ oom-hook = []
 # history is docs/perf/runs/allocator-experiment-2026-07-10.md.
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
+# Curated default-off C backends, forwarded to the shipped executable per
+# ADR 0041. `c-backends` turns on both; take them individually when only one
+# tail matters, since OpenSSL 3.x and bundled-PCRE2 have unrelated build
+# prerequisites. Deliberately NOT named "full parity": enabling both still
+# leaves SLH-DSA, wx, and the other deferred rows in
+# `docs/reference/otp-parity-gaps.md` open, and a flag that overclaims stops
+# users from looking. `dreamvm doctor` reports what the running binary has.
+c-openssl = ["dreamvm/c-openssl"]
+c-pcre2 = ["dreamvm/c-pcre2"]
+c-backends = ["c-openssl", "c-pcre2"]
 
 [build-dependencies]
 # `embedded-otp`: pack the build-time OTP tree into a deterministic ZIP. The

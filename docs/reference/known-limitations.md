@@ -68,9 +68,20 @@ line table needed by those debugger operations.
 
 The default `re` implementation uses the pure-Rust `fancy-regex` backend and
 supports common lookaround, backreference, named-group, and conditional forms.
-A small PCRE2-specific tail still differs or is rejected. The
-`dreamvm-bif-erlang` component has an optional `c-pcre2` backend, but the
-top-level CLI does not yet expose a supported feature switch for it.
+A small PCRE2-specific tail (`\X` graphemes, `(?R)` recursion, `(?(DEFINE))`,
+duplicate names, and the CR / `\R` newline modes) is rejected with an explicit
+error rather than answered wrongly.
+
+Build with `--features c-pcre2` to enable the PCRE2 backend and close that
+tail; `--features c-openssl` does the same for the exotic crypto tail, and
+`--features c-backends` turns on both. All three are off by default, so the
+ordinary build stays pure-Rust and single-binary. `c-openssl` needs OpenSSL 3.x
+and a C toolchain; `c-pcre2` compiles bundled PCRE2 source and needs a C
+compiler. `dreamvm doctor` reports which backends the running executable has.
+
+Enabling them does **not** make DREAM OTP-parity-complete — SLH-DSA, wx, and the
+other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. See
+[ADR 0047](../decisions/0047-cli-c-backend-forwarding.md).
 
 ### TLS features outside the rustls connection model
 

@@ -52,6 +52,7 @@ supersede older ones.
 - [0044: Per-artifact native text ownership](0044-per-artifact-native-text-ownership.md) (accepted; amends 0024, 0038, and 0042; selects the inactive safe `ObjectModule` loader, by-value `TextArtifact` maps, exact mapping ledger and unwind disposition, bounded VM-local store, and P1-P4 publication order without activating the replacement)
 - [0045: Rust and BEAM execution share one process](0045-rust-and-beam-execution-share-one-process.md) (accepted; amends 0029's ordinary import endpoint and clarifies 0043's resident kinds; selects same-pid MFA and fun apply under one resident, mailbox, lifecycle, parked native-parent attachment, and execution owner while retaining explicit isolated eval and real process calls without claiming production adoption)
 - [0046: RegionSet storage evidence kernel](0046-region-set-storage-evidence-kernel.md) (accepted; amends 0009, 0013, and 0041; authorizes one default-off, production-unreachable B4 and B5 raw evidence tournament without selecting a representation or changing production)
+- [0047: Forward the curated C backends from the CLI](0047-cli-c-backend-forwarding.md) (accepted; forwards ADR 0026's `c-openssl` and ADR 0027's `c-pcre2` to the shipped executable as default-off `c-openssl`/`c-pcre2`/`c-backends`, leaving the pure-Rust default posture unchanged and declining a "full parity" name the features do not earn)
 
 ## How to add an ADR
 

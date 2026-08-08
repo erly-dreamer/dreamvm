@@ -28,6 +28,14 @@ term-heap-kernel-migration = ["dreamvm-sched/term-heap-kernel-migration"]
 # dev-deps; the runtime graph is unchanged). Enabling it forwards to the interp
 # `unsafe-jit` seam transitively via the JIT crate's own feature.
 unsafe-jit = ["dreamvm-jit-cranelift/unsafe-jit", "dreamvm-sched/unsafe-jit"]
+# Curated default-off C backends (ADRs 0026, 0027; forwarded per ADR 0041).
+# Purely additive: each fills only the sites that would otherwise answer
+# `notsup`, and capability reporting stays truthful per build. Requires OpenSSL
+# 3.x and a C toolchain (`c-openssl`) or a C compiler for bundled PCRE2 source
+# (`c-pcre2`). They are separate because their prerequisites are unrelated.
+c-openssl = ["dreamvm-bif-crypto/c-openssl"]
+c-pcre2 = ["dreamvm-bif-erlang/c-pcre2"]
+c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

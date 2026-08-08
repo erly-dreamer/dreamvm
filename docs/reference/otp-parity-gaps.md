@@ -99,12 +99,19 @@ host-capability gate.
 
 #### Packaging direction
 
-ADRs 0026 and 0027 intentionally chose additive default-off C features. Any
-future stock-CLI "full parity" mode must respect those decisions: an explicit
-forwarding feature, static/dependency packaging, prerequisite checks, and a
-clear embedder story. It is not a silent default flip and is not implemented
-today. `--no-default-features` remains the leanest build, but ordinary defaults
-are also pure Rust for these two capability tails.
+ADRs 0026 and 0027 intentionally chose additive default-off C features, and
+[ADR 0047](../decisions/0047-cli-c-backend-forwarding.md) now forwards them to
+the shipped executable as `c-openssl`, `c-pcre2`, and the aggregate
+`c-backends`. All three stay off by default, so nothing about the default
+posture changed: `--no-default-features` remains the leanest build, and
+ordinary defaults are still pure Rust for both capability tails.
+
+The tails are therefore reachable by opt-in rather than unreachable. They are
+still not *on* out of the box, and the aggregate feature is deliberately not
+called "full parity" — enabling it leaves SLH-DSA, wx, and every other DEFERRED
+and OUT-OF-DOMAIN row below untouched. ADR 0045 makes no static-packaging or
+prebuilt-binary promise; an embedder enables the same features on its own
+dependency edge.
 
 #### wx detail
 
