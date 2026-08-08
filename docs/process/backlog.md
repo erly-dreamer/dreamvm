@@ -387,7 +387,43 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Free the code-operation lane across the whole `on_load` hook phase.** The
+- **`erlang:trace/3` returns 0 for a live process, flaking `check-ported-nif`.**
+  The `ported NIF differential` preflight stage fails intermittently on the
+  Rustler leg. The harness diagnostic is bare (`Error! Failed to eval:` with no
+  reason, matching OTP's `erl`), which hides the cause; wrapping the same
+  expression in a `try` gives it:
+
+  ```text
+  error:{badmatch,0}
+    Elixir.PortedNif.rustler_logger_dependency_probe/0  lib/ported_nif.ex:825
+  ```
+
+  Line 825 is `1 = :erlang.trace(proxy, true, [:receive, {:tracer, self()}])`,
+  and the line above it has already asserted `is_pid(proxy)`. So `trace/3`
+  reported zero matched processes for a pid it had just resolved through
+  `Process.whereis(:logger_proxy)`. OTP returns the number of matched
+  processes, which is 1 for a live pid.
+
+  Reproduce with the assembled Rustler executable, copied into an empty
+  directory and run the way `check_source_free_erl_eval` does -- `env_clear`
+  with only `PATH`, `HOME`, and an empty `ERL_LIBS`, from that directory. The
+  environment matters: running it with an inherited environment passes, which
+  is why an earlier by-hand attempt looked clean. In that clean environment the
+  full harness expression failed 6 runs out of 8.
+
+  It is a race, not a deterministic state corruption. The probe alone passes
+  10/10 (including after `logger:remove_handler(default)`), and walking the
+  preceding probes one at a time while re-checking `erlang:trace/3` after each
+  shows `trace=1 alive=true` at every step. Only the full expression, with all
+  probe results bound and live, loses the race.
+
+  Not yet established: whether `logger_proxy` genuinely dies between the
+  `whereis` and the `trace`, or whether DREAM's `trace/3` can report 0 for a
+  live process. Those need different fixes -- the first is the example's race
+  to lose, the second is a BEAM-compatibility bug. Settle that before touching
+  either. Independently, `check_source_free_erl_eval` should capture the
+  failure reason rather than only echoing the expression; the current
+  diagnostic sends the reader to bisect an expression by hand. The
   query-starvation half is fixed: read-only operations no longer queue behind
   an in-flight load, which is what deadlocked `code:ensure_loaded(crypto)`.
   A hook that issues a *mutating* code operation still wedges, because
