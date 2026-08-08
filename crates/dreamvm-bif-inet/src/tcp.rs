@@ -4118,6 +4118,20 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                 None
             }
         })
+        .or_else(|| {
+            // A listen socket has no delivery registration -- nothing is ever
+            // delivered on it -- but it still carries an `{active, _}` setting,
+            // which is the value every socket it accepts inherits. OTP reports
+            // that stored setting (default `{active, true}`, and whatever a
+            // later `setopts` left), so reading `Passive` here reported a
+            // listener that would in fact hand out active sockets.
+            if let ReprView::Resource(r) = socket_term.view()
+                && let Some(lres) = lookup_listener(r)
+            {
+                return lres.with_value(|ls| ls.listen_active()).ok();
+            }
+            None
+        })
         .unwrap_or(ActiveMode::Passive);
 
     // Snapshot the socket fd and state-level options for kernel + soft option reads.

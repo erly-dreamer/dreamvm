@@ -689,14 +689,19 @@ impl ListenerState {
 
     /// Read the listener's live kernel options off its own fd, if still open.
     /// Briefly locks the cell to clone the listener `Arc` (no `.await`), then
-    /// runs synchronous `getsockopt` reads against the borrowed fd. A
-    /// Unix-domain listener has no inet kernel options, so it reports `None`.
+    /// runs synchronous `getsockopt` reads against the borrowed fd.
+    ///
+    /// A Unix-domain listener reads the same way: it is not an inet descriptor,
+    /// but it is a socket, and the `SOL_SOCKET` options (`broadcast`,
+    /// `dontroute`, the negotiated `recbuf`/`sndbuf` sizes, `linger`,
+    /// `reuseaddr`) answer on it exactly as they do on a TCP one.
+    /// [`read_kernel_opts`] already leaves the names an `AF_UNIX` descriptor
+    /// cannot answer -- the `IPPROTO_IP` / `IPPROTO_TCP` ones -- as `None`, and
+    /// `getopts` omits those, which is what OTP's `inet_fill_opts` does for the
+    /// same descriptor.
     pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
         let listener = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match listener {
-            Some(ListenerKind::Tcp(l)) => Some(read_kernel_opts(&*l)),
-            Some(ListenerKind::Unix(_)) | None => None,
-        }
+        listener.map(|kind| read_kernel_opts(&kind))
     }
 }
 
