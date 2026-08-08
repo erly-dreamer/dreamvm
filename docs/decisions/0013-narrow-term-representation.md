@@ -1,7 +1,25 @@
 # 0013: Narrow `Term` representation (tagged immediate word)
 
-Status: Accepted (amended by ADR 0040)
+Status: Accepted (amended by ADR 0040 and ADR 0041)
 Date: 2026-06-12
+
+## ADR 0041 amendment
+
+The as-built eight-byte `Term`, its immediate small-integer and atom encodings,
+its private pointer projection, and its BEAM value semantics remain the current
+implementation. ADR 0041 supersedes this document's assumption that the
+owning tagged value is the final execution-storage type. The selected private
+`ExecutionWord` is `Copy`, has no drop glue, and separates value movement from
+storage ownership from its first production constructor. Legacy owning values
+may survive only inside owner-level descriptors retained by a `RegionSet`,
+Fragment, literal owner, or exact manifest. They cannot occupy registers,
+roots, heap fields, messages, spills, or stopped continuations.
+
+ADR 0041 also freezes the versioned execution-word, object-header, RegionSet,
+root-adapter, Fragment, manifest, and deferred-family contracts. The historical
+roadmap below remains the record of how the current tagged owner landed; the
+[term and heap migration design](../design/term/term-heap-kernel-migration.md)
+governs its replacement.
 
 ## ADR 0040 amendment
 

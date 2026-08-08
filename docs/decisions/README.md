@@ -18,7 +18,7 @@ supersede older ones.
 - [0010: Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
 - [0011: Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
 - [0012: Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
-- [0013: Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted)
+- [0013: Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted; amended by 0040 and 0041)
 - [0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted)
 - [0015: NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
 - [0016: BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
@@ -33,7 +33,7 @@ supersede older ones.
 - [0025: Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision: curated shim trigger-gated as a future ADR)
 - [0026: Optional C (OpenSSL) crypto backend for the exotic-parity tail](0026-optional-c-crypto-backend.md) (accepted; DREAM's first C dependency: default-off `c-openssl` feature, pure-Rust-first, additive-only; relates to 0009/0021/0025)
 - [0027: Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail](0027-optional-c-pcre2-regex-backend.md) (accepted; the second curated C backend, default-off `c-pcre2` feature, pure-Rust-first, additive-only; relates to 0026/0009/0021/0008/0025)
-- [0028: Pool boxed-term allocations before changing their representation](0028-term-build-arena.md) (accepted; the CLI uses jemalloc and the arena design remains measurement-gated)
+- [0028: Pool boxed-term allocations before changing their representation](0028-term-build-arena.md) (accepted; narrowed by 0041 so the allocator choice remains while the structural deferral no longer governs)
 - [0029: The v0.8 Rust<->BEAM interop architecture](0029-rust-interop-architecture.md) (accepted; execution-context decision amended 2026-07-13 so `Env` is the non-suspending BIF context and `Fiber` is the resumable author API; ratifies the design law, process homes + two-home rule, borrow law, messaging/imports/lifecycle/naming/trust; design home `docs/rust-interop/`; four companion ADRs cut with their increments)
 - [0030: Exit-interrupt narrowing (poll-once-before-abandon)](0030-exit-interrupt-narrowing.md) (accepted; a completed trap operation keeps its result or exception, while a still-pending operation uses the documented `{error, closed}` abandon)
 - [0031: Native selective receive (`AwaitMailbox`)](0031-native-selective-receive.md) (accepted; reference-shaped selective receive is process state rather than a boxed future)
@@ -46,6 +46,7 @@ supersede older ones.
 - [0038: AOT native ABI and static artifact contract](0038-aot-native-abi-and-artifacts.md) (accepted; establishes the backend-neutral opaque entry/context ABI, exact RawBeam-only persistent key, initial x86_64 Linux ELF support boundary, and static-link-only artifact posture without claiming runnable AOT)
 - [0039: Canonical pre-lowered boot images](0039-canonical-pre-lowered-boot-image.md) (accepted; fixes the internal envelope, relocatable-IR ownership, exact-source admission, and raw-fallback contract; measured-regressing production activation is removed while deterministic carriage remains dormant)
 - [0040: Internal and external identity provenance](0040-internal-external-identity-provenance.md) (accepted; amends 0004 and 0013's pid/port/reference representation assumptions and establishes the VM-domain contract for local minting, routing, ETF, distribution, Rustler, and cross-VM ingress)
+- [0041: Separate execution words from term ownership](0041-separate-execution-words-from-term-ownership.md) (accepted; amends 0013, narrows 0028, freezes the term/heap/Fragment schema set, and requires Copy/no-drop execution storage from the first production constructor)
 
 ## How to add an ADR
 

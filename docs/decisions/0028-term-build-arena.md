@@ -1,12 +1,27 @@
 # 0028: Pool boxed-term allocations before changing their representation
 
-Status: Accepted
+Status: Accepted (narrowed by ADR 0041)
 
 Date: 2026-07-11
 
 Related decisions: ADR 0009 (feature-gated unsafe performance work), ADR 0013
 (narrow `Term`), ADR 0021 (necessary native dependencies), and ADR 0023 (v0.7
 performance goals).
+
+## ADR 0041 narrowing
+
+The allocator selection remains in force: the CLI defaults to jemalloc,
+mimalloc remains opt-in, and embedding applications retain allocator control.
+ADR 0041 supersedes this document's deferral of flat process objects behind the
+old boxed-allocation revisit triggers. Owning execution values, stable-box
+ledgers, graph-shaped detachment, public roots, generated-code projection, and
+fixed cons slabs now form one measured structural ceiling.
+
+The replacement flat-region allocator and compacting collector still require
+fresh ADR 0009 evidence before becoming the default. The earlier allocator
+probe does not authorize their unsafe implementation and does not prevent the
+interpreter-only safe-backend vertical that establishes the new ownership
+contract.
 
 ## Context
 

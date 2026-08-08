@@ -122,6 +122,47 @@ tagging, provenance recovery, allocation, cloning, and destruction operations
 are the narrowly audited `unsafe` boundary approved by ADR 0013. Safe
 constructors and projections discharge those contracts for ordinary callers.
 
+## Selected execution-storage contract
+
+The current owning `Term` remains production behavior while the structural
+migration is feature-gated. It is not the selected endpoint for running or
+stopped VM storage.
+
+[ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
+assigns this crate the private `execution-word-v1`, `object-header-v1`,
+`owner-descriptor-v1`, and `external-manifest-v1` contracts. The production
+`ExecutionWord` is exactly eight bytes, is `Copy`, has no drop glue, and
+performs no owner work when copied or dropped. Raw words and owner slots remain
+private. `RegionSet`, Fragments, literal generations, and typed external
+manifests own every referenced allocation and lease.
+
+A deferred family may retain the current `Term` or `OffHeapTerm` only inside a
+family-specific owner-level descriptor. The execution word may refer to that
+descriptor through a validated external owner slot. An owning value cannot
+occupy a register, root, heap field, message, spill, or stopped continuation
+once the migration feature has a production constructor. The current shared
+HAMT representation remains detached-only until a traceable or explicitly
+owned replacement is proven.
+
+Public Rust ownership stays separate from representation. `TermRef<'call>` is
+a branded borrowed handle, and `OwnedTerm` owns a sealed Fragment or explicit
+external resource. Neither exposes an execution word or permits a borrowed
+process value to escape into async, dirty, cross-thread, or cross-VM work.
+
+V1a implements the minimum `fragment-v1` build, seal, unique transfer,
+attachment-retention, and terminal-retire path required by migrated lists and
+tuples. Their exact literals, public `OwnedTerm` values, call fragments, and
+reached message, thread, scheduler, and VM boundaries cannot fall back to
+graph-shaped `OffHeapTerm`. C2 completes remaining detached families and
+selects sharing, integration, adoption, and placement policy.
+
+The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
+defines the schemas and atomic interpreter-only V1a boundary. The
+[holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
+owns every current storage site and bridge deletion prerequisite. No
+production constructor lands until those authorities and the `dreamvm-gc`
+scope agree.
+
 ## Identity contract
 
 Atoms, pids, ports, references, and node names have one canonical identity in
@@ -312,10 +353,11 @@ detached ownership guarantee without exposing raw terms.
 The doc-hidden `external_manifest` module is the safe owner-agnostic lifetime
 nucleus for payloads named by the selected non-owning external execution word.
 It lives in `dreamvm-term` because binaries, resources, magic payloads,
-literal generations, and future process attachments all need a common lower
-layer. It does not change `Term`, construct an external word, resolve an
-ordinary process word, or own a process heap, collector, mailbox, literal
-registry, or attachment storage policy.
+identity or external-node leases, literal generations, deferred legacy owners,
+and future process attachments all need a common lower layer. It does not
+change `Term`, construct an external word, resolve an ordinary process word,
+or own a process heap, collector, mailbox, literal registry, or attachment
+storage policy.
 
 `ExternalManifestVmOwner` establishes one VM-bound protocol domain. A
 move-only `ManifestBuilder<L>` acquires concrete typed carriers and seals them
@@ -361,6 +403,12 @@ slot, and a stale ticket or capability cannot mutate or resolve a newer epoch.
 The table is only the attachment-authority nucleus. A higher `RegionSet`
 equivalent still has to pair each slot with validated storage and prove that
 its root and interior-edge scan is complete.
+
+ADR 0041 freezes `external-manifest-v1` around this consuming law. The
+production join additionally records one entry per descriptor edge, including
+its segment and word offset, exact owner generation, and typed lease kind. It
+binds that manifest to `fragment-v1` and `region-set-v1`; the present nucleus
+alone is not a Fragment or production attachment authority.
 
 The production conservation snapshot states, per payload family,
 `acquired = released + outstanding`. Cumulative ownership transitions are
@@ -429,15 +477,18 @@ contains its audited tagged-pointer kernel.
   its one-way marker ledger must shrink when a family migrates, and its trace
   visits all mutable slots while rejecting shared HAMT interiors. The
   [family-bridge packet](../perf/experiments/term-heap-family-bridge.md) records
-  the exact obligations and deletion rule. On 64-bit pointer targets, this
-  feature also exposes the doc-hidden authoritative future execution word and
-  heap-control encoding. One central table fixes the direct process-address,
-  i61, atom, external owner-relative, special, header, forwarding, and
-  allocator-control classes. Direct words preserve the complete address and
-  require an owner-minted projection scope; external words carry a 28-bit
-  one-based owner slot and 33-bit word offset and require a live owner ticket.
-  Transitional descriptors pair one exact legacy-family header with one opaque
-  current owning `Term` word. The
+  the exact obligations and deletion rule. The current owning process and
+  detached wrappers are classification evidence only. Before a production
+  constructor, they become `owner-descriptor-v1` authorities outside process
+  and Fragment word storage. On 64-bit pointer targets, this feature also
+  exposes the doc-hidden future execution word and heap-control encoding. One
+  central table fixes the direct process-address, i61, atom, external
+  owner-relative, special, header, forwarding, and allocator-control classes.
+  Direct words preserve the complete address and require an owner-minted
+  projection scope; external words carry a 28-bit one-based owner slot and
+  33-bit word offset and require a live owner ticket. `object-header-v1`
+  contains only flat object kinds; an owning `Term` is never a payload word.
+  The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
   production integration.
@@ -714,4 +765,5 @@ just gate
 
 See also [ADR 0004](../decisions/0004-identity-types-live-once.md),
 [ADR 0009](../decisions/0009-feature-gated-unsafe-performance.md), and
-[ADR 0013](../decisions/0013-narrow-term-representation.md).
+[ADR 0013](../decisions/0013-narrow-term-representation.md), as amended by
+[ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md).

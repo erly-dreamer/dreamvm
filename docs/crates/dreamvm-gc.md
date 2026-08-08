@@ -40,6 +40,53 @@ Root completeness and exclusive process access are safety invariants, not a
 sandbox. DREAM trusts validated bytecode and complete runtime bookkeeping.
 Hostile workloads require a separate process or OS boundary.
 
+## Selected migration contract
+
+The current `ProcessHeap` and `Rootset<&mut Term>` remain production behavior
+until the feature-gated vertical lands.
+[ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
+assigns this crate `region-set-v1` and the collector side of
+`root-inventory-adapter-v1`.
+
+In that contract, every process heap field and mutable root is the same private
+eight-byte `ExecutionWord`. The word is `Copy`, has no drop glue, and owns no
+graph. `ProcessHeap` and its `RegionSet` own direct blocks, exact attachment
+slots, deferred-family descriptors, and manifest capabilities. Direct
+projection derives provenance from a validated live block. External projection
+checks the one-based owner slot, nonzero generation, replacement epoch, segment
+bound, object start, and shape. Generations and epochs never wrap.
+
+The scheduler's typed `RootInventory` remains the only root classification.
+Its versioned adapter consumes one lifecycle scope with a non-cloneable
+exclusive execution/collection authority for the exact process and heap epoch,
+verifies exact category counts, and yields each mutable execution-word slot
+once. V1a mints that abstract authority only from the current scheduler's
+already-exclusive mutable task/process collection boundary. C3 later makes the
+production `RunLease` its sole mint and deletes the compatibility path without
+changing the adapter. The current `LegacyRootsetAdapter` is deleted rather than
+retained as a second owning-root path.
+
+Minor, major, full, hibernate, poison, and later native-statepoint paths use
+that same adapter. Version 1 fixes `RootCategory::NativeStatepoint` as
+`Zero(NativeStatepointRootAuthority) | Dynamic(ExecutionWord slots)`. V1a can
+construct only `Zero` and rejects `Dynamic`; the post-term native slice opens
+the dynamic form under the production `RunLease`.
+
+V1a changes `ProcessHeap`, roots, all arbitrary-term interpreter and process
+holders, list and tuple storage, and the minimum Fragment build, seal, attach,
+retain, and terminal-retire path atomically. Every other family is reached only
+through an owner-level descriptor. The old arena and all generated native
+execution fail closed in that build. The safe object-block backend establishes
+the production word and owner law first; a later fresh ADR 0009 packet may
+replace allocation and collection mechanics behind `unsafe-arena` without
+changing the word, roots, Fragment, manifest, or public Rust boundary.
+
+The [term migration design](../design/term/term-heap-kernel-migration.md) owns
+the complete contract and evidence. The
+[holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
+owns conversion and deletion prerequisites. No production word constructor
+lands while those documents or the `dreamvm-term` scope disagree.
+
 ## Collector configurations
 
 ### Arena collector
@@ -95,6 +142,9 @@ are rejected without consumption and only enter through an `OffHeapTerm`;
 ordinary containers expose every rewritable child slot. Future manifest kinds
 are classification evidence only and add no eager table. See the
 [family-bridge packet](../perf/experiments/term-heap-family-bridge.md).
+These owning wrappers do not satisfy ADR 0041's production bridge. V0 replaces
+them with owner-level descriptors retained by a real `RegionSet` or manifest;
+an owning value never becomes a process or Fragment payload word.
 
 The same migration feature compiles a test-only safe backend for the selected
 64-bit execution word. Stable boxed word slices stand in for future process
@@ -110,8 +160,10 @@ reuse algorithm and is not production authority. Generation or epoch
 exhaustion terminalizes reuse. Checked local counters prove a direct projection
 does one direct-owner probe and zero external-table probes; counter overflow is
 a typed failure rather than a saturated observation. This backend does not
-change `ProcessHeap`, the current collector, or any production term path. See
-the [word proof packet](../perf/experiments/term-heap-word-proof.md).
+change `ProcessHeap`, the current collector, or any production term path. Its
+proof-only `MigrationWord` becomes the private production `ExecutionWord` only
+when the whole V1a holder slice and root adapter are ready. See the
+[word proof packet](../perf/experiments/term-heap-word-proof.md).
 
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
@@ -366,5 +418,7 @@ Use `just gate` for runtime integration changes. Relevant references:
 - `docs/decisions/0008-differential-testing.md`
 - `docs/decisions/0009-feature-gated-unsafe-performance.md`
 - `docs/decisions/0013-narrow-term-representation.md`
+- `docs/decisions/0041-separate-execution-words-from-term-ownership.md`
+- `docs/design/term/execution-word-holder-inventory.md`
 - `docs/stewardship/test-discipline.md`
 - OTP `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`

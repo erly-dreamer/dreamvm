@@ -2,15 +2,20 @@
 
 ## Status and decision
 
-Status: selected migration contract. Build authority, the exact future word,
-and the one-way legacy family bridge are mechanically proved. Production
-implementation remains gated by the root-inventory, concrete external-lease,
-and production safe-backend proofs named in this document.
+Status: Selected by the
+[runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
+
+[ADR 0041](../../decisions/0041-separate-execution-words-from-term-ownership.md)
+closes the term, heap, and Fragment contract. Build authority, the future word
+encoding, typed root inventory, external-manifest nucleus, and exhaustive
+family classifier are mechanically proved. Production implementation remains
+gated by the versioned RegionSet, root adapter, concrete owner descriptors,
+Fragment, and safe-backend joins named in this document.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
 
-DREAM should migrate to one 64-bit, copyable, non-owning execution word backed
+DREAM will migrate to one 64-bit, copyable, non-owning execution word backed
 by a compacting generational process heap, immutable transferable fragments,
 and call-scoped Rust handles. Process-resident compound values use direct
 addresses on the hot path. Attached fragments and exact-generation literals
@@ -18,18 +23,27 @@ use an owner-slot plus word-offset reference. Binaries, resources, and other
 independently owned payloads remain external to the word heap and are retained
 through an owner-level manifest.
 
-That is the completed-kernel contract. The first cons and tuple vertical still
-has legacy boxed tags whose words own `Box`, `Rc`, or `Arc` payloads. It uses an
-explicit tag-specific clone, drop, and trace bridge until each remaining family
-migrates. A new cons or tuple word is non-owning from its first implementation;
-it never participates in per-node reference counting or destruction.
+That is the completed-kernel contract. The private execution word is `Copy`
+and has no drop glue from its first production constructor. An unmigrated
+family may retain a `Box`, `Rc`, `Arc`, current `Term`, or current
+`OffHeapTerm` only inside a typed owner-level descriptor retained by a
+`RegionSet`, Fragment manifest, or exact literal owner. The execution word may
+refer to that descriptor, but the owning value never enters a register, root,
+heap field, message, spill, or stopped continuation.
 
-This selects a semantic and storage contract. The V0 representation proof now
-freezes the exact tag, external-reference, object-header, legacy-descriptor,
-and forwarding fields. It intentionally does not freeze the heap growth table,
-promotion age, remembered-set representation, fragment integration threshold,
+This selects a semantic and storage contract. ADR 0041 freezes
+`execution-word-v1`, `object-header-v1`, `region-set-v1`,
+`root-inventory-adapter-v1`, `fragment-v1`, `external-manifest-v1`, and
+`owner-descriptor-v1`. It intentionally does not freeze the heap growth table,
+promotion age, remembered-set representation, Fragment integration threshold,
 or allocator. Those remain policy parameters to measure in production-shaped
 code.
+
+The
+[execution-word holder and detachment inventory](execution-word-holder-inventory.md)
+is the exhaustive C0 ledger for current holders, boundaries, temporary
+bridges, owners, and deletion prerequisites. A production change that adds or
+converts a holder updates that ledger in the same commit.
 
 The selection adjudicates these packets against the current production paths:
 
@@ -39,8 +53,9 @@ The selection adjudicates these packets against the current production paths:
 - [runtime authority protocols](../runtime-authority-protocols.md)
 - [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
 
-It is not an authorization to change production behavior without updating the
-accepted ADRs that govern the affected implementation.
+No production execution-word constructor lands before the ADR, this design,
+the holder inventory, and the `dreamvm-term` and `dreamvm-gc` scope contracts
+agree. The proof-only constructors remain doc-hidden until that join.
 
 ## Why selection is now justified
 
@@ -203,7 +218,8 @@ encodes one of these semantic classes:
 - a reserved forwarding or internal non-value state that cannot escape the
   collector or interpreter boundary that owns it.
 
-The exact partition is now one feature-gated authority in `dreamvm-term`:
+The exact partition is `execution-word-v1`, currently proved by one
+feature-gated authority in `dreamvm-term`:
 
 | Bits `[2:0]` | Execution class | Payload |
 | --- | --- | --- |
@@ -214,23 +230,29 @@ The exact partition is now one feature-gated authority in `dreamvm-term`:
 | `100` | External boxed object | 28-bit owner slot plus 33-bit word offset |
 | `101` | External cons | 28-bit owner slot plus 33-bit word offset |
 | `110` | Special | Exact nil or interpreter-private non-value code |
-| `111` | Heap control | Never an execution value |
+| `111` | Heap control | Rejected as an execution value |
 
 ```text
-migration-word-primary-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control
-migration-word-external-v1: owner-slot=28,word-offset=33,generation=scope-u64
-migration-word-header-v1: control=3,kind=8,payload-words=50
-migration-word-kinds-v1: future=01:tuple,02:float,03:big-int,04:ref,05:magic-ref,06:fun,07:port,08:resource,09:pid,0a:flat-map,0b:hamt-map,0c:binary,0d:bit-binary,0e:match-context,0f:native-record; legacy=80:cons,81:big-int,82:float,83:ref,84:magic-ref,85:fun,86:port,87:resource,88:pid,89:tuple,8a:flat-map,8b:hamt-map,8c:binary,8d:bit-binary,8e:match-context,8f:native-record
+execution-word-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control-invalid
+execution-word-external-v1: owner-slot=28,word-offset=33,generation-and-epoch=scope-u64
+object-header-v1: control=3,kind=8,payload-words=50
+object-kinds-v1: 01:tuple,02:float,03:big-int,04:ref,05:magic-ref,06:fun,07:port,08:resource,09:pid,0a:flat-map,0b:hamt-map,0c:binary,0d:bit-binary,0e:match-context,0f:native-record
+owner-descriptor-families-v1: 80:cons,81:big-int,82:float,83:ref,84:magic-ref,85:fun,86:port,87:resource,88:pid,89:tuple,8a:flat-map,8b:hamt-map,8c:binary,8d:bit-binary,8e:match-context,8f:native-record
 ```
 
-Heap-control bits `[5:3]` select header, forwarding, uninitialized, or free.
-Headers use bits `[13:6]` for the exact kind and `[63:14]` for a 50-bit
-payload-word count. The maximum object including its header is `2^50` words,
-which is the existing `2^53`-byte 64-bit heap ceiling. Forwarding offsets are
-also restricted to 50 bits and then checked against actual to-space.
-Transitional descriptor kinds `0x80..=0x8f` each contain exactly one opaque
-current owning `Term` word after their header. There is no generic legacy kind
-that can hide which family still owes clone, drop, trace, or manifest work.
+Heap-control bits `[5:3]` select header `000`, forwarding `001`, uninitialized
+`010`, or free `011`; `100..=111` are reserved and rejected. Headers use bits
+`[13:6]` for the exact kind and `[63:14]` for a 50-bit payload-word count. The
+maximum object including its header is `2^50` words, which is the existing
+`2^53`-byte 64-bit heap ceiling. Forwarding offsets are also restricted to 50
+bits and checked against actual to-space. Uninitialized and free words require
+canonical zero payloads.
+
+Object kinds `0x01..=0x0f` describe only flat word-heap objects. The
+`0x80..=0x8f` codes classify family-specific owner descriptors outside process
+and Fragment word storage. They do not prefix an opaque owning `Term` payload
+inside that storage. There is no generic legacy kind that can hide which
+family still owes projection, copy, scan, or manifest work.
 
 Direct encoding records the pointer address with Rust's strict-provenance
 `addr` operation. It does not expose allocation provenance. An owner-minted,
@@ -244,7 +266,8 @@ The external field admits slots `1..=268435455` and offsets
 attachment-table generation, and replacement epoch are full-width nonzero
 `u64` authority values outside the hot word. They never wrap. A stale ticket
 fails before slot access. Slot reuse is sound only after a complete stopped
-root, manifest, and interior-edge scan proves no old word survives.
+root, process-interior, attached-root, manifest, and stopped-native-state scan
+proves no old word survives.
 
 The selected migration feature is explicitly a 64-bit pointer contract.
 Selecting it on another pointer width fails with one feature-scoped diagnostic.
@@ -258,8 +281,10 @@ DREAM does not grow a second migration encoding for a narrower host.
 - `RegionSet` validates and retains the mutable process heap, attached
   fragments, literal owners, and external payload leases that the word may
   reference.
-- `RunLease` grants one scheduler exclusive authority to mutate the process
-  heap and its roots.
+- A non-cloneable exclusive execution/collection authority grants mutation of
+  one exact process, heap epoch, and root scope. C1/V1a can mint that abstract
+  authority from the current scheduler's exclusive mutable task/process
+  boundary; C3's production `RunLease` later becomes its sole mint.
 - A public root scope grants only call-bounded semantic projection and
   construction, never direct access to a raw word or owner table.
 
@@ -270,43 +295,39 @@ a VM-global object table. An external reference resolves only after its tag
 selects the external path. The owner slot is validated against the process's
 attachment generation and epoch before the offset is used.
 
-### Temporary tag-specific ownership bridge
+### Temporary owner-level family descriptors
 
-The first vertical cannot make unmigrated boxed families non-owning by
-declaration. Its transitional `Term::Clone`, `Term::Drop`, and collector trace
-dispatch has explicit tag classes:
+The execution word is non-owning immediately. The first vertical retains an
+unmigrated family only through `owner-descriptor-v1`, outside process and
+Fragment word storage. Each descriptor is owned by a `RegionSet`, Fragment
+manifest, or exact literal owner and names:
 
-- immediates and migrated cons or tuple words clone as a bit copy and drop as a
-  no-op;
-- migrated fragment and literal references are non-owning words whose
-  `RegionSet` attachment owns the lifetime;
-- a family-specific `LegacyOwned` descriptor invokes the existing owner clone
-  and drop contract; and
-- tracing that descriptor visits every mutable interior term slot
-  and rewrites any migrated process address it contains.
+- one exact physical family;
+- its concrete owner and nonzero generation;
+- projection, copy, transfer, and scanner obligations;
+- every mutable execution-word interior, when the representation has one;
+- every external lease retained by the family; and
+- the evidence and code deletion that retire the descriptor.
 
-Every field in a migrated cons or tuple can contain any BEAM term. An edge to
-an unmigrated family is a boxed descriptor whose exact header kind names that
-family and whose single opaque payload word owns the current `Term`. The object
-header scanner dispatches it through the bridge. An edge from a fragment to
-that family is detached and recorded in the fragment manifest. An external
-binary, resource, magic, or literal edge is always a descriptor backed by the
-relevant process owner table or fragment manifest. There is no untagged pointer
-from a migrated object into a legacy allocation.
+An `ExecutionWord` edge to an unmigrated family uses an external owner slot
+whose entry retains that typed descriptor. The descriptor may temporarily own
+the current `Term` or `OffHeapTerm`; that owning value never becomes a payload
+word after an object header and is never copied into an execution holder. A
+Fragment edge records the descriptor and its lease in the exact manifest.
+There is no untagged pointer from a migrated object into a legacy allocation.
 
-The reverse direction is equally important. A legacy process-local container
-that can contain terms must expose every interior slot to the bridge so a moved
-cons or tuple address can be rewritten. A shared or immutable legacy container
-whose interior cannot be rewritten may contain only detached or owner-relative
-values; it cannot retain a direct process-heap address. Current shared HAMT
-interiors are therefore a migration hazard and must either detach at the
-boundary or gain a traceable process-local descriptor before they can contain
-migrated words.
+Every field in a migrated cons or tuple can contain any BEAM term, so every
+deferred family must have its descriptor before the first constructor changes.
+A descriptor with mutable execution-word interiors exposes them to the exact
+scanner. A shared or immutable legacy interior may contain only detached or
+owner-relative values. Current shared HAMT interiors therefore remain
+detached-only until they gain a separately proven process-local representation.
 
-This bridge deliberately preserves owner work for unmigrated families. It does
-not permit owner work for a migrated cons or tuple, and counters assert that
-distinction. Each family migration deletes its `LegacyOwned` clone, drop, and
-trace arm. `Term` can become `Copy` only after the last owning tag is gone.
+Owner clone, drop, copy, and external-lease work may continue inside a deferred
+descriptor and is counted per family. Ordinary execution-word clone and drop
+never dispatch to that work. V1a admits no legacy cons or tuple descriptor;
+each later family migration deletes its descriptor and counters in the same
+family series.
 
 ### Process heap and collector
 
@@ -346,28 +367,44 @@ shadow tournament first.
 
 ### Fragment ownership and construction
 
-A fragment is a self-contained immutable term graph plus:
+`fragment-v1` owns a self-contained term graph plus:
 
-- one or more flat word segments;
-- root offsets;
-- an exact external-payload manifest;
-- a VM identity and owner generation; and
-- lifecycle state that makes transfer and retirement consuming operations.
+- one or more flat word segments using `execution-word-v1` and
+  `object-header-v1`;
+- exact segment and word offsets for every exported root;
+- one `external-manifest-v1`;
+- an exact VM identity domain and nonzero owner generation; and
+- lifecycle state that makes transfer, attachment, integration, and retirement
+  consuming operations.
 
 Fragment edges may target their own segments and external payloads named in
 their manifest. They may not target a sender heap, receiver heap, unrelated
 fragment, or unpinned literal generation. A process heap may target an attached
 fragment.
 
-The lifecycle is:
+The version 1 lifecycle is consuming:
 
-```text
-Building -> Unique -> AttachedUnique -> Integrated | Retired
-                 \-> Shared -> AttachedShared -> Retired
-```
+| Owning state | Successful consuming successor | Consuming terminal |
+| --- | --- | --- |
+| `Building` | `SealedUnique` | `Retired` on abort, panic, allocation failure, or seal rejection |
+| `SealedUnique` | `InTransit` or `SharedImmutable` | `Retired` when the unique owner is cancelled or dropped |
+| `InTransit` | `AttachedUnique` | `Retired` on rejected transfer, receiver exit, stale destination, or cancellation |
+| `SharedImmutable` | `AttachedShared` | `Retired` when the final shared owner is released |
+| `AttachedUnique` | `Integrated` | `Retired` when retained attachment ownership ends |
+| `Integrated` | None | `Retired` after its consuming partition is installed |
+| `AttachedShared` | None | `Retired` when the final attachment and shared owner are released |
+
+`Retired` is terminal. Each transition consumes its input owner, so failure
+cannot roll back to an earlier state and release the same manifest twice.
+
+The unique states name the whole owner. After sharing, `SharedImmutable` and
+`AttachedShared` name individual capabilities over one immutable backing; a
+capability may be consumed while other shared capabilities remain. Only the
+final capability retires the backing and its manifest.
 
 Sharing is explicit and irreversible for that owner. `AttachedShared` cannot
-integrate or expose mutable segment adoption. A unique attachment may:
+integrate or expose mutable segment adoption. Attachment installs an exact
+owner ticket in the receiver's `RegionSet`. A unique attachment may:
 
 - remain attached when retained slack is within policy;
 - adopt a self-contained segment without copying; or
@@ -383,6 +420,20 @@ Direct receiver construction is allowed only when a consuming builder owns
 fresh, unpublished, non-aliased data. An ordinary send whose sender retains the
 term copies once into a fragment. It never publishes sender-heap addresses to
 the receiver.
+
+Each manifest entry identifies one descriptor edge by segment and word offset,
+its exact payload kind and concrete owner generation, and one typed lease
+carrier. The version 1 kinds cover binary, resource, magic payload, exact
+literal generation, identity or external-node lease, and detached legacy
+owner. Seal proves that descriptors and entries correspond exactly. Every
+consuming partition preserves
+`acquired = transferred + released` per kind and generation.
+
+One manifest lineage survives every owner state. Retiring `Building` drains
+only the entries acquired before construction failed. Retiring
+`SealedUnique` or `InTransit` releases every entry not already transferred. A
+non-final shared drop changes only shared-owner authority; the final
+`SharedImmutable` or `AttachedShared` owner releases the manifest exactly once.
 
 ### Public Rust and BEAM interop
 
@@ -408,9 +459,10 @@ borrow, thaws movement, and performs a pending collection before BEAM execution
 continues when required.
 
 This freeze does not block the scheduler globally. It is bounded by the
-synchronous call that already owns the process run lease. A call that can
-suspend or move to another thread must convert its arguments to `OwnedTerm` or
-resources before suspension.
+synchronous call that already owns the process's exclusive execution
+authority. C3 represents that authority with `RunLease`; V1a uses the temporary
+mint defined above. A call that can suspend or move to another thread must
+convert its arguments to `OwnedTerm` or resources before suspension.
 
 Dynamic reentry must validate VM identity, PID generation, directory
 generation, and owner epoch before it can reacquire a process context. A raw
@@ -424,10 +476,11 @@ currently in young space, old space, a fragment, or a literal generation.
 ## Safety feature and migration control
 
 Direct process addresses require an audited unsafe dereference somewhere in
-the Rust implementation. ADR 0013 already governs the canonical audited
-tagging, provenance, pointer recovery, and dereference kernel in
-`dreamvm-term`. The selected word extends that kernel's contract; it does not
-need a second representation-specific unsafe feature.
+the Rust implementation. ADR 0013 governs the current tagged owner's audited
+tagging and provenance kernel. ADR 0041 governs the replacement word and
+requires the production kernel to preserve strict-provenance pointer recovery
+without restoring owner behavior. The representation remains canonical rather
+than a permanent feature-selected public type.
 
 ADR 0009 separately governs swappable unsafe allocation and collection
 algorithms. A credible reference backend can keep the selected flat headered
@@ -451,13 +504,14 @@ fixed slabs, thread-local allocator, stable box ledger, and bit-48 ownership
 flag are not retained. Reusing the feature name does not retain those
 mechanisms.
 
-Feature off initially builds the old cons and tuple ownership control. That
-control is temporary migration evidence. Once the word, root, and manifest
-contract passes the vertical, the new cons and tuple tags become unconditional
-and their representation feature plus old implementations are deleted. The
-tag-specific owning bridge remains only for families not yet migrated. After
-that flip, both collector builds have one identical transitional word encoding
-and public API:
+Feature off initially builds the old owning runtime as a temporary control.
+Feature on changes the complete interpreter execution-storage slice atomically;
+it never mixes an owning `Term` slot with an `ExecutionWord` slot in one
+process. Once the word, root, and manifest contract passes the vertical, the
+new cons and tuple tags become unconditional and their representation feature
+plus old implementations are deleted. Owner-level descriptors remain only for
+families not yet migrated. After that flip, both collector builds have one
+identical word encoding and public API:
 
 - the safe build uses `ProcessHeap`-owned stable objects or safe chunks as the
   reference collection algorithm; and
@@ -483,20 +537,26 @@ contract. They do not justify multiplying representation arms.
 
 ### Heap before a general fragment subsystem
 
-The first vertical needs only exact unique fragments and the manifest entries
-used by lists, tuples, literals, binaries, and resources in its fixtures. The
-collector may initially retain attachments rather than integrate them. Exact
-integration and segment adoption follow behind counters. A general optimized
-fragment policy is not a prerequisite for making the process heap real.
+The first vertical owns the minimum exact Fragment path rather than waiting for
+a general subsystem: build, seal, unique transfer, attach, retain, and every
+consuming terminal on that unique path. It supplies the manifest entries used
+by migrated lists and tuples, their exact literals, public `OwnedTerm` and
+call-fragment values, and every cross-boundary conversion reached by those
+families. The version 1 schema also fixes final-owner retirement for explicit
+shared capabilities before C2 adopts sharing at durable subsystem boundaries.
+The collector initially retains attachments. Sharing policy, exact integration,
+segment adoption, and adoption by remaining detached families follow behind
+counters. A general optimized Fragment policy is not a prerequisite for making
+the process heap real.
 
 ### Fragment before every term family
 
 Lists and tuples form the first closed migrated allocation family, but their
-fields accept every BEAM term. The tag-specific bridge traces each legacy
-descriptor in a process object, and a fragment manifest owns each detached
-legacy or external edge. No legacy box may point into a new heap unless the
-root and interior scanner can rewrite that exact slot. Each later family
-crosses the boundary once and deletes its clone, drop, trace, and manifest
+fields accept every BEAM term. An external word refers to each owner-level
+legacy descriptor, and a Fragment manifest owns each detached legacy or
+external edge. No legacy box may point into a new heap unless its exact owner
+descriptor exposes every rewritable interior. Each later family crosses the
+boundary once and deletes its descriptor, owner work, scanner, and manifest
 bridge arms.
 
 ### Interpreter before generated roots
@@ -521,33 +581,41 @@ testing the selected borrow contract.
 ### Architecture trigger before allocator re-profiling
 
 [ADR 0028](../../decisions/0028-term-build-arena.md) deferred flat boxed objects
-because allocator pooling addressed its measured workload. The trigger here is
-broader than that old allocation probe. Owning execution words, stable-box
-ledgers, graph-shaped messages, generated-code projection, public roots, and
-the 64 KiB first slab share one representation ceiling. A fresh production
-vertical must still measure allocator effects, but repeating the earlier
-isolated allocator tournament cannot decide this cross-subsystem contract.
-
-ADR 0028 remains accepted until an implementation commit amends or supersedes
-it. This document records the evidence and the intended replacement; it does
-not silently override the ADR.
+because allocator pooling addressed its measured workload. ADR 0041 narrows
+that decision: its jemalloc and mimalloc selection remains, while the old
+allocation-only deferral no longer governs this program. Owning execution
+values, stable-box ledgers, graph-shaped messages, generated-code projection,
+public roots, and the 64 KiB first slab share one representation ceiling. A
+fresh production vertical still measures allocator effects, but repeating the
+earlier isolated allocator tournament cannot decide this cross-subsystem
+contract.
 
 ## First reversible production vertical
 
-The first vertical migrates cons cells and tuples together. They are the
-smallest useful migrated allocation family: cons already exercises moving cells;
-tuples introduce a variable-sized header and interior term slots; and nested
-lists and tuples exercise sharing, roots, messages, literals, and Rust
-structural projection.
+The first vertical migrates the complete interpreter execution-storage slice
+and the cons and tuple allocation families together. Cons already exercises
+moving cells; tuples introduce a variable-sized header and interior term
+slots; and nested lists and tuples exercise sharing, roots, messages,
+literals, and Rust structural projection. Every arbitrary-term holder changes
+with them because any one of those holders can contain either family or an
+edge to any deferred family.
+
+That closure includes the minimum `fragment-v1` path. A migrated cons or tuple
+cannot fall back to graph-shaped `OffHeapTerm` merely because it reaches a
+literal, public-owned, message, thread, scheduler, or VM boundary. V1a builds,
+seals, moves, attaches, retains, or consumingly retires an exact Fragment at
+each such boundary. C2 later converts the remaining detached families and
+subsystems and selects sharing, integration, adoption, and placement policy.
 
 The vertical is a compile-time build variant. Feature off builds the current
-owning-word control. Feature on routes every cons and tuple handled by the
-interpreter and its non-native runtime boundaries through the new word, heap,
-and fragment contract, initially using the safe `ProcessHeap` object-owner
-backend. All generated native execution is disabled. The variant is mutually
-exclusive with the old `unsafe-arena` implementation until that implementation
-is replaced. It does not branch per process and does not allow a legacy tuple
-or cons representation to enter a new-family graph.
+owning-word control. Feature on uses `ExecutionWord` in `ProcessHeap`,
+`RootInventory`, interpreter X and Y banks, Y frames, exceptions, process
+dictionary, pending runtime state, deferred builders, I/O options, and resident
+inbox roots. Deferred families enter through owner-level descriptors. The
+slice initially uses the safe `ProcessHeap` object-owner backend. All generated
+native execution is disabled. The variant is mutually exclusive with the old
+`unsafe-arena` implementation until that implementation is replaced. It does
+not branch per process and does not admit a legacy tuple or cons descriptor.
 
 ### V0: representation and authority proof
 
@@ -561,8 +629,9 @@ Before changing a constructor:
   exclusions as the constructor migration proceeds;
 - define consuming external-lease acquire, transfer, partition, and release
   operations;
-- define the one-way family migration boundary and its bidirectional
-  tag-specific clone, drop, and trace bridge for every unsupported term family;
+- define the one-way family migration boundary and one owner-level descriptor,
+  projection, copy, scanner, and manifest obligation for every unsupported
+  term family;
 - reject or detach any shared legacy interior that cannot expose migrated
   pointers for rewriting; and
 - enforce that the temporary variant and old `unsafe-arena` cannot select two
@@ -582,38 +651,57 @@ production scheduler now supplies one `RootInventory`, but the word proof does
 not yet consume that runtime authority and is not production authority. It does
 not change a current `Term` constructor or runtime path.
 
-The one-way family boundary is now implemented by the feature-gated
-[legacy family bridge](../../perf/experiments/term-heap-family-bridge.md). It
-exhaustively matches every current physical family, rejects process HAMTs,
-retains precise future binary, resource, and magic manifest obligations, and
-routes owner and child-slot work through a safe `ProcessHeap` scope. No family
-constructor has crossed yet.
+The feature-gated
+[legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
+exhaustively classifies every current physical family, rejects process HAMTs,
+and records future binary, resource, magic, identity, literal, and legacy
+manifest obligations. Its current owning wrappers are proof inputs only. V0
+replaces them with `owner-descriptor-v1` before a family constructor crosses.
 
-### V1: interpreter list and tuple kernel
+### V1a: atomic interpreter list and tuple kernel
 
-Implement flat cons cells and tuple headers in logical-size heap blocks. Route
-real interpreter constructors, projections, equality, ordering, hashing,
-formatting, and ETF paths through the new family. Implement both minor and
-major relocation with exact root and interior rewrites.
+Implement flat cons cells and tuple headers in logical-size heap blocks. Move
+every interpreter and process holder named above to the private execution word
+in the same functional slice. Route real constructors, projections, equality,
+ordering, hashing, formatting, matching, ETF, copying, and non-native boundary
+paths through the new family. Implement minor, major, and full relocation with
+exact root and interior rewrites.
+
+Implement the minimum Fragment authority in that same slice: `Building`,
+`SealedUnique`, `InTransit`, `AttachedUnique`, attachment retention, and every
+consuming terminal on that unique path. The versioned state machine and
+manifest tests also prove that the final `SharedImmutable` capability releases
+the backing manifest exactly once; general shared-boundary adoption remains
+C2. Exact literals containing a migrated list or tuple,
+`OwnedTerm` and public-call conversion, process-message publication,
+cross-scheduler and cross-thread handoff, and cross-VM transfer must use that
+authority and `external-manifest-v1`. An unsupported boundary rejects before
+an `ExecutionWord` escapes; it cannot route the migrated family through the old
+detached graph.
 
 All native execution remains disabled in the feature-on build. Opcode-family
 filtering is insufficient because arbitrary arguments, literals, helpers,
 exceptions, and returns can carry migrated words. Unsupported compound values
-cross only through the explicit tag-specific bridge. Counters must show that a
-migrated cons or tuple no longer performs per-object `Rc` or `Arc` allocation,
-box-ledger insertion, or destructor scanning. Owner operations for each
-remaining `LegacyOwned` tag are reported separately.
+cross only through explicit owner descriptors. Counters must show that
+execution-word movement and migrated cons or tuple storage perform no
+per-object `Rc` or `Arc` allocation, box-ledger insertion, destructor scan,
+owner lookup, or family dispatch. Owner operations for each remaining
+descriptor are reported separately.
 
-### V2: message and call fragments
+### V2: complete Fragment adoption
 
-Add exact unique fragments for list and tuple messages, detached ownership,
-literal references, and NIF call allocation. Cover same-scheduler,
-cross-scheduler, on-heap, and off-heap mailbox paths. Preserve selective
-receive ordering and the ability to return a nested subterm.
+Extend the V1a Fragment authority from migrated list and tuple boundaries to
+every remaining `OffHeapTerm` holder and frontier: signals, spawn, ETS,
+persistent terms, timers, distribution, sockets, native completion, deferred
+builders, configuration, and every remaining literal or public-owned family.
+This C2 work deletes graph-shaped `OffHeapTerm` only after all rows in the
+holder inventory have crossed.
 
-Start with attachment retention. Add exact integration only after the root and
-manifest counters prove exactly-once transfer. Add segment construction and
-adoption only for measured unknown-size or sparse-retention workloads.
+Preserve same-scheduler, cross-scheduler, on-heap, and off-heap mailbox
+behavior, selective-receive ordering, and escaped nested subterms. Add shared
+immutable ownership, exact integration, segment construction, and adoption
+only after root, manifest, retention, and density counters select those
+policies. Attachment retention remains the V1a baseline.
 
 ### V3: production proof and default decision
 
@@ -632,14 +720,14 @@ attachments, manifests, and external owners. The packet compares the old
 control, the new safe backend, the new arena backend, and pinned OTP where the
 host can run the row.
 
-If the vertical clears the gates, amend the governing ADRs, select the kernel,
-delete the legacy cons and tuple paths, make their non-owning tags
-unconditional, and delete the temporary representation feature in the same
-migration series. Other `LegacyOwned` tags keep the explicit transitional
-bridge. The safe object-owner backend remains as the identical-word algorithmic
-reference; `unsafe-arena` selects only the measured allocator and collector. If
-the vertical hits a stop condition, retain the fixtures and counters, revise
-the failed component only, and keep the current production representation until
+If the vertical clears the gates, record its production status in the
+governing ADRs, delete the legacy cons and tuple paths, make their non-owning
+tags unconditional, and delete the temporary representation feature in the
+same migration series. Other families retain explicit owner descriptors. The
+safe object-owner backend remains as the identical-word algorithmic reference;
+`unsafe-arena` selects only the measured allocator and collector. If the
+vertical hits a stop condition, retain the fixtures and counters, revise the
+failed component only, and keep the current production representation until
 the revised vertical passes.
 
 ### V4: native admission
@@ -656,11 +744,29 @@ These are correctness authorities, not interchangeable helper APIs.
 
 ### Root authority
 
-One `RootInventory` schema is the sole list of process term holders. A
-`RootScope<'run>` borrows the relevant slots mutably under the `RunLease` and
-presents them to minor collection, major collection, explicit GC, hibernate,
-exception unwind, and later native statepoints. Collectors do not accept an
-independently assembled `Vec<&mut Term>` from each caller.
+One `RootInventory` schema is the sole list of process term holders.
+`root-inventory-adapter-v1` consumes a `RootScope` together with a
+non-cloneable exclusive execution/collection authority bound to the exact
+process identity and heap epoch. It records lifecycle and exact category
+counts and presents each mutable `ExecutionWord` slot once to minor
+collection, major collection, explicit GC, hibernate, exception unwind, and
+later native statepoints. Collectors do not accept an independently assembled
+`Vec<&mut Term>` or a mixture of owning and non-owning roots.
+
+The authority is an abstract contract, not a dependency on C3's final resident
+shape. C1/V1a mints a compatibility capability only from the current scheduler's
+already-exclusive mutable task/process collection boundary. It cannot escape,
+cross a thread, or coexist with another mutator. C3 deletes that mint and makes
+the production `RunLease` the sole source of the same adapter authority, with
+no root-schema change.
+
+`RootCategory::NativeStatepoint` is already versioned as the closed choice
+`Zero(NativeStatepointRootAuthority)` or
+`Dynamic(ExecutionWord slots)`. V1a can construct only `Zero` and rejects
+`Dynamic` while generated execution is disabled. The post-term native slice
+opens `Dynamic` through this same adapter under the production `RunLease`, with
+the descriptor-selected exact count and one mutable enumeration. Native roots
+therefore do not appear by silently changing version 1.
 
 The inventory covers, where live:
 
@@ -709,45 +815,50 @@ inventory consumption, so this is a temporal absence proof rather than a
 zero-sized result of an earlier check. A future type-level detached-capture
 contract may replace that refusal.
 
-The implementation visits borrowed root segments into the collector adapter.
-The arena build checks physical collection pressure before opening mutable root
-segments, counting roots, or proving native-owner absence, so a non-collecting
-slot performs no registry or root scan. Once admitted, immutable field lengths
-and exact provider count contracts reserve the complete root vector in one
-allocation. The safe compatibility build uses the same nonmutating plan because
-it must predict the snapshots it adds to its young vector. If GC trace delivery
-mutates the collecting process, the safe path refreshes the plan before the
-single mutable enumeration. The inbox supplies an exact O(1) on-heap root count
-packed into its existing message-count word, which reserves a large default
-mailbox once without over-reserving for detached off-heap fragments or growing
-the hot process record. Neither path clones term owners merely to describe
-roots.
+The current implementation visits borrowed `Term` segments through
+`LegacyRootsetAdapter`. V1a replaces that bridge with the versioned word
+adapter. The arena build checks physical collection pressure before opening
+mutable root segments, counting roots, or proving native-owner absence, so a
+non-collecting slot performs no registry or root scan. Once admitted,
+immutable field lengths and exact provider count contracts reserve the
+complete root vector in one allocation. The safe compatibility build uses the
+same nonmutating plan because it must predict the snapshots it adds to its
+young vector. If GC trace delivery mutates the collecting process, the safe
+path refreshes the plan before the single mutable enumeration. The inbox
+supplies an exact O(1) on-heap root count packed into its existing
+message-count word, which reserves a large default mailbox once without
+over-reserving for detached off-heap fragments or growing the hot process
+record. Neither path clones term owners merely to describe roots.
 
 ### Rewrite authority
 
-Only the collector, holding the exclusive `RunLease`, heap mutation authority,
-and mutable `RootScope`, may install forwarding state and rewrite execution
-words. It rewrites:
+Only the collector, holding the versioned exclusive execution/collection
+authority, heap mutation authority, and mutable `RootScope`, may install
+forwarding state and rewrite execution words. In V1a that authority comes from
+the compatibility mint above; after C3 it comes only from `RunLease`. It
+rewrites:
 
 - process roots named by the inventory;
 - every term slot described by a moved object's header;
-- every migrated pointer exposed by a `LegacyOwned` interior trace arm;
+- every migrated pointer exposed by a deferred-family descriptor scanner;
 - remembered old-to-young edges selected by the write barrier; and
 - roots and interior edges copied during unique-fragment integration.
 
 It does not rewrite immutable fragment or literal words during ordinary
 process collection. Their owner-relative references remain valid until their
 validated owner generation retires. From-space forwarding state is never a
-public value and is gone before the run lease is released.
+public value and is gone before the exclusive authority is released.
 
 ### Manifest authority
 
-The fragment manifest is the sole owner of external binary, resource, magic,
-exact-literal, and detached legacy leases reachable from that fragment.
+`external-manifest-v1` is the sole owner of external binary, resource, magic,
+identity or external-node, exact-literal, and detached legacy leases reachable
+from a Fragment. Each entry identifies one descriptor edge by segment and word
+offset, one exact payload family and owner generation, and one typed carrier.
 Builders record a lease before publishing the header that can expose it.
 Sealing proves every external or legacy descriptor has exactly one matching
-manifest entry or a defined shared lease. A fragment never relies on the clone
-or drop behavior of a copied execution word to keep such an edge alive.
+manifest entry. A Fragment never relies on the clone or drop behavior of a
+copied execution word to keep such an edge alive.
 
 Transfer is consuming. Integration partitions manifest entries between live
 output and dead remainder, transfers each live lease once, releases each dead
@@ -771,15 +882,17 @@ contract and the old implementation is deleted.
 
 | Family | New form | Owning bridge and legacy seams deleted after proof |
 | --- | --- | --- |
-| Cons and `Boxed::Tuple` | Flat process words or flat fragment words | Make cons and tuple clone and drop no-ops in V1; delete the process cons slab path, shared-cons ownership flag, tuple `LegacyOwned` arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
-| `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both `LegacyOwned` clone, drop, trace, copy, and ledger arms after scalar and digit layouts pass forced GC |
-| `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Immediate when the bit budget and provenance permit, otherwise fixed header words | Delete the identity owner arms while preserving canonical `erly-symbols` projection; a magic payload remains an external manifest lease |
-| `Boxed::{Map, HamtMap}` | Flat-map words or a shallow descriptor to an explicitly owned persistent store | Delete map owner and recursive detachment arms; no shared HAMT interior may retain a direct process pointer |
+| Cons and `Boxed::Tuple` | Flat process words or flat Fragment words | V1a admits no cons or tuple owner descriptor; delete the process cons slab path, shared-cons ownership flag, tuple owner arm, tuple ledger entries, tuple stable-box visitor, and graph-shaped detached nodes |
+| `Boxed::{Float, BigInt}` | Header plus inline scalar or digit words | Delete both family owner descriptors, copy and scanner adapters, and ledger arms after scalar and digit layouts pass forced GC |
+| `Boxed::{Pid, Port, Ref}` and the `MagicRef` shell | Fixed header words under ADR 0040 provenance, with future immediates allowed only by a new measured decision | Delete identity owner descriptors while preserving canonical `erly-symbols` projection; identity and magic payload leases remain exact manifest entries where needed |
+| `Boxed::{Map, HamtMap}` | Flat-map words or a shallow descriptor to an explicitly owned persistent store | Delete map owner and recursive detachment adapters; no shared HAMT interior may retain a direct process pointer |
 | `Boxed::{Fun, NativeRecord}` | Headered shell with declared term slots and external descriptors | Delete stable outer owners and collector interior visitors only after every environment or record field participates in the header scanner |
-| `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
-| `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner arm only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
+| `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
+| `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
 
-After all families cross, delete owning `Term::Clone` and `Term::Drop`, ambient
+V1a first removes owning `Term` from every execution holder while family
+owners remain behind exact descriptors. After all families and detached
+boundaries cross, delete owning `Term::Clone` and `Term::Drop`, ambient
 atomic-allocation mode, address-bit owner flags, the boxed-allocation ledger,
 stable-box live-address hash sets, graph-shaped `OffHeapTerm`, and unused
 snapshot heap vectors. A family adapter that continues growing after its
@@ -822,10 +935,11 @@ allocator and promotion tuning continues afterward.
 ### One or two VMs
 
 The common embedding case must not pay for hypothetical many-VM support. A
-process word carries no VM pointer and does no global VM lookup. The scheduler
-already holds `VmTermContext`, `RegionSet`, and `RunLease` while executing. A
-fragment or literal lookup touches an attachment slot only after the external
-tag selects that path.
+process word carries no VM pointer and does no global VM lookup. The execution
+boundary already supplies `VmTermContext`, `RegionSet`, and the exclusive
+authority while running; after C3 that authority is `RunLease`. A fragment or
+literal lookup touches an attachment slot only after the external tag selects
+that path.
 
 ### Many VMs
 
@@ -911,7 +1025,7 @@ Stop the vertical and revise the named component if any of these occurs:
 - the first list and tuple vertical still performs per-object owner or ledger
   operations after the family claims migration;
 - a migrated field or legacy interior can hide a direct process pointer from
-  the tag-specific scanner or fragment manifest;
+  its owner-descriptor scanner or Fragment manifest;
 - process PSS slope or minimum physical heap capacity regresses materially
   against the current control without a compensating measured runtime benefit;
 - the 10K and 100K density rows or major and full collection retained and peak
@@ -950,12 +1064,20 @@ work.
 
 ### Facts that block the first constructor change
 
-- Concrete binary, resource, magic, and literal adapters have not yet joined
-  the consuming manifest nucleus and storage owner.
-- The safe new-word owner backend still has to replace its snapshot control,
-  but the temporary build authority now makes it impossible to activate with
-  `unsafe-arena`. Its zero-sized `ProcessHeap` witness preserves the current
-  safe heap and process layouts and adds no eager manifest.
+- `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
+  backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
+  and snapshot control.
+- Every deferred family needs a concrete `owner-descriptor-v1`; the current
+  `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
+  evidence, not production descriptors.
+- Concrete binary, resource, magic, identity, literal, and detached-legacy
+  adapters have not yet joined real descriptor locations, Fragment storage,
+  and the consuming manifest nucleus.
+- Every arbitrary-term interpreter holder named in the
+  [holder inventory](execution-word-holder-inventory.md) must be ready to
+  change in the same V1a slice.
+- The temporary build authority already rejects `unsafe-arena` and the legacy
+  generated ABI; those fail-closed checks must remain while V1a is active.
 
 These facts require design and proof, not a benchmark between arbitrary heap
 variants. If any proof fails, report the failed invariant and design the
@@ -968,23 +1090,26 @@ smallest alternative that can satisfy it.
   sealed zero-root authorities, and refuses taskless collection when an opaque
   native execution owner remains resident. The focused evidence lives in the
   [collector and root packet](../../perf/experiments/term-collector-root-tournament.md).
-- One authoritative feature-gated 64-bit word now fixes every primary tag,
-  external slot and offset field, flat header kind, transitional legacy kind,
-  and heap-control state. Direct projection derives provenance from an
-  owner-minted block scope, all narrower payloads require canonical upper
-  zeros, and arbitrary words are classified or rejected without panic. The
-  safe proof backend rejects stale generation and epoch tickets, makes the
-  caller-supplied complete-scan premise explicit before reuse, and records zero
-  external probes for direct projection. It does not yet consume the production
-  `RootInventory` authority and therefore is not production authority. The
-  focused evidence lives in the
+- One authoritative feature-gated 64-bit word fixes every primary tag,
+  external slot and offset field, flat header kind, family code, and
+  heap-control state. Direct projection derives provenance from an owner-minted
+  block scope, all narrower payloads require canonical upper zeros, and
+  arbitrary words are classified or rejected without panic. The safe proof
+  backend rejects stale generation and epoch tickets, makes the caller-supplied
+  complete-scan premise explicit before reuse, and records zero external
+  probes for direct projection. Its current `0x80..=0x8f` one-word legacy
+  headers are superseded: V0 retains those codes only as owner-descriptor
+  family ids outside word storage. The proof does not consume the production
+  `RootInventory` authority and is not production authority. The focused
+  evidence lives in the
   [term heap word packet](../../perf/experiments/term-heap-word-proof.md).
-- The one-way compile-time family boundary and bidirectional ownership and
-  trace bridge enforce the transition rule for every current physical family.
-  Process HAMTs fail admission until detached, all ordinary container slots
-  are exposed, and future external leaves retain their exact manifest kinds.
-  Fresh per-callback brands prevent an admitted owner from escaping or entering
-  a different heap's scope. The focused evidence lives in the
+- The one-way compile-time family boundary classifies ownership and scanner
+  obligations for every current physical family. Process HAMTs fail admission
+  until detached, all ordinary container slots are exposed, and future
+  external leaves retain their exact manifest kinds. Fresh per-callback brands
+  prevent an admitted owner from escaping or entering a different heap's
+  scope. Its current owning wrappers must become owner-level descriptors before
+  production use. The focused evidence lives in the
   [legacy family bridge packet](../../perf/experiments/term-heap-family-bridge.md).
 - Feature-on VM admission rejects the shared legacy owning-term ABI required by
   every dynamic JIT and retained AOT entry. Safe lowering and AOT object
@@ -994,10 +1119,8 @@ smallest alternative that can satisfy it.
 
 ### Facts that block the default flip
 
-- ADR 0013's exact tag contract and ADR 0028's arena disposition have not yet
-  been amended or superseded for production integration. ADR 0009's existing
-  algorithmic measurement gate has not yet been cleared by the replacement
-  `unsafe-arena`.
+- ADR 0041 now amends ADR 0013 and narrows ADR 0028. ADR 0009's algorithmic
+  measurement gate has not yet been cleared by the replacement `unsafe-arena`.
 - The required 10K and 100K density packet has not yet compared the old
   control, safe new-word backend, new arena backend, and pinned OTP.
 - Major and full collection do not yet have accepted live, retained, reserved,
