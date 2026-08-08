@@ -429,6 +429,25 @@ handle without leaking registrations.
 DREAM's Unix host produces select notifications; completion notifications are
 the Windows IOCP contract and are not produced.
 
+`socket:ioctl/2,3,4` is hosted natively. `gifconf` lists the host's interfaces,
+`nread` reports readable bytes, `atmark` reports the out-of-band mark, and the
+`gif*` requests read one interface's index, name, flags, addresses, MTU,
+hardware address, device map, and transmit queue length. The `sif*` set
+requests reach the kernel, so an unprivileged caller sees the host's `eperm`
+rather than a fabricated success. `socket:supports(ioctl_requests)` and
+`socket:supports(ioctl_flags)` report exactly the requests and interface flags
+this platform implements, so a name the capability query reports has a working
+call behind it; `sifnetmask` and `sifhwaddr` are absent because OTP's own NIF
+never registers them either. A `sifflags` map naming an unknown flag, or giving
+one a non-boolean value, returns `{error, {invalid, {ioctl_flag, _}}}`. That is
+the error OTP's `enc_ioctl_flags` builds and then forwards to the NIF as if it
+were a flag map, which segfaults OTP 29.0.5; DREAM returns it instead.
+
+Host errors carry their own POSIX name. The errno-to-atom mapping is the full
+platform table rather than a curated subset, matching `erl_errno_id`, so
+`socket:ioctl(S, gifmtu, "nosuchif0")` reports `enodev` and `atmark` on a
+datagram socket reports `enotty` instead of both collapsing onto `einval`.
+
 On Linux, the public message-flag list is encoded before every hosted stream
 and datagram send or receive syscall. Named flags follow the live host mask,
 nonnegative integer masks use OTP's escape hatch, unknown names return the
@@ -646,12 +665,14 @@ claims that the behavior is permanently out of scope.
 ## Unsafe code
 
 The workspace denies unsafe code by default. This crate grants a
-module-scoped exception in four places:
+module-scoped exception in five places:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
 - `getifaddrs.rs` for walking the host `getifaddrs(3)` list;
 - `net_nif.rs` for the POSIX resolver, service, and interface APIs required by
-  `prim_net`; and
+  `prim_net`;
+- `socket_ioctl.rs` for `ioctl(2)` device control and the `struct ifreq` /
+  `struct ifconf` layouts `socket:ioctl/2,3,4` reads and writes; and
 - `sctp_sys.rs` for the `sendmsg(2)` / `recvmsg(2)` control-message traffic and
   the `IPPROTO_SCTP` option structures `gen_sctp` runs on, which neither
   `socket2` nor `nix` models.

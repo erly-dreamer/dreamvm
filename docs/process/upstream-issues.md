@@ -302,3 +302,23 @@ sockets. DREAM deviates deliberately here (resilience over bug-for-bug): it
 returns a clean `{error, not_supported}` and keeps the connection usable. Pinned
 by the differential
 `ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`.
+
+### `socket:ioctl/4` with an unencodable `sifflags` map segfaults the emulator
+
+- **Project / module:** `erlang/otp`, `erts/preloaded/src/prim_socket.erl` /
+  `erts/emulator/nifs/unix/unix_socket_syncio.c`
+- **Found while:** hosting `socket:ioctl/2,3,4` on the modern socket backend.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+`prim_socket:ioctl/4` encodes a `sifflags` argument with `enc_ioctl_flags/1`,
+which answers `{error, {invalid, {ioctl_flag, _}}}` for an unknown flag name or
+a non-boolean flag value. That result is not checked: it is passed straight on
+as the flags argument of `nif_ioctl/4`, which decodes it as a flag map and
+crashes the emulator. Both `socket:ioctl(S, sifflags, "lo", #{no_such_flag =>
+true})` and `socket:ioctl(S, sifflags, "lo", #{up => yes})` segfault a
+stock OTP 29.0.5 build. The likely fix is to return the `enc_ioctl_flags`
+error instead of forwarding it. DREAM deviates deliberately (resilience over
+bug-for-bug): it returns the same `{error, {invalid, {ioctl_flag, _}}}` value
+`enc_ioctl_flags` built, and stays up. Pinned by
+`dream_socket_modern_ops_diff::dream_rejects_unencodable_sifflags_where_otp_crashes`.

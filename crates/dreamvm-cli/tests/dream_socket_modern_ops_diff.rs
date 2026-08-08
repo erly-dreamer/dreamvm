@@ -1,0 +1,265 @@
+//! Differential coverage of the modern `socket` module's *operation* surface
+//! against OTP 29.0.5: the `prim_socket` entry points that are not options.
+//!
+//! The parity register recorded these as "absent on the modern socket host".
+//! Driving them against the live OTP host first showed what absent meant in
+//! practice: a `prim_socket` function DREAM did not intercept fell through to
+//! `prim_socket.erl`, whose `nif_*` stub raises `error:notsup` -- loud, but not
+//! an OTP-shaped answer -- while `ioctl` was refused one layer earlier because
+//! DREAM advertised an empty `ioctl_requests` table.
+//!
+//! Two findings the register did not name:
+//!
+//! - Every host error DREAM could not name was reported as `einval`. The
+//!   crate's errno mapping was a curated subset of `io::ErrorKind`, so
+//!   `socket:ioctl(S, gifmtu, "nosuchif0")` answered `einval` where OTP
+//!   answers `enodev`, and `atmark` on a datagram socket answered `einval`
+//!   where OTP answers `enotty`. A wrong POSIX name is worse than a missing
+//!   feature: it is indistinguishable from a real `einval`.
+//! - `{socket, rcvtimeo}` and `{socket, sndtimeo}` -- the register's "timeouts"
+//!   entry -- are refused by OTP itself. `esock` does its own timing, reports
+//!   both unsupported, and answers `{error, {invalid, {socket_option, _}}}`.
+//!   DREAM already matched exactly, so there was no gap to close.
+//!
+//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! kernel, so a byte difference is a real divergence.
+//!
+//! Two normalisations are applied inside the driver, both for reasons that are
+//! not behaviour:
+//!
+//! - Maps are printed as sorted key/value lists. `io_lib`'s `~p` walks a map in
+//!   internal storage order, which the two runtimes do not share.
+//! - `gifhwaddr` keeps only the leading six address bytes. OTP's
+//!   `IOCTL_GET_REQUEST3_DECL` does not zero the `ifreq` before the call, so
+//!   the trailing `sa_data` padding is whatever was on the C stack.
+
+mod support;
+
+use std::path::Path;
+use std::process::Command;
+
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
+
+/// The modern-operations driver.
+const DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    ioctl_requests(),
+    ioctl_capabilities(),
+    timeouts(),
+    halt(0).
+
+%% ---- ioctl --------------------------------------------------------------
+ioctl_requests() ->
+    {ok, U} = socket:open(inet, dgram, udp),
+    p("gifconf_shape", fun() ->
+        {ok, L} = socket:ioctl(U, gifconf),
+        {is_list(L), length(L) > 0,
+         lists:all(fun(#{name := N, addr := #{family := inet}}) ->
+                       is_list(N);
+                      (_) -> false
+                   end, L)}
+      end),
+    p("udp_nread", fun() -> socket:ioctl(U, nread) end),
+    %% `atmark` is a stream notion; a datagram socket reports the host's
+    %% `enotty`, which is precisely the name a partial errno table loses.
+    p("udp_atmark", fun() -> socket:ioctl(U, atmark) end),
+    [p("get_" ++ atom_to_list(R),
+       fun() -> hw(socket:ioctl(U, R, "lo")) end)
+     || R <- [gifindex, gifflags, gifaddr, gifdstaddr, gifbrdaddr,
+              gifnetmask, gifmtu, gifhwaddr, gifmap, giftxqlen]],
+    p("gifname_1", fun() -> socket:ioctl(U, gifname, 1) end),
+    p("gifname_0", fun() -> socket:ioctl(U, gifname, 0) end),
+    p("gifname_missing", fun() -> socket:ioctl(U, gifname, 424242) end),
+    p("gifmtu_missing", fun() -> socket:ioctl(U, gifmtu, "nosuchif0") end),
+    p("gifindex_missing", fun() -> socket:ioctl(U, gifindex, "nosuchif0") end),
+    p("ioctl_unknown_request", fun() -> socket:ioctl(U, no_such_request) end),
+    p("ioctl_wrong_arity", fun() -> socket:ioctl(U, gifconf, "lo") end),
+    p("ioctl_name_not_string", fun() -> socket:ioctl(U, gifmtu, <<"lo">>) end),
+    %% Set requests reach the kernel, so an unprivileged process sees `eperm`
+    %% rather than a fabricated success.
+    p("sifmtu", fun() -> socket:ioctl(U, sifmtu, "lo", 65000) end),
+    p("siftxqlen", fun() -> socket:ioctl(U, siftxqlen, "lo", 900) end),
+    p("sifflags", fun() -> socket:ioctl(U, sifflags, "lo", #{up => true}) end),
+    p("sifaddr", fun() -> socket:ioctl(U, sifaddr, "lo",
+                                       #{family => inet, addr => {127,0,0,2},
+                                         port => 0}) end),
+    %% `socket.erl` has clauses for these two, but the NIF never registers
+    %% them, so OTP rejects both as unknown requests.
+    p("sifnetmask_unregistered",
+      fun() -> socket:ioctl(U, sifnetmask, "lo",
+                            #{family => inet, addr => {255,0,0,0}, port => 0}) end),
+    p("sifhwaddr_unregistered",
+      fun() -> socket:ioctl(U, sifhwaddr, "lo",
+                            #{family => ether, addr => <<1,2,3,4,5,6>>}) end),
+    socket:close(U),
+    p("ioctl_closed", fun() -> socket:ioctl(U, nread) end),
+    p("ioctl3_closed", fun() -> socket:ioctl(U, gifmtu, "lo") end),
+    {ok, T} = socket:open(inet, stream, tcp),
+    p("tcp_atmark", fun() -> socket:ioctl(T, atmark) end),
+    p("tcp_nread", fun() -> socket:ioctl(T, nread) end),
+    socket:close(T),
+    {ok, L} = socket:open(local, dgram),
+    p("local_nread", fun() -> socket:ioctl(L, nread) end),
+    p("local_gifmtu", fun() -> socket:ioctl(L, gifmtu, "lo") end),
+    socket:close(L).
+
+%% The capability tables are a promise: every name reported here has a working
+%% call behind it.
+ioctl_capabilities() ->
+    p("supports_ioctl_requests",
+      fun() -> lists:sort(socket:supports(ioctl_requests)) end),
+    p("supports_ioctl_flags",
+      fun() -> lists:sort(socket:supports(ioctl_flags)) end),
+    p("is_supported_requests", fun() -> socket:is_supported(ioctl_requests) end),
+    p("is_supported_flags", fun() -> socket:is_supported(ioctl_flags) end),
+    [p("is_supported_request_" ++ atom_to_list(R),
+       fun() -> socket:is_supported(ioctl_requests, R) end)
+     || R <- [gifconf, nread, sifmtu, no_such_request]],
+    [p("is_supported_flag_" ++ atom_to_list(F),
+       fun() -> socket:is_supported(ioctl_flags, F) end)
+     || F <- [up, loopback, simplex, no_such_flag]].
+
+%% ---- timeouts -----------------------------------------------------------
+%% The register listed these as missing. OTP refuses them too: esock owns its
+%% own timing and never installs SO_RCVTIMEO/SO_SNDTIMEO.
+timeouts() ->
+    {ok, S} = socket:open(inet, stream, tcp),
+    [p("timeo_" ++ atom_to_list(N) ++ "_set",
+       fun() -> socket:setopt(S, socket, N, #{sec => 1, usec => 0}) end)
+     || N <- [rcvtimeo, sndtimeo]],
+    [p("timeo_" ++ atom_to_list(N) ++ "_get",
+       fun() -> socket:getopt(S, socket, N) end)
+     || N <- [rcvtimeo, sndtimeo]],
+    [p("timeo_" ++ atom_to_list(N) ++ "_sup",
+       fun() -> socket:is_supported(options, {socket, N}) end)
+     || N <- [rcvtimeo, sndtimeo]],
+    socket:close(S).
+
+%% Drop the uninitialised `sa_data` padding OTP's `ifreq` leaves behind.
+hw({ok, #{family := F, addr := <<A:6/binary, _/binary>>}}) ->
+    {ok, #{family => F, addr => A}};
+hw(Other) -> Other.
+
+p(Tag, F) ->
+    R = try F() catch Cl:E -> {caught, Cl, E} end,
+    io:format("~s|~0p~n", [Tag, norm(R)]).
+
+%% Print maps as sorted pair lists: `~p` follows internal map order, which the
+%% two runtimes do not share.
+norm(M) when is_map(M) ->
+    {'$map', [{K, norm(V)} || {K, V} <- lists:sort(maps:to_list(M))]};
+norm(L) when is_list(L) -> [norm(E) || E <- L];
+norm(T) when is_tuple(T) -> list_to_tuple(norm(tuple_to_list(T)));
+norm(X) -> X.
+"#;
+
+fn write_driver() -> TempFile {
+    executable_tempfile("socket-modern-ops", ".escript", DRIVER)
+}
+
+/// Run the driver under `bin` (prefixing `escript` for the dream subcommand)
+/// and return the `tag|...` result lines, in driver order.
+fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
+    let out = Command::new(bin)
+        .args(prefix_args)
+        .arg(script)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .env("LANG", "C.UTF-8")
+        .output()
+        .expect("spawn modern socket operations driver");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| {
+            line.split_once('|').is_some_and(|(tag, _)| {
+                !tag.is_empty()
+                    && tag
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
+/// and 6 timeout probes.
+const PROBE_LINES: usize = 23 + 10 + 12 + 6;
+
+/// The modern `socket` operation surface produces byte-identical results on
+/// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
+#[test]
+fn dream_socket_modern_operations_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_driver();
+
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines.len(),
+        PROBE_LINES,
+        "sanity: OTP 29.0.5 modern-operations driver emitted {} lines (want \
+         {PROBE_LINES}); the driver likely failed before completing -- \
+         output:\n{}",
+        otp_lines.len(),
+        otp_lines.join("\n")
+    );
+
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM's modern socket operation surface diverged from OTP 29.0.5"
+    );
+}
+
+/// A `sifflags` request whose flag map OTP cannot encode.
+///
+/// `prim_socket:ioctl/4` calls `enc_ioctl_flags/1`, which answers
+/// `{error, {invalid, {ioctl_flag, _}}}` for an unknown flag name or a
+/// non-boolean value -- and then passes that *error tuple* straight on as the
+/// `nif_ioctl/4` flags argument instead of returning it. The NIF decodes it as
+/// a flag map and the emulator segfaults, so there is no oracle to diff
+/// against: OTP 29.0.5 dies on both inputs.
+///
+/// DREAM returns the error `enc_ioctl_flags` built and stays up. A crashing VM
+/// is worse than a typed error, so this divergence is deliberate; it is
+/// recorded in `docs/process/upstream-issues.md`.
+const SIFFLAGS_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, U} = socket:open(inet, dgram, udp),
+    p("unknown_flag",
+      fun() -> socket:ioctl(U, sifflags, "lo", #{no_such_flag => true}) end),
+    p("bad_flag_value",
+      fun() -> socket:ioctl(U, sifflags, "lo", #{up => yes}) end),
+    p("survived", fun() -> true end),
+    socket:close(U),
+    halt(0).
+
+p(Tag, F) ->
+    R = try F() catch Cl:E -> {caught, Cl, E} end,
+    io:format("~s|~0p~n", [Tag, R]).
+"#;
+
+/// DREAM answers an unencodable `sifflags` flag map with OTP's own structured
+/// error and keeps running, where OTP 29.0.5 segfaults.
+#[test]
+fn dream_rejects_unencodable_sifflags_where_otp_crashes() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = executable_tempfile("socket-sifflags", ".escript", SIFFLAGS_DRIVER);
+    let lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        lines,
+        vec![
+            "unknown_flag|{error,{invalid,{ioctl_flag,no_such_flag}}}",
+            "bad_flag_value|{error,{invalid,{ioctl_flag,{up,yes}}}}",
+            "survived|true",
+        ],
+        "DREAM must reject an unencodable sifflags map with OTP's \
+         `enc_ioctl_flags` error and survive the call"
+    );
+}

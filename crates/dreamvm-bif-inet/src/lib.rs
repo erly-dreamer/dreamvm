@@ -116,6 +116,9 @@ pub(crate) mod sctp_sys;
 // Intercepts the `prim_socket` public API (called cross-module from
 // `socket.erl`) so `socket:open/bind/connect/listen/accept/send/recv/...` works
 // natively, without the C `erl_nif` ABI.
+// `socket:ioctl/2,3,4` device control. One of five module-scoped unsafe seams;
+// see the scope doc and Cargo.toml.
+pub(crate) mod socket_ioctl;
 mod socket_nif;
 mod tcp;
 mod trap;

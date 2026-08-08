@@ -2790,8 +2790,25 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     } else {
         "[ip,tcp,udp]"
     };
+    // The `ioctl` request and flag tables are the implementation: every name
+    // reported supported has a real `ioctl(2)` behind it. `sifnetmask` and
+    // `sifhwaddr` are absent because `prim_socket_nif.c` never registers them
+    // either, so OTP rejects both as unknown requests.
+    let (ioctl_requests, ioctl_flags, nread_supported) = if cfg!(target_os = "linux") {
+        (
+            "[{nread,true},{atmark,true},{gifconf,true},{gifname,true},{gifindex,true},{gifflags,true},{gifaddr,true},{gifdstaddr,true},{gifbrdaddr,true},{gifnetmask,true},{gifmtu,true},{gifhwaddr,true},{gifmap,true},{giftxqlen,true},{sifflags,true},{sifaddr,true},{sifdstaddr,true},{sifbrdaddr,true},{sifmtu,true},{siftxqlen,true}]",
+            "[{up,true},{broadcast,true},{debug,true},{loopback,true},{pointopoint,true},{notrailers,true},{knowsepoch,false},{running,true},{noarp,true},{promisc,true},{allmulti,true},{master,true},{oactive,false},{slave,true},{simplex,false},{multicast,true},{link0,false},{link1,false},{link2,false},{portsel,true},{automedia,true},{dynamic,true},{cantconfig,false},{lower_up,true},{ppromisc,false},{dormant,true},{monitor,false},{echo,true},{staticarp,false},{dying,false},{renaming,false},{nogroup,false},{dhcprunning,false},{private,false}]",
+            "true",
+        )
+    } else {
+        (
+            "[]",
+            "[{up,false},{broadcast,false},{debug,false},{loopback,false},{pointopoint,false},{notrailers,false},{knowsepoch,false},{running,false},{noarp,false},{promisc,false},{allmulti,false},{master,false},{oactive,false},{slave,false},{simplex,false},{multicast,false},{link0,false},{link1,false},{link2,false},{portsel,false},{automedia,false},{dynamic,false},{cantconfig,false},{lower_up,false},{ppromisc,false},{dormant,false},{monitor,false},{echo,false},{staticarp,false},{dying,false},{renaming,false},{nogroup,false},{dhcprunning,false},{private,false}]",
+            "false",
+        )
+    };
     let expected_contract = format!(
-        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},[],[],{dream_has_sctp},true,{},false}}",
+        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},{ioctl_requests},{ioctl_flags},{dream_has_sctp},true,{},{nread_supported}}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(

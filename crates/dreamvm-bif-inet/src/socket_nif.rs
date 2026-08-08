@@ -90,13 +90,14 @@ use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as Uni
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream};
 use tokio::task::AbortHandle;
 
+use crate::socket_ioctl::{self, IoctlShape};
 use crate::trap::trap_io;
 
 // ---------------------------------------------------------------------------
 // Term helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Term {
+pub(crate) fn atom(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid ASCII atom"))
 }
 
@@ -104,20 +105,172 @@ fn ok() -> Term {
     atom("ok")
 }
 
-fn ok_tuple(inner: Term) -> Term {
+pub(crate) fn ok_tuple(inner: Term) -> Term {
     Term::tuple(vec![atom("ok"), inner])
 }
 
-fn err_atom(reason: &str) -> Term {
+pub(crate) fn err_atom(reason: &str) -> Term {
     Term::tuple(vec![atom("error"), atom(reason)])
 }
 
 /// `{error, {invalid, What}}` -- the shape `prim_socket` uses for bad arguments.
-fn err_invalid(what: Term) -> Term {
+pub(crate) fn err_invalid(what: Term) -> Term {
     Term::tuple(vec![
         atom("error"),
         Term::tuple(vec![atom("invalid"), what]),
     ])
+}
+
+/// The symbolic name of a Linux `errno`, lowercased, as `erl_errno_id` (and
+/// glibc's `strerrorname_np`) reports it.
+///
+/// The table is exhaustive rather than a curated subset: a missing entry is
+/// not a missing feature but a *wrong* answer, and the earlier partial table
+/// silently renamed every unlisted error `einval` -- so `socket:ioctl/3` on a
+/// device that does not exist reported `einval` where OTP reports `enodev`.
+#[cfg(target_os = "linux")]
+fn errno_name(code: i32) -> Option<&'static str> {
+    match code {
+        libc::EPERM => Some("eperm"),
+        libc::ENOENT => Some("enoent"),
+        libc::ESRCH => Some("esrch"),
+        libc::EINTR => Some("eintr"),
+        libc::EIO => Some("eio"),
+        libc::ENXIO => Some("enxio"),
+        libc::E2BIG => Some("e2big"),
+        libc::ENOEXEC => Some("enoexec"),
+        libc::EBADF => Some("ebadf"),
+        libc::ECHILD => Some("echild"),
+        libc::EAGAIN => Some("eagain"),
+        libc::ENOMEM => Some("enomem"),
+        libc::EACCES => Some("eacces"),
+        libc::EFAULT => Some("efault"),
+        libc::ENOTBLK => Some("enotblk"),
+        libc::EBUSY => Some("ebusy"),
+        libc::EEXIST => Some("eexist"),
+        libc::EXDEV => Some("exdev"),
+        libc::ENODEV => Some("enodev"),
+        libc::ENOTDIR => Some("enotdir"),
+        libc::EISDIR => Some("eisdir"),
+        libc::EINVAL => Some("einval"),
+        libc::ENFILE => Some("enfile"),
+        libc::EMFILE => Some("emfile"),
+        libc::ENOTTY => Some("enotty"),
+        libc::ETXTBSY => Some("etxtbsy"),
+        libc::EFBIG => Some("efbig"),
+        libc::ENOSPC => Some("enospc"),
+        libc::ESPIPE => Some("espipe"),
+        libc::EROFS => Some("erofs"),
+        libc::EMLINK => Some("emlink"),
+        libc::EPIPE => Some("epipe"),
+        libc::EDOM => Some("edom"),
+        libc::ERANGE => Some("erange"),
+        libc::EDEADLOCK => Some("edeadlock"),
+        libc::ENAMETOOLONG => Some("enametoolong"),
+        libc::ENOLCK => Some("enolck"),
+        libc::ENOSYS => Some("enosys"),
+        libc::ENOTEMPTY => Some("enotempty"),
+        libc::ELOOP => Some("eloop"),
+        libc::ENOMSG => Some("enomsg"),
+        libc::EIDRM => Some("eidrm"),
+        libc::ECHRNG => Some("echrng"),
+        libc::EL2NSYNC => Some("el2nsync"),
+        libc::EL3HLT => Some("el3hlt"),
+        libc::EL3RST => Some("el3rst"),
+        libc::ELNRNG => Some("elnrng"),
+        libc::EUNATCH => Some("eunatch"),
+        libc::ENOCSI => Some("enocsi"),
+        libc::EL2HLT => Some("el2hlt"),
+        libc::EBADE => Some("ebade"),
+        libc::EBADR => Some("ebadr"),
+        libc::EXFULL => Some("exfull"),
+        libc::ENOANO => Some("enoano"),
+        libc::EBADRQC => Some("ebadrqc"),
+        libc::EBADSLT => Some("ebadslt"),
+        libc::EBFONT => Some("ebfont"),
+        libc::ENOSTR => Some("enostr"),
+        libc::ENODATA => Some("enodata"),
+        libc::ETIME => Some("etime"),
+        libc::ENOSR => Some("enosr"),
+        libc::ENONET => Some("enonet"),
+        libc::ENOPKG => Some("enopkg"),
+        libc::EREMOTE => Some("eremote"),
+        libc::ENOLINK => Some("enolink"),
+        libc::EADV => Some("eadv"),
+        libc::ESRMNT => Some("esrmnt"),
+        libc::ECOMM => Some("ecomm"),
+        libc::EPROTO => Some("eproto"),
+        libc::EMULTIHOP => Some("emultihop"),
+        libc::EDOTDOT => Some("edotdot"),
+        libc::EBADMSG => Some("ebadmsg"),
+        libc::EOVERFLOW => Some("eoverflow"),
+        libc::ENOTUNIQ => Some("enotuniq"),
+        libc::EBADFD => Some("ebadfd"),
+        libc::EREMCHG => Some("eremchg"),
+        libc::ELIBACC => Some("elibacc"),
+        libc::ELIBBAD => Some("elibbad"),
+        libc::ELIBSCN => Some("elibscn"),
+        libc::ELIBMAX => Some("elibmax"),
+        libc::ELIBEXEC => Some("elibexec"),
+        libc::EILSEQ => Some("eilseq"),
+        libc::ERESTART => Some("erestart"),
+        libc::ESTRPIPE => Some("estrpipe"),
+        libc::EUSERS => Some("eusers"),
+        libc::ENOTSOCK => Some("enotsock"),
+        libc::EDESTADDRREQ => Some("edestaddrreq"),
+        libc::EMSGSIZE => Some("emsgsize"),
+        libc::EPROTOTYPE => Some("eprototype"),
+        libc::ENOPROTOOPT => Some("enoprotoopt"),
+        libc::EPROTONOSUPPORT => Some("eprotonosupport"),
+        libc::ESOCKTNOSUPPORT => Some("esocktnosupport"),
+        libc::ENOTSUP => Some("enotsup"),
+        libc::EPFNOSUPPORT => Some("epfnosupport"),
+        libc::EAFNOSUPPORT => Some("eafnosupport"),
+        libc::EADDRINUSE => Some("eaddrinuse"),
+        libc::EADDRNOTAVAIL => Some("eaddrnotavail"),
+        libc::ENETDOWN => Some("enetdown"),
+        libc::ENETUNREACH => Some("enetunreach"),
+        libc::ENETRESET => Some("enetreset"),
+        libc::ECONNABORTED => Some("econnaborted"),
+        libc::ECONNRESET => Some("econnreset"),
+        libc::ENOBUFS => Some("enobufs"),
+        libc::EISCONN => Some("eisconn"),
+        libc::ENOTCONN => Some("enotconn"),
+        libc::ESHUTDOWN => Some("eshutdown"),
+        libc::ETOOMANYREFS => Some("etoomanyrefs"),
+        libc::ETIMEDOUT => Some("etimedout"),
+        libc::ECONNREFUSED => Some("econnrefused"),
+        libc::EHOSTDOWN => Some("ehostdown"),
+        libc::EHOSTUNREACH => Some("ehostunreach"),
+        libc::EALREADY => Some("ealready"),
+        libc::EINPROGRESS => Some("einprogress"),
+        libc::ESTALE => Some("estale"),
+        libc::EUCLEAN => Some("euclean"),
+        libc::ENOTNAM => Some("enotnam"),
+        libc::ENAVAIL => Some("enavail"),
+        libc::EISNAM => Some("eisnam"),
+        libc::EREMOTEIO => Some("eremoteio"),
+        libc::EDQUOT => Some("edquot"),
+        libc::ENOMEDIUM => Some("enomedium"),
+        libc::EMEDIUMTYPE => Some("emediumtype"),
+        libc::ECANCELED => Some("ecanceled"),
+        libc::ENOKEY => Some("enokey"),
+        libc::EKEYEXPIRED => Some("ekeyexpired"),
+        libc::EKEYREVOKED => Some("ekeyrevoked"),
+        libc::EKEYREJECTED => Some("ekeyrejected"),
+        libc::EOWNERDEAD => Some("eownerdead"),
+        libc::ENOTRECOVERABLE => Some("enotrecoverable"),
+        libc::ERFKILL => Some("erfkill"),
+        libc::EHWPOISON => Some("ehwpoison"),
+        _ => None,
+    }
+}
+
+/// Hosts whose errno set DREAM does not enumerate fall back to the
+/// `io::ErrorKind` mapping below.
+#[cfg(not(target_os = "linux"))]
+fn errno_name(_code: i32) -> Option<&'static str> {
+    None
 }
 
 /// Map an OS error onto the POSIX atom name OTP reports (`erl_errno_id`).
@@ -128,11 +281,15 @@ fn err_invalid(what: Term) -> Term {
 /// `enetunreach` on an unroutable connect.
 pub(crate) fn io_reason(e: &io::Error) -> &'static str {
     use io::ErrorKind::*;
-    // Rust folds `EPERM` and `EACCES` into the same `PermissionDenied` kind;
-    // OTP names them apart, and the difference is observable on the very first
-    // call an unprivileged program makes to `socket:open(inet, raw, icmp)`.
-    if e.raw_os_error() == Some(libc::EPERM) {
-        return "eperm";
+    // OTP names an error by its symbolic errno, lowercased, for every value
+    // the platform defines. `io::ErrorKind` cannot do that: it folds `EPERM`
+    // and `EACCES` into one kind and has no variant at all for `ENOTTY`,
+    // `ENODEV`, or `ENOTSOCK`. Consult the errno first so an unfamiliar host
+    // error keeps its own name instead of being renamed `einval`.
+    if let Some(code) = e.raw_os_error()
+        && let Some(name) = errno_name(code)
+    {
+        return name;
     }
     match e.kind() {
         ConnectionRefused => "econnrefused",
@@ -162,7 +319,7 @@ pub(crate) fn io_reason(e: &io::Error) -> &'static str {
     }
 }
 
-fn io_err(e: &io::Error) -> Term {
+pub(crate) fn io_err(e: &io::Error) -> Term {
     err_atom(io_reason(e))
 }
 
@@ -2086,7 +2243,7 @@ fn parse_v6(addr: Option<&Term>) -> Option<Ipv6Addr> {
 }
 
 #[derive(Clone, Debug)]
-enum SocketEndpoint {
+pub(crate) enum SocketEndpoint {
     Inet(SocketAddr),
     /// Public path bytes. A leading NUL is Linux's abstract namespace; an
     /// empty binary is the unnamed endpoint.
@@ -2397,7 +2554,7 @@ fn sendmsg_to(
 }
 
 /// Build a public `socket:sockaddr()` map from a cached host endpoint.
-fn endpoint_term(endpoint: &SocketEndpoint) -> Term {
+pub(crate) fn endpoint_term(endpoint: &SocketEndpoint) -> Term {
     match endpoint {
         SocketEndpoint::Inet(SocketAddr::V4(a)) => {
             let o = a.ip().octets();
@@ -5244,7 +5401,7 @@ pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
 // prim_socket capability queries
 // ---------------------------------------------------------------------------
 
-fn term_list(terms: impl IntoIterator<Item = Term>) -> Term {
+pub(crate) fn term_list(terms: impl IntoIterator<Item = Term>) -> Term {
     let mut terms: Vec<Term> = terms.into_iter().collect();
     terms
         .drain(..)
@@ -5258,6 +5415,27 @@ fn capability(name: Term, supported: bool) -> Term {
 
 fn named_capabilities(names: &[&str]) -> Term {
     term_list(names.iter().map(|name| capability(atom(name), true)))
+}
+
+/// Every `ioctl` request the native host implements, all reported supported:
+/// the table is the implementation, so a name here has a real syscall behind
+/// it.
+fn ioctl_request_capabilities() -> Term {
+    term_list(
+        socket_ioctl::IOCTL_REQUESTS
+            .iter()
+            .map(|(name, _, _)| capability(atom(name), true)),
+    )
+}
+
+/// OTP's interface-flag names, each reported against whether this platform
+/// defines the flag.
+fn ioctl_flag_capabilities() -> Term {
+    term_list(
+        socket_ioctl::IOCTL_FLAGS
+            .iter()
+            .map(|(name, bit)| capability(atom(name), *bit != 0)),
+    )
 }
 
 fn msg_flag_capabilities() -> Term {
@@ -5399,8 +5577,9 @@ pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
         Some("protocols") => named_capabilities(supported_protocols()),
         Some("options") => supported_options(),
         Some("msg_flags") => msg_flag_capabilities(),
-        Some("ioctl_requests" | "ioctl_flags") | None => Term::nil(),
-        Some(_) => Term::nil(),
+        Some("ioctl_requests") => ioctl_request_capabilities(),
+        Some("ioctl_flags") => ioctl_flag_capabilities(),
+        None | Some(_) => Term::nil(),
     })
 }
 
@@ -5464,6 +5643,13 @@ pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, E
             atom_name(&capability_term).is_some_and(|name| supported_protocols().contains(&name))
         }
         Some("options") => is_supported_option(&capability_term),
+        Some("ioctl_requests") => atom_name(&capability_term)
+            .is_some_and(|name| socket_ioctl::ioctl_request(name).is_some()),
+        Some("ioctl_flags") => atom_name(&capability_term).is_some_and(|name| {
+            socket_ioctl::IOCTL_FLAGS
+                .iter()
+                .any(|(candidate, bit)| *candidate == name && *bit != 0)
+        }),
         Some("msg_flags") => atom_name(&capability_term).is_some_and(|name| {
             MSG_FLAG_TABLE
                 .iter()
@@ -5472,6 +5658,195 @@ pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, E
         _ => false,
     };
     Ok(atom(if supported { "true" } else { "false" }))
+}
+
+// ---------------------------------------------------------------------------
+// prim_socket:ioctl/2,3,4
+// ---------------------------------------------------------------------------
+
+/// Borrow the live descriptor for a synchronous device-control call.
+///
+/// A closed slot reports OTP's `{error, closed}` before the syscall; anything
+/// else surfaces the host errno.
+fn with_ioctl_fd(slot: &Arc<Slot>, operation: impl FnOnce(BorrowedFd<'_>) -> Term) -> Term {
+    let state = slot.state.lock().expect("slot");
+    if matches!(&*state, SockState::Closed) {
+        return err_atom("closed");
+    }
+    match with_host_socket(&state, |socket| Ok(operation(socket.as_fd()))) {
+        Ok(term) => term,
+        Err(error) => io_err(&error),
+    }
+}
+
+/// `{error, {invalid, {ioctl_request, Request}}}` -- `prim_socket.erl`'s
+/// `enc_ioctl_request` failure, which DREAM produces itself because it
+/// intercepts the public `ioctl/2,3,4` ahead of that encoder.
+fn invalid_ioctl_request(request: Term) -> Term {
+    err_invalid(Term::tuple(vec![atom("ioctl_request"), request]))
+}
+
+/// Resolve a request name for the arity that is calling, rejecting a name that
+/// exists but belongs to a different argument shape.
+fn ioctl_lookup(request: &Term, shapes: &[IoctlShape]) -> Result<libc::c_ulong, Term> {
+    let name = atom_name(request).ok_or_else(|| invalid_ioctl_request(request.clone()))?;
+    match socket_ioctl::ioctl_request(name) {
+        Some((code, shape)) if shapes.contains(&shape) => Ok(code),
+        _ => Err(invalid_ioctl_request(request.clone())),
+    }
+}
+
+/// An interface name: a charlist, as `socket.erl`'s `is_list(Name)` guard
+/// admits and `esock_decode_string` consumes.
+fn ioctl_interface_name(name: &Term) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for element in list_elements(name)? {
+        match element.view() {
+            ReprView::Int(byte) if (0..=255).contains(&byte) => out.push(byte as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Flatten a `sockaddr()` map into the 16-byte `struct sockaddr` an interface
+/// set request writes into `ifr_addr`.
+fn ioctl_sockaddr_bytes(value: &Term) -> Option<[u8; 16]> {
+    let mut raw = [0u8; 16];
+    match parse_socket_endpoint(value).ok()? {
+        SocketEndpoint::Inet(SocketAddr::V4(addr)) => {
+            raw[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+            raw[2..4].copy_from_slice(&addr.port().to_be_bytes());
+            raw[4..8].copy_from_slice(&addr.ip().octets());
+            Some(raw)
+        }
+        // `struct sockaddr` cannot carry an IPv6 or Unix-domain address, and
+        // the interface set requests take nothing else.
+        _ => None,
+    }
+}
+
+/// Split a `sifflags` argument map into `(flag, requested, raw)` triples. A
+/// non-boolean value keeps its raw term so the caller can name it in OTP's
+/// `{ioctl_flag, {Flag, Bad}}` error.
+#[allow(clippy::type_complexity)]
+fn ioctl_flag_pairs(value: &Term) -> Option<Vec<(String, Option<bool>, Term)>> {
+    Some(
+        map_pairs(value)?
+            .into_iter()
+            .map(|(key, requested)| {
+                let name = atom_name(&key).unwrap_or_default().to_string();
+                let set = match atom_name(&requested) {
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    _ => None,
+                };
+                (name, set, requested)
+            })
+            .collect(),
+    )
+}
+
+/// `prim_socket:ioctl(SockRef, Request) -> {ok, Value} | {error, _}`
+///
+/// The argument-free device controls: `gifconf` (the interface list), `nread`
+/// (bytes readable), and `atmark` (out-of-band mark).
+///
+/// OTP: `prim_socket.erl` `ioctl/2` -> `nif_ioctl/2`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 2, cost = 10)]
+pub fn bif_ps_ioctl_2(sref: Term, request: Term) -> Result<Term, Exception> {
+    let code = match ioctl_lookup(&request, &[IoctlShape::Nullary]) {
+        Ok(code) => code,
+        Err(error) => return Ok(error),
+    };
+    let Some(slot) = get_slot(&sref) else {
+        return Ok(err_atom("closed"));
+    };
+    let name = atom_name(&request)
+        .expect("checked by ioctl_lookup")
+        .to_string();
+    Ok(with_ioctl_fd(&slot, |fd| {
+        socket_ioctl::ioctl_nullary(fd, &name, code)
+    }))
+}
+
+/// `prim_socket:ioctl(SockRef, Request, Arg) -> {ok, Value} | {error, _}`
+///
+/// The interface get requests: `gifname` takes an index, the rest take an
+/// interface name.
+///
+/// OTP: `prim_socket.erl` `ioctl/3` -> `nif_ioctl/3`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 3, cost = 10)]
+pub fn bif_ps_ioctl_3(sref: Term, request: Term, arg: Term) -> Result<Term, Exception> {
+    let code = match ioctl_lookup(&request, &[IoctlShape::Index, IoctlShape::Name]) {
+        Ok(code) => code,
+        Err(error) => return Ok(error),
+    };
+    let name = atom_name(&request)
+        .expect("checked by ioctl_lookup")
+        .to_string();
+    let Some(slot) = get_slot(&sref) else {
+        return Ok(err_atom("closed"));
+    };
+    if name == "gifname" {
+        let ReprView::Int(index) = arg.view() else {
+            return Err(Exception::badarg());
+        };
+        let Ok(index) = i32::try_from(index) else {
+            return Err(Exception::badarg());
+        };
+        return Ok(with_ioctl_fd(&slot, |fd| {
+            socket_ioctl::ioctl_by_index(fd, code, index)
+        }));
+    }
+    // `esock_decode_string` rejects anything that is not a charlist with
+    // `badarg`, before the syscall.
+    let Some(interface) = ioctl_interface_name(&arg) else {
+        return Err(Exception::badarg());
+    };
+    Ok(with_ioctl_fd(&slot, |fd| {
+        socket_ioctl::ioctl_by_name(fd, &name, code, &interface)
+    }))
+}
+
+/// `prim_socket:ioctl(SockRef, Request, Name, Value) -> ok | {error, _}`
+///
+/// The interface set requests. These need `CAP_NET_ADMIN`, so an ordinary
+/// process sees the host's `eperm` -- which is the point: the call reaches the
+/// kernel rather than being accepted and dropped.
+///
+/// OTP: `prim_socket.erl` `ioctl/4` -> `enc_ioctl_flags` + `nif_ioctl/4`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 4, cost = 10)]
+pub fn bif_ps_ioctl_4(
+    sref: Term,
+    request: Term,
+    name: Term,
+    value: Term,
+) -> Result<Term, Exception> {
+    let code = match ioctl_lookup(&request, &[IoctlShape::Set]) {
+        Ok(code) => code,
+        Err(error) => return Ok(error),
+    };
+    let request_name = atom_name(&request)
+        .expect("checked by ioctl_lookup")
+        .to_string();
+    let Some(interface) = ioctl_interface_name(&name) else {
+        return Err(Exception::badarg());
+    };
+    let Some(slot) = get_slot(&sref) else {
+        return Ok(err_atom("closed"));
+    };
+    Ok(with_ioctl_fd(&slot, |fd| {
+        socket_ioctl::ioctl_set(
+            fd,
+            &request_name,
+            code,
+            &interface,
+            &value,
+            ioctl_sockaddr_bytes,
+            ioctl_flag_pairs,
+        )
+    }))
 }
 
 // ---------------------------------------------------------------------------
