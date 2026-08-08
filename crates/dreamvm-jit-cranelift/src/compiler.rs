@@ -3702,8 +3702,21 @@ fn validate_current_static_artifact_key(
 type SerializedArtifactInventory =
     BTreeMap<NativeFunctionIdentity, Vec<SerializedArtifactMaterial>>;
 
+/// One fully lowered definition waiting for its backend definition phase.
+///
+/// The current object adapter consumes each value immediately to preserve its
+/// established data/text definition order. A fresh per-artifact backend may
+/// instead retain the complete closed-graph inventory before defining and
+/// finalizing it. This stage owns no executable pointer or runtime binding.
+struct LoweredArtifactDefinition {
+    identity: NativeFunctionIdentity,
+    context: Context,
+    materials: Vec<SerializedArtifactMaterial>,
+    diagnostics: Option<DiagnosticDefinitionCapture>,
+}
+
 fn define_artifact_materials(
-    object_module: &mut ObjectModule,
+    module_backend: &mut impl Module,
     artifact: ArtifactKeyDigest,
     definition: NativeFunctionIdentity,
     materials: &[SerializedArtifactMaterial],
@@ -3714,11 +3727,11 @@ fn define_artifact_materials(
         let symbol = material
             .identity()
             .linker_name(artifact, definition, ordinal);
-        let data_id = object_module.declare_data(&symbol, Linkage::Export, false, false)?;
+        let data_id = module_backend.declare_data(&symbol, Linkage::Export, false, false)?;
         let mut description = DataDescription::new();
         description.define(material.bytes().to_vec().into_boxed_slice());
         description.set_align(1);
-        object_module.define_data(data_id, &description)?;
+        module_backend.define_data(data_id, &description)?;
     }
     Ok(())
 }
@@ -4140,7 +4153,7 @@ fn artifact_member_index(
 
 #[allow(clippy::too_many_lines)]
 fn lower_artifact_definition(
-    object_module: &mut ObjectModule,
+    module_backend: &mut impl Module,
     arena: &ArtifactModuleBindingArena,
     definition_identity: NativeFunctionIdentity,
     definition: &ArtifactConsumerDefinition,
@@ -4181,7 +4194,7 @@ fn lower_artifact_definition(
             let source_ips: Vec<usize> = (start..end).collect();
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
             let (state, context) = lower_body(
-                object_module,
+                module_backend,
                 module,
                 function,
                 instructions,
@@ -4220,7 +4233,7 @@ fn lower_artifact_definition(
             }
             Ok((
                 lower_list_filter_rem_ne_zero(
-                    object_module,
+                    module_backend,
                     bound.func_id,
                     ListFilterRemNeZeroPlan {
                         cost_pack: *cost_pack,
@@ -4288,7 +4301,7 @@ fn lower_artifact_definition(
                 typed_hot_state: false,
             };
             let (state, context) = lower_body(
-                object_module,
+                module_backend,
                 module,
                 &member.func_ir,
                 &module.instructions[start..end],
@@ -4317,7 +4330,7 @@ fn lower_artifact_definition(
             }
             let body_id = artifact_wrapper_target(definition_identity, bound, *body)?;
             Ok((
-                lower_main_wrapper(object_module, bound.func_id, body_id),
+                lower_main_wrapper(module_backend, bound.func_id, body_id),
                 MaterializationStore::default(),
             ))
         }
@@ -4382,7 +4395,7 @@ fn lower_artifact_definition(
             };
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
             let (state, context) = lower_body(
-                object_module,
+                module_backend,
                 module,
                 &member.func_ir,
                 &instructions,
@@ -4448,7 +4461,7 @@ fn lower_artifact_definition(
             };
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
             let (state, context) = lower_body(
-                object_module,
+                module_backend,
                 module,
                 &members[0].func_ir,
                 &instructions,
@@ -4477,7 +4490,7 @@ fn lower_artifact_definition(
             }
             let body_id = artifact_wrapper_target(definition_identity, bound, *body)?;
             Ok((
-                lower_entry_label_wrapper(object_module, bound.func_id, body_id, *entry_label),
+                lower_entry_label_wrapper(module_backend, bound.func_id, body_id, *entry_label),
                 MaterializationStore::default(),
             ))
         }
@@ -4541,7 +4554,7 @@ fn lower_artifact_definition(
             };
             let native_map = artifact_native_map(definition_identity, bound, &BTreeSet::new())?;
             let (state, context) = lower_body(
-                object_module,
+                module_backend,
                 module,
                 &member.func_ir,
                 &instructions,
@@ -4559,6 +4572,43 @@ fn lower_artifact_definition(
             Ok((context, state.materials))
         }
     }
+}
+
+fn stage_artifact_definition(
+    module_backend: &mut impl Module,
+    arena: &ArtifactModuleBindingArena,
+    definition_identity: NativeFunctionIdentity,
+    definition: &ArtifactConsumerDefinition,
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    bif_table: &BifTable,
+    mut diagnostics: Option<DiagnosticDefinitionCapture>,
+) -> Result<LoweredArtifactDefinition, ArtifactObjectError> {
+    let (context, materials) = lower_artifact_definition(
+        module_backend,
+        arena,
+        definition_identity,
+        definition,
+        module,
+        label_map,
+        bif_table,
+        diagnostics.as_mut(),
+    )?;
+    let materials = materials
+        .serialize_artifact_materials()
+        .map_err(
+            |(ordinal, source)| ArtifactObjectError::MaterialSerialization {
+                definition: definition_identity,
+                ordinal,
+                source,
+            },
+        )?;
+    Ok(LoweredArtifactDefinition {
+        identity: definition_identity,
+        context,
+        materials,
+        diagnostics,
+    })
 }
 
 fn current_static_artifact_dimensions(runtime: RuntimeIdentity) -> ArtifactDimensions {
@@ -4748,7 +4798,7 @@ fn emit_artifact_module_product_with_key_and_diagnostics(
             });
         }
         let bound = &arena.definitions[&definition_identity];
-        let mut capture = if diagnostics
+        let capture = if diagnostics
             .as_ref()
             .is_some_and(|batch| batch.wants(module.metadata.source_identity, definition_identity))
         {
@@ -4792,7 +4842,12 @@ fn emit_artifact_module_product_with_key_and_diagnostics(
         } else {
             None
         };
-        let (mut context, materials) = lower_artifact_definition(
+        let LoweredArtifactDefinition {
+            identity,
+            mut context,
+            materials,
+            diagnostics: mut capture,
+        } = stage_artifact_definition(
             &mut object_module,
             &arena,
             definition_identity,
@@ -4800,27 +4855,13 @@ fn emit_artifact_module_product_with_key_and_diagnostics(
             module,
             &label_map,
             bif_table,
-            capture.as_mut(),
+            capture,
         )?;
-        let materials = materials
-            .serialize_artifact_materials()
-            .map_err(
-                |(ordinal, source)| ArtifactObjectError::MaterialSerialization {
-                    definition: definition_identity,
-                    ordinal,
-                    source,
-                },
-            )?;
-        define_artifact_materials(
-            &mut object_module,
-            artifact,
-            definition_identity,
-            &materials,
-        )?;
+        define_artifact_materials(&mut object_module, artifact, identity, &materials)?;
         if !materials.is_empty() {
-            serialized_materials.insert(definition_identity, materials);
+            serialized_materials.insert(identity, materials);
         }
-        arena.validate_completed_clif(definition_identity, &context.func)?;
+        arena.validate_completed_clif(identity, &context.func)?;
         define_shared_clif(
             &mut object_module,
             bound.func_id,
@@ -21203,6 +21244,89 @@ mod tests {
                 .unwrap_or_else(|error| panic!("repeated {shape} artifact emission: {error}"));
             assert_eq!(first, repeated, "{shape} emission {iteration}");
         }
+    }
+
+    #[test]
+    fn generic_artifact_module_seam_preserves_existing_mixed_material_product() {
+        use sha2::{Digest as _, Sha256};
+
+        let digest = |bytes: &[u8]| Fingerprint::new(Sha256::digest(bytes).into());
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("jit_shared_callout_literals", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("mixed fixture must plan exactly");
+        let plan =
+            ArtifactConsumerPlan::from_plan(&graph).expect("mixed fixture must project exactly");
+        let product = emit_artifact_module_product(&plan, &module, &bif_table)
+            .expect("mixed fixture must emit exactly");
+
+        // Pin the complete private graph and consumer projection, not only
+        // their definition counts. A backend-seam refactor must consume the
+        // same recipes, bindings, symbols, and rejection inventory.
+        assert_eq!(
+            digest(format!("{graph:#?}").as_bytes()).to_string(),
+            "8935138960b459b432de84e1dce48d077c4e633359577c7481690a949f35a604"
+        );
+        assert_eq!(
+            digest(format!("{plan:#?}").as_bytes()).to_string(),
+            "7cceb8318c7a720b5d812ba56ef3d176bbdf56206d39115e338dffccda0de800"
+        );
+
+        assert_eq!(product.object().len(), 6_856);
+        assert_eq!(
+            digest(product.object()).to_string(),
+            "b1264a95a59819a3ae2bb00bee99b07379a9b35dcc25e2041da6b95bf4eec775"
+        );
+        let manifest = product.manifest().canonical_bytes();
+        assert_eq!(manifest.len(), 1_109);
+        assert_eq!(
+            digest(&manifest).to_string(),
+            "cce80d0661ecb39ba09241d892797054b1038f5b48b40634b4dbb9444429f131"
+        );
+
+        let materials = product
+            .manifest()
+            .definitions()
+            .iter()
+            .flat_map(|definition| {
+                definition
+                    .materials()
+                    .iter()
+                    .enumerate()
+                    .map(move |(ordinal, material)| {
+                        format!(
+                            "{}:{:?}:{ordinal}:{:?}:{}:{}\n",
+                            definition.identity().entry_label(),
+                            definition.identity().role(),
+                            material.kind(),
+                            material.byte_len(),
+                            material.sha256(),
+                        )
+                    })
+            })
+            .collect::<String>();
+        assert_eq!(
+            materials,
+            concat!(
+                "2:Entry:0:LiteralEtf:26:",
+                "937f6b0c53eb89b8d780cf4abd970dacd3b2b66e88d8809d6fc1eb19b43d4b61\n",
+                "2:Entry:1:LiteralEtf:29:",
+                "1e9e364043d0ec343a101c30adc96da939d02557f9932afd95028fab34786ff9\n",
+                "2:Entry:2:LiteralEtf:27:",
+                "447c2ff8f0552cd8868a7224f41f173cb4e316e44fa8efd7c6ab8fe0ef59fe02\n",
+                "2:Entry:3:OperandEncoding:48:",
+                "80e99c03f96c1fd53c47399f8cf8b9af145796706de9444ebaa82d832d75b167\n",
+                "19:Entry:0:LiteralEtf:48:",
+                "457a2ab5a5e8e96b67c0982fa6f1d5942bf061c9fb7fc6f965c7af9c6e1c942f\n",
+                "19:Entry:1:LiteralEtf:26:",
+                "cbe514fac8b077d5328c4264dd78c82ddb11a6eb154690d735b67c34713c7fe9\n",
+                "19:Entry:2:OperandEncoding:47:",
+                "bd7346fde1100e8847fef445c65e9eeb0e6aced10399d45904cbc027ddb9a10c\n",
+                "19:Entry:3:LiteralEtf:27:",
+                "36bdffad881897ff7cd428ec3ec2acc32012400458aae6964704c2e958cb45ef\n",
+            )
+        );
     }
 
     #[test]
