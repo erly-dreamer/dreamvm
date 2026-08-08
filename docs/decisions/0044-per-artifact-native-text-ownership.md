@@ -20,31 +20,43 @@ long-lived `JITModule` and one `ArenaMemoryProvider`. Logical invalidation
 retires cache and binding roots while finalized mappings stay allocated until
 the compiler is explicitly freed or the process exits.
 
-The pinned Cranelift 0.133.1 API establishes the available seam:
+Retaining one fresh `JITModule` per artifact would move lifetime authority out
+of the scheduler, but it would retain backend metadata and still require the
+consuming unsafe `JITModule::free_memory` operation for reclaim. The default
+`SystemMemoryProvider` also allocates independently and cannot guarantee that
+all x86_64 PC-relative targets remain in range. A retained
+`ArenaMemoryProvider` preserves placement, but its private allocation ledger
+cannot become the exact artifact ledger selected here.
 
-- `JITBuilder::memory_provider` moves a boxed
-  `JITMemoryProvider + Send` into one `JITModule`;
-- `JITModule::finalize_definitions` resolves relocations before it invokes the
-  provider's `finalize` method;
-- finalized function and data pointers remain valid until the consuming
-  unsafe `JITModule::free_memory` operation invalidates them;
-- ordinary drop does not call that operation, and the built-in arena and
-  system providers intentionally leak finalized mappings; and
-- the optional `wasmtime-unwinder` support retains private exception-table
-  bytes in `JITModule` and offers a borrowing lookup. DREAM does not enable
-  that feature, and it is not an operating-system registration and
-  deregistration owner.
+The existing static artifact seam provides a safer input. Pinned Cranelift
+0.133.1 `ObjectModule` emits one complete relocatable object for a closed
+definition graph. DREAM already joins that object to artifact-key-v2 and
+manifest-v1 and rejects undefined or incompatible definitions and relocation
+targets. The current admitted x86_64 subset contains only:
+
+- allocated `.text*` sections holding exact definitions;
+- allocated `.rodata*` sections holding immutable serialized runtime
+  materials; and
+- explicit 32-bit `PltRelative` `X86Branch` relocations with addend `-4`, from
+  one text definition to another definition in the same artifact.
+
+That is an admitted subset, not a claim about every object Cranelift can emit.
+The loader selected here independently checks the complete allocated-section
+and relocation inventories and rejects anything outside the subset.
+
+The existing memmap2 0.2.3 dependency exposes safe anonymous mutable maps,
+safe whole-map transitions from read-write to read-execute or read-only, and
+RAII unmap on final drop. One text map keeps all admitted PC-relative edges in
+one offset space. A separate material map preserves read-only, non-executable
+data without requiring placement near text. On the selected x86_64 Linux
+baseline the instruction cache is coherent; the loader records that explicit
+disposition and still performs the required safe process-wide pipeline flush
+before sealing.
 
 The current C4 A+B artifact-selection work validates exact
 `NativeExecutionProduct`, artifact-key-v2, manifest-v1, and typed fallback.
-That work proves none of the ownership sequence selected here. In particular,
-an exact static catalog entry or a finalized raw pointer does not prove an
-independent mapping owner, a sealed `TextArtifact`, a VM-local text store, a
-committed generation, or a one-shot publication capability.
-
-The next C4 work needs a contract that can fail and reclaim at every boundary,
-keeps the interpreter safe when the replacement is absent, and does not
-inherit ADR 0024's evidence for a different unsafe owner.
+It does not map, relocate, seal, store, bind, publish, or invoke an artifact.
+Those authorities remain phased below.
 
 ## Decision
 
@@ -55,81 +67,93 @@ This decision selects replacement text ownership inside that exact product. It
 does not select ABI major 2, `ExecutionWordV1`, a production statepoint
 fingerprint, or a public AOT product.
 
-The replacement executable-memory implementation is reserved under the
-per-crate feature name `unsafe-text-artifact-memory`. No such Cargo feature or
-implementation exists in this decision packet. When implemented, the feature
-is nondefault and is not implied by `unsafe-jit`. Enabling it without an
-execution feature may build and test ownership but cannot invoke text.
+The selected P1 and P2 construction path uses safe Rust and introduces no new
+unsafe feature or unsafe category. This decision packet adds no implementation
+or production route. The shipped `unsafe-jit` default continues to select only
+`LegacyPerHookBindingV1` until P1 through P4 pass and a later ADR evaluates
+representative performance, density, regression, lifecycle, and activation
+evidence. ADR 0024's existing measurements do not activate the replacement.
 
-With both executable-memory features off, `dreamvm-jit-cranelift` retains its
-safe compiler and interpreter fallback. The shipped `unsafe-jit` default
-continues to select only `LegacyPerHookBindingV1` until a later ADR records
-fresh ADR 0009 evidence, feature-matrix coverage, and an activation or
-default-on decision for the replacement. ADR 0024's existing measurements do
-not transfer.
+Object emission and ownership tests may run without native invocation.
+Neither an emitted object nor a sealed map grants generation, binding,
+publication, dispatch, or call authority.
 
-### P1: own one mapping per closed compile graph
+### P1: load one closed object into separate text and material maps
 
-The first packet introduces an inactive custom Cranelift provider and a
-private mapping owner. One compile job creates one checked contiguous
-reservation sized for one complete closed definition graph. The provider
-suballocates executable and read-only segments from that reservation, records
-every allocation, applies final protections, performs required instruction
-cache and pipeline synchronization, and owns the exact unmap operation.
-Construction pages are writable only before finalization, executable pages are
-never writable and executable at once, and no entry is invoked before final
-protection and synchronization. Nonempty writable artifact storage is rejected
-at seal because a `TextArtifact` is immutable.
+One P1 job consumes one `StaticModuleArtifact` produced by the existing
+`ObjectModule` path. It creates one mandatory contiguous text map and at most
+one separate immutable material map. Both maps have exactly one by-value owner
+during construction.
 
-The build-time ownership shape is exact:
+The handoff proceeds in this order:
+
+1. Emit the complete closed definition graph as one relocatable object and
+   exact manifest. Validate their artifact identity before allocating maps.
+2. Parse the object, require the exact 64-bit little-endian x86_64 ELF target,
+   and join every definition, material, symbol, section, and relocation to the
+   manifest. Inventory every allocated section, including an empty one.
+3. Admit only `.text*` sections classified as text and `.rodata*` sections
+   classified as read-only data. Reject writable data, BSS, TLS, unwind
+   sections, unknown allocated sections even when empty, every named undefined
+   symbol, and any allocated byte not owned by the admitted inventories.
+4. Obtain the target page size through a safe platform API and require it to be
+   nonzero and a power of two. Convert every size and ELF `sh_addralign` to
+   `usize`. Reject a zero or non-power-of-two section alignment and any
+   alignment greater than the page alignment proven for an anonymous map base.
+   Compute the text, material, and page-rounded layouts with checked arithmetic;
+   reject every conversion, addition, alignment, or extent overflow.
+5. Revalidate the complete relocation inventory before creating or writing a
+   map. The initial loader accepts only an explicit
+   local `PltRelative` `X86Branch` relocation of width 32 and addend `-4` whose
+   source and target are exact text definitions in this artifact. Derive the
+   source-relative field offset from the exact source definition and section.
+   Require checked `offset + 4 <= code_size`, then require the checked
+   section-relative field end to be within the source-section extent. Only
+   then derive the mapping-relative field, require its four-byte end within the
+   text map, compute the signed delta in a wider integer, require that it fits
+   `i32`, and retain the planned four-byte patch. Reject all external,
+   undefined, cross-artifact, text-to-data, data-to-text, data-to-data,
+   section-relative, absolute, GOT, TLS, implicit-addend, and unknown
+   relocations before any map write.
+6. Create exact logical-length anonymous `MmapMut` values. They remain
+   read-write (RW). Before the first copy or write of any kind, verify that each
+   actual map base has the target page alignment and that every checked
+   `base + section_offset` satisfies that section's admitted `sh_addralign`.
+   Copy text and material bytes, then apply the fully validated patches, only
+   through checked mutable slices. No map is executable during construction.
+7. Convert the material map, when present, to a read-only (R) `Mmap`. Convert
+   the text map to a read-execute (RX) `Mmap`. Record the x86_64 coherent-cache
+   disposition and complete the required safe multi-thread pipeline flush.
+   Failure at either transition or pipeline synchronization drops all
+   unpublished maps.
+8. Move the finalized maps by value into one unpublished artifact draft. Drop
+   object bytes, parser state, symbol maps, layout scratch, and every other
+   build-only allocation before the artifact becomes leaseable.
+
+The resulting ownership shape is exact:
 
 ```text
-artifact builder Arc<MappingBacking>
-  + provider Arc<MappingBacking> inside one JITModule
+unpublished artifact draft
+  text Mmap                 one contiguous read-execute map
+  optional material Mmap   one read-only map
 ```
 
-No third backing reference is permitted. The handoff proceeds in this order:
+P1 creates no inner `Arc`. P2 must validate and consume the draft before the
+resulting `TextArtifact` may be placed in an `Arc`. Bindings and leases later
+clone `Arc<TextArtifact>`, never either map separately.
 
-1. Declare and define the complete graph in one fresh `JITModule` using the
-   custom provider.
-2. Finalize the module. Cranelift resolves its relocations before the provider
-   applies final protection and cache synchronization.
-3. While the module is still live, validate every finalized address against
-   the mapping provenance and convert it to a checked mapping-relative offset.
-   Capture the provider allocation facts and backend definition and relocation
-   facts that P2 will validate. P1 does not seal their closure or ledger.
-4. Drop the `JITModule`. This drops the provider's build reference without
-   freeing the mapping because the artifact builder retains its one reference.
-5. Call `Arc::try_unwrap` on the artifact-builder reference. Failure means an
-   unexpected owner escaped. It rejects the artifact and terminally closes the
-   unpublished backing before dropping the returned `Arc`.
-6. Move the recovered `MappingBacking` by value into one unpublished artifact
-   draft. P2 must validate and consume that draft before the resulting
-   `TextArtifact` may be placed in an `Arc`.
-
-Step 6 is the sole-owner handoff. The draft and resulting `TextArtifact` own
-their mapping by value. Bindings and leases clone `Arc<TextArtifact>`, never an
-`Arc` to its backing. No provider, module, artifact-builder permit, definition
-record, or diagnostic keeps a second mapping owner alive.
-
-The provider's trait-required unsafe `free_memory` adapter and the backing's
-unpublished failure-close operation are idempotent and terminal. The selected
-handoff does not call `JITModule::free_memory`; ordinary module drop releases
-only the provider reference. Any direct free used by a failure test closes the
-backing and makes later handoff impossible.
-
-Mapping provenance is a private allocation identity minted with the backing.
-It authenticates every internal range and offset. A virtual address, artifact
-digest, source digest, or definition ordinal cannot reconstruct that
-provenance. Two mappings with identical bytes remain different lifetime
-authorities.
+Mapping provenance is a private owner identity minted with the draft. It
+authenticates every internal range and offset. A virtual address, artifact
+digest, source digest, definition ordinal, or equal byte sequence cannot
+reconstruct that provenance. Two independently loaded artifacts with equal
+bytes remain distinct lifetime authorities.
 
 ### P2: seal a VM-neutral closed `TextArtifact`
 
-P2 consumes the P1 handoff and creates an unpublished immutable artifact. Its
+P2 consumes the P1 draft and creates an unpublished immutable artifact. Its
 safe, value-only identity, ledger, and unwind schemas live in
-`dreamvm-native-code`; the concrete artifact owner, mapping owner, and raw
-adapter remain private to `dreamvm-jit-cranelift`.
+`dreamvm-native-code`; the concrete map owner remains private to
+`dreamvm-jit-cranelift`.
 
 The artifact seal contains:
 
@@ -139,57 +163,46 @@ The artifact seal contains:
 - a canonical definition inventory with checked text-relative offsets,
   lengths, alignments, roles, and entry ordinals;
 - every relocation's source definition, site offset, width, kind, addend, and
-  typed target;
-- every executable and read-only segment, requested allocation, aligned
-  extent, final protection, committed page interval, reservation interval,
-  padding, and unused reservation extent;
-- exact descriptor, source-map, and platform-unwind byte extents; and
-- one typed platform-unwind disposition.
+  exact local target;
+- each map's requested content bytes, aligned logical extent, page-rounded
+  mapped extent, target page size, requested section alignments, verified
+  actual alignments, internal and tail padding, and final protection;
+- exact descriptor, source-map, material, and platform-unwind byte extents;
+  and
+- one typed target-cache, pipeline, and platform-unwind disposition.
 
-The accounting distinguishes mapped and protection-committed pages from
-physical residency. RSS, kernel metadata, allocator headers, and page-table
-cost that the owner cannot observe stay explicitly unavailable rather than
-being estimated.
+The ledger records the temporary object length and build-scratch peak
+separately from steady artifact ownership. Object bytes and scratch do not
+count as retained artifact memory after seal. The accounting distinguishes
+mapped pages from physical residency. RSS, kernel metadata, allocator headers,
+page-table cost, and any other value the owner cannot observe stay explicitly
+unavailable rather than being estimated.
 
-Every relocation closes before the seal is constructed:
+Every relocation closes before the seal is constructed. The current subset
+permits only same-artifact text targets. VM-local helpers, literals, imports,
+epochs, dispatch, and other runtime state resolve indirectly through
+`CodeCtx`; they never become direct text relocations. Unknown externals,
+unresolved locals, another artifact's address, any material-section target,
+targets outside the declared range, a relocation field that crosses its source
+definition or source section, relocation arithmetic overflow, and disagreement
+between object and manifest reject the complete artifact.
 
-- a local target names an exact definition in the same artifact and resolves
-  inside the authenticated mapping;
-- a direct external target names a product-declared process-image trampoline
-  or libcall with its canonical symbol, complete signature, and ABI
-  fingerprint in the artifact identity; and
-- VM-local helpers, literals, imports, epochs, dispatch, and other artifact
-  text resolve indirectly through `CodeCtx` and never appear as direct text
-  targets.
+The initial platform-unwind disposition for `LegacyOwningAbi12` is the typed
+`NotRegisteredForProduct` value. The loader rejects allocated unwind sections
+and performs no operating-system registration. It is not `None`, an empty
+table, a zero digest, or a claim that emitted bytes were registered.
 
-Unknown externals, unresolved locals, another artifact's address, targets
-outside the declared range, relocation arithmetic overflow, and disagreement
-between compiler and finalized inventories reject the complete artifact. A
-single artifact lease therefore closes every direct text edge. The seal stores
-typed targets and offsets, not the concrete external or mapping addresses used
-during validation.
-
-The initial platform-unwind disposition for `LegacyOwningAbi12` is a typed
-`NotRegisteredForProduct` value. It is not `None`, an empty table, a zero
-digest, or a claim that emitted unwind bytes were registered with the host.
-Cranelift's optional private exception data cannot fill this role.
-
-A later product may select `Registered` only when it owns independently
-generated table bytes and an RAII registration guard. Registration succeeds
-before the artifact becomes leaseable. The artifact owns the guard, and final
-destruction deregisters it after the last code lease but before the mapping is
-unmapped. Partial registration rolls back in that order. A target without a
-reliable registration and deregistration API remains unsupported.
-
-Platform unwind registration is separate from a BEAM unwind, typed native
-exit, exception reconstruction, or statepoint descriptor. P2 creates none of
-those runtime authorities and does not fabricate a statepoint fingerprint.
+A later product may select `Registered` only after a separate decision owns
+independently generated table bytes and a registration guard. Registration
+must succeed before the artifact becomes leaseable, and final destruction must
+deregister after the last code lease but before map destruction. P1 and P2
+authorize none of that work.
 
 No public API returns a raw pointer, integer address, `'static` executable
 slice, or function pointer from a `TextArtifact`. Safe callers use definition
-ordinals and checked offsets. The small unsafe invocation adapter may derive
-an entry address only while it borrows the exact artifact and generation
-binding leases, and the derived value cannot escape that call.
+ordinals and checked offsets. A future invocation adapter may derive an entry
+address only while borrowing the exact artifact and generation-binding leases.
+That adapter remains outside P1 and P2 and requires its own admitted route.
 
 ### P3: retain artifacts in one bounded VM-local store
 
@@ -200,18 +213,18 @@ interpreter layers do not depend on Cranelift. The concrete store stays in the
 JIT adapter behind that opaque owner.
 
 The store keys by the complete canonical artifact identity and closed
-definition closure, never by a digest alone. It reserves count, mapped bytes,
-committed bytes, artifact metadata, build outcomes, and joiners before a build
-starts. Same-identity requests join one bounded build. An already stored hit
-remains usable at capacity. An absent request that exceeds a cap, observes
-close, or cannot reserve its terminal outcome returns typed non-native
-fallback and creates no partial entry.
+definition closure, never by a digest alone. It reserves artifact count, text
+mapped bytes, material mapped bytes, metadata, build outcomes, and joiners
+before a build starts. Same-identity requests join one bounded build. An
+already stored hit remains usable at capacity. An absent request that exceeds
+a cap, observes close, or cannot reserve its terminal outcome returns typed
+non-native fallback and creates no partial entry.
 
 There is no eviction in P3. VM close rejects new builds, resolves or cancels
 builders, closes binding admission, and drops store roots. An artifact stays
 mapped while any binding, active call, helper, exit, parent, statepoint, or
-suspended continuation holds its artifact lease. Its mapping is reclaimed
-when the last `Arc<TextArtifact>` drops.
+suspended continuation holds its artifact lease. Its maps are destroyed when
+the last `Arc<TextArtifact>` drops.
 
 The artifact remains VM-neutral even though the first store is VM-local. Two
 VMs may prove compatible identities, but P3 gives each VM a distinct store and
@@ -251,34 +264,28 @@ cannot satisfy P1 by being wrapped in an `Arc`. Static key-v2 and manifest-v1
 classification remains valid source and product evidence, but a linked raw
 entry is not a sealed `TextArtifact` under this decision.
 
-The retained-static route stays inside `LegacyPerHookBindingV1` until a later
-implementation gives it an independently owned backing that satisfies the
-same seal, ledger, lease, and reclaim rules. This decision does not introduce a
-runtime object loader, dynamic library loader, copy-relocator, or
-`TextArtifact::from_raw_pointer` escape hatch.
+The selected loader consumes the relocatable object before static linking and
+supports only the exact P1 subset. It is not a general object loader, dynamic
+library loader, foreign-symbol resolver, or
+`TextArtifact::from_raw_pointer` escape hatch. The retained-static route stays
+inside `LegacyPerHookBindingV1` until a later implementation gives it an
+independently owned backing that satisfies the same seal, ledger, lease, and
+reclaim rules.
 
-### Failure terminals
+### Failure terminals and final map destruction
 
 Every transition is publication-free until P4 consumes a `BindingOpen`.
 
-- Reservation, allocation, lowering, definition, Cranelift relocation,
-  finalization, protection, cache synchronization, or pointer-to-offset failure
-  drops any live fresh module and all builder references. The last backing
-  owner unmaps every partial or finalized range.
-- Closure, ledger, unwind-disposition, or seal failure after the P1 handoff
-  drops the unpublished artifact draft and unmaps its complete backing.
-- A caught Cranelift finalization panic poisons only that compile job, drops
-  its fresh module, and follows the same unmap path. No long-lived module is
-  reused after partial finalization.
-- Unexpected backing ownership at `Arc::try_unwrap` is a typed compiler
-  invariant failure. It publishes no artifact, terminally closes the backing,
-  and makes every remaining unpublished backing reference unusable.
-- Unwind registration failure rolls back registered state before unmapping.
-  An implementation whose deregistration cannot be made non-panicking and
-  ownership-safe remains unsupported.
+- Object emission, identity join, parsing, section inventory, target-page or
+  section-alignment validation, checked layout, actual-address alignment, copy,
+  relocation, protection, cache-disposition, or pipeline failure drops every
+  temporary object, scratch allocation, and unpublished map.
+- An unsupported allocated, writable, unwind, or relocation section fails the
+  complete artifact. The loader never partially accepts a wider object.
+- Closure, ledger, unwind-disposition, or seal failure after P1 drops the
+  unpublished artifact draft and its maps.
 - Store refusal or close after seal drops the unpublished artifact unless an
-  already admitted bounded owner retains it. It creates no negative cache or
-  binding.
+  already admitted bounded owner retains it. It creates no binding.
 - Builder cancellation resolves every joiner to typed fallback and either
   transfers one complete sealed artifact to the store or drops the draft. It
   leaves no reserved outcome or partial entry.
@@ -286,68 +293,117 @@ Every transition is publication-free until P4 consumes a `BindingOpen`.
   failure abandon the one-shot open and any unpublished binding. They may
   retain compatible VM-neutral text but publish no entry or context.
 
-Destructors do not panic. Tests may retain a stale numeric address only for an
-operating-system mapping query after final drop. No test or diagnostic
-dereferences an address after its lease ends. An operating-system unmap error
-records an implementation-invariant failure and never reports the mapping as
-reclaimed; it leaves closed, unreachable text rather than restoring
-leaseability.
+The by-value maps rely on memmap2 RAII for final unmap. Rust `Drop` cannot
+return a fallible close result, so production accounting records final-owner
+destruction and map-drop completion rather than fabricating a recoverable
+unmap status. The implementation must contain any dependency unwind so a
+`TextArtifact` destructor does not unwind, but containment does not restore
+leaseability or claim that a failed destructor reclaimed the address range.
+
+Tests may retain stale numeric coordinates only for an isolated-child
+operating-system mapping query after final drop. They never reconstruct,
+read, write, or invoke a pointer from those coordinates. Such observation is
+test evidence, not production lifetime authority.
 
 ### Safe and unsafe ownership
 
-Safe Rust owns canonical identities, checked offset arithmetic, graph and
-relocation validation, ledgers, unwind-disposition values, store caps,
-singleflight state, seals, generation state, binding opens, lease accounting,
-and failure classification.
+Safe Rust owns object parsing, section and relocation validation, checked
+layout and relocation arithmetic, anonymous map construction, mutable slice
+copying, whole-map read-only and read-execute transitions, the x86_64 coherent
+cache disposition, pipeline synchronization, mapping RAII, canonical
+identities, ledgers, seals, store caps, binding opens, and lease accounting.
 
-The unsafe module is limited to executable mapping reserve, protection and
-unmap operations; the Cranelift provider's required raw allocation and free
-methods; instruction-cache and pipeline synchronization; narrowly justified
-`Send` and `Sync` for a finalized immutable mapping; optional platform unwind
-registration; raw byte access during construction; and final pointer
-derivation and invocation under live leases. Every unsafe operation states its
-mapping state, bounds, protection, thread, and lifetime preconditions.
+P1 and P2 add no DREAM unsafe operation, unsafe trait implementation, raw
+construction slice, custom executable-memory allocator, or unsafe feature.
+Unsafe inside a dependency's safe API is governed by that dependency, not
+copied into DREAM.
+
+The initial loader rejects every non-x86_64 target. A later target that needs
+an unsafe region cache clear, another relocation family, or different mapping
+semantics requires explicit admission and evidence; target expansion cannot
+silently widen this safe subset.
+
+This decision does not authorize pointer-to-entry conversion, invocation,
+publication, raw frame or context access, platform-unwind registration,
+statepoint mutation, or a new execution fast path. Existing unsafe execution
+remains inside the separately governed `unsafe-jit` bridge until P4 and a
+later activation ADR decide its replacement.
 
 ### Evidence and activation gates
 
-P1 requires a baseline x86_64 Linux child-process proof over a committed real
-`.beam` closed-graph fixture produced with the `mise.toml`-pinned OTP. An OS
-mapping query must observe the complete reservation and finalized executable
-intervals, observe them retained by an extra test-only outer lease on the
-by-value artifact draft without cloning the backing, and observe every interval
-absent immediately after the final outer lease drops. Internal drop counters
-alone cannot establish reclaim. Failure injection repeats the query after each
-post-reservation terminal.
+The safe-design spike used the committed pinned-OTP
+`jit_shared_callout_literals.beam` fixture. Pinned Cranelift 0.133.1 emitted
+one 278-byte `.rodata` section and five `.text.subsection` sections containing
+3,686 bytes. Checked alignment produced a 3,688-byte text layout. The object
+contained three admitted local relocations and no undefined, data, or unknown
+relocation. The spike loader produced one 4,096-byte read-execute map and one
+4,096-byte read-only map on the baseline host, proved a 4,096-byte target page,
+validated each actual map base against that page alignment, and validated all
+six checked `base + section_offset` addresses against their section alignments
+before the first copy or write of any kind. It completed the pipeline flush and
+observed both mappings absent after final drop. The temporary object was 6,856
+bytes.
 
-P2 requires mutation tests for definitions, segments, page intervals,
-protections, offsets, local and external relocations, descriptor and source-map
-extents, product identity, and unwind disposition. Public compile proofs reject
-raw pointer extraction and construction from a raw address.
+That fixture proves the implemented spike for the current admitted subset. It
+does not prove universal Cranelift object coverage, every DREAM recipe, or
+production publication. P1 implementation requires committed fixtures that
+exercise every admitted definition role and relocation shape, plus mutation
+tests that reject each excluded section, target, encoding, addend, and width.
+The bounds packet includes a relocation at `code_size - 1` whose four-byte
+field remains inside the whole text map but crosses its source definition, plus
+a field that crosses its source-section extent. Alignment mutations cover a
+zero, non-power-of-two, and above-page `sh_addralign`, a zero or non-power-of-two
+target page size, and page-rounding or layout overflow.
 
-P3 requires bounded singleflight, cap, cancellation, close, last-lease,
-one-VM, two-VM, and exact memory-conservation tests. P4 retains the full route,
-reload, current/old, purge, stale compile, tracing, deoptimization,
-suspension, shutdown, and exhaustion matrix selected by ADR 0042.
+P1 also requires an isolated x86_64 Linux child-process proof that observes RW
+construction, validates each actual map base against the target page alignment,
+and validates every checked `base + section_offset` address against its section
+alignment before the first copy or write of any kind. It then observes final RX
+text, final R material storage, no RWX interval, retention through an extra
+outer artifact lease, and absence after final drop. Failure injection repeats
+the observation after every post-map terminal.
 
-Before implementation or activation, the replacement needs fresh ADR 0009
-evidence against the feature-off interpreter on a named production workload,
-safe-versus-native semantic equivalence, the unsafe feature matrix, sanitizer
-or equivalent coverage, and replacement-versus-legacy ownership and density
-accounting. A later ADR decides whether the evidence permits production
-admission or a default-on change. This decision supplies no benchmark result.
+The owner reports load-agnostic facts that do not need a quiet host:
+
+- temporary object and layout-scratch peak bytes;
+- text and material content, aligned logical, page-rounded mapped, internal
+  padding, and tail-padding bytes;
+- target page size, requested section alignments, and verified actual section
+  alignments;
+- map, definition, material, and relocation counts;
+- final protection, cache, pipeline, and unwind dispositions;
+- build-stage failures, sealed artifacts, final-owner drops, and store and
+  lease totals; and
+- values such as RSS, page-table cost, and allocator metadata as unavailable.
+
+P2 requires mutation tests for the complete seal and public compile proofs
+that reject raw pointer extraction and construction from a raw address. P3
+requires bounded singleflight, cap, cancellation, close, last-lease, one-VM,
+two-VM, and exact memory-conservation tests. P4 retains the full route, reload,
+current/old, purge, stale compile, tracing, deoptimization, suspension,
+shutdown, and exhaustion matrix selected by ADR 0042.
+
+Before production activation, P3 and P4 add representative performance,
+density, regression, interpreter-equivalence, pinned-OTP, multi-VM, shutdown,
+reload, and purge evidence. A later ADR decides whether that evidence permits
+production admission or a default change. Any new speed-motivated unsafe work
+still requires fresh ADR 0009 evidence. This decision supplies no production
+benchmark or activation result.
 
 ## Consequences
 
-- Finalized text can become a normal Rust lifetime owner without preserving a
-  `JITModule` or trusting ordinary provider drop.
-- Complete local and external relocation closure makes one artifact lease
-  sufficient for every direct text edge.
-- Exact page and metadata ledgers replace arena-size estimates while keeping
-  unavailable physical costs explicit.
+- Finalized text and immutable materials become normal Rust lifetime owners
+  without preserving a `JITModule` or adding a local unsafe mapping kernel.
+- Separate whole maps preserve contiguous PC-relative text and non-executable
+  read-only materials.
+- Complete local relocation closure makes one artifact lease sufficient for
+  every currently admitted direct text edge. Wider relocations fail closed.
+- Exact page, padding, scratch-peak, and metadata ledgers replace arena-size
+  estimates while keeping unavailable physical costs explicit.
 - The first store removes per-scheduler text ownership without imposing a
   host-wide lookup or eviction policy on the common one-VM path.
-- Platform unwind state has an explicit owner and destruction order instead of
-  being inferred from compiler flags or private module bytes.
+- Platform unwind state remains explicit and unregistered for the current
+  product.
 - The current executable path, static linked ownership, public guides and
   rustdoc, CLI behavior, native ABI, term representation, and statepoint
-  admission are unchanged by this docs-only decision.
+  admission are unchanged by this documentation-only decision.

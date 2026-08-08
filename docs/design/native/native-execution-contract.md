@@ -17,8 +17,9 @@ is one safe ordering:
 ```text
 VM-neutral source and closed graph plan
   -> exact closed execution product
-  -> per-artifact provider finalization
-  -> sole-owner mapping handoff
+  -> closed ObjectModule emission and inspection
+  -> checked read-write text and material maps
+  -> read-execute text and read-only material seal
   -> sealed closed-graph artifact in one VM-local store
   -> complete committed VM generation
   -> one-shot binding open
@@ -36,9 +37,9 @@ conditions explicit.
 | Identity or authority | Domain | What it proves | What it cannot prove |
 | --- | --- | --- | --- |
 | `RawBeamSha256` | VM-neutral | Equality of complete source bytes | A VM load, current or old status, or code lifetime |
-| `NativeExecutionProduct` | VM-neutral and closed | Exact generated/runtime semantic product | A concrete provider layout or VM binding |
+| `NativeExecutionProduct` | VM-neutral and closed | Exact generated/runtime semantic product | A concrete loader layout or VM binding |
 | `PersistentArtifactKey` | VM-neutral | Exact source, product, compiler, target, and immutable code inputs | A callable generation or successful registration |
-| `TextArtifact` | VM-neutral | Sole ownership of one immutable mapping, its closed direct-relocation graph, exact ledger, and typed platform-unwind disposition | Literals, imports, dispatch, epochs, purge state, or a platform registration it does not own |
+| `TextArtifact` | VM-neutral | By-value ownership of immutable text and optional material maps, its closed direct-relocation graph, exact ledger, and typed platform-unwind disposition | Literals, imports, dispatch, epochs, purge state, or a platform registration it does not own |
 | `CommittedGenerationSeal` | One VM and load transaction | The complete scheduler publication transaction succeeded | Native text compatibility or permission to publish twice |
 | `BindingOpen` | One binding table, VM generation, and route | One late attempt may construct and publish a binding | Reuse after publication, generation replacement, or purge |
 | `CodeBinding` | One VM generation | Exact literals, imports, helpers, dispatch, epochs, and text lease | Source equality with another generation or host-global state |
@@ -56,17 +57,31 @@ The remaining C4 text work crosses four boundaries in order:
 
 | Packet | Output authority | Required proof | Still forbidden |
 | --- | --- | --- | --- |
-| P1 | Private custom Cranelift provider plus one recoverable mapping backing | Finalize one complete graph, validate pointers to offsets, drop the module, recover the sole backing by value, and observe OS reclaim after the final owner | Artifact publication, store insertion, generation authority, or raw-pointer escape |
-| P2 | Unpublished VM-neutral sealed `TextArtifact` | Exact product, definition, segment, page, relocation, descriptor, source-map, and platform-unwind ledger with every local and external direct edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
+| P1 | Private safe loader plus by-value text and optional material maps | Inspect one complete `ObjectModule` product, admit only the exact current section and relocation subset, and bound every four-byte field against its source definition's `code_size`, source-section extent, and mapping-relative text-map extent. Before the first copy or write of any kind, validate each actual map base against target-page alignment and every checked `base + section_offset` address against its section alignment. Copy and relocate while read-write, seal text read-execute and material read-only, retire object scratch, and observe OS reclaim after the final owner | Artifact publication, store insertion, generation authority, raw-pointer escape, or invocation |
+| P2 | Unpublished VM-neutral sealed `TextArtifact` | Exact product, definition, text, material, target-page, requested and verified alignment, logical, mapped-page, padding, protection, relocation, descriptor, source-map, scratch-peak, cache, pipeline, and platform-unwind ledger with every admitted local text edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
 | P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, close, lease, one-VM, two-VM, and memory conservation pass | Host-wide sharing, eviction, or native publication |
 | P4 | Exact-generation `CodeBinding` published through one consumed `BindingOpen` | Complete committed-generation seal, late revalidation, atomic publication, stale-result rejection, and active and suspended lease conservation | Publication by compile request, source or artifact digest, address, or current-code lookup |
 
-P1's build owner has exactly two temporary references: one held by the artifact
-builder and one inside the provider-owned `JITModule`. After finalization and
-handoff validation, module drop removes the provider reference and
-`Arc::try_unwrap` recovers the artifact-builder backing. Moving that value into
-the artifact draft is the sole mapping-owner handoff. Only the sealed
-`TextArtifact` enters a production `Arc`, and no lease clones the backing
+P1 owns each map exactly once by value. The loader inventories every allocated
+section, requires the exact 64-bit little-endian x86_64 ELF target, accepts
+only `.text*` text and `.rodata*` read-only material, and rejects writable,
+BSS, TLS, unwind, unknown allocated, named undefined, cross-kind, data, and
+unsupported relocation input. A nonzero power-of-two target page bounds every
+nonzero power-of-two `sh_addralign`; larger alignments reject. Checked layout
+precedes mapping.
+
+P1 packs all text in one offset space and materials in a separate layout.
+Before creating or writing a map, it closes the complete local 32-bit
+PC-relative plan: checked source-relative `offset + 4` must fit the
+definition's code size, the corresponding section-relative end must fit the
+source-section extent, and the mapping-relative end must fit the text map.
+Only then does it create both maps. Before the first copy or write of any kind,
+each actual map base and checked `base + section_offset` must satisfy its page
+or section alignment. P1 copies and relocates through checked slices while both
+maps are read-write and seals text read-execute and material read-only. Object
+bytes, parser state, symbol tables, and layout scratch drop before the draft
+becomes leaseable. Only the sealed
+`TextArtifact` enters a production `Arc`, and no lease clones either map
 separately.
 
 P2 exposes identities and checked offsets only. The unsafe invocation adapter
@@ -184,7 +199,7 @@ seal/open boundary.
 | --- | --- | --- |
 | Validate catalog | Decode canonical key-v2 and manifest-v1, classify inactive or stale entries, reject malformed current identities and duplicates | Typed fallback for unavailable products; fatal for contradictory current products |
 | Stage code | Resolve source, lower, stage with the non-cloneable candidate token, and run `on_load` as ordinary scheduled work | Abort drops only the candidate; no generation seal or binding exists |
-| Prepare VM-neutral text | Under P1 through P3, compile one complete graph into a sole-owner sealed artifact and admit it to the bounded VM-local store without a VM binding; static selection alone remains legacy evidence | A compile miss, cap refusal, close, validation failure, or reclaim terminal leaves bytecode execution available; no pending candidate becomes callable |
+| Prepare VM-neutral text | Under P1 through P3, compile one complete graph into a by-value sealed artifact and admit it to the bounded VM-local store without a VM binding; static selection alone remains legacy evidence | A compile miss, cap refusal, close, validation failure, or reclaim terminal leaves bytecode execution available; no pending candidate becomes callable |
 | Commit generation | Prevalidate, commit code-server state and NIF bookkeeping, publish dispatch under `code_server -> modules`, increment module generation, then bump code-cache epoch | Any incomplete transaction has no durable committed seal |
 | Seal generation | Mint one VM-local `CommittedGenerationSeal` only after the complete commit transaction | Source and candidate identities cannot substitute for the seal |
 | Open binding | On a late publication request, mint a non-cloneable `BindingOpen` for one binding table, sealed callable current or old generation, and route | No open exists for pending, replaced, purging, or retired code |
@@ -285,7 +300,7 @@ and typed catalog classification. It does not:
 - implement `BindingOpen`;
 - activate ABI major 2 or an `ExecutionWordV1` native product;
 - claim that a VM-local shared text owner or generation binding exists;
-- prove P1 provider reclaim, P2 artifact sealing, P3 store ownership, or P4
+- prove P1 safe-loader reclaim, P2 artifact sealing, P3 store ownership, or P4
   seal/open publication;
 - change a public guide, SDK, or application workflow; or
 - alter term or runtime boundary schemas owned by ADR 0041.

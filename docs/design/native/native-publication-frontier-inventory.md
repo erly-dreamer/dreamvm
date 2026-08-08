@@ -10,8 +10,8 @@ and the [native execution contract](native-execution-contract.md) own the
 closed-product, complete-generation seal, late binding-open, and legacy-bridge
 rules applied by this inventory.
 [ADR 0044](../../decisions/0044-per-artifact-native-text-ownership.md) owns the
-custom provider, sole-owner artifact handoff, exact mapping ledger, VM-local
-store, and P1 through P4 ordering applied to its text rows.
+safe closed-object loader, by-value artifact maps, exact mapping ledger,
+VM-local store, and P1 through P4 ordering applied to its text rows.
 
 This document records the current routes that can prepare, compile, register,
 select, bind, publish, retain, retire, or invoke generated native text. It is a
@@ -85,8 +85,8 @@ roles, not claims that production Rust types exist.
   product. `artifact-manifest-v1` embeds that complete key and separately owns
   one `ArtifactAbiRequirements` provider-prefix record. Exact product equality
   precedes every runtime, code, or frame provider-prefix check.
-- `TextArtifact` owns by value one independently reclaimable immutable mapping,
-  its closed local and external direct-relocation graph, exact page and
+- `TextArtifact` owns by value one immutable text map and an optional immutable
+  material map, its closed local direct-relocation graph, exact page and
   metadata ledger, and typed platform-unwind disposition. It remains
   VM-neutral and distinct from source, product, generation, and binding
   identity. It exposes checked offsets and leases, not raw pointers.
@@ -117,10 +117,10 @@ dispatch. Pending, incompletely committed, aborted, replaced, purging, and
 retired generations never receive the capability.
 
 The current exact product, key-v2, manifest-v1, and static catalog-selection
-work proves none of ADR 0044 P1 provider ownership, P2 artifact sealing, P3
-VM-local store ownership, or P4 generation publication. Linked process-image
-text stays in `LegacyPerHookBindingV1` until it gains an independently owned
-backing or becomes incapable of native publication.
+work proves none of ADR 0044 P1 safe loading and map ownership, P2 artifact
+sealing, P3 VM-local store ownership, or P4 generation publication. Linked
+process-image text stays in `LegacyPerHookBindingV1` until it gains an
+independently owned backing or becomes incapable of native publication.
 
 ## Source, commit, and entry routes
 
@@ -657,10 +657,11 @@ backing or becomes incapable of native publication.
   rejection. Independently owned text becomes `TextArtifact`. A scheduler-side
   caller separately requests `BindingOpen`; diagnostic and test compilation
   receives a no-publication capability.
-- ADR 0044 boundary: P1 uses one fresh module and custom provider per complete
-  graph, then drops the module and moves the sole backing by value into the P2
-  artifact. P3 retains it in one bounded store shared by this VM's hooks. No
-  backing `Arc` or pointer escapes the handoff.
+- ADR 0044 boundary: P1 emits each complete graph through the existing
+  `ObjectModule` seam, safely validates the exact current object subset, and
+  moves separate sealed text and material maps by value into the P2 artifact.
+  P3 retains it in one bounded store shared by this VM's hooks. No map clone or
+  pointer escapes construction.
 - Fail closed: backend panic, unsupported IR, poisoned compiler, invalid target,
   unavailable independent text owner, or missing complete C5 descriptor cannot
   produce callable text.
@@ -691,12 +692,19 @@ backing or becomes incapable of native publication.
   consumer may pair its `TextArtifact` with `BindingOpen` from the scheduler-side
   sealed-generation owner and install dispatch. Compiler finalization itself
   remains incapable of publication.
-- ADR 0044 boundary: finalization first validates every entry as a checked
-  offset and captures the provider and backend facts. P1 drops the
-  provider-owned module and recovers the sole artifact-builder backing. P2
-  then closes local and product-declared external relocations and seals the
-  exact ledger and unwind disposition. A real OS query, not a compiler counter,
-  proves reclaim after the final artifact lease.
+- ADR 0044 boundary: P1 diverts the complete graph before this publication
+  step, emits one object, inventories every allocated section, and accepts only
+  `.text*`, `.rodata*`, and the exact local 32-bit PC-relative relocation
+  subset. It rejects unsupported target-page or section alignment and bounds
+  every four-byte relocation field against its source definition's `code_size`,
+  source-section extent, and mapping-relative text-map extent before creating
+  or writing a map. After mapping and before the first copy or write of any
+  kind, it validates each actual map base against the target page alignment and
+  every checked `base + section_offset` address against its section alignment.
+  It relocates while read-write, seals text read-execute and material read-only,
+  and drops object scratch. P2 closes the exact ledger and typed unwind
+  disposition. A real OS query, not a compiler counter, proves reclaim after
+  the final artifact lease.
 - Fail closed: no raw pointer enters a registry, cache, or dispatch table before
   exact product validation, independent text ownership, and binding-open
   consumption. A late result for a replaced or retired generation may enter a
@@ -1143,8 +1151,8 @@ backing or becomes incapable of native publication.
   artifact-key-v2 plus artifact-manifest-v1 exact-product selection before
   provider-prefix checks, but joins this destination only after a separate
   backing independently owns its text.
-- ADR 0044 boundary: replacement proceeds through P1 custom provider and
-  reclaim, P2 closed artifact seal, P3 bounded VM-local store, then P4
+- ADR 0044 boundary: replacement proceeds through P1 safe object loading and
+  map reclaim, P2 closed artifact seal, P3 bounded VM-local store, then P4
   generation seal and publication. The current C4 A+B static selection alone
   crosses none of these boundaries.
 - Fail closed: no component of the named bridge can mint a seal or open, certify
@@ -1182,14 +1190,13 @@ an address into callable code.
   [ADR 0024](../../decisions/0024-unsafe-jit-default-on.md) certifies only
   `LegacyOwningAbi12` inside `LegacyPerHookBindingV1`. Without `unsafe-jit`, no
   generated address is callable.
-- Closure: retain a narrow per-crate feature gate. Native ABI major 2,
-  `ExecutionWordV1`, and every replacement unsafe ABI, text-owner, binding, or
-  invocation seam require fresh
+- Closure: retain a narrow per-crate feature gate. ADR 0044's safe object
+  loader and map seal add no feature and grant no callable authority. Native
+  ABI major 2, `ExecutionWordV1`, and every replacement unsafe ABI, binding,
+  or invocation seam require fresh
   [ADR 0009](../../decisions/0009-feature-gated-unsafe-performance.md) evidence before
-  implementation, admission, or default-on status. ADR 0044 reserves the
-  nondefault `unsafe-text-artifact-memory` feature for the custom provider; it
-  does not exist yet, is not implied by `unsafe-jit`, and grants no generation
-  or publication authority. Do not hide C4 admission inside a Cargo feature.
+  implementation, admission, or default-on status. Do not hide C4 admission
+  inside a Cargo feature.
 - Risk: default-on CLI composition makes every `OPEN` route production-relevant
   even though safe default crate builds forbid unsafe code.
 
@@ -1305,12 +1312,20 @@ The records cover the requested frontier as follows:
 
 The implementation order forced by this inventory is:
 
-1. P1 splits every compiler path at N20 into one fresh custom provider and
-   module per complete graph. It validates finalized addresses, drops the
-   module, recovers the sole backing by value, and proves failure cleanup and
-   real OS reclaim.
+1. P1 diverts each complete compiler graph before N20 publication through the
+   existing `ObjectModule` seam. It safely validates the exact current section
+   and relocation subset, target-page and section alignments, actual mapped
+   section addresses, and source-definition `code_size`, source-section extent,
+   plus mapping-relative text-map bounds for every relocation field. The
+   relocation plan closes before creating or writing a map. After mapping and
+   before the first copy or write of any kind, P1 validates each actual map base
+   against the target page alignment and every checked
+   `base + section_offset` address against its section alignment. P1 builds
+   separate text and material maps while read-write, seals them read-execute
+   and read-only, retires object scratch, and proves failure cleanup and real OS
+   reclaim.
 2. P2 seals exact `NativeExecutionProduct` text as an unpublished closed
-   `TextArtifact` with checked offsets, relocation closure, exact mapping and
+   `TextArtifact` with checked offsets, relocation closure, exact map and
    metadata ledger, typed platform-unwind disposition, and no public raw
    pointer. Compiler completion remains incapable of publication.
 3. P3 introduces one bounded non-evicting VM-local text owner shared by

@@ -15,13 +15,13 @@ execution requires artifact-key-v2 with manifest-v1; key-v1 cannot express the
 selected product and is inactive for executable selection. This amendment
 changes no current code or product activation.
 
-Amended 2026-08-08 by ADR 0044: a VM-neutral `TextArtifact` must own an
-independently reclaimable mapping by value after a per-artifact provider
-handoff. A linked process-image entry, raw pointer, `JITModule`, or backend
-arena cannot be relabeled as that owner. Static key-v2/manifest-v1
-classification remains valid evidence, but retained-static execution stays in
-the legacy bridge until it gains a conforming backing. This amendment changes
-no current code or product activation.
+Amended 2026-08-08 by ADR 0044: a VM-neutral `TextArtifact` must own separately
+sealed text and material mappings by value after safe loading of one closed
+`ObjectModule` product. A linked process-image entry, raw pointer, `JITModule`,
+or backend arena cannot be relabeled as that owner. Static
+key-v2/manifest-v1 classification remains valid evidence, but retained-static
+execution stays in the legacy bridge until it gains a conforming backing.
+This amendment changes no current code or product activation.
 
 Relates to: ADR 0005 (scope before dependents), ADR 0008 (BEAM
 compatibility), ADR 0009 and 0024 (the native-execution unsafe boundary), ADR
@@ -217,10 +217,11 @@ dynamic-loader proposal requires its own ADR and concrete deployment trigger.
 ADR 0044 also forbids treating a linked address as independently owned text.
 The linked catalog can prove exact source, product, manifest, symbol, and
 process-image lifetime, but it cannot produce a `TextArtifact` by wrapping the
-address or an executable slice. The first selected artifact mapping comes from
-a fresh per-artifact Cranelift memory provider. A later retained-static backing
-must own its mapping and satisfy the same closed-relocation, ledger, unwind,
-lease, and reclaim contract without introducing an implicit runtime loader.
+address or an executable slice. The first selected artifact mapping is loaded
+from one closed `ObjectModule` product into separate text and material maps
+through safe APIs. A later retained-static backing must own its mapping and
+satisfy the same closed-relocation, ledger, unwind, lease, and reclaim contract
+without introducing an implicit runtime loader.
 
 The foundation exposes only a safe, inert descriptor for statically linked
 entry catalogs. It does not submit inventory records or call an entry; those
@@ -260,12 +261,12 @@ frame/context access, and helper calls remain within
 remain governed by ADR 0009 and 0024. Object construction itself is safe and
 does not justify another unsafe feature.
 
-The per-artifact executable-memory replacement selected by ADR 0044 is a
-separate future unsafe boundary in `dreamvm-jit-cranelift`. Its reserved
-`unsafe-text-artifact-memory` feature remains nondefault and inactive until
-fresh ADR 0009 evidence lands. The safe key, manifest, ledger, and
+The inactive mapping construction selected by ADR 0044 remains in
+`dreamvm-jit-cranelift`, but uses safe `ObjectModule`, object-inspection, and
+mapping APIs and adds no unsafe feature. The safe key, manifest, ledger, and
 unwind-disposition values remain in this crate and contain no executable
-address.
+address. A later invocation or publication boundary remains governed by ADRs
+0009, 0024, and its own activation decision.
 
 ### Shared rejection-only statepoint observation
 

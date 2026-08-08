@@ -6,11 +6,11 @@
 - **Status**: Retained safe-Rust shadow protocol and ADR 0044 evidence plan. No
   production text sharing, native publication, independent text reclaim, or
   purge completion.
-- **Decision**: ADR 0044 selects a custom per-artifact Cranelift provider, a
-  sole-owner `TextArtifact` handoff, and one bounded non-evicting VM-local
-  store. The shadow host store, one-VM mutex, and per-token `Arc` shape remain
-  counterfactuals and are not selected production layouts. Do not promote
-  either shadow authority.
+- **Decision**: ADR 0044 selects a safe loader for one closed `ObjectModule`
+  product, separate by-value text and material maps, and one bounded
+  non-evicting VM-local store. The shadow host store, one-VM mutex, and
+  per-token `Arc` shape remain counterfactuals and are not selected production
+  layouts. Do not promote either shadow authority.
 
 ## Question
 
@@ -27,8 +27,8 @@ module-generation semantics.
 
 RA-7 asks whether both producers can eventually use one lifetime protocol:
 
-1. an immutable, VM-neutral `TextArtifact` authority that solely owns its
-   mapping; and
+1. an immutable, VM-neutral `TextArtifact` authority that owns its text and
+   optional material maps by value; and
 2. a VM-owned `CodeBinding` authority that leases text and owns every
    generation-sensitive value.
 
@@ -472,47 +472,100 @@ does not execute native code.
 The next evidence uses the real backend owner rather than extending the shadow
 with another simulated mapping. P1 through P4 remain separate review packets.
 
-### P1: provider, handoff, and OS reclaim
+### P1: safe closed-object loading and OS reclaim
 
 The P1 fixture compiles one committed real multi-definition `.beam` closed
-graph produced with the `mise.toml`-pinned OTP through one fresh Cranelift
-0.133.1 `JITModule` and the custom provider. It records the two temporary
-backing references, finalizes, validates every finalized definition address as
-a checked offset, drops the module, succeeds at `Arc::try_unwrap`, and moves
-the backing into one unpublished artifact draft. Test-only ownership counters
-must show no provider or artifact-builder backing after handoff.
+graph produced with the `mise.toml`-pinned OTP through the existing generic
+Cranelift 0.133.1 `ObjectModule` seam. It joins the complete object to the exact
+manifest before allocating maps. The inspector requires the exact 64-bit
+little-endian x86_64 ELF target, inventories every allocated section including
+empty ones, and admits only `.text*` text plus `.rodata*` read-only material.
+Writable data, BSS, TLS, unwind, unknown allocated sections, named undefined
+symbols, and unowned bytes reject the complete draft.
 
-The baseline x86_64 Linux test runs in an isolated child. An OS query observes
-the complete reservation and exact executable intervals after finalization.
-After module drop and handoff, a test-only outer lease retains the by-value
-artifact draft without cloning its backing and keeps every interval mapped.
-Dropping the final outer lease makes the reservation and every segment absent
-from the OS map. The child retains only numeric coordinates for the final query
-and never dereferences them. Counter equality without the OS observation fails
-the proof.
+The loader obtains a target page size through a safe platform API and requires
+it to be nonzero and a power of two. Every admitted `sh_addralign` is nonzero,
+a power of two, and no greater than the page alignment proven for anonymous map
+bases. Text, material, and page-rounded layouts use checked arithmetic.
 
-Fault injection covers reservation, each allocation kind, graph definition,
-Cranelift relocation and finalization, protection, instruction-cache and
-pipeline synchronization, pointer-to-offset conversion, escaped backing
-detection, and handoff. Every post-reservation P1 failure must produce the same
-final OS absence. A caught finalization panic uses a fresh module and cannot
-poison or leak a later job.
+The initial relocation subset is an explicit local `PltRelative`
+`X86Branch`, width 32, addend `-4`, from one exact text definition to another
+in the same artifact. The loader packs all admitted text sections into one
+checked mapping-relative layout and materials into a separate layout. Before
+creating or writing a map, it requires checked source-relative
+`offset + 4 <= code_size`, then checks the section-relative field end against
+the source-section extent, before deriving and checking the mapping-relative
+four-byte slice. Section targets, cross-kind or data edges, external targets,
+unknown kinds or encodings, implicit addends, and arithmetic or range overflow
+reject before any map write.
+
+Only after the complete patch plan closes does the loader create both maps.
+Before the first copy or write of any kind, it validates each actual map base
+against the target page alignment and every checked
+`base + section_offset` against its section alignment. It then copies and
+relocates through safe mutable slices while both anonymous maps are read-write.
+
+The loader then seals the material map read-only and the text map
+read-execute, records the x86_64 coherent-cache disposition, and completes the
+safe multi-thread pipeline flush. It moves the maps by value into one
+unpublished draft and drops the object bytes, parser, symbol tables, layout
+scratch, and all other build-only allocations. No inner map `Arc`, address,
+entry, publication handle, or invocation capability survives construction.
+
+The focused design spike used the committed
+`jit_shared_callout_literals.beam` fixture. It observed a 6,856-byte object,
+one 278-byte `.rodata` section, five `.text.subsection` sections containing
+3,686 bytes, a checked 3,688-byte aligned text layout, and three admitted local
+relocations. The baseline host produced one 4,096-byte read-execute text map
+and one 4,096-byte read-only material map, reported a 4,096-byte target page,
+validated each actual map base against that page alignment, and validated all
+six checked `base + section_offset` addresses against their section alignments
+before the first copy or write of any kind. It completed the pipeline flush and
+observed both maps absent after final drop. It also rejected a four-byte field
+at `code_size - 1` that otherwise remained in the text map, a field that
+crossed its source-section extent, zero and non-power-of-two page sizes, zero,
+non-power-of-two, and above-page section alignments, and checked layout
+overflow. This proves only the current fixture and admitted subset, not
+universal Cranelift object coverage.
+
+The production x86_64 Linux proof runs in an isolated child. It must validate
+each actual map base against the target page alignment and every checked
+`base + section_offset` address against its section alignment before the first
+copy or write of any kind. An OS query observes read-write construction, final
+read-execute text, final read-only material, and no read-write-execute interval.
+A test-only outer artifact lease keeps both maps present without cloning either
+map. Dropping the final lease makes every interval absent. The child retains
+only numeric coordinates for the final query and never dereferences them.
+Counter equality without the actual-address and OS observations fails the
+proof.
+
+Fault injection covers identity join, parsing, section inventory, page and
+section-alignment validation, checked layout, actual-address alignment, copy,
+source-definition `code_size`, source-section extent, and mapping-relative
+text-map bounds for every relocation field, each relocation write, both
+protection transitions, cache-disposition selection, pipeline synchronization,
+artifact drafting, and scratch retirement. Every post-map failure must produce
+the same final OS absence. Final map destruction uses RAII. Because `Drop`
+cannot return an error, evidence records final-owner and map-drop completion
+without inventing a fallible unmap result, and the owner contains dependency
+unwinds.
 
 ### P2: sealed graph and exact ledger
 
-The P2 fixture checks all definition, segment, protection, page, allocation,
-padding, descriptor, source-map, relocation, and platform-unwind equations.
-Mutation removes, duplicates, reorders, overflows, crosses, or misattributes
-each inventory family. Every mutation rejects the complete artifact without a
-leaseable partial value, and dropping the draft reclaims its mapping.
+The P2 fixture checks all definition, text, material, target-page, requested
+and verified alignment, protection, logical, page-rounded, padding,
+descriptor, source-map, relocation, build-scratch, cache, pipeline, and
+platform-unwind equations. Mutation removes, duplicates, reorders, overflows,
+crosses, or misattributes each inventory family. Every mutation rejects the
+complete artifact without a leaseable partial value, and dropping the draft
+reclaims both maps.
 
-Local targets must resolve within the artifact's exact definition inventory.
-Direct external targets must resolve to the product-declared process-image
-inventory with exact symbol, signature, and ABI fingerprint. Another
-artifact's address, a VM-local address, an unknown external, and a target
-outside its range reject. Public compile proofs reject raw-address
-construction, pointer extraction, a `'static` executable view, and cloning the
-mapping backing separately from `Arc<TextArtifact>`.
+Local targets must resolve within the artifact's exact text-definition
+inventory. Another artifact's address, a VM-local address, an external or
+undefined symbol, a section target, a material edge, and a target outside its
+declared range reject. Public compile proofs reject raw-address construction,
+pointer extraction, a `'static` executable view, and cloning either map
+separately from `Arc<TextArtifact>`.
 
 `LegacyOwningAbi12` accepts only typed `NotRegisteredForProduct`. A constructed
 registered disposition without independently owned bytes and an RAII guard
@@ -554,19 +607,29 @@ purge, and shutdown all use the transaction or cannot publish. Linked static
 text needs its own independently owned backing; a raw process-image entry
 cannot satisfy P1 or P2.
 
-### Fresh unsafe evidence
+### Load-agnostic accounting and later activation evidence
 
-The replacement cannot inherit ADR 0024's default-on measurements. Its ADR
-0009 packet reruns a named real compute workload against the feature-off safe
-interpreter and requires the standing improvement threshold, while a matched
-replacement-versus-legacy run reports compilation, instructions, latency,
-reserved mappings, committed pages, and cross-scheduler duplicate work. It
-also includes safe-versus-native semantic and pinned-OTP differentials, the
-default-off feature matrix, sanitizer or equivalent coverage, and the OS
-reclaim proof.
+P1 and P2 use safe APIs and need no new unsafe feature. Their evidence reports
+temporary object and layout-scratch peak bytes; text and material content,
+aligned logical, page-rounded mapped, internal-padding, and tail-padding
+bytes; target page size plus requested and verified section alignments; map,
+definition, material, and relocation counts; final protection, cache, pipeline,
+and unwind dispositions; and build failures, sealed artifacts, final-owner
+drops, and map-drop completions. RSS, page-table cost, allocator metadata, and
+unavailable kernel costs remain explicitly unavailable. These counters are
+load-agnostic and do not require a quiet host.
 
-No Cargo feature, implementation, production admission, or default change is
-claimed until that packet and a later activation decision land.
+The safe loader still cannot inherit ADR 0024's default-on execution
+measurements. Before P4 production activation, a later ADR reruns a named real
+compute workload against the feature-off safe interpreter and measures the
+unsafe invocation boundary actually selected. A matched replacement and
+legacy run reports compilation, instructions, latency, mapped pages, and
+cross-scheduler duplicate work. It also includes safe-versus-native semantic
+and pinned-OTP differentials, the applicable feature matrix, sanitizer or
+equivalent coverage, lifecycle races, and the OS reclaim proof.
+
+The loader requires no Cargo feature. This packet claims no implementation,
+production admission, invocation, publication, or default change.
 
 ## Production promotion gates
 
@@ -574,11 +637,16 @@ Production work may begin only when all of these gates are met:
 
 1. Every emitted definition supplies a canonical VM-neutral direct-dependency
    closure. Ineligible artifacts remain per-binding and never weaken identity.
-2. The custom per-artifact provider completes the sole-owner handoff and real
-   OS reclaim proof, with exact committed-page, reservation, mapping,
-   descriptor, source-map, relocation, and unwind accounting. The current
-   arena and linked process-image text are not relabeled as independently
-   reclaimable.
+2. The safe closed-object loader completes the by-value text and material map
+   seal and real OS reclaim proof, with exact target-page, requested and actual
+   alignment. Before the first copy or write of any kind, it validates each
+   actual map base against target-page alignment and every checked
+   `base + section_offset` address against its section alignment. The proof
+   also covers source-definition `code_size`, source-section extent, and
+   mapping-relative text-map bounds for every relocation field, logical and
+   page-rounded mapped bytes, padding, protection, build-scratch, descriptor,
+   source-map, relocation, and unwind accounting. The current arena and linked
+   process-image text are not relabeled as independently reclaimable.
 3. A retaining binding lease replaces the raw Copy handle as the provenance on
    every native entry, local inheritance, external and dynamic dispatch,
    resume, deoptimization, error, yield, and typed-exit path.

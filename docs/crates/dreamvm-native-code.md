@@ -135,26 +135,32 @@ key, manifest, and descriptor inputs to their runtime owners.
 ## Selected text-artifact value contract
 
 ADR 0044 reserves a later safe contract in this crate for canonical
-`TextArtifact` identity, checked definition and segment offsets, the exact
-mapping and relocation ledger, and typed platform-unwind disposition. These
-are value and validation types only. They contain no mapping base, integer
-address, raw pointer, function pointer, executable slice, provider, module,
-registration guard, or invocation operation.
+`TextArtifact` identity, checked definition and text or material offsets, the
+exact mapping and relocation ledger, and typed platform-unwind disposition.
+These are value and validation types only. They contain no mapping base,
+integer address, raw pointer, function pointer, executable slice, object
+parser, mapping handle, registration guard, or invocation operation.
 
-The concrete `MappingBacking`, custom `JITMemoryProvider`, unpublished
-artifact owner, and VM-local store remain private to
+The safe closed-object loader, concrete by-value text and material map owner,
+unpublished artifact draft, and VM-local store remain private to
 `dreamvm-jit-cranelift`. The scheduler's shared `Environment` will retain that
 store only through a lower-layer opaque owner, so this crate does not acquire
-a scheduler or Cranelift dependency.
+a scheduler, Cranelift, object-parser, or mapping dependency.
 
-The selected ledger authenticates local definitions by checked offsets and
-external direct targets by canonical symbol, signature, and ABI fingerprint.
-It records requested allocations, aligned extents, protection-committed page
-intervals, reservation, padding, descriptors, source maps, relocations, and
-platform-unwind bytes. Physical RSS and allocator or kernel overhead remain
-explicitly unavailable. For `LegacyOwningAbi12`, the only initial unwind value
-is typed `NotRegisteredForProduct`; it cannot be inferred from compiler flags
-or represented by an empty optional.
+The selected ledger authenticates local definitions by checked offsets. The
+initial `LegacyOwningAbi12` loader accepts only exact same-artifact text
+targets and rejects external, cross-kind, data, section-target, and unknown
+relocations. Each admitted field records its source-relative offset and width;
+its checked field end must fit the source definition's `code_size`, the
+source-section extent, and the mapping-relative text-map extent. The ledger
+records target page size, requested and verified section alignments, content
+and aligned logical bytes, page-rounded mapped extents, padding, final
+protections, descriptors, source maps, materials, relocations, the temporary
+object and build-scratch peak, and typed cache, pipeline, and platform-unwind
+dispositions. Physical RSS and allocator,
+kernel, and page-table overhead remain explicitly unavailable. The only
+initial unwind value is typed `NotRegisteredForProduct`; it cannot be inferred
+from compiler flags or represented by an empty optional.
 
 This section selects future ownership and validation. The current C4 A+B
 artifact-key-v2, manifest-v1, and static-selection implementation proves none
@@ -196,7 +202,7 @@ of the mapping, seal, store, generation, or publication packets.
   crate still owns no registry, publisher, or execution path.
 - The ADR 0044 text-artifact ledger waits for P1's real mapping owner and P2's
   closed-graph seal. Adding stand-alone fields now would create values that can
-  be forged without the sole-owner handoff. A linked raw entry cannot construct
+  be forged without the by-value map seal. A linked raw entry cannot construct
   the future value.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.

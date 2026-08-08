@@ -9,11 +9,12 @@ boundary. A replacement requires fresh ADR 0009 evidence before activation or
 a default-on decision.
 
 Amended 2026-08-08 by ADR 0044: the default continues to select only the
-`LegacyPerHookBindingV1` executable-memory and publication bridge. The reserved
-`dreamvm-jit-cranelift/unsafe-text-artifact-memory` replacement is nondefault,
-is not implied by `unsafe-jit`, and inherits none of this ADR's measurements.
-It requires fresh ADR 0009 evidence and a later activation or default-on
-decision.
+`LegacyPerHookBindingV1` executable-memory and publication bridge. ADR 0044's
+inactive `ObjectModule` loader constructs and seals text and material mappings
+through safe APIs, adds no unsafe feature, and inherits none of this ADR's
+execution measurements. It grants no invocation or publication authority.
+Any later activation still requires a separate decision and fresh ADR 0009
+evidence for the unsafe execution seam it uses.
 
 Amends ADR 0009's default-off posture for ONE feature: the `dreamvm-cli`
 `unsafe-jit` feature (the type-specializing Cranelift leaf/loop/recursion JIT)
@@ -90,9 +91,11 @@ can meet.
   this evidence to another execution product. Exact product equality is a
   separate prerequisite under ADR 0042.
 - Keeping the same `LegacyOwningAbi12` product cannot extend this evidence to
-  ADR 0044's replacement mapping owner, reclaim boundary, text store, or
-  publication path. Unsafe ownership changes require their own evidence even
-  when emitted semantics and ABI stay fixed.
+  ADR 0044's safe mapping owner, reclaim boundary, text store, or publication
+  path. Safe loader construction adds no feature and needs no unsafe evidence,
+  but these measurements activate none of it. Any later unsafe invocation or
+  publication change requires its own evidence even when emitted semantics and
+  ABI stay fixed.
 - If a regression class surfaces that the acceptance battery + equivalence
   suite did not catch, the flip is a one-line revert; pre-1.0 there is no
   compat obligation on build flags.
