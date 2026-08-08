@@ -26,6 +26,9 @@ complete semantic equality on rebinding. It is not a runtime
 admission certificate. Production result construction is intentionally
 impossible until real compiler authorities replace the test-only evidence
 constructors, and no generated execution path consumes it.
+The selected next consumer is a V1 owned, bounded, rejection-only audit packet
+at the opt-in live-JIT/object-AOT observation seam. It is not implemented and
+does not change runtime admission.
 The certificate owns no execution-overlay clone, but its borrow keeps the
 caller-owned overlay live for the certificate lifetime. It cannot become a
 lifetime-free persistent artifact. A canonical semantic fingerprint and
@@ -1054,6 +1057,67 @@ separate product gates reopen. It can help JIT work before it becomes a public
 runtime feature by producing stable, repeatable compiler artifacts for the
 same execution IR and statepoint schema.
 
+### Closed pre-term audit packet
+
+The first statepoint compiler integration is an owned diagnostic packet, not a
+runtime descriptor or admission result. The selected V1 shape is conceptually:
+
+```rust
+struct BackendDataflowAuditPacketV1 {
+    version: BackendDataflowAuditPacketVersion,
+    source: FunctionSourceIdentity,
+    observation: BackendDataflowObservation,
+    sites: Vec<BackendDataflowSiteRoots>,
+    rejection: BackendDataflowAuditRejectionV1,
+}
+```
+
+This is normative pseudocode for the contract to implement. The packet version
+is independent of `StatepointSchemaVersion`: it versions the meaning and
+ordering of diagnostic fields, root rows, counters, bounds, and typed failures.
+A change to any of those meanings requires a packet-version decision even when
+the static descriptor schema is unchanged.
+
+The packet has these ownership and resource rules:
+
+- construction borrows one exact, already-bound `CompilerExecutionIr`, but the
+  returned packet owns its function identity, site identities, roots,
+  observation, and rejection;
+- sites follow canonical source and subsite order, roots within one site follow
+  X-then-Y order;
+- the rejection retains its typed failure class, one canonical primary blocker
+  or terminal resource error, and the count of later blockers omitted from the
+  owned packet;
+- the existing 100-million-work-unit and 256-MiB producer limits cover the
+  complete liveness pass, returned site owners and roots, verifier-only partial
+  evidence, and their simultaneous allocator-visible capacities;
+- checked arithmetic and fallible reservation precede every packet-owned
+  growth, while unavailable allocator headers and rounding remain explicitly
+  unavailable;
+- every return is a typed rejection, including the defensive case in which
+  the intentionally incomplete evidence unexpectedly satisfies the static
+  verifier; and
+- no returned field can carry a certificate, native entry, artifact
+  registration, cache key, dispatch target, VM binding, publication token, or
+  runtime selection.
+
+The packet attaches only at the opt-in stopped-boundary observation seam. A
+caller first binds the execution overlay to the exact `DreamModule`, then asks
+the same `NativeDiagnosticBatch` packet builder to join either a live-JIT or
+object-AOT definition observation with this audit. Both products use the same
+backend-neutral producer and packet version. Target-specific definition bytes,
+locations, and producer dimensions may differ; the source identity, statepoint
+sites, logical roots, structural counters, and rejection must agree for the
+same execution overlay.
+
+This pre-term seam does not run from ordinary compiler entry points. It does
+not enter an object manifest or persistent cache, and it does not change
+generated code, current native admission, scheduler roots, or runtime
+publication. Its purpose is to prove that the shared producer can cross the
+real live and static compiler observation boundary before production
+`ExecutionWord`, Fragment, register-bank, spill, and runtime-binding
+authorities exist.
+
 ## Generated-code analysis path
 
 The compiler must retain one navigable identity chain:
@@ -1199,7 +1263,39 @@ vertical passes. Once opened, only certified definitions enter native code.
 The global gate protects representation-wide invariants; the definition gate
 protects per-CFG proofs. Neither replaces the other.
 
-## Smallest production vertical
+## Contract closure and smallest production vertical
+
+Two contract-closure slices precede generated admission.
+
+The smallest pre-term slice implements the V1 rejection-only audit packet at
+the opt-in current-native observation seam. One real `.beam` definition already
+admitted by the unchanged current-native path must make the live-JIT and
+object-AOT products report identical canonical audit rows. The real
+`try_catch_test:catch_throw/1`
+producer fixture separately pins sparse roots, frame restore, and
+collector-safe `catch_end` sites without requiring that unsupported function
+to emit native text. Focused failure injection must prove the work and capacity
+limits return typed rejection without partial admission. Existing native
+entry, completion, resume, cache, and publication counters must remain
+unchanged. This slice neither needs nor defines `ExecutionWord` or `Fragment`
+storage.
+
+The first post-term slice begins only after production authorities agree on
+`execution-word-v1`, `object-header-v1`, `region-set-v1`,
+`root-inventory-adapter-v1`, `fragment-v1`, and `external-manifest-v1`. It
+promotes one production scheduler `RunLease`, lends one scheduler-local
+`ExecutionWord` X bank plus one exact `ExecutionWord` activation spill, and
+routes one collecting helper through a borrowed `ExecutionState`. Its dynamic
+native segment replaces the owner-minted zero for
+`RootCategory::NativeStatepoint` through `root-inventory-adapter-v1` under that
+same lease. A forced moving collection rewrites the published roots and the
+harness reloads them. External words and later typed exits retain their exact
+`RegionSet` attachment and Fragment-manifest pins rather than forming a
+parallel native owner or root authority. The representation-global and
+per-definition native gates remain closed, the helper is reached only through
+the non-executing fixture harness, and no `JitFrame` status is treated as
+proof. Typed exits, effects, suspension, re-entry, and generated publication
+follow in the production vertical.
 
 The vertical is deliberately narrow in compiled scope and broad in boundary
 coverage. It re-enables one direct `gen_server` request and reply path under
@@ -1467,6 +1563,31 @@ These are real blockers, not reasons to reopen the root-mechanism tournament.
 A blocker may reveal that the selected mechanism cannot satisfy its contract;
 that evidence would reopen the decision. Implementation inconvenience alone
 does not.
+
+## Current bridge ledger
+
+The current runtime contains production bridges that keep the shipped native
+path correct under its narrower contract and proof-only bridges that test the
+selected replacement. Neither class is the final statepoint authority. This
+ledger gives each bridge one owner and one deletion boundary.
+
+| Bridge | Current authority and owner | Deletion or promotion prerequisite | Multi-VM and density risk |
+| --- | --- | --- | --- |
+| `JitFrame` raw fields and numeric native statuses | Production under `unsafe-jit`; `dreamvm-jit-cranelift` owns the frame ABI and conversion | Replace only after every admitted action constructs a descriptor-backed `NativeExitRecord` and the differential covers return, yield, suspend, raise, deopt, stop, and takeover | Each active call carries the concrete frame and raw service pointers; parallel VMs and nested entry multiply the call-scoped state |
+| `LeafJitOutcome` and scheduler-visible `InterpError`/`DispatchStep` conversion | Production; `dreamvm-interp` joins generated outcomes back to interpreter and scheduler vocabulary | Delete native-specific variants after the scheduler consumes one typed exit vocabulary and ordinary interpreter outcomes remain independent | Parallel conversion paths can drift in exception, reduction, and resume semantics; extra owned payloads increase cold-exit cost |
+| `UnwoundFrame`, `NativeRecursionYieldState`, and `NativeRecursionContinuation` | Production; `dreamvm-interp` owns reconstruction and pointer-free parked recursion state | Replace after compact process-owned state survives moving GC, yield, migration, exception, code reload, and takeover with an exact binding lease | Parked metadata and owned Y vectors scale per activation; exact module and site `Arc`s preserve safety but add stopped-process density |
+| Staged `ApplyFunRequested` plus residual synchronous `apply_fun` recursion | Production; `dreamvm-interp` and `dreamvm-sched` split higher-order re-entry | Delete the synchronous bridge after every same-process callback moves a complete parent into process-owned re-entry state before child dispatch | Residual Rust-stack depth is scheduler-thread state and cannot migrate; staged continuation fields add another stopped-state shape |
+| `ProcessStatus` plus separately stored `Task<ProcessImpl>` and implicit mutable running borrows | Production; `dreamvm-process` owns lifecycle and `dreamvm-sched` owns executable residency | Replace the implicit authority after one boxed resident and one production `RunLease` cover admission, schedule-out, migration, and teardown | Split maps add per-process metadata and lookups; migration exclusion is a control-flow convention rather than a move-only capability |
+| Full allocated X/Y root traversal plus `NativeStatepointRootAuthority` proving zero external native roots | Production; `dreamvm-sched::RootInventory` and `dreamvm-interp` own the proof | Change the zero only after a descriptor-backed dynamic scope contributes exact writable bank and spill slots under `RunLease` and forced movement passes | Native entry can retain a 1,024-word X payload per process, and full allocated extents increase root-scan work |
+| Pre-GC detachment of scheduler return, exception, and staged-apply values | Production; `dreamvm-sched` protects values that escaped the current root inventory | Delete after typed exit and result owners are process-resident or contribute sealed dynamic root segments until transfer completes | Detachment can clone graphs or allocate fragments at every boundary; parallel VMs multiply temporary owners |
+| Pending-trap publication and candidate polling | Production; `dreamvm-process` owns the future and index, `dreamvm-sched` owns polling and resume | Retain the readiness index, but delete the native conversion bridge when typed `Suspend { wait }` publishes through the same owner without a second wait protocol | One future and publication entry scale with each parked process; a full-table fallback would be prohibitive at high process counts |
+| Signals, trap candidates, `CodeLoadEpoch`, and `FastResumeProbe`/world-quiet checks | Production but fragmented across interpreter, process table, scheduler, and JIT | Join only after one monotonic interrupt state and descriptor policy prove bounded polls and typed observed reasons | Thread-local probe installation is not a nested multi-VM stack, while sparse native polls risk unfair work between observations |
+| Per-hook `JitCache`, `CompiledFunction`, `CodeBinding`, `PublishedNativeTarget`, and dispatch slots | Production; `dreamvm-jit-cranelift` owns dynamic and retained-static publication | Replace per-hook text ownership after VM-local scheduler-shared `TextArtifact` plus exact generation bindings and active/suspended leases pass reload and purge | Scheduler threads duplicate compiled text and caches; each compiler reserves a large code arena, and sequential VMs retain one thread's arena until hook teardown |
+| Process-global static artifact catalog followed by scheduler-local retained binding | Production but private AOT; `dreamvm-native-code` owns inert registration identity, while `dreamvm-jit-cranelift` owns the catalog, binding, and execution | Keep inert registration, but replace duplicate per-hook binding/text work after shared text and VM-local generation binding are separate authorities | One linked inventory is process-global while bindings duplicate per scheduler and VM; interleaved VMs can repeatedly rebuild exact contexts |
+| Raw-address binding registry and retired-code graveyard | Production compatibility backstops; `dreamvm-jit-cranelift` owns both | Delete after move-only active-frame, helper, exit-record, re-entry, and suspended binding leases make purge quiescence exact | The address registry is global rather than VM-keyed, and graveyard retention is coarse under reload-heavy or multi-VM workloads |
+| Thread-local `JitScratch` plus lazy process X widening | Production; `dreamvm-jit-cranelift` and `dreamvm-interp` own the temporary homes | Delete after the scheduler bank and exact activation spill cover every continuing and exiting path | A native process retains about 8 KiB of X payload; each nested scratch depth requests about 2 KiB of Y homes and 64 KiB of continuation words |
+| `run-transfer-tournament::RunLease` and code-lifetime tournament leases and binding tables | Proof-only; `dreamvm-sched` and `dreamvm-jit-cranelift` own isolated shadow models | Promote their invariants into production capabilities, then delete the tournament implementations after the real migration, purge, and Loom matrices pass | Leaving proof and production structures resident together would create additive metadata and misleading duplicate authority |
+| Crate-private backend-dataflow audit result | Proof-only precursor; `dreamvm-native-statepoint` owns bounded liveness and rejection | Replace the private shape with `BackendDataflowAuditPacketV1` at the shared observation seam; retain rejection until every later evidence family and runtime owner exists | One function may consume the bounded 256-MiB analysis budget, and the current `FunctionFacts` plus execution-overlay duplication raises compiler peak memory and small-function metadata density |
 
 ## State to delete as the kernel lands
 

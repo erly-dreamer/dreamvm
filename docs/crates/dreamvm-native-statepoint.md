@@ -35,6 +35,8 @@ artifact, binds no VM generation, and executes no process.
   slot retains a typed unresolved proof.
 - The bounded deterministic backend-dataflow liveness producer for exact
   whole-instruction logical-register roots.
+- Versioned, owned, rejection-only audit-packet vocabulary for carrying that
+  producer across the shared live-JIT and object-AOT observation seam.
 - Exact structural counters and requested-memory evidence for the schema and
   bounded backend-dataflow producer.
 
@@ -99,6 +101,43 @@ compiler products. A later scheduler runtime may also depend on this crate's
 verified data without depending on Cranelift. VM-local `CodeBinding` authority
 is an independent later join, never inferred from a source digest or
 descriptor ordinal.
+
+## Selected compiler observation boundary
+
+The current backend-dataflow audit and its result types remain crate-private,
+and no live or object compiler path invokes them. The smallest pre-term
+consumer replaces that private return shape with
+`BackendDataflowAuditPacketV1` and attaches it only to the opt-in current-native
+observation packet after exact execution-IR binding.
+
+This crate owns the packet version, canonical site and root ordering,
+structural and memory counter meanings, resource limits, and typed rejection
+vocabulary. The packet owns every returned identity, site, root, observation,
+and rejection. It retains no borrow of `CompilerExecutionIr` and contains no
+certificate or executable authority. `dreamvm-jit-cranelift` owns the join to
+observed live and object definition evidence; it may not reinterpret roots or
+turn rejection into compiler admission.
+
+V1 keeps the existing 100-million-work-unit and 256-MiB liveness-storage
+limits. The simultaneous-capacity ledger covers returned sites and roots plus
+verifier-only partial evidence. One canonical primary blocker bounds retained
+failure detail. A packet-version change is required when field meaning,
+ordering, bounds, or failure interpretation changes, independently of a static
+statepoint-schema version change.
+
+The packet does not enter an object manifest, persistent cache, runtime
+binding, scheduler root scope, dispatch table, or generated entry. Runtime
+admission remains closed until production authorities agree on
+`execution-word-v1`, `object-header-v1`, `region-set-v1`,
+`root-inventory-adapter-v1`, `fragment-v1`, and `external-manifest-v1`, and a
+production `RunLease`, scheduler-local `ExecutionWord` bank, exact
+`ExecutionWord` activation spill, and code-binding lease all exist. The first
+dynamic native root segment replaces the owner-minted zero for
+`RootCategory::NativeStatepoint` through `root-inventory-adapter-v1` under that
+lease. External words remain pinned by their exact `RegionSet` attachment and
+Fragment manifest rather than a parallel native owner. The complete contract
+and bridge-deletion ledger live in the
+[native statepoint kernel](../design/native/native-statepoint-kernel.md).
 
 ## Invariants
 
@@ -165,6 +204,10 @@ this field as a complete compiler peak. Unavailable overhead is not fabricated.
 
 - Real `.beam` fixtures prove sparse and prefix roots, handler and trim frame
   transfers, exact source identity, and lossless execution-IR binding.
+- The first compiler consumer must make observed live-JIT and object-AOT
+  products over the same real `.beam` execution overlay return identical V1
+  source, site, root, counter, and rejection inventories without changing
+  native entry, cache, publication, or completion counters.
 - Real `bin_match` proves that command-local roots remain visible while missing
   context type, whole-frame Y initialization, and initialized-X provenance
   withhold actions and reject certification. Real `try_catch_test:catch_throw/1`

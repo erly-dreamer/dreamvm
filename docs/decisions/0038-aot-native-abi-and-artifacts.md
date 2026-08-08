@@ -3,6 +3,11 @@
 Status: Accepted
 Date: 2026-07-18
 
+Amended 2026-08-08: the shared live-JIT/object-AOT compiler contract now
+includes one versioned, owned, bounded, rejection-only backend-dataflow audit
+packet at the opt-in stopped-boundary observation seam. This amendment changes
+no native entry ABI, persistent artifact, or runtime admission.
+
 Relates to: ADR 0005 (scope before dependents), ADR 0008 (BEAM
 compatibility), ADR 0009 and 0024 (the native-execution unsafe boundary), ADR
 0032 (`dreamvm build` assembly and trust), and ADR 0034 (scheduler-owned code
@@ -204,6 +209,35 @@ frame/context access, and helper calls remain within
 remain governed by ADR 0009 and 0024. Object construction itself is safe and
 does not justify another unsafe feature.
 
+### Shared rejection-only statepoint observation
+
+Before runtime statepoint admission, the live JIT and object AOT share one
+versioned stopped-boundary diagnostic. `dreamvm-native-statepoint` owns the V1
+backend-dataflow audit packet and its interpretation. `dreamvm-jit-cranelift`
+joins that owned packet to either product through the opt-in current-native
+observation builder after exact `CompilerExecutionIr` binding.
+
+The packet owns canonical source and subsite identities, sparse logical roots,
+structural and memory counters, and one typed rejection. Its producer retains
+the existing deterministic work and allocator-visible capacity bounds. It
+cannot contain a schema certificate, executable pointer, runtime binding,
+artifact registration, cache or dispatch authority, or admission result. An
+unexpected verifier acceptance is converted to rejection and the transient
+certificate is dropped.
+
+Live and static machine definitions may differ by target policy and placement.
+For one exact execution overlay, their attached audit packet must use the same
+packet version and report the same source identity, sites, roots, counters, and
+rejection. Normal compiler entry points remain outside this observation path.
+The packet is not serialized into the object manifest and is not a persistent
+artifact-key dimension because it cannot affect emitted code or selection.
+Changing it to influence lowering, publication, or admission requires a new
+decision about artifact identity and compatibility.
+
+This decision keeps runtime statepoint admission closed. It changes no native
+entry ABI, unsafe-execution authority, code-loading transaction, or AOT product
+support claim.
+
 ### Documentation classification
 
 This ADR, the crate scope document, and the crate's maintainer-facing rustdoc
@@ -352,6 +386,8 @@ one and focused link evidence.
   makes statically compiled code bindable across VM instances and module
   generations.
 - Target support and dynamic loading remain narrow and honest.
+- Shared statepoint diagnostics can compare live and object compiler products
+  without making rejection evidence executable or persistent.
 - The foundation crate is useful before object emission as the one place where
   later compiler, builder, and runtime consumers meet; it does not advertise a
   runnable feature by itself.

@@ -566,6 +566,26 @@ resident, and the single ingress frontier is only a bounded control. The full
 counter packet, phase-to-location matrix, RA-2 and RA-6 mapping, unsafe review,
 and deletion prerequisites are in the
 [owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
+
+The first production consumer remains post-term work. It begins only after
+production authorities agree on `execution-word-v1`, `object-header-v1`,
+`region-set-v1`, `root-inventory-adapter-v1`, `fragment-v1`, and
+`external-manifest-v1`. That slice promotes one scheduler-thread-bound
+`RunLease`, lends one scheduler-local `ExecutionWord` X bank and one exact
+`ExecutionWord` activation spill, and routes one collecting helper through a
+borrowed execution capability. Its dynamic native segment replaces the
+owner-minted zero for `RootCategory::NativeStatepoint` through
+`root-inventory-adapter-v1` under that same lease. A forced moving collection
+must rewrite and reload every published root. External words and later typed
+exits retain exact `RegionSet` attachments and Fragment-manifest pins rather
+than forming a parallel native owner or root authority. The
+representation-global and per-definition native gates stay closed, and the
+fixture harness does not enter generated text. Typed exits, suspension,
+re-entry, and migration of descriptor-bound native state remain later slices.
+The
+[native statepoint kernel](../design/native/native-statepoint-kernel.md) owns
+the cross-crate ordering and bridge-deletion ledger.
+
 Run it with:
 
 ```console

@@ -466,16 +466,26 @@ evidence rather than disappearing or causing all Y registers to become roots.
 Proof-dependent reachability or transfer facts still reject before the dense
 matrix is allocated.
 
-The first live integration point is
+The first selected integration point is the opt-in
+`NativeDiagnosticBatch::current_native_observation_packet` builder, after it
+binds one exact `CompilerExecutionIr` to the module. The same builder already
+joins observed live-JIT and object-AOT definition evidence. Its pre-term
+statepoint extension accepts one owned `BackendDataflowAuditPacketV1` from the
+shared producer and requires identical source, site, root, counter, and
+rejection inventories for the same execution overlay. No such call exists yet,
+and ordinary compiler APIs continue to pass no diagnostic batch.
+
+The later production live integration point is
 `JitCompiler::compile_function_with_ext_inner`, after it analyzes and binds the
 selected `FunctionIr`. The matching object integration point is
 `ArtifactModulePlanner::plan_entry`, after the same function analysis and
-before it commits a definition recipe. Both paths must call the same schema
-verifier with evidence from the same producer. Neither call exists yet.
-The producer has no ordinary compiler invocation in this slice. Future live
-and static consumers must invoke this same authority at the named boundaries;
-neither may rederive liveness from emitter diagnostics. Compiler-created term
-liveness, `bs_match` context type, whole-frame Y initialization, tail-unit and
+before it commits a definition recipe. Both paths eventually call the same
+schema verifier, but remain closed until runtime admission binds and rejects
+mismatches across `execution-word-v1`, `object-header-v1`, `region-set-v1`,
+`root-inventory-adapter-v1`, `fragment-v1`, `external-manifest-v1`, the
+statepoint schema, the private native ABI, and the exact code-binding schema.
+Neither path may rederive liveness from emitter diagnostics. Compiler-created
+term liveness, `bs_match` context type, whole-frame Y initialization, tail-unit and
 initialized-X-prefix proof, folded-UTF subsite proof, the broader conditional
 `catch_end` entry split, runtime storage lifetime and binding, synchronization
 authority, reduction policy, and finalized lowering audit remain fail-closed
@@ -730,6 +740,16 @@ mismatch, and then keeps the semantic and emitted denominators distinct:
   alignment evidence. The packet also reports the fixed X-home words and bytes
   current code generation requires outside the frame, plus the requested Y and
   continuation payload of one recycled native-entry scratch owner.
+
+The selected next extension adds one owned
+`BackendDataflowAuditPacketV1` to this stopped-boundary packet. The statepoint
+crate owns its version, roots, counters, bounds, and mandatory rejection. This
+crate only binds the exact module and execution overlay, invokes the shared
+producer once, and carries the result beside the observed live or static
+definition. It does not translate that rejection into `JitError`, artifact
+admission, cache state, dispatch publication, or generated execution. A real
+`.beam` parity test must compare live and static audit rows and prove the
+native-boundary counters remain unchanged.
 
 This is an observation of the current home-based native mechanism, not the
 RA-6 target statepoint design. It does not introduce `StatepointDescriptor`,
