@@ -230,7 +230,16 @@ item is the same class in two other places.
 
 - [ ] A script overlay or documented rewrite for generated releases that select a
   bundled C ERTS.
-- [ ] `run_erl` foreground and explicit custom-pipe forms.
+- [x] `run_erl` foreground and explicit custom-pipe forms. Both dimensions are
+  independent and both now run: `-daemon` or foreground, `pipe_dir/` or an
+  explicit pipe base name. A grammar differential runs every combination on the
+  pinned `run_erl` and on DREAM's and compares usage text, exit statuses, the
+  FIFO names allocated while the child runs, the rotating log's bytes, and the
+  refusal when an explicit pipe is already owned. Two corrections to the
+  original framing: a foreground `run_erl` exits **1**, not 0, because the PTY
+  master reports `EIO` once the last slave closes and run_erl reports that as
+  `Erlang closed the connection.`; and `run_erl` accepts operands after the
+  command string, handing them to `/bin/sh -c` as positional parameters.
 - [ ] The full standalone `erl_call` interface.
 - [ ] A real `heart` watchdog: command execution, heartbeat timeout, and the
   reboot-sentinel exit path. The sentinel exists; the flag is currently withheld

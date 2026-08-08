@@ -548,17 +548,33 @@ and does not look for host `elixir`, `iex`, or `run_erl` programs. Other
 platforms reject the option rather than pretending to detach.
 
 The Unix compatibility directory also exposes standalone `run_erl` and
-`to_erl` entries. `run_erl` accepts the detached release-launcher form
-`-daemon PIPE_DIR/ LOG_DIR COMMAND` and executes the command through
-`/bin/sh -c`, matching OTP's command-string boundary. `to_erl` accepts an
-explicit FIFO basename or a directory, selects the highest numbered pipe,
-negotiates protocol version 1, uses OTP's terminal mode, forwards the initial
-terminal size and later resizes, translates SIGINT to the break path, restores
-the terminal on detach, forwards byte streams, and detaches on Ctrl-D. The
-generated Mix release `daemon` command, a real-PTY lifecycle test, and a pinned
-OTP/DREAM standalone round trip cover these entries. The foreground `run_erl`
-form and explicit non-directory pipe creation remain loud usage errors; DREAM's
-generated-release consumer uses the detached directory form.
+`to_erl` entries. `run_erl` accepts its whole command grammar,
+`run_erl [-daemon] (pipe_name|pipe_dir/) log_dir COMMAND [parameters ...]`,
+and executes the command through `/bin/sh -c`, matching OTP's command-string
+boundary; further operands become that shell's positional parameters. The two
+dimensions are independent:
+
+- `-daemon` detaches and returns as soon as the FIFO pair, log, PTY, and child
+  exist. Without it `run_erl` stays in the foreground and the caller blocks
+  until the supervised program is gone, then reports
+  `Erlang closed the connection.` and exits 1, the status OTP's `run_erl`
+  produces on a platform whose PTY master reports `EIO` after the last slave
+  closes.
+- A first operand ending in `/` names a directory, in which the next free
+  `erlang.pipe.<N>` pair is created. Any other first operand is an explicit
+  pipe base name used verbatim as `<base>.r` and `<base>.w`. An explicit name
+  has no next number to move to, so a second `run_erl` on a pipe another one
+  already owns prints `Erlang already running on pipe <base>.` and exits 1
+  without touching the rotating log.
+
+`to_erl` accepts an explicit FIFO basename or a directory, selects the highest
+numbered pipe, negotiates protocol version 1, uses OTP's terminal mode,
+forwards the initial terminal size and later resizes, translates SIGINT to the
+break path, restores the terminal on detach, forwards byte streams, and
+detaches on Ctrl-D. The generated Mix release `daemon` command, a real-PTY
+lifecycle test, a pinned OTP/DREAM standalone round trip, and a grammar
+differential that runs every `-daemon`/pipe-form combination on both
+implementations cover these entries.
 
 `erl -master MASTER` implements OTP's boot-time file and user relays. It
 requires `-name` or `-sname`; DREAM starts the configured native distribution

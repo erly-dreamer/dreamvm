@@ -160,6 +160,24 @@ PATH=/opt/dream/bin:$PATH /opt/my_app/bin/my_app daemon
 /opt/dream/bin/to_erl /opt/my_app/tmp/pipe/
 ```
 
+`run_erl` is also usable directly, in either of its forms. Dropping `-daemon`
+keeps it in the foreground, which is what a process supervisor that wants to
+own the child expects; naming the pipe explicitly, instead of passing a
+directory, gives the attach path a stable name:
+
+```bash
+/opt/dream/bin/run_erl /opt/my_app/tmp/pipe/my_app /opt/my_app/tmp/log \
+  "/opt/my_app/bin/my_app start"
+/opt/dream/bin/to_erl /opt/my_app/tmp/pipe/my_app
+```
+
+A foreground `run_erl` exits 1 with `Erlang closed the connection.` when the
+supervised node is gone; that is OTP's status, not a DREAM error, so a
+supervisor must not read it as a failed start. Only one `run_erl` can own an
+explicit pipe name: a second one prints `Erlang already running on pipe ...`
+and exits 1 rather than silently taking the next number the way the directory
+form does.
+
 Mix requires the target runtime to have the exact ERTS version used to assemble
 an `include_erts: false` release. Build against the OTP version pinned by this
 DREAM distribution. The direct-wrapper test builds that real release shape,

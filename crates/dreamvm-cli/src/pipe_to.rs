@@ -45,14 +45,85 @@ const POLL_INTERVAL: Timespec = Timespec {
     tv_nsec: 100_000_000,
 };
 
-/// Re-execute this application as a detached supervisor and wait until it has
-/// created the PTY, FIFO pair, log, and VM child. The caller then returns while
-/// the supervisor owns the child lifecycle.
+/// Where the supervisor puts the FIFO pair `to_erl` attaches to.
+///
+/// `run_erl` decides between the two on the trailing `/` of its first operand
+/// (run_erl.c:330-356). Elixir's `--pipe-to` only ever asks for the directory
+/// form; the explicit form exists because `run_erl` accepts it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PipeTarget {
+    /// `PIPE_DIR/`: allocate the next free `erlang.pipe.<N>` in the directory.
+    Directory(PathBuf),
+    /// An explicit pipe base name: `<base>.r` and `<base>.w` verbatim.
+    Named(PathBuf),
+}
+
+impl PipeTarget {
+    /// Classify `run_erl`'s first operand. The trailing `/` is the only
+    /// discriminator run_erl uses, and it is applied to the raw string, not to
+    /// a canonicalized path.
+    fn parse(raw: &str) -> Self {
+        if raw.ends_with('/') {
+            Self::Directory(PathBuf::from(raw))
+        } else {
+            Self::Named(PathBuf::from(raw))
+        }
+    }
+
+    /// The private-invocation token that reconstructs this target.
+    fn mode(&self) -> &'static str {
+        match self {
+            Self::Directory(_) => "dir",
+            Self::Named(_) => "pipe",
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Directory(path) | Self::Named(path) => path,
+        }
+    }
+}
+
+/// Whether `run_erl` detaches from the caller's terminal.
+///
+/// `-daemon` selects [`LaunchMode::Daemon`], run_erl's double-fork detach
+/// (run_erl.c:1176-1212). Without it run_erl stays in the foreground and the
+/// shell blocks until the supervised VM exits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LaunchMode {
+    Daemon,
+    Foreground,
+}
+
+/// Re-execute this application as a supervisor and wait until it has created
+/// the PTY, FIFO pair, log, and VM child.
+///
+/// In [`LaunchMode::Daemon`] the caller returns as soon as startup is
+/// confirmed and the supervisor owns the child lifecycle. In
+/// [`LaunchMode::Foreground`] the caller waits for the supervisor to finish
+/// and reports its exit status, which is what a foreground `run_erl` does.
 pub(super) fn launch(
     tool: &str,
     pipe_dir: PathBuf,
     log_dir: PathBuf,
     child_args: Vec<String>,
+) -> ExitCode {
+    launch_target(
+        tool,
+        PipeTarget::Directory(pipe_dir),
+        log_dir,
+        child_args,
+        LaunchMode::Daemon,
+    )
+}
+
+fn launch_target(
+    tool: &str,
+    target: PipeTarget,
+    log_dir: PathBuf,
+    child_args: Vec<String>,
+    mode: LaunchMode,
 ) -> ExitCode {
     let ready_dir = match tempfile::Builder::new()
         .prefix("dreamvm-pipe-to-")
@@ -83,14 +154,25 @@ pub(super) fn launch(
         .arg0("dreamvm-pipe-supervisor")
         .arg(INTERNAL_MODE)
         .arg(tool)
-        .arg(&pipe_dir)
+        .arg(target.mode())
+        .arg(target.path())
         .arg(&log_dir)
         .arg(&ready_path)
         .arg("--")
         .args(child_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
+    match mode {
+        // run_erl's daemon_init closes every descriptor and reopens the three
+        // standard ones on /dev/null (run_erl.c:1194-1205).
+        LaunchMode::Daemon => {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        // A foreground run_erl keeps the caller's streams, so its diagnostics
+        // reach the terminal rather than syslog (run_erl.c:1216-1250).
+        LaunchMode::Foreground => {
+            command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        }
+    }
     let mut supervisor = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -109,7 +191,10 @@ pub(super) fn launch(
                     return launch_error(tool, format!("cannot read supervisor status: {error}"));
                 }
                 if message == "ok\n" {
-                    return ExitCode::from(EXIT_SUCCESS);
+                    return match mode {
+                        LaunchMode::Daemon => ExitCode::from(EXIT_SUCCESS),
+                        LaunchMode::Foreground => wait_for_supervisor(tool, supervisor),
+                    };
                 }
                 let _ = supervisor.wait();
                 let detail = message
@@ -150,37 +235,67 @@ pub(super) fn launch(
     }
 }
 
-/// Run OTP's detached `run_erl -daemon PIPE_DIR/ LOG_DIR COMMAND` launcher on
-/// the same PTY, FIFO, and rotating-log implementation used by Elixir's
-/// `--pipe-to`. `run_erl` executes its final operand through `/bin/sh -c`; the
-/// generated Elixir release launcher relies on that exact command-string
-/// contract.
+/// Run OTP's `run_erl [-daemon] (pipe_name|pipe_dir/) log_dir COMMAND`
+/// launcher on the same PTY, FIFO, and rotating-log implementation used by
+/// Elixir's `--pipe-to`.
+///
+/// `run_erl` executes its command operand through `/bin/sh -c` and hands any
+/// further operands to that shell as its positional parameters
+/// (run_erl.c::exec_shell). The generated Elixir release launcher relies on
+/// that exact command-string contract.
+///
+/// Both of run_erl's dimensions are covered. `-daemon` detaches; without it
+/// run_erl stays in the foreground and the caller blocks until the supervised
+/// VM exits. A first operand ending in `/` names a directory in which the next
+/// free `erlang.pipe.<N>` pair is allocated; any other first operand is an
+/// explicit pipe base name used verbatim.
 pub(super) fn run_run_erl(args: &[String]) -> ExitCode {
-    if args
-        .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
-    {
-        eprintln!("Usage: run_erl -daemon PIPE_DIR/ LOG_DIR \"command [parameters ...]\"");
-        return ExitCode::FAILURE;
-    }
-    let [daemon, pipe, log, command] = args else {
-        eprintln!("Usage: run_erl -daemon PIPE_DIR/ LOG_DIR \"command [parameters ...]\"");
-        return ExitCode::FAILURE;
+    // run_erl.c:255-258 prints the usage and exits 1 for anything shorter than
+    // pipe, log, and command; the `-daemon` prefix is tested at argv[1] only.
+    let (mode, operands) = match args.split_first() {
+        Some((flag, rest)) if flag == "-daemon" => (LaunchMode::Daemon, rest),
+        _ => (LaunchMode::Foreground, args),
     };
-    if daemon != "-daemon" {
-        eprintln!("dream: run_erl: only the detached -daemon form is supported");
-        return ExitCode::FAILURE;
+    let [pipe, log, command @ ..] = operands else {
+        return run_erl_usage();
+    };
+    if command.is_empty() {
+        return run_erl_usage();
     }
-    if !pipe.ends_with('/') {
-        eprintln!("dream: run_erl: PIPE_DIR must use the directory form ending in '/'");
-        return ExitCode::FAILURE;
-    }
-    launch(
+    launch_target(
         "run_erl",
-        PathBuf::from(pipe),
+        PipeTarget::parse(pipe),
         PathBuf::from(log),
-        vec![command.clone()],
+        command.to_vec(),
+        mode,
     )
+}
+
+/// run_erl.c:1249-1252 -- the usage text and its exit-1 contract. run_erl
+/// names itself with `argv[0]` verbatim, path included.
+fn run_erl_usage() -> ExitCode {
+    let progname = std::env::args().next().unwrap_or_else(|| "run_erl".into());
+    eprintln!("Usage: {progname} (pipe_name|pipe_dir/) log_dir \"command [parameters ...]\"");
+    eprintln!(
+        "\nYou may also set the environment variables RUN_ERL_LOG_GENERATIONS\n\
+         and RUN_ERL_LOG_MAXSIZE to the number of log files to use and the\n\
+         size of the log file when to switch to the next log file"
+    );
+    ExitCode::FAILURE
+}
+
+/// Wait for a foreground supervisor and reproduce its exit status.
+///
+/// A foreground `run_erl` returns only when the supervised VM is gone, and on
+/// Linux that arrives as `EIO` from the PTY master, which run_erl reports as
+/// `Erlang closed the connection.` and exits 1 (run_erl.c:653-666). The
+/// supervisor prints that line itself, so this only forwards the status.
+fn wait_for_supervisor(tool: &str, mut supervisor: Child) -> ExitCode {
+    match supervisor.wait() {
+        Ok(status) if status.success() => ExitCode::from(EXIT_SUCCESS),
+        Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
+        Err(error) => launch_error(tool, format!("cannot wait for supervisor: {error}")),
+    }
 }
 
 /// Attach standard input and output to the newest `run_erl` FIFO pair in a
@@ -448,11 +563,17 @@ fn write_fd_all(fd: impl AsFd, mut bytes: &[u8]) -> Result<(), String> {
 
 fn launch_error(tool: &str, detail: String) -> ExitCode {
     if tool == "run_erl" {
-        eprintln!("dream: run_erl: {detail}");
+        // run_erl.c:381 prints the "already running" refusal bare, on stderr,
+        // without the error_logf prefix every other diagnostic carries. It is
+        // produced in exactly one place, `create_named_pipe_pair`.
+        if detail.starts_with("Erlang already running on pipe ") {
+            eprintln!("{detail}");
+        } else {
+            eprintln!("{}\n{detail}", error_log_prefix());
+        }
         return ExitCode::FAILURE;
-    } else {
-        eprintln!("dream: {tool}: --pipe-to: {detail}");
     }
+    eprintln!("dream: {tool}: --pipe-to: {detail}");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -475,7 +596,7 @@ pub(super) fn maybe_run_internal_supervisor() -> Option<ExitCode> {
 
 struct InternalArgs {
     tool: String,
-    pipe_dir: PathBuf,
+    target: PipeTarget,
     log_dir: PathBuf,
     ready_path: PathBuf,
     child_args: Vec<String>,
@@ -483,22 +604,28 @@ struct InternalArgs {
 
 impl InternalArgs {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
-        if args.len() < 6 || args.get(5).map(String::as_str) != Some("--") {
+        if args.len() < 7 || args.get(6).map(String::as_str) != Some("--") {
             return Err("malformed private invocation");
         }
         let tool = args[1].clone();
         if !matches!(tool.as_str(), "elixir" | "elixirc" | "iex" | "run_erl") {
             return Err("unknown detached tool");
         }
-        if tool == "run_erl" && args.len() != 7 {
+        let path = PathBuf::from(&args[3]);
+        let target = match args[2].as_str() {
+            "dir" => PipeTarget::Directory(path),
+            "pipe" => PipeTarget::Named(path),
+            _ => return Err("unknown pipe target mode"),
+        };
+        if tool == "run_erl" && args.len() < 8 {
             return Err("malformed run_erl command invocation");
         }
         Ok(Self {
             tool,
-            pipe_dir: PathBuf::from(&args[2]),
-            log_dir: PathBuf::from(&args[3]),
-            ready_path: PathBuf::from(&args[4]),
-            child_args: args[6..].to_vec(),
+            target,
+            log_dir: PathBuf::from(&args[4]),
+            ready_path: PathBuf::from(&args[5]),
+            child_args: args[7..].to_vec(),
         })
     }
 }
@@ -528,14 +655,54 @@ fn run_supervisor(args: InternalArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    if let Err(error) = supervisor.drive() {
-        let _ = writeln!(supervisor.status_log, "supervisor failed: {error}");
-        let _ = supervisor.child.kill();
-        let _ = supervisor.child.wait();
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+    match supervisor.drive() {
+        Ok(SupervisorOutcome::PtyEof) => ExitCode::SUCCESS,
+        Ok(SupervisorOutcome::VmClosed) => {
+            // run_erl.c:659-665. In `-daemon` mode this stderr is /dev/null,
+            // exactly as run_erl's is after `daemon_init`; a foreground
+            // run_erl shows it and exits 1.
+            eprintln!("{}\nErlang closed the connection.", error_log_prefix());
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            let _ = writeln!(supervisor.status_log, "supervisor failed: {error}");
+            eprintln!("{}\n{error}", error_log_prefix());
+            let _ = supervisor.child.kill();
+            let _ = supervisor.child.wait();
+            ExitCode::FAILURE
+        }
     }
+}
+
+/// How the supervisor's work loop ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SupervisorOutcome {
+    /// The PTY master reached end-of-file; run_erl exits 0 (run_erl.c:667).
+    PtyEof,
+    /// The supervised VM is gone. On Linux the PTY master reports `EIO` once
+    /// the last slave descriptor closes, which run_erl reports as
+    /// `Erlang closed the connection.` before exiting 1 (run_erl.c:659-665).
+    VmClosed,
+}
+
+/// run_erl's non-daemon diagnostic prefix (run_erl.c::error_logf).
+///
+/// DREAM omits the `__LINE__` field, which names a line in `run_erl.c` and has
+/// no counterpart here. The program name, pid, and `ctime` stamp are the parts
+/// an operator reads, and they are reproduced.
+fn error_log_prefix() -> String {
+    let stamp = Command::new("date")
+        .arg("+%a %b %e %T %Y")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .to_owned()
+        })
+        .unwrap_or_default();
+    format!("run_erl [{}] {stamp}", std::process::id())
 }
 
 fn report_ready(path: &Path, status: Result<(), String>) -> Result<(), String> {
@@ -963,20 +1130,33 @@ struct Supervisor {
 
 impl Supervisor {
     fn start(args: &InternalArgs) -> Result<Self, String> {
-        std::fs::create_dir_all(&args.pipe_dir)
-            .map_err(|error| format!("cannot create {}: {error}", args.pipe_dir.display()))?;
+        let pipe_parent = match &args.target {
+            PipeTarget::Directory(dir) => Some(dir.as_path()),
+            PipeTarget::Named(base) => base
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty()),
+        };
+        if let Some(parent) = pipe_parent {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
         std::fs::create_dir_all(&args.log_dir)
             .map_err(|error| format!("cannot create {}: {error}", args.log_dir.display()))?;
 
-        // Validate and open logging before acquiring a controlling terminal.
-        // Otherwise an early startup error can close the PTY and deliver
-        // SIGHUP before the supervisor reports the useful diagnostic. A bad
-        // RUN_ERL_LOG_ALIVE_* value must also fail here, before the VM starts.
+        // Validate the logging configuration before acquiring a controlling
+        // terminal. Otherwise an early startup error can close the PTY and
+        // deliver SIGHUP before the supervisor reports the useful diagnostic.
+        // A bad RUN_ERL_LOG_ALIVE_* value must also fail before the VM starts.
         let heartbeat = HeartbeatConfig::from_env()?;
-        let log = RotatingLog::open(&args.log_dir, LogConfig::from_env()?, heartbeat.clone())?;
+        let log_config = LogConfig::from_env()?;
 
-        let (pipe_read_path, pipe_write_path) = create_pipe_pair(&args.pipe_dir)?;
+        // The FIFO pair comes before the log is opened, matching run_erl's
+        // order (create the FIFOs in `main`, open the log inside `pass_on`).
+        // A run refused because another run_erl already owns the pipe must not
+        // leave a `LOGGING STARTED` banner behind.
+        let (pipe_read_path, pipe_write_path) = create_pipe_pair(&args.target)?;
         let mut cleanup = PipeCleanup::new(pipe_read_path.clone(), pipe_write_path.clone());
+        let log = RotatingLog::open(&args.log_dir, log_config, heartbeat.clone())?;
 
         // Open the client-to-server FIFO read/write so its read side remains
         // pollable while no client is attached. Clients still open the normal
@@ -1018,8 +1198,11 @@ impl Supervisor {
         .map_err(|error| format!("cannot initialize {}: {error}", status_path.display()))?;
 
         let mut command = if args.tool == "run_erl" {
+            // run_erl.c::exec_shell runs the command operand through
+            // `/bin/sh -c` and hands any further operands to that shell as its
+            // positional parameters.
             let mut command = Command::new("/bin/sh");
-            command.arg("-c").arg(&args.child_args[0]);
+            command.arg("-c").args(&args.child_args);
             command
         } else {
             let executable = std::env::current_exe()
@@ -1069,9 +1252,9 @@ impl Supervisor {
         })
     }
 
-    fn drive(&mut self) -> Result<(), String> {
+    fn drive(&mut self) -> Result<SupervisorOutcome, String> {
         let mut buffer = [0_u8; 8192];
-        loop {
+        let outcome = loop {
             if self.output.is_none() {
                 self.output = open(
                     &self.pipe_read_path,
@@ -1117,10 +1300,12 @@ impl Supervisor {
 
             if master_ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
                 match rustix::io::read(&self.master, &mut buffer) {
-                    Ok(0) => break,
+                    Ok(0) => break SupervisorOutcome::PtyEof,
                     Ok(count) => self.forward_output(&buffer[..count])?,
                     Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
-                    Err(rustix::io::Errno::IO) if master_ready.contains(PollFlags::HUP) => break,
+                    Err(rustix::io::Errno::IO) if master_ready.contains(PollFlags::HUP) => {
+                        break SupervisorOutcome::VmClosed;
+                    }
                     Err(error) => return Err(format!("PTY read failed: {error}")),
                 }
             }
@@ -1148,11 +1333,13 @@ impl Supervisor {
                     }
                     self.forward_output(&buffer[..count])?;
                 }
-                break;
+                // The VM is gone, which is the same condition run_erl reaches
+                // through the PTY master's `EIO`.
+                break SupervisorOutcome::VmClosed;
             }
-        }
+        };
         let _ = self.child.wait();
-        Ok(())
+        Ok(outcome)
     }
 
     /// Write run_erl's `ALIVE`/activity timestamp line to the rotating log.
@@ -1318,7 +1505,59 @@ fn append_log(path: &Path) -> Result<File, String> {
         .map_err(|error| format!("cannot open {}: {error}", path.display()))
 }
 
-fn create_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+/// Create the FIFO pair `to_erl` attaches to, following run_erl.c:358-388.
+fn create_pipe_pair(target: &PipeTarget) -> Result<(PathBuf, PathBuf), String> {
+    match target {
+        PipeTarget::Directory(dir) => create_numbered_pipe_pair(dir),
+        PipeTarget::Named(base) => create_named_pipe_pair(base),
+    }
+}
+
+/// Use an explicit pipe base name verbatim.
+///
+/// run_erl reuses an existing FIFO (`create_fifo` tolerates `EEXIST`) but
+/// refuses to start when the write FIFO already has a reader, which means a
+/// live run_erl owns it. That check is the only way an explicit pipe name is
+/// protected -- unlike the directory form there is no next number to move to.
+fn create_named_pipe_pair(base: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let read = PathBuf::from(format!("{}.r", base.display()));
+    let write = PathBuf::from(format!("{}.w", base.display()));
+
+    match mkfifoat(CWD, &read, Mode::RUSR | Mode::WUSR) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => {
+            return Err(format!(
+                "Cannot create FIFO {} for writing: {error}",
+                read.display()
+            ));
+        }
+    }
+    if open(
+        &write,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok()
+    {
+        // run_erl.c:381 -- this exact sentence, on stderr, then exit 1.
+        return Err(format!(
+            "Erlang already running on pipe {}.",
+            base.display()
+        ));
+    }
+    match mkfifoat(CWD, &write, Mode::RUSR | Mode::WUSR) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => {
+            return Err(format!(
+                "Cannot create FIFO {} for reading: {error}",
+                write.display()
+            ));
+        }
+    }
+    Ok((read, write))
+}
+
+fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let mut highest = 0_u64;
     for entry in std::fs::read_dir(pipe_dir)
         .map_err(|error| format!("cannot inspect {}: {error}", pipe_dir.display()))?
@@ -1742,7 +1981,8 @@ mod tests {
             std::fs::write(temp.path().join(name), []).unwrap();
         }
 
-        let (read, write) = create_pipe_pair(temp.path()).unwrap();
+        let (read, write) =
+            create_pipe_pair(&PipeTarget::Directory(temp.path().to_path_buf())).unwrap();
         assert_eq!(read, temp.path().join("erlang.pipe.5.r"));
         assert_eq!(write, temp.path().join("erlang.pipe.5.w"));
         let requested = format!("{}/", temp.path().display());
@@ -1759,7 +1999,8 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         std::fs::write(temp.path().join(format!("erlang.pipe.{}.r", u64::MAX)), []).unwrap();
 
-        let error = create_pipe_pair(temp.path()).unwrap_err();
+        let error =
+            create_pipe_pair(&PipeTarget::Directory(temp.path().to_path_buf())).unwrap_err();
         assert!(error.contains("pipe number overflow"), "{error}");
     }
 }
