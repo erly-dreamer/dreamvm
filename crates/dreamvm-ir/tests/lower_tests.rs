@@ -6708,3 +6708,95 @@ fn source_line_file_collapses_to_module_dot_erl() {
          the CInf source path (OTP never names the frame with the build path)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Line-debugger marker retention (executable_line / debug_line)
+// ---------------------------------------------------------------------------
+
+/// Collect the module's breakpoint sites as OTP's `erl_debugger:breakpoints/1`
+/// shape: `(function name, arity) -> sorted, de-duplicated lines`.
+fn breakpoint_map(module: &DreamModule) -> std::collections::BTreeMap<(String, u32), Vec<u32>> {
+    let mut out: std::collections::BTreeMap<(String, u32), Vec<u32>> = module
+        .functions
+        .iter()
+        .map(|f| ((f.name.atom().as_str().to_owned(), f.arity), Vec::new()))
+        .collect();
+    for (function, line) in module.breakpoint_lines.entries() {
+        let f = &module.functions[function as usize];
+        out.entry((f.name.atom().as_str().to_owned(), f.arity))
+            .or_default()
+            .push(line);
+    }
+    for lines in out.values_mut() {
+        lines.sort_unstable();
+        lines.dedup();
+    }
+    out
+}
+
+#[test]
+fn debug_line_markers_build_the_breakpoint_line_table() {
+    // `erlc +beam_debug_info` output. Differential oracle, OTP 29.0.5 with
+    // `erl +D`:
+    //
+    //   erl_debugger:breakpoints(debug_line_target) ->
+    //     {ok, #{{classify,1} => #{5 => false, 7 => false,
+    //                              9 => false, 11 => false},
+    //            {fib,1}      => #{21 => false, 22 => false, 23 => false},
+    //            {module_info,0} => #{}, {module_info,1} => #{},
+    //            {run,0}      => #{26 => false, 27 => false},
+    //            {sum_list,1} => #{14 => false},
+    //            {sum_list,2} => #{17 => false, 19 => false}}}
+    //
+    // The function-head lines (4, 13, 16, 21, 25) carry `entry`-kind
+    // `debug_line` markers, which OTP deletes at load and DREAM does not record
+    // -- 21 appears only because `fib(0)` shares its line with fib/1's head and
+    // also carries a `line`-kind marker.
+    let module = lower_fixture("debug_line_compiled");
+    let expected: std::collections::BTreeMap<(String, u32), Vec<u32>> = [
+        (("classify".to_owned(), 1), vec![5, 7, 9, 11]),
+        (("fib".to_owned(), 1), vec![21, 22, 23]),
+        (("module_info".to_owned(), 0), vec![]),
+        (("module_info".to_owned(), 1), vec![]),
+        (("run".to_owned(), 0), vec![26, 27]),
+        (("sum_list".to_owned(), 1), vec![14]),
+        (("sum_list".to_owned(), 2), vec![17, 19]),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(breakpoint_map(&module), expected);
+}
+
+#[test]
+fn executable_line_markers_are_locations_but_not_breakpoint_sites() {
+    // `cover:compile_beam/1` output. OTP's loader records an `executable_line`
+    // in the module's line table (jit/asm_load.c `op_executable_line_II`) but
+    // never as a line-breakpoint site, so
+    // `erl_debugger:breakpoint(cover_target, 5, true)` answers
+    // `{error, {unsupported, 5}}` -- "the line exists, but no breakpoint can go
+    // there" -- where the same call on the plain-`erlc` build answers
+    // `{error, {badkey, 5}}`.
+    let cover = lower_fixture("cover_compiled");
+    assert!(
+        cover.breakpoint_lines.is_empty(),
+        "cover instrumentation contributes no breakpoint sites"
+    );
+    for line in [5, 7, 9, 11, 14, 17, 19, 22] {
+        assert!(
+            cover.line_map.contains_line(line),
+            "cover_target line {line} must be in the location table"
+        );
+    }
+    // Every function is still present, with an empty breakpoint set.
+    assert!(breakpoint_map(&cover).values().all(Vec::is_empty));
+}
+
+#[test]
+fn a_module_without_debug_info_has_no_breakpoint_sites() {
+    // The uninstrumented build of the same source: `classify/1`'s body lines
+    // never reach the location table at all (no `line` marker is emitted for a
+    // clause that cannot raise), which is why OTP answers `{badkey, 5}` rather
+    // than `{unsupported, 5}`.
+    let plain = lower_fixture("factorial");
+    assert!(plain.breakpoint_lines.is_empty());
+}

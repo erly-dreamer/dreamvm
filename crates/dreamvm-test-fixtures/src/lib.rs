@@ -292,6 +292,12 @@ static ERL_DEBUGGER_ATTACH_TEST_BEAM: &[u8] =
 /// `+beam_debug_info`; recipe: fixtures/autohit_gen/gen.escript.
 static ERL_DEBUGGER_AUTOHIT_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/erl_debugger_autohit_test.beam");
+/// `erl_debugger` breakpoint-ENUMERATION differential fixture:
+/// `erl_debugger:breakpoints/1,3` plus `breakpoint/3`'s line-level verdict
+/// taxonomy. Compiled with `+beam_debug_info`; recipe:
+/// fixtures/autohit_gen/gen.escript.
+static ERL_DEBUGGER_BREAKPOINTS_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/erl_debugger_breakpoints_test.beam");
 /// Cross-module native records (OTP 29). `xrec_defs` DEFINES + exports a
 /// record; `xrec_user` constructs / reads / serialises it via the external
 /// `#xrec_defs:vec{}` form. Sources: sources/xrec_defs.erl, sources/xrec_user.erl.
@@ -1942,6 +1948,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "debug_line_compiled" => DEBUG_LINE_COMPILED_BEAM,
         "erl_debugger_attach_test" => ERL_DEBUGGER_ATTACH_TEST_BEAM,
         "erl_debugger_autohit_test" => ERL_DEBUGGER_AUTOHIT_TEST_BEAM,
+        "erl_debugger_breakpoints_test" => ERL_DEBUGGER_BREAKPOINTS_TEST_BEAM,
         "xrec_defs" => XREC_DEFS_BEAM,
         "xrec_user" => XREC_USER_BEAM,
         // JIT recursion-unwind fixtures.
@@ -2542,6 +2549,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "eprof_driver",
         "erl_debugger_attach_test",
         "erl_debugger_autohit_test",
+        "erl_debugger_breakpoints_test",
         "error_handler_flag",
         "ets_basic_test",
         "ets_foldl_deep_acc_test",

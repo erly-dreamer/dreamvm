@@ -22790,38 +22790,65 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
-    /// `erl_debugger:breakpoint/3` error-taxonomy intercept: return
-    /// `{error, {badkey, Module}}` when the target module is not loaded.
+    /// Resolve a module atom to its currently-loaded code, for the debugger.
     ///
-    /// OTP's `erl_debugger_breakpoint_3` (`erl_debugger.c:359-368`) fails with
-    /// `{badkey, Module}` before installing when the module has no current code
-    /// (`erts_get_module` / `code_hdr` null). The public `#[bif]`
-    /// (`erl_debugger::bif_erl_debugger_breakpoint`) installs unconditionally
-    /// because it cannot see the code table from the layer-6 BIF surface; this
-    /// intercept supplies the missing verdict from the interpreter's module
-    /// table + code server (the same callable-set union `erlang:module_loaded/1`
-    /// consults).
+    /// The callable-set union `erlang:module_loaded/1` consults: the dispatch
+    /// `module_table` (a strict superset of the code server's current
+    /// generation -- it also holds preloaded modules) plus the code server's
+    /// current generation. `None` means the module has no current code, which is
+    /// what OTP's `erts_get_module` / null `code_hdr` check reports as
+    /// `{badkey, Module}`.
+    fn debugger_loaded_module(&self, name: &erly_symbols::Atom) -> Option<Arc<DreamModule>> {
+        let ctx = self.proc_ctx.as_ref()?;
+        if let Some(table) = ctx.module_table.as_ref()
+            && let Ok(index) = ctx.atom_table.intern(name.as_str())
+            && let Some(module) = table.get(&index)
+        {
+            return Some(Arc::clone(module));
+        }
+        ctx.code_server
+            .as_deref()
+            .and_then(|server| server.lock().unwrap().lookup_current(name))
+    }
+
+    /// `erl_debugger:breakpoint/3` error-taxonomy intercept.
     ///
-    /// Returns `None` -- fall through to the installing `#[bif]` -- when the
-    /// module IS loaded, OR when any argument is malformed (a non-atom module,
-    /// non-`pos_integer` line, or non-boolean flag). Deferring the malformed
-    /// cases preserves OTP's validation order: `breakpoint/3` raises the
-    /// argument `badarg` (checked first, `erl_debugger.c:326-344`) *before* the
-    /// module-loaded `badkey` check, so a bad line on an unloaded module must
-    /// surface `badarg`, not `badkey`.
+    /// Supplies every verdict OTP's `erl_debugger_breakpoint_3` reaches before
+    /// installing, all of which need the code table this layer-6 `#[bif]` cannot
+    /// see:
     ///
-    /// **Residual (substrate-blocked, documented in `crate::erl_debugger`).**
-    /// OTP's `{unsupported, Module}` (module loaded WITHOUT `+beam_debug_info`
-    /// line-breakpoint support) and the line-level `{badkey | unsupported,
-    /// Line}` verdicts need the module's `debugger_flags` + executable-line
-    /// table. DREAM's loader DROPS the `debug_line` / `executable_line` markers
-    /// at lowering (`dreamvm-ir` `lower.rs`), mirroring the un-instrumented
-    /// emulator, so it carries no `+beam_debug_info` discriminator and drives
-    /// auto-hit off the ordinary `line` markers instead -- those two verdicts
-    /// are not faithfully reachable and are not synthesized here.
+    /// - `{error, {badkey, Module}}` -- the module has no current code
+    ///   (`erts_get_module` / `code_hdr` null).
+    /// - `{error, {badkey, Line}}` -- the module's location table never names
+    ///   the line: a comment, a blank line, or a line past the end of the source
+    ///   (`erts_find_next_code_for_line` finds nothing at all).
+    /// - `{error, {unsupported, Line}}` -- the location table names the line but
+    ///   no line-breakpoint site sits on it: a function head (whose
+    ///   `entry`-kind `debug_line` OTP deletes at load), a `cover`-instrumented
+    ///   `executable_line`, or any line in a module built without
+    ///   `+beam_debug_info`.
+    ///
+    /// Returns `None` -- fall through to the installing `#[bif]`, which answers
+    /// `ok` -- when the line IS a breakpoint site, or when any argument is
+    /// malformed (a non-atom module, non-`pos_integer` line, or non-boolean
+    /// flag). Deferring the malformed cases preserves OTP's validation order:
+    /// `breakpoint/3` raises the argument `badarg` *before* the module-loaded
+    /// `badkey` check, so a bad line on an unloaded module must surface
+    /// `badarg`, not `badkey`.
+    ///
+    /// **Not reachable here: `{error, {unsupported, Module}}`.** OTP raises that
+    /// when the module's code header snapshot of the *global* line-breakpoint
+    /// instrumentation flag was off at load time -- i.e. the node ran without
+    /// `+D`, or `erl_debugger:toggle_instrumentations/1` disabled
+    /// `line_breakpoint` before the module was loaded. It is NOT the verdict for
+    /// a module compiled without `+beam_debug_info`: such a module loaded on an
+    /// instrumented node answers `{badkey, Line}` / `{unsupported, Line}` off
+    /// its location table, exactly as DREAM does here. DREAM models a node whose
+    /// instrumentation is always on (see [`dreamvm_bif_erlang::erl_debugger`]),
+    /// so no module can carry the off snapshot.
     ///
     /// OTP source: `erts/emulator/beam/erl_debugger.c::erl_debugger_breakpoint_3`.
-    fn try_intercept_erl_debugger_breakpoint_badkey(
+    fn try_intercept_erl_debugger_breakpoint(
         &mut self,
         module_name: &str,
         func_name: &str,
@@ -22831,6 +22858,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "erl_debugger" || func_name != "breakpoint" || arity != 3 {
             return None;
         }
+        // No process context means no code table to judge against: fall through
+        // rather than answer `badkey` for a module we simply cannot see.
+        self.proc_ctx.as_ref()?;
         // x0 = Module, x1 = Line, x2 = Flag. Only intervene once every argument
         // is well-shaped; a malformed arg falls through so the `#[bif]` raises
         // the canonical `badarg` (OTP checks argument shape before module code).
@@ -22838,41 +22868,199 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ReprView::Atom(a) => a.atom().clone(),
             _ => return None,
         };
-        let line_ok = matches!(self.process.x_regs[1].view(),
-            ReprView::Int(n) if n > 0 && n <= u32::MAX as i64);
+        let line = match self.process.x_regs[1].view() {
+            ReprView::Int(n) if n > 0 && n <= u32::MAX as i64 => n as u32,
+            _ => return None,
+        };
         let flag_ok = matches!(self.process.x_regs[2].view(),
             ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false"));
-        if !line_ok || !flag_ok {
+        if !flag_ok {
             return None;
         }
 
-        // Callable-set union: the dispatch `module_table` (a strict superset of
-        // the code server's current generation -- it also holds preloaded
-        // modules) plus the code server. Mirrors `erlang:module_loaded/1`.
-        let ctx = self.proc_ctx.as_ref()?;
-        let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
-            ctx.atom_table
-                .intern(m_atom.as_str())
-                .is_ok_and(|idx| mt.contains_key(&idx))
-        });
-        let in_code_server = ctx
-            .code_server
-            .as_deref()
-            .map(|mu| mu.lock().unwrap())
-            .as_deref()
-            .is_some_and(|server| server.is_loaded(&m_atom));
-        if in_module_table || in_code_server {
-            // Loaded: fall through to the installing `#[bif]`.
-            return None;
-        }
-
-        // Not loaded -> {error, {badkey, Module}}.
         let atom =
             |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"));
+        let module = match self.debugger_loaded_module(&m_atom) {
+            Some(module) => module,
+            None => {
+                self.process.x_regs[0] = Term::tuple(vec![
+                    atom("error"),
+                    Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+                ]);
+                return Some(self.advance_after_intercept(is_tail));
+            }
+        };
+
+        if module.breakpoint_lines.contains_line(line) {
+            // An armable line: fall through to the installing `#[bif]`.
+            return None;
+        }
+        // Named by the location table but carrying no breakpoint site ->
+        // `unsupported`; never named at all -> `badkey`.
+        let verdict = if module.line_map.contains_line(line) {
+            "unsupported"
+        } else {
+            "badkey"
+        };
         self.process.x_regs[0] = Term::tuple(vec![
             atom("error"),
-            Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+            Term::tuple(vec![atom(verdict), Term::int(i64::from(line))]),
         ]);
+        Some(self.advance_after_intercept(is_tail))
+    }
+
+    /// `erl_debugger:breakpoints/1,3` intercept: enumerate a module's available
+    /// line breakpoints.
+    ///
+    /// Both BIFs read the loaded module's line-breakpoint sites, which the
+    /// layer-6 `#[bif]` surface cannot see, so they live here rather than as
+    /// `#[bif]`s (their preloaded `erl_debugger.beam` bodies are
+    /// `erlang:nif_error(undef)`).
+    ///
+    /// - `breakpoints(Module)` -> `{ok, #{{F, A} => #{Line => boolean()}}}` with
+    ///   an entry for EVERY function in the module, including `module_info/0,1`;
+    ///   a function with no breakpoint site maps to the empty map. A module with
+    ///   no current code answers `{error, badkey}` -- the bare atom, not a tuple
+    ///   (`erl_debugger.c::erl_debugger_breakpoints_1`).
+    /// - `breakpoints(Module, Fun, Arity)` -> `{ok, #{Line => boolean()}}`, or
+    ///   `{error, {badkey, Module}}` when the module is not loaded and
+    ///   `{error, {badkey, {Fun, Arity}}}` when the module carries no such
+    ///   function.
+    ///
+    /// Each line's value is whether a breakpoint is currently ARMED there,
+    /// straight from the debugger's line-breakpoint registry -- OTP reads the
+    /// installed/uninstalled state of the trampoline at the same code position
+    /// (`erts_is_line_breakpoint_code`).
+    ///
+    /// A malformed argument raises `badarg` here rather than falling through:
+    /// the preloaded body would raise `undef`, and OTP checks argument shape
+    /// first.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_debugger.c::erl_debugger_breakpoints_1`
+    /// / `erl_debugger_breakpoints_3` / `build_breakpoints_info_for_fun`.
+    fn try_intercept_erl_debugger_breakpoints(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erl_debugger" || func_name != "breakpoints" {
+            return None;
+        }
+        if arity != 1 && arity != 3 {
+            return None;
+        }
+        // No process context means no code table to enumerate; fall through to
+        // the preloaded `nif_error(undef)` body rather than invent an answer.
+        self.proc_ctx.as_ref()?;
+        let atom =
+            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"));
+        let badarg = || {
+            Err(InterpError::Exception(with_synthetic_mfa_top_frame(
+                Exception::badarg_no_interner(),
+                "erl_debugger",
+                "breakpoints",
+                arity,
+            )))
+        };
+
+        let m_atom = match self.process.x_regs[0].view() {
+            ReprView::Atom(a) => a.atom().clone(),
+            _ => return Some(badarg()),
+        };
+        // breakpoints/3's Fun and Arity are validated before the module lookup.
+        let target = if arity == 3 {
+            let f_atom = match self.process.x_regs[1].view() {
+                ReprView::Atom(a) => a.atom().clone(),
+                _ => return Some(badarg()),
+            };
+            let f_arity = match self.process.x_regs[2].view() {
+                ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
+                _ => return Some(badarg()),
+            };
+            Some((f_atom, f_arity))
+        } else {
+            None
+        };
+
+        let module = match self.debugger_loaded_module(&m_atom) {
+            Some(module) => module,
+            None => {
+                // breakpoints/1 reports a bare `badkey`; breakpoints/3 reports
+                // `{badkey, Module}`.
+                let reason = match arity {
+                    1 => atom("badkey"),
+                    _ => Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+                };
+                self.process.x_regs[0] = Term::tuple(vec![atom("error"), reason]);
+                return Some(self.advance_after_intercept(is_tail));
+            }
+        };
+
+        // Whether a breakpoint is currently armed on `line` in this module.
+        let armed = |line: u32| {
+            if dreamvm_bif_erlang::debugger::is_line_breakpoint(&m_atom, line) {
+                atom("true")
+            } else {
+                atom("false")
+            }
+        };
+        // One function's `#{Line => boolean()}`, de-duplicating repeated lines
+        // (OTP keeps one instrumentation point per `debug_line` marker but folds
+        // them into a single map key).
+        let lines_map = |index: u32| {
+            let mut lines: Vec<u32> = module.breakpoint_lines.lines_for_function(index).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            Term::map_from_pairs(
+                lines
+                    .into_iter()
+                    .map(|line| (Term::int(i64::from(line)), armed(line)))
+                    .collect(),
+            )
+        };
+
+        let value = match target {
+            None => Term::map_from_pairs(
+                module
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, function)| {
+                        (
+                            Term::tuple(vec![
+                                Term::atom_indexed(function.name.clone()),
+                                Term::int(i64::from(function.arity)),
+                            ]),
+                            lines_map(index as u32),
+                        )
+                    })
+                    .collect(),
+            ),
+            Some((f_atom, f_arity)) => {
+                let found = module.functions.iter().position(|function| {
+                    function.name.atom().as_str() == f_atom.as_str() && function.arity == f_arity
+                });
+                match found {
+                    Some(index) => lines_map(index as u32),
+                    None => {
+                        self.process.x_regs[0] = Term::tuple(vec![
+                            atom("error"),
+                            Term::tuple(vec![
+                                atom("badkey"),
+                                Term::tuple(vec![
+                                    Term::atom(f_atom),
+                                    Term::int(i64::from(f_arity)),
+                                ]),
+                            ]),
+                        ]);
+                        return Some(self.advance_after_intercept(is_tail));
+                    }
+                }
+            }
+        };
+        self.process.x_regs[0] = Term::tuple(vec![atom("ok"), value]);
         Some(self.advance_after_intercept(is_tail))
     }
 
@@ -23221,16 +23409,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Handled(step);
         }
 
-        // --- erl_debugger:breakpoint/3 badkey taxonomy ---
-        // Supply OTP's `{error, {badkey, Module}}` verdict for a not-loaded
-        // module before the installing `#[bif]` runs (the BIF cannot see the
-        // code table). Falls through for a loaded module / malformed args.
-        if let Some(res) = self.try_intercept_erl_debugger_breakpoint_badkey(
-            module_name,
-            func_name,
-            arity,
-            is_tail,
-        ) {
+        // --- erl_debugger:breakpoint/3 error taxonomy ---
+        // Supply OTP's `{error, {badkey, Module}}` / `{error, {badkey, Line}}` /
+        // `{error, {unsupported, Line}}` verdicts before the installing `#[bif]`
+        // runs (the BIF cannot see the code table). Falls through for an armable
+        // line / malformed args.
+        if let Some(res) =
+            self.try_intercept_erl_debugger_breakpoint(module_name, func_name, arity, is_tail)
+        {
+            return Handled(res);
+        }
+        // --- erl_debugger:breakpoints/1,3 enumeration ---
+        // Read-only walk of the loaded module's line-breakpoint sites; needs the
+        // code table, so it is an intercept rather than a `#[bif]`.
+        if let Some(res) =
+            self.try_intercept_erl_debugger_breakpoints(module_name, func_name, arity, is_tail)
+        {
             return Handled(res);
         }
 

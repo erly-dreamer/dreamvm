@@ -584,11 +584,22 @@ first, and then rebuild DREAM against the result.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
-- **Debugger substrate.** Add suspended-process register/stack inspection for
-  `stack_frames/2`, `peek_stack_frame_slot/4`, `xregs_count/1`, and
-  `peek_xreg/3`. Add `+beam_debug_info` flags and an executable-line table for
-  `breakpoints/1,3` and `breakpoint/3` unsupported-module discrimination. See
-  the `erl_debugger.rs` module documentation.
+- **Debugger suspend-point substrate.** Add suspended-process register/stack
+  inspection for `stack_frames/2`, `peek_stack_frame_slot/4`, `xregs_count/1`,
+  and `peek_xreg/3`. Blocked on the register-storage and call-convention
+  decisions in the runtime architecture program: DREAM parks the caller frame
+  natively rather than entering `erts_internal:breakpoint/4`, so it builds no
+  xreg-saving cleanup frame, keeps `call_stack` and `y_stack` separate, and
+  tracks no live-X count. See the `erl_debugger.rs` module documentation.
+- **Load-time debugger instrumentation modes.** `erl_debugger:breakpoint/3`'s
+  `{unsupported, Module}` verdict needs OTP's per-module snapshot of the global
+  line-breakpoint instrumentation flag (`hdr->debugger_flags =
+  erts_debugger_flags` at load). DREAM has no `+D` gate and instruments every
+  module, so it cannot produce the off snapshot and `toggle_instrumentations/1`
+  is a validated no-op. Reaching parity means a real global flag plus a load-time
+  snapshot on every module-admission path. Low value on its own: the verdict is
+  NOT what a module compiled without `+beam_debug_info` gets (that is
+  `{badkey, Line}` / `{unsupported, Line}`, which DREAM already matches).
 ### Acceptance and test infrastructure
 
 `just preflight` uses cargo-nextest for workspace tests. The remaining

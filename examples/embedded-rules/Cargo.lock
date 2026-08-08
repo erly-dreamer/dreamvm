@@ -1313,6 +1313,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-term",
  "erly-beam-disasm",
+ "erly-beam-format",
  "erly-etf",
  "erly-symbols",
  "hashbrown",

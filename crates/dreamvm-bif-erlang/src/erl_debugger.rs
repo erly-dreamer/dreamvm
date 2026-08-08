@@ -8,16 +8,19 @@
 //! `erts_internal:notify_breakpoint_hit/3` intercept (see [`crate::debugger`]
 //! for the protocol and the shared registry).
 //!
-//! ## Implemented (the attach + install core + auto-hit + badkey taxonomy)
+//! ## Implemented (attach + install + auto-hit + enumeration + full taxonomy)
 //!
 //! - `supported/0` - DREAM models the debugger as always available (it has no
 //!   `+D` emulator-flag layer to gate on). OTP returns `false` unless started
 //!   with `+D`; a differential comparison therefore runs the reference with
 //!   `erl +D`, under which OTP also returns `true`.
 //! - `instrumentations/0` / `toggle_instrumentations/1` - the
-//!   `line_breakpoint` instrumentation. DREAM's `line` markers load and run on
-//!   every module, so line breakpoints need no per-module opt-in; the toggle is
-//!   accepted for API parity.
+//!   `line_breakpoint` instrumentation, which DREAM applies to every module it
+//!   loads. OTP snapshots the flag into each module's code header at load
+//!   (`erts/emulator/beam/emu/emu_load.c`, `hdr->debugger_flags =
+//!   erts_debugger_flags`), so toggling it off affects only modules loaded
+//!   afterwards. DREAM has no off state to snapshot, so the toggle validates its
+//!   argument exactly as OTP does and is otherwise a no-op.
 //! - `register/1`, `unregister/2`, `whereis/0` - the single-debugger
 //!   registration, mirroring OTP's `debugger_pid` / `debugger_ref` globals.
 //! - `breakpoint/3` - install or remove a line breakpoint at `(Module, Line)`.
@@ -25,15 +28,39 @@
 //!   `line`-marker hook (`dreamvm-interp` `ProcessImpl::op_line_marker`),
 //!   delivering the same `{breakpoint, Pid, {M,F,A}, Line, Resume}` event OTP's
 //!   `+beam_debug_info` executable line raises; no explicit
-//!   `erts_internal:breakpoint/4` call is needed. The `{error, {badkey,
-//!   Module}}` verdict for a not-loaded module is supplied by the interpreter
-//!   intercept `try_intercept_erl_debugger_breakpoint_badkey` (the BIF
-//!   cannot see the code table); argument-shape `badarg` stays here.
+//!   `erts_internal:breakpoint/4` call is needed. The whole error taxonomy
+//!   (`{badkey, Module}`, `{badkey, Line}`, `{unsupported, Line}`) is supplied
+//!   by the interpreter intercept `try_intercept_erl_debugger_breakpoint`,
+//!   which sees the code table this layer-6 BIF cannot; argument-shape `badarg`
+//!   stays here.
+//! - `breakpoints/1,3` - enumerate a module's available line breakpoints. Also
+//!   interpreter intercepts (`try_intercept_erl_debugger_breakpoints`), for the
+//!   same code-table reason.
+//!
+//! ## Where breakpoints can go
+//!
+//! Only a module compiled with `erlc +beam_debug_info` carries line
+//! breakpoints. Its `debug_line Kind Location Index Live` markers name every
+//! stoppable point; the `line` kind is armable, the `entry` kind marks a
+//! function head and is not. `cover:compile_beam/1`'s `executable_line` markers
+//! are coverage points and are never armable. DREAM retains all of these at
+//! lowering into `dreamvm_ir::DreamModule`'s `line_map` (locations) and
+//! `breakpoint_lines` (armable sites), which is what lets `breakpoint/3`
+//! distinguish "no such line" (`badkey`) from "that line cannot hold a
+//! breakpoint" (`unsupported`), exactly as OTP's line table does.
+//!
+//! `{unsupported, Module}` is the one verdict DREAM does not produce. OTP
+//! raises it when a module's code-header snapshot of the global
+//! line-breakpoint instrumentation flag was off at load time, which needs the
+//! `+D` / `toggle_instrumentations` substrate DREAM does not model. It is NOT
+//! the verdict for a module compiled without `+beam_debug_info`: OTP answers
+//! that with `{badkey, Line}` / `{unsupported, Line}` off the module's location
+//! table, which is what DREAM answers too.
 //!
 //! ## Residual (substrate-blocked; documented, not implemented here)
 //!
-//! Two classes remain `nif_error(undef)` (their preloaded `erl_debugger.beam`
-//! bodies), each for a precise substrate reason:
+//! One class remains `nif_error(undef)` (its preloaded `erl_debugger.beam`
+//! body), for a precise substrate reason:
 //!
 //! 1. **Suspended-process register / stack inspection** -- `stack_frames/2`,
 //!    `peek_stack_frame_slot/4`, `xregs_count/1`, `peek_xreg/3`. OTP reads a
@@ -54,18 +81,9 @@
 //!    tuple shape from DREAM's differently-structured state would be a
 //!    false-parity mock, so these stay `undef` until DREAM models the OTP
 //!    suspend-frame substrate.
-//! 2. **Available-breakpoint enumeration + line-level taxonomy** --
-//!    `breakpoints/1,3`, and `breakpoint/3`'s `{unsupported, Module}` /
-//!    `{badkey | unsupported, Line}` verdicts. All need the module's
-//!    `+beam_debug_info` `debugger_flags` + executable-line table. DREAM's
-//!    loader DROPS the `debug_line` / `executable_line` markers at lowering
-//!    (`dreamvm-ir` `lower.rs`, mirroring the un-instrumented emulator) and
-//!    drives auto-hit off the ordinary `line` markers, so it carries no
-//!    `+beam_debug_info` discriminator and cannot distinguish an executable
-//!    line from a function head / comment. These stay `undef`.
 //!
-//! The attach / set-breakpoint / AUTO-HIT / suspend / resume loop + the
-//! badkey-module taxonomy are complete without them.
+//! The attach / set-breakpoint / AUTO-HIT / suspend / resume loop, breakpoint
+//! enumeration, and the error taxonomy are complete without it.
 //!
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
 
@@ -129,8 +147,14 @@ pub fn bif_erl_debugger_instrumentations() -> Result<Term, Exception> {
 
 /// `erl_debugger:toggle_instrumentations(#{instrumentation() => boolean()}) -> ok`.
 ///
-/// Accepted for API parity; DREAM's line breakpoints are always available so
-/// the toggle is a no-op beyond validating the argument shape.
+/// DREAM applies the `line_breakpoint` instrumentation to every module it
+/// loads, so the toggle changes nothing; it is accepted for API parity.
+///
+/// The argument check is OTP's, exactly: the map must be a map, every key must
+/// be a known instrumentation (`line_breakpoint` is the only one), and every
+/// value must be `true` or `false`. OTP enforces the key check by counting the
+/// keys it recognised and comparing against the map size, so an unknown key
+/// raises `badarg` rather than being ignored.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_toggle_instrumentations_1`.
 #[dreamvm_bif_macro::bif(
@@ -140,8 +164,17 @@ pub fn bif_erl_debugger_instrumentations() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erl_debugger_toggle_instrumentations(toggles: Term) -> Result<Term, Exception> {
-    if !matches!(toggles.view(), ReprView::Map(_)) {
+    let ReprView::Map(map) = toggles.view() else {
         return Err(Exception::badarg_no_interner());
+    };
+    for (key, value) in map.iter() {
+        let known_key = matches!(key.view(),
+            ReprView::Atom(a) if a.atom().as_str() == "line_breakpoint");
+        let boolean_value = matches!(value.view(),
+            ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false"));
+        if !known_key || !boolean_value {
+            return Err(Exception::badarg_no_interner());
+        }
     }
     Ok(atom("ok"))
 }
@@ -245,18 +278,17 @@ pub fn bif_erl_debugger_whereis(
 /// the breakpoint via the interpreter's `line`-marker hook (see
 /// [`crate::debugger`]).
 ///
-/// **Error taxonomy.** OTP additionally returns `{error, {badkey, Module}}`
-/// (module not loaded), `{error, {unsupported, Module}}` (loaded without
-/// line-breakpoint support), and `{error, {badkey | unsupported, Line}}` (line
-/// not executable / a function head). The `{badkey, Module}` verdict IS
-/// supplied -- by the interpreter intercept
-/// `try_intercept_erl_debugger_breakpoint_badkey`, which sees the code table
-/// this layer-6 BIF cannot -- so this `#[bif]` body runs (and installs
-/// unconditionally, returning `ok`) only once the intercept has confirmed the
-/// module is loaded. The `unsupported` + line-level verdicts stay unreachable
-/// (DREAM drops the `+beam_debug_info` executable-line table; see the module
-/// doc). Argument-shape `badarg` (non-atom module, non-positive-integer line,
-/// non-boolean flag) is enforced here.
+/// **Error taxonomy.** `{error, {badkey, Module}}` (module not loaded),
+/// `{error, {badkey, Line}}` (the module's location table never names that
+/// line), and `{error, {unsupported, Line}}` (it names the line, but no
+/// breakpoint site sits there -- a function head, a coverage point, or any line
+/// in a module built without `+beam_debug_info`) are all supplied by the
+/// interpreter intercept `try_intercept_erl_debugger_breakpoint`, which sees
+/// the code table this layer-6 BIF cannot. This `#[bif]` body therefore runs
+/// (and installs, returning `ok`) only once the intercept has confirmed the
+/// line is armable. `{error, {unsupported, Module}}` is not produced; see the
+/// module doc for why. Argument-shape `badarg` (non-atom module,
+/// non-positive-integer line, non-boolean flag) is enforced here.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_breakpoint_3`.
 #[dreamvm_bif_macro::bif(module = "erl_debugger", name = "breakpoint", arity = 3, cost = 1)]
@@ -407,6 +439,35 @@ mod tests {
             Term::pid(second)
         );
         crate::vm_registries::clear_current_vm();
+    }
+
+    /// The suspended-process register / stack inspectors must NOT acquire a
+    /// native implementation: with none registered, a call falls through to the
+    /// preloaded `erl_debugger.beam` body (`erlang:nif_error(undef)`) and raises
+    /// `undef`, which is the truthful answer -- DREAM tracks no live-X-register
+    /// count and has no CP/Y-interleaved stack to walk.
+    ///
+    /// The interpreter's `resume_live_x_extent` is an advisory GC-rootset bound
+    /// derived from the resume opcode, and its own doc records that the arena
+    /// collector roots the full X bank because that approximation omitted live
+    /// values at some suspension points. Answering `xregs_count/1` from it would
+    /// report a number that is not the live-X count, so this test pins the
+    /// absence.
+    #[test]
+    fn suspend_point_inspectors_have_no_native_implementation() {
+        let table = crate::BifTable::new();
+        for (function, arity) in [
+            ("xregs_count", 1),
+            ("peek_xreg", 3),
+            ("stack_frames", 2),
+            ("peek_stack_frame_slot", 4),
+        ] {
+            assert!(
+                table.lookup("erl_debugger", function, arity).is_none(),
+                "erl_debugger:{function}/{arity} must stay undef, not answer from \
+                 an approximate live-X bound"
+            );
+        }
     }
 
     #[test]

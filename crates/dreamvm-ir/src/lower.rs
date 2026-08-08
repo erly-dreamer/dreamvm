@@ -10,10 +10,10 @@ use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
 use crate::{
-    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule,
-    ExtFunc, FReg, FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap,
-    LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFacts,
-    RecordDef, RecordFieldDef, Register, project_fact, term_nil,
+    AtomLowerer, BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand,
+    BsStartMode, DreamModule, ExtFunc, FReg, FunctionIr, Instruction, IrError, Label, LabelOffsets,
+    LineMap, LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole,
+    OperandTypeFacts, RecordDef, RecordFieldDef, Register, project_fact, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,6 +67,7 @@ pub fn lower(
     let mut label_offsets = LabelOffsets::new();
     let mut functions: Vec<FunctionIr> = Vec::new();
     let mut line_map = LineMap::default();
+    let mut breakpoint_lines = BreakpointLineTable::default();
     let mut lowering_provenance = LoweringProvenance::default();
     // Compiler-proven operand types from the `Type` chunk. Populated as a pure
     // overlay alongside the instruction stream; the stream itself is unchanged.
@@ -181,6 +182,31 @@ pub fn lower(
                     if matches!(ir, Instruction::Line { .. }) {
                         line_map.push(i, file, loc.line);
                     }
+                }
+            }
+            // The instrumentation markers (`executable_line`, `debug_line`)
+            // carry a `Line`-chunk index in the same operand space as `line`,
+            // but `erly-beam-disasm` resolves `instr.location` only for `line`
+            // itself. Resolve theirs here so their lowered `Line` instruction
+            // lands in the same `LineMap` OTP's loader puts them in, and record
+            // the `line`-kind `debug_line` markers as breakpoint sites.
+            else if let Some(marker) = instrumentation_marker(instr)
+                && let Some((file, line)) = resolve_marker_location(
+                    marker.location_index,
+                    module.line_table.as_ref(),
+                    &named_files,
+                    &module_source_default,
+                )
+            {
+                for (i, ir) in instructions.iter().enumerate().skip(before) {
+                    if matches!(ir, Instruction::Line { .. }) {
+                        line_map.push(i, &file, line);
+                    }
+                }
+                if marker.breakpoint_site {
+                    // `functions` already holds this function (pushed above), so
+                    // its index is the last one.
+                    breakpoint_lines.push((functions.len() - 1) as u32, line);
                 }
             }
         }
@@ -348,6 +374,7 @@ pub fn lower(
         label_offsets,
         metadata,
         line_map,
+        breakpoint_lines,
         operand_type_facts,
         lowering_provenance,
         function_index: std::sync::OnceLock::new(),
@@ -452,6 +479,77 @@ fn resolve_frame_file<'a>(
         // `+deterministic` source: the implicit `<module>.erl`.
         default
     }
+}
+
+/// What a coverage / line-debugger instrumentation marker contributes.
+struct InstrumentationMarker {
+    /// The marker's `Line`-chunk location index (1-based; 0 is "no location").
+    location_index: u64,
+    /// Whether the marker is a line-breakpoint site, i.e. a point
+    /// `erl_debugger:breakpoint/3` may arm. Only a `line`-kind `debug_line` is.
+    breakpoint_site: bool,
+}
+
+/// Classify a decoded bytecode instruction as a coverage / line-debugger marker.
+///
+/// Returns `None` for every other opcode, and for the `entry`-kind `debug_line`
+/// that OTP deletes at load before it can contribute a line-table entry
+/// (`erts/emulator/beam/emu/ops.tab`: `debug_line a==am_entry u u u => _`) --
+/// matching the `lower_instruction_into` arm, which emits nothing for it.
+fn instrumentation_marker(instr: &erly_beam_disasm::Instruction) -> Option<InstrumentationMarker> {
+    match instr.op.name {
+        "executable_line" => match instr.args.first() {
+            Some(DisasmOperand::U(index)) => Some(InstrumentationMarker {
+                location_index: *index,
+                breakpoint_site: false,
+            }),
+            _ => None,
+        },
+        "debug_line" => match (instr.args.first(), instr.args.get(1)) {
+            (Some(DisasmOperand::Atom(Some(kind))), Some(DisasmOperand::U(index)))
+                if kind.as_str() != "entry" =>
+            {
+                Some(InstrumentationMarker {
+                    location_index: *index,
+                    breakpoint_site: true,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Resolve an instrumentation marker's `Line`-chunk index to `(file, line)`.
+///
+/// Mirrors `erly-beam-disasm`'s `resolve_location` (which only runs for the
+/// `line` opcode) plus [`resolve_frame_file`]: index 0 is the no-location
+/// sentinel, otherwise `entries[index - 1]` names the line, and a
+/// `LineFile::Named` file is verbatim while the module's own source collapses
+/// to `<module>.erl`. Returns `None` for a sentinel or out-of-range index --
+/// the marker then contributes nothing, leaving the prior active location in
+/// effect.
+fn resolve_marker_location(
+    location_index: u64,
+    line_table: Option<&erly_beam_format::LineTable>,
+    named_files: &std::collections::HashSet<&str>,
+    default: &str,
+) -> Option<(String, u32)> {
+    if location_index == 0 {
+        return None;
+    }
+    let table = line_table?;
+    let entry = table
+        .entries
+        .get(usize::try_from(location_index - 1).ok()?)?;
+    let file = match &entry.file {
+        erly_beam_format::LineFile::Source => default.to_owned(),
+        erly_beam_format::LineFile::Named(i) => {
+            let named = table.files.get(*i as usize)?;
+            resolve_frame_file(named, named_files, default).to_owned()
+        }
+    };
+    Some((file, entry.line))
 }
 
 /// Walk all label references in the lowered instruction stream and verify
@@ -606,24 +704,43 @@ fn lower_instruction_into(
         // `cover:compile_beam/1` (OTP 27+ native coverage) instruments a module
         // with one `executable_line Location Index` per executable source line;
         // `+beam_debug_info` emits `debug_line Kind Location Index Live` for the
-        // line-level debugger. Both are pure instrumentation markers: OTP's
-        // non-JIT emulator DELETES them at load time (`emu/ops.tab`:
-        // `executable_line _Id _Line => _` and `debug_line ... => _`) unless a
-        // coverage / line-breakpoint mode is active. The interpreter still
-        // carries the ordinary `line` markers for stack traces, so dropping
-        // these changes nothing observable -- the instrumented module computes
-        // identical results.
+        // line-level debugger. Both carry a `Location` operand in the SAME index
+        // space as the ordinary `line` opcode -- an index into the `Line`
+        // chunk -- and OTP's loader records each one in the module's line table
+        // (`jit/asm_load.c` `op_executable_line_II` / `op_i_debug_line_IIt`, both
+        // calling `add_line_entry`). That table is what
+        // `erts_find_next_code_for_line` walks, so the markers are what make
+        // `erl_debugger:breakpoint/3` answer `{unsupported, Line}` rather than
+        // `{badkey, Line}` on an instrumented line. Lowering them to `Line`
+        // reproduces that: the same location index enters DREAM's `LineMap`.
         //
-        // DREAM has no coverage-collection substrate (the per-line counter bump
-        // + `code:get_coverage/2` retrieval), so we mirror the un-instrumented
-        // emulator and delete the markers: the module LOADS and RUNS, coverage
-        // COLLECTION is a separate, unimplemented concern.
+        // The `entry` kind is the exception: it marks a function head, and OTP
+        // deletes it before any line entry is added (`emu/ops.tab` and
+        // `jit/*/ops.tab`: `debug_line a==am_entry u u u => _`, which precedes
+        // both other `debug_line` rules). Emitting nothing for it is what makes
+        // a breakpoint on a function head answer `{unsupported, Line}` off the
+        // ordinary `line` marker that precedes `func_info`, exactly as in OTP.
+        //
+        // Which of these are *breakpoint sites* is recorded separately, by the
+        // caller in [`lower`], into the module's [`crate::BreakpointLineTable`]:
+        // only a `line`-kind `debug_line` is one. `executable_line` is a
+        // coverage point, and DREAM has no coverage-collection substrate (the
+        // per-line counter bump + `code:get_coverage/2` retrieval), so it
+        // contributes a location and nothing else.
         //
         // OTP source: `lib/compiler/src/genop.tab` opcodes 183/184;
-        // `erts/emulator/beam/emu/ops.tab`.
+        // `erts/emulator/beam/emu/ops.tab`, `erts/emulator/beam/jit/asm_load.c`.
         // ------------------------------------------------------------------
-        "executable_line" | "debug_line" => {
-            // Emit nothing -- line-marker no-op (matches the emulator).
+        "executable_line" => {
+            let index = require_u(op, args, 0, "executable_line location index")?;
+            out.push(Instruction::Line { index });
+        }
+        "debug_line" => {
+            let kind = require_atom(op, args, 0, "debug_line kind")?;
+            let index = require_u(op, args, 1, "debug_line location index")?;
+            if kind.as_str() != "entry" {
+                out.push(Instruction::Line { index });
+            }
         }
 
         // ------------------------------------------------------------------

@@ -448,6 +448,20 @@ function table rather than the on-disk `ExpT` order.
 `LineMap` stores only source-location changes. The module's own source is
 reported as `<module>.erl`, while named files from the line chunk retain their
 recorded path. Modules compiled without line information return no location.
+The coverage and line-debugger markers (`executable_line` from
+`cover:compile_beam/1`, `debug_line` from `erlc +beam_debug_info`) carry a
+location index in the same space as `line` and lower to `Line` instructions, so
+their locations enter `LineMap` exactly as OTP's loader records them in the
+module line table. The `entry`-kind `debug_line` is the one exception: OTP
+deletes it before it can contribute an entry, and lowering emits nothing for it.
+
+`BreakpointLineTable` is the companion side table naming which of those markers
+the line debugger may arm: `(function index, source line)` for every `line`-kind
+`debug_line`, and nothing else. It is what lets `erl_debugger:breakpoints/1,3`
+enumerate a module and `erl_debugger:breakpoint/3` separate "no such line" from
+"that line cannot hold a breakpoint". Empty for every module compiled without
+`+beam_debug_info`. Like `OperandTypeFacts`, populating it does not change the
+lowered instruction stream.
 
 `RecordDef` and `RecordFieldDef` describe OTP 29 native records. Defaults are
 off-heap terms owned by the module. Record visibility is kept with the
@@ -462,7 +476,7 @@ source code-server admission and the CLI's deterministic build-time OTP image
 producer. No executable carries the payload yet. These functions are
 intentionally not a public boot-image promise or multi-module envelope.
 
-Schema version 5 uses a fixed magic, little-endian fixed-width scalar fields,
+Schema version 6 uses a fixed magic, little-endian fixed-width scalar fields,
 `u64` collection lengths, and explicit tags for every `Instruction`,
 `Operand`, register, binary command, binary segment, type fact, and optional
 value. Both instruction matches are compile-time exhaustive, so adding an IR
@@ -471,7 +485,9 @@ use deterministic, version-prefixed ETF. Atom fields use indices into a
 canonical UTF-8 name table, while direct BIF operands use stable MFAs and are
 resolved against the destination registry.
 
-Schema 5 retains allocation liveness operands on `put_record`,
+Schema 6 adds the `BreakpointLineTable` beside the line map, as
+`(function index, line)` pairs validated against the decoded function list.
+Schema 6 retains allocation liveness operands on `put_record`,
 `put_map_assoc`, and `put_map_exact`. It also persists the exact lowered offsets
 paired by an atomic source `call_last` or `call_ext_last`, so decoding cannot
 mistake an arbitrary adjacent `Deallocate` and tail call for one source opcode.
@@ -486,7 +502,7 @@ binding reconstruct OTP export-entry visibility even when an import is never
 reached by a lowered instruction. Schema 3 added this field and rejects older
 payloads before atom admission.
 
-The schema-2 `NifStart` rule remains in schema 5: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 6: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA

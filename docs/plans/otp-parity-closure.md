@@ -238,13 +238,31 @@ item is the same class in two other places.
 
 ### Debugger
 
-- [ ] Retain the executable-line and debug-line markers, which are decoded and
-  then discarded during lowering, into the IR's source-fact interface rather than
-  a private loader side table, and parse the debug-info flags. This unlocks
-  breakpoint enumeration and the unsupported-module and unsupported-line
-  verdicts. Instrumented fixtures already exist.
-- [ ] Answer the register and stack-frame inspection BIFs truthfully where they
-  currently synthesise a value from an advisory liveness bound.
+- [x] Retain the executable-line and debug-line markers, which were decoded and
+  then discarded during lowering. They lower to ordinary `Line` markers so their
+  locations enter `DreamModule::line_map` — the table OTP's own loader records
+  them in — with the armable subset in a new `BreakpointLineTable` beside it.
+  This landed `breakpoints/1,3` enumeration and `breakpoint/3`'s
+  `{badkey, Line}` / `{unsupported, Line}` verdicts, differentially verified
+  against OTP 29.0.5 under `erl +D`.
+
+  Two corrections to the original framing. `dreamvm-ir`'s `semantic.rs` was NOT
+  the right home: it models lowered-instruction provenance for the statepoint and
+  AOT pipeline at instruction granularity, and is consumed only by the crate
+  itself, whereas this is per-module source-line data the interpreter must query
+  at BIF time with no analysis pass. `line_map` is the existing table of exactly
+  that shape, so the new table sits beside it. And the `debugger_flags` are not
+  a `.beam` chunk to parse at all: OTP snapshots the *global* instrumentation
+  flag into the code header at load. See the unsupported-module note below.
+- [x] Answer the register and stack-frame inspection BIFs truthfully. They were
+  already truthful: nothing synthesises from `resume_live_x_extent`, which has no
+  production caller at all. All four stay `undef`, now pinned by a test.
+- [ ] `breakpoint/3`'s `{unsupported, Module}` verdict. Empirically it is NOT the
+  answer for a module compiled without `+beam_debug_info` — OTP gives that
+  `{badkey, Line}` / `{unsupported, Line}`, which DREAM now matches. It fires
+  only when a module was loaded while line-breakpoint instrumentation was off,
+  which needs a real global flag plus a load-time snapshot on every
+  module-admission path. Routed to `backlog.md`.
 - [ ] *Held:* the suspend-point register snapshot and the interleaved stack view.
   See the rearchitecture boundary above.
 

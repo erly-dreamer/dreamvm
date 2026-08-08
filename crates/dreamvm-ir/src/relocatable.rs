@@ -13,15 +13,15 @@ use dreamvm_term::{AtomIndex, BifRef, BifResolver, BifSymbolizer, OffHeapTerm};
 use erly_symbols::{Atom, Mfa};
 
 use crate::{
-    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule,
-    ExtFunc, FReg, FactBound, FunctionIr, Instruction, Label, LabelOffsets, LineMap,
-    LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole, OperandTypeFact,
-    OperandTypeFacts, RecordDef, RecordFieldDef, Register, TypeFactKind,
+    AtomLowerer, BreakpointLineTable, BsConstructSegment, BsFieldFlags, BsMatchCommand,
+    BsStartMode, DreamModule, ExtFunc, FReg, FactBound, FunctionIr, Instruction, Label,
+    LabelOffsets, LineMap, LoweringProvenance, MakeFun3Args, ModuleMetadata, Operand, OperandRole,
+    OperandTypeFact, OperandTypeFacts, RecordDef, RecordFieldDef, Register, TypeFactKind,
 };
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 5;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 6;
 
 /// Atoms in first lowering-admission-attempt order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -882,6 +882,13 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             );
             self.u32(*file);
             self.u32(*line);
+        }
+
+        let breakpoint_entries: Vec<(u32, u32)> = module.breakpoint_lines.entries().collect();
+        self.count(breakpoint_entries.len())?;
+        for (function, line) in breakpoint_entries {
+            self.u32(function);
+            self.u32(line);
         }
 
         let mut facts: Vec<_> = module.operand_type_facts.iter().collect();
@@ -2379,6 +2386,23 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
             entries: line_entries,
         };
 
+        let breakpoint_count = self.bounded_count(
+            "breakpoint line entry count",
+            self.limits.max_collection_entries,
+        )?;
+        let mut breakpoint_lines = BreakpointLineTable::default();
+        for _ in 0..breakpoint_count {
+            let function = self.u32()?;
+            if function as usize >= functions.len() {
+                return Err(RelocatableCodecError::InvalidModule(format!(
+                    "breakpoint-line function index {function} out of range \
+                     ({} functions)",
+                    functions.len()
+                )));
+            }
+            breakpoint_lines.push(function, self.u32()?);
+        }
+
         let fact_count =
             self.bounded_count("type fact count", self.limits.max_collection_entries)?;
         let mut operand_type_facts = OperandTypeFacts::default();
@@ -2541,6 +2565,7 @@ impl<'a, A: AtomLowerer, B: BifResolver> Decoder<'a, A, B> {
                 md5,
             },
             line_map,
+            breakpoint_lines,
             operand_type_facts,
             lowering_provenance,
             function_index: std::sync::OnceLock::new(),
@@ -3485,6 +3510,7 @@ mod tests {
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
+            breakpoint_lines: BreakpointLineTable::default(),
             operand_type_facts: OperandTypeFacts::default(),
             lowering_provenance: LoweringProvenance::default(),
             function_index: std::sync::OnceLock::new(),

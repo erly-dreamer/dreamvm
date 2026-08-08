@@ -3273,6 +3273,14 @@ pub struct DreamModule {
     /// stack frame's source location, producing OTP-faithful
     /// `{M, F, A, [{file, F}, {line, L}]}` stacktraces.
     pub line_map: LineMap,
+    /// Source lines at which the line debugger can install a breakpoint, built
+    /// from the `.beam`'s `debug_line` markers (`erlc +beam_debug_info`) during
+    /// lowering. Empty for every module compiled without that option. This is a
+    /// side table: populating it does not change the lowered instruction
+    /// stream. `erl_debugger:breakpoints/1,3` enumerate it and
+    /// `erl_debugger:breakpoint/3` validates against it. See
+    /// [`BreakpointLineTable`].
+    pub breakpoint_lines: BreakpointLineTable,
     /// Sparse `(instruction offset, operand role) -> proven type fact`, built
     /// from the `.beam`'s `Type` chunk during lowering. Empty when the module
     /// carries no JIT-actionable typed operands (`+no_type_opt`, hand-synthesised
@@ -3518,6 +3526,7 @@ impl DreamModule {
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
+            breakpoint_lines: BreakpointLineTable::default(),
             operand_type_facts: OperandTypeFacts::default(),
             lowering_provenance: LoweringProvenance::default(),
             function_index: OnceLock::new(),
@@ -3972,6 +3981,79 @@ impl LineMap {
             file: self.files[file_idx as usize].clone(),
             line,
         })
+    }
+
+    /// Whether any recorded location names source line `line`.
+    ///
+    /// This is the membership test OTP's line debugger makes before deciding
+    /// between its two "cannot set a breakpoint here" verdicts: a line the
+    /// module's location table never names is `{badkey, Line}`, while a line it
+    /// names but that carries no breakpoint site is `{unsupported, Line}`
+    /// (`erl_debugger.c::erl_debugger_breakpoint_3`, whose `found_at_least_once`
+    /// flag is set by `erts_find_next_code_for_line` walking exactly this
+    /// table).
+    pub fn contains_line(&self, line: u32) -> bool {
+        self.entries.iter().any(|&(_, _, l)| l == line)
+    }
+}
+
+/// Per-module line-breakpoint sites: the source lines at which
+/// `erl_debugger:breakpoint/3` can install a line breakpoint.
+///
+/// A module compiled with `erlc +beam_debug_info` carries a `debug_line Kind
+/// Location Index Live` marker at every point the line debugger may stop at.
+/// Only the `line` kind is a breakpoint site; the `entry` kind marks a function
+/// head and OTP deletes it at load (`erts/emulator/beam/emu/ops.tab`:
+/// `debug_line a==am_entry u u u => _`), which is why setting a breakpoint on a
+/// function-head line answers `{unsupported, Line}`. `cover:compile_beam/1`'s
+/// `executable_line` markers are coverage points, not breakpoint sites: they
+/// contribute a location-table entry but never appear here.
+///
+/// Empty for a module compiled without `+beam_debug_info`, for a
+/// hand-synthesised module, and for cover-instrumented code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BreakpointLineTable {
+    /// `(index into [`DreamModule::functions`], source line)` in code order.
+    ///
+    /// A line may repeat: OTP keeps one instrumentation point per `debug_line`
+    /// marker and several markers can name the same line (its
+    /// `build_breakpoints_info_for_fun` folds them into one map key).
+    entries: Vec<(u32, u32)>,
+}
+
+impl BreakpointLineTable {
+    /// Whether the module carries no breakpoint sites at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Record a breakpoint site on source `line` inside function `function`.
+    ///
+    /// `function` indexes [`DreamModule::functions`]. Callers push in code
+    /// order.
+    pub fn push(&mut self, function: u32, line: u32) {
+        self.entries.push((function, line));
+    }
+
+    /// Every `(function index, line)` pair, in code order.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.entries.iter().copied()
+    }
+
+    /// Whether source `line` is a breakpoint site anywhere in the module.
+    pub fn contains_line(&self, line: u32) -> bool {
+        self.entries.iter().any(|&(_, l)| l == line)
+    }
+
+    /// Breakpoint-site lines inside the function at `function`, in code order.
+    ///
+    /// Lines may repeat; callers that build OTP's `#{Line => boolean()}` map
+    /// collapse them.
+    pub fn lines_for_function(&self, function: u32) -> impl Iterator<Item = u32> + '_ {
+        self.entries
+            .iter()
+            .filter(move |&&(f, _)| f == function)
+            .map(|&(_, l)| l)
     }
 }
 
