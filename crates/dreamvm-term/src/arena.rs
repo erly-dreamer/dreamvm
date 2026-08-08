@@ -422,16 +422,23 @@ pub(crate) fn account_young_alloc(words: usize) {
 /// It stores the allocation address plus its shallow BEAM-word footprint so a
 /// collection can retain or discard the record using the traced live-address
 /// set. Nested allocations register separately and are therefore counted once.
+///
+/// `binary_words` is the off-heap refc binary payload this box retains, in BEAM
+/// words. It rides alongside the word footprint because the two budgets are
+/// independent: a refc binary costs a fixed handful of heap words regardless of
+/// payload, so only the second budget can notice a process holding megabytes of
+/// binary in an otherwise empty heap (OTP's binary virtual heap). Only the
+/// young-region ledger counts here; the `Term` word budget is unchanged.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
-pub(crate) fn account_young_box_alloc(addr: usize, words: usize) {
+pub(crate) fn account_young_box_alloc(addr: usize, words: usize, binary_words: usize) {
     let arena = current_arena_ptr();
     if arena.is_null() || arena == copy_into_sentinel() {
         return;
     }
     // SAFETY: the real current arena is a live, exclusively scheduler-owned
     // Region. `boxed_alloc` runs on that same thread while its guard is active.
-    crate::arena_kernel::region_register_box(arena, addr, words);
+    crate::arena_kernel::region_register_box(arena, addr, words, binary_words);
     account_young_alloc(words);
 }
 

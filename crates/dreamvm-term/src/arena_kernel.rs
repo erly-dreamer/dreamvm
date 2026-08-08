@@ -680,6 +680,13 @@ pub struct Region {
     boxed_allocations: Vec<BoxAllocation>,
     /// Sum of `words` across `boxed_allocations`, maintained incrementally.
     boxed_words: usize,
+    /// Sum of `binary_words` across `boxed_allocations`, maintained
+    /// incrementally. This is the generation's contribution to OTP's binary
+    /// virtual heap (`MSO(p).overhead` for young, `p->bin_old_vheap` for old):
+    /// off-heap refc payload that the ordinary word ledger cannot see, because
+    /// a refc binary costs a fixed handful of heap words no matter how many
+    /// megabytes it retains.
+    boxed_binary_words: usize,
     /// Whether any cell has ever been bumped with a word whose ownership needs
     /// an individual destructor: a boxed payload or a flagged shared cons cell.
     /// Ordinary arena cons and immediates remain bulk-reclaimable. `bump` tracks
@@ -692,6 +699,11 @@ pub struct Region {
 struct BoxAllocation {
     addr: usize,
     words: usize,
+    /// Off-heap refc binary payload this box retains, in BEAM words
+    /// (OTP's `orig_size / sizeof(Eterm)`). Recorded at registration so the
+    /// figure travels with the record: a promotion moves the record verbatim,
+    /// and the surviving payload is therefore known without re-walking terms.
+    binary_words: usize,
 }
 
 /// Physical boxed words retained and discarded while relocating a region's
@@ -702,6 +714,11 @@ pub struct BoxWordTally {
     pub kept: usize,
     /// Shallow boxed words whose allocations are unreachable.
     pub dropped: usize,
+    /// Off-heap refc binary payload, in BEAM words, retained by the surviving
+    /// allocations. The collector charges this to the destination generation's
+    /// binary virtual heap; the payload behind dropped records is released
+    /// with them.
+    pub kept_binary: usize,
 }
 
 impl Region {
@@ -713,6 +730,7 @@ impl Region {
             total_len: 0,
             boxed_allocations: Vec::new(),
             boxed_words: 0,
+            boxed_binary_words: 0,
             saw_destructor_word: false,
         }
     }
@@ -734,6 +752,7 @@ impl Region {
             total_len: 0,
             boxed_allocations: Vec::new(),
             boxed_words: 0,
+            boxed_binary_words: 0,
             saw_destructor_word: false,
         }
     }
@@ -762,10 +781,31 @@ impl Region {
     }
 
     /// Register a separately allocated process-local box in this generation.
+    ///
+    /// `words` is the box's shallow BEAM-word footprint; `binary_words` is the
+    /// off-heap refc binary payload it retains, in BEAM words (0 for every box
+    /// that retains none). Both are shallow: nested boxes register their own
+    /// allocations, so a recursive sum would double count.
     #[inline]
-    pub fn register_box(&mut self, addr: usize, words: usize) {
-        self.boxed_allocations.push(BoxAllocation { addr, words });
+    pub fn register_box(&mut self, addr: usize, words: usize, binary_words: usize) {
+        self.boxed_allocations.push(BoxAllocation {
+            addr,
+            words,
+            binary_words,
+        });
         self.boxed_words = self.boxed_words.saturating_add(words);
+        self.boxed_binary_words = self.boxed_binary_words.saturating_add(binary_words);
+    }
+
+    /// Off-heap refc binary payload retained by this generation's live box
+    /// records, in BEAM words.
+    ///
+    /// This is the arena analogue of OTP's `MSO(p).overhead` (young region) and
+    /// `p->bin_old_vheap` (old region): the budget that makes a process holding
+    /// megabytes of binary in a nearly-empty heap collect anyway.
+    #[inline]
+    pub fn boxed_binary_words(&self) -> usize {
+        self.boxed_binary_words
     }
 
     /// Move this region's live box records to `to`, returning exact source-word
@@ -789,15 +829,26 @@ impl Region {
             }
         }
         kept.reverse();
-        let kept_words = kept.iter().fold(0usize, |sum, allocation| {
-            sum.saturating_add(allocation.words)
-        });
+        let (kept_words, kept_binary) =
+            kept.iter()
+                .fold((0usize, 0usize), |(words, binary), allocation| {
+                    (
+                        words.saturating_add(allocation.words),
+                        binary.saturating_add(allocation.binary_words),
+                    )
+                });
         self.boxed_words = 0;
+        // The source generation keeps no box records, so its binary virtual
+        // heap empties with them: the payload behind a dropped record is
+        // released when the record's `Rc` owner dies.
+        self.boxed_binary_words = 0;
         to.boxed_words = to.boxed_words.saturating_add(kept_words);
+        to.boxed_binary_words = to.boxed_binary_words.saturating_add(kept_binary);
         to.boxed_allocations.extend(kept);
         BoxWordTally {
             kept: kept_words,
             dropped: before.saturating_sub(kept_words),
+            kept_binary,
         }
     }
 
@@ -1062,13 +1113,13 @@ pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> Con
 /// The pointer comes from the guarded current-arena seam; misuse is an internal
 /// scheduler invariant violation, the same contract as [`region_bump`].
 #[inline]
-pub fn region_register_box(arena: *mut (), addr: usize, words: usize) {
+pub fn region_register_box(arena: *mut (), addr: usize, words: usize, binary_words: usize) {
     debug_assert!(
         !arena.is_null(),
         "region_register_box on a null arena pointer"
     );
     let region: &mut Region = unsafe { &mut *(arena as *mut Region) };
-    region.register_box(addr, words);
+    region.register_box(addr, words, binary_words);
 }
 
 /// Read physical occupancy through an installed, type-erased Region pointer.
@@ -1276,8 +1327,8 @@ mod tests {
             Term::int(1).into_raw_forget(),
             Term::nil().into_raw_forget(),
         );
-        from.register_box(0x1000, 3);
-        from.register_box(0x2000, 5);
+        from.register_box(0x1000, 3, 0);
+        from.register_box(0x2000, 5, 0);
         assert_eq!(from.len(), 1, "one cons cell in the scan extent");
         assert_eq!(from.word_len(), 10, "2 cons words + 3 + 5 box words");
 
@@ -1288,7 +1339,8 @@ mod tests {
             tally,
             BoxWordTally {
                 kept: 5,
-                dropped: 3
+                dropped: 3,
+                kept_binary: 0
             }
         );
         assert_eq!(from.word_len(), 2, "source retains only its cons extent");
@@ -1296,10 +1348,40 @@ mod tests {
     }
 
     #[test]
+    fn binary_overhead_follows_the_surviving_box_records() {
+        // The binary virtual heap is a second, independent budget: a box's
+        // shallow word footprint says nothing about the payload it retains.
+        let mut from = Region::new();
+        from.register_box(0x1000, 8, 4_096);
+        from.register_box(0x2000, 8, 1_024);
+        assert_eq!(from.boxed_binary_words(), 5_120);
+        assert_eq!(
+            from.word_len(),
+            16,
+            "payload is NOT physical heap occupancy"
+        );
+
+        let mut live = HashSet::from([0x2000]);
+        let mut to = Region::new();
+        let tally = from.relocate_live_boxes_to(&mut live, &mut to);
+
+        assert_eq!(
+            tally,
+            BoxWordTally {
+                kept: 8,
+                dropped: 8,
+                kept_binary: 1_024
+            }
+        );
+        assert_eq!(from.boxed_binary_words(), 0, "source releases its payload");
+        assert_eq!(to.boxed_binary_words(), 1_024, "survivor carries its own");
+    }
+
+    #[test]
     fn newest_record_claims_an_allocator_reused_box_address() {
         let mut from = Region::new();
-        from.register_box(0x1000, 3);
-        from.register_box(0x1000, 7);
+        from.register_box(0x1000, 3, 0);
+        from.register_box(0x1000, 7, 0);
         let mut live = HashSet::from([0x1000]);
         let mut to = Region::new();
 
@@ -1309,7 +1391,8 @@ mod tests {
             tally,
             BoxWordTally {
                 kept: 7,
-                dropped: 3
+                dropped: 3,
+                kept_binary: 0
             }
         );
         assert_eq!(to.word_len(), 7);

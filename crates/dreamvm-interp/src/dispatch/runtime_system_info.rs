@@ -1089,7 +1089,8 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // returns the full 4-key map (matching `erts_max_heap_size_map`).
         //
         // Default values: size=0 (no limit), kill=true, error_logger=true,
-        // include_shared_binaries=false (no binary vheap at v0.6).
+        // include_shared_binaries=false (OTP's default; DREAM's max_heap_size
+        // check does not fold the binary virtual heap into the compared total).
         "max_heap_size" => Some(Term::map_from_pairs(vec![
             (atom("size"), Term::from(0_i64)),
             (atom("kill"), atom("true")),

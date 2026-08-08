@@ -32489,10 +32489,12 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // The 11 keys, in OTP's order: old_heap_block_size, heap_block_size,
             // mbuf_size, recent_size, stack_size, old_heap_size, heap_size,
             // bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
-            // bin_old_vheap_block_size. DREAM-specific approximations (mbuf_size,
-            // recent_size, the bin-vheap quartet) are documented on
-            // `GcInfoSnapshot`; the oracle pins KEYS + ORDER + integer types, not
-            // the allocator-dependent byte counts (section-8 rule).
+            // bin_old_vheap_block_size. The bin-vheap quartet comes straight from
+            // the process heap's two binary virtual-heap generations and their
+            // limits; the remaining DREAM-specific approximations (mbuf_size,
+            // recent_size) are documented on `GcInfoSnapshot`. The oracle pins
+            // KEYS + ORDER + integer types, not the allocator-dependent byte
+            // counts (section-8 rule).
             let Some(gc) = gc_info else {
                 return Some(Term::tuple(vec![
                     key.clone(),
@@ -32518,10 +32520,10 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
                 entry(b"stack_size", y_top),
                 entry(b"old_heap_size", gc.old_heap_size),
                 entry(b"heap_size", gc.heap_size),
-                entry(b"bin_vheap_size", 0),
-                entry(b"bin_vheap_block_size", gc.min_bin_vheap_size),
-                entry(b"bin_old_vheap_size", 0),
-                entry(b"bin_old_vheap_block_size", 0),
+                entry(b"bin_vheap_size", gc.bin_vheap_size),
+                entry(b"bin_vheap_block_size", gc.bin_vheap_block_size),
+                entry(b"bin_old_vheap_size", gc.bin_old_vheap_size),
+                entry(b"bin_old_vheap_block_size", gc.bin_old_vheap_block_size),
             ];
             let mut list = Term::nil();
             for item in items.into_iter().rev() {

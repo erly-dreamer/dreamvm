@@ -41,6 +41,68 @@ use dreamvm_term::arena_kernel::Region;
 /// collectors compare it with physical BEAM-word occupancy.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
+/// Bytes per BEAM word on the supported 64-bit targets, matching the
+/// `sizeof(Eterm)` divisor OTP applies when charging binary overhead.
+const BEAM_WORD_BYTES: usize = 8;
+
+/// Off-heap binary payload reachable from `term`, in BEAM words.
+///
+/// Mirrors OTP's `MSO(p).overhead` contribution for one heap value: each
+/// refcounted binary header contributes `orig_size / sizeof(Eterm)`, the *whole
+/// retained allocation* rather than the visible subrange, because that is what
+/// a collection would release. Values under OTP's on-heap threshold contribute
+/// nothing; they live in the heap proper and are already charged there.
+///
+/// Repeated references are counted repeatedly. Two sub-binaries retaining one
+/// allocation are two off-heap headers on OTP's list and are charged twice, so
+/// the sum tracks header count rather than unique allocations.
+pub fn binary_overhead_words(term: &Term) -> usize {
+    let mut words = 0usize;
+    term.for_each_refc_binary(|info| {
+        words = words.saturating_add(info.size / BEAM_WORD_BYTES);
+    });
+    words
+}
+
+/// Resize a binary virtual heap after a collection has measured what survived.
+///
+/// This is OTP's `do_next_vheap_size`, a three-band hysteresis rather than the
+/// Fibonacci table that [`next_bin_vheap_size`] applies. The distinction is
+/// load-bearing and easy to get wrong: the table rounds the *floor* a user
+/// requests through `process_flag(min_bin_vheap_size, N)`, while a collection
+/// resizes the live limit by ratio.
+///
+/// - Above 75% occupancy (`vheap / 3 > vheap_sz / 4`), grow by the golden ratio
+///   repeatedly until the band clears.
+/// - Below 25%, halve.
+/// - Between, hold.
+///
+/// The growth loop keeps OTP's overflow guard: a multiplication that fails to
+/// increase the value returns the current size rather than spinning.
+///
+/// Differentially verified against OTP 29.0.5: a process holding 65536 words of
+/// binary payload reports `bin_vheap_block_size == 75110` (`46422 * 1.618`),
+/// not the neighbouring table entry `75113`.
+fn do_next_bin_vheap_size(vheap: usize, vheap_sz: usize) -> usize {
+    if vheap / 3 > vheap_sz / 4 {
+        let mut vheap_sz = vheap_sz;
+        while vheap / 3 > vheap_sz / 4 {
+            // OTP performs this in `double` and truncates back, so the same
+            // rounding has to happen here for the reported block sizes to match.
+            let grown = (vheap_sz as f64 * 1.618) as usize;
+            if grown < vheap_sz {
+                return vheap_sz;
+            }
+            vheap_sz = grown;
+        }
+        return vheap_sz;
+    }
+    if vheap < vheap_sz / 4 {
+        return vheap_sz >> 1;
+    }
+    vheap_sz
+}
+
 /// Minimum binary virtual heap size for a fresh process.
 ///
 /// Matches BEAM's `BIN_VH_MIN_SIZE`, defined as
@@ -209,6 +271,40 @@ pub struct ProcessHeap {
     young_limit: usize,
     /// Capacity limit for the old generation before triggering a major GC.
     old_limit: usize,
+    /// Accumulated off-heap binary payload owned by the young generation, in
+    /// BEAM words (OTP's `MSO(p).overhead`).
+    ///
+    /// # Why this exists separately from `young_limit`
+    ///
+    /// A refc binary occupies a fixed, tiny amount of *heap*: the box that
+    /// names it, charged as `REFC_BITS_SIZE` words regardless of payload. Ten
+    /// megabytes of binary therefore costs eight words of `young_limit`
+    /// budget. Without a second budget measured in payload bytes, a process
+    /// that receives or builds off-heap binaries while allocating little
+    /// on-heap never reaches its young limit, never collects, and holds every
+    /// `Arc` payload it has ever touched. Nothing else reclaims them: the
+    /// payload is released only when the owning box drops, and a box drops
+    /// only in collection.
+    ///
+    /// OTP solves this with a virtual heap: `off_heap.overhead` accumulates
+    /// `orig_size / sizeof(Eterm)` per refc binary and a collection is desired
+    /// once it passes `bin_vheap_sz` (`erl_gc.h` `ERTS_IS_GC_DESIRED_INTERNAL`).
+    bin_vheap: usize,
+    /// Limit for [`Self::bin_vheap`] (OTP's `bin_vheap_sz`), reset after each
+    /// collection to `next_bin_vheap_size` of the surviving overhead and
+    /// floored at the process's `min_bin_vheap_size`.
+    bin_vheap_sz: usize,
+    /// Off-heap binary payload promoted to the old generation, in BEAM words
+    /// (OTP's `p->bin_old_vheap`).
+    bin_old_vheap: usize,
+    /// Limit for [`Self::bin_old_vheap`] (OTP's `bin_old_vheap_sz`). When the
+    /// promoted overhead reaches it, the next collection escalates from minor
+    /// to major, which is how OTP reclaims promoted binary payload
+    /// (`erl_gc.c`, the `bin_old_vheap_sz > bin_old_vheap` term of the
+    /// minor-collection condition).
+    bin_old_vheap_sz: usize,
+    /// Floor for both virtual-heap limits, from `min_bin_vheap_size`.
+    min_bin_vheap_size: usize,
     /// Number of minor GCs performed since the last major GC.
     minor_gc_count: u16,
     /// Maximum minor GCs before a major GC is forced.
@@ -310,6 +406,13 @@ impl ProcessHeap {
             // `OLD_HEAP == NULL`). Sized then to `next_heap_size(size_before, 1)`
             // in `size_limits_after_minor`.
             old_limit: 0,
+            // Both virtual heaps start empty at the OTP floor. A process that
+            // never touches an off-heap binary never moves these.
+            bin_vheap: 0,
+            bin_vheap_sz: BIN_VH_MIN_SIZE,
+            bin_old_vheap: 0,
+            bin_old_vheap_sz: BIN_VH_MIN_SIZE,
+            min_bin_vheap_size: BIN_VH_MIN_SIZE,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
             // Fresh regions share one box so their scheduler-visible addresses
@@ -479,6 +582,11 @@ impl ProcessHeap {
     /// `gc_minor` before the next allocation (the scheduler handles this
     /// decision; `ProcessHeap` does not auto-collect).
     pub fn alloc(&mut self, term: Term) {
+        // The snapshot model's allocation unit is a whole value, so the payload
+        // it brings is charged here. The walk costs what this collector already
+        // pays per term in `heap_word_size`, and short-circuits on leaves. The
+        // arena build charges per box at its own allocation point instead.
+        self.credit_binary_overhead(binary_overhead_words(&term));
         self.young.push(term);
     }
 
@@ -497,6 +605,119 @@ impl ProcessHeap {
         {
             self.young.len() > self.young_limit
         }
+    }
+
+    /// Credit newly owned off-heap binary payload to the young virtual heap.
+    ///
+    /// `words` is the payload's retained size in BEAM words, matching OTP's
+    /// `orig_size / sizeof(Eterm)`. Call this when a process takes ownership of
+    /// a *newly allocated* refc payload, not when an existing payload's handle
+    /// is cloned: OTP charges the allocation once, and a refcount bump adds no
+    /// new bytes to reclaim.
+    ///
+    /// This is the snapshot model's crediting point, reached from
+    /// [`alloc`][Self::alloc]. The arena build charges per box at its own
+    /// allocation point (`boxed_alloc` -> the young `Region`'s ledger) and
+    /// reads the region back through [`bin_vheap`][Self::bin_vheap].
+    pub fn credit_binary_overhead(&mut self, words: usize) {
+        self.bin_vheap = self.bin_vheap.saturating_add(words);
+    }
+
+    /// Whether accumulated off-heap binary payload has passed its limit.
+    ///
+    /// The scheduler ORs this with [`Self::young_full`] exactly as OTP ORs
+    /// `off_heap.overhead > bin_vheap_sz` into `ERTS_IS_GC_DESIRED_INTERNAL`.
+    /// Strict comparison matches OTP.
+    pub fn binary_vheap_full(&self) -> bool {
+        self.bin_vheap() > self.bin_vheap_sz
+    }
+
+    /// Whether promoted binary payload has reached its limit, forcing the next
+    /// collection to be major rather than minor.
+    ///
+    /// OTP expresses this as the `bin_old_vheap_sz > bin_old_vheap` term of its
+    /// minor-collection condition; a minor cannot reclaim promoted payload, so
+    /// once the old virtual heap is full only a fullsweep frees it.
+    pub fn binary_old_vheap_full(&self) -> bool {
+        self.bin_old_vheap() >= self.bin_old_vheap_sz
+    }
+
+    /// Accumulated young off-heap binary payload, in words (`bin_vheap_size`).
+    ///
+    /// The authority differs by collector, because the two models charge the
+    /// payload at different allocation points. The snapshot model charges whole
+    /// values in [`alloc`][Self::alloc] and accumulates into the field; the
+    /// arena charges per box into the young `Region`'s ledger, where a
+    /// collection's promotions and drops already move the figure for free. Both
+    /// agree immediately after a collection, which the arena paths assert.
+    pub fn bin_vheap(&self) -> usize {
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.regions.young.boxed_binary_words()
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.bin_vheap
+        }
+    }
+
+    /// Young binary virtual-heap limit, in words (`bin_vheap_block_size`).
+    pub fn bin_vheap_size(&self) -> usize {
+        self.bin_vheap_sz
+    }
+
+    /// Promoted off-heap binary payload, in words (`bin_old_vheap_size`).
+    ///
+    /// See [`bin_vheap`][Self::bin_vheap] for why the arena reads its old
+    /// `Region`'s ledger rather than the field.
+    pub fn bin_old_vheap(&self) -> usize {
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.regions.old.boxed_binary_words()
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            self.bin_old_vheap
+        }
+    }
+
+    /// Promoted binary virtual-heap limit, in words
+    /// (`bin_old_vheap_block_size`).
+    pub fn bin_old_vheap_size(&self) -> usize {
+        self.bin_old_vheap_sz
+    }
+
+    /// Apply the process's `min_bin_vheap_size` floor.
+    ///
+    /// Raising the floor raises both live limits immediately, so a process that
+    /// asks for a larger virtual heap gets it without waiting for a collection
+    /// to resize. `process_flag(min_bin_vheap_size, N)` has already rounded `N`
+    /// through [`next_bin_vheap_size`].
+    pub fn set_min_bin_vheap_size(&mut self, words: usize) {
+        self.min_bin_vheap_size = words;
+        self.bin_vheap_sz = self.bin_vheap_sz.max(words);
+        self.bin_old_vheap_sz = self.bin_old_vheap_sz.max(words);
+    }
+
+    /// Resize the virtual heaps after a collection has recomputed the surviving
+    /// payload, mirroring OTP's post-collection
+    /// `bin_vheap_sz = next_vheap_size(p, bin_vheap, bin_vheap_sz)`.
+    ///
+    /// `surviving_young` and `promoted` are the payload sums the collector
+    /// measured over the terms it kept. A major collection discards the old
+    /// generation, so it passes `promoted = 0` and the old virtual heap resets
+    /// with it.
+    /// The resize is by ratio ([`do_next_bin_vheap_size`]), not by the
+    /// heap-size table: OTP applies the table only when rounding a
+    /// user-requested `min_bin_vheap_size`, and applying it here reports block
+    /// sizes one table entry away from OTP's.
+    fn resize_binary_vheaps(&mut self, surviving_young: usize, promoted: usize) {
+        self.bin_vheap = surviving_young;
+        self.bin_old_vheap = promoted;
+        self.bin_vheap_sz =
+            do_next_bin_vheap_size(surviving_young, self.bin_vheap_sz).max(self.min_bin_vheap_size);
+        self.bin_old_vheap_sz =
+            do_next_bin_vheap_size(promoted, self.bin_old_vheap_sz).max(self.min_bin_vheap_size);
     }
 
     /// Whether the old generation has reached its current size limit.
@@ -663,11 +884,17 @@ impl ProcessHeap {
 
         let start = Instant::now();
 
-        // Escalate to major on counter saturation or old-gen pressure -- the
-        // EXACT trigger the snapshot model used, so `process_info` stays
-        // lockstep (the sizes/triggers are unchanged; only the mechanism moves
-        // to a Cheney scan).
-        if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
+        // Escalate to major on counter saturation, old-gen pressure, or a full
+        // promoted binary virtual heap -- the EXACT trigger the snapshot model
+        // used, so `process_info` stays lockstep (the sizes/triggers are
+        // unchanged; only the mechanism moves to a Cheney scan). The binary
+        // term mirrors OTP's `bin_old_vheap_sz > bin_old_vheap` minor
+        // precondition: a minor cannot reclaim promoted payload, so once the
+        // promoted virtual heap is full only a fullsweep releases it.
+        if self.minor_gc_count >= self.max_minor_gcs
+            || self.old_full()
+            || self.binary_old_vheap_full()
+        {
             #[cfg(feature = "test-observability")]
             crate::observability::record_minor_escalation();
             let mut stats = self.gc_major_arena(roots, hook);
@@ -725,6 +952,13 @@ impl ProcessHeap {
             )
         );
 
+        // Every survivor of a minor tenures into old here, so this minor's
+        // binary payload leaves the young virtual heap entirely and joins the
+        // promoted one -- the same accounting the snapshot path does over its
+        // survivor terms. The box records carry the figure with them, so no
+        // term re-walk is needed.
+        let promoted_total = self.bin_old_vheap.saturating_add(boxed.kept_binary);
+
         // Reset the young region to a fresh, empty value (bulk-discard
         // from-space). The installed arena points at the move-stable field in
         // the boxed pair, so replacing the field's value does not invalidate or
@@ -743,6 +977,17 @@ impl ProcessHeap {
             survivors,
             old_before,
             old_after,
+        );
+        self.resize_binary_vheaps(0, promoted_total);
+        debug_assert_eq!(
+            self.bin_vheap,
+            self.regions.young.boxed_binary_words(),
+            "the fresh young region and the young virtual heap must agree"
+        );
+        debug_assert_eq!(
+            self.bin_old_vheap,
+            self.regions.old.boxed_binary_words(),
+            "the promoted box records and the old virtual heap must agree"
         );
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
 
@@ -765,8 +1010,14 @@ impl ProcessHeap {
     fn gc_minor_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let start = Instant::now();
 
-        if self.minor_gc_count >= self.max_minor_gcs || self.old_full() {
-            // Escalate to major GC.
+        if self.minor_gc_count >= self.max_minor_gcs
+            || self.old_full()
+            || self.binary_old_vheap_full()
+        {
+            // Escalate to major GC. The binary term mirrors OTP's
+            // `bin_old_vheap_sz > bin_old_vheap` minor precondition: a minor
+            // cannot reclaim promoted payload, so once the promoted virtual
+            // heap is full only a fullsweep releases it.
             #[cfg(feature = "test-observability")]
             crate::observability::record_minor_escalation();
             let mut stats = self.gc_major_refs(roots, hook);
@@ -790,9 +1041,17 @@ impl ProcessHeap {
         // O(1) lookup while consuming each root occurrence at most once.
         let mut live = root_occurrences(roots);
 
+        // Every survivor of a minor tenures straight to old here, so this
+        // minor's binary payload leaves the young virtual heap entirely and
+        // joins the promoted one. Dropped terms release their payload with the
+        // term, which is the reclamation this whole budget exists to force.
+        let mut promoted_binary_words = 0usize;
+
         for term in drained {
             if claim_root_occurrence(&mut live, &term) {
                 kept_words = kept_words.saturating_add(term.heap_word_size() as usize);
+                promoted_binary_words =
+                    promoted_binary_words.saturating_add(binary_overhead_words(&term));
                 self.old.push(term);
                 kept += 1;
             } else {
@@ -804,6 +1063,11 @@ impl ProcessHeap {
                 // `term` drops here.
             }
         }
+
+        // `self.old` only grows across minors, so accumulating is exact and
+        // costs one pass over the survivors rather than a rescan of old space.
+        let promoted_total = self.bin_old_vheap.saturating_add(promoted_binary_words);
+        self.resize_binary_vheaps(0, promoted_total);
 
         size_limits_after_minor(
             young_before,
@@ -935,6 +1199,12 @@ impl ProcessHeap {
         let old_kept = old_cons_kept.saturating_add(old_boxes.kept);
         let young_dropped = young_before.saturating_sub(young_kept);
         let old_dropped = old_before.saturating_sub(old_kept);
+        // A major discards the old generation, so every survivor -- promoted or
+        // not -- lands back in young space and the promoted virtual heap resets
+        // to zero with it. Same accounting as the snapshot major path.
+        let surviving_binary = young_boxes
+            .kept_binary
+            .saturating_add(old_boxes.kept_binary);
 
         // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): the
         // compacted survivors become the new YOUNG region and the old region is
@@ -951,6 +1221,17 @@ impl ProcessHeap {
         // young (new) heap to the survivors -- shared with the snapshot major path.
         self.old_limit = 0;
         self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.word_len());
+        self.resize_binary_vheaps(surviving_binary, 0);
+        debug_assert_eq!(
+            self.bin_vheap,
+            self.regions.young.boxed_binary_words(),
+            "post-fullsweep survivors and the young virtual heap must agree"
+        );
+        debug_assert_eq!(
+            self.bin_old_vheap,
+            self.regions.old.boxed_binary_words(),
+            "the discarded old region must leave no promoted payload charged"
+        );
         self.minor_gc_count = 0;
 
         let stats = GcStats {
@@ -988,10 +1269,16 @@ impl ProcessHeap {
         // minor path: one occurrence claims one equal candidate.
         let mut live = root_occurrences(roots);
 
+        // A major discards the old generation, so every survivor lands back in
+        // young space and the promoted virtual heap resets to zero with it.
+        let mut surviving_binary_words = 0usize;
+
         for (i, term) in candidates.into_iter().enumerate() {
             let was_young = i < young_before;
             let words = term.heap_word_size() as usize;
             if claim_root_occurrence(&mut live, &term) {
+                surviving_binary_words =
+                    surviving_binary_words.saturating_add(binary_overhead_words(&term));
                 new_young.push(term);
                 if was_young {
                     young_kept = young_kept.saturating_add(words);
@@ -1010,6 +1297,8 @@ impl ProcessHeap {
                 // `term` drops here.
             }
         }
+
+        self.resize_binary_vheaps(surviving_binary_words, 0);
 
         // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): all
         // survivors -- young and old alike -- land in a single fresh young heap;
@@ -1289,20 +1578,32 @@ fn size_limits_after_minor(
 /// `heap_size` here is DREAM's `young_limit` (the OTP `HEAP_SIZE` analogue);
 /// `need_after` is the post-sweep young occupancy (the true live survivors).
 ///
-/// - **Grow** when survivors meet or exceed the limit: snap to a table entry
-///   that leaves ~2x headroom (`next_heap_size(2 * need_after, 0)`). OTP sizes
-///   its post-fullsweep heap generously (`wanted = 3 * need_after` on the
-///   shrink side, and the heap in practice runs several times the live set) so
-///   a process whose live set is still growing runs a span of minor GCs into
-///   the headroom before the next fullsweep, rather than escalating to a major
-///   on nearly every slot. A tight one-table-step grow made a
-///   monotonically-growing live structure thrash majors.
-/// - **Shrink** when survivors need under 25% of the limit, toward `2 *
-///   need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE`
-///   (OTP's `H_MIN_SIZE`): the `adjust_after_fullsweep` shrink branch (only
-///   commit when it actually reduces the limit). This collapses the young
-///   limit back after a long-running garbage allocator's fullsweep reclaims
-///   its promoted garbage.
+/// OTP's function has three branches. DREAM matches one exactly, deviates on
+/// one, and omits one:
+///
+/// - **Grow** when survivors meet or exceed the limit. **DREAM deviates here.**
+///   OTP snaps to `next_heap_size(p, need_after, 0)` -- the survivor count
+///   *undoubled*. DREAM snaps to `next_heap_size(2 * need_after, 0)`, so it
+///   reserves roughly double OTP's post-fullsweep headroom. The reason on
+///   record is that a tight one-table-step grow made a monotonically-growing
+///   live structure thrash major collections; that observation has not been
+///   measured against OTP's exact rule, and OTP itself does not thrash on the
+///   same shape. Tracked as a DEFERRED row in `docs/reference/otp-parity-gaps.md`:
+///   heap sizing is an allocation strategy rather than observable-contract
+///   surface, and whether this constant is right is a process-density question
+///   owned by the runtime architecture program, not a parity question.
+/// - **Postpone** when survivors need more than 75% of the current limit
+///   (`3 * HEAP_SIZE(p) < 4 * need_after`): OTP sets `F_HEAP_GROW` so the *next*
+///   collection grows instead. **DREAM has no analogue** and simply leaves the
+///   limit alone in that band, which shifts when growth happens rather than
+///   whether it does.
+/// - **Shrink** when survivors need under 25% of the limit, toward
+///   `2 * need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE`
+///   (OTP's `H_MIN_SIZE`), committed only when it actually reduces the limit.
+///   **This matches OTP exactly.** (OTP's own comment notes the pre-rewrite
+///   collector used `4 * need_after` here.) It collapses the young limit back
+///   after a long-running garbage allocator's fullsweep reclaims its promoted
+///   garbage.
 fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
     // Saturate rather than wrap. The multipliers are compared against a heap
     // limit, so a saturated product reads as "far larger than the limit" and
@@ -1311,8 +1612,11 @@ fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
     let double = need_after.saturating_mul(2);
     let quadruple = need_after.saturating_mul(4);
     if need_after >= heap_size {
-        // Grow with ~2x headroom so a still-growing live set runs minor GCs
+        // DEVIATION from OTP, which passes `need_after` undoubled here. DREAM
+        // grows with ~2x headroom so a still-growing live set runs minor GCs
         // between fullsweeps instead of escalating to a major almost every slot.
+        // Unmeasured against OTP's exact rule; see the doc comment above and the
+        // DEFERRED row in the parity register before changing this.
         // `grow_to_fit` guarantees the result fits the occupancy and never drops
         // below the current limit.
         grow_to_fit(heap_size, double)
@@ -2513,6 +2817,244 @@ mod tests {
         assert_eq!(next_bin_vheap_size(75113), 75113);
         // Just past an entry -> the following entry.
         assert_eq!(next_bin_vheap_size(75114), 121536);
+    }
+
+    /// The bug this budget exists to prevent: binary payload is invisible to
+    /// the ordinary heap limit.
+    ///
+    /// A refc binary is charged a fixed handful of words no matter how large
+    /// its payload, so a process can own megabytes of binary while its young
+    /// generation looks nearly empty. Before the virtual heap existed, nothing
+    /// asked this process to collect and every payload it touched stayed live.
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot allocation point; see the arena twin below
+    fn binary_payload_triggers_collection_while_the_young_heap_looks_empty() {
+        let mut heap = ProcessHeap::new();
+        // Eight 64 KiB binaries: 512 KiB of payload, 65536 words, which clears
+        // the 46422-word floor while costing almost nothing in heap words.
+        for _ in 0..8 {
+            heap.alloc(Term::binary(vec![0u8; 64 * 1024]));
+        }
+
+        assert!(
+            !heap.young_full(),
+            "young generation must still look empty: {} of {} words",
+            heap.young_len(),
+            heap.young_limit(),
+        );
+        assert!(
+            heap.binary_vheap_full(),
+            "binary payload ({} words) must have passed its limit ({} words)",
+            heap.bin_vheap(),
+            heap.bin_vheap_size(),
+        );
+    }
+
+    /// The same bug, in the collector DREAM actually ships.
+    ///
+    /// Under `unsafe-arena` ordinary allocation never reaches
+    /// [`ProcessHeap::alloc`]: `boxed_alloc` registers each box directly in the
+    /// installed young `Region`. If the binary budget were only charged on the
+    /// snapshot path, the trigger would be inert in every shipped build --
+    /// which is exactly the defect this test pins.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_binary_payload_triggers_collection_while_the_young_heap_looks_empty() {
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+
+        // Eight 64 KiB binaries: 512 KiB of payload, 65536 words, which clears
+        // the 46422-word floor while costing almost nothing in heap words. The
+        // spine keeps them reachable, so nothing is released early.
+        let mut held = Term::nil();
+        for _ in 0..8 {
+            held = Term::cons(Term::binary(vec![0u8; 64 * 1024]), held);
+        }
+
+        assert!(
+            !heap.young_full(),
+            "young region must still look empty: {} of {} words",
+            heap.young_len(),
+            heap.young_limit(),
+        );
+        assert!(
+            heap.binary_vheap_full(),
+            "binary payload ({} words) must have passed its limit ({} words)",
+            heap.bin_vheap(),
+            heap.bin_vheap_size(),
+        );
+
+        drop(arena);
+        // The cons spine is arena-owned; its cells die with the region.
+        std::mem::forget(held);
+    }
+
+    /// The arena counterpart of `collection_resets_binary_accounting_to_the_
+    /// survivors`: a fullsweep that retains nothing must release the charge and
+    /// drop the limit back to the floor.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_collection_resets_binary_accounting_to_the_survivors() {
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+
+        let mut held = Term::nil();
+        for _ in 0..8 {
+            held = Term::cons(Term::binary(vec![0u8; 64 * 1024]), held);
+        }
+        assert!(heap.binary_vheap_full());
+        // Unroot the spine before collecting: its cells and the boxes they
+        // name are from-space, freed by the sweep.
+        std::mem::forget(held);
+
+        let mut roots = Rootset::with_capacity(0);
+        heap.gc_major_roots(&mut roots, None);
+
+        assert_eq!(heap.bin_vheap(), 0, "unreachable payload must be released");
+        assert_eq!(heap.bin_old_vheap(), 0, "a fullsweep discards old space");
+        assert_eq!(
+            heap.bin_vheap_size(),
+            BIN_VH_MIN_SIZE,
+            "the limit must fall back to the floor once the payload is gone",
+        );
+        assert!(!heap.binary_vheap_full());
+
+        drop(arena);
+    }
+
+    /// A minor moves the charge from the young virtual heap to the promoted
+    /// one, exactly as the snapshot path does: survivors tenure, so their
+    /// payload is no longer reclaimable by a minor.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_minor_promotes_surviving_binary_payload_to_the_old_virtual_heap() {
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+
+        // One survivor (rooted) and one that dies at the collection.
+        let mut survivor = Term::binary(vec![0u8; 64 * 1024]);
+        let doomed = Term::binary(vec![0u8; 64 * 1024]);
+        assert_eq!(heap.bin_vheap(), 2 * (64 * 1024 / BEAM_WORD_BYTES));
+        std::mem::forget(doomed);
+
+        {
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut survivor);
+            heap.gc_minor_roots(&mut roots, None);
+        }
+
+        assert_eq!(heap.bin_vheap(), 0, "the young virtual heap empties");
+        assert_eq!(
+            heap.bin_old_vheap(),
+            64 * 1024 / BEAM_WORD_BYTES,
+            "only the survivor's payload is promoted",
+        );
+
+        drop(arena);
+        std::mem::forget(survivor);
+    }
+
+    /// Payload under OTP's on-heap threshold lives in the heap proper and must
+    /// not be charged twice.
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot allocation point; see the arena twin below
+    fn small_binaries_do_not_charge_the_binary_virtual_heap() {
+        let mut heap = ProcessHeap::new();
+        for _ in 0..1000 {
+            heap.alloc(Term::binary(vec![0u8; 32]));
+        }
+        assert_eq!(heap.bin_vheap(), 0);
+        assert!(!heap.binary_vheap_full());
+    }
+
+    /// The on-heap threshold applies to the per-box arena classifier too: a
+    /// thousand 32-byte binaries are heap words, not virtual-heap payload.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_small_binaries_do_not_charge_the_binary_virtual_heap() {
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+
+        let mut held = Term::nil();
+        for _ in 0..1000 {
+            held = Term::cons(Term::binary(vec![0u8; 32]), held);
+        }
+
+        assert_eq!(heap.bin_vheap(), 0);
+        assert!(!heap.binary_vheap_full());
+
+        drop(arena);
+        std::mem::forget(held);
+    }
+
+    /// A collection releases unreachable payload, and the limit re-sizes to
+    /// what survived rather than staying where the peak left it.
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot allocation point; see the arena twin above
+    fn collection_resets_binary_accounting_to_the_survivors() {
+        let mut heap = ProcessHeap::new();
+        for _ in 0..8 {
+            heap.alloc(Term::binary(vec![0u8; 64 * 1024]));
+        }
+        assert!(heap.binary_vheap_full());
+
+        // Collect with no roots: nothing survives.
+        heap.gc_major(&[], None);
+
+        assert_eq!(heap.bin_vheap(), 0, "unreachable payload must be released");
+        assert_eq!(
+            heap.bin_vheap_size(),
+            BIN_VH_MIN_SIZE,
+            "the limit must fall back to the floor once the payload is gone",
+        );
+        assert!(!heap.binary_vheap_full());
+    }
+
+    /// Raising `min_bin_vheap_size` raises the live limits immediately, so a
+    /// process that asks for a larger virtual heap gets it without first
+    /// having to collect.
+    #[test]
+    fn raising_the_minimum_raises_the_live_limits() {
+        let mut heap = ProcessHeap::new();
+        let raised = next_bin_vheap_size(200_000);
+        heap.set_min_bin_vheap_size(raised);
+        assert_eq!(heap.bin_vheap_size(), raised);
+        assert_eq!(heap.bin_old_vheap_size(), raised);
+    }
+
+    /// The post-collection resize is a ratio band, not the heap-size table.
+    ///
+    /// Transcribed from OTP 29.0.5 `erl_gc.c` `do_next_vheap_size`. A single
+    /// grow step from the floor lands on `46422 * 1.618 == 75110`, which is
+    /// deliberately *not* the neighbouring heap-table entry `75113` that
+    /// `next_bin_vheap_size` produces; conflating the two reports block sizes
+    /// one entry away from OTP's.
+    #[test]
+    fn binary_vheap_resize_follows_otp_ratio_bands_not_the_table() {
+        // Above 75%, but only far enough for one grow step: 50000/3 == 16666
+        // exceeds 46422/4 == 11605, and after growing to 75110 the band clears
+        // because 16666 is below 75110/4 == 18777.
+        assert_eq!(do_next_bin_vheap_size(50_000, BIN_VH_MIN_SIZE), 75110);
+        assert_ne!(
+            do_next_bin_vheap_size(50_000, BIN_VH_MIN_SIZE),
+            next_bin_vheap_size(50_000),
+            "the table and the ratio band must not be conflated",
+        );
+        // Further above the band, the loop keeps growing rather than stopping
+        // after one step: 65536 needs two.
+        assert_eq!(do_next_bin_vheap_size(65_536, BIN_VH_MIN_SIZE), 121_527);
+        // Between 25% and 75%: hold.
+        assert_eq!(do_next_bin_vheap_size(50_000, 100_000), 100_000);
+        // Below 25%: halve.
+        assert_eq!(do_next_bin_vheap_size(1_000, 100_000), 50_000);
+        // Empty: halve from wherever it was.
+        assert_eq!(do_next_bin_vheap_size(0, 100_000), 50_000);
+        // The grow loop iterates until the band clears rather than growing once.
+        let grown = do_next_bin_vheap_size(1_000_000, BIN_VH_MIN_SIZE);
+        assert!(
+            grown / 4 >= 1_000_000 / 3,
+            "grow must continue until occupancy is back inside the band, got {grown}",
+        );
     }
 
     #[test]

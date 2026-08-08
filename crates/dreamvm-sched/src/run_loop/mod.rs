@@ -213,19 +213,30 @@ fn absolute_deadline(now: u64, relative_ms: Option<u64>) -> Option<u64> {
 /// exhaust the logical BEAM block while the region itself is still below its
 /// limit. That ordinary allocation-pressure edge carries no instruction
 /// reservation and must still collect before the process is resumed.
+///
+/// `binary_vheap_full` mirrors OTP's `off_heap.overhead > bin_vheap_sz` term in
+/// `erl_gc.h`'s `ERTS_IS_GC_DESIRED_INTERNAL`. A refc binary costs a fixed
+/// handful of heap words no matter how large its payload, so without this term
+/// a process can hold megabytes of binary while every other condition reports a
+/// nearly-empty heap -- and nothing ever asks it to collect.
 #[inline]
 fn should_collect_at_boundary(
     young_full: bool,
     allocation_pressure: bool,
     explicit_gc: bool,
     heap_capacity_request: bool,
+    binary_vheap_full: bool,
 ) -> bool {
-    young_full || allocation_pressure || explicit_gc || heap_capacity_request
+    young_full || allocation_pressure || explicit_gc || heap_capacity_request || binary_vheap_full
 }
 
 struct RunningGcSnapshot {
     heap_before_gc: usize,
     young_limit: usize,
+    /// Whether the process's off-heap binary payload has passed its virtual-heap
+    /// limit. Read here so the `will_gc` prediction can mirror the later
+    /// boundary decision without re-borrowing the process.
+    binary_vheap_full: bool,
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
     tracer: Option<DreamPid>,
@@ -249,6 +260,7 @@ impl Default for RunningGcSnapshot {
         Self {
             heap_before_gc: 0,
             young_limit: usize::MAX,
+            binary_vheap_full: false,
             gc_request: None,
             trace_flags: 0,
             tracer: None,
@@ -3109,6 +3121,7 @@ impl Scheduler {
                     .map(|p| RunningGcSnapshot {
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
+                        binary_vheap_full: p.heap.binary_vheap_full(),
                         gc_request: p.flags.gc_request,
                         // Masked by `sensitive` so the `gc_minor/major` trace
                         // events are suppressed for a sensitive process, matching
@@ -3166,6 +3179,7 @@ impl Scheduler {
                     allocation_pressure,
                     gc_snapshot.gc_request.is_some(),
                     heap_capacity_request.is_some(),
+                    gc_snapshot.binary_vheap_full,
                 );
                 #[cfg(not(feature = "unsafe-arena"))]
                 let predicted_heap_full = gc_snapshot
@@ -3176,7 +3190,8 @@ impl Scheduler {
                 let will_gc = allocation_pressure
                     || heap_capacity_request.is_some()
                     || gc_snapshot.gc_request.is_some()
-                    || predicted_heap_full;
+                    || predicted_heap_full
+                    || gc_snapshot.binary_vheap_full;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     emit_gc_event(
@@ -3363,6 +3378,7 @@ impl Scheduler {
                             allocation_pressure,
                             explicit_gc.is_some(),
                             heap_capacity_request.is_some(),
+                            proc.heap.binary_vheap_full(),
                         ) {
                             break 'gc_scope false;
                         }
@@ -3401,6 +3417,17 @@ impl Scheduler {
                         #[cfg(feature = "test-observability")]
                         let root_report = inventory.report();
 
+                        // Read the binary virtual heap BEFORE the safe model's
+                        // root push, for two reasons. It is the value the
+                        // `will_gc` prediction above mirrors, keeping the
+                        // start/end trace pair balanced. And the push is a
+                        // modelling artifact -- deep clones of terms whose
+                        // payload was already charged when it was allocated --
+                        // so charging it again would inflate the budget the
+                        // collection is about to reset. The arena does no push,
+                        // so the two points coincide there.
+                        let binary_vheap_full = proc_heap.binary_vheap_full();
+
                         // Push the root terms into the young generation. This is
                         // equivalent to BEAM's `test_heap` instruction pre-allocating
                         // space: BEAM stores its terms on the heap before executing;
@@ -3425,6 +3452,7 @@ impl Scheduler {
                             allocation_pressure,
                             explicit_gc.is_some(),
                             heap_capacity_request.is_some(),
+                            binary_vheap_full,
                         );
                         if should_gc {
                             #[cfg(feature = "test-observability")]
@@ -5242,12 +5270,19 @@ mod gc_boundary_tests {
 
     #[test]
     fn ordinary_combined_allocation_pressure_collects_without_a_reservation() {
-        assert!(should_collect_at_boundary(false, true, false, false));
+        assert!(should_collect_at_boundary(false, true, false, false, false));
     }
 
     #[test]
     fn a_quiet_boundary_does_not_collect() {
-        assert!(!should_collect_at_boundary(false, false, false, false));
+        assert!(!should_collect_at_boundary(false, false, false, false, false));
+    }
+
+    /// OTP's `off_heap.overhead > bin_vheap_sz` term: off-heap binary payload
+    /// alone must force a collection, with every heap-word condition quiet.
+    #[test]
+    fn a_full_binary_virtual_heap_collects_on_its_own() {
+        assert!(should_collect_at_boundary(false, false, false, false, true));
     }
 }
 

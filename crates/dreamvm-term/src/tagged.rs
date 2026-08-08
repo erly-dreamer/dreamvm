@@ -584,6 +584,11 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
             &b,
             crate::storage_observation::BoxedStorage::LocalRc,
         );
+        // Classify the off-heap binary payload BEFORE the move into the `Rc`:
+        // the ledger records it at registration so it travels with the record
+        // through promotion, and a surviving box's payload is then known
+        // without re-walking the term graph at collection time.
+        let binary_words = shallow_refc_binary_words(&b);
         let addr = std::rc::Rc::into_raw(std::rc::Rc::new(b)).expose_provenance() as u64;
         debug_assert_eq!(
             addr & (TAG_MASK | BOXED_ATOMIC_FLAG),
@@ -599,9 +604,37 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
         crate::arena::account_young_box_alloc(
             boxed_addr(word),
             term.shallow_heap_word_size() as usize,
+            binary_words,
         );
         word
     }
+}
+
+/// Off-heap refc binary payload retained by this box itself, in BEAM words.
+///
+/// The arena's per-box analogue of OTP's `MSO(p).overhead` contribution: each
+/// refcounted binary header charges `orig_size / sizeof(Eterm)`, the *whole*
+/// retained allocation rather than the visible subrange, because that is what
+/// dropping the box would release. A value under OTP's on-heap threshold lives
+/// in the heap proper, charges nothing here, and is already covered by the
+/// ordinary word budget.
+///
+/// SHALLOW by the same reasoning as [`Term::shallow_heap_word_size`]: a nested
+/// binary is reached through its own box, which registers its own allocation, so
+/// a recursive walk would double count. Every non-binary shape contributes 0.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+fn shallow_refc_binary_words(b: &Boxed) -> usize {
+    /// Bytes per BEAM word on the supported 64-bit targets: the
+    /// `sizeof(Eterm)` divisor OTP applies when charging binary overhead.
+    const BEAM_WORD_BYTES: usize = 8;
+
+    let info = match b {
+        Boxed::Binary(data) => data.refc_info(),
+        Boxed::BitBinary(bits) => bits.refc_info(),
+        _ => return 0,
+    };
+    info.map_or(0, |info| info.size / BEAM_WORD_BYTES)
 }
 
 /// `Box`-RAII variant of [`boxed_alloc`] (flip OFF -- the default + `safe-cons-box`).

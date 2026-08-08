@@ -4790,7 +4790,9 @@ fn bif_process_flag(
                         error_logger = is_atom_named(v, "true");
                     }
                     // `include_shared_binaries` accepted but not acted on
-                    // (DREAM has no separate binary vheap at v0.6).
+                    // (DREAM's `max_heap_size` check does not yet add the binary
+                    // virtual heap to the total, OTP's
+                    // `MAX_HEAP_SIZE_INCLUDE_OH_BINS` term).
                 }
                 proc.flags.max_heap_size = size;
                 proc.flags.max_heap_size_kill = kill;
@@ -4854,17 +4856,15 @@ fn bif_process_flag(
         // `process_flag(min_bin_vheap_size, N)` -- minimum binary virtual heap size.
         //
         // OTP: `bif.c::process_flag_2` `am_min_bin_vheap_size` arm.
-        // In BEAM the binary vheap is separate from the process heap; DREAM has
-        // no separate vheap at v0.6 (binaries live on the process heap).
-        // Stored for honest read-back and as a spawn hint for future vheap support.
+        // In BEAM the binary vheap is separate from the process heap, and so it
+        // is in DREAM: binaries above OTP's on-heap threshold are
+        // `Arc<[u8]>`-backed off-heap payload charged to `ProcessHeap`'s binary
+        // virtual heap. This flag is that heap's FLOOR, so it is applied to the
+        // heap here as well as stored for read-back -- raising it must raise the
+        // live limits immediately, not wait for the next collection.
         //
         // OTP clamps any requested value below `BIN_VH_MIN_SIZE` to that floor
-        // and rounds values >= the floor up via `erts_next_heap_size`. DREAM
-        // enforces the clamp (the dominant BEAM-compat constraint) but stores
-        // the rounded Fibonacci value for values >= BIN_VH_MIN_SIZE (the
-        // `erts_next_heap_size` rounding is handled by the GC heap's growth
-        // table; storing the raw rounded value from HEAP_SIZES is deferred
-        // until a consumer of the exact Fibonacci boundary arises).
+        // and rounds values >= the floor up via `erts_next_heap_size`.
         //
         // OTP source: `bif.c::process_flag_2` `am_min_bin_vheap_size`:
         //   if (i < BIN_VH_MIN_SIZE) BIF_P->min_vheap_size = BIN_VH_MIN_SIZE;
@@ -4878,7 +4878,9 @@ fn bif_process_flag(
         // OTP floors at BIN_VH_MIN_SIZE then rounds UP to the next heap-size
         // table entry via `erts_next_heap_size(i, 0)` (NOT a raw store): e.g.
         // 50000 -> 75113. `next_bin_vheap_size` does both.
-        proc.flags.min_bin_vheap_size = dreamvm_gc::next_bin_vheap_size(n);
+        let rounded = dreamvm_gc::next_bin_vheap_size(n);
+        proc.flags.min_bin_vheap_size = rounded;
+        proc.heap.set_min_bin_vheap_size(rounded);
         Ok(Term::from(prev as i64))
     } else if is_atom_named(&flag, "message_queue_data") {
         // `message_queue_data` controls whether mailbox messages are counted
@@ -5481,8 +5483,8 @@ fn bif_process_info(
         // - `minor_gcs`: minor GC count since last major sweep.
         // - `fullsweep_after`: max minor GCs before a forced major sweep.
         // - `min_heap_size`: initial/minimum heap capacity.
-        // - `min_bin_vheap_size`: minimum binary virtual heap size (DREAM: same
-        //   as `min_heap_size`; no separate binary vheap at v0.6).
+        // - `min_bin_vheap_size`: minimum binary virtual heap size -- the floor
+        //   under both of the process heap's binary virtual-heap limits.
         // - `max_heap_size`: the `max_heap_size` map (or the integer 0 when unset).
         //
         // The list ORDER is load-bearing for BEAM-compat. OTP builds the
@@ -5728,8 +5730,9 @@ fn bif_process_info(
     } else if is_atom_named(&key, "min_bin_vheap_size") {
         // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
         // OTP source: `erl_bif_info.c:2006` `ERTS_PI_IX_MIN_BIN_VHEAP_SIZE`.
-        // Real-impl: `flags.min_bin_vheap_size` is tracked for process_flag
-        // read-back; DREAM has no separate binary vheap at v0.6.
+        // Real-impl: `flags.min_bin_vheap_size` is the configured floor under
+        // the process heap's binary virtual-heap limits (see `process_flag/2`).
+        // OTP reports the configured minimum here, NOT the current block size.
         let n = proc.flags.min_bin_vheap_size as i64;
         Ok(Term::tuple(vec![key, Term::int(n)]))
     } else if is_atom_named(&key, "max_heap_size") {
@@ -5774,6 +5777,16 @@ fn bif_process_info(
         //                          no separate high-water mark, so the live young count is the
         //                          tightest analogue -- both bound the post-minor-GC survivors)
         //
+        //   bin_vheap_size           <- ProcessHeap::bin_vheap        (MSO(p).overhead)
+        //   bin_vheap_block_size     <- ProcessHeap::bin_vheap_size   (p->bin_vheap_sz)
+        //   bin_old_vheap_size       <- ProcessHeap::bin_old_vheap    (p->bin_old_vheap)
+        //   bin_old_vheap_block_size <- ProcessHeap::bin_old_vheap_size (p->bin_old_vheap_sz)
+        //     DREAM's binaries above OTP's on-heap threshold are `Arc<[u8]>`-backed
+        //     off-heap payload, tracked in a real two-generation binary virtual
+        //     heap that the collector triggers on. `bin_vheap_block_size` is the
+        //     CURRENT limit, not the `min_bin_vheap_size` floor -- OTP reports
+        //     `p->bin_vheap_sz`, which a collection resizes.
+        //
         // Bounded, with reason (no exact DREAM analogue; documented on
         // `dreamvm_process::GcInfoSnapshot`, the SAME mapping the interpreter's
         // self()-path uses so self and cross-process reads agree):
@@ -5782,11 +5795,6 @@ fn bif_process_info(
         //   stack_size               <- 0 (the BEAM E-region lives in ProcessImpl at layer 7,
         //                                not reachable cross-process -- same bound as the
         //                                `stack_size` key; the self()-path threads `y_top`)
-        //   bin_vheap_block_size     <- min_bin_vheap_size (the configured floor is the closest
-        //                                faithful "block size" DREAM reports; mirrors the interp)
-        //   bin_vheap_size           <- 0 \  DREAM stores binaries inline in `Repr::Binary`;
-        //   bin_old_vheap_size       <- 0  | there is no separate binary virtual heap split
-        //   bin_old_vheap_block_size <- 0 /  into vheap generations.
         //
         // OTP source: `erts/emulator/beam/erl_gc.c::erts_process_gc_info`
         // (the `tags[]` / `values[]` arrays), reached via `erl_bif_info.c`
@@ -5798,7 +5806,10 @@ fn bif_process_info(
         // `recent_size` <- young live count: DREAM has no HIGH_WATER mark, so the
         // young generation IS the recently-allocated set (per GcInfoSnapshot).
         let recent_size = heap_size;
-        let bin_vheap_block_size = proc.flags.min_bin_vheap_size as i64;
+        let bin_vheap_size = proc.heap.bin_vheap() as i64;
+        let bin_vheap_block_size = proc.heap.bin_vheap_size() as i64;
+        let bin_old_vheap_size = proc.heap.bin_old_vheap() as i64;
+        let bin_old_vheap_block_size = proc.heap.bin_old_vheap_size() as i64;
 
         let items = vec![
             Term::tuple(vec![
@@ -5817,13 +5828,22 @@ fn bif_process_info(
                 Term::int(old_heap_size),
             ]),
             Term::tuple(vec![cached_atom!("heap_size"), Term::int(heap_size)]),
-            Term::tuple(vec![cached_atom!("bin_vheap_size"), Term::int(0)]),
+            Term::tuple(vec![
+                cached_atom!("bin_vheap_size"),
+                Term::int(bin_vheap_size),
+            ]),
             Term::tuple(vec![
                 cached_atom!("bin_vheap_block_size"),
                 Term::int(bin_vheap_block_size),
             ]),
-            Term::tuple(vec![cached_atom!("bin_old_vheap_size"), Term::int(0)]),
-            Term::tuple(vec![cached_atom!("bin_old_vheap_block_size"), Term::int(0)]),
+            Term::tuple(vec![
+                cached_atom!("bin_old_vheap_size"),
+                Term::int(bin_old_vheap_size),
+            ]),
+            Term::tuple(vec![
+                cached_atom!("bin_old_vheap_block_size"),
+                Term::int(bin_old_vheap_block_size),
+            ]),
         ];
         let gci_list = terms_to_list(items);
         Ok(Term::tuple(vec![key, gci_list]))
@@ -8715,8 +8735,10 @@ fn bif_resume_process_1(
 ///   `erlang:process_info(self(), max_heap_size)` ->
 ///   `{max_heap_size, #{error_logger => true, include_shared_binaries => false, kill => true, size => 0}}`
 ///
-/// DREAM has no separate binary vheap at v0.6, so `include_shared_binaries`
-/// is always `false`. The key must be present to match OTP's 4-key shape.
+/// `include_shared_binaries` is always `false`: DREAM tracks a binary virtual
+/// heap, but its `max_heap_size` check does not yet fold the off-heap binary
+/// total into the compared size (OTP's `MAX_HEAP_SIZE_INCLUDE_OH_BINS`). `false`
+/// is also OTP's default. The key must be present to match OTP's 4-key shape.
 /// Callers (Erlang observer, crash reports, `max_heap_size` round-trip via
 /// `process_flag`) pattern-match or `maps:get` on the map; a missing key
 /// would cause subtle failures when code inspects `include_shared_binaries`.
@@ -8732,8 +8754,9 @@ fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term 
         (cached_atom!("size"), Term::from(size as i64)),
         (cached_atom!("kill"), bool_atom(kill)),
         (cached_atom!("error_logger"), bool_atom(error_logger)),
-        // `include_shared_binaries` is always false (no binary vheap at v0.6);
-        // the key must be present to match OTP's 4-key map shape.
+        // `include_shared_binaries` is always false (DREAM's max_heap_size
+        // check does not fold in the binary virtual heap; `false` is also OTP's
+        // default). The key must be present to match OTP's 4-key map shape.
         // OTP erl_gc.c::erts_max_heap_size_map line 3776.
         (cached_atom!("include_shared_binaries"), bool_atom(false)),
     ])

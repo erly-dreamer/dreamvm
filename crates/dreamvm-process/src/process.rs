@@ -902,15 +902,19 @@ impl PurgeReturnShape {
 /// - `mbuf_size` -> `0`: DREAM has no off-heap message-buffer (`MBUF`) chain.
 /// - `recent_size` -> `young_len`: DREAM has no `HIGH_WATER` mark; the young
 ///   generation is the "recently allocated" set by construction.
-/// - `bin_vheap_size` -> `0`, `bin_old_vheap_size` -> `0`,
-///   `bin_old_vheap_block_size` -> `0`: DREAM does not track a separate binary
-///   virtual heap; refc-binary accounting is not split into vheap generations.
-/// - `bin_vheap_block_size` -> `min_bin_vheap_size`: the configured floor is the
-///   closest "block size" DREAM can report.
 ///
 /// The exact-analogue values: `heap_block_size` = young capacity,
 /// `old_heap_block_size` = old capacity, `heap_size` = young length,
 /// `old_heap_size` = old length, `stack_size` = `y_top` (threaded by the interp).
+///
+/// The binary virtual heap is a real, tracked budget: DREAM's binaries are
+/// `Arc<[u8]>`-backed off-heap payload, and [`ProcessHeap`] accumulates the
+/// retained size per OTP's `orig_size / sizeof(Eterm)` rule, splits it into a
+/// young and a promoted generation, and collects on it. The four keys map
+/// directly onto OTP's `erts_process_gc_info` values: `bin_vheap_size` <-
+/// `MSO(p).overhead`, `bin_vheap_block_size` <- `p->bin_vheap_sz`,
+/// `bin_old_vheap_size` <- `p->bin_old_vheap`, `bin_old_vheap_block_size` <-
+/// `p->bin_old_vheap_sz`.
 #[derive(Debug, Clone, Copy)]
 pub struct GcInfoSnapshot {
     /// Old-generation capacity (OTP `OLD_Hend - OLD_HEAP`): `heap.old_limit()`.
@@ -926,9 +930,19 @@ pub struct GcInfoSnapshot {
     /// Young-generation live word count (OTP `HEAP_TOP - HEAP_START`):
     /// `heap.young_len()`.
     pub heap_size: usize,
-    /// Configured minimum binary virtual-heap size, the closest "block size"
-    /// DREAM reports for `bin_vheap_block_size`.
-    pub min_bin_vheap_size: usize,
+    /// Young off-heap binary payload in BEAM words (OTP `MSO(p).overhead`):
+    /// `heap.bin_vheap()`.
+    pub bin_vheap_size: usize,
+    /// Young binary virtual-heap limit (OTP `p->bin_vheap_sz`):
+    /// `heap.bin_vheap_size()`. This is the current block size, not the
+    /// configured `min_bin_vheap_size` floor.
+    pub bin_vheap_block_size: usize,
+    /// Promoted off-heap binary payload (OTP `p->bin_old_vheap`):
+    /// `heap.bin_old_vheap()`.
+    pub bin_old_vheap_size: usize,
+    /// Promoted binary virtual-heap limit (OTP `p->bin_old_vheap_sz`):
+    /// `heap.bin_old_vheap_size()`.
+    pub bin_old_vheap_block_size: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,11 +1447,16 @@ pub struct ProcessFlags {
 
     /// `process_flag(min_bin_vheap_size, N)`: minimum binary virtual heap size.
     ///
-    /// In BEAM, binaries larger than 64 bytes live on a shared binary heap
-    /// (the "binary vheap") and are reference-counted; the virtual heap size
-    /// tracks how much binary data the process references. DREAM does not
-    /// maintain a separate binary vheap; this flag is stored for read-back but
-    /// has no GC effect.
+    /// In BEAM, binaries larger than 64 bytes live off the process heap and are
+    /// reference-counted; the virtual heap size tracks how much binary payload
+    /// the process references. DREAM models the same split (`Arc<[u8]>`-backed
+    /// payload, charged at `orig_size / sizeof(Eterm)`), so this flag is the
+    /// FLOOR under both of [`ProcessHeap`]'s virtual-heap limits: it is applied
+    /// to the heap at spawn and whenever `process_flag/2` changes it, and a
+    /// collection never resizes a limit below it.
+    ///
+    /// Stored already rounded through `erts_next_heap_size`, matching what OTP
+    /// reports back from `process_info(min_bin_vheap_size)`.
     ///
     /// OTP: `min_vheap_size`.
     pub min_bin_vheap_size: usize,
@@ -4605,6 +4624,17 @@ impl Process {
         if let Some(fsa) = effective_fsa {
             heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
         }
+        // Per-spawn min_bin_vheap_size takes precedence over the VM-wide
+        // default. The heap owns the live virtual-heap limits, so the floor has
+        // to reach it here or a process spawned with a raised minimum would
+        // collect at the default one until its first collection resized.
+        let min_bin_vheap_size = opts
+            .min_bin_vheap_size
+            .unwrap_or(defaults.min_bin_vheap_size);
+        // The heap's floor is a real GC limit, so it takes the OTP-rounded
+        // value (`erts_next_heap_size`, floored at `BIN_VH_MIN_SIZE`) even
+        // where the `spawn_opt` read-back stores what the caller asked for.
+        heap.set_min_bin_vheap_size(dreamvm_gc::next_bin_vheap_size(min_bin_vheap_size));
         Self {
             pid,
             identity_domain: identity_domain.clone(),
@@ -4614,10 +4644,7 @@ impl Process {
             unlink_id_counter: AtomicU64::new(1),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
-                // Per-spawn min_bin_vheap_size takes precedence over VM-wide default.
-                min_bin_vheap_size: opts
-                    .min_bin_vheap_size
-                    .unwrap_or(defaults.min_bin_vheap_size),
+                min_bin_vheap_size,
                 fullsweep_after: effective_fsa,
                 priority: opts.priority.unwrap_or(ProcessPriority::Normal),
                 // Per-spawn max_heap_size takes precedence; otherwise fall back
@@ -5098,11 +5125,12 @@ impl Process {
     /// Snapshot the layer-6 GC counters for
     /// `process_info(Pid, garbage_collection_info)`.
     ///
-    /// Gathers the heap-derived values from this process's [`ProcessHeap`] plus
-    /// the configured `min_bin_vheap_size`. The interp threads `y_top` alongside
-    /// for the one element (`stack_size`) that lives at layer 7, then builds the
-    /// OTP-ordered 11-key proplist. See [`GcInfoSnapshot`] for the per-key OTP
-    /// mapping and the documented approximations.
+    /// Gathers the heap-derived values from this process's [`ProcessHeap`],
+    /// including both binary virtual-heap generations and their limits. The
+    /// interp threads `y_top` alongside for the one element (`stack_size`) that
+    /// lives at layer 7, then builds the OTP-ordered 11-key proplist. See
+    /// [`GcInfoSnapshot`] for the per-key OTP mapping and the documented
+    /// approximations.
     pub fn gc_info_snapshot(&self) -> GcInfoSnapshot {
         GcInfoSnapshot {
             old_heap_block_size: self.heap.old_limit(),
@@ -5110,7 +5138,10 @@ impl Process {
             recent_size: self.heap.young_len(),
             old_heap_size: self.heap.old_len(),
             heap_size: self.heap.young_len(),
-            min_bin_vheap_size: self.flags.min_bin_vheap_size,
+            bin_vheap_size: self.heap.bin_vheap(),
+            bin_vheap_block_size: self.heap.bin_vheap_size(),
+            bin_old_vheap_size: self.heap.bin_old_vheap(),
+            bin_old_vheap_block_size: self.heap.bin_old_vheap_size(),
         }
     }
 
@@ -6067,19 +6098,24 @@ mod tests {
         // continuation stack to its interpreter owner then removed one inline
         // `Vec` (24 bytes), leaving 824 / 832 bytes. The integrated erly
         // representation compaction removed another 40 bytes from both builds,
-        // leaving 784 / 792 bytes. Pin the measured footprints exactly: additive
-        // hot fields need an intentional update to this guard, while cold fields
-        // should land behind `rare`.
+        // leaving 784 / 792 bytes. The binary virtual heap then added five words
+        // to the inline `ProcessHeap` (young and promoted payload, their two
+        // limits, and the `min_bin_vheap_size` floor), taking this to 824 / 832.
+        // Those are deliberately hot: the slot-boundary collect decision reads
+        // them on every yield, exactly as OTP reads `off_heap.overhead` and
+        // `bin_vheap_sz` in `ERTS_IS_GC_DESIRED`. Pin the measured footprints
+        // exactly: additive hot fields need an intentional update to this guard,
+        // while cold fields should land behind `rare`.
         #[cfg(not(feature = "unsafe-arena"))]
         assert_eq!(
-            size, 784,
+            size, 824,
             "a field changed the default Process hot-record footprint; land \
              cold state on ProcessRareState (via Process::rare_mut) rather than \
              taxing every spawn, every Process::drop, and the hot cache lines"
         );
         #[cfg(feature = "unsafe-arena")]
         assert_eq!(
-            size, 792,
+            size, 832,
             "a field changed the unsafe-arena Process hot-record footprint; \
              land cold state on ProcessRareState (via Process::rare_mut) rather \
              than taxing every spawn, every Process::drop, and the hot cache lines"

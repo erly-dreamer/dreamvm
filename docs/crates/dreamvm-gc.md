@@ -295,6 +295,22 @@ The size policy follows the pinned 64-bit OTP reference:
 - `next_bin_vheap_size` applies the OTP floor and table rounding;
 - a new or fully swept heap has no old-generation allocation.
 
+A second budget covers off-heap binary payload. A refcounted binary occupies a
+fixed handful of heap words no matter how many bytes it retains, so the heap
+limit alone cannot notice a process holding megabytes of binary. Each generation
+therefore also accumulates the retained payload in BEAM words, matching OTP's
+`orig_size / sizeof(Eterm)` rule and OTP's on-heap threshold. `bin_vheap` covers
+the young generation and `bin_old_vheap` the promoted one. Passing the young
+limit makes a collection desired at the next slot boundary; reaching the
+promoted limit escalates the next minor to a major, because only a full sweep
+releases promoted payload. Both limits are floored at `min_bin_vheap_size`,
+which spawn options and `process_flag/2` apply to the heap directly. The
+snapshot collector charges whole values as they are allocated; the arena
+classifies each box at its allocation point and carries the figure in the
+region's allocation ledger, so promotion and reclamation move it for free.
+`process_info(Pid, garbage_collection_info)` reports both generations and both
+limits.
+
 Limits are logical collection thresholds rather than Rust allocation
 capacities. The arena uses BEAM heap words throughout: two words per cons cell
 plus each process-owned box's shallow footprint. Nested allocations register

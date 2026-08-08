@@ -1656,8 +1656,9 @@ fn process_info_garbage_collection_min_bin_vheap_size_is_bin_vh_min_size() {
 /// OTP 29.0.5 probe:
 ///   {garbage_collection_info, [{..., {bin_vheap_block_size, 46422}, ...}]}
 ///
-/// DREAM maps `bin_vheap_block_size` to `flags.min_bin_vheap_size`. Fixing the
-/// default to 46422 also fixes this value.
+/// DREAM maps `bin_vheap_block_size` to the process heap's live `bin_vheap_sz`
+/// (OTP reports the current block size, not the configured floor). A fresh
+/// process starts at `BIN_VH_MIN_SIZE`, so the two coincide here.
 #[test]
 fn process_info_garbage_collection_info_bin_vheap_block_size_is_bin_vh_min_size() {
     let bt = ProcessBifTable::new();
