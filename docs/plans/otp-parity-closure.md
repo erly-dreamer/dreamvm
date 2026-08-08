@@ -78,15 +78,15 @@ separable. The binary-heap and port packages both touch
 
 ### Register hygiene
 
-- [ ] Add the off-heap binary trigger as an ADDRESS row and post-fullsweep sizing
+- [x] Add the off-heap binary trigger as an ADDRESS row and post-fullsweep sizing
   as a DEFERRED row beside the `min_heap_size` row it matches.
-- [ ] Reclassify `length/1`/gc_bif non-trapping and the debugger substrate from
+- [x] Reclassify `length/1`/gc_bif non-trapping and the debugger substrate from
   DEFERRED to ADDRESS. Both are blocked on internal substrate, not on an external
   constraint, and DEFERRED is reserved for the latter.
-- [ ] Correct the version-stamp backlog entry: `check-version-stamps` and
+- [x] Correct the version-stamp backlog entry: `check-version-stamps` and
   `regen-canonical` have landed and are wired into preflight; only the deferred
   matrix tier remains.
-- [ ] Correct the stale collector status in the runtime architecture plan and in
+- [x] Correct the stale collector status in the runtime architecture plan and in
   `plan.md`. The term and heap kernel migration contract selects moving
   collection; those two pages still describe it as an open tournament.
 
@@ -100,17 +100,17 @@ off-heap binaries while allocating little on-heap — sockets, file I/O, binary
 messaging — never reaches its young limit, never collects, and accumulates
 shared binary payloads without bound.
 
-- [ ] Account per-process off-heap binary overhead as *owner-level external
+- [x] Account per-process off-heap binary overhead as *owner-level external
   payload* overhead, matching the external manifest shape the term and heap
   kernel migration already selects, rather than as a process-heap region number.
-- [ ] Wire the trigger into the existing collection entry points beside the young
+- [x] Wire the trigger into the existing collection entry points beside the young
   limit, honouring `min_bin_vheap_size` and the old-generation binary heap.
-- [ ] Report real values from `process_info` and the garbage-collection trace
+- [x] Report real values from `process_info` and the garbage-collection trace
   event, and correct the module comment asserting that DREAM has no separate
   binary virtual heap — shared binary payloads are reference-counted.
-- [ ] File the non-binary keys that the trace event zeroes while `process_info`
+- [x] File the non-binary keys that the trace event zeroes while `process_info`
   computes them as its own register row; the two paths currently disagree.
-- [ ] Lock with a differential: a process streaming binaries through a socket or
+- [x] Lock with a differential: a process streaming binaries through a socket or
   file shows bounded resident memory and OTP-matching growth.
 
 ### Post-fullsweep heap sizing
@@ -121,9 +121,9 @@ misquotes OTP's shrink constant. The sizing itself is an allocation strategy
 rather than parity surface, so it routes to the performance program's
 process-density gate; the honesty defect closes here.
 
-- [ ] Correct the OTP citation in the sizing comment and record the deviation as
+- [x] Correct the OTP citation in the sizing comment and record the deviation as
   a deliberate, unmeasured DEFERRED row.
-- [ ] File the constant as an input to the process-density gate. Do not measure it
+- [x] File the constant as an input to the process-density gate. Do not measure it
   in isolation: it is tuned against the current two-generation shape and must be
   re-derived under the selected compacting word heap regardless.
 
