@@ -11,6 +11,16 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+Map term ordering now follows BEAM: two maps compare by size, then by their
+key sets in ascending term order, then by their values in ascending key order,
+with all keys compared before any value. The previous comparator reached the
+values first and ordered atom keys by DREAM's intern index rather than by name,
+so two equal-size maps with different keys could sort backwards, silently
+reordering `lists:sort/1,2`, `lists:max/min`, `lists:merge`, `ordsets`,
+`gb_trees`, `gb_sets`, ETS `ordered_set` traversal, and every guard or
+comparison operator applied to maps. A live differential against pinned OTP
+29.0.5 drives each of those surfaces.
+
 Generated Mix release scripts can now select DREAM directly when assembled
 with `include_erts: false` and DREAM's compatibility directory first on the
 target `PATH`. The launcher treats `-boot_var` as init state instead of

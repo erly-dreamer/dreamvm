@@ -322,3 +322,36 @@ error instead of forwarding it. DREAM deviates deliberately (resilience over
 bug-for-bug): it returns the same `{error, {invalid, {ioctl_flag, _}}}` value
 `enc_ioctl_flags` built, and stays up. Pinned by
 `dream_socket_modern_ops_diff::dream_rejects_unencodable_sifflags_where_otp_crashes`.
+
+<a id="otp-cmp-term-map-order"></a>
+
+### `erts_internal:cmp_term/2` returns an intern-order-dependent sign for maps
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/utils.c`
+- **Found while:** fixing DREAM's map term ordering against OTP.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+`cmp_term/2` is `CMP_TERM`, i.e. `erts_cmp(A, B, 1, 0)`. In that exact mode
+`erts_cmp_compound`'s flat-map arm takes a shortcut its own comment justifies
+as equality-only ("We only care about equality so we can compare the maps as
+two term arrays") and compares the stored key tuple and stored value array
+positionally. Flat maps store their atom key run sorted by atom-table index, so
+the returned sign depends on the order the two atoms were interned in. Building
+`#{A => 1, Z => 9}` and `#{A => 2, Z => 1}` from two fresh atoms whose names
+are `aaa...` and `zzz...`, with `Z` interned first, gives
+`erts_internal:cmp_term(M1, M2) =:= 1` while `M1 < M2` is `true` and
+`lists:sort/1`, `ordsets`, `gb_trees`, and ETS `ordered_set` all place `M1`
+first; interning in the other order flips `cmp_term/2` to `-1` and leaves every
+other surface unchanged. The arithmetic path the operators use never leaks the
+index, because `compare_flatmap_atom_keys` resolves the index-sorted runs back
+to `erts_cmp_atoms` name order.
+
+`erts_internal:cmp_term/2` is documented as a total ordering and is used as a
+sort key by `maps:iterator(Map, ordered)`, `beam_types`, and
+`beam_core_to_ssa`, so the divergence is reachable from ordinary code whose map
+keys are themselves maps. The likely fix is to route the exact mode through the
+same order-faithful arm the arithmetic mode uses, or to restrict the shortcut to
+`eq_only` callers. DREAM uses one order-faithful map walk for both modes, so its
+`cmp_term/2` agrees with `<` on every pair; see
+[upstream footguns](upstream-footguns.md).

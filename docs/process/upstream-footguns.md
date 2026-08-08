@@ -582,3 +582,46 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `dreamvm-process/src/table.rs`.
 - **Real upstream bug?** No, except that the dead `opts_error > 1` guard
   actively misleads a reader into implementing a connection kill.
+
+## Map term ordering
+
+### `erts_internal:cmp_term/2` disagrees with `<` on maps
+
+- **Audit:** when pinning a map-ordering expectation, does the oracle call
+  `erts_internal:cmp_term/2` or the comparison operators? On maps the two can
+  return opposite signs for the same pair, and only the operators describe
+  what `lists:sort/1`, `ordsets`, `gb_trees`, `gb_sets`, and ETS
+  `ordered_set` do.
+- **What bit us:** `cmp_term/2` is `CMP_TERM`, i.e. `erts_cmp(A, B, 1, 0)`, the
+  *exact* mode. `erts_cmp_compound`'s flat-map arm short-circuits that
+  mode ("We only care about equality so we can compare the maps as two term
+  arrays") and compares the stored key tuple and the stored value array
+  positionally. A flat map stores its atom run sorted by atom-table index, so
+  the resulting sign depends on the VM's intern history. A pinned-OTP probe
+  built `#{A => 1, Z => 9}` and `#{A => 2, Z => 1}` from two fresh atoms; with
+  the name-late atom interned first, `cmp_term/2` returned `1` while `<`,
+  `lists:sort/1`, `gb_trees`, `ordsets`, and ETS `ordered_set` all ordered the
+  first map lower. Interning in the other order flipped `cmp_term/2` to `-1`
+  and left every other surface unchanged. The arithmetic path (`exact == 0`,
+  what the operators use) never leaks the index: `compare_flatmap_atom_keys`
+  walks the index-sorted runs only to find the atoms unique to one map and
+  then decides with `erts_cmp_atoms`, which is atom *name* order.
+- **Why it cannot be reproduced:** an atom-table index is a per-VM intern
+  artifact. No second implementation can reproduce OTP's, so an ordering that
+  consulted it would be untestable by construction, and it would contradict
+  OTP's own `<` on the same pair.
+- **DREAM behavior:** one comparator for both modes (size, then the key sets
+  in ascending term order, then the values in ascending key order), so
+  DREAM's `erts_internal:cmp_term/2` agrees with DREAM's `<` always, and with
+  OTP's `<` always. It therefore differs from OTP's `cmp_term/2` on exactly
+  the inputs where OTP's `cmp_term/2` differs from OTP's `<`.
+- **Where it leaks upstream:** `maps:iterator(Map, ordered)` sorts with
+  `erts_internal:cmp_term/2` (`lib/stdlib/src/maps.erl`), so an ordered
+  iterator over a map whose keys are themselves maps inherits the quirk;
+  `beam_types` and `beam_core_to_ssa` also use it as a sort key.
+- **Test:** `map_term_order_diff.erl` builds its `cmp/2` from the operators,
+  states why in a comment, and keeps `cmp_term/2` only for the numeric-key
+  probes where no atom run exists and the exact tie-break is the point.
+- **Real upstream bug?** Arguably yes: `cmp_term/2` is specified as a total
+  ordering and returns an intern-order-dependent sign for maps.
+- **Upstream status:** [reduced for reporting](upstream-issues.md#otp-cmp-term-map-order).

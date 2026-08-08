@@ -4,9 +4,25 @@
 //! satisfies the algebraic properties required of a total order.
 //!
 //! The term generator covers Int, Float, Atom, Nil, Tuple, Cons cells, Fun,
-//! and a small fixed set of Pid, Ref, and Port values. Map and Binary are
-//! not generated here; their ordering is covered by the dedicated suites in
-//! `map_sort_invariant.rs` and the unit tests in `term.rs`.
+//! Map, and a small fixed set of Pid, Ref, and Port values. Binary is not
+//! generated here.
+//!
+//! ## Map coverage
+//!
+//! Maps are generated at both representations (the flat sorted-pair form and,
+//! via a filler-padded strategy, the hash-array form past the 32-entry limit)
+//! and are checked twice: once by the order laws below, and once against an
+//! independent model of the BEAM rule -- size, then the key sets in ascending
+//! term order, then the values in ascending key order. One model property
+//! draws its two maps independently, for reach; the other draws them at the
+//! same size, which is where the key and value phases are forced to decide.
+//!
+//! The generated atom keys are interned in the reverse of their name order, so
+//! each one's process-global registry index contradicts its name rank. That is
+//! what lets the model properties tell atom-name order apart from an internal
+//! index order: a comparator that consulted the index fails both of them.
+//! Map construction invariants live in `map_sort_invariant.rs` and the
+//! OTP-pinned vectors in `map_ordering_oracle.rs`.
 //!
 //! ## Fun coverage (C.7)
 //!
@@ -26,7 +42,7 @@
 //! dreamvm-bif-erlang C2 oracles. There is no standalone term-ordering
 //! oracle generator.
 
-use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid, Port, Ref, Term};
+use dreamvm_term::{AtomIndex, FunClosure, FunKind, Pid, Port, Ref, ReprView, Term};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -200,7 +216,80 @@ fn term_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
     )
         .prop_map(|(h, t)| Term::cons(h, t));
 
-    prop_oneof![leaf, tuple_strat, cons_strat].boxed()
+    prop_oneof![leaf, tuple_strat, cons_strat, map_strategy_depth(depth - 1)].boxed()
+}
+
+// ---------------------------------------------------------------------------
+// Map strategy
+// ---------------------------------------------------------------------------
+
+/// Keys drawn from a pool small enough that two generated maps often share
+/// most of their keys -- the shape where the key phase and the value phase
+/// actually decide something.
+///
+/// The atom keys are listed in the REVERSE of their name order and interned
+/// here in that order, so each one's process-global registry index is the
+/// opposite of its name rank. That disagreement is what lets the model
+/// property below tell atom-name order apart from an internal index order; a
+/// comparator that consulted the index would fail it. The pool also mixes
+/// ranks, so the atom run has neighbours on both sides.
+/// Atoms dominate the pool because they are the keys whose two candidate
+/// orders differ; the other ranks are there to give the atom run neighbours
+/// on both sides.
+fn map_key_strategy() -> impl Strategy<Value = Term> {
+    let atom_keys: Vec<Term> = ["zz", "yy", "mm", "bb", "aa"]
+        .iter()
+        .map(|name| Term::atom(name.parse::<erly_symbols::Atom>().expect("valid atom")))
+        .collect();
+
+    prop_oneof![
+        6 => (0..atom_keys.len()).prop_map(move |i| atom_keys[i].clone()),
+        1 => (0i64..3).prop_map(Term::int),
+        1 => Just(Term::float(1.0)),
+        1 => Just(Term::nil()),
+        1 => Just(Term::tuple(vec![Term::int(1)])),
+    ]
+}
+
+/// Maps of 0-6 entries whose values are arbitrary terms of the given depth.
+///
+/// `pad` promotes the map past `MAP_SMALL_MAP_LIMIT` with filler keys shared
+/// by every padded map, so the hash-array representation is exercised by the
+/// same properties without changing which keys actually decide a comparison.
+fn map_strategy_depth(depth: u32) -> impl Strategy<Value = Term> {
+    let value_strategy = if depth == 0 {
+        any::<i64>().prop_map(Term::from).boxed()
+    } else {
+        term_strategy_depth(depth).boxed()
+    };
+
+    (
+        prop::collection::vec((map_key_strategy(), value_strategy), 0..7),
+        any::<bool>(),
+    )
+        .prop_map(|(pairs, pad)| build_map(pairs, pad))
+}
+
+fn build_map(mut pairs: Vec<(Term, Term)>, pad: bool) -> Term {
+    if pad {
+        pairs.extend((100i64..140).map(|n| (Term::int(n), Term::int(n))));
+    }
+    Term::map_from_pairs(pairs)
+}
+
+/// Two maps built from the same entry count and the same padding decision.
+///
+/// Drawing the operands independently makes the size check decide most pairs,
+/// which hides both the key phase and the value phase. Sharing the length and
+/// the padding flag puts the interesting comparisons in reach; duplicate keys
+/// can still shrink one side, which is a size case the property also wants.
+fn same_size_map_pair() -> impl Strategy<Value = (Term, Term)> {
+    (1usize..5, any::<bool>()).prop_flat_map(|(size, pad)| {
+        let entries =
+            || prop::collection::vec((map_key_strategy(), (0i64..3).prop_map(Term::int)), size);
+        (entries(), entries())
+            .prop_map(move |(left, right)| (build_map(left, pad), build_map(right, pad)))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +369,148 @@ proptest! {
         prop_assert_eq!(cmp, std::cmp::Ordering::Equal,
             "cmp(t, t.clone()) should be Equal");
         prop_assert_eq!(t, t2, "t != t.clone() for the same term");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property: map ordering matches an independent model of the BEAM rule
+// ---------------------------------------------------------------------------
+
+/// The BEAM map rule, written out directly: size, then the key sets compared
+/// in ascending term order, then the values in ascending key order.
+///
+/// Compound structure (map, tuple, list) is modelled so a nested map is
+/// checked by the model rather than by the implementation under test; leaves
+/// delegate to `Term::cmp`, whose non-map arms are pinned by
+/// `term_ordering_differential.rs`.
+fn model_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    match (model_pairs(a), model_pairs(b)) {
+        (Some(mut left), Some(mut right)) => {
+            let size = left.len().cmp(&right.len());
+            if size != Ordering::Equal {
+                return size;
+            }
+            left.sort_by(|x, y| model_cmp(&x.0, &y.0));
+            right.sort_by(|x, y| model_cmp(&x.0, &y.0));
+            for (x, y) in left.iter().zip(right.iter()) {
+                let keys = model_cmp(&x.0, &y.0);
+                if keys != Ordering::Equal {
+                    return keys;
+                }
+            }
+            for (x, y) in left.iter().zip(right.iter()) {
+                let values = model_cmp(&x.1, &y.1);
+                if values != Ordering::Equal {
+                    return values;
+                }
+            }
+            Ordering::Equal
+        }
+        (Some(_), None) | (None, Some(_)) => a.cmp(b),
+        (None, None) => match (a.view(), b.view()) {
+            (ReprView::Tuple(left), ReprView::Tuple(right)) => left
+                .len()
+                .cmp(&right.len())
+                .then_with(|| model_slice_cmp(left, right)),
+            (ReprView::Cons(left_head, left_tail), ReprView::Cons(right_head, right_tail)) => {
+                model_cmp(left_head, right_head).then_with(|| model_cmp(left_tail, right_tail))
+            }
+            _ => a.cmp(b),
+        },
+    }
+}
+
+fn model_slice_cmp(left: &[Term], right: &[Term]) -> std::cmp::Ordering {
+    for (x, y) in left.iter().zip(right.iter()) {
+        let element = model_cmp(x, y);
+        if element != std::cmp::Ordering::Equal {
+            return element;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// The map's associations, in whatever order the representation stores them.
+fn model_pairs(term: &Term) -> Option<Vec<(Term, Term)>> {
+    match term.view() {
+        ReprView::Map(pairs) => Some(pairs.as_slice().to_vec()),
+        ReprView::HamtMap(map) => Some(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+proptest! {
+    /// Independently drawn maps, which reach nesting and every rank of key and
+    /// value but are usually separated by size alone.
+    #[test]
+    fn map_ordering_matches_the_beam_rule(
+        a in map_strategy_depth(2),
+        b in map_strategy_depth(2),
+    ) {
+        prop_assert_eq!(a.cmp(&b), model_cmp(&a, &b),
+            "map comparison must follow size -> keys in term order -> values in key order");
+    }
+}
+
+proptest! {
+    /// The same rule where it actually bites: two maps of the same size, so
+    /// the key sequence and then the values have to decide.
+    #[test]
+    fn same_size_map_ordering_matches_the_beam_rule((a, b) in same_size_map_pair()) {
+        prop_assert_eq!(a.cmp(&b), model_cmp(&a, &b),
+            "equal-size maps must be ordered by their key sets in term order, \
+             then by their values in that key order");
+    }
+}
+
+proptest! {
+    /// A map's comparison verdict cannot depend on the order its pairs were
+    /// inserted in. This is what catches a comparator that walks the
+    /// representation's storage order instead of imposing key order.
+    #[test]
+    fn map_ordering_is_independent_of_insertion_order(
+        pairs in prop::collection::vec(
+            (map_key_strategy(), any::<i64>().prop_map(Term::from)),
+            0..7,
+        ),
+        rotation in 0usize..7,
+        other in map_strategy_depth(1),
+    ) {
+        // Rotation must not change WHICH associations the map holds, so drop
+        // duplicate keys first: `map_from_pairs` is last-value-wins, and a
+        // rotation would otherwise elect a different winner.
+        let mut seen: Vec<Term> = Vec::new();
+        let pairs: Vec<(Term, Term)> = pairs
+            .into_iter()
+            .filter(|(key, _)| {
+                if seen.contains(key) {
+                    false
+                } else {
+                    seen.push(key.clone());
+                    true
+                }
+            })
+            .collect();
+
+        let straight = Term::map_from_pairs(pairs.clone());
+        let rotated: Vec<(Term, Term)> = if pairs.is_empty() {
+            Vec::new()
+        } else {
+            let split = rotation % pairs.len();
+            pairs[split..].iter().chain(pairs[..split].iter()).cloned().collect()
+        };
+        let rotated = Term::map_from_pairs(rotated);
+
+        prop_assert_eq!(straight.cmp(&rotated), std::cmp::Ordering::Equal,
+            "the same associations in a different insertion order must compare equal");
+        prop_assert_eq!(straight.cmp(&other), rotated.cmp(&other),
+            "insertion order must not change how a map compares to a third term");
     }
 }
 

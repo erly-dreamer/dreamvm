@@ -16,12 +16,16 @@ fn atom(name: &str) -> Term {
     Term::atom(name.parse().expect("valid test atom"))
 }
 
-fn full_flat_map(first_atom: &Term, second_atom: &Term, atom_values: [i64; 2]) -> Term {
+/// A 32-entry map -- the flat-map limit -- whose last two keys are atoms.
+///
+/// `atom_values` is given in atom NAME order, which is the order map
+/// comparison walks the pairs in: `atom_values[0]` belongs to `early_name`.
+fn full_flat_map(early_name: &Term, late_name: &Term, atom_values: [i64; 2]) -> Term {
     let mut pairs: Vec<_> = (0..30)
         .map(|key| (Term::int(key), Term::int(key * 10)))
         .collect();
-    pairs.push((first_atom.clone(), Term::int(atom_values[0])));
-    pairs.push((second_atom.clone(), Term::int(atom_values[1])));
+    pairs.push((early_name.clone(), Term::int(atom_values[0])));
+    pairs.push((late_name.clone(), Term::int(atom_values[1])));
     Term::map_from_pairs(pairs)
 }
 
@@ -38,19 +42,20 @@ fn assert_no_allocations(stats: stats_alloc::Stats, operation: &str) {
 
 #[test]
 fn full_flat_map_value_operations_do_not_allocate() {
-    // Registry order deliberately opposes lexical storage order. Observable
-    // map comparison uses lexical atom order, so the second atom's value is
-    // compared first.
-    let first_atom = atom("dreamvm_f0026_z_first");
-    let second_atom = atom("dreamvm_f0026_a_second");
+    // Registry order deliberately opposes atom name order: the name-late atom
+    // is interned first and so holds the lower registry index. Map comparison
+    // follows the NAME, so the name-early atom controls the value verdict --
+    // and the flat-map path must reach it without allocating either way.
+    let late_name = atom("dreamvm_f0026_z_interned_first");
+    let early_name = atom("dreamvm_f0026_a_interned_second");
     assert!(
-        first_atom.as_atom().expect("atom").index() < second_atom.as_atom().expect("atom").index()
+        late_name.as_atom().expect("atom").index() < early_name.as_atom().expect("atom").index()
     );
 
-    let left = full_flat_map(&first_atom, &second_atom, [0, 1]);
-    let equal = full_flat_map(&first_atom, &second_atom, [0, 1]);
-    let smaller = full_flat_map(&first_atom, &second_atom, [1, 0]);
-    assert_eq!(left.cmp(&smaller), Ordering::Greater);
+    let left = full_flat_map(&early_name, &late_name, [0, 1]);
+    let equal = full_flat_map(&early_name, &late_name, [0, 1]);
+    let greater = full_flat_map(&early_name, &late_name, [1, 0]);
+    assert_eq!(left.cmp(&greater), Ordering::Less);
 
     let region = Region::new(GLOBAL);
     let ordering = black_box(&left).cmp(black_box(&equal));

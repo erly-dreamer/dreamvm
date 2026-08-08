@@ -436,6 +436,11 @@ static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold
 // Large-map iteration order and cross-path map equality.
 static MAP_LARGE_ITERATION_BEAM: &[u8] = include_bytes!("../fixtures/map_large_iteration.beam");
 static MAP_COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/map_compare.beam");
+// Map term-ordering differential: size, then keys in ascending term order,
+// then values in ascending key order, driven through `<`, `lists:sort/1`,
+// `ordsets`, `gb_trees`, `gb_sets`, and ETS `ordered_set`. `check/0` compares
+// `run/0` against the OTP 29.0.5 result the module carries.
+static MAP_TERM_ORDER_DIFF_BEAM: &[u8] = include_bytes!("../fixtures/map_term_order_diff.beam");
 // Map enumeration over a map whose keys are 2-tuples
 // (the Phoenix.Tracker.State.replicas shape) must yield {Key, Value}
 // association data via every path -- maps:fold/3, next/1, to_list/1, and the
@@ -1835,6 +1840,11 @@ static OTP_ETS_BEAM: &[u8] = include_bytes!("../fixtures/otp/ets.beam");
 static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
 static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
 static OTP_MAPS_BEAM: &[u8] = include_bytes!("../fixtures/otp/maps.beam");
+// Ordered containers built on BEAM term order; the map term-ordering
+// differential drives them to prove one comparator backs them all.
+static OTP_ORDSETS_BEAM: &[u8] = include_bytes!("../fixtures/otp/ordsets.beam");
+static OTP_GB_TREES_BEAM: &[u8] = include_bytes!("../fixtures/otp/gb_trees.beam");
+static OTP_GB_SETS_BEAM: &[u8] = include_bytes!("../fixtures/otp/gb_sets.beam");
 // Real OTP `dict`, including the `ets:foldl(..,dict:store(..),dict:new(),T)`
 // callback the Dialyzer code server runs (`ets_dict_to_dict/1`).
 static OTP_DICT_BEAM: &[u8] = include_bytes!("../fixtures/otp/dict.beam");
@@ -2037,6 +2047,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Selective-receive marker opcodes.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
+        "map_term_order_diff" => MAP_TERM_ORDER_DIFF_BEAM,
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
         // Large-map iteration order and cross-path equality.
         "map_large_iteration" => MAP_LARGE_ITERATION_BEAM,
@@ -2652,6 +2663,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_enum_tuplekey",
         "map_large_iteration",
         "map_ops_test",
+        "map_term_order_diff",
         "maps_advanced_diff",
         "maps_fold_throw_probe",
         "maps_iterator_fun",
@@ -2844,6 +2856,9 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "logger" => Some(OTP_LOGGER_BEAM),
         "lists" => Some(OTP_LISTS_BEAM),
         "maps" => Some(OTP_MAPS_BEAM),
+        "ordsets" => Some(OTP_ORDSETS_BEAM),
+        "gb_trees" => Some(OTP_GB_TREES_BEAM),
+        "gb_sets" => Some(OTP_GB_SETS_BEAM),
         "io" => Some(OTP_IO_BEAM),
         "io_lib" => Some(OTP_IO_LIB_BEAM),
         "base64" => Some(OTP_BASE64_BEAM),
@@ -2877,6 +2892,8 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "dict",
         "error_logger",
         "ets",
+        "gb_sets",
+        "gb_trees",
         "gen",
         "gen_event",
         "gen_server",
@@ -2891,6 +2908,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "logger_filters",
         "logger_olp",
         "maps",
+        "ordsets",
         "proc_lib",
         "proplists",
         "sets",
@@ -2946,7 +2964,7 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 31, "expected 31 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 34, "expected 34 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(

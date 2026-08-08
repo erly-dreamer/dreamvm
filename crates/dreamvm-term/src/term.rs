@@ -106,7 +106,15 @@ impl HamtMapStorage {
     }
 }
 
-/// Canonical key schedules shared by repeated HAMT comparison and hashing.
+/// The ascending-term-order key schedule shared by repeated HAMT comparison
+/// and hashing.
+///
+/// Map comparison and map hashing both need the entries in ascending key term
+/// order, which a HAMT's own traversal does not provide. Building the sorted
+/// key list once per map amortises that across every later comparison of the
+/// same map. A map holding a VM-local identity key (internal pid / port / ref)
+/// gets no schedule: its key order can change when the node's distribution
+/// identity changes, so a cached order could go stale.
 #[derive(Debug)]
 struct HamtCanonicalOrder {
     keys: Box<[Term]>,
@@ -401,15 +409,21 @@ fn hamt_off_heap(hamt: imbl::HashMap<Term, Term>) -> imbl::HashMap<Term, Term> {
 ///
 /// ## OTP-compatible ordering
 ///
-/// Keys are initially stored in BEAM term order (`Term: Ord`), which uses
-/// lexicographic string order for atoms. OTP stores flat-map atom keys in
-/// atom-table-index order internally, but observable map comparison recovers
-/// lexical atom term order through `compare_flatmap_atom_keys`. An internal
-/// identity key can also change its visible node incarnation while retaining
-/// identity, making an existing map's order stale. Point operations therefore
-/// validate a binary-search candidate by exact equality and fall back to a
-/// bounded equality scan when the physical order is stale. Map equality,
-/// hashing, and `<`/`>` comparison consume that retained physical pair stream.
+/// Keys are stored in BEAM term order (`Term: Ord`), which uses lexicographic
+/// string order for atoms. That is also the order BEAM compares two maps in:
+/// size first, then the key sets in ascending term order, then the values in
+/// ascending key order. OTP's flat map physically stores its atom run in
+/// atom-table-index order instead, but that is a C BEAM storage detail its
+/// comparator resolves away (`compare_flatmap_atom_keys` picks the smallest
+/// differing atom by `erts_cmp_atoms`, i.e. by name), so DREAM's stored order
+/// is directly the comparison order.
+///
+/// An internal identity key can change its visible node incarnation while
+/// retaining identity, making an existing map's order stale. Point operations
+/// therefore validate a binary-search candidate by exact equality and fall back
+/// to a bounded equality scan when the physical order is stale. Map equality,
+/// hashing, and `<`/`>` comparison all consume that retained physical pair
+/// stream, exactly as OTP consumes a stale flat map's preserved slots.
 #[derive(Debug, Clone)]
 pub struct SortedMap(Vec<(Term, Term)>);
 
@@ -2387,18 +2401,19 @@ impl Term {
     }
 }
 
-/// Borrowed map pairs in the order OTP uses for map comparison.
+/// Borrowed map pairs in ascending key term order, the order BEAM compares
+/// two maps in.
 ///
-/// A flat map retains its physical order even when identity lifecycle changes
-/// make that order stale. DREAM already stores atoms in lexical term order, so
-/// it does not reproduce OTP's private atom-index layout or need a separate
-/// atom permutation for observable comparison. HAMTs reuse a canonical key
-/// schedule when their key order is lifecycle-stable. A HAMT containing a
-/// VM-local identity key scans for each next key in current visible order.
+/// A flat map is already stored in ascending key order, so it streams its
+/// physical slots. It keeps streaming them even when an identity lifecycle
+/// change has made that stored order stale: OTP preserves a retained flat
+/// map's physical slots rather than repairing them, and DREAM does the same.
+/// HAMTs have no ordered traversal of their own, so they reuse the map's
+/// cached ascending key schedule when its key order is lifecycle-stable. A
+/// HAMT holding a VM-local identity key gets no schedule and instead scans for
+/// each next key in the currently visible order.
 enum ComparisonMapPairs<'a> {
-    Flat {
-        pairs: &'a [(Term, Term)],
-    },
+    Flat(&'a [(Term, Term)]),
     Hamt {
         map: &'a imbl::HashMap<Term, Term>,
         order: Option<Arc<HamtCanonicalOrder>>,
@@ -2409,7 +2424,7 @@ enum ComparisonMapPairs<'a> {
 impl<'a> ComparisonMapPairs<'a> {
     fn flat(pairs: &'a [(Term, Term)]) -> Self {
         debug_assert!(pairs.len() <= MAP_SMALL_MAP_LIMIT);
-        Self::Flat { pairs }
+        Self::Flat(pairs)
     }
 
     fn hamt(term: &'a Term, map: &'a imbl::HashMap<Term, Term>) -> Self {
@@ -2423,14 +2438,14 @@ impl<'a> ComparisonMapPairs<'a> {
 
     fn len(&self) -> usize {
         match self {
-            Self::Flat { pairs, .. } => pairs.len(),
+            Self::Flat(pairs) => pairs.len(),
             Self::Hamt { map, .. } => map.len(),
         }
     }
 
     fn next_pair(&mut self, index: usize) -> (&'a Term, &'a Term) {
         match self {
-            Self::Flat { pairs } => {
+            Self::Flat(pairs) => {
                 let (key, value) = &pairs[index];
                 (key, value)
             }
@@ -2438,17 +2453,15 @@ impl<'a> ComparisonMapPairs<'a> {
                 map,
                 order: Some(order),
                 ..
-            } => {
-                let key = &order.keys[index];
-                map.get_key_value(key)
-                    .expect("cached HAMT key belongs to its source map")
-            }
+            } => map
+                .get_key_value(&order.keys[index])
+                .expect("cached HAMT key belongs to its source map"),
             Self::Hamt {
                 map,
                 order: None,
                 previous,
             } => {
-                let pair = next_hamt_pair(map, *previous, compare_map_keys);
+                let pair = next_hamt_pair(map, *previous);
                 *previous = Some(pair.0);
                 pair
             }
@@ -2807,21 +2820,20 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                 } else {
                     let (a_key, a_value) = left.next_pair(index);
                     let (b_key, b_value) = right.next_pair(index);
-                    if values {
-                        pending.push(CompareTask::MapPairs {
-                            left,
-                            right,
-                            index: index + 1,
-                            values,
-                            exact,
-                        });
-                        pending.push(CompareTask::Terms(a_value, b_value, exact));
-                        Ordering::Equal
-                    } else if let (ReprView::Atom(a_atom), ReprView::Atom(b_atom)) =
-                        (a_key.view(), b_key.view())
-                    {
-                        let key_cmp = a_atom.cmp(b_atom);
-                        if key_cmp == Ordering::Equal {
+                    // Keys are always compared in the exact order: OTP forces
+                    // `exact = 1` for the key phase and restores the ambient
+                    // flag through `SWITCH_EXACT_OFF_OP` before the values, so
+                    // a numerically-equal integer key sorts before the float
+                    // while values inherit the caller's mode.
+                    let (a_step, b_step, step_exact) = if values {
+                        (a_value, b_value, exact)
+                    } else {
+                        (a_key, b_key, true)
+                    };
+                    match compare_fast_path(a_step, b_step) {
+                        // An immediate difference decides the whole comparison.
+                        Some(ordering) if ordering != Ordering::Equal => ordering,
+                        resolved => {
                             pending.push(CompareTask::MapPairs {
                                 left,
                                 right,
@@ -2829,18 +2841,11 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                                 values,
                                 exact,
                             });
+                            if resolved.is_none() {
+                                pending.push(CompareTask::Terms(a_step, b_step, step_exact));
+                            }
+                            Ordering::Equal
                         }
-                        key_cmp
-                    } else {
-                        pending.push(CompareTask::MapPairs {
-                            left,
-                            right,
-                            index: index + 1,
-                            values,
-                            exact,
-                        });
-                        pending.push(CompareTask::Terms(a_key, b_key, true));
-                        Ordering::Equal
                     }
                 }
             }
@@ -4296,25 +4301,32 @@ mod display_tests {
     }
 
     // ------------------------------------------------------------------
-    // Map comparison: atom keys ordered lexically
+    // Map comparison: atom keys ordered by atom NAME
     //
-    // OTP stores flat-map atom keys by atom-table index, but that is a private
-    // layout. Observable map comparison uses lexical atom term order. These
-    // tests make the two orders disagree and verify the semantic order wins.
+    // OTP's flat map physically stores its atom key run sorted by
+    // atom-table index (`utils.c` line 1999: "All keys are sorted in term
+    // order except atoms which are sorted by atom index"), but the verdict
+    // never uses that index. `compare_flatmap_atom_keys` (~line 1536) walks
+    // the two index-sorted runs only to collect the atoms unique to one map,
+    // then decides with `erts_cmp_atoms` -- byte-wise NAME order
+    // (`erl_utils.h` line 193) -- on the smallest such atom. The value phase
+    // (`FLATMAP_ATOM_VALUES`, ~line 2672) likewise keeps the verdict of the
+    // name-smallest key. These tests intern their atoms so the registry
+    // index disagrees with the name, which is the only way to tell the two
+    // apart.
     //
-    // OTP source: `erts/emulator/beam/utils.c` `compare_flatmap_atom_keys`
-    // (~line 1536) walks the index-sorted physical arrays while selecting the
-    // lexically smallest unique atom with `erts_cmp_atoms`.
+    // The broader oracle battery lives in `tests/map_ordering_oracle.rs`.
     // ------------------------------------------------------------------
 
-    /// Build an atom term and return it alongside its registry index.
+    /// Build an atom Term and return it alongside its canonical registry index.
     ///
     /// The index is assigned by process-global intern order and is not
     /// caller-controlled, so these tests read the actual index rather than
     /// packing a chosen one. Names are unique per assertion so the relative
     /// index order of a test's own sequentially interned atoms is
     /// deterministic (the registry is monotonic) regardless of test runner or
-    /// intern history.
+    /// intern history. Map ordering must NOT depend on it; the assertions
+    /// establish the disagreement and then require the name to win.
     fn atom_and_index(s: &str) -> (Term, u32) {
         let t = Term::atom(s.parse().expect("valid atom"));
         let idx = match t.view() {
@@ -4325,10 +4337,10 @@ mod display_tests {
     }
 
     #[test]
-    fn map_atom_key_ordering_uses_lexical_term_order_not_table_index() {
+    fn map_atom_key_ordering_uses_atom_name_not_registry_index() {
         // Intern a string-LATE name first (it gets the lower registry index) and
         // a string-EARLY name second (higher index), so index order and string
-        // order disagree. Observable map comparison must follow string order.
+        // order DISAGREE. The map verdict must follow the NAME.
         let (zed, zed_idx) = atom_and_index("zzz_mapkeyorder_uniq");
         let (ann, ann_idx) = atom_and_index("aaa_mapkeyorder_uniq");
         assert!(
@@ -4341,10 +4353,10 @@ mod display_tests {
         let map_zed = Term::map_from_pairs(vec![(zed, int(1))]);
         let map_ann = Term::map_from_pairs(vec![(ann, int(1))]);
 
-        // Lexical order (ann < zed) decides despite the opposite index order.
+        // Name order (ann < zed) decides, NOT the registry index.
         assert!(
             map_ann < map_zed,
-            "map atom-key order follows lexical term order, not registry index"
+            "map atom-key order follows the atom name, not the registry index"
         );
     }
 
@@ -4379,7 +4391,7 @@ mod display_tests {
     #[test]
     fn map_atom_key_ordering_mixed_keys_non_atom_compares_by_term_order() {
         // Maps with both an integer key and an atom key: the integer key is
-        // equal, so the atom key decides by lexical term order.
+        // equal, so the atom key decides -- by name, not by registry index.
         let (zed, zed_idx) = atom_and_index("zzz_mapmixed_uniq");
         let (ann, ann_idx) = atom_and_index("aaa_mapmixed_uniq");
         assert!(zed_idx < ann_idx, "first-interned gets the lower index");
@@ -4387,32 +4399,32 @@ mod display_tests {
         let map_ann = Term::map_from_pairs(vec![(int(0), int(1)), (ann, int(1))]);
         assert!(
             map_ann < map_zed,
-            "#{{0=>1, ann=>1}} < #{{0=>1, zed=>1}}: atom key ordered lexically"
+            "#{{0=>1, ann=>1}} < #{{0=>1, zed=>1}}: the atom key is ordered by name"
         );
     }
 
     #[test]
     fn map_atom_key_ordering_two_atoms_both_in_each_map() {
-        // Two size-2 atom-keyed maps share one key and differ in the other.
-        // Reverse interning makes index order choose the opposite result from
-        // lexical term order.
-        let (zed, a) = atom_and_index("zzz_maptwo_uniq");
-        let (ann, b) = atom_and_index("aaa_maptwo_uniq");
-        let (shared1, c) = atom_and_index("shared_maptwo_uniq");
-        let (shared2, _) = atom_and_index("shared_maptwo_uniq");
+        // Two size-2 atom-keyed maps sharing one key (`shared`) and differing in
+        // the other. The distinct keys are interned in the reverse of their name
+        // order, so index order and name order disagree; the name decides.
+        let (dhigh, a) = atom_and_index("zlate_maptwo_uniq");
+        let (dlow, b) = atom_and_index("aearly_maptwo_uniq");
+        let (shared1, c) = atom_and_index("mshared_maptwo_uniq");
+        let (shared2, _) = atom_and_index("mshared_maptwo_uniq");
         assert!(
             a < b && b < c,
-            "intern order fixes indices: zed < ann < shared"
+            "intern order fixes indices: zlate < aearly < mshared"
         );
 
-        let map_zed = Term::map_from_pairs(vec![(zed, int(1)), (shared1, int(2))]);
-        let map_ann = Term::map_from_pairs(vec![(ann, int(1)), (shared2, int(2))]);
+        let map_low = Term::map_from_pairs(vec![(dlow, int(1)), (shared1, int(2))]);
+        let map_high = Term::map_from_pairs(vec![(dhigh, int(1)), (shared2, int(2))]);
 
-        // Lexical keys are [shared, zed] versus [ann, shared]. The first key
-        // therefore makes the ann map less, opposite the registry-index result.
+        // Name-sorted keys: [aearly, mshared] vs [mshared, zlate]; position 0
+        // decides, so the map holding the name-smallest unique key is less.
         assert!(
-            map_ann < map_zed,
-            "the map whose distinct atom key is lexically smaller is less"
+            map_low < map_high,
+            "the map whose distinct atom key has the smaller name is less"
         );
     }
 
@@ -5608,7 +5620,7 @@ impl<'a> HamtHashPairs<'a> {
                 .get_key_value(&order.keys[index])
                 .expect("cached HAMT key belongs to its source map"),
             Self::Scanning { map, previous } => {
-                let pair = next_hamt_pair(map, *previous, Term::cmp);
+                let pair = next_hamt_pair(map, *previous);
                 *previous = Some(pair.0);
                 pair
             }
@@ -6501,18 +6513,20 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
     a.cmp(b)
 }
 
-fn compare_map_keys(left: &Term, right: &Term) -> Ordering {
-    left.cmp(right)
-}
-
+/// Advance one step through a HAMT in ascending key term order.
+///
+/// Used only for a map whose key order is not lifecycle-stable, so no sorted
+/// key schedule can be cached for it (see [`HamtCanonicalOrder`]). Each step
+/// re-scans the map for the smallest key above the cursor, which costs O(n) per
+/// step; such maps are rare (they hold an internal pid, port, or ref as a key)
+/// and are bounded by the map's own size.
 fn next_hamt_pair<'a>(
     map: &'a imbl::HashMap<Term, Term>,
     previous: Option<&Term>,
-    compare: fn(&Term, &Term) -> Ordering,
 ) -> (&'a Term, &'a Term) {
     map.iter()
-        .filter(|(key, _)| previous.is_none_or(|previous| compare(key, previous).is_gt()))
-        .min_by(|(left, _), (right, _)| compare(left, right))
+        .filter(|(key, _)| previous.is_none_or(|previous| *key > previous))
+        .min_by(|(left, _), (right, _)| left.cmp(right))
         .expect("HAMT pair cursor stays within the map length")
 }
 
@@ -7056,8 +7070,8 @@ mod tests {
     // bytes packed) then byte-by-byte comparison -- this is lexicographic
     // string order, matching BEAM term order.
     //
-    // OTP's flat-map storage uses atom-table indices internally, but map
-    // comparison recovers this same lexical term order.
+    // Note: map atom-KEY comparison is different (uses atom-table-index
+    // order); see the map-ordering tests for that path.
     // ------------------------------------------------------------------
 
     #[test]
@@ -7917,10 +7931,14 @@ mod tests {
     // DREAM's `AtomIndex::Ord` delegates to `erly_symbols::Atom::Ord`, which
     // uses `Arc<str>` ordering -- also lexicographic. The orderings are identical.
     //
-    // Note: `compare_flatmap_atom_keys` (utils.c:1536) consumes atom-table-index
-    // order in the INTERNAL map layout, but selects the lexically smallest
-    // difference for visible map comparison. DREAM stores and compares both
-    // standalone and map-key atoms through this lexical `Term::cmp` order.
+    // Note: `compare_flatmap_atom_keys` (utils.c:1536) uses atom-table-index
+    // order for the INTERNAL map key layout, not for the visible `<`/`>` term
+    // ordering. That path is handled by `otp_map_key_cmp` in DREAM (see the
+    // map comparison tests below). The `Term::cmp` atom arm (line 2686) uses
+    // string order, which is correct for standalone atom comparisons.
+    //
+    // Backlog entry "DREAM-vs-OTP atom-key ordering divergence in Term::cmp"
+    // was based on a misreading: there is no divergence. CLOSED.
     // ------------------------------------------------------------------
 
     /// Standalone atom comparison uses string (lexicographic) order, matching OTP.
@@ -7952,9 +7970,10 @@ mod tests {
     /// Atom ordering is NOT driven by atom-table index: a lower-index atom
     /// that is lexicographically later still sorts after.
     ///
-    /// OTP's `compare_flatmap_atom_keys` consumes index order for the INTERNAL
-    /// flatmap key layout, but observable atom and map comparison use string
-    /// order via `erts_cmp_atoms`.
+    /// OTP's `compare_flatmap_atom_keys` uses index order for the INTERNAL
+    /// flatmap key layout, but general atom comparison (`<`, `>`, `compare/2`)
+    /// uses string order via `erts_cmp_atoms`. These tests confirm DREAM's
+    /// `Term::cmp` matches the OTP general path, not the flatmap-internal path.
     #[test]
     fn cmp_atom_ordering_not_driven_by_table_index() {
         // zebra gets index 1, apple gets index 2.

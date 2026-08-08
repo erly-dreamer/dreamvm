@@ -108,15 +108,14 @@ Small maps use `SortedMap`, a flat vector in strict BEAM key order.
 `SortedMap::new` stable-sorts unsorted pairs and deduplicates them in place,
 retaining the input vector's backing allocation. A later duplicate value wins,
 matching `maps:from_list/1`, while the first equal key occupies the retained
-slot. Equality and hashing traverse that storage directly. Comparison borrows
-the same physical key order. DREAM stores atoms in lexical term order, so
-observable comparison uses that order and allocates no temporary pair vector.
-Maps above the 32-entry flat-map limit use the HAMT representation. HAMTs with
-lifecycle-stable keys lazily retain one canonical key schedule shared by
-unchanged clones, avoiding temporary sorting on repeated comparison and
-hashing. A HAMT key containing a VM-local pid, port, or reference instead uses
-an allocation-free current-order scan, because distribution activation can
-change that identity's visible node.
+slot. Equality, hashing, and comparison all traverse that storage directly, so
+none of them allocates a temporary pair vector: the stored key order is already
+the order map comparison needs. Maps above the 32-entry flat-map limit use the
+HAMT representation. HAMTs with lifecycle-stable keys lazily retain one
+ascending key schedule shared by unchanged clones, avoiding temporary sorting on
+repeated comparison and hashing. A HAMT key containing a VM-local pid, port, or
+reference instead uses an allocation-free current-order scan, because
+distribution activation can change that identity's visible node.
 
 The private tagged kernel is the crate's canonical representation. Its pointer
 tagging, provenance recovery, allocation, cloning, and destruction operations
@@ -1096,6 +1095,18 @@ implement BEAM semantics must not substitute `num_bigint`'s `to_f64`. The
 source-mirrored 32-bit path is not release-qualified until it has its own
 32-bit OTP oracle.
 
+Two maps are ordered by size, then by their key sets in ascending term order,
+then by their values in ascending key order, comparing all keys before any
+value. Atom
+keys order by name, like atoms anywhere else; C BEAM's flat map physically
+stores its atom run by atom-table index, but `compare_flatmap_atom_keys`
+resolves that back to name order before returning a verdict, and an intern
+index is not reproducible outside the VM that assigned it. One consequence is
+that DREAM's `erts_internal:cmp_term/2` agrees with DREAM's and OTP's `<` on
+every map pair, where OTP's own `cmp_term/2` takes an equality-only shortcut
+that can disagree with OTP's `<`; see
+[upstream footguns](../process/upstream-footguns.md).
+
 Maps use a sorted flat representation through 32 entries and a HAMT above that
 threshold. Constructors sort and deduplicate keys with later values winning,
 matching `maps:from_list/1`. Large partial bitstrings preserve their bit
@@ -1106,7 +1117,7 @@ window.
 Each HAMT storage object may lazily retain an immutable representation-order
 snapshot for bounded map iteration. The snapshot clones only recursively
 detached HAMT entries, so it is stable across collection and destination-aware
-copying. A separate canonical key schedule amortizes comparison and hash
+copying. A separate ascending key schedule amortizes comparison and hash
 ordering only when every key has lifecycle-stable ordering. VM-local identity
 keys bypass that schedule and scan the current visible order without
 allocating. Unchanged `Term` clones share both caches; persistent mutation
