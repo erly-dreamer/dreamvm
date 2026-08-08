@@ -307,7 +307,10 @@ pub use storage_observation::{
     BoxedTermKind, TermCloneAction, TermConsStorage, TermCopyMode, TermCopyRequest, TermDropAction,
     TermStorageObservationSnapshot, reset_term_storage_observation, take_term_storage_observation,
 };
-pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term, bigint_to_f64, biguint_to_f64};
+pub use term::{
+    FunClosure, FunKind, NativeRecord, SortedMap, Term, atom_display_string, bigint_to_f64,
+    biguint_to_f64,
+};
 #[doc(hidden)]
 pub use term::{HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData};
 #[doc(hidden)]

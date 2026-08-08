@@ -2299,7 +2299,9 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
 /// display format:
 ///
 /// - Local fun:    `"#Fun<Module.OldIndex.OldUniq>"`  e.g. `"#Fun<lists.0.178820233>"`
-/// - External fun: `"fun Module:Function/Arity"`       e.g. `"fun erlang:length/1"`
+/// - External fun: `"fun Module:Function/Arity"`       e.g. `"fun erlang:length/1"`,
+///   with the module and function atoms quoted when they need it
+///   (`"fun 'a-esc':'b-esc'/1"`). The local form does NOT quote its module.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `fun_to_list_1` (delegates to
 /// `term2list_dsprintf`), which calls `erl_printf_term.c`'s fun display arm:
@@ -2324,10 +2326,16 @@ pub fn bif_fun_to_list_1(fun_term: Term) -> Result<Term, Exception> {
             )
         }
         FunKind::External => {
+            // Quoted where a plain atom would be ambiguous: OTP prints this
+            // arm through `print_atom_name`, the same routine `~p` uses, so
+            // `fun 'a-esc':'b-esc'/1` keeps its quotes. The LOCAL arm above is
+            // deliberately NOT quoted -- OTP emits the raw atom bytes there
+            // (`PRINT_BUF(erts_atom_get_name(ap))`), and the asymmetry is
+            // intentional in `erl_printf_term.c`.
             format!(
                 "fun {}:{}/{}",
-                closure.module.atom().as_str(),
-                closure.function.atom().as_str(),
+                dreamvm_term::atom_display_string(closure.module.atom().as_str()),
+                dreamvm_term::atom_display_string(closure.function.atom().as_str()),
                 closure.arity,
             )
         }

@@ -3610,6 +3610,21 @@ fn is_erlang_reserved_word(s: &str) -> bool {
 ///
 /// OTP source: `erts/emulator/beam/erl_printf_term.c`
 /// `write_string1` loop, lines 307-322 (OTP 28.x).
+/// An atom's printed spelling, quoted and escaped when it needs to be.
+///
+/// The same rendering `~p` and `erlang:display/1` produce, as an owned string
+/// for callers that are building text rather than writing to a `Formatter`.
+#[must_use]
+pub fn atom_display_string(name: &str) -> String {
+    struct Displayed<'a>(&'a str);
+    impl std::fmt::Display for Displayed<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            display_atom(self.0, f)
+        }
+    }
+    Displayed(name).to_string()
+}
+
 fn display_atom(name: &str, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     if atom_needs_quoting(name) {
         write!(f, "'")?;
