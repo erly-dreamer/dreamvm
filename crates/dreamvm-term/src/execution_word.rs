@@ -1,5 +1,5 @@
-//! Private proof encoding for `execution-word-v1`, `fragment-word-v1`, and
-//! `object-header-v1`.
+//! Private proof encoding and structural seal for `execution-word-v1`,
+//! `fragment-word-v1`, and `object-header-v1`.
 //!
 //! This module is available only under `term-heap-kernel-migration`. It fixes
 //! one representation contract without changing the current [`crate::Term`]
@@ -10,6 +10,7 @@
 //! allocation's own pointer before any dereference.
 
 mod fragment_storage;
+mod structural_fragment;
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -20,6 +21,11 @@ pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
     FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
+};
+pub use structural_fragment::{
+    FragmentObjectShape, FragmentObjectStart, FragmentRootLocation, FragmentRootShape,
+    FragmentStorageSealCandidate, StructuralFragmentSealError, StructuralFragmentSealRejection,
+    StructuralFragmentSealReport, StructuralFragmentSegment, ValidatedFragmentStorageProof,
 };
 
 const TAG_BITS: u32 = 3;

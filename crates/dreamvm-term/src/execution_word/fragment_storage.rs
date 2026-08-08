@@ -401,8 +401,13 @@ impl FragmentStorageWord {
         self.raw
     }
 
-    fn decode(self) -> Result<DecodedFragmentStorageWord, FragmentStorageWordError> {
+    pub(super) fn decode(self) -> Result<DecodedFragmentStorageWord, FragmentStorageWordError> {
         Self::decode_raw(self.raw)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn from_test_bits(raw: u64) -> Self {
+        Self::from_bits(raw)
     }
 }
 

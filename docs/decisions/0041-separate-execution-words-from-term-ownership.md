@@ -242,6 +242,11 @@ or public carrier authority. It cannot mint an `OwnedTerm`, `DetachedTerm`,
 `RootId`, attachment ticket, or transferable Fragment owner. Its purpose is to
 prove the storage graph that those later authorities will consume.
 
+The feature-gated C1 implementation realizes this transition with a
+thread-bound `FragmentStorageSealCandidate` and an inert `Send + Sync`
+`ValidatedFragmentStorageProof`. The proof exposes its exact observation
+report but no retained words, packed roots, raw coordinates, or mutation seam.
+
 Every successful structural candidate has at least one exported compound root.
 Each root is one immutable typed `FragmentRootLocation`, an exact private
 64-bit packed segment, word offset, and boxed-or-cons shape. It is metadata,

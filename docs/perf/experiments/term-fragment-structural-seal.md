@@ -1,7 +1,7 @@
-# Fragment structural seal evidence plan
+# Fragment structural seal evidence
 
-Status: selected next C1 proof-only packet, implementation and evidence not
-landed
+Status: implemented proof-only C1 packet, production Fragment authority remains
+unimplemented
 
 ## Outcome
 
@@ -278,6 +278,35 @@ existing [Fragment tournament](term-fragment-tournament.md) remains construction
 and retention evidence, not proof that this stricter production-shaped seal has
 landed.
 
+## Implemented evidence
+
+The feature-gated `dreamvm-term` proof now supplies a thread-bound consuming
+`FragmentStorageSealCandidate` and an inert `Send + Sync`
+`ValidatedFragmentStorageProof`. The only exported result projection is its
+completed observation report. Segment words, packed roots, and their private
+coordinates have no result projection, mutator, raw reconstruction, or
+cross-type conversion.
+
+The implementation uses a fixed-depth 28-bit segment radix directory and one
+dense exact-start slot per published word. Every local target therefore takes
+bounded directory steps plus one indexed offset lookup. It retains a temporary
+resolved adjacency array while walking the graph, then discards that array
+together with the builder ledger, exact-start index, directory, tri-color
+state, root targets, and explicit worklist. This keeps target resolution and
+traversal within `O(S + W + E + R)` without a hash-table complexity
+qualification. Requested bytes use the actual lengths, capacities, and
+`size_of` values of those allocations. Successful proof retains the original
+segment word allocations, including measured unused capacity, and an exact
+boxed eight-byte root table. It copies and swizzles zero payload words.
+
+Focused unit, property, and compile-fail evidence covers the matrix above. The
+deep-chain case exercises an explicit heap worklist. A separate small graph
+oracle adjudicates generated cyclic, unreachable, and complete DAG inputs.
+Every structural rejection class and each injected allocation stage consumes
+its storage once. Compile-time evidence keeps the candidate `!Send + !Sync`,
+keeps the successful inert proof `Send + Sync`, and prevents root or retained
+storage projection and reconstruction.
+
 ## Failure and unwind proof
 
 The sealing API consumes the candidate. A typed error does not return storage
@@ -296,18 +325,18 @@ acquisition and prove its separate exactly-once lease equation.
 
 The packet passes when all structural fixtures, property tests, layout and
 privacy compile proofs, counter equations, deep iterative traversal, and fault
-injection succeed under the migration feature. The eventual focused commands
-are expected to have this shape:
+injection succeed under the migration feature. Its focused commands are:
 
 ```console
 mise exec -- cargo test -p dreamvm-term \
-  --features term-heap-kernel-migration --lib structural_fragment
+  --no-default-features --features term-heap-kernel-migration \
+  --lib structural_fragment
 mise exec -- cargo test -p dreamvm-term \
-  --features term-heap-kernel-migration --test execution_word_ui
+  --no-default-features --features term-heap-kernel-migration \
+  --test execution_word_ui
 ```
 
-Those commands do not exist as passing acceptance evidence until the candidate
-lands. Passing them will authorize the next manifest and owner join, not a
+Passing those commands authorizes the next manifest and owner join, not a
 production constructor. The next join must:
 
 1. consume the structural proof without weakening its root or graph laws;

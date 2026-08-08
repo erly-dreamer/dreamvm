@@ -66,7 +66,8 @@
 //!   authority and every native entry that still consumes the owning `Term`
 //!   ABI. On 64-bit targets it exposes the private `ExecutionWord`,
 //!   `FragmentStorageWord`, storage-coordinate, and `object-header-v1` proof
-//!   facade without changing a production term path.
+//!   facade plus a consuming tuple-and-cons structural seal without changing a
+//!   production term path or granting Fragment ownership.
 //!
 //! # BEAM term ordering
 //!
@@ -207,12 +208,15 @@ pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use execution_word::{
     DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference,
     ExecutionPrimaryTag, ExecutionWord, ExecutionWordError, ExecutionWordProof, ExternalKind,
-    ExternalReference, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
-    FragmentStorageWordError, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
+    ExternalReference, FragmentObjectShape, FragmentObjectStart, FragmentReference,
+    FragmentReferenceKind, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
+    FragmentStorageWord, FragmentStorageWordError, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind,
-    ObjectStorageControl, ObjectStorageWord, SegmentId, StorageCoordinateError, WordCount,
-    WordOffset, execution_word_proof,
+    ObjectStorageControl, ObjectStorageWord, SegmentId, StorageCoordinateError,
+    StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
+    StructuralFragmentSegment, ValidatedFragmentStorageProof, WordCount, WordOffset,
+    execution_word_proof,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

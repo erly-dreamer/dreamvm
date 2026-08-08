@@ -156,10 +156,11 @@ The proof-only coordinate substrate fixes `SegmentId` to
 requires `first + len <= segment_words <= 2^33` before any later directory or
 seal authority may use the coordinates.
 
-The next C1 proof is a consuming structural seal below the production Fragment
-lifecycle. It accepts one or more unpublished segment buffers, their exact
-published extents and object-start ledger, and an immutable nonempty root
-table. Each root-table entry is one packed 64-bit `FragmentRootLocation`
+The implemented C1 precursor is a consuming structural seal below the
+production Fragment lifecycle. It accepts one or more unpublished segment
+buffers, their exact published extents and object-start ledger, and an
+immutable nonempty root table. Each root-table entry is one packed 64-bit
+`FragmentRootLocation`
 containing one checked `SegmentId`, `WordOffset`, and boxed-or-cons shape. A
 root location is metadata rather than a `FragmentStorageWord`; it occupies no
 payload slot and has no cross-type conversion. Immediate owned values remain
@@ -181,7 +182,7 @@ proof because this crate has not selected a retained consumer for it. The
 result proves immutable local graph structure only. It is not a real
 `SealedUnique` owner and carries no VM identity, owner generation, manifest,
 `RegionSet`, transfer, attachment, integration, or production carrier
-authority. The focused contract and future evidence matrix live in the
+authority. The focused contract and evidence matrix live in the
 [structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
 
 A deferred family stores resident children only in `ResidentChildren`, whose
@@ -658,10 +659,12 @@ contains its audited tagged-pointer kernel.
   and every projection or mutation authority remain `!Send + !Sync`. The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
-  production integration. The next proof-only consuming candidate is bounded
-  by the
+  production integration. The proof-only consuming structural candidate is
+  bounded by the
   [structural seal packet](../perf/experiments/term-fragment-structural-seal.md),
-  which adds no production Fragment or carrier authority.
+  passes its focused evidence, and adds no production Fragment or carrier
+  authority. The candidate remains `!Send + !Sync`; its immutable result is
+  inert `Send + Sync` storage with observation but no word or root projection.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

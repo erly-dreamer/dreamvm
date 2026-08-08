@@ -10,8 +10,9 @@ closes the term, heap, and Fragment contract. Build authority, the process
 execution-word encoding, typed root inventory, external-manifest nucleus, and
 exhaustive family classifier are mechanically proved. The proof words are now
 inert `Send + Sync` bits while projection and mutation authorities remain
-thread-bound. The proof-only consuming structural-seal contract is now frozen,
-but its implementation and evidence have not landed. The production RegionSet,
+thread-bound. The proof-only consuming structural seal now implements nonempty
+typed roots, exact coverage, complete reachability, acyclicity, bounded
+iterative work, and exact temporary-memory evidence. The production RegionSet,
 root adapter, concrete owner descriptors, Fragment authority, and safe-backend
 joins named in this document remain unimplemented gates.
 
@@ -1089,10 +1090,10 @@ not change a current `Term` constructor or runtime path.
 
 The
 [Fragment structural seal packet](../../perf/experiments/term-fragment-structural-seal.md)
-freezes the next proof-only consuming candidate, its iterative complexity and
-counter contract, and its authority exclusions. Its implementation and evidence
-remain open. Passing that packet will still not create `SealedUnique`, bind a
-VM or manifest, or authorize a production carrier.
+implements the proof-only consuming candidate, its iterative complexity and
+counter contract, and its authority exclusions. Passing that packet does not
+create `SealedUnique`, bind a VM or manifest, or authorize a production
+carrier.
 
 The feature-gated
 [legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
@@ -1636,10 +1637,11 @@ work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
   and snapshot control.
-- The proof-only structural seal is specified but not implemented. It must prove
-  nonempty typed roots, exact object coverage, complete reachability,
-  acyclicity, iterative bounded work, temporary-memory accounting, and zero
-  payload copying before the production Fragment join can consume it.
+- The proof-only structural seal is implemented and proves nonempty typed
+  roots, exact object coverage, complete reachability, acyclicity, iterative
+  bounded work, temporary-memory accounting, and zero payload copying. The
+  production Fragment join must consume that proof without widening its
+  authority or weakening those laws.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The fun, flat-map, and native-record
