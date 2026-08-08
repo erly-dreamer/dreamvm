@@ -1,0 +1,156 @@
+# Conformance corpus and test architecture
+
+Status: active.
+
+## Purpose
+
+This plan owns two things the workspace does not have: a conformance oracle that
+finds parity gaps nobody thought to look for, and a test architecture in which
+each tier answers one stated question inside a stated budget.
+
+The [parity register](../reference/otp-parity-gaps.md) stays authoritative for
+what diverges and the [parity closure plan](otp-parity-closure.md) for its
+sequencing; findings from here feed both. ADR 0008 owns oracle curation, the
+erly version-stamp design owns the toolchain manifest, and
+[testing experience](../design/testing/testing-experience.md) owns the
+*user-facing* testing capability — this plan owns the project's own harness.
+
+## Outcome
+
+Finding a parity gap no longer depends on someone suspecting it. No test can
+resolve an engine implicitly or compare DREAM against itself. A toolchain pin
+bump cannot desynchronise the corpus, the tools, or the docs. Each tier states
+its question and meets a recorded budget.
+
+## Why now
+
+DREAM's parity evidence is entirely hand-authored, so the register can only hold
+gaps someone already suspected. Upstream ships the corpus that *defines* correct
+behaviour, and DREAM already runs it: one unmodified OTP suite produced four
+unregistered findings in about twenty minutes.
+
+`lists_SUITE.erl`, unmodified, compiled with the pinned `erlc`, needing one
+upstream support module, under plain `ct:run_test/1`: **C BEAM 77 ok / 1 failed**
+against **DREAM 74 ok / 4 failed**. 843 suites exist upstream, and the ones aimed
+at open register rows are large — `socket_SUITE` alone is 15,780 lines against
+the biggest open row. This supersedes the parity plan's standing method item:
+those suites *are* the option-and-key-level sweep it describes, written by people
+who know the surface.
+
+Two structural problems block consuming that. `fn otp_root` is defined 51 times
+and 47 of those bypass the shared toolchain crate, whose discovery falls back to
+whatever `erl` is on `PATH` and enforces no version at all — while DREAM itself
+ships `erl`/`erlc`/`ct_run` compatibility entries and front-loads its link
+directory on `PATH` for Mix. The failure mode is a green differential that
+proved nothing. And preflight is a flat 38-stage list where two stages are 51% of
+2,153s, five mutually-independent worked examples run in series, and the
+four-second integrity checks run last.
+
+## Ordering principle
+
+Prove the harness before trusting what it reports. Identity precedes acquisition,
+acquisition precedes the tier, and the tier's real shape precedes designing
+budgets around it. A projection is not a measurement and is labelled as such.
+
+## Packages
+
+### Toolchain identity
+
+- [ ] Make `dreamvm-test-toolchain` the sole engine resolver, generalising the
+      wrapper shape already in `crates/dreamvm-cli/tests/support/mod.rs`.
+- [ ] Enforce the pinned version in discovery, failing loudly. Diffing against a
+      different OTP is worse than not diffing.
+- [ ] Assert `erlang:system_info(emu_flavor) =:= jit` in every oracle
+      subprocess. C BEAM answers `jit`, DREAM answers `emu`.
+- [ ] Add `cargo xtask check-toolchain-resolution`, modelled on the existing
+      `check-shim-callers` and `check-process-exit-callers` caller whitelists.
+- [ ] Establish two disjoint, explicitly-constructed bin directories — oracle and
+      DREAM shims — neither inherited from the ambient environment.
+
+### Corpus coordinates in the toolchain manifest
+
+- [ ] Introduce dreamvm's `otp-matrix.toml` mirroring erly's `[canonical]`,
+      closing the backlog's version-stamp-tooling entry rather than adding a
+      parallel manifest beside it.
+- [ ] Carry corpus coordinates as `[canonical.corpus.<project>]` with repo,
+      resolved commit, and sparse paths — and **no second version literal**. The
+      tag derives from `[canonical]` by a per-project rule, so a bump stays one
+      edit and cannot reintroduce the drift class the matrix exists to kill.
+- [ ] Extend `version_stamps.rs` with the derivation rule and
+      `regen_canonical.rs` with corpus re-resolution. No new checker, no new
+      bump command.
+- [ ] Acquire by `git init` + blobless shallow fetch of the recorded commit +
+      cone sparse-checkout, cached under the Cargo target directory. A commit is
+      immutable by construction, so there is no digest to go stale and no
+      dependence on how — or whether — the toolchain was installed.
+
+The peer rows already in the manifest can each carry a corpus table when the
+deferred matrix tier lands, so running an older OTP's own suites needs no new
+mechanism.
+
+### OTP corpus tier
+
+- [ ] Runner emitting **per-case** verdicts. Never whole-suite pass/fail: one
+      known divergence would hide fifty real ones.
+- [ ] Record the baseline from pinned OTP and commit it, following the oracle
+      conventions in `crates/xtask/src/oracle/`. Routine runs then boot only
+      DREAM, removing the oracle boot and the fixture compile from the loop.
+- [ ] Classify every baselined non-pass by register taxonomy. An ADDRESS entry
+      unchanged across a pin bump is a review trigger — otherwise the baseline
+      becomes where parity bugs retire.
+- [ ] Embed the non-wx OTP `priv` trees. Their absence means `ct:run_test/1`
+      cannot run on a stock executable at all.
+- [ ] Add the `snifs` system-info key. It gates every OTP suite's `error_info`
+      testing, not just the one that surfaced it.
+- [ ] Land the `lists_SUITE` findings as register rows: the merge-path term
+      sharing gap, the absent literal-pool sharing, and the doctest execution
+      gap. Correct the compatibility matrix row that still calls `ct_peer` and
+      `ct_master` unparity when both are differential-locked.
+
+### Tier restructure
+
+- [ ] Name the tiers — integrity, check, unit, differential, corpus, assembly,
+      release — each with its question, budget, and entry point.
+- [ ] Run integrity first. Four seconds, currently last; moving it turns a
+      half-hour discovery into a four-second one at no cost.
+- [ ] Give each distinct feature resolution its own target subdirectory. The
+      sweep is serial because concurrent cargo invocations contend on the shared
+      target-dir lock, and those stages also thrash each other's incremental
+      cache.
+- [ ] Measure the restructured sweep against the recorded baseline before
+      claiming any improvement.
+
+The single largest stage rebuilds a NIF against stock BEAM every run for a result
+that is deterministic per pin; it is a recorded-oracle candidate once the tier
+exists.
+
+### Elixir corpus
+
+- [ ] Same acquisition against the Elixir test paths.
+- [ ] Resolve the Gleam question: its compiler repository carries Rust tests, and
+      the useful conformance corpus is a separate repository on its own version
+      that neither the manifest nor `mise.toml` pins today.
+
+### Multi-VM harness
+
+- [ ] Prototype VM-per-test for one differential family, **starting from the
+      landed `dreamvm_test::TestCluster` wrapper over `LocalCluster`** rather
+      than fresh substrate. Its per-test-VM-ownership claim is the thing to
+      verify first.
+- [ ] Enumerate what is genuinely per-VM against what is process-global. The atom
+      intern table is the sharp edge: the map-ordering defect fixed this cycle
+      was intern-index dependent, so a shared table makes results order-dependent
+      across tests in one process.
+- [ ] Weigh the saved spawn against losing the per-binary crash isolation the
+      current runner provides for free, then decide. This package does not
+      promise the harness.
+
+## Completion gates
+
+Each closed package is proven by running it, not by inspection. The corpus tier
+closes when it runs from a cold cache on a machine with the corpus absent, every
+non-pass classified, and regenerates byte-identically on an unchanged pin. The
+identity package closes when pointing the oracle at a DREAM shim fails loudly
+rather than passing. The tier restructure closes on recorded measurements against
+the current baseline. The program completes when one full preflight passes on the
+merged result.

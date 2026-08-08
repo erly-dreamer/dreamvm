@@ -47,6 +47,10 @@ The current portfolio is:
   that closes the remaining pinned-OTP parity gaps, ordered so that silent wrong
   behaviour precedes loudly-missing capability, and bounded away from the
   structural work above.
+- [Conformance corpus and test architecture](conformance-corpus-and-test-architecture.md):
+  adopt the upstream test corpora as a conformance oracle fetched by immutable
+  commit, make engine identity explicit so no differential can compare DREAM
+  against itself, and give each test tier one question and one budget.
 
 The process-convergence plan is the high-priority Rust interop consumer of the
 runtime plan's term, resident, statepoint, and binding authorities. The AOT arc

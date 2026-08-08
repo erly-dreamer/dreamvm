@@ -236,8 +236,30 @@ distributed spawn - are unblocked.
 The highest-leverage next step is not a row. It is generalising the
 option-and-key-level sweep the inet work demonstrated: an accepted-but-ignored
 option is invisible to an exported-name check, and that class is where the
-register's blind spots live. See the
+register's blind spots live. That sweep is now owned by the conformance-corpus
+arc below, which supersedes building a bespoke one. See the
 [OTP parity closure plan](../plans/otp-parity-closure.md).
+
+### Conformance corpus and test architecture - active
+
+DREAM's parity evidence is entirely hand-authored, so the register can only hold
+gaps someone already suspected. Upstream ships the corpus that defines correct
+behaviour and DREAM already runs it: one unmodified OTP suite produced four
+unregistered findings, and 843 suites exist, including a 15,780-line socket
+suite aimed at the largest open register row.
+
+Two structural problems block consuming it. Engine resolution is duplicated
+dozens of times, falls back to whatever is on `PATH`, and enforces no version,
+while DREAM itself ships same-named compatibility entries - so a differential can
+silently compare DREAM against itself. And the release sweep is a flat stage list
+where two stages are half its wall time, five independent worked examples run in
+series, and the seconds-long integrity checks run last.
+
+The program adopts the upstream corpora fetched by immutable commit and recorded
+in the toolchain manifest rather than a parallel lock file, makes engine identity
+explicit and mechanically enforced, and gives each tier one question and one
+recorded budget. See the
+[conformance corpus and test architecture plan](../plans/conformance-corpus-and-test-architecture.md).
 
 ## Parallel obligations
 
