@@ -31,6 +31,9 @@
 //! * `evh_tc_done|` -- the sorted `tc_done` payloads as
 //!   `{Suite, FuncOrGroup, ResultTag}`, so a wrong per-case verdict or a
 //!   missing configuration-function event fails even when the tally agrees.
+//! * `evh_skips|` -- the sorted `tc_user_skip` / `tc_auto_skip` payloads as
+//!   `{EventName, Suite, Case}`, which is where the user-skip/auto-skip split
+//!   shows up on the event surface.
 //! * `evh_test_stats|` -- the final `test_stats` payload.
 //!
 //! Result reasons are normalised to their leading tag (`ok`, `failed`,
@@ -54,25 +57,44 @@ use std::process::Command;
 
 use support::{TempDir, result_lines, tempdir};
 
-/// A suite whose cases produce every distinct `tc_done` payload shape: a pass,
-/// a `ct:fail/1`, an explicit `{skip, _}` return, and a grouped case (which
-/// also puts `init_per_group`/`end_per_group` into the event stream).
+/// A suite whose cases produce every distinct `tc_done` payload shape and every
+/// per-case event kind: a pass, a `ct:fail/1`, an explicit `{skip, _}` return,
+/// and a grouped case (which also puts `init_per_group`/`end_per_group` into the
+/// event stream).
+///
+/// Two further groups exist only to reach the two events an ordinary case never
+/// produces. `g_userskip`'s `init_per_group` returns `{skip, _}`, which makes CT
+/// publish `tc_user_skip` for its case; `g_autoskip`'s `init_per_group` crashes,
+/// which makes CT publish `tc_auto_skip`. Without them the stream never carries
+/// either name and the breadth assertion would silently be narrower than it
+/// looks. This is the same user-skip/auto-skip split `skip_split_SUITE` pins at
+/// the tally level, observed here on the event surface instead.
 const SUITE_ERL: &str = r#"-module(evh_SUITE).
 -export([all/0, groups/0, suite/0,
          init_per_suite/1, end_per_suite/1,
          init_per_group/2, end_per_group/2,
          init_per_testcase/2, end_per_testcase/2]).
--export([tc_pass/1, tc_fail/1, tc_skip/1, tc_grouped/1]).
+-export([tc_pass/1, tc_fail/1, tc_skip/1, tc_grouped/1,
+         tc_userskipped/1, tc_autoskipped/1]).
 
 suite() -> [{timetrap, {seconds, 30}}].
 
-all() -> [tc_pass, tc_fail, tc_skip, {group, g1}].
+all() ->
+    [tc_pass, tc_fail, tc_skip,
+     {group, g1}, {group, g_userskip}, {group, g_autoskip}].
 
-groups() -> [{g1, [], [tc_grouped]}].
+groups() ->
+    [{g1, [], [tc_grouped]},
+     {g_userskip, [], [tc_userskipped]},
+     {g_autoskip, [], [tc_autoskipped]}].
 
 init_per_suite(Config) -> Config.
 end_per_suite(_Config) -> ok.
+
+init_per_group(g_userskip, _Config) -> {skip, "group skipped by the user"};
+init_per_group(g_autoskip, _Config) -> erlang:error(deliberate_group_crash);
 init_per_group(_Name, Config) -> Config.
+
 end_per_group(_Name, _Config) -> ok.
 init_per_testcase(_Name, Config) -> Config.
 end_per_testcase(_Name, _Config) -> ok.
@@ -81,6 +103,8 @@ tc_pass(_Config) -> ok.
 tc_fail(_Config) -> ct:fail(deliberate).
 tc_skip(_Config) -> {skip, "deliberately skipped"}.
 tc_grouped(_Config) -> ok.
+tc_userskipped(_Config) -> ok.
+tc_autoskipped(_Config) -> ok.
 "#;
 
 /// The `gen_event` handler installed via `{event_handler, {ct_probe_evh, [Out]}}`.
@@ -93,7 +117,7 @@ const HANDLER_ERL: &str = r#"-module(ct_probe_evh).
 -export([init/1, handle_event/2, handle_call/2, handle_info/2,
          terminate/2, code_change/3]).
 
--record(st, {out, names = [], tc_done = [], stats = none}).
+-record(st, {out, names = [], tc_done = [], skips = [], stats = none}).
 
 init([Out]) -> {ok, #st{out = Out}}.
 
@@ -103,6 +127,9 @@ handle_event(#event{name = Name, data = Data}, St) ->
 record(tc_done, {Suite, Func, Result}, St) ->
     Entry = {Suite, Func, norm_result(Result)},
     St#st{tc_done = [Entry | St#st.tc_done]};
+record(Name, {Suite, Func, _Reason}, St)
+  when Name =:= tc_user_skip; Name =:= tc_auto_skip ->
+    St#st{skips = [{Name, Suite, Func} | St#st.skips]};
 record(test_stats, Stats, St) ->
     St#st{stats = Stats};
 record(_Name, _Data, St) ->
@@ -126,6 +153,7 @@ terminate(_Reason, #st{out = Out} = St) ->
     {ok, Fd} = file:open(Out, [write]),
     io:format(Fd, "evh_names|~0p~n", [Counts]),
     io:format(Fd, "evh_tc_done|~0p~n", [Done]),
+    io:format(Fd, "evh_skips|~0p~n", [lists:sort(St#st.skips)]),
     io:format(Fd, "evh_test_stats|~0p~n", [St#st.stats]),
     ok = file:close(Fd),
     ok.
@@ -212,24 +240,25 @@ fn dream_ct_event_handler_stream_matches_otp() {
         &otp_work,
         &otp_root,
     );
-    // Sanity: OTP must complete the suite with the expected 2-ok/1-failed/
-    // 1-user-skip tally and must have kept the handler installed for the whole
-    // run (a `gen_event` handler that returns a bad value is silently removed,
-    // and would leave an empty transcript that trivially "matches").
+    // Sanity: OTP must complete the suite with the expected
+    // 2-ok/1-failed/2-user-skip/1-auto-skip tally and must have kept the handler
+    // installed for the whole run (a `gen_event` handler that returns a bad
+    // value is silently removed, and would leave an empty transcript that
+    // trivially "matches").
     assert_eq!(
         otp_lines.first().map(String::as_str),
-        Some("ct_result|{2,1,{1,0}}"),
+        Some("ct_result|{2,1,{2,1}}"),
         "sanity: OTP 29.0.5 ct:run_test produced an unexpected tally:\n{}",
         otp_lines.join("\n")
     );
     assert_eq!(
         otp_lines.len(),
-        4,
-        "sanity: OTP 29.0.5 must emit the tally plus three handler lines:\n{}",
+        5,
+        "sanity: OTP 29.0.5 must emit the tally plus four handler lines:\n{}",
         otp_lines.join("\n")
     );
     assert!(
-        otp_lines[1].contains("{tc_done,8}") && otp_lines[1].contains("{test_start,1}"),
+        otp_lines[1].contains("{tc_done,") && otp_lines[1].contains("{test_start,1}"),
         "sanity: OTP 29.0.5 event stream is missing its core events:\n{}",
         otp_lines[1]
     );
@@ -237,6 +266,13 @@ fn dream_ct_event_handler_stream_matches_otp() {
         otp_lines[2].contains("tc_fail,failed") && otp_lines[2].contains("tc_skip,skipped"),
         "sanity: OTP 29.0.5 tc_done payloads are missing the fail/skip verdicts:\n{}",
         otp_lines[2]
+    );
+    // The two events an ordinary case never produces have to be present, or the
+    // breadth assertion above is quietly narrower than it reads.
+    assert!(
+        otp_lines[3].contains("tc_user_skip") && otp_lines[3].contains("tc_auto_skip"),
+        "sanity: OTP 29.0.5 must publish both skip events:\n{}",
+        otp_lines[3]
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &dream_work, &otp_root);
