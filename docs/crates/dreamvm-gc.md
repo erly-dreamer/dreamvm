@@ -47,27 +47,49 @@ until the feature-gated vertical lands.
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
 assigns this crate the collection-policy and exclusive-mutation side of
 `region-set-v1` and the collector side of `root-inventory-adapter-v1`.
-`dreamvm-term` owns the backend-neutral RegionSet storage and projection core,
+`dreamvm-term` owns the backend-neutral `RegionSetOwner` storage and projection
+core,
 so lower-layer native borrowing does not depend upward on this crate.
 
 In that contract, every process heap field and mutable root is the same private
 eight-byte `ExecutionWord`. The word is `Copy`, has no drop glue, owns no graph,
 and is inert `Send + Sync` storage. `ObjectStorageWord` has the same inert
 auto-trait law. Neither word grants projection, provenance, lifetime, root, or
-mutation authority. `ProcessHeap` composes the term-owned RegionSet core and
-owns generational allocation and collection policy. Each occupied attachment
-slot atomically owns one Fragment, literal, or deferred backing together with
-its concrete manifest capability. Direct projection derives provenance from a
-validated live block and checks range, alignment, exact object start, and boxed
-or cons kind in owner-local O(1) work. External projection checks the one-based
-owner slot, nonzero generation, replacement epoch, segment bound, object start,
-and shape. Generations and epochs never wrap.
+mutation authority. `ProcessHeap` contains exactly one term-owned
+`RegionSetOwner` and owns generational allocation and collection policy. C1
+slice 5b atomically replaces the safe young and old vectors, old `HeapRegions`,
+and the zero-sized witness with that owner. It never adds a sidecar. Each
+occupied attachment slot atomically owns one Fragment, literal, or deferred
+backing together with its concrete manifest and move-only `RootGroup`.
+
+Direct projection derives provenance from fixed process-space authority and
+checks range, alignment, exact object start, and boxed-or-cons shape in
+owner-local O(1) work. It performs zero attachment-page or VM-domain work and
+no lookup, lock, reference count, allocation, atomic operation, counter update,
+or observation. External projection checks the one-based slot, owner
+generation, scope epoch, per-slot attachment generation, segment bound, object
+start, and shape. The three clocks are separate, nonzero, and nonwrapping.
+A cold `TermPublicationGuard` spans attachment admission and atomic
+publication. While the slot is closed, the guard selects or advances its
+attachment generation and publishes that generation, owner kind, bounds,
+backing, manifest, and `RootGroup` as one unit before minting the attached
+handle. It owns rollback. Direct projection never acquires it.
 
 The safe backend and every later arena backend implement that identical
 validation law. Object-start indexes, block directories, bitmaps, and other
 physical metadata are reversible collector choices. Their capacity, retained
 bytes, lookup work, and locality are measured before the default flip; none is
 part of the execution-word or public projection ABI.
+
+RegionSet attachments and descriptors use lazy paged cold storage beside fixed
+hot process spaces. `RegionSetOwner` never lives in `ProcessRareState`, a
+scheduler table, or a PID table. A lazy move-stable owner before C3 and an
+inline owner after C3 remain private measured placements. Retirement and reuse
+remain closed until C1 slice 5c consumes a major or explicit full trace of all
+roots, reachable interiors, descriptor children, attached handles, manifests,
+and native statepoints plus typed quiescence. Single-root and tiny backing
+density evidence and receiver-exit cleanup must pass in that slice. Only
+afterward does it open public and inbox zero-copy attachment.
 
 The scheduler's typed `RootInventory` remains the only root classification.
 Its versioned adapter consumes one lifecycle scope with a non-cloneable
@@ -90,10 +112,16 @@ that same adapter. Version 1 fixes `RootCategory::NativeStatepoint` as
 construct only `Zero` and rejects `Dynamic`; the post-term native slice opens
 the dynamic form under the production `RunLease`.
 
-V1a changes `ProcessHeap`, roots, all arbitrary-term interpreter and process
-holders, list and tuple storage, and the minimum Fragment build, seal, attach,
-retain, and terminal-retire path atomically. Every other family is reached only
-through an owner-level descriptor. Resident descriptors expose
+Slice 5b changes `ProcessHeap`, roots, all arbitrary-term interpreter and
+process holders, list and tuple storage, the resident mailbox schema, and the
+minimum Fragment build, seal, transfer, and heap-copy installation path
+atomically. Runtime and public installation cannot mint or use
+`AttachedFragment` there. Pre-publication candidates retain their consuming
+failure terminals. Slice 5c supplies the complete major or explicit full
+trace, typed quiescence, receiver-exit cleanup, retirement and reuse, and
+density evidence before opening public and inbox zero-copy attachment. V1a
+completes only at the end of 5c. Every other family is reached only through an
+owner-level descriptor. Resident descriptors expose
 `ResidentChildren` execution-word slots to the collector; immutable Fragment
 and literal descriptors use `ImmutableChildren`, contain no execution words,
 and are never rewritten during process collection. The old arena and all
@@ -153,7 +181,8 @@ rewriting contract.
 
 The temporary `term-heap-kernel-migration` feature uses this safe backend and
 adds one private, zero-sized heap-authority witness to `ProcessHeap`. It adds no
-attachment table or eager per-process allocation. Cargo rejects selecting it
+attachment table or eager per-process allocation. It is a composition proof,
+not a selected sidecar layout. Cargo rejects selecting it
 with `unsafe-arena`, and focused 64-bit layout guards retain the existing
 72-byte `ProcessHeap` and 784-byte process hot-record baselines. See the
 [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
@@ -165,8 +194,8 @@ ordinary containers expose every rewritable child slot. Future manifest kinds
 are classification evidence only and add no eager table. See the
 [family-bridge packet](../perf/experiments/term-heap-family-bridge.md).
 These owning wrappers do not satisfy ADR 0041's production bridge. V0 replaces
-them with owner-level descriptors retained by a real `RegionSet` or manifest;
-an owning value never becomes a process or Fragment payload word.
+them with owner-level descriptors retained by a real `RegionSetOwner` or
+manifest; an owning value never becomes a process or Fragment payload word.
 
 The same migration feature compiles a test-only safe backend for the selected
 private 64-bit `ExecutionWord`. Stable boxed word slices stand in for future
@@ -174,14 +203,18 @@ process and external owners. A higher-ranked process callback mints the only
 direct projection scope, validates heap identity, generation, extent, object
 start, and shape, then derives the candidate from the live allocation base with
 strict-provenance `with_addr`. External resolution requires an owner-minted
-table ticket and rejects a stale generation or replacement epoch before
-probing a slot. Its completion calls model caller-supplied complete root,
-manifest, and mutable-interior scan premises before reuse. They are not yet
-coupled to the runtime `RootInventory`, so the backend proves the conditional
-reuse algorithm and is not production authority. Generation or epoch
-exhaustion terminalizes reuse. Checked local counters prove a direct projection
-does one direct-owner probe and zero external-table probes; counter overflow is
-a typed failure rather than a saturated observation. This backend does not
+table ticket containing the table identity, surrogate table generation, and
+one global replacement epoch. It rejects stale table generation or global
+epoch before probing a slot. Its completion calls model caller-supplied
+complete root, manifest, and mutable-interior scan premises before reuse. They
+are not yet coupled to the runtime `RootInventory`, so the backend proves the
+conditional reuse algorithm and is not production authority. Safe process-block
+generation and global replacement-epoch exhaustion are terminal in this V0
+proof. Independent RegionSet owner generation, scope epoch, and slot attachment
+generation stale and exhaustion validation remain required future
+`region-set-v1` evidence. Checked local counters prove a direct projection does
+one direct-owner probe and zero external-table probes; counter overflow is a
+typed failure rather than a saturated observation. This backend does not
 change `ProcessHeap`, the current collector, or any production term path. Its
 explicit proof facade is the only mint and raw-classification seam; no
 production holder accepts the word until the whole V1a holder slice and root

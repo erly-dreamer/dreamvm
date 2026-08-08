@@ -48,6 +48,9 @@ Accepted decisions that define this contract include:
   polling and destruction stay on the fiber's home thread.
 - [ADR 0034](../decisions/0034-scheduler-owned-code-load-transactions.md):
   scheduler-triggered module misses use token-bound, VM-wide load flights.
+- [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md):
+  one process-owned `RegionSetOwner` and one VM term-publication domain own term
+  storage lifetime.
 - [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md):
   the complete load transaction seals one VM generation before any later
   one-shot native binding open.
@@ -130,6 +133,14 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
+The selected C1 contract adds one `TermDomainState` to this same
+`Environment`. It owns open, closing, and terminal publication state,
+nonwrapping generation coordination, publication guard accounting, and
+terminal-state coordination. Every scheduler holds one non-cloneable
+term-domain lease. This shared state admits cold `TermPublicationGuard` values,
+but it never owns, discovers, or projects process RegionSets. Each
+`RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
+
 Primary and sibling construction injects one term-owned `VmIdentityDomain`
 into every process table, port table, reply scope, live-node view, eval handle,
 and host-facing VM scope. This lets a retained Rustler `LocalPid` address any
@@ -141,10 +152,16 @@ snapshot through that shared domain, so handles retained from every scheduler
 observe the same incarnation without per-scheduler mutation. The handle
 retains identity state, not a scheduler or registry. A separate shared
 runtime-owner token follows scheduler-set lifetime: dropping one sibling does
-not freeze the domain, while dropping the final scheduler terminalizes it
-after scheduler-owned state is released. Retained projections can still read
-that final complete identity, but no later distribution transition can mutate
-it.
+not freeze either domain. VM close first transitions the term domain to closing
+and rejects new publication guards, then consumes or waits for every
+outstanding guard. While its term-domain lease remains live, each scheduler
+drains and drops its scheduler-owned `ProcessHeap` values, their
+`RegionSetOwner` values, and every other scheduler-local term store. Only after
+those owners are gone does it release the lease. Releasing the final term lease
+closes and terminalizes `TermDomainState`. Only afterward does the runtime
+owner terminalize the identity domain. Retained projections can still read
+that final complete identity, but no later term publication or distribution
+transition can mutate either terminal domain.
 
 Environment construction takes the immutable cost overlay retained by the
 stateless BIF table and uses that same value to build the process and

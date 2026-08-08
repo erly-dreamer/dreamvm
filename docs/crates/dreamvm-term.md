@@ -137,9 +137,9 @@ contracts. The production `ExecutionWord` is exactly eight bytes, is `Copy`,
 has no drop glue, is inert `Send + Sync` storage, and performs no owner work
 when copied or dropped. `ObjectStorageWord` has the same inert auto-trait law.
 Neither word grants projection, provenance, lifetime, root, or mutation
-authority. Raw words and owner slots remain private. `RegionSet`, Fragments,
-literal generations, and typed external manifests own every referenced
-allocation and lease.
+authority. Raw words and owner slots remain private. `RegionSetOwner`,
+Fragments, literal generations, and typed external manifests own every
+referenced allocation and lease.
 
 A sealed Fragment stores the separate private `FragmentStorageWord`. Its local
 boxed and cons edges name a one-based segment and word offset in the same
@@ -155,6 +155,13 @@ The proof-only coordinate substrate fixes `SegmentId` to
 64 GiB segment from offset zero. Range validation uses checked arithmetic and
 requires `first + len <= segment_words <= 2^33` before any later directory or
 seal authority may use the coordinates.
+
+`CompactTupleConsBackingV1` narrows its private directory to at most 512
+segments with a `2^24`-word stride. Its flattened compact locus covers exactly
+`2^33` words and ends at `2^33 - 1`. Pinned OTP 29.0.5 permits tuple arity
+`(1 << 24) - 1`, so the maximum tuple plus one header exactly fills a stride.
+This is a tuple and cons backing proof, not a universal Fragment or large-object
+limit.
 
 The implemented C1 structural precursor is a consuming seal below the
 production Fragment lifecycle. It accepts one or more unpublished segment
@@ -178,10 +185,13 @@ layout is implemented.
 The validation walk is iterative `O(S + W + E + R)`, reports exact worklist and
 temporary-memory use, and copies or swizzles zero payload words. Object-start,
 color, and worklist metadata is temporary and is discarded after a successful
-proof because this crate has not selected a retained consumer for it. The
-result proves immutable local graph structure only. It is not a real
+proof because that precursor has no retained consumer. Slice 2's production
+`SealedFragmentSegment` retains a compact O(1) exact-start and boxed-or-cons
+shape index. Its dense, sparse, paged, or hybrid encoding remains a private
+measured choice. The current result proves immutable local graph structure
+only. It is not a real
 `SealedUnique` owner and carries no VM identity, owner generation, manifest,
-`RegionSet`, transfer, attachment, integration, or production carrier
+`RegionSetOwner`, transfer, attachment, integration, or production carrier
 authority. The focused contract and evidence matrix live in the
 [structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
 
@@ -197,18 +207,24 @@ No Fragment generation registry or lookup table is introduced.
 
 Destination admission consumes `InTransit` after checking source VM, Fragment
 generation, manifest generation, and the intended and observed destination VM,
-generation, and epoch. Success yields `UniqueAttachmentCandidate`, not
-`AttachedUnique`. The candidate reserves no RegionSet slot, exposes no storage
-or root projection, and grants no integration authority. A later RegionSet
-installation must consume it and atomically revalidate live generation and
-epoch while publishing the backing plus manifest. The admission check alone
-cannot close that time-of-check to time-of-use window. The focused contract
+owner generation, and scope epoch. Success yields
+`UniqueAttachmentCandidate`, not `AttachedUnique`. The candidate reserves no
+`RegionSetOwner` slot, exposes no storage or root projection, and grants no
+integration authority. A later `RegionSetOwner` installation must consume it
+under `TermPublicationGuard`, atomically revalidate the live owner generation
+and scope epoch, select a fresh nonzero slot attachment generation, and publish
+that generation with the owner kind, bounds, backing, manifest, and complete
+`RootGroup`. Only afterward may it mint the attached handle. C1 slices 1
+through 3 cannot mint `AttachedUnique`; slice 4's focused internal append-only
+installation is the first allowed mint. The admission check alone cannot close
+that time-of-check to time-of-use window. The focused contract
 lives in the
 [unique Fragment lifecycle packet](../perf/experiments/term-fragment-unique-lifecycle.md).
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
-the `RegionSet` descriptor registry under its thread-bound mutation authority.
+the `RegionSetOwner` descriptor registry under its thread-bound mutation
+authority.
 Fragment and literal descriptors instead use `ImmutableChildren`, whose exact
 immutable ranges contain no `ExecutionWord` and inherit the transfer law of
 their recorded owner. A family may separate those descriptor structs or use a
@@ -228,9 +244,10 @@ borrow. Node layout, fanout, and routing-hash details remain private and
 reversible. A persistent key and its independently replaceable value use
 independently retireable Fragment backings and manifests. Retaining a stored
 key after update cannot pin the replaced value graph. Multi-root Fragment
-storage is allowed only within one semantic lifetime unit whose roots retire
-together; sharing across replaceable entries requires a later selected
-partitioned-backing authority.
+storage uses opaque `RootId` values in one move-only `RootGroup` and is allowed
+only within one semantic lifetime unit whose roots retire together. A group
+cannot span backings or split retirement. Sharing across replaceable entries
+requires a later selected partitioned-backing authority.
 
 The shared iterative semantic kernel names `exact map-key equality` as `=:=`.
 Numeric types and signed float zero remain distinct, compound keys recurse
@@ -275,12 +292,18 @@ a shared Fragment root. Neither owner exposes an execution word or permits a
 borrowed process value to escape into async, dirty, cross-thread, or cross-VM
 work.
 
-V1a must complete the minimum `fragment-v1` build, seal, unique transfer,
-attachment-retention, and terminal-retire path required by migrated lists and
-tuples. Attachment installs an atomic backing-plus-manifest RegionSet slot and
-root ticket without rewriting Fragment words. Nested projection follows that
-backing's local segment directory; it performs no global owner lookup. Their
-exact literals, public `OwnedTerm` values, call Fragments, and
+Slice 5b completes the minimum `fragment-v1` build, seal, unique transfer,
+heap-copy installation, and pre-publication failure terminals required by
+migrated lists and tuples. It atomically converts the resident mailbox schema,
+but runtime and public installation construct only its heap arm and cannot
+mint or use `AttachedFragment`. Slice 5c supplies the complete major or
+explicit full trace, typed quiescence, receiver-exit cleanup, retirement and
+reuse, and density evidence. Only then does it open public and inbox zero-copy
+attachment, atomically publishing slot attachment generation, owner kind,
+bounds, backing, manifest, and `RootGroup` before minting the handle. Nested
+projection follows that backing's local segment directory; it performs no
+global owner lookup. V1a completes only at the end of 5c. Exact literals,
+public `OwnedTerm` values, call Fragments, and
 reached message, thread, scheduler, and VM boundaries cannot fall back to
 graph-shaped `OffHeapTerm`. V1a also supplies the exhaustive `DetachedTerm`
 process message, signal, cross-scheduler, and fiber multi-call boundary; exact
@@ -299,23 +322,63 @@ heap-or-attached mailbox entry has no accepted physical representation until
 measurement records an explicit size and maximum indirection bound. No numeric
 bound is asserted before that evidence exists.
 
-This crate owns the backend-neutral `RegionSet` storage and projection core.
-Each occupied attachment is one closed `RegionAttachment` payload that
+This crate owns the backend-neutral `RegionSetOwner` storage and projection
+core. Each occupied attachment is one closed `RegionAttachment` payload that
 atomically owns its Fragment, literal, or deferred storage authority together
-with `ExternalManifest<ExternalLease>`. The core validates range, alignment,
-exact object start, and boxed or cons kind in owner-local O(1) work. It does not
-select heap growth, collection, scheduling, or mailbox policy. Object-start
-metadata, block directories, bitmap layout, and other physical indexing remain
-private and reversible behind density evidence. `dreamvm-gc` composes this core
-into `ProcessHeap` and owns its exclusive mutation and collection policy.
+with `ExternalManifest<ExternalLease>` and one complete `RootGroup`. The core
+validates range, alignment, exact object start, and boxed or cons kind in
+owner-local O(1) work. It does not select heap growth, collection, scheduling,
+or mailbox policy. Object-start metadata, block directories, bitmap layout, and
+other physical indexing remain private and reversible behind density evidence.
+`dreamvm-gc` composes this core inside `ProcessHeap` and owns its exclusive
+mutation and collection policy.
+
+The owner replaces the safe young and old vectors and old `HeapRegions` in C1
+slice 5b. It is never an additive sidecar, `ProcessRareState` field, scheduler
+table, or PID table. Fixed direct process-space authority is hot; attachment
+and descriptor pages are lazy and cold. A lazy move-stable owner before C3 and
+an inline owner after C3 remain private measured placements. Owner generation,
+scope epoch, and per-slot attachment generation are distinct nonzero,
+nonwrapping clocks.
+
+Direct process projection touches only fixed owner-local process-space state.
+It performs zero attachment-page or VM-domain work and no lookup, lock,
+reference count, allocation, atomic operation, counter update, or observation.
+External attachment publication is cold and spans admission with
+`TermPublicationGuard`. The guard owns rollback and publishes the selected or
+advanced per-slot attachment generation, owner kind, bounds, backing, manifest,
+and roots as one closed slot before an attached handle exists.
+
+The scheduler-owned `Environment` holds `TermDomainState` only to coordinate
+nonwrapping generations, publication-guard accounting, and terminal state. It
+never owns, discovers, or projects process RegionSets. Teardown closes
+publication and consumes or waits for guards, then each scheduler drops its
+`ProcessHeap` values, `RegionSetOwner` values, and local term stores while its
+term lease remains live. The final lease terminalizes the term domain; the
+identity owner terminalizes only afterward.
+
 The RegionSet storage owner is `Send + !Sync`; its blocks and inert words may
 move by value, but running access cannot. `TermScope`, `TermRef`, resident
-builders, and the exact RegionSet execution or collection authority remain
+builders, publication guards, and the exact RegionSet execution or collection
+authority remain
 `!Send + !Sync`. C3 may transfer a resident only after a consuming quiescence
 transition publishes every root and continuation, ends all such access, and
 removes or pins thread-affine attachments. The resulting safe-by-type `Send`
 resident core and destination installation belong to C3; this crate does not
 claim that integration or use an aggregate unsafe auto-trait implementation.
+
+C1 crosses five ordered review slices: contracts and layout proof; compact
+tuple and cons backing plus root identity; VM term-domain and publication
+ownership; focused internal append-only attachment, projection, and read scan;
+then
+production scan and reuse convergence. The final slice is reviewed as 5a typed
+full-scan adapter; 5b atomic holder, heap-owner, and resident-mailbox schema
+replacement with heap-copy-only runtime and public installation; and 5c
+complete major or explicit full trace, typed quiescence, receiver-exit cleanup,
+retirement and reuse, and density evidence. Public and inbox zero-copy
+attachment opens only at 5c, and V1a completes only at its end. Empty,
+single-root, and tiny backing measurements must pass before that mailbox
+integration.
 
 The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
 defines the schemas and atomic interpreter-only V1a boundary. The
@@ -571,17 +634,17 @@ Partitioning one segment drops only that segment's carrier. The shared
 allocation remains alive through the other carrier. Exact-generation literals
 need adapters from `dreamvm-ir` and `dreamvm-code-server` into the layer-4
 literal-generation carrier. This crate owns storage and manifest pairing in
-the backend-neutral `RegionSet` core. `dreamvm-gc` owns collection policy and
-`dreamvm-process` owns mailbox and Fragment share-state policy; neither owns a
-second attachment representation.
+the backend-neutral `RegionSetOwner` core. `dreamvm-gc` owns collection policy
+and `dreamvm-process` owns mailbox and Fragment share-state policy; neither
+owns a second attachment representation.
 
-`ExternalAttachmentTable<L>` aligns with the selected word proof's exact
-global epoch rule. Appending a never-used slot does not change the epoch.
-Replacement, integration partition, segment partition, and vacant-slot reuse
-consume a complete stopped-scan quiescence capability and advance the one
-nonzero global epoch. `u64::MAX` terminalizes replacement without changing the
-slot, and a stale ticket or capability cannot mutate or resolve a newer epoch.
-The table is only the attachment-authority nucleus. A higher `RegionSet`
+`ExternalAttachmentTable<L>` is a safe proof nucleus with one global epoch.
+That proof layout is not the selected production RegionSet clock model.
+Production uses distinct nonwrapping owner generation, scope epoch, and
+per-slot attachment generation. Replacement, integration partition, segment
+partition, and vacant-slot reuse remain unavailable until a major or explicit
+full trace and typed quiescence. The table is only the attachment-authority
+nucleus. A higher `RegionSetOwner`
 core pairs each slot atomically with validated storage and proves that its root
 and interior-edge scan is complete. The production table is a closed
 `RegionAttachment::{Fragment, Literal, Deferred}` shape rather than parallel

@@ -12,8 +12,9 @@ exhaustive family classifier are mechanically proved. The proof words are now
 inert `Send + Sync` bits while projection and mutation authorities remain
 thread-bound. The proof-only consuming structural seal now implements nonempty
 typed roots, exact coverage, complete reachability, acyclicity, bounded
-iterative work, and exact temporary-memory evidence. The production RegionSet,
-root adapter, concrete owner descriptors, Fragment authority, and safe-backend
+iterative work, and exact temporary-memory evidence. The production
+`RegionSetOwner`, root adapter, concrete owner descriptors, Fragment authority,
+and safe-backend
 joins named in this document remain unimplemented gates.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
@@ -32,9 +33,10 @@ and has no drop glue from its first production constructor. It is private inert
 `Send + Sync` storage, not projection, lifetime, root, or mutation authority.
 Transferable sealed Fragments use the distinct `FragmentStorageWord`. An
 unmigrated family survives only inside a typed owner-level descriptor retained
-by a `RegionSet`, Fragment manifest, or exact literal owner. Resident descriptor
-children are `ExecutionWord` slots; immutable descriptors use exact Fragment or
-literal ranges in a separate owner type. A descriptor never retains `Term`,
+by a `RegionSetOwner`, Fragment manifest, or exact literal owner. Resident
+descriptor children are `ExecutionWord` slots; immutable descriptors use exact
+Fragment or literal ranges in a separate owner type. A descriptor never retains
+`Term`,
 `OffHeapTerm`, `Any`, or a hidden process pointer. The execution word may refer
 to that descriptor, but an owning value never enters a register, root, heap
 field, message, spill, or stopped continuation.
@@ -249,7 +251,8 @@ feature-gated authority in `dreamvm-term`:
 
 ```text
 execution-word-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control-invalid
-execution-word-external-v1: owner-slot=28,word-offset=33,generation-and-epoch=scope-u64
+execution-word-external-proof-v0: owner-slot=28,word-offset=33,table-generation=u64,global-replacement-epoch=u64
+region-set-v1: owner-generation=u64,scope-epoch=u64,slot-attachment-generation=u64
 fragment-coordinates-v1: segment-id=1..=268435455,word-offset=0..=8589934591,word-count=0..=8589934592,range=first+len<=segment-words<=8589934592
 object-header-v1: control=3,kind=8,payload-words=50
 object-kinds-v1: 01:tuple,02:float,03:big-int,04:ref,05:magic-ref,06:fun,07:port,08:resource,09:pid,0a:flat-map,0b:hamt-map,0c:binary,0d:bit-binary,0e:match-context,0f:native-record
@@ -278,12 +281,16 @@ base with `with_addr`. Structural word decoding alone can never dereference.
 All address bits, including bit 48 and every higher bit, remain payload.
 
 The external field admits slots `1..=268435455` and offsets
-`0..=8589934591`, or 64 GiB per owner segment. Concrete owner generation,
-attachment-table generation, and replacement epoch are full-width nonzero
-`u64` authority values outside the hot word. They never wrap. A stale ticket
-fails before slot access. Slot reuse is sound only after a complete stopped
-root, process-interior, attached-root, manifest, and stopped-native-state scan
-proves no old word survives.
+`0..=8589934591`, or 64 GiB per owner segment. The current V0 safe proof pairs
+that word with a surrogate table generation and one global replacement epoch.
+It proves stale proof-ticket rejection, but it does not implement the
+production RegionSet clock model. Future `region-set-v1` instead requires
+distinct full-width, nonzero, nonwrapping owner generation, scope epoch, and
+per-slot attachment generation outside the hot word. It must reject each stale
+authority before slot access and prove independent exhaustion terminals. Slot
+reuse is sound only after a major or explicit full trace of roots, reachable
+process interiors, descriptor children, attached handles, manifests, and
+native statepoints followed by typed quiescence proves no old word survives.
 
 The selected migration feature is explicitly a 64-bit pointer contract.
 Selecting it on another pointer width fails with one feature-scoped diagnostic.
@@ -326,7 +333,7 @@ segment buffers, exact published extents, an exact object-start ledger, and a
 root-location table. Success yields an immutable structurally sealed candidate;
 failure consumes and drops the input storage. Neither side is `Building`,
 `SealedUnique`, or a public term carrier. The precursor carries no VM identity,
-owner generation, external manifest, `RegionSet`, transfer, attachment,
+owner generation, external manifest, `RegionSetOwner`, transfer, attachment,
 integration, or GC authority.
 
 Every root-table entry is one exact private 64-bit packed
@@ -378,11 +385,12 @@ payload-word copies and zero swizzles.
 
 The initial candidate discards its object-start ledger, colors, and worklist
 after successful seal. No retained projection, attachment, or integration
-consumer has been selected, so retained indexing would be an unevidenced
-memory cost. A later candidate may retain packed metadata only after naming a
-consumer and measuring its time and density benefit. That physical choice may
-change without weakening root typing, complete reachability, acyclicity, or
-exact object coverage.
+consumer exists in that proof. Slice 2's production
+`SealedFragmentSegment` retains a compact O(1) exact-start and boxed-or-cons
+shape index because projection is its named consumer. Dense, sparse, paged, and
+hybrid encodings remain private measured candidates. That physical choice may
+change without weakening root typing, complete reachability, acyclicity, exact
+object coverage, or O(1) validation.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -397,32 +405,49 @@ yields mutable `ExecutionWord` slots and external descriptors. The immutable
 scanner validates `FragmentStorageWord` fields and manifest-backed descriptors
 without manufacturing a process word or a collector root.
 
-`VmTermContext` and `RegionSet` remain distinct:
+`VmTermContext` and `RegionSetOwner` remain distinct:
 
 - `VmTermContext` interprets atoms, local identities, literal generations, and
   other VM-semantic values.
-- `RegionSet` validates and retains the mutable process heap, attached
+- `RegionSetOwner` validates and retains the mutable process heap, attached
   fragments, literal owners, and external payload leases that the word may
   reference.
 - A non-cloneable exclusive execution/collection authority grants mutation of
-  one exact process, heap epoch, and root scope. C1/V1a can mint that abstract
+  one exact process, owner generation, scope epoch, and root scope. C1/V1a can
+  mint that abstract
   authority from the current scheduler's exclusive mutable task/process
   boundary; C3's production `RunLease` later becomes its sole mint.
 - A public root scope grants only call-bounded semantic projection and
   construction, never direct access to a raw word or owner table.
 
-The backend-neutral `RegionSet` storage and projection core belongs in
-layer-4 `dreamvm-term`. It owns block and attachment representation,
-validation, projection, publication, and retirement mechanics without owning
-allocation, collection, scheduler, or mailbox policy. Layer-6 `dreamvm-gc`
-composes that core into `ProcessHeap`, selects generational collection policy,
-and holds exclusive heap mutation authority. This direction lets layer-5
-native borrowing project a scoped term without depending upward on the
-collector.
+The backend-neutral `RegionSetOwner` storage and projection core belongs in
+layer-4 `dreamvm-term`. Layer-6 `dreamvm-gc` embeds exactly one owner in
+`ProcessHeap` and selects allocation and collection policy. V1a replaces the
+safe young and old vectors and old `HeapRegions` authority atomically in slice
+5b. It never
+adds an eight-byte owner beside them. The owner cannot live in
+`ProcessRareState`, a scheduler table, or a PID-indexed table.
 
-The RegionSet storage owner and its stable blocks may be `Send` but remain
-`!Sync`; they are not running access. `TermScope`, `TermRef`, resident builders,
-the exclusive RegionSet execution or collection authority, and C3's future
+Every owner has fixed hot process-space authority. Attachments and deferred
+descriptors use lazy paged cold storage. The current by-value process can use a
+lazy move-stable owner allocation; a boxed C3 resident can reopen an inline
+owner. Those placements, exact 48-byte and 64-byte controls, page geometry, and
+tiny-fragment layout remain private measured choices.
+
+Three nonzero, nonwrapping clocks are separate types and authorities:
+
+- `RegionOwnerGeneration` identifies one `RegionSetOwner` lifetime;
+- `TermScopeEpoch` identifies one projection, collection, or publication
+  scope; and
+- `AttachmentGeneration` belongs to one slot and advances only on reuse.
+
+No clock substitutes for another. Exhaustion terminalizes the owner, refuses a
+new scope, or retires the slot permanently. The global epoch in the generic
+manifest proof is not a production replacement for these clocks.
+
+The owner and its stable blocks may be `Send + !Sync`; they are not running
+access. `TermScope`, `TermRef`, resident builders, publication guards, the
+exclusive RegionSet execution or collection authority, and C3's future
 `RunLease` remain `!Send + !Sync`. A later resident owner may become `Send`
 only through a consuming quiescence transition that publishes every root and
 continuation, ends every scope and lease, and removes or pins thread-affine
@@ -431,21 +456,35 @@ destination consumes that sealed core before minting new local access. This is
 a C3 contract dependency, not a claim that C3 resident integration exists.
 
 Ordinary process projection tests the low tag, validates the candidate against
-the owner scope, and derives its local pointer from the selected live block. It
-does not discover provenance from arbitrary address ranges and does not consult
-a VM-global object table. Direct validation proves range, alignment, exact
-object start, and boxed or cons kind in owner-local O(1) work. The physical
-block directory and object-start metadata remain private, reversible choices
-that require density and locality evidence. An external reference resolves
-only after its tag selects the external path. The owner slot is validated
-against the process's attachment generation and epoch before the offset is
-used.
+the owner scope, and derives its local pointer from a fixed live process space.
+It does not discover provenance from arbitrary address ranges or consult a
+VM-global table. It proves range, alignment, exact object start, and boxed or
+cons shape in owner-local O(1) work. It performs zero attachment-page or
+VM-domain work and no lookup, lock, reference count, allocation, atomic
+operation, counter update, or VM-count-dependent branch. Observability remains
+off this hot path. An external reference resolves only after its tag selects
+the cold attachment path, where all three relevant typed authorities are
+validated before the offset is used.
+
+One shared scheduler `Environment` owns `TermDomainState`: open, closing, and
+terminal publication state, nonwrapping generation coordination, publication
+guard accounting, and terminal-state coordination. Each scheduler holds one
+non-cloneable term-domain lease. `TermDomainState` never owns, discovers, or
+projects process RegionSets. Closing first refuses new
+`TermPublicationGuard` admission, then consumes or waits for every outstanding
+guard. While its term-domain lease remains live, each scheduler drains and
+drops its scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values,
+and its other local term stores. The scheduler releases that lease only after
+those owners are gone. Releasing the final term lease closes and terminalizes
+the term domain. Only afterward may the runtime owner terminalize VM identity.
+Retained projections can read the final identity snapshot, but no publication
+or identity mutation can reopen.
 
 ### Temporary owner-level family descriptors
 
 The execution word is non-owning immediately. The first vertical retains an
 unmigrated family only through `owner-descriptor-v1`, outside process and
-Fragment word storage. Each descriptor is owned by a `RegionSet`, Fragment
+Fragment word storage. Each descriptor is owned by a `RegionSetOwner`, Fragment
 manifest, or exact literal owner and names:
 
 - one exact physical family;
@@ -469,7 +508,7 @@ ImmutableChildren::Fragment { segment, first_word, len }
 ImmutableChildren::Literal { generation, segment, first_word, len }
 ```
 
-`ResidentChildren` belongs to the `RegionSet` descriptor registry and owns
+`ResidentChildren` belongs to the `RegionSetOwner` descriptor registry and owns
 inert words. Its storage is movable, but its exact mutable scanner is available
 only through the thread-bound RegionSet execution or collection authority and
 yields each slot once. `ImmutableChildren` contains no `ExecutionWord` and is
@@ -591,12 +630,23 @@ words are term slots. External payload descriptors are shallow heap objects;
 their separately owned bytes, resource state, or exact identity storage do not
 move with the descriptor.
 
-Each occupied `RegionSet` attachment slot is one closed payload equivalent to
-`RegionAttachment::{Fragment, Literal, Deferred}`. It atomically owns the
-selected backing or descriptor together with its exact
-`ExternalManifest<ExternalLease>` capability. Storage and manifest authority
-are never published or retired through parallel tables. The representation of
-the closed payload remains private, but partial slot publication is invalid.
+Each occupied `RegionSetOwner` attachment slot is one closed payload equivalent
+to `RegionAttachment::{Fragment, Literal, Deferred}`. It atomically owns the
+selected backing or descriptor, its exact
+`ExternalManifest<ExternalLease>`, and one move-only `RootGroup`. Opaque
+`RootId` values are scoped to that group. Every group root names the same
+backing slot and retirement unit; groups cannot span backings or split
+retirement. Storage, roots, and manifest authority are never published or
+retired through parallel tables.
+
+A cold `TermPublicationGuard` spans candidate admission and slot publication.
+It exists only while the shared VM term domain is open and the exact owner
+generation and scope epoch remain live. It owns rollback of an unpublished
+candidate. While the slot is closed, successful publication selects a fresh
+nonzero attachment generation, or advances it for reuse, then atomically
+installs that generation, the owner kind and bounds, backing, manifest, and
+`RootGroup`. Only after the complete slot is visible may it mint the attached
+handle. Direct process projection never acquires this guard.
 
 The safe backend must implement the same owner-local O(1) validation as every
 later backend: range, alignment, exact object start, and boxed or cons kind.
@@ -619,6 +669,12 @@ The collector is generational and compacting:
 - attachment retirement cannot occur while a live process word names that
   owner slot.
 
+Retirement and reuse remain unavailable until one major or explicit full trace
+covers every typed root, reachable process interior, resident descriptor child,
+attached handle, manifest, and native statepoint and then yields typed
+quiescence. A minor trace cannot establish slot reuse. Per-slot attachment
+generation advances only on reuse and never wraps.
+
 Heap blocks follow logical process demand. A process must not allocate a 64 KiB
 region merely because it constructs one cons cell. The initial allocation,
 growth table, old-generation creation, and shrink policy are measured against
@@ -640,8 +696,8 @@ shadow tournament first.
 
 - one or more flat word segments using `fragment-word-v1` and
   `object-header-v1`;
-- a nonempty immutable root table whose packed entries carry exact segment,
-  word-offset, and boxed-or-cons shape;
+- one nonempty move-only `RootGroup` whose opaque `RootId` values resolve to
+  exact segment, word-offset, and boxed-or-cons locations in one backing;
 - one `external-manifest-v1`;
 - an exact VM identity domain and nonzero owner generation; and
 - lifecycle state that makes transfer, attachment, integration, and retirement
@@ -650,8 +706,21 @@ shadow tournament first.
 Fragment edges use local segment and word offsets and may target only the same
 backing or external payloads named in its manifest. They may not target a
 sender heap, receiver heap, unrelated Fragment, or unpinned literal generation.
-A process heap may target an attached Fragment through its `RegionSet` slot;
+A process heap may target an attached Fragment through its `RegionSetOwner`
+slot;
 the Fragment never embeds that process-local slot.
+
+The initial `CompactTupleConsBackingV1` limits its private directory to segment
+indices `0..=511`, each with local word offsets `0..=2^24 - 1`. Packing a
+coordinate as `(segment_index << 24) | local_word_offset` gives adjacent,
+nonoverlapping intervals across all 512 segments, exactly `2^33` words, and a
+maximum packed coordinate of exactly `2^33 - 1`. Pinned OTP 29.0.5 limits tuple
+arity to `(1 << 24) - 1`; one tuple header makes the largest tuple exactly one
+stride. This proves the compact tuple and cons backing only, not a universal
+Fragment, segment, binary, or large-object limit. Every production
+`SealedFragmentSegment` retains its compact O(1) exact-start and shape index.
+The index's dense, sparse, paged, or hybrid encoding remains private and is
+measured for full and tiny segments.
 
 Every initialized local object is reachable from the exported-root union. A
 Fragment may preserve arbitrary DAG sharing, including descendants shared
@@ -682,13 +751,16 @@ final capability retires the backing and its manifest.
 
 Sharing is explicit and irreversible for that owner. `AttachedShared` cannot
 integrate or expose mutable segment adoption. Attachment installs an exact
-slot, generation and epoch ticket, and `RootId` in the receiver's `RegionSet`
-without rewriting the immutable backing. The same backing can attach under
-different slots in different processes. First projection validates the slot
-and produces an owner-qualified projected locus containing the backing and
-segment origin. Nested edges resolve through that backing's local segment
-directory, with no process-global or VM-global registry lookup. A unique
-attachment may:
+closed slot whose selected or advanced per-slot generation, owner kind, bounds,
+complete `RootGroup`, backing, and manifest are published atomically in the
+receiver's `RegionSetOwner` without rewriting the immutable backing. A
+`TermPublicationGuard` closes the admission-to-publication interval, and the
+attached handle is minted only after the complete slot is visible. The same
+backing can attach under different slots in different processes. First
+projection validates the slot and produces an owner-qualified projected locus
+containing the backing and segment origin. Nested edges resolve through that
+backing's local segment directory and retained exact-start index, with no
+process-global or VM-global registry lookup. A unique attachment may:
 
 - remain attached when retained slack is within policy;
 - adopt a self-contained segment without copying; or
@@ -820,12 +892,16 @@ as identities.
 
 The existing single `InboxProducer` ordered queue remains the publication
 spine. A queued signal owns each detached carrier until it is drained or
-retired. The receiver's `TermBuilder` attaches or copies the value. Resident
-mailbox storage is exactly `Heap(ExecutionWord)` or
+retired. Resident mailbox storage is exactly `Heap(ExecutionWord)` or
 `AttachedFragment(AttachedFragmentRoot)`. The first arm is a mutable
 `RootInventory` slot; the second is immutable storage retained by the
-receiver's `RegionSet`. No Boolean, raw term, or parallel Fragment queue may
-reconstruct this ownership distinction later.
+receiver's `RegionSetOwner`. No Boolean, raw term, or parallel Fragment queue
+may reconstruct this ownership distinction later. Slice 5b converts this
+schema atomically, but its receiver `TermBuilder` always copies into the heap
+arm. Runtime and public code cannot mint or use `AttachedFragment` in 5b.
+Slice 5c supplies the complete major or explicit full trace, typed quiescence,
+receiver-exit cleanup, retirement and reuse, and density evidence before it
+opens public and inbox zero-copy attachment.
 
 Parked fiber completions are process boundary holders and cross in V1a too.
 `FiberPark::MultiCall` stores accumulated replies and server-down reasons as
@@ -839,14 +915,16 @@ the completion; cancellation, process exit, replacement, failed installation,
 or drop releases its owned roots exactly once. No one-slot or multi-slot fiber
 holder retains `OffHeapTerm`, an execution word, or a process borrow.
 
-Unique publication plus attachment retention is the V1a policy. C2 may select
-explicit sharing, integration, adoption, and placement from counters. C2 also
-reuses the V1a carrier and completion laws for the remaining durable boundaries:
-spawn, timers, distribution, ETS, persistent terms, native inboxes, sockets,
+Unique publication with heap-copy installation is the 5b policy. Slice 5c
+opens attachment retention after its tracing, quiescence, receiver-exit,
+retirement, reuse, and density proofs pass. C2 may select explicit sharing,
+integration, adoption, and placement from counters. C2 also reuses the V1a
+carrier and completion laws for the remaining durable boundaries: spawn,
+timers, distribution, ETS, persistent terms, native inboxes, sockets,
 resource-retained state, term-valued VM settings, and other inventory-named
 owners. Process messages, signals, cross-scheduler records, trap/native
 completion, and the fiber fields above are already V1a and cannot be deferred
-to C2.
+to C2. V1a completes only after the 5c attachment authority join.
 
 ### Suspension completion and resident continuation state
 
@@ -968,16 +1046,18 @@ contract. They do not justify multiplying representation arms.
 ### Heap before a general fragment subsystem
 
 The first vertical owns the minimum exact Fragment path rather than waiting for
-a general subsystem: build, seal, unique transfer, attach, retain, and every
-consuming terminal on that unique path. It supplies the manifest entries used
-by migrated lists and tuples, their exact literals, public `OwnedTerm` and
-call-fragment values, and every cross-boundary conversion reached by those
-families. The version 1 schema also fixes final-owner retirement for explicit
-shared capabilities before C2 adopts sharing at durable subsystem boundaries.
-The collector initially retains attachments. Sharing policy, exact integration,
-segment adoption, and adoption by remaining detached families follow behind
-counters. A general optimized Fragment policy is not a prerequisite for making
-the process heap real.
+a general subsystem. Slice 5b supplies build, seal, unique transfer, heap-copy
+installation, and every pre-publication consuming terminal. Slice 5c supplies
+attach, retain, receiver-exit cleanup, and attached retirement after its
+complete tracing, quiescence, reuse, and density proofs. It supplies the
+manifest entries used by migrated lists and tuples, their exact literals,
+public `OwnedTerm` and call-fragment values, and every cross-boundary conversion
+reached by those families. The version 1 schema also fixes final-owner
+retirement for explicit shared capabilities before C2 adopts sharing at durable
+subsystem boundaries. The collector initially retains attachments. Sharing
+policy, exact integration, segment adoption, and adoption by remaining detached
+families follow behind counters. A general optimized Fragment policy is not a
+prerequisite for making the process heap real.
 
 ### Fragment before every term family
 
@@ -1034,12 +1114,15 @@ edge to any deferred family.
 That closure includes the minimum `fragment-v1` path. A migrated cons or tuple
 cannot fall back to graph-shaped `OffHeapTerm` merely because it reaches a
 literal, public-owned, message, thread, scheduler, or VM boundary. V1a builds,
-seals, moves, attaches, retains, or consumingly retires an exact Fragment at
-each such boundary. V1a also converts the entire typed signal and
-cross-scheduler carrier plus trap and mailbox-resume completion ownership,
-because either boundary could otherwise hide an arbitrary process word. C2
-later converts the remaining detached families and durable subsystems and
-selects sharing, integration, adoption, and placement policy.
+seals, moves, and consumingly retires an exact Fragment at each such boundary.
+Slice 5b installs runtime and public values only by copying into the process
+heap. Slice 5c opens zero-copy attachment and retention only after complete
+trace, typed quiescence, receiver-exit cleanup, retirement, reuse, and density
+proofs pass. V1a also converts the entire typed signal and cross-scheduler
+carrier plus trap and mailbox-resume completion ownership, because either
+boundary could otherwise hide an arbitrary process word. C2 later converts the
+remaining detached families and durable subsystems and selects sharing,
+integration, adoption, and placement policy.
 
 The vertical is a compile-time build variant. Feature off builds the current
 owning-word control. Feature on uses `ExecutionWord` in `ProcessHeap`,
@@ -1050,6 +1133,44 @@ slice initially uses the safe `ProcessHeap` object-owner backend. All generated
 native execution is disabled. The variant is mutually exclusive with the old
 `unsafe-arena` implementation until that implementation is replaced. It does
 not branch per process and does not admit a legacy tuple or cons descriptor.
+
+### C1 RegionSet review slices
+
+The RegionSet work is reviewed in five ordered slices. A later slice may be
+prepared, but it cannot claim authority before its predecessors land.
+
+1. `Contracts and layout proof` records current layouts, replacement
+   arithmetic, compact coordinate bounds, and semantic ownership. It adds no
+   production authority and cannot mint `AttachedUnique`.
+2. `Compact backing and root identity` introduces
+   `CompactTupleConsBackingV1`, production `SealedFragmentSegment` with a
+   retained O(1) exact-start and shape index, and opaque `RootId` within one
+   move-only `RootGroup`. The entire group uses one backing and one retirement
+   unit. This slice still cannot mint `AttachedUnique`.
+3. `VM domain and publication ownership` introduces `TermDomainState` in
+   `Environment`, non-cloneable scheduler term leases, and the cold
+   `TermPublicationGuard`. This slice still cannot mint `AttachedUnique`.
+4. `ProcessHeap-owned append-only attach, projection, and read scan` installs
+   one owner with fixed process spaces and lazy paged cold slots. The internal
+   focused path first consumes `UniqueAttachmentCandidate`, atomically
+   publishes the selected attachment generation, owner kind, bounds, backing,
+   manifest, and roots, then mints `AttachedUnique`. It includes no inbox or
+   public constructor, retirement, or reuse.
+5. `Production scan and reuse convergence` is split again at review. Slice 5a
+   adds the typed full-scan adapter. Slice 5b atomically replaces
+   `LegacyRootsetAdapter`, safe young and old vectors, old `HeapRegions`,
+   parallel manifest storage, every V1a holder and interior, and the resident
+   mailbox schema. Runtime and public installation use heap copy throughout
+   5b and cannot mint or use `AttachedFragment`. Slice 5c adds the complete
+   major or explicit full trace, typed quiescence, receiver-exit cleanup,
+   retirement and reuse, and density evidence. Only then does it open public
+   and inbox zero-copy attachment. V1a completes only at the end of 5c.
+
+The [focused layout packet](../../perf/experiments/term-region-set-layout.md)
+owns the reproducible arithmetic and entry gates. Single-root and tiny backing
+measurements must pass before mailbox integration. The physical lazy owner,
+post-C3 inline owner, exact-start index, attachment pages, and tiny-fragment
+layout remain private measured variants.
 
 ### V0: representation and authority proof
 
@@ -1082,12 +1203,16 @@ tests. Failure of the bit budget or provenance proof stops implementation.
 The exact word and header portion is now implemented by the
 [term heap word proof](../../perf/experiments/term-heap-word-proof.md). Its safe
 boxed-block backend stores the identical word, derives direct pointers only
-from live owner provenance, rejects stale scopes and attachment tickets, and
-shows by counters that direct projection performs no external-owner probe. It
-proves reuse under explicit caller-supplied complete-scan premises. The
-production scheduler now supplies one `RootInventory`, but the word proof does
-not yet consume that runtime authority and is not production authority. It does
-not change a current `Term` constructor or runtime path.
+from live owner provenance, rejects stale safe process-block tickets and
+surrogate external tickets carrying table generation plus global replacement
+epoch, and shows by counters that direct projection performs no external-owner
+probe. It
+proves reuse under explicit caller-supplied complete-scan premises. It does not
+implement the future RegionSet owner generation, scope epoch, or per-slot
+attachment generation. The production scheduler now supplies one
+`RootInventory`, but the word proof does not yet consume that runtime authority
+and is not production authority. It does not change a current `Term`
+constructor or runtime path.
 
 The
 [Fragment structural seal packet](../../perf/experiments/term-fragment-structural-seal.md)
@@ -1104,10 +1229,14 @@ statically empty external manifest, then implements consuming `Building`,
 `SealedUnique`, and `InTransit` ownership. Destination admission validates the
 source, Fragment, manifest, and intended destination fields and produces
 `UniqueAttachmentCandidate`. That candidate is explicitly pre-install: it
-reserves no RegionSet slot, grants no projection, and is not `AttachedUnique`.
-The RegionSet packet must consume it and atomically revalidate live destination
-generation and epoch while installing backing plus manifest. Therefore the
-V1a attachment item remains open.
+reserves no `RegionSetOwner` slot, grants no projection, and is not
+`AttachedUnique`.
+Slices 1 through 3 cannot consume it. Slice 4's focused append-only RegionSet
+packet must consume it under `TermPublicationGuard`, atomically revalidate live
+destination owner generation and scope epoch, select the slot attachment
+generation, and publish that generation with the owner kind, bounds, backing,
+manifest, and `RootGroup` before minting the handle. Therefore the public V1a
+attachment item remains open.
 
 The feature-gated
 [legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
@@ -1118,12 +1247,16 @@ replaces them with `owner-descriptor-v1` before a family constructor crosses.
 
 ### V1a: atomic interpreter list and tuple kernel
 
-Implement flat cons cells and tuple headers in logical-size heap blocks. Move
+The holder and resident-mailbox schema conversion is C1 slice 5b, after the
+full-scan adapter in 5a. V1a spans 5b and 5c and completes only after the 5c
+authority join. Implement flat cons cells and tuple headers in logical-size
+heap blocks. Move
 every interpreter and process holder named above to the private execution word
 in the same functional slice. Route real constructors, projections, equality,
 ordering, hashing, formatting, matching, ETF, copying, and non-native boundary
-paths through the new family. Implement minor, major, and full relocation with
-exact root and interior rewrites.
+paths through the new family. Implement heap-only minor, major, and full
+relocation with exact root and interior rewrites in 5b; 5c supplies the
+complete attachment-aware major or explicit full trace and quiescence proof.
 
 Install the separated resident and immutable descriptor child owners in the
 same slice. Fun, flat-map, and native-record descriptors expose their
@@ -1134,28 +1267,38 @@ only `PersistentRoot` handles or stable positions. No descriptor may use
 `Term`, `OffHeapTerm`, an untyped payload, or a raw process pointer, and default
 iteration may not retain an O(n) snapshot.
 
-Implement the minimum Fragment authority in that same slice: `Building`,
-`SealedUnique`, `InTransit`, `AttachedUnique`, attachment retention, and every
-consuming terminal on that unique path. The versioned state machine and
-manifest tests also prove that the final `SharedImmutable` capability releases
-the backing manifest exactly once; general shared-boundary adoption remains
-C2. Exact literals containing a migrated list or tuple,
+Consume the minimum Fragment authority already proven by slices 2 through 4 in
+that same holder conversion: `Building`, `SealedUnique`, `InTransit`,
+and heap-copy installation. Slice 4's `AttachedUnique` remains an internal
+focused proof; no runtime or public 5b path can mint or use
+`AttachedFragment`. The versioned state machine and manifest tests also prove
+that the final `SharedImmutable` capability releases the backing manifest
+exactly once; general shared-boundary adoption remains C2. Exact literals
+containing a migrated list or tuple,
 `OwnedTerm` and public-call conversion, process-message publication,
 cross-scheduler and cross-thread handoff, and cross-VM transfer must use that
-authority and `external-manifest-v1`. An unsupported boundary rejects before
-an `ExecutionWord` escapes; it cannot route the migrated family through the old
+authority and `external-manifest-v1`, then copy into heap storage when the
+destination is resident. An unsupported boundary rejects before an
+`ExecutionWord` escapes; it cannot route the migrated family through the old
 detached graph.
 
 Convert all term-bearing signal, staging, cross-scheduler, token, and reply
 records to `DetachedTerm` as one exhaustive change. Drain through
-`TermBuilder` into the closed resident mailbox form. Convert `TrapFuture` to
-owned completion or a `ResumeRecipe`, convert mailbox wake to
+`TermBuilder` into the heap arm of the closed resident mailbox form. Its
+`AttachedFragment` arm is present in the 5b schema but remains uninhabited.
+Convert `TrapFuture` to owned completion or a `ResumeRecipe`, convert mailbox
+wake to
 `MailboxResumeRecipe`, and delete their raw-term constructors. Keep yielding
 and deferred-builder continuations resident with exact execution-word root
 counts and scans. Convert `FiberPark::MultiCall` replies and server-down reasons
 to `DetachedTerm`, and convert `FiberDeliver` eval return, reason, and
 stacktrace fields to exact owned completion values with the terminal rules
 above.
+
+Slice 5c supplies the complete major or explicit full trace, typed quiescence,
+receiver-exit cleanup, retirement and reuse, and density evidence. Only after
+those proofs pass may runtime and public builders mint `AttachedFragment` or
+install the attached resident-mailbox arm. That authority join completes V1a.
 
 All native execution remains disabled in the feature-on build. Opcode-family
 filtering is insufficient because arbitrary arguments, literals, helpers,
@@ -1310,6 +1453,18 @@ message-count word, which reserves a large default mailbox once without
 over-reserving for detached off-heap fragments or growing the hot process
 record. Neither path clones term owners merely to describe roots.
 
+C1 slice 5a adds the typed full-scan adapter and its closed categories, but does
+not claim a complete runtime trace or retirement authority. Slice 5b consumes
+it for heap-only collection and holder conversion but cannot attach, retire, or
+reuse a slot. Slice 5c wires the complete major or explicit full trace over
+every declared root, every reachable direct interior, all resident descriptor
+children, attached handles and their `RootGroup` entries, manifest descriptor
+edges, and dynamic native statepoints. It produces typed completion for one
+stopped owner generation and scope epoch and every visited slot attachment
+generation, then combines that completion with consuming quiescence before
+retirement or reuse. A minor trace, counter total, or best-effort repository
+walk is not sufficient.
+
 ### Rewrite authority
 
 Only the collector, holding the versioned exclusive execution/collection
@@ -1379,7 +1534,7 @@ contract and the old implementation is deleted.
 | `Boxed::{Binary, BitBinary, Resource}` and magic payload | Shallow header in heap or Fragment with independent payload in the owner manifest | Delete stable outer owners and per-word ownership flags; retain only payload-level leases and exactly-once finalization |
 | `Boxed::MatchContext` | A separately proven unique or pinned cold descriptor | Delete its owner descriptor only after suspension, source-binary, cursor, and collector behavior have a complete lifetime proof |
 
-V1a first removes owning `Term` from every execution holder while family
+Slice 5b first removes owning `Term` from every execution holder while family
 owners remain behind exact descriptors. After all families and detached
 boundaries cross, delete owning `Term::Clone` and `Term::Drop`, ambient
 atomic-allocation mode, address-bit owner flags, the boxed-allocation ledger,
@@ -1437,6 +1592,20 @@ The selected kernel removes several fixed or per-object costs at once:
   node; and
 - a process with one cons does not reserve a 64 KiB slab.
 
+The focused 64-bit layout probe asserts the exact current default
+`ProcessHeap` and `Process` sizes as 72 and 784 bytes. With `unsafe-arena` they
+are 80 and 792 bytes. Replacement arithmetic retains 24 bytes of current heap
+policy: one lazy owner handle gives a 32-byte heap and 744-byte process in both
+controls; model 48-byte and 64-byte inline owners give 72-byte and 88-byte
+heaps and 784-byte and 800-byte processes. These figures prove replacement
+cost, not additive sidecar cost. They do not freeze the final owner layout.
+
+Before mailbox integration, measure an empty owner, a single-root backing, a
+tiny cons and tuple backing, the first attachment and descriptor pages, and
+both resident mailbox arms. Report physical bytes and pointer indirections.
+This gate decides lazy and inline placement and tiny backing layout without
+weakening the semantic owner contract.
+
 The default-flip packet measures resident-memory slope for stopped processes at
 empty, immediate-only, one-cons, one-tuple, shallow-mailbox, and post-peak-shrink
 states. It includes 10K and 100K process rows where the host permits them.
@@ -1480,7 +1649,7 @@ allocator and promotion tuning continues afterward.
 
 The common embedding case must not pay for hypothetical many-VM support. A
 process word carries no VM pointer and does no global VM lookup. The execution
-boundary already supplies `VmTermContext`, `RegionSet`, and the exclusive
+boundary already supplies `VmTermContext`, `RegionSetOwner`, and the exclusive
 authority while running; after C3 that authority is `RunLease`. A fragment or
 literal lookup touches an attachment slot only after the external tag selects
 that path.
@@ -1556,17 +1725,19 @@ real `.beam` fixtures.
 
 | Area | Required cases | Proof |
 | --- | --- | --- |
-| Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale generation, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | Layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable RegionSet-owner `Send + !Sync`, and scope/lease `!Send + !Sync` proofs; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
+| Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale safe process-block generation, stale surrogate table generation, stale surrogate global replacement epoch, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | V0 layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable proof-owner `Send + !Sync`, and proof scope `!Send + !Sync` checks; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
+| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Future `region-set-v1` evidence: reproducible layout assertions and replacement arithmetic; no additive sidecar or rare-state, scheduler, or PID-table owner; separate typed nonwrapping production clocks with stale and exhaustion tests; and physical capacity plus indirection accounting. Current V0 surrogate clocks do not discharge this row. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
 | Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, nested maps and DAGs, malformed cycles, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, node/root/backing/cache/cursor bytes, `Arc` operations, structural sharing, existing-key root retention, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
 | Minor collection | Collection after every allocation point with roots in X, Y, dictionary, mailbox, exception state, and pending runtime state | Forced-GC fixtures plus exact root and rewrite counters |
 | Major and full collection | Young and old sharing, dead old objects, old-to-young edges, repeated minors, low and high survival, attachments, transient peak, and post-peak shrink | Forced-GC fixtures, remembered-edge assertions, live, retained, reserved, and simultaneous from-space plus to-space peak accounting, and pause distributions |
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |
-| Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, deep backlog, receiver exit, and kill during transfer | Ordering differential, copy and retention counters, explicit measured resident-entry size and indirection bound, attachment-table capacity, owner-state assertions, and leak checks |
-| Signal carrier | Every term-bearing signal, staging, token, cross-scheduler, reply-cell, fiber multi-call, and fiber eval-completion arm; identity-only fields; priority; deep backlog; cancellation; owner death; migration flush | Exhaustive constructor and pattern checks, one producer queue, unique-owner and attachment-retention assertions, terminal conservation, and zero V1a `OffHeapTerm` or ownership-Boolean fields |
+| Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, deep backlog, receiver exit, and kill during transfer | 5b ordering differentials, copy counters, a compile or type proof that only the heap arm is constructed, and the measured resident-entry size and indirection bound; 5c retention counters, attachment-table capacity, receiver-exit cleanup, owner-state assertions, and leak checks |
+| Signal carrier | Every term-bearing signal, staging, token, cross-scheduler, reply-cell, fiber multi-call, and fiber eval-completion arm; identity-only fields; priority; deep backlog; cancellation; owner death; migration flush | Exhaustive constructor and pattern checks, one producer queue, 5b unique-owner and heap-copy assertions, 5c attachment-retention assertions, terminal conservation, and zero V1a `OffHeapTerm` or ownership-Boolean fields |
 | Fragment structural seal | Empty root table; exact and repeated typed roots; boxed and cons shape mismatch; single and multi-segment graphs; shared diamonds; orphan objects; self, same-segment, and cross-segment cycles; capacity slack; every unsupported object kind; malformed word, extent, overlap, gap, and edge; and native-stack-depth chains | Consuming success and rejection tests; packed-root layout and cross-type privacy proofs; exact `O(S + W + E + R)` work and temporary-byte counters; complete root-union visit equality; tuple and cons scanner exclusivity; zero retained temporary metadata; zero payload copies and swizzles; and structural cleanup without Fragment or manifest authority |
-| Fragment lifecycle | Unique zero-copy attach, same backing under different process slots, nested local-directory projection, explicit share, retain, exact integrate, segment adopt, allocation failure, rejected send, stale owner, and repeated retirement attempts | State-machine and auto-trait tests, unchanged backing words across attach, exact integration root rewrites, atomic backing-plus-manifest slot assertions, and manifest accounting law |
+| Fragment lifecycle | 5b build, seal, transfer, heap-copy installation, allocation failure, and rejected send; 5c unique zero-copy attach, same backing under different process slots, nested local-directory projection, retain, stale owner, receiver exit, and repeated retirement attempts; later C2 share, integrate, and adopt paths | 5b state-machine, auto-trait, heap-copy-only, and manifest tests; 5c retained segment exact-start and shape index, one-backing `RootGroup`, guarded atomic attachment-generation-plus-kind-plus-bounds-plus-backing-plus-manifest-plus-roots slot assertions, and manifest accounting law; later exact integration root rewrites |
+| Attachment retirement and reuse | Full roots, reachable process interiors, descriptor children, attached handles, manifests, native statepoints, receiver exit, stale owner, stale scope, and stale slot generations | 5c typed major or explicit full-trace completion followed by consuming quiescence, receiver-exit cleanup, density evidence, retirement, and reuse; no minor-scan, counter-only, or best-effort reuse proof; nonwrapping exhaustion terminals |
 | Literals and code | Nested literal subterms, module reload, old-generation purge, exact generation pin, and stale ticket | Differential behavior, generation assertions, and zero premature release |
 | Binaries and resources | Heap binary descriptor, shared bytes, sub-binary, resource and magic payload, success, panic, partial build, integration, and receiver exit | Manifest acquire/transfer/release counters plus destructor-once assertions |
 | Rust borrow | Decode borrowed list and tuple, allocate with no borrow, allocate with a structural borrow, return nested subterm, badarg, panic, and collection requested while frozen | Compile-fail lifetime tests, call-fragment counters, thaw-time GC, and no stale projection |
@@ -1648,9 +1819,13 @@ work.
 
 ### Facts that block the first constructor change
 
+- The `region-set-v1` contract and layout proof is frozen without production
+  authority. `CompactTupleConsBackingV1`, retained segment exact-start indexes,
+  `RootGroup`, VM term-domain leases, guarded append-only attachment, the typed
+  full-scan adapter, and the atomic 5b holder conversion remain ordered work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
-  and snapshot control.
+  young and old vectors, old `HeapRegions`, and snapshot control.
 - The proof-only structural seal is implemented and proves nonempty typed
   roots, exact object coverage, complete reachability, acyclicity, iterative
   bounded work, temporary-memory accounting, and zero payload copying.
@@ -1659,8 +1834,10 @@ work.
   destination-admitted `UniqueAttachmentCandidate`. It supplies VM-wide owner
   generation uniqueness, an exact empty manifest, consuming terminals, and
   registry-free lifecycle and retained-byte accounting. It does not install a
-  RegionSet slot or mint `AttachedUnique`; that atomic backing-plus-manifest
-  publication and its live generation and epoch revalidation remain blocking.
+  `RegionSetOwner` slot or mint `AttachedUnique`; guarded revalidation of owner
+  generation and scope epoch, followed by selection and atomic publication of
+  slot attachment generation, owner kind, bounds, backing, manifest, and
+  `RootGroup`, remain blocking.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The fun, flat-map, and native-record
@@ -1673,11 +1850,11 @@ work.
   and the consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the
   [holder inventory](execution-word-holder-inventory.md) must be ready to
-  change in the same V1a slice.
+  change in the same 5b holder slice.
 - The exhaustive `DetachedTerm` signal conversion, closed resident mailbox
   form, owned trap completion, resume-recipe protocol, and zero-root mailbox
   resume contract must replace their raw and procedural boundaries in that
-  same slice.
+  same 5b slice.
 - `FiberPark::MultiCall` replies and server-down reasons and `FiberDeliver` eval
   result, reason, and stacktrace still use `OffHeapTerm`; their detached or
   owned V1a completion terminals are not implemented.
@@ -1700,9 +1877,13 @@ smallest alternative that can satisfy it.
   state. Direct projection derives provenance from an owner-minted block
   scope, all narrower payloads require canonical upper zeros, and arbitrary
   words are classified or rejected without panic. The safe proof backend
-  rejects stale generation and epoch tickets, makes the caller-supplied
-  complete-scan premise explicit before reuse, and records zero external
-  probes for direct projection. `object-header-v1` rejects `0x80..=0x8f`; V0
+  rejects stale safe process-block generations and surrogate external tickets
+  using table generation plus one global replacement epoch. It makes the
+  caller-supplied complete-scan premise explicit before reuse and records zero
+  external probes for direct projection. It does not implement independent
+  owner generation, scope epoch, or slot attachment generation; those stale
+  and exhaustion proofs remain future `region-set-v1` evidence.
+  `object-header-v1` rejects `0x80..=0x8f`; V0
   retains those codes only as closed owner-descriptor family metadata outside
   word storage. Raw construction and classification remain behind an explicit
   proof facade, and no production holder accepts the word. The proof does not

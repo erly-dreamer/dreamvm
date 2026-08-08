@@ -241,8 +241,10 @@ pub struct ProcessHeap {
     #[cfg(feature = "unsafe-arena")]
     regions: Box<HeapRegions>,
     /// Zero-sized proof that this safe ProcessHeap is the sole heap authority
-    /// for the temporary non-owning family-migration build. External manifest
-    /// attachments remain a lazy or sparse higher-layer sidecar.
+    /// for the temporary non-owning family-migration build. This witness is not
+    /// the selected RegionSet layout. C1 slice 5b replaces the legacy heap
+    /// fields with one `ProcessHeap`-owned authority rather than adding a
+    /// sidecar.
     #[cfg(feature = "term-heap-kernel-migration")]
     migration_authority: crate::migration_authority::MigrationHeapAuthority,
 }

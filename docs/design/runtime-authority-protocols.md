@@ -39,7 +39,7 @@ split one role across private types, but it cannot merge their authority.
 | Role | Owns or authorizes | Does not authorize |
 | --- | --- | --- |
 | `VmTermContext` | VM-local atoms, identity projection, literal lookup, and semantic tables | Keeping a term graph alive or routing by itself |
-| `RegionSet` or `TermStorage` | Reachable process heaps, fragments, literal generations, binaries, resources, and other external payloads | Concurrent process mutation or VM semantic identity |
+| `RegionSetOwner` or detached `TermStorage` | One process's direct spaces, cold attachments and descriptors, or one detached backing and its exact roots and manifests | Concurrent process mutation or VM semantic identity |
 | Root scope | Call-scoped, GC-safe access to public borrowed terms | Suspension, escape, or exposure of private execution words |
 | Fragment | One self-contained transferable term graph and its external manifest | References into a mutable sender or receiver heap |
 | `ArrivalCell` | Stable delivery admission, PID generation, route epoch, close state, and wake publication | Access to the mutable resident process body |
@@ -92,6 +92,71 @@ must demonstrate projection, validation, collection, fragment attachment,
 literal access, generated-code access, and a safe backend. Guessing storage
 ownership from an arbitrary address without a validated region contract is not
 an accepted design.
+
+## RegionSet ownership and publication
+
+One process-owned `RegionSetOwner` lives inside that process's `ProcessHeap`.
+It replaces the safe young and old vectors and feature-gated `HeapRegions` in
+the atomic V1a holder conversion. It is never an additive sidecar, a member of
+`ProcessRareState`, or state found through a scheduler or PID-indexed table.
+Fixed hot process-space authority is present for every process. Attachment and
+descriptor slots use lazy paged cold storage.
+
+The current by-value process record can use a lazy move-stable owner. A boxed
+C3 resident can reopen inline placement. Lazy versus inline placement, page
+shape, 48-byte and 64-byte layout controls, and tiny-fragment packing remain
+private measured variants rather than contract sizes.
+
+Three nonzero, nonwrapping clocks remain distinct:
+
+- owner generation identifies one `RegionSetOwner` lifetime;
+- scope epoch identifies one projection, collection, or publication scope; and
+- per-slot attachment generation advances only on reuse.
+
+Exhaustion terminalizes the relevant owner, scope source, or slot. A global
+manifest-proof epoch cannot substitute for these clocks.
+
+A cold `TermPublicationGuard` spans admission through atomic publication. It is
+admitted only while the VM term domain, exact destination owner generation,
+and scope epoch are live. The guard owns rollback of an unpublished candidate.
+While the slot is closed, publication selects a fresh nonzero attachment
+generation, or advances it for reuse, then atomically installs that generation,
+the owner kind and bounds, one backing, one manifest, and one move-only
+`RootGroup`. Only after the complete slot is visible may it mint an attached
+handle. Opaque `RootId` values have meaning only within that group; all roots
+in the group share one backing and retirement unit.
+
+Direct process projection stays independent of this cold machinery. It uses
+only fixed owner-local process-space authority and exact-start metadata. It
+does zero attachment-page or VM-domain work and no lookup, lock, reference
+count, allocation, atomic operation, counter update, or VM-count-dependent
+branch. Observability records focused attachment or stopped-owner events and is
+absent from ordinary projection.
+
+The first three C1 slices freeze contracts, compact tuple and cons backing,
+root identity, VM domain state, and publication authority without minting
+`AttachedUnique`. Slice 4 is the first internal, focused append-only
+installation allowed to mint it. That slice adds no public constructor, inbox
+integration, retirement, or reuse. Slice 5a supplies the typed full-scan
+adapter. Slice 5b atomically replaces all legacy heap and holder authority and
+the resident mailbox schema, while runtime and public installation use heap
+copy and cannot mint or use `AttachedFragment`. Slice 5c supplies the complete
+major or explicit full trace, typed quiescence, receiver-exit cleanup,
+retirement and reuse, and density evidence. Only then does it open public and
+inbox zero-copy attachment. V1a completes only at the end of 5c.
+
+One shared `Environment` owns the VM's `TermDomainState`, including open,
+closing, and terminal publication state, nonwrapping generation coordination,
+publication guard accounting, and terminal-state coordination. Each scheduler
+holds one non-cloneable term-domain lease. `TermDomainState` never owns,
+discovers, or projects process RegionSets. Closing first rejects new
+publication guards, then consumes or waits for every outstanding guard. While
+its lease remains live, each scheduler drains and drops its scheduler-owned
+`ProcessHeap` values, their `RegionSetOwner` values, and its other local term
+stores. The scheduler releases its lease only after those owners are gone. The
+final lease closes and terminalizes the term domain. Identity terminalization
+occurs only afterward. A retained identity projection can read the final
+identity snapshot, but neither identity mutation nor term publication reopens.
 
 ## Public root scope
 
@@ -153,8 +218,12 @@ the root offset, and the external manifest before publication.
 
 Only `SealedUnique` can transfer without shared ownership. Sharing makes the
 fragment immutable. Attachment adds the complete fragment to the receiver's
-`RegionSet`; it does not copy graph nodes or transfer mutable access. Only an
-attached fragment proven unique may be integrated into process storage.
+`RegionSetOwner`; it does not copy graph nodes or transfer mutable access. One
+cold `TermPublicationGuard` selects or advances the per-slot attachment
+generation while the slot is closed, then atomically publishes that generation
+with the owner kind, bounds, backing, manifest, and complete `RootGroup`. Only
+after the slot is visible may it mint an attached handle. Only an attached
+fragment proven unique may be integrated into process storage.
 
 If a subterm escapes a mailbox entry, the whole containing fragment is attached
 before the mailbox root is removed. A small escaped root must not retain an
@@ -191,8 +260,11 @@ now joins the real tuple and cons structural backing to VM-wide owner
 generation and an exact statically empty manifest. Its consuming owner reaches
 `Building`, `SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`.
 The final state is pre-install evidence, not `AttachedUnique`: it reserves no
-RegionSet slot and grants no projection. Atomic RegionSet installation must
-consume it and revalidate live destination generation and epoch.
+`RegionSetOwner` slot and grants no projection. C1 slices 1 through 3 retain that
+boundary. Slice 4's focused append-only `RegionSetOwner` installation is the
+first code allowed to consume it and mint `AttachedUnique`, after revalidating
+the live owner generation and scope epoch, selecting the slot attachment
+generation, and publishing the complete slot under `TermPublicationGuard`.
 
 The collector follow-on consumes that same shadow protocol for a nested
 multi-root call fragment. It does not define parallel builder, attachment,

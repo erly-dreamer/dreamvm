@@ -28,7 +28,8 @@ map.
 A `Process` owns:
 
 - its canonical pid and lifecycle status;
-- its process heap and unified inbox;
+- its process heap, including the selected process-local `RegionSetOwner`, and
+  unified inbox;
 - process flags, priority, group leader, and reduction total;
 - native mailbox-await, trap, fiber, and deferred mailbox construction state;
 - receive-timer metadata;
@@ -286,8 +287,9 @@ raw parent-owned `Term`.
 
 ### Selected term-boundary migration
 
-The paragraphs above describe current production ownership. V1a replaces the
-signal and mailbox portion atomically. Every term-bearing field in `Signal`,
+The paragraphs above describe current production ownership. C1 slice 5b
+replaces the signal carriers and resident mailbox schema atomically. Every
+term-bearing field in `Signal`,
 `StagedSignal`, `StagedEntry`, `StagedToken`, `CrossSchedSignal`, and their
 reply cells uses move-only `DetachedTerm`, which is either a portable small
 integer, atom, or nil, or a unique sealed Fragment root. This includes message
@@ -313,16 +315,43 @@ carrier until drain or retirement. Drain uses the receiver's `TermBuilder` to
 produce the closed resident form
 `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. The heap arm
 is an exact mutable `RootInventory` slot; the attached arm is immutable and
-retained by the receiver's `RegionSet`. There is no ownership Boolean or
-parallel Fragment queue. V1a uses unique publication and attachment retention.
-Sharing, integration, adoption, and placement remain later C2 policy.
+retained by the receiver's `RegionSetOwner`. There is no ownership Boolean or
+parallel Fragment queue. Runtime and public 5b installation always copies into
+the heap arm and cannot mint or use `AttachedFragment`. Slice 5c supplies the
+complete major or explicit full trace, typed quiescence, receiver-exit cleanup,
+retirement and reuse, and density evidence before it opens public and inbox
+zero-copy attachment. V1a completes only at the end of 5c. Sharing,
+integration, adoption, and placement remain later C2 policy.
 ADR 0043 does not require unrelated owner-local arrivals to enter or drain one
 global staged stream; it requires per-sender-target FIFO and a causal transfer
 fence when a path changes.
-The physical mailbox entry is not selected until measurement records and
-accepts an explicit size, alignment, and maximum-indirection bound for both
-arms. C0 has no evidence-backed numeric value; an unset bound blocks selection
-rather than permitting unbounded entry growth.
+
+The attachment prerequisite is an internal focused append-only slice. A cold
+`TermPublicationGuard` spans admission and selects a fresh nonzero slot
+attachment generation while the slot is closed. It atomically publishes that
+generation, owner kind, bounds, backing, manifest, and one move-only
+`RootGroup`, then mints the handle. Earlier slices cannot mint
+`AttachedUnique`. The focused slice has no inbox or public constructor,
+retirement, or reuse. The physical mailbox entry is not selected until
+measurement records and accepts an explicit size, alignment, and
+maximum-indirection bound for both arms. C0 has no evidence-backed numeric
+value; an unset bound blocks selection rather than permitting unbounded entry
+growth.
+
+Before that integration, the same packet measures the empty owner, one attached
+root, tiny cons and tuple backings, first attachment-page allocation, backing
+retained bytes, and pointer indirections. A favorable large-fragment result
+cannot hide a per-message tiny-backing density cliff.
+
+`RegionSetOwner` lives only inside `ProcessHeap`. It atomically replaces the
+safe young and old vectors and old `HeapRegions` in C1 slice 5b. It is never an
+additive field in `Process`, a `ProcessRareState` member, a scheduler side table,
+or a PID-indexed table. `ProcessRareState` continues to hold the term-bearing
+cold process fields enumerated by `RootInventory`, but never heap ownership.
+During VM teardown, the owning scheduler drops each process and its
+`ProcessHeap` while that scheduler's term-domain lease remains live.
+`TermDomainState` coordinates closure and guard accounting but never owns,
+discovers, or projects this process RegionSet.
 
 The process stores a `TrapFuture` only under the selected owned-completion
 contract. The `Send` future returns a complete `OwnedTerm` or `OwnedException`,

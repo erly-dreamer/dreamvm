@@ -71,4 +71,5 @@ standing are in [`../README.md`](../README.md) and
 - [Term-heap legacy family bridge](term-heap-family-bridge.md)
 - [Term-heap kernel build authority](term-heap-kernel-build-authority.md)
 - [Term heap word representation proof](term-heap-word-proof.md)
+- [Term RegionSet contract and layout proof](term-region-set-layout.md)
 - [Major collection and density envelope](term-major-density-envelope.md)

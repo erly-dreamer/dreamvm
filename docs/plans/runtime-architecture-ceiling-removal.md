@@ -38,7 +38,7 @@ shadow proof is never mistaken for a live consumer.
 | Boundary | Selected architecture | Current production status | Core closure |
 | --- | --- | --- | --- |
 | Execution term | One private 64-bit `ExecutionWord` that is `Copy`, has no drop glue, and never owns a graph. Running and stopped VM storage moves only this word. Public Rust uses natural `OwnedTerm` values and call-scoped borrowed handles. | The private proof word and header freeze the encoding, but production `Term` still has owning clone and drop behavior. | Make the private word authoritative in every X, Y, stack, root, heap, fragment, message, scheduler-bank, activation-spill, exit, and stopped-continuation slot. |
-| Term ownership | `RegionSet`, process heaps, literal owners, fragments, and exact external manifests own storage. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. | The root inventory and one-way family bridge are real precursors. No production constructor uses the new word. | Complete the list and tuple vertical through V1, V2, V3, and the default flip while isolating every remaining family behind an owner descriptor. |
+| Term ownership | One `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, fragments, and exact external manifests, owns storage. The owner has fixed direct spaces and lazy paged cold attachments and descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. | The root inventory, one-way family bridge, and C1 contract and layout packet are real precursors. No production constructor uses the new word and no packet mint exists for `AttachedUnique`. | Complete the ordered C1 slices, then the list and tuple vertical through V1, V2, V3, and the default flip while isolating every remaining family behind an owner descriptor. |
 | Heap and roots | One compacting generational process heap contract, one typed `RootInventory`, a safe algorithmic backend, and a measured feature-gated arena backend share identical words, roots, manifests, and behavior. | `RootInventory` is production authority. Collector, density, and safe-backend packets remain partial inputs to production migration. | Replace the old cons slab and stable-box ledger for migrated families, prove minor, major, and full movement, and pass the default density gate. |
 | Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, attachments, and its exact external manifest. Its lifecycle covers mutable building, unique and explicitly shared sealed owners, attachment, integration, and retirement. Attachment retention is the core default. Public owned Rust terms are explicit boundary values, not the VM mailbox representation. | `OffHeapTerm` remains the generic detached owner across runtime subsystems. Fragment evidence is shadow-only. | Replace every generic detached `OffHeapTerm` boundary, prove the complete lifecycle and exactly-once manifest release, and defer chunking, segment layout and adoption, inline placement, and integration policy to measured continuation work. |
 | Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, scheduler-local boxed resident across every execution kind, non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. | The contract is closed. Move-only migration transport, `DemandCell`, and owner-grant authority are production-safe substrates, but scheduler selection, storage, wake, close, and transfer do not consume the joined authority yet. | Join the full PID-directory lifecycle, every ingress and control frontier, wake and park protocol, all eligible transfer directions, pinned attachment handling, and native quiescence to one resident owner. |
@@ -48,8 +48,8 @@ shadow proof is never mistaken for a live consumer.
 
 The execution-word decision tightens the transitional contract described by
 the term migration design. An unmigrated family may retain an old payload only
-inside a `RegionSet` or fragment-manifest descriptor. A copyable execution word
-refers to that descriptor. The old owning value itself cannot be stored in X,
+inside a `RegionSetOwner` or fragment-manifest descriptor. A copyable execution
+word refers to that descriptor. The old owning value itself cannot be stored in X,
 Y, a stack, a root, a message, a spill, or a stopped continuation. Wave 1 must
 amend the term design and governing ADRs before a constructor crosses.
 
@@ -59,6 +59,9 @@ amend the term design and governing ADRs before a constructor crosses.
   allocation, or family dispatch.
 - One typed root schema names every running, stopped, detached, literal, and
   native term-word location that can survive a moving collection.
+- One `RegionSetOwner` inside `ProcessHeap` atomically replaces legacy heap
+  owners. It is never an additive sidecar or scheduler, PID, or rare-state
+  table. Ordinary direct projection performs zero attachment or VM-domain work.
 - A process graph is owned by one process heap or one canonical `Fragment`
   authority with exact root offsets, attachments, and manifest. A public
   `OwnedTerm` is converted deliberately at the Rust boundary and never becomes
@@ -131,11 +134,49 @@ production authority before the authorities it consumes are real.
 
 ### C1: make the word, heap, roots, and first families authoritative
 
+RegionSet convergence uses these review boundaries:
+
+- [x] Slice 1, `Contracts and layout proof`, freezes process-owned replacement,
+  three nonwrapping clocks, compact tuple and cons arithmetic, root-group and
+  publication semantics, current default and `unsafe-arena` layouts, and lazy,
+  48-byte inline, and 64-byte inline replacement arithmetic. It changes no
+  production path and cannot mint `AttachedUnique`. The reproducible packet is
+  [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
+- [ ] Slice 2, `Compact backing and root identity`, implements
+  `CompactTupleConsBackingV1`, a retained O(1) exact-start and shape index in
+  `SealedFragmentSegment`, and opaque `RootId` values within one move-only
+  `RootGroup`. It cannot mint `AttachedUnique`.
+- [ ] Slice 3, `VM domain and publication ownership`, implements
+  `TermDomainState` in `Environment`, one non-cloneable term lease per
+  scheduler, and cold `TermPublicationGuard`. Closing stops publication and
+  consumes or waits for guards. While its lease is live, each scheduler drains
+  its own `ProcessHeap`, `RegionSetOwner`, and local term stores, then releases
+  the lease. The final lease terminalizes the term domain before identity
+  terminalization. `TermDomainState` never owns, discovers, or projects a
+  process RegionSet. This slice cannot mint `AttachedUnique`.
+- [ ] Slice 4, `ProcessHeap-owned append-only attach, projection, and read
+  scan`, implements fixed process spaces and lazy paged cold slots. Its focused
+  internal path selects a fresh attachment generation while the slot is
+  closed, atomically publishes that generation, owner kind, bounds, backing,
+  manifest, and `RootGroup`, and only then mints `AttachedUnique`. It has no
+  inbox or public constructor, retirement, or reuse.
+- [ ] Slice 5a implements the typed full-scan adapter.
+- [ ] Slice 5b atomically replaces `LegacyRootsetAdapter`, safe young and old
+  vectors, old `HeapRegions`, parallel manifest storage, all V1a holders, and
+  the resident mailbox schema. It never retains the owner as an additive
+  sidecar. Runtime and public installation use heap copy and cannot mint or use
+  `AttachedFragment`.
+- [ ] Slice 5c supplies the complete major or explicit full trace, typed
+  quiescence, receiver-exit cleanup, retirement and reuse, and density
+  evidence. Single-root and tiny-backing measurement must pass before this
+  slice opens public and inbox zero-copy attachment. V1a completes only at the
+  end of 5c.
+
 - [ ] Replace running and stopped `Term` storage with the private
   `ExecutionWord` across interpreter X and Y banks, stacks, process roots,
   scheduler banks, compact spills, exit records, messages, and continuations.
   No such container may have term-family drop glue.
-- [ ] Make `RegionSet` the lifetime owner for process blocks, attachments,
+- [ ] Make `RegionSetOwner` the lifetime owner for process blocks, attachments,
   literals, and exact external leases. Give each remaining family an explicit
   owner-level descriptor and scanner; reject any container that can hide a
   process pointer from rewriting.
@@ -144,8 +185,10 @@ production authority before the authorities it consumes are real.
   every literal, public call, process message, scheduler, thread, VM, and other
   non-native carrier those migrated families reach. No reached carrier may
   fall back to `OffHeapTerm`.
-- [ ] Implement the minimum unique Fragment build, seal, transfer, attach,
-  retain, and retire path needed by V1a. Convert process messages, every
+- [ ] Implement the minimum unique Fragment build, seal, transfer, and heap-copy
+  installation path in slice 5b. Keep runtime and public attachment closed
+  until slice 5c supplies the complete tracing, quiescence, receiver-exit,
+  retirement, reuse, and density proof. Convert process messages, every
   term-bearing signal and cross-scheduler record, staging and reply cells, and
   parked fiber multi-call replies and server-down reasons exhaustively to the
   move-only `DetachedTerm` protocol. Resident mailbox values use only
@@ -414,7 +457,7 @@ contracts agree.
 
 ### Wave 2: independent prerequisites
 
-The term lane joins `RootInventory`, `RegionSet`, manifests, and the safe
+The term lane joins `RootInventory`, `RegionSetOwner`, manifests, and the safe
 backend without changing constructors. The process lane maps every production
 ingress, wake, lifecycle, and control frontier against current records. The
 native lane turns compiler facts into persistent canonical inputs while the

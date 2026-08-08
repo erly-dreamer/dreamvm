@@ -36,8 +36,9 @@ A test-only `dreamvm-gc` safe backend stores those identical object words in
 stable `Box<[ObjectStorageWord]>` owners. It mints fresh branded process
 scopes, recovers direct pointers only from an owning allocation's provenance,
 models the reuse algorithm under caller-supplied complete root and manifest
-scan premises, validates external generations and epochs, and records exact
-structural-work counters. `SafeExecutionHeap` and `SafeExternalTable` prove
+scan premises, validates the surrogate external table generation and global
+replacement epoch, and records exact structural-work counters.
+`SafeExecutionHeap` and `SafeExternalTable` prove
 `Send + !Sync`; they may move as exclusive storage owners but cannot authorize
 shared access. Process and external access tickets, projected words,
 projection scopes, live and completed scans, and quiescence capabilities all
@@ -145,11 +146,19 @@ ceiling. At the slot maximum, even the existing 16-byte attachment metadata
 would consume almost 4 GiB before vector or allocator overhead. Segment-based
 fragment construction allows a larger graph to use several owners.
 
-The word deliberately carries no generation. Concrete payload generation,
-attachment-table generation, and the table's global replacement epoch remain
-full-width nonzero `u64` authority values outside the hot word. Resolution
-validates the owner-minted table identity, generation, and epoch before the
-slot, then checks offset plus object length with checked arithmetic.
+The word deliberately carries no generation. This proof backend uses a table
+generation and global replacement epoch to exercise stale-ticket rejection.
+Those test clocks are not the production RegionSet layout. `region-set-v1`
+instead keeps distinct full-width, nonzero, nonwrapping owner generation, scope
+epoch, and per-slot attachment generation outside the hot word. Future
+production resolution must validate those exact authorities before the slot,
+then check offset plus object length with checked arithmetic. The separate
+anchors are:
+
+```text
+execution-word-external-proof-v0: owner-slot=28,word-offset=33,table-generation=u64,global-replacement-epoch=u64
+region-set-v1: owner-generation=u64,scope-epoch=u64,slot-attachment-generation=u64
+```
 
 Slot replacement follows the analogous explicit proof path:
 
@@ -255,11 +264,14 @@ paths record:
 
 The direct row mechanically pins the hot-path requirement: it performs no
 external ticket check, slot probe, attachment lookup, or owner-generation
-operation. Structural, header, and forwarding decode counters each count one
-attempt, whether it succeeds or rejects. A decode failure adds exactly one
+operation. These counters belong to the proof backend; production observation
+stays off ordinary direct projection and records focused or stopped-owner
+events instead. Structural, header, and forwarding decode counters each count
+one attempt, whether it succeeds or rejects. A decode failure adds exactly one
 malformed rejection. A structurally valid word rejected for class, owner,
 range, object start, or bounds adds exactly one authority rejection instead. A
-stale generation or epoch adds exactly one stale rejection before any owner
+stale safe process-block generation, surrogate table generation, or surrogate
+global replacement epoch adds exactly one stale rejection before any owner
 probe. Focused tests pin each denominator, including the overflow error.
 
 ## Malformed and stale rejection
@@ -276,16 +288,23 @@ The tests cover:
   mutable-heap state;
 - slot zero, missing slots, offset and object-end bounds, and overflow;
 - heap-control escape to execution and non-value escape to a public value;
-- stale process generation, table generation, table identity, and attachment
-  epoch;
+- stale process generation, table generation, table identity, and global
+  replacement epoch;
 - live-edge refusal before direct-address or external-slot reuse;
-- generation and epoch exhaustion without wrap or mutation; and
+- direct process-generation and global replacement-epoch exhaustion without
+  wrap or mutation; and
 - total classification or rejection for arbitrary `u64` input.
 
 Property tests round-trip every generated i61, atom index, external slot and
 offset, Fragment segment and offset, selected object kind, and header size.
 They classify or reject every generated arbitrary raw word under both storage
 schemas. The encoding implementation contains no unsafe block.
+
+This V0 evidence does not prove independent production clocks. Future
+`region-set-v1` evidence must reject stale owner generation, stale scope epoch,
+and stale slot attachment generation independently before slot access. It must
+also exercise each clock's nonwrapping exhaustion terminal without mutating or
+reviving the relevant owner, scope source, or slot.
 
 ## Supported targets
 

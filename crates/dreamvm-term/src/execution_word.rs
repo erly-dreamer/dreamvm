@@ -83,8 +83,10 @@ const MAX_FORWARD_OFFSET_WORDS: u64 = MAX_PROCESS_HEAP_WORDS - 1;
 #[cfg(test)]
 pub(crate) const PRIMARY_DESIGN_ANCHOR: &str = "execution-word-v1: 000=direct-boxed,001=direct-cons,010=i61,011=atom24,100=external-boxed,101=external-cons,110=special,111=heap-control-invalid";
 #[cfg(test)]
-pub(crate) const EXTERNAL_DESIGN_ANCHOR: &str =
-    "execution-word-external-v1: owner-slot=28,word-offset=33,generation-and-epoch=scope-u64";
+pub(crate) const EXTERNAL_PROOF_DESIGN_ANCHOR: &str = "execution-word-external-proof-v0: owner-slot=28,word-offset=33,table-generation=u64,global-replacement-epoch=u64";
+#[cfg(test)]
+pub(crate) const REGION_SET_DESIGN_ANCHOR: &str =
+    "region-set-v1: owner-generation=u64,scope-epoch=u64,slot-attachment-generation=u64";
 #[cfg(test)]
 pub(crate) const HEADER_DESIGN_ANCHOR: &str = "object-header-v1: control=3,kind=8,payload-words=50";
 #[cfg(test)]
@@ -1117,7 +1119,8 @@ mod tests {
         let design = include_str!("../../../docs/design/term/term-heap-kernel-migration.md");
         for anchor in [
             PRIMARY_DESIGN_ANCHOR,
-            EXTERNAL_DESIGN_ANCHOR,
+            EXTERNAL_PROOF_DESIGN_ANCHOR,
+            REGION_SET_DESIGN_ANCHOR,
             HEADER_DESIGN_ANCHOR,
             KIND_DESIGN_ANCHOR,
         ] {
