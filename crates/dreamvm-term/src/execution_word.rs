@@ -240,15 +240,15 @@ pub enum DecodedExecutionWord {
 /// Exact private 64-bit non-owning execution word.
 ///
 /// This proof-visible type has no public raw constructor or decoder. It is
-/// deliberately thread-bound even though it is `Copy`: a word may name one
-/// process owner whose provenance and lifetime exist only on its scheduler
-/// thread.
+/// inert `Send + Sync` storage: moving or sharing its bits grants no owner,
+/// provenance, lifetime, projection, root, or mutation authority. A direct
+/// address remains only a candidate until a thread-bound owner scope validates
+/// it and derives provenance from the live allocation.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct ExecutionWord {
     raw: u64,
-    _thread_bound: PhantomData<Rc<()>>,
 }
 
 const _: () = {
@@ -258,10 +258,7 @@ const _: () = {
 
 impl ExecutionWord {
     const fn from_bits(raw: u64) -> Self {
-        Self {
-            raw,
-            _thread_bound: PhantomData,
-        }
+        Self { raw }
     }
 
     /// Encode a signed i61 immediate.
@@ -850,13 +847,15 @@ pub enum ObjectStorageControl {
     Free,
 }
 
-/// Exact 64-bit heap storage word.
+/// Exact private 64-bit inert heap storage word.
+///
+/// Like [`ExecutionWord`], this `Send + Sync` value grants no authority to
+/// classify, project, mutate, or retain the storage represented by its bits.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct ObjectStorageWord {
     raw: u64,
-    _thread_bound: PhantomData<Rc<()>>,
 }
 
 const _: () = {
@@ -866,10 +865,7 @@ const _: () = {
 
 impl ObjectStorageWord {
     const fn from_bits(raw: u64) -> Self {
-        Self {
-            raw,
-            _thread_bound: PhantomData,
-        }
+        Self { raw }
     }
 
     /// Retain one arbitrary raw heap word for structural classification.
@@ -1123,11 +1119,11 @@ mod tests {
     }
 
     #[test]
-    fn execution_and_object_words_are_copy_without_drop_glue() {
-        fn assert_copy<T: Copy>() {}
+    fn execution_and_object_words_are_inert_copy_send_sync_bits() {
+        fn assert_inert_word<T: Copy + Send + Sync>() {}
 
-        assert_copy::<ExecutionWord>();
-        assert_copy::<ObjectStorageWord>();
+        assert_inert_word::<ExecutionWord>();
+        assert_inert_word::<ObjectStorageWord>();
         assert_eq!(size_of::<ExecutionWord>(), 8);
         assert_eq!(align_of::<ExecutionWord>(), 8);
         assert_eq!(size_of::<ObjectStorageWord>(), 8);

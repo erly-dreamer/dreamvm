@@ -109,13 +109,14 @@ Small maps use `SortedMap`, a flat vector in strict BEAM key order.
 retaining the input vector's backing allocation. A later duplicate value wins,
 matching `maps:from_list/1`, while the first equal key occupies the retained
 slot. Equality and hashing traverse that storage directly. Comparison borrows
-the same storage and keeps its bounded atom-index permutation inline, so these
-operations do not allocate temporary pair vectors. Maps above the 32-entry
-flat-map limit use the HAMT representation. HAMTs with lifecycle-stable keys
-lazily retain one canonical key schedule shared by unchanged clones, avoiding
-temporary sorting on repeated comparison and hashing. A HAMT key containing a
-VM-local pid, port, or reference instead uses an allocation-free current-order
-scan, because distribution activation can change that identity's visible node.
+the same physical key order. DREAM stores atoms in lexical term order, so
+observable comparison uses that order and allocates no temporary pair vector.
+Maps above the 32-entry flat-map limit use the HAMT representation. HAMTs with
+lifecycle-stable keys lazily retain one canonical key schedule shared by
+unchanged clones, avoiding temporary sorting on repeated comparison and
+hashing. A HAMT key containing a VM-local pid, port, or reference instead uses
+an allocation-free current-order scan, because distribution activation can
+change that identity's visible node.
 
 The private tagged kernel is the crate's canonical representation. Its pointer
 tagging, provenance recovery, allocation, cloning, and destruction operations
@@ -129,38 +130,81 @@ migration is feature-gated. It is not the selected endpoint for running or
 stopped VM storage.
 
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
-assigns this crate the private `execution-word-v1`, `object-header-v1`,
-`owner-descriptor-v1`, and `external-manifest-v1` contracts. The production
-`ExecutionWord` is exactly eight bytes, is `Copy`, has no drop glue, and
-performs no owner work when copied or dropped. Raw words and owner slots remain
-private. `RegionSet`, Fragments, literal generations, and typed external
-manifests own every referenced allocation and lease.
+assigns this crate the private `execution-word-v1`, `fragment-word-v1`,
+`object-header-v1`, `owner-descriptor-v1`, `region-set-v1` storage and
+projection core, `persistent-map-store-v1`, and `external-manifest-v1`
+contracts. The production `ExecutionWord` is exactly eight bytes, is `Copy`,
+has no drop glue, is inert `Send + Sync` storage, and performs no owner work
+when copied or dropped. `ObjectStorageWord` has the same inert auto-trait law.
+Neither word grants projection, provenance, lifetime, root, or mutation
+authority. Raw words and owner slots remain private. `RegionSet`, Fragments,
+literal generations, and typed external manifests own every referenced
+allocation and lease.
 
-A deferred family stores term-bearing children only as
-`DeferredChildren::Resident`, `DeferredChildren::Fragment`, or
-`DeferredChildren::Literal`. The resident arm owns a boxed execution-word
-slice in the `RegionSet` descriptor registry and exposes every mutable slot
-exactly once. The Fragment and literal arms name exact immutable word ranges
-co-located in and validated against the descriptor's exact recorded owner. A
-range cannot name another owner, recover one globally, or survive its owner. A
-descriptor may not contain `Term`, `OffHeapTerm`, `Any`, or a raw process
-pointer.
+A sealed Fragment stores the separate private `FragmentStorageWord`. Its local
+boxed and cons edges name a one-based segment and word offset in the same
+backing. It admits no process-direct address, interpreter non-value, forwarding,
+uninitialized, free, or reserved state after seal. The mutable builder remains
+unpublished; successful validation produces the immutable `Send + Sync`
+backing. Reusing compatible bit patterns never makes `FragmentStorageWord` an
+`ExecutionWord`.
 
-Fun, flat-map, and native-record descriptors own only their metadata and
-typed leases plus ordered `DeferredChildren`: fun environment order,
-alternating map key and value order, or record definition order. HAMT maps use
-a detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`. Its keys,
-values, canonical schedules, and snapshots contain only portable immediate
-roots, sealed Fragment roots, or stable positions. Updates structurally share
-persistent paths; compound reads attach through the caller's builder;
-cross-VM transfer rebuilds and recanonicalizes through the destination factory.
+A deferred family stores resident children only in `ResidentChildren`, whose
+boxed inert execution-word slice exposes every mutable slot exactly once from
+the `RegionSet` descriptor registry under its thread-bound mutation authority.
+Fragment and literal descriptors instead use `ImmutableChildren`, whose exact
+immutable ranges contain no `ExecutionWord` and inherit the transfer law of
+their recorded owner. A family may separate those descriptor structs or use a
+private generic over child ownership, but no owning enum may combine their
+access laws. A range cannot name another owner, recover one globally, or
+survive its owner. A descriptor may not contain `Term`, `OffHeapTerm`, `Any`,
+or a raw process pointer.
+
+Fun, flat-map, and native-record descriptors own only their metadata and typed
+leases plus one ordered resident or immutable child owner: fun environment
+order, alternating map key and value order, or record definition order. HAMT
+maps use a detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`.
+Under `PersistentMapScope`, its keys, values, schedules, and cursors contain
+only portable immediate roots, sealed Fragment roots, routing hashes, or stable
+positions. They never contain an owning term, execution word, or process
+borrow. Node layout, fanout, and routing-hash details remain private and
+reversible. A persistent key and its independently replaceable value use
+independently retireable Fragment backings and manifests. Retaining a stored
+key after update cannot pin the replaced value graph. Multi-root Fragment
+storage is allowed only within one semantic lifetime unit whose roots retire
+together; sharing across replaceable entries requires a later selected
+partitioned-backing authority.
+
+The shared iterative semantic kernel names `exact map-key equality` as `=:=`.
+Numeric types and signed float zero remain distinct, compound keys recurse
+exactly, nonfinite floats fail admission, and nested maps ignore representation
+and insertion order. Routing hashes are store-local, equality-consistent,
+collision-checked, and distinct from public `phash` and `phash2`. Observable
+ordering uses lexical atoms and the full key sequence in exact term order,
+never atom indexes, root identity, or HAMT layout. Default iteration uses a
+bounded path cursor and has unspecified order; ordered materialization retains
+roots or positions only. Ordered caches are limited to owner-lifetime-stable
+keys; lifecycle-sensitive identity keys evaluate current order through the
+scope.
+
+Point operations probe a borrowed scoped key without Fragment allocation. An
+existing-key put retains its stored key root and converts only the new value;
+an absent-key put converts key and value into independently retireable
+backings and acquires leases before atomic publication. Source and `from_list`
+construction make the last exact duplicate win, merge makes the right-hand
+value win, ETF rejects exact duplicates, and `update_existing` raises the OTP
+`badkey` exception without publication when absent. Cross-VM transfer
+reclassifies identities, reacquires leases, recomputes hashes and ordering,
+and rejects exact-key collapse before publishing the rebuilt store.
 
 Public Rust ownership stays separate from representation. `TermScope<'call>`
 carries validated semantic and storage authority. `TermRef<'call>` is a
-copyable, non-`Send`, non-`Sync` execution word plus a borrow of that scope.
-`BifArgs<'call>` borrows a word slice and scope without widening every
-argument. `TermBuilder<'call>` constructs only through an explicit native-call
-or destination authority.
+copyable, non-`Send`, non-`Sync` opaque projected handle. Its private locus is
+either a resident execution word or an immutable Fragment or literal word with
+the borrowed origin needed to resolve nested edges locally. `BifArgs<'call>`
+may retain a resident word slice and scope and yield those handles lazily
+without widening every argument. `TermBuilder<'call>` constructs only through
+an explicit native-call or destination authority.
 
 `OwnedTerm` is exactly a portable small integer, atom, or nil, or one shared
 sealed Fragment root. Every compound or boxed owner is Fragment-backed, with
@@ -176,7 +220,10 @@ work.
 
 V1a implements the minimum `fragment-v1` build, seal, unique transfer,
 attachment-retention, and terminal-retire path required by migrated lists and
-tuples. Their exact literals, public `OwnedTerm` values, call fragments, and
+tuples. Attachment installs an atomic backing-plus-manifest RegionSet slot and
+root ticket without rewriting Fragment words. Nested projection follows that
+backing's local segment directory; it performs no global owner lookup. Their
+exact literals, public `OwnedTerm` values, call Fragments, and
 reached message, thread, scheduler, and VM boundaries cannot fall back to
 graph-shaped `OffHeapTerm`. V1a also supplies the exhaustive `DetachedTerm`
 process message, signal, cross-scheduler, and fiber multi-call boundary; exact
@@ -188,11 +235,30 @@ placement policy.
 
 Selection evidence accounts separately for descriptor registries and child
 storage; persistent HAMT nodes, root handles, Fragment backings, caches,
-snapshots, and `Arc` operations; queued detached carriers and attachment tables;
-and resume-recipe state under large nested maps and deep signal or mailbox
-backlogs. The resident heap-or-attached mailbox entry has no accepted physical
-representation until measurement records an explicit size and maximum
-indirection bound. No numeric bound is asserted before that evidence exists.
+bounded cursors, ordered materializations, and `Arc` operations; queued
+detached carriers and attachment tables; and resume-recipe state under large
+nested maps and deep signal or mailbox backlogs. The resident
+heap-or-attached mailbox entry has no accepted physical representation until
+measurement records an explicit size and maximum indirection bound. No numeric
+bound is asserted before that evidence exists.
+
+This crate owns the backend-neutral `RegionSet` storage and projection core.
+Each occupied attachment is one closed `RegionAttachment` payload that
+atomically owns its Fragment, literal, or deferred storage authority together
+with `ExternalManifest<ExternalLease>`. The core validates range, alignment,
+exact object start, and boxed or cons kind in owner-local O(1) work. It does not
+select heap growth, collection, scheduling, or mailbox policy. Object-start
+metadata, block directories, bitmap layout, and other physical indexing remain
+private and reversible behind density evidence. `dreamvm-gc` composes this core
+into `ProcessHeap` and owns its exclusive mutation and collection policy.
+The RegionSet storage owner is `Send + !Sync`; its blocks and inert words may
+move by value, but running access cannot. `TermScope`, `TermRef`, resident
+builders, and the exact RegionSet execution or collection authority remain
+`!Send + !Sync`. C3 may transfer a resident only after a consuming quiescence
+transition publishes every root and continuation, ends all such access, and
+removes or pins thread-affine attachments. The resulting safe-by-type `Send`
+resident core and destination installation belong to C3; this crate does not
+claim that integration or use an aggregate unsafe auto-trait implementation.
 
 The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
 defines the schemas and atomic interpreter-only V1a boundary. The
@@ -394,11 +460,12 @@ The doc-hidden `external_manifest` module is the safe owner-agnostic lifetime
 nucleus for payloads named by the selected non-owning external execution word.
 It lives in `dreamvm-term` because binaries, resources, magic payloads,
 identity or external-node leases, literal generations, typed deferred-family
-leases, and future process attachments all need a common lower layer. No
-manifest carrier stores `Term` or `OffHeapTerm`. It does not
-change `Term`, construct an external word, resolve an ordinary process word,
-or own a process heap, collector, mailbox, literal registry, or attachment
-storage policy.
+leases, and process attachments all need a common lower layer. No manifest
+carrier stores `Term` or `OffHeapTerm`. The manifest nucleus does not change
+`Term`, construct an external word, resolve an ordinary process word, or own a
+process heap, collector, mailbox, or literal registry. Its production join
+pairs storage and manifest authority inside the RegionSet core without owning
+their higher-level policies.
 
 `ExternalManifestVmOwner` establishes one VM-bound protocol domain. A
 move-only `ManifestBuilder<L>` acquires concrete typed carriers and seals them
@@ -412,17 +479,24 @@ protocol has no forced finalization hook, boxed callback, dynamic-dispatch
 release path, or inferred `L: Clone` operation. Cross-VM use is rejected unless
 a concrete adapter explicitly reacquires every destination carrier.
 
+That generic form remains the safe protocol nucleus. Production uses the
+closed concrete `ExternalLease` enum with binary, resource, magic payload,
+exact literal-generation, identity or external-node, and typed deferred-family
+variants, and therefore `ExternalManifest<ExternalLease>`. Ordinary enum-field
+`Drop` performs release. No production manifest calls a carrier trait object,
+vtable, boxed callback, or type-erased release operation.
+
 Concrete carrier destructors must not unwind. The existing `Arc`-backed term
 carriers satisfy that invariant. Surrounding fragment construction and
 transfer may unwind safely because every partial batch remains a typed owner;
 a carrier destructor that panics cannot promise completion telemetry and a
 double panic may abort the process.
 
-The manifest protocol is below the higher fragment lifecycle state machine.
+The manifest protocol is below the higher Fragment lifecycle state machine.
 Its `Standalone` and `Attached` locations describe only where carrier
 authority lives. They do not represent or enforce `Unique`, `Shared`, or
-`AttachedShared`. A future fragment owner must keep the attachment table
-private and expose partition operations only while it holds its own
+`AttachedShared`. The Fragment owner keeps the attachment table private and
+exposes partition operations only while it holds its own
 irreversible unique-state capability. Shared fragments cannot adopt a segment
 or integrate merely because this lower-layer type exists.
 
@@ -431,9 +505,11 @@ retain one shared binary or resource allocation, a concrete adapter acquires
 two carriers with the same owner generation and different segment metadata.
 Partitioning one segment drops only that segment's carrier. The shared
 allocation remains alive through the other carrier. Exact-generation literals
-need an adapter in `dreamvm-ir` and `dreamvm-code-server`; storage/root pairing
-and fragment share-state policy belong in `dreamvm-gc` and
-`dreamvm-process`. Those adapters are deliberately not fabricated here.
+need adapters from `dreamvm-ir` and `dreamvm-code-server` into the layer-4
+literal-generation carrier. This crate owns storage and manifest pairing in
+the backend-neutral `RegionSet` core. `dreamvm-gc` owns collection policy and
+`dreamvm-process` owns mailbox and Fragment share-state policy; neither owns a
+second attachment representation.
 
 `ExternalAttachmentTable<L>` aligns with the selected word proof's exact
 global epoch rule. Appending a never-used slot does not change the epoch.
@@ -442,8 +518,10 @@ consume a complete stopped-scan quiescence capability and advance the one
 nonzero global epoch. `u64::MAX` terminalizes replacement without changing the
 slot, and a stale ticket or capability cannot mutate or resolve a newer epoch.
 The table is only the attachment-authority nucleus. A higher `RegionSet`
-equivalent still has to pair each slot with validated storage and prove that
-its root and interior-edge scan is complete.
+core pairs each slot atomically with validated storage and proves that its root
+and interior-edge scan is complete. The production table is a closed
+`RegionAttachment::{Fragment, Literal, Deferred}` shape rather than parallel
+storage and manifest vectors.
 
 ADR 0041 freezes `external-manifest-v1` around this consuming law. The
 production join additionally records one entry per descriptor edge, including
@@ -496,9 +574,10 @@ contains its audited tagged-pointer kernel.
   follow-on repeats minor collection through explicit promotion ages and
   remembered-edge densities, performs real post-sweep first-fit allocation
   across clustered, alternating, and scattered holes, reuses the fragment
-  authority for a nested multi-root call result, and compile-fails invalid
-  root and freeze capability use. Generated-code root access remains an RA-6
-  dependency rather than a term-layer experiment. The
+  authority for a nested multi-root call result whose roots share one
+  call-result lifetime, and compile-fails invalid root and freeze capability
+  use. Generated-code root access remains an RA-6 dependency rather than a
+  term-layer experiment. The
   [fragment ownership packet](../perf/experiments/term-fragment-tournament.md)
   compares exact, chunked, and seal-time-swizzled construction with inline,
   attached, shared, adopted, directly constructed, cross-VM-copied, and
@@ -529,8 +608,10 @@ contains its audited tagged-pointer kernel.
   forwarding, and allocator-control classes. Direct words preserve the
   complete address and require an owner-minted projection scope; external
   words carry a 28-bit one-based owner slot and 33-bit word offset and require
-  a live owner ticket. Raw constructors and decoders remain private, the words
-  are thread-bound, and no production holder accepts either type. The
+  a live owner ticket. Raw constructors and decoders remain private, and no
+  production holder accepts either type. Both words now prove the selected
+  inert `Send + Sync` contract. The proof facade and every projection or
+  mutation authority remain `!Send + !Sync`. The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
   production integration.
@@ -702,6 +783,10 @@ key changes visible order, a retained flat map keeps its physical slots;
 equality, ordering, and hashing consume those stale slots, so rebuilding its
 enumeration can produce a map that is neither `=:=` nor `==` to the retained
 map.
+This paragraph describes the current owning-`Term` representation only. The
+selected `PersistentMapStore` deletes its O(n) default-iteration snapshot in
+favor of a bounded path cursor and permits caller-owned ordered
+materialization whose retained state contains only roots or positions.
 For OTP 29 native records, the definition's exported flag participates in
 exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin

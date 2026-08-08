@@ -7,8 +7,10 @@
 //! the runtime `RootInventory` and is not production authority. It does not
 //! alter `ProcessHeap` or any production allocation and collection path.
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dreamvm_term::{
@@ -21,7 +23,41 @@ fn word_proof() -> ExecutionWordProof {
     execution_word_proof()
 }
 
-type ScopeBrand<'scope> = PhantomData<fn(&'scope mut ()) -> &'scope mut ()>;
+type ThreadBound = PhantomData<Rc<()>>;
+type ScopeBrand<'scope> = PhantomData<(fn(&'scope mut ()) -> &'scope mut (), Rc<()>)>;
+
+trait AmbiguousIfSend<Marker> {
+    fn proof() {}
+}
+
+impl<T: ?Sized> AmbiguousIfSend<()> for PhantomData<T> {}
+impl<T: ?Sized + Send> AmbiguousIfSend<u8> for PhantomData<T> {}
+
+trait AmbiguousIfSync<Marker> {
+    fn proof() {}
+}
+
+impl<T: ?Sized> AmbiguousIfSync<()> for PhantomData<T> {}
+impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for PhantomData<T> {}
+
+macro_rules! assert_not_send {
+    ($ty:ty) => {
+        let _ = <PhantomData<$ty> as AmbiguousIfSend<_>>::proof;
+    };
+}
+
+macro_rules! assert_not_sync {
+    ($ty:ty) => {
+        let _ = <PhantomData<$ty> as AmbiguousIfSync<_>>::proof;
+    };
+}
+
+macro_rules! assert_not_send_sync {
+    ($ty:ty) => {
+        assert_not_send!($ty);
+        assert_not_sync!($ty);
+    };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecutionObservationCounter {
@@ -221,6 +257,7 @@ fn decode_execution_observed(
 struct ProcessAccessTicket {
     owner: Arc<()>,
     generation: NonZeroU64,
+    _thread_bound: ThreadBound,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +265,7 @@ struct ProjectedProcessWord<'heap> {
     index: usize,
     word: &'heap ObjectStorageWord,
     pointer: std::ptr::NonNull<ObjectStorageWord>,
+    _thread_bound: ThreadBound,
 }
 
 struct SafeExecutionHeap {
@@ -236,6 +274,7 @@ struct SafeExecutionHeap {
     replacement_terminal: bool,
     words: Box<[ObjectStorageWord]>,
     starts: Box<[Option<DirectKind>]>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl SafeExecutionHeap {
@@ -256,6 +295,7 @@ impl SafeExecutionHeap {
             replacement_terminal: false,
             words: words.into_boxed_slice(),
             starts: starts.into_boxed_slice(),
+            _not_sync: PhantomData,
         })
     }
 
@@ -263,6 +303,7 @@ impl SafeExecutionHeap {
         ProcessAccessTicket {
             owner: Arc::clone(&self.owner),
             generation: self.generation,
+            _thread_bound: PhantomData,
         }
     }
 
@@ -360,6 +401,7 @@ impl SafeExecutionHeap {
             index,
             word: &self.words[index],
             pointer: std::ptr::NonNull::from(&self.words[index]),
+            _thread_bound: PhantomData,
         })
     }
 
@@ -370,6 +412,7 @@ impl SafeExecutionHeap {
             base: self.words.as_ptr().addr(),
             words: self.words.len(),
             live_edges: 0,
+            _thread_bound: PhantomData,
         }
     }
 
@@ -443,6 +486,7 @@ struct ProcessEdgeScan {
     base: usize,
     words: usize,
     live_edges: u64,
+    _thread_bound: ThreadBound,
 }
 
 impl ProcessEdgeScan {
@@ -474,6 +518,7 @@ impl ProcessEdgeScan {
             owner: self.owner,
             generation: self.generation,
             live_edges: self.live_edges,
+            _thread_bound: PhantomData,
         }
     }
 }
@@ -482,6 +527,7 @@ struct CompletedProcessEdgeScan {
     owner: Arc<()>,
     generation: NonZeroU64,
     live_edges: u64,
+    _thread_bound: ThreadBound,
 }
 
 impl CompletedProcessEdgeScan {
@@ -492,6 +538,7 @@ impl CompletedProcessEdgeScan {
         Ok(ProcessQuiescence {
             owner: self.owner,
             generation: self.generation,
+            _thread_bound: PhantomData,
         })
     }
 }
@@ -499,12 +546,14 @@ impl CompletedProcessEdgeScan {
 struct ProcessQuiescence {
     owner: Arc<()>,
     generation: NonZeroU64,
+    _thread_bound: ThreadBound,
 }
 
 struct ExternalAccessTicket {
     table: Arc<()>,
     generation: NonZeroU64,
     epoch: NonZeroU64,
+    _thread_bound: ThreadBound,
 }
 
 struct SafeExternalOwner {
@@ -518,6 +567,7 @@ struct SafeExternalTable {
     epoch: NonZeroU64,
     replacement_terminal: bool,
     slots: Vec<Option<SafeExternalOwner>>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,6 +575,7 @@ struct ProjectedExternalWord<'owner> {
     kind: ExternalKind,
     owner_generation: NonZeroU64,
     word: &'owner ObjectStorageWord,
+    _thread_bound: ThreadBound,
 }
 
 impl SafeExternalTable {
@@ -535,6 +586,7 @@ impl SafeExternalTable {
             epoch,
             replacement_terminal: false,
             slots: Vec::new(),
+            _not_sync: PhantomData,
         }
     }
 
@@ -543,6 +595,7 @@ impl SafeExternalTable {
             table: Arc::clone(&self.table),
             generation: self.generation,
             epoch: self.epoch,
+            _thread_bound: PhantomData,
         }
     }
 
@@ -643,6 +696,7 @@ impl SafeExternalTable {
             kind: reference.kind(),
             owner_generation: owner.generation,
             word: &owner.words[offset],
+            _thread_bound: PhantomData,
         })
     }
 
@@ -656,6 +710,7 @@ impl SafeExternalTable {
             ticket,
             occupied: self.slots.iter().map(Option::is_some).collect(),
             edges: vec![0; self.slots.len()],
+            _thread_bound: PhantomData,
         })
     }
 
@@ -689,6 +744,7 @@ struct ExternalEdgeScan {
     ticket: ExternalAccessTicket,
     occupied: Vec<bool>,
     edges: Vec<u64>,
+    _thread_bound: ThreadBound,
 }
 
 impl ExternalEdgeScan {
@@ -715,6 +771,7 @@ impl ExternalEdgeScan {
             ticket: self.ticket,
             occupied: self.occupied,
             edges: self.edges,
+            _thread_bound: PhantomData,
         }
     }
 }
@@ -723,6 +780,7 @@ struct CompletedExternalEdgeScan {
     ticket: ExternalAccessTicket,
     occupied: Vec<bool>,
     edges: Vec<u64>,
+    _thread_bound: ThreadBound,
 }
 
 impl CompletedExternalEdgeScan {
@@ -743,6 +801,7 @@ impl CompletedExternalEdgeScan {
         Ok(ExternalQuiescence {
             ticket: self.ticket,
             slot,
+            _thread_bound: PhantomData,
         })
     }
 }
@@ -750,6 +809,7 @@ impl CompletedExternalEdgeScan {
 struct ExternalQuiescence {
     ticket: ExternalAccessTicket,
     slot: u32,
+    _thread_bound: ThreadBound,
 }
 
 fn resolve_forwarding(
@@ -825,6 +885,29 @@ fn tuple_block(generation: u64) -> SafeExecutionHeap {
         vec![Some(DirectKind::Boxed), None],
     )
     .unwrap()
+}
+
+#[test]
+fn storage_owners_are_send_only_and_proof_authority_is_thread_bound() {
+    fn assert_send<T: Send>() {}
+
+    assert_send::<SafeExecutionHeap>();
+    assert_not_sync!(SafeExecutionHeap);
+    assert_send::<SafeExternalTable>();
+    assert_not_sync!(SafeExternalTable);
+
+    assert_not_send_sync!(ExecutionWordProof);
+    assert_not_send_sync!(ProcessAccessTicket);
+    assert_not_send_sync!(ProjectedProcessWord<'static>);
+    assert_not_send_sync!(ProcessProjectionScope<'static, 'static>);
+    assert_not_send_sync!(ProcessEdgeScan);
+    assert_not_send_sync!(CompletedProcessEdgeScan);
+    assert_not_send_sync!(ProcessQuiescence);
+    assert_not_send_sync!(ExternalAccessTicket);
+    assert_not_send_sync!(ProjectedExternalWord<'static>);
+    assert_not_send_sync!(ExternalEdgeScan);
+    assert_not_send_sync!(CompletedExternalEdgeScan);
+    assert_not_send_sync!(ExternalQuiescence);
 }
 
 #[test]

@@ -45,26 +45,44 @@ Hostile workloads require a separate process or OS boundary.
 The current `ProcessHeap` and `Rootset<&mut Term>` remain production behavior
 until the feature-gated vertical lands.
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
-assigns this crate `region-set-v1` and the collector side of
-`root-inventory-adapter-v1`.
+assigns this crate the collection-policy and exclusive-mutation side of
+`region-set-v1` and the collector side of `root-inventory-adapter-v1`.
+`dreamvm-term` owns the backend-neutral RegionSet storage and projection core,
+so lower-layer native borrowing does not depend upward on this crate.
 
 In that contract, every process heap field and mutable root is the same private
-eight-byte `ExecutionWord`. The word is `Copy`, has no drop glue, and owns no
-graph. `ProcessHeap` and its `RegionSet` own direct blocks, exact attachment
-slots, deferred-family descriptors, and manifest capabilities. Direct
-projection derives provenance from a validated live block. External projection
-checks the one-based owner slot, nonzero generation, replacement epoch, segment
-bound, object start, and shape. Generations and epochs never wrap.
+eight-byte `ExecutionWord`. The word is `Copy`, has no drop glue, owns no graph,
+and is inert `Send + Sync` storage. `ObjectStorageWord` has the same inert
+auto-trait law. Neither word grants projection, provenance, lifetime, root, or
+mutation authority. `ProcessHeap` composes the term-owned RegionSet core and
+owns generational allocation and collection policy. Each occupied attachment
+slot atomically owns one Fragment, literal, or deferred backing together with
+its concrete manifest capability. Direct projection derives provenance from a
+validated live block and checks range, alignment, exact object start, and boxed
+or cons kind in owner-local O(1) work. External projection checks the one-based
+owner slot, nonzero generation, replacement epoch, segment bound, object start,
+and shape. Generations and epochs never wrap.
+
+The safe backend and every later arena backend implement that identical
+validation law. Object-start indexes, block directories, bitmaps, and other
+physical metadata are reversible collector choices. Their capacity, retained
+bytes, lookup work, and locality are measured before the default flip; none is
+part of the execution-word or public projection ABI.
 
 The scheduler's typed `RootInventory` remains the only root classification.
 Its versioned adapter consumes one lifecycle scope with a non-cloneable
 exclusive execution/collection authority for the exact process and heap epoch,
 verifies exact category counts, and yields each mutable execution-word slot
-once. V1a mints that abstract authority only from the current scheduler's
-already-exclusive mutable task/process collection boundary. C3 later makes the
-production `RunLease` its sole mint and deletes the compatibility path without
-changing the adapter. The current `LegacyRootsetAdapter` is deleted rather than
-retained as a second owning-root path.
+once. V1a mints that `!Send + !Sync` authority only from the current scheduler's
+already-exclusive mutable task/process collection boundary. The RegionSet
+storage owner is `Send + !Sync`, but cannot be inspected or mutated without
+that authority. C3 later makes the non-cloneable `!Send + !Sync` production
+`RunLease` its sole mint and deletes the compatibility path without changing
+the adapter. A later resident transfer must consume quiescence, publish every
+root, end the lease, and remove or pin thread-affine attachments before it
+yields a safe-by-type `Send` core. This is a dependency on C3, not a claim that
+C3 integration exists here. The current `LegacyRootsetAdapter` is deleted
+rather than retained as a second owning-root path.
 
 Minor, major, full, hibernate, poison, and later native-statepoint paths use
 that same adapter. Version 1 fixes `RootCategory::NativeStatepoint` as
@@ -75,11 +93,15 @@ the dynamic form under the production `RunLease`.
 V1a changes `ProcessHeap`, roots, all arbitrary-term interpreter and process
 holders, list and tuple storage, and the minimum Fragment build, seal, attach,
 retain, and terminal-retire path atomically. Every other family is reached only
-through an owner-level descriptor. The old arena and all generated native
-execution fail closed in that build. The safe object-block backend establishes
-the production word and owner law first; a later fresh ADR 0009 packet may
-replace allocation and collection mechanics behind `unsafe-arena` without
-changing the word, roots, Fragment, manifest, or public Rust boundary.
+through an owner-level descriptor. Resident descriptors expose
+`ResidentChildren` execution-word slots to the collector; immutable Fragment
+and literal descriptors use `ImmutableChildren`, contain no execution words,
+and are never rewritten during process collection. The old arena and all
+generated native execution fail closed in that build. The safe object-block
+backend establishes the production word and owner law first; a later fresh ADR
+0009 packet may replace allocation and collection mechanics behind
+`unsafe-arena` without changing the word, roots, Fragment, manifest, or public
+Rust boundary.
 
 The [term migration design](../design/term/term-heap-kernel-migration.md) owns
 the complete contract and evidence. The
@@ -180,7 +202,8 @@ literal generations, and fragment slack. Its follow-on repeats minor
 collection through explicit promotion ages and remembered-edge densities, then
 performs actual allocation and hole reuse after multi-page sweep at several
 live densities. It also compile-fails invalid public root and freeze authority
-and reuses the RA-2 fragment lifecycle for a nested multi-root call result.
+and reuses the RA-2 fragment lifecycle for a nested multi-root call result
+whose roots share one call-result lifetime.
 That tournament established the bounded tradeoffs used by the selected
 [term and heap migration contract](../design/term/term-heap-kernel-migration.md).
 The contract now carries the moving hybrid plus process-local freeze direction

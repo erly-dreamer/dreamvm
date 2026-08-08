@@ -21,17 +21,25 @@ The packet fixes:
 - canonical malformed and reserved rejection; and
 - the 64-bit target boundary.
 
-The exact words are `Copy`, have no drop glue, occupy and align to eight bytes,
-and are deliberately neither `Send` nor `Sync`. Their raw constructors and
-decoders are private. A doc-hidden explicit proof facade is the only mint and
-raw-classification seam, and no production holder accepts either word type.
+The exact words are `Copy + Send + Sync`, have no drop glue, and occupy and
+align to eight bytes. They are inert bits: moving or sharing a word grants no
+owner, provenance, lifetime, projection, root, or mutation authority. Their
+raw constructors and decoders are private. A doc-hidden explicit proof facade
+is the only mint and raw-classification seam, remains `!Send + !Sync`, and no
+production holder accepts either word type.
 
 A test-only `dreamvm-gc` safe backend stores those identical object words in
 stable `Box<[ObjectStorageWord]>` owners. It mints fresh branded process
 scopes, recovers direct pointers only from an owning allocation's provenance,
 models the reuse algorithm under caller-supplied complete root and manifest
 scan premises, validates external generations and epochs, and records exact
-structural-work counters.
+structural-work counters. `SafeExecutionHeap` and `SafeExternalTable` prove
+`Send + !Sync`; they may move as exclusive storage owners but cannot authorize
+shared access. Process and external access tickets, projected words,
+projection scopes, live and completed scans, and quiescence capabilities all
+prove `!Send + !Sync`. The feature-gated `MigrationHeapAuthority` retains the
+same thread-bound mutation law. These traits are derived from safe fields and
+compile assertions, not an `unsafe` auto-trait implementation.
 
 No current `Term` constructor, `Clone`, `Drop`, projection, collector, mailbox,
 interpreter, or native path uses this encoding yet. Default features and
@@ -87,10 +95,11 @@ object table. All address bits are payload, including bit 48 and every higher
 bit. Synthetic high-address words decode structurally but cannot project
 unless an owner actually contains that object start.
 
-The process scope itself cannot escape its callback. A raw copyable word can,
-because roots and object fields must hold words across execution. Reusing its
-address therefore requires a complete stopped root and mutable-interior scan.
-The proof API names that premise directly:
+The process scope itself cannot escape its callback or cross a thread. A raw
+copyable word can move because it is inert storage and roots and object fields
+must hold words across execution. The word cannot validate or project its own
+address. Reusing that address therefore requires a complete stopped root and
+mutable-interior scan. The proof API names that premise directly:
 
 ```text
 begin_root_and_interior_scan
@@ -245,9 +254,13 @@ block.
 This migration encoding is an explicit 64-bit pointer contract. Compile-time
 assertions require `u64`, `usize`, pointers, `ExecutionWord`, and
 `ObjectStorageWord` to be eight bytes, with word alignment of eight. Unit and
-compile-fail tests also pin `Copy`, no drop glue, private raw operations, and
-the absence of `Send` and `Sync`. The bits are not a serialized format, so host
-endianness does not affect classification.
+integration tests also pin `Copy + Send + Sync`, no drop glue, and private raw
+operations. The privacy matrix still compile-fails direct raw construction,
+raw decoding, and object-storage construction. GC compile assertions pin the
+safe owners as `Send + !Sync` and the mint, projection, access, scan,
+quiescence, and migration-mutation authorities as `!Send + !Sync`. The bits
+are not a serialized format, so host endianness does not affect
+classification.
 
 Selecting `term-heap-kernel-migration` on a non-64-bit pointer target produces
 one feature-scoped compile diagnostic. The default build does not select the

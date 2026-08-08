@@ -49,17 +49,32 @@ that was copied into detached storage and is safe for cross-thread ownership.
 Neither type is the selected execution-storage or Fragment endpoint.
 
 Under `execution-word-v1`, every running and stopped term slot instead holds a
-private `Copy`, no-drop `ExecutionWord`. `RegionSet`, process heap blocks,
-Fragments, exact literal owners, and exact manifests own storage. A deferred
-family survives only in an owner-level descriptor. Descriptor children are
-the closed `DeferredChildren` choice of resident execution-word slots, an
-immutable Fragment range, or an immutable exact-generation literal range.
-Each immutable range is co-located in the descriptor's exact recorded owner; a
-descriptor cannot pair the range with another owner or recover it globally.
-No descriptor payload may contain `Term`, `OffHeapTerm`, `Any`, or a direct
-process pointer. HAMT maps use a detached-only `PersistentMapStore` whose keys,
-values, schedules, and snapshots retain only portable immediates or sealed
-Fragment roots.
+private inert `Copy`, no-drop, `Send + Sync` `ExecutionWord`.
+`ObjectStorageWord` has the same inert auto-trait law. Neither word grants
+projection, provenance, lifetime, root, or mutation authority. `RegionSet`,
+process heap blocks, Fragments, exact literal owners, and exact manifests own
+storage. A deferred family survives only in an owner-level descriptor.
+Resident descriptors use `ResidentChildren` execution-word slots. Immutable
+descriptors use `ImmutableChildren::Fragment` or
+`ImmutableChildren::Literal`; Fragment ranges contain
+`FragmentStorageWord`, never `ExecutionWord`. Each immutable range is
+co-located in the descriptor's exact recorded owner; a descriptor cannot pair
+the range with another owner or recover it globally. No descriptor payload may
+contain `Term`, `OffHeapTerm`, `Any`, or a direct process pointer. HAMT maps use
+a detached-only `PersistentMapStore` whose keys and values retain portable
+immediates or independently retireable sealed Fragment roots. Default
+iteration uses a bounded cursor; caller-owned ordered materialization retains
+only roots or positions. A persistent key and independently replaceable value
+cannot share one backing or manifest-retirement unit. Multi-root storage is
+limited to one semantic lifetime unit unless a later partitioned authority
+permits independent retirement.
+
+The RegionSet storage owner is `Send + !Sync`. Projection and mutation require
+`!Send + !Sync` `TermScope`, `TermRef`, RegionSet execution or collection
+authority, and later `RunLease` values. C3 may move a resident only after a
+consuming quiescence transition publishes all roots and continuations and
+removes or pins thread-affine attachments. This inventory records that
+dependency and does not claim C3 integration.
 
 Public and transport boundaries use distinct exact owners. `OwnedTerm` is a
 portable immediate or shared sealed Fragment root. `DetachedTerm` is a
@@ -119,24 +134,30 @@ or statepoint boundary.
 
 | Family or interior | Current owner | Version 1 disposition | Deletion prerequisite |
 | --- | --- | --- | --- |
-| `ConsCell { head, tail }` | Per-cell box, slab owner, process arena, or detached atomic cell depending on allocation mode | Two adjacent flat `ExecutionWord` fields in a process block or Fragment segment | V1a covers all list operations and removes legacy cons admission; V3 deletes slab and address-bit ownership. |
-| `Boxed::Tuple` | Stable boxed owner containing a term vector | Header plus flat `ExecutionWord` fields | V1a covers all tuple operations and deletes the tuple owner descriptor and ledger seams. |
-| `SortedMap(Vec<(Term, Term)>)` | Stable boxed map plus recursively owned keys and values | `DeferredFlatMapDescriptor` with count and order metadata plus `DeferredChildren` in `key0, value0, ...` order, followed later by flat-map header words | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after comparison, hash, ETF, mutation, and forced-GC proof. |
-| `HamtMapStorage`, canonical key schedules, and iteration snapshots | Shared `Arc` persistent storage with `Term` keys, values, and cached term vectors | Detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`; entries and caches use only inline portable immediates, sealed Fragment roots, or stable positions | V1a deletes all shared `Term` storage and proves nested maps, canonical semantics, structural sharing, attached reads, same-domain reuse, and cross-VM recanonicalization without whole-map rebuild. |
-| `FunClosure::env` | Stable boxed fun with `Vec<Term>` environment | `DeferredFunDescriptor` with metadata and typed identity and code leases plus `DeferredChildren` in environment order | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after local-fun provenance, reload, ETF, and call proofs pass. |
-| `NativeRecord::fields` | Stable boxed record with term fields | `DeferredNativeRecordDescriptor` with metadata and field names plus `DeferredChildren` in definition order | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after comparison, hash, ETF, atom-order, reload, and forced-GC proofs pass. |
+| `ConsCell { head, tail }` | Per-cell box, slab owner, process arena, or detached atomic cell depending on allocation mode | Two adjacent `ExecutionWord` fields in a process block, or two adjacent `FragmentStorageWord` fields in a Fragment segment | V1a covers all list operations and removes legacy cons admission; V3 deletes slab and address-bit ownership. |
+| `Boxed::Tuple` | Stable boxed owner containing a term vector | One object header plus flat `ExecutionWord` fields in process storage, or `FragmentStorageWord` fields in a Fragment segment | V1a covers all tuple operations and deletes the tuple owner descriptor and ledger seams. |
+| `SortedMap(Vec<(Term, Term)>)` | Stable boxed map plus recursively owned keys and values | `DeferredFlatMapDescriptor` with count and order metadata plus `ResidentChildren` in `key0, value0, ...` order or exact `ImmutableChildren::{Fragment, Literal}` ranges, followed later by flat-map header and process `ExecutionWord` or Fragment `FragmentStorageWord` fields | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after comparison, hash, ETF, mutation, and forced-GC proof. |
+| `HamtMapStorage`, canonical key schedules, and current iteration snapshots | Shared `Arc` persistent storage with `Term` keys, values, and cached term vectors | Detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`; entries use inline portable immediates or independently retireable sealed Fragment roots, default iteration uses a bounded cursor, and caller-owned ordered materialization retains roots or positions | V1a deletes all shared `Term` storage and current iteration snapshots, proves independent old-value retirement under retained keys, and proves nested maps, canonical semantics, structural sharing, attached reads, same-domain reuse, and cross-VM recanonicalization without whole-map rebuild. |
+| `FunClosure::env` | Stable boxed fun with `Vec<Term>` environment | `DeferredFunDescriptor` with metadata and typed identity and code leases plus `ResidentChildren` in environment order or exact `ImmutableChildren::{Fragment, Literal}` ranges | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after local-fun provenance, reload, ETF, and call proofs pass. |
+| `NativeRecord::fields` | Stable boxed record with term fields | `DeferredNativeRecordDescriptor` with metadata and field names plus `ResidentChildren` in definition order or exact `ImmutableChildren::{Fragment, Literal}` ranges | V1a deletes owning child payloads and proves exact scan order; the later family migration deletes the descriptor after comparison, hash, ETF, atom-order, reload, and forced-GC proofs pass. |
 | Big integer and float | Stable owning box | Header plus inline scalar or digit words | Arithmetic, comparison, formatting, ETF, allocation, and forced-GC evidence delete their descriptors. |
 | Pid, port, ref, and magic-ref shell | Stable box retaining canonical identity or `VmIdentityDomain`; magic values retain a payload | Fixed header words plus exact identity and magic leases where needed | ADR 0040 semantics, terminal domains, hashing, routing, ETF, and two-VM proofs pass. |
 | Binary, bit binary, and match context | Stable shell retaining shared backing and windows; match context is mutable | Shallow header plus exact binary lease; match context remains unique or pinned | Window, sub-binary, matching, suspension, final-release, and forced-GC proofs pass. |
 | Resource | Stable shell retaining `ResourceRef` or native generation lease | Shallow header plus exact resource manifest lease | Close, finalizer, panic, reload-generation, and destructor-once proofs pass. |
 
+Every term-bearing process object field uses `ExecutionWord`; the corresponding
+cons, tuple, or other object field in a Fragment uses `FragmentStorageWord`.
+Headers and non-term scalar payload words use their exact object-storage form.
+No Fragment segment stores `ExecutionWord`, and no process block interprets a
+`FragmentStorageWord` as running storage.
+
 Every deferred row uses a typed owner descriptor. No owning legacy payload is
 stored after an object header in a process block or Fragment segment. The
 descriptor itself also stores no `Term`, `OffHeapTerm`, `Any`, or raw process
-pointer. Its term-bearing children are exactly resident word slots or a sealed
-immutable Fragment or literal range co-located in the descriptor's exact
-recorded owner. The HAMT row is the detached-only persistent-root exception and
-exposes no mutable process slots.
+pointer. Its term-bearing children are exactly `ResidentChildren` word slots or
+a sealed `ImmutableChildren::{Fragment, Literal}` range co-located in the
+descriptor's exact recorded owner. The HAMT row is the detached-only
+persistent-root exception and exposes no mutable process slots.
 
 ## Detached and durable holders
 
@@ -207,7 +228,7 @@ spills, and side exits can carry any family.
 
 | Bridge | Current value | Owner | Delete or replace when |
 | --- | --- | --- | --- |
-| Private `ExecutionWord` and safe proof backend | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, and complete-scan reuse premise without a production mint. | `dreamvm-term` and `dreamvm-gc` | Bind the word to the production `RegionSet`; no proof-only constructor becomes reachable from production. |
+| Private `ExecutionWord` and safe proof backend | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. | `dreamvm-term` and `dreamvm-gc` | Bind the words to the production `RegionSet`, convert every holder, and keep every proof-only constructor unreachable from production. |
 | `legacy_family_bridge` | Exhaustively classifies families and their trace or manifest obligations. | `dreamvm-term` | Retain the classifier, but replace owning per-object payloads with the closed descriptor child forms and persistent-root HAMT store before V1a. Delete each family arm after its migration. |
 | `LegacyProcessTerm` and `LegacyDetachedTerm` | Move-only wrappers around current `Term` and `OffHeapTerm`. | `dreamvm-gc` | Replace, rather than embed, them with the closed RegionSet or immutable-range descriptors and typed manifest leases before a production word constructor. |
 | Zero-sized migration witness in `ProcessHeap` | Proves feature composition without changing layout or production storage. | `dreamvm-gc` | Replace with real `region-set-v1` authority in V1a. |
@@ -238,10 +259,12 @@ process execution slot. One commit under the migration feature must convert:
    comparator, hasher, formatter, matcher, ETF path, and copier needed by
    arbitrary nested lists and tuples.
 4. Owner descriptors and scanners for every deferred family, using only the
-   closed resident, Fragment, or literal child forms. HAMT uses the
-   detached-only persistent root store. Binary, resource, magic, identity,
-   literal, and typed deferred-family leases remain exact; no manifest carrier
-   may hide an owning term.
+   separate `ResidentChildren` and `ImmutableChildren::{Fragment, Literal}`
+   forms. Fragment term fields use `FragmentStorageWord`. HAMT uses the
+   detached-only persistent root store with independently retireable key and
+   value backings. Binary, resource, magic, identity, literal, and typed
+   deferred-family leases remain exact; no manifest carrier may hide an owning
+   term.
 5. The minimum `fragment-v1` build, seal, unique transfer, attach, retain, and
    terminal-retire path with exactly-once manifest release from `Building`,
    `SealedUnique`, and `InTransit`. The versioned state machine and manifest
@@ -255,7 +278,8 @@ process execution slot. One commit under the migration feature must convert:
    records; exact owned fiber eval completion; plus the closed resident mailbox
    form and one ordered producer queue.
 8. `TrapCompletion`, `OwnedException`, `ResumeRecipe`, and
-   `MailboxResumeRecipe`, with compile rejection of resident capture, one
+   `MailboxResumeRecipe`, with compile rejection of scoped resident access,
+   repository proof that no completion accepts or projects an inert word, one
    process-owned move-only mailbox recipe, zero mutable process-word roots,
    exactly-once terminal and builder rollback, and exact resident yielding and
    builder scans.
