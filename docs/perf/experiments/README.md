@@ -23,6 +23,7 @@ standing are in [`../README.md`](../README.md) and
 - [Binary BIF borrowed inputs](binary-bif-borrowed-inputs.md)
 - [binary u64 bit-field fast path](binary-u64-fastpath.md)
 - [Code-lifetime protocol tournament](code-lifetime-tournament.md)
+- [Compact-authority retained-state evidence](compact-authority-retained-state.md)
 - [Cold-start: kernel boot-to-ready latency](cold-start.md)
 - [Current-native statepoint observation](current-native-statepoint-observation.md)
 - [Decode packet borrowed parse](decode-packet-borrowed-parse.md)

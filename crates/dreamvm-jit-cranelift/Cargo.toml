@@ -87,6 +87,10 @@ required-features = ["register-storage-tournament"]
 name = "code_lifetime_tournament_packet"
 required-features = ["code-lifetime-tournament"]
 
+[[example]]
+name = "compact_authority_tournament_packet"
+required-features = ["code-lifetime-tournament"]
+
 [features]
 # Enable actual JIT execution (unsafe: requires transmute for function pointer
 # and raw pointer operations). Off by default for this crate on its own, per
