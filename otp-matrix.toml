@@ -1,0 +1,62 @@
+# The BEAM toolchain version manifest (mirrors erly's ADR 0039 and
+# erly/docs/design/version-stamp-and-matrix.md).
+#
+# `[canonical]` is the single source of truth for the toolchain DREAM is
+# developed and tested against. `mise.toml` mirrors it (mise needs a readable
+# `[tools]` table), and `cargo xtask check-version-stamps` enforces that
+# mise.toml, every oracle / provenance `otp_version` stamp, and the corpus
+# coordinates below all agree with it. Bumping a canonical version here is the
+# one edit a toolchain bump needs; `cargo xtask regen-canonical` does the rest.
+#
+# erly owns the canonical pin. DREAM mirrors it and checks its own tree
+# against that mirror.
+
+[canonical]
+# Must match `mise.toml` exactly.
+erlang = "29.0.5"
+elixir = "1.20.3-otp-29"
+gleam = "1.16.0"
+
+# Upstream conformance corpora: the projects' own test suites, used as a
+# parity oracle by the corpus test tier.
+#
+# There is deliberately NO version field here. The upstream tag is DERIVED from
+# `[canonical]` by the `tag_rule` below, so a bump stays one edit and a second
+# version literal cannot drift out of step with the pin. `commit` is the tag
+# dereferenced to an immutable commit, recorded by
+# `cargo xtask upstream-corpus refresh`; because a commit is content-addressed
+# there is no digest to go stale, and acquisition never depends on how -- or
+# whether -- the toolchain itself was installed.
+#
+# `paths` are cone sparse-checkout roots. Only these are fetched, which is why
+# a corpus costs seconds and tens of megabytes rather than a full clone.
+
+[canonical.corpus.otp]
+repo = "https://github.com/erlang/otp"
+# OTP publishes annotated tags, so the recorded commit is the dereferenced
+# object (`OTP-29.0.5^{}`), not the tag object itself.
+tag_rule = "OTP-{erlang}"
+# `tag` and `commit` are both written by `upstream-corpus refresh`, never by
+# hand. `tag` is what makes staleness detectable offline: the gate re-derives
+# the rule against `[canonical]` and compares, so a bumped pin with an
+# unrefreshed corpus fails instead of quietly pairing new tools with an old
+# corpus.
+tag = "OTP-29.0.5"
+commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
+paths = [
+    "lib/stdlib/test",
+    "lib/kernel/test",
+    "lib/common_test/test_server",
+]
+
+[canonical.corpus.elixir]
+repo = "https://github.com/elixir-lang/elixir"
+# The mise pin carries an `-otp-NN` suffix that upstream tags do not.
+tag_rule = "v{elixir_base}"
+tag = "v1.20.3"
+commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
+paths = [
+    "lib/elixir/test",
+    "lib/ex_unit/test",
+    "lib/mix/test",
+]

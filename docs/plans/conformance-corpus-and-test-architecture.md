@@ -80,20 +80,26 @@ budgets around it. A projection is not a measurement and is labelled as such.
 
 ### Corpus coordinates in the toolchain manifest
 
-- [ ] Introduce dreamvm's `otp-matrix.toml` mirroring erly's `[canonical]`,
+- [x] Introduce dreamvm's `otp-matrix.toml` mirroring erly's `[canonical]`,
       closing the backlog's version-stamp-tooling entry rather than adding a
       parallel manifest beside it.
-- [ ] Carry corpus coordinates as `[canonical.corpus.<project>]` with repo,
-      resolved commit, and sparse paths — and **no second version literal**. The
-      tag derives from `[canonical]` by a per-project rule, so a bump stays one
-      edit and cannot reintroduce the drift class the matrix exists to kill.
-- [ ] Extend `version_stamps.rs` with the derivation rule and
-      `regen_canonical.rs` with corpus re-resolution. No new checker, no new
-      bump command.
-- [ ] Acquire by `git init` + blobless shallow fetch of the recorded commit +
-      cone sparse-checkout, cached under the Cargo target directory. A commit is
-      immutable by construction, so there is no digest to go stale and no
-      dependence on how — or whether — the toolchain was installed.
+- [x] Carry corpus coordinates as `[canonical.corpus.<project>]` with repo,
+      resolved commit, and sparse paths — and **no hand-authored version
+      literal**. The tag derives from `[canonical]` by a per-project rule, so a
+      bump stays one edit and cannot reintroduce the drift class the matrix
+      exists to kill.
+- [x] Extend `version_stamps.rs` with the agreement rules. Both `tag` and
+      `commit` are written by refresh, never by hand, and the gate re-derives
+      the rule and compares the recorded tag. Checking only that a tag
+      *contains* the pinned version does **not** work: the derived tag tracks a
+      bump while the recorded commit does not, so a coordinated bump would pair
+      new tools with an old corpus and pass.
+- [x] Acquire by `git init` + blobless shallow fetch of the recorded commit +
+      cone sparse-checkout, cached under the Cargo target directory. Measured
+      cold: OTP 3.4s / 40M / 89 stdlib + 64 kernel suites, Elixir 1.6s / 6.7M /
+      191 test files; warm 0.2s.
+- [ ] Add corpus re-resolution and baseline regeneration as `regen-canonical`
+      stages, so a bump stays one command.
 
 The peer rows already in the manifest can each carry a corpus table when the
 deferred matrix tier lands, so running an older OTP's own suites needs no new

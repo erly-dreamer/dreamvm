@@ -437,9 +437,13 @@ first, and then rebuild DREAM against the result.
   `PINNED_OTP/ERTS_VERSION` constants agree with the pin; wired into the
   default preflight) and `cargo xtask regen-canonical` (one orchestrated
   bump command, so a bump is edit-pin + one command + review).
-  Remaining: the deferred matrix tier (`cargo xtask verify-matrix` + a
-  known-differences mechanism), built when supporting older
-  OTP/Elixir/Gleam is needed.
+  `otp-matrix.toml` has landed as the manifest, with `[canonical]` as the
+  source of truth `mise.toml` mirrors, and it also carries the upstream
+  conformance-corpus coordinates. Remaining: the deferred matrix tier
+  (`cargo xtask verify-matrix` + a known-differences mechanism), built when
+  supporting older OTP/Elixir/Gleam is needed. The peer rows will each carry
+  their own `corpus` table then, so running an older release's own suites
+  needs no new mechanism.
 
 - **Ejected example builds cache a vendored erly that nothing invalidates.**
   `dreamvm build --eject` extracts `dreamvm-cli`'s embedded source zip into

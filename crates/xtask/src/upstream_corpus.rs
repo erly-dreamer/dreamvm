@@ -1,0 +1,244 @@
+//! Acquire upstream conformance corpora named by `otp-matrix.toml`.
+//!
+//! The corpora are the upstream projects' own test suites, used as a parity
+//! oracle. They are never vendored: each is fetched from the official
+//! repository at an immutable commit and cached outside the source tree.
+//!
+//! Acquisition is a blobless, depth-1 fetch of the recorded commit plus a cone
+//! sparse-checkout of the declared paths. That matters for three reasons:
+//!
+//! - a commit is content-addressed, so there is no digest to record and no
+//!   digest to go stale when an upstream re-rolls a generated archive;
+//! - nothing depends on how — or whether — the toolchain itself was installed,
+//!   so a machine with no Erlang, Elixir, or Gleam can still obtain the corpus
+//!   (most tests use committed `.beam` and recorded oracles, not a live
+//!   engine); and
+//! - only the declared paths are materialized, which is why a corpus costs
+//!   seconds and tens of megabytes rather than a full clone.
+//!
+//! Two subcommands:
+//!
+//! - `refresh` re-resolves each corpus tag to its current commit and rewrites
+//!   the manifest. Run after a toolchain bump; `check-version-stamps` fails
+//!   until the tags derive from the new `[canonical]`.
+//! - `path <name>` materializes one corpus if needed and prints its directory.
+//!   This is what the corpus test tier calls.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::oracle::workspace_root;
+use crate::otp_matrix::{Corpus, OtpMatrix, manifest_path};
+
+pub(crate) fn cmd_upstream_corpus(action: Option<&str>, name: Option<&str>) -> Result<(), String> {
+    let root = workspace_root()?;
+    let matrix = OtpMatrix::load(&root)?;
+    match action {
+        Some("refresh") => refresh(&root, &matrix),
+        Some("path") => {
+            let name = name.ok_or("usage: cargo xtask upstream-corpus path <name>")?;
+            let corpus = matrix
+                .corpora
+                .iter()
+                .find(|corpus| corpus.name == name)
+                .ok_or_else(|| format!("otp-matrix.toml has no [canonical.corpus.{name}]"))?;
+            let dir = materialize(&root, corpus)?;
+            println!("{}", dir.display());
+            Ok(())
+        }
+        _ => Err("usage: cargo xtask upstream-corpus <refresh|path> [name]".to_owned()),
+    }
+}
+
+/// Re-resolve every corpus tag and rewrite the recorded commits.
+fn refresh(root: &Path, matrix: &OtpMatrix) -> Result<(), String> {
+    let path = manifest_path(root);
+    let mut text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let mut moved = Vec::new();
+
+    for corpus in &matrix.corpora {
+        let tag = matrix.resolve_tag(corpus);
+        let resolved = resolve_tag_commit(&corpus.repo, &tag)?;
+        if resolved == corpus.commit && tag == corpus.tag {
+            eprintln!(
+                "upstream-corpus: {} {tag} unchanged ({resolved})",
+                corpus.name
+            );
+            continue;
+        }
+        text = replace_field(&text, &corpus.name, "tag", &corpus.tag, &tag)?;
+        text = replace_field(&text, &corpus.name, "commit", &corpus.commit, &resolved)?;
+        moved.push(format!(
+            "  {}: {tag} {} -> {resolved}",
+            corpus.name, corpus.commit
+        ));
+    }
+
+    if moved.is_empty() {
+        eprintln!("upstream-corpus: all corpora already at their canonical tags");
+        return Ok(());
+    }
+    std::fs::write(&path, text).map_err(|error| format!("writing {}: {error}", path.display()))?;
+    eprintln!(
+        "upstream-corpus: recorded new commits:\n{}\n\
+         regenerate the corpus baselines before committing.",
+        moved.join("\n")
+    );
+    Ok(())
+}
+
+/// Ask the remote what a tag currently points at, dereferencing annotated tags.
+///
+/// OTP publishes annotated tags, so `refs/tags/<tag>` is a tag *object* and the
+/// commit is under `^{}`. Recording the tag object instead would make the
+/// fetch below resolve to something that is not a commit.
+fn resolve_tag_commit(repo: &str, tag: &str) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(["ls-remote", repo, tag, &format!("{tag}^{{}}")])
+        .output()
+        .map_err(|error| format!("git ls-remote {repo} {tag}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git ls-remote {repo} {tag} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut plain = None;
+    for line in listing.lines() {
+        let Some((sha, reference)) = line.split_once('\t') else {
+            continue;
+        };
+        if reference.ends_with("^{}") {
+            return Ok(sha.to_owned());
+        }
+        plain = Some(sha.to_owned());
+    }
+    plain.ok_or_else(|| format!("{repo} has no tag {tag}"))
+}
+
+/// Rewrite one recorded field of one corpus, scoped to its own table.
+fn replace_field(
+    text: &str,
+    corpus: &str,
+    field: &str,
+    old_value: &str,
+    new_value: &str,
+) -> Result<String, String> {
+    let header = format!("[canonical.corpus.{corpus}]");
+    let start = text
+        .find(&header)
+        .ok_or_else(|| format!("otp-matrix.toml has no {header}"))?;
+    let rest = &text[start..];
+    let end = rest[header.len()..]
+        .find("\n[")
+        .map_or(text.len(), |offset| start + header.len() + offset);
+    let section = &text[start..end];
+    let old_line = format!("{field} = \"{old_value}\"");
+    if !section.contains(&old_line) {
+        return Err(format!("{header} has no {old_line}"));
+    }
+    let updated = section.replace(&old_line, &format!("{field} = \"{new_value}\""));
+    Ok(format!("{}{updated}{}", &text[..start], &text[end..]))
+}
+
+/// Ensure a corpus is present in the cache, fetching it when it is not.
+pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, String> {
+    let dir = cache_dir(root, corpus);
+    let stamp = dir.join(".dream-corpus-complete");
+    if stamp.is_file() {
+        return Ok(dir);
+    }
+    // A partial directory from an interrupted fetch would otherwise look
+    // usable; the stamp is written last, so anything without it is discarded.
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("creating {}: {error}", dir.display()))?;
+
+    let git = |args: &[&str]| -> Result<(), String> {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .map_err(|error| format!("git {}: {error}", args.join(" ")))?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "git {} failed in {}",
+            args.join(" "),
+            dir.display()
+        ))
+    };
+
+    git(&["init", "-q"])?;
+    git(&["remote", "add", "origin", &corpus.repo])?;
+    git(&[
+        "fetch",
+        "-q",
+        "--filter=blob:none",
+        "--depth=1",
+        "origin",
+        &corpus.commit,
+    ])?;
+    git(&["sparse-checkout", "init", "--cone"])?;
+    let mut sparse = vec!["sparse-checkout", "set"];
+    sparse.extend(corpus.paths.iter().map(String::as_str));
+    git(&sparse)?;
+    git(&["checkout", "-q", "FETCH_HEAD"])?;
+
+    std::fs::write(&stamp, format!("{}\n", corpus.commit))
+        .map_err(|error| format!("writing {}: {error}", stamp.display()))?;
+    Ok(dir)
+}
+
+/// Where a corpus is cached.
+///
+/// Under the Cargo target directory so per-worktree build isolation and the
+/// never-on-tmpfs rule both apply with no new mechanism. Keyed by commit, so a
+/// bump lands beside the old corpus rather than corrupting it.
+fn cache_dir(root: &Path, corpus: &Corpus) -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let short = &corpus.commit[..corpus.commit.len().min(12)];
+    target
+        .join("upstream-corpus")
+        .join(format!("{}-{short}", corpus.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_rewrite_stays_inside_its_own_corpus_table() {
+        // Two corpora sharing a commit string must not both be rewritten when
+        // one moves -- the scoping is the whole correctness of this function.
+        let text = "\
+[canonical.corpus.otp]
+repo = \"a\"
+commit = \"aaaa\"
+
+[canonical.corpus.elixir]
+repo = \"b\"
+commit = \"aaaa\"
+";
+        let updated =
+            replace_field(text, "otp", "commit", "aaaa", "bbbb").expect("otp table rewritten");
+        assert!(updated.contains("repo = \"a\"\ncommit = \"bbbb\""));
+        assert!(
+            updated.contains("repo = \"b\"\ncommit = \"aaaa\""),
+            "the sibling corpus must keep its own commit"
+        );
+    }
+
+    #[test]
+    fn rewriting_an_absent_commit_is_an_error_not_a_silent_noop() {
+        let text = "[canonical.corpus.otp]\ncommit = \"aaaa\"\n";
+        assert!(replace_field(text, "otp", "commit", "cccc", "bbbb").is_err());
+    }
+}

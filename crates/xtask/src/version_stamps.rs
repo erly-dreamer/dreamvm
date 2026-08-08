@@ -18,6 +18,7 @@ use crate::oracle::{read_pinned_otp_version, workspace_root};
 pub fn check() -> Result<(), String> {
     let root = workspace_root()?;
     let pinned = read_pinned_otp_version(&root)?;
+    check_matrix_agreement(&root, &pinned)?;
     let mut mismatches: Vec<(std::path::PathBuf, String)> = Vec::new();
     walk_test_tomls(&root.join("crates"), &mut |path| {
         let Ok(text) = fs::read_to_string(path) else {
@@ -54,6 +55,65 @@ pub fn check() -> Result<(), String> {
         }
         Err(report)
     }
+}
+
+/// Assert `mise.toml` and the corpus coordinates agree with `[canonical]`.
+///
+/// `otp-matrix.toml` owns the pin and `mise.toml` is a derived view, so the two
+/// disagreeing means a bump was applied to one and not the other. The corpus
+/// check is the same idea one level out: a corpus stores no version of its own,
+/// only a `tag_rule` interpolating `[canonical]`, so the check that matters is
+/// that the rule still resolves against the current pin. When it does not, the
+/// recorded commit belongs to a different release than the toolchain — exactly
+/// the drift the manifest exists to prevent.
+fn check_matrix_agreement(root: &Path, mise_pinned: &str) -> Result<(), String> {
+    let matrix = crate::otp_matrix::OtpMatrix::load(root)?;
+
+    if matrix.erlang != mise_pinned {
+        return Err(format!(
+            "otp-matrix.toml [canonical] erlang = \"{}\" but mise.toml pins \"{mise_pinned}\".\n\
+             [canonical] is the source of truth and mise.toml is its derived view; edit \
+             [canonical], then mirror it into mise.toml.",
+            matrix.erlang
+        ));
+    }
+
+    let mut stale = Vec::new();
+    for corpus in &matrix.corpora {
+        let resolved = matrix.resolve_tag(corpus);
+        if resolved == corpus.tag_rule {
+            stale.push(format!(
+                "  {}: tag_rule \"{}\" interpolates no [canonical] version, so it cannot track \
+                 the pin",
+                corpus.name, corpus.tag_rule
+            ));
+            continue;
+        }
+        // The recorded tag is what `commit` was resolved from. Re-deriving the
+        // rule against the *current* `[canonical]` and comparing is what makes
+        // staleness detectable offline: a bumped pin whose corpus was never
+        // refreshed still carries the previous release's tag and commit, and
+        // pairing new tools with an old corpus is exactly the drift this
+        // manifest exists to prevent. Checking that the tag merely *contains*
+        // the version would not catch it, because the derived tag updates with
+        // the pin while the recorded commit does not.
+        if resolved != corpus.tag {
+            stale.push(format!(
+                "  {}: recorded tag \"{}\" (commit {}) but [canonical] now derives \"{resolved}\"",
+                corpus.name, corpus.tag, corpus.commit
+            ));
+        }
+    }
+
+    if stale.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "otp-matrix.toml corpus coordinates disagree with [canonical]:\n{}\n\
+         run `cargo xtask upstream-corpus refresh` to re-resolve the tags and record the new \
+         commits.",
+        stale.join("\n")
+    ))
 }
 
 /// Extract the recorded OTP version from one line, whether it is the

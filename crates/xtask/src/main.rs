@@ -266,10 +266,12 @@ mod mfa_set;
 mod native_text_corpus;
 mod normalize_fixture_paths;
 mod oracle;
+mod otp_matrix;
 mod preflight;
 mod prune_worktrees;
 mod regen_canonical;
 mod surface_inventory;
+mod upstream_corpus;
 mod version_stamps;
 
 fn main() {
@@ -371,6 +373,14 @@ fn main() {
         }
         Some("check-toolchain-resolution") => {
             exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
+        }
+        Some("upstream-corpus") => {
+            let action = args.next();
+            let name = args.next();
+            exit_on_err(upstream_corpus::cmd_upstream_corpus(
+                action.as_deref(),
+                name.as_deref(),
+            ))
         }
         Some("surface-inventory") => {
             let write = args.any(|a| a == "--write");
@@ -505,6 +515,9 @@ fn usage() {
     );
     eprintln!(
         "  check-toolchain-resolution reject bare-name engine spawns that can resolve to DREAM"
+    );
+    eprintln!(
+        "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
     );
     eprintln!(
         "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
