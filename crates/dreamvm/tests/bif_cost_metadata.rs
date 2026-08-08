@@ -139,12 +139,14 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
     assert_eq!(
         registry_lengths,
         // `dreamvm-bif-inet` moved 103 -> 126 when the classic `gen_sctp`
-        // module was hosted natively: open/listen/connect/send/recv/eof/abort/
-        // peeloff/close plus the `sctp_*` option surface.
-        [38, 24, 58, 24, 7, 3, 126, 49, 4, 4, 47, 7, 2],
+        // module was hosted natively (open/listen/connect/send/recv/eof/abort/
+        // peeloff/close plus the `sctp_*` options), then 126 -> 132 with the
+        // modern-socket operations: ioctl, descriptor adoption, `sendv`,
+        // `sendmmsg`, and stream `sendmsg`/`recvmsg`.
+        [38, 24, 58, 24, 7, 3, 132, 49, 4, 4, 47, 7, 2],
         "the facade registry walk changed; review order, duplicate precedence, and metadata",
     );
-    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 393);
+    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 399);
 
     // These callbacks are hand-written adapters rather than the generated
     // inventory shim for their MFA: seven persistent-term fallbacks, four
