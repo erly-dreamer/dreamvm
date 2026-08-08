@@ -1052,6 +1052,42 @@ fn apply_trace_spec(
                     let reg = trace_registry_mut(&mut map, session_id)?;
                     update_session_tracee(reg, p, flags, eff_flags, &eff_tracer, how);
                     Ok(1)
+                } else if table.is_alive_observed(&target) {
+                    // Live, but homed on a sibling scheduler, so its `Process`
+                    // record is absent from this scheduler's table and the
+                    // local write above found nothing. Answering 0 here would
+                    // claim the process does not exist; OTP counts it and
+                    // applies the flags. Route the PCB write to the owner the
+                    // way `suspend_process` and `group_leader` already do, and
+                    // count the match.
+                    //
+                    // The count stays synchronous while the flag write lands on
+                    // the owner. That matches OTP, which delivers a trace
+                    // change to another process as a signal and returns the
+                    // matched count without waiting for it to be applied.
+                    //
+                    // The session registry is VM-global, so record the tracee
+                    // here rather than on the owner. `update_session_tracee`
+                    // ignores the PCB-effective flags (its `_eff_pcb_flags`
+                    // parameter), so the caller-side record is complete.
+                    let resolved_tracer = tracer.clone().unwrap_or_else(|| caller.clone());
+                    let routed = dreamvm_resources::CrossSchedSignal::SetTraceFlags {
+                        target: target.clone(),
+                        flags,
+                        tracer: resolved_tracer.clone(),
+                        how,
+                    };
+                    if table.try_route_cross_sched(routed) {
+                        let vm = trace_vm();
+                        let mut map = vm.trace.write().unwrap();
+                        let reg = trace_registry_mut(&mut map, session_id)?;
+                        update_session_tracee(reg, p, flags, 0, &resolved_tracer, how);
+                        Ok(1)
+                    } else {
+                        // No cross-scheduler transport (N=1, or the process
+                        // exited between the liveness check and the route).
+                        Ok(0)
+                    }
                 } else {
                     Ok(0)
                 }

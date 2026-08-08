@@ -1793,6 +1793,37 @@ impl Scheduler {
             // sync default's noproc; an async caller has already returned `true`
             // on its own scheduler, and its missing reply slot drops the ack
             // harmlessly).
+            // A trace-flag write for a process this scheduler owns. Trace flags
+            // live on the PCB, so only the owner may apply them; the calling
+            // scheduler has already counted the match and recorded the tracee
+            // in the VM-global session registry. Mirrors `apply_trace_to_pid`'s
+            // resident path exactly, so a sibling-owned target ends up in the
+            // same PCB state a self-owned one would.
+            //
+            // A target that exited between the caller's liveness check and this
+            // drain is simply gone: the write is dropped, which is the same
+            // outcome OTP reaches when its trace-change signal arrives after
+            // the process is dead.
+            CrossSchedSignal::SetTraceFlags {
+                target,
+                flags,
+                tracer,
+                how,
+            } => {
+                if let Some(process) = self.kernel.table.get_mut(&target) {
+                    if how {
+                        process.flags.trace_flags |= flags;
+                        if flags != 0 {
+                            process.flags.tracer = Some(tracer);
+                        }
+                    } else {
+                        process.flags.trace_flags &= !flags;
+                        if process.flags.trace_flags == 0 {
+                            process.flags.tracer = None;
+                        }
+                    }
+                }
+            }
             CrossSchedSignal::SuspendProcess {
                 target,
                 requester,

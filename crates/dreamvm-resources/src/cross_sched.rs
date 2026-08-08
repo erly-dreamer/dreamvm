@@ -512,6 +512,33 @@ pub enum CrossSchedSignal {
         requester_home: usize,
     },
 
+    /// A trace-flag write routed to the owning scheduler of a sibling-owned
+    /// target (`erlang:trace/3` and `erts_internal:trace/4` at N>1).
+    ///
+    /// Trace flags live on the target's PCB, which only its owner may write.
+    /// Without this the BIF could only see processes resident on the calling
+    /// scheduler and answered `0` -- "no process matched" -- for a live
+    /// process, where OTP answers `1` and applies the flags. The caller records
+    /// the tracee in the VM-global session registry and counts the match; the
+    /// owner performs the PCB write when it drains this signal.
+    ///
+    /// A coordination signal, not a delivery one: it acts on the owner's live
+    /// `Process` state rather than a mailbox, so it keeps the per-scheduler
+    /// inbox transport and is absent from `is_cross_sched_delivery`. Never
+    /// enqueued at N=1 or for a self-owned target, where the resident write
+    /// already succeeded.
+    SetTraceFlags {
+        /// The process whose trace flags are being written (owner-local).
+        target: Pid,
+        /// The flag mask the caller asked to set or clear.
+        flags: u32,
+        /// The tracer the events go to, already resolved by the caller (an
+        /// explicit `{tracer, Pid}` if given, else the calling process).
+        tracer: Pid,
+        /// `true` to set the flags, `false` to clear them.
+        how: bool,
+    },
+
     /// A migration handoff: the victim hands the packed process and task
     /// records to the thief. The thief installs them into
     /// its own tables under its `&mut` at its next drain and enqueues the pid on
@@ -566,6 +593,17 @@ impl CrossSchedSignal {
             Self::Demonitor { target, mref } => {
                 let _: &Pid = target;
                 let _: &Ref = mref;
+            }
+            Self::SetTraceFlags {
+                target,
+                flags,
+                tracer,
+                how,
+            } => {
+                let _: &Pid = target;
+                let _: &u32 = flags;
+                let _: &Pid = tracer;
+                let _: &bool = how;
             }
             Self::MonitorDown {
                 target,
@@ -1001,7 +1039,8 @@ impl CrossSchedSignal {
             | CrossSchedSignal::CheckProcessCode { target, .. }
             | CrossSchedSignal::SuspendProcess { target, .. }
             | CrossSchedSignal::ResumeProcess { target, .. }
-            | CrossSchedSignal::ReleaseSuspend { target, .. } => target,
+            | CrossSchedSignal::ReleaseSuspend { target, .. }
+            | CrossSchedSignal::SetTraceFlags { target, .. } => target,
             // `AccessTimer` routes by `arming_home` (via `route_migration_to`),
             // not by a target pid; `requester` is the reply destination. This arm
             // exists only so the router can name a pid uniformly -- it is never
