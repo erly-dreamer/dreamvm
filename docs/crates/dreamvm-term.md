@@ -156,6 +156,34 @@ The proof-only coordinate substrate fixes `SegmentId` to
 requires `first + len <= segment_words <= 2^33` before any later directory or
 seal authority may use the coordinates.
 
+The next C1 proof is a consuming structural seal below the production Fragment
+lifecycle. It accepts one or more unpublished segment buffers, their exact
+published extents and object-start ledger, and an immutable nonempty root
+table. Each root-table entry is one packed 64-bit `FragmentRootLocation`
+containing one checked `SegmentId`, `WordOffset`, and boxed-or-cons shape. A
+root location is metadata rather than a `FragmentStorageWord`; it occupies no
+payload slot and has no cross-type conversion. Immediate owned values remain
+the `Inline(PortableImmediate)` arm and bypass Fragment construction.
+
+Structural seal requires every initialized object to be reachable from the
+root union. It preserves shared DAGs and rejects self, same-segment, and
+cross-segment cycles. Capacity after a segment's published extent may remain
+unused, but no initialized word or object may remain there. Initialized orphan
+objects and gaps inside the published extent also fail seal. The initial scanner
+set contains only two-word cons cells and tuples with term-bearing payload
+fields. Every other `ObjectKind` remains inadmissible until its exact immutable
+layout is implemented.
+
+The validation walk is iterative `O(S + W + E + R)`, reports exact worklist and
+temporary-memory use, and copies or swizzles zero payload words. Object-start,
+color, and worklist metadata is temporary and is discarded after a successful
+proof because this crate has not selected a retained consumer for it. The
+result proves immutable local graph structure only. It is not a real
+`SealedUnique` owner and carries no VM identity, owner generation, manifest,
+`RegionSet`, transfer, attachment, integration, or production carrier
+authority. The focused contract and future evidence matrix live in the
+[structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
+
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
 the `RegionSet` descriptor registry under its thread-bound mutation authority.
@@ -507,6 +535,13 @@ exposes partition operations only while it holds its own
 irreversible unique-state capability. Shared fragments cannot adopt a segment
 or integrate merely because this lower-layer type exists.
 
+The proof-only structural seal is also below this join and owns no manifest
+entries. Its consuming rejection drops structural segment and root storage;
+it does not record a lease release or claim a `Retired` Fragment terminal. A
+later real `Building` owner combines the structural proof with this manifest
+nucleus and separately proves exactly-once release of every acquired entry on
+seal failure.
+
 One manifest entry is one descriptor edge. If descriptors in two segments
 retain one shared binary or resource allocation, a concrete adapter acquires
 two carriers with the same owner generation and different segment metadata.
@@ -623,7 +658,10 @@ contains its audited tagged-pointer kernel.
   and every projection or mutation authority remain `!Send + !Sync`. The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
-  production integration.
+  production integration. The next proof-only consuming candidate is bounded
+  by the
+  [structural seal packet](../perf/experiments/term-fragment-structural-seal.md),
+  which adds no production Fragment or carrier authority.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

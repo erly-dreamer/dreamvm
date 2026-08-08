@@ -225,6 +225,64 @@ Nested projection carries the already validated backing and segment origin and
 continues through that local directory. It does not recover an owner through a
 process-global or VM-global registry.
 
+#### Proof-only structural seal precursor
+
+C1 first admits a consuming structural precursor below `fragment-v1`. Its
+conceptual transition is:
+
+```text
+StructuralCandidate -> StructurallySealedCandidate
+StructuralCandidate -> consumed structural rejection
+```
+
+Neither result is `Building`, `SealedUnique`, or another state in the
+production Fragment lifecycle. The precursor has no VM identity domain, owner
+generation, external manifest, `RegionSet`, transfer, attachment, integration,
+or public carrier authority. It cannot mint an `OwnedTerm`, `DetachedTerm`,
+`RootId`, attachment ticket, or transferable Fragment owner. Its purpose is to
+prove the storage graph that those later authorities will consume.
+
+Every successful structural candidate has at least one exported compound root.
+Each root is one immutable typed `FragmentRootLocation`, an exact private
+64-bit packed segment, word offset, and boxed-or-cons shape. It is metadata,
+never a raw or synthetic `FragmentStorageWord`, and occupies no segment word.
+Compatible internal bit allocation does not permit conversion between those
+types. The root table is immutable after structural seal. Portable small
+integers, atoms, and nil remain `Inline(PortableImmediate)` owned values and do
+not create a Fragment merely to supply a root.
+
+The union of exported roots reaches every initialized object in every segment.
+Shared descendants and shared roots form valid DAGs. A self-edge, same-segment
+cycle, or cross-segment cycle is malformed and fails seal. Segment allocation
+capacity may exceed its published extent only as unused capacity. No object
+record or initialized word extends beyond that extent, and no initialized
+orphan object, interior gap, or unclaimed word remains inside it. A builder
+either removes abandoned initialized storage, compacts it into the reachable
+graph, or rejects before publication; the structural seal does not retain
+graph garbage.
+
+The precursor admits only headerless two-word cons cells and canonical tuple
+headers whose payload words are all term-bearing fields. Structural decoding
+of another `ObjectKind` is not scanner authority. Every other kind remains
+rejected until its exact immutable field and descriptor layout joins the seal
+contract.
+
+Validation is safe, iterative, and bounded by `O(S + W + E + R)` for segments,
+published words, local edges, and roots. It validates exact object coverage,
+root shape, every local target, root-union reachability, and acyclicity without
+native recursion. Successful seal copies and swizzles zero payload words. The
+packet reports exact checked work counts, worklist peaks, and temporary bytes
+for object-start, color, and traversal state. Those temporary structures are
+discarded after seal because no retained consumer is selected. A later
+evidence-backed projection or integration consumer may reopen that physical
+choice without weakening the structural law.
+
+Structural rejection consumes and drops candidate segment and root storage
+exactly once. The precursor owns no external leases, so this cleanup is not
+`Retired` and does not claim manifest release. The later `fragment-v1` join
+separately proves that rejection of a real `Building` owner drains its acquired
+manifest entries exactly once.
+
 ### `object-header-v1`
 
 Flat storage words whose low tag is `111` use bits `[5:3]` as a control class:
@@ -507,7 +565,8 @@ A Fragment owns:
 - its exact VM identity domain and nonzero owner generation;
 - one or more flat word segments using `fragment-word-v1` and
   `object-header-v1`;
-- every exported root as an exact segment and word offset;
+- at least one exported root through an immutable table of exact packed
+  segment, word-offset, and boxed-or-cons locations;
 - one `external-manifest-v1`; and
 - one state in the consuming lifecycle below.
 
@@ -539,6 +598,12 @@ segment directory or payloads retained by its manifest. They never target a
 sender heap, receiver heap, unrelated Fragment, or unpinned literal
 generation. A sealed shared backing is immutable and `Send + Sync`; the sealed
 carrier set must satisfy the same transfer law.
+
+The production seal consumes the structural precursor's nonempty typed-root,
+complete root-union reachability, cycle-rejection, exact object coverage, and
+zero-copy laws. It then joins VM identity, owner generation, descriptors, and
+the exact external manifest before minting `SealedUnique`. Passing the
+structural precursor alone never skips or substitutes for that authority join.
 
 Sharing is explicit and irreversible for that owner. A shared Fragment is
 immutable and cannot integrate. Attachment is zero-copy: it installs one exact
@@ -823,6 +888,11 @@ V1a is complete only with:
   owned-term tests for the minimum V1a Fragment path, including zero-copy
   attachment under different process slots, local-directory nested projection,
   and atomic backing-plus-manifest publication and retirement;
+- proof-only structural-seal tests covering nonempty packed typed roots,
+  root-union reachability, initialized-orphan rejection, same-segment and
+  cross-segment cycle rejection, shared DAG admission, tuple and cons scanner
+  exclusivity, deep iterative traversal, temporary-memory accounting, and zero
+  payload copies or swizzles without claiming production Fragment authority;
 - exhaustive signal-carrier tests for every term-bearing arm, FIFO and priority
   ordering, receiver exit, cancellation, attachment retention, and resident
   heap or attached-Fragment classification;

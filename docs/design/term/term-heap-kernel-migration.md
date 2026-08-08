@@ -10,9 +10,10 @@ closes the term, heap, and Fragment contract. Build authority, the process
 execution-word encoding, typed root inventory, external-manifest nucleus, and
 exhaustive family classifier are mechanically proved. The proof words are now
 inert `Send + Sync` bits while projection and mutation authorities remain
-thread-bound. The distinct Fragment word, production RegionSet, root adapter,
-concrete owner descriptors, Fragment, and safe-backend joins named in this
-document remain unimplemented gates.
+thread-bound. The proof-only consuming structural-seal contract is now frozen,
+but its implementation and evidence have not landed. The production RegionSet,
+root adapter, concrete owner descriptors, Fragment authority, and safe-backend
+joins named in this document remain unimplemented gates.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
@@ -57,6 +58,7 @@ The selection adjudicates these packets against the current production paths:
 - [term address tournament](../../perf/experiments/term-address-tournament.md)
 - [collector and root tournament](../../perf/experiments/term-collector-root-tournament.md)
 - [fragment tournament](../../perf/experiments/term-fragment-tournament.md)
+- [Fragment structural seal](../../perf/experiments/term-fragment-structural-seal.md)
 - [runtime authority protocols](../runtime-authority-protocols.md)
 - [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
 
@@ -203,7 +205,7 @@ continues in a call fragment.
 | Fixed promotion age | Defer to measurement | The survivor packet showed a copy-versus-retention tradeoff, not a universal winner. |
 | Exact flat unique fragments | Select as default builder | Known-size construction has no seal rewrite and gives exact ownership and root offsets. |
 | Chunked segment-relative fragments | Select for unknown-size construction | One-pass construction and self-contained segment adoption avoid whole-owner slack without requiring a sizing pass. |
-| Seal-time swizzle | Retain only as a bounded fallback | It is useful when neither sizing nor chunk-relative construction is possible, but it should not be the normal path. |
+| Pre-seal builder normalization | Retain only as a bounded fallback | It is useful when neither sizing nor chunk-relative construction is possible, but it must finish before the consuming structural candidate. Seal itself remains zero-copy. |
 | Shared-fragment integration | Reject | Integration mutates ownership and rewrites roots. A shared owner must remain immutable until its last attachment retires. |
 | Call-scoped root handles | Select | They are natural Rust, prevent escape, and hide execution words and storage tables from public code. |
 | Global movement freeze for NIFs | Reject | Only the calling process heap is frozen. Other processes and scheduler threads continue normally. |
@@ -305,14 +307,87 @@ arithmetic and requires `first + len <= segment_words <= 2^33`. A 33-bit word
 offset therefore continues to name a stored word, while the count type can
 represent the exclusive end of a full segment.
 
-The mutable building owner remains unpublished. Seal validates every root,
-local edge, segment bound, exact object start, boxed or cons shape, descriptor,
-and manifest entry before producing an immutable `Send + Sync`
-`SealedFragmentBacking`. The selected concrete carriers must satisfy that
-transfer law. Reusing bit patterns does not permit conversion between
-`FragmentStorageWord` and `ExecutionWord`. Neither an unsafe wrapper nor a raw
-integer buffer may bypass the owner-qualified projection and lifetime
+The production mutable `Building` owner remains unpublished. Its complete seal
+validates every root, local edge, segment bound, exact object start, boxed or
+cons shape, descriptor, and manifest entry before producing an immutable
+`Send + Sync` `SealedFragmentBacking`. The selected concrete carriers must
+satisfy that transfer law. Reusing bit patterns does not permit conversion
+between `FragmentStorageWord` and `ExecutionWord`. Neither an unsafe wrapper
+nor a raw integer buffer may bypass the owner-qualified projection and lifetime
 contract.
+
+#### Proof-only consuming structural seal
+
+The next C1 precursor proves local graph structure without minting a production
+Fragment owner. It consumes an unpublished structural candidate containing
+segment buffers, exact published extents, an exact object-start ledger, and a
+root-location table. Success yields an immutable structurally sealed candidate;
+failure consumes and drops the input storage. Neither side is `Building`,
+`SealedUnique`, or a public term carrier. The precursor carries no VM identity,
+owner generation, external manifest, `RegionSet`, transfer, attachment,
+integration, or GC authority.
+
+Every root-table entry is one exact private 64-bit packed
+`FragmentRootLocation`:
+
+```text
+FragmentRootLocation = SegmentId + WordOffset + RootShape(Boxed | Cons)
+```
+
+The table is nonempty and immutable after seal. A root location is typed
+metadata, never a raw or synthetic `FragmentStorageWord`, and occupies no word
+inside a segment. Internal packing may reuse the local-reference field
+allocation, but there is no cross-type conversion. A boxed root points at the
+exact header word of an admitted object. A cons root points at the first word
+of an exact two-word cons cell. Immediate `OwnedTerm` values remain the
+`Inline(PortableImmediate)` arm and do not create a root-only Fragment.
+
+The structural graph obeys these laws:
+
+- every published word belongs to exactly one initialized admitted object;
+- every initialized object is reachable from the union of exported roots;
+- repeated roots and shared descendants preserve valid DAG sharing;
+- a self-edge, same-segment cycle, or cross-segment cycle fails seal; and
+- allocation capacity beyond a segment's published extent may remain unused,
+  but no initialized word or object may remain there, and an initialized
+  orphan, overlap, gap, or unclaimed word inside the extent may not.
+
+The first scanner set is closed to two layouts. A cons cell has exactly two
+term-bearing words. A tuple has one canonical `ObjectKind::Tuple` header whose
+payload count is its arity, followed by exactly that many term-bearing words.
+The structural decoder's other `ObjectKind` values are reserved schema inputs,
+not admitted layouts. Each remains rejected until its exact immutable field and
+descriptor scanner joins this contract.
+
+Seal first validates the segment and object ledger, exact coverage, canonical
+words, roots, and every local target's bounds, object start, and shape. It then
+performs iterative tri-color traversal from the root union. An edge to gray is
+a cycle; an edge to black is valid sharing. After traversal, the visited-object
+count must equal the published-object count. No algorithm in this path recurses
+through the native call stack.
+
+For `S` segments, `W` published words, `E` local edges, and `R` roots, seal is
+`O(S + W + E + R)`. A layout pass and reachability pass may examine an edge
+twice without changing that bound; the observer reports both counts rather than
+hiding the constant factor. The candidate reuses its builder object-start
+ledger. Tri-color state and an explicit traversal worklist are temporary.
+Successful seal moves or freezes segment and root buffers and performs zero
+payload-word copies and zero swizzles.
+
+The initial candidate discards its object-start ledger, colors, and worklist
+after successful seal. No retained projection, attachment, or integration
+consumer has been selected, so retained indexing would be an unevidenced
+memory cost. A later candidate may retain packed metadata only after naming a
+consumer and measuring its time and density benefit. That physical choice may
+change without weakening root typing, complete reachability, acyclicity, or
+exact object coverage.
+
+Structural failure accounting records consumed candidate storage and temporary
+state. It owns no lease and therefore records no manifest release or
+`fragment-v1` retirement. The later production join consumes this structural
+proof together with VM and owner identity and an exact manifest. Failure of
+that real `Building` owner separately follows the exactly-once manifest
+retirement law.
 
 Each `object-header-v1` kind has one logical shape with statically typed
 resident and sealed-immutable scanner instantiations. The resident scanner
@@ -563,7 +638,8 @@ shadow tournament first.
 
 - one or more flat word segments using `fragment-word-v1` and
   `object-header-v1`;
-- exact segment and word offsets for every exported root;
+- a nonempty immutable root table whose packed entries carry exact segment,
+  word-offset, and boxed-or-cons shape;
 - one `external-manifest-v1`;
 - an exact VM identity domain and nonzero owner generation; and
 - lifecycle state that makes transfer, attachment, integration, and retirement
@@ -574,6 +650,13 @@ backing or external payloads named in its manifest. They may not target a
 sender heap, receiver heap, unrelated Fragment, or unpinned literal generation.
 A process heap may target an attached Fragment through its `RegionSet` slot;
 the Fragment never embeds that process-local slot.
+
+Every initialized local object is reachable from the exported-root union. A
+Fragment may preserve arbitrary DAG sharing, including descendants shared
+between roots, but it never publishes a local cycle. Unused allocation capacity
+outside published segment extents is retention slack only when no initialized
+word or object remains there. An initialized object not reached by a root is
+malformed storage rather than slack.
 
 The version 1 lifecycle is consuming:
 
@@ -614,9 +697,14 @@ after every field and manifest entry is initialized. Unknown-size one-pass
 builders use segment-relative references so growing the segment list does not
 rewrite prior words. Sealing rejects process-direct values, interpreter
 non-values, transient control states, foreign segments, bounds errors, and
-wrong object shapes. Seal-time swizzle within the unpublished builder is a
-bounded fallback for inputs that cannot size and cannot remain
-segment-relative; attachment itself is always zero-copy.
+wrong object shapes. It also rejects empty root tables, raw or synthetic root
+words, initialized orphan objects, local cycles, and any object kind without an
+exact immutable scanner. The first structural candidate admits only cons and
+tuple objects and performs zero seal copies or swizzles. An input that cannot
+size or remain segment-relative needs a separately measured pre-seal builder
+normalization pass before it can become that candidate. Such a pass cannot be
+hidden in structural-seal work or publication. Attachment itself is always
+zero-copy.
 
 Direct receiver construction is allowed only when a consuming builder owns
 fresh, unpublished, non-aliased data. An ordinary send whose sender retains the
@@ -967,6 +1055,9 @@ Before changing a constructor:
 
 - specify the exact 64-bit tags and headers for every supported architecture;
 - specify the distinct sealed Fragment word, local-edge, and transfer law;
+- prove the consuming structural seal with nonempty typed roots, complete
+  root-union reachability, DAG sharing, cycle rejection, exact object coverage,
+  and tuple-or-cons scanner admission before adding Fragment authority;
 - prove direct pointer alignment and provenance without reserving bit 48;
 - prove external owner-slot and offset ranges against realistic literal and
   attachment counts;
@@ -995,6 +1086,13 @@ proves reuse under explicit caller-supplied complete-scan premises. The
 production scheduler now supplies one `RootInventory`, but the word proof does
 not yet consume that runtime authority and is not production authority. It does
 not change a current `Term` constructor or runtime path.
+
+The
+[Fragment structural seal packet](../../perf/experiments/term-fragment-structural-seal.md)
+freezes the next proof-only consuming candidate, its iterative complexity and
+counter contract, and its authority exclusions. Its implementation and evidence
+remain open. Passing that packet will still not create `SealedUnique`, bind a
+VM or manifest, or authorize a production carrier.
 
 The feature-gated
 [legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
@@ -1402,6 +1500,17 @@ load. Every vertical reports at least:
 - write barriers executed and unique remembered edges scanned;
 - fragments built, shared, attached, adopted, integrated, and retired;
 - fragment words live, capacity, retained slack, copied, and rewritten;
+- structural-seal attempts, successes, and one rejection reason; segments and
+  roots checked; published words, objects, fields, and local edges validated;
+  traversal object entries and edge examinations; shared black edges, gray
+  cycle edges, unreachable objects and words; and worklist pushes, pops, and
+  peak depth;
+- structural-seal object-ledger, color, worklist, and optional adjacency
+  lengths, capacities, requested bytes, and aggregate temporary peak, plus
+  retained packed-root bytes and segment live, capacity, and slack words;
+- structural-seal payload words copied and swizzled, both required to remain
+  zero, and consuming candidate cleanup kept separate from later Fragment
+  retirement and manifest release;
 - manifest leases acquired, transferred, released, and outstanding by kind;
 - process-local, detached, and cross-VM graph copies;
 - descriptor-registry entries, child words and ranges, capacity bytes, lookup
@@ -1441,6 +1550,7 @@ real `.beam` fixtures.
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |
 | Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, deep backlog, receiver exit, and kill during transfer | Ordering differential, copy and retention counters, explicit measured resident-entry size and indirection bound, attachment-table capacity, owner-state assertions, and leak checks |
 | Signal carrier | Every term-bearing signal, staging, token, cross-scheduler, reply-cell, fiber multi-call, and fiber eval-completion arm; identity-only fields; priority; deep backlog; cancellation; owner death; migration flush | Exhaustive constructor and pattern checks, one producer queue, unique-owner and attachment-retention assertions, terminal conservation, and zero V1a `OffHeapTerm` or ownership-Boolean fields |
+| Fragment structural seal | Empty root table; exact and repeated typed roots; boxed and cons shape mismatch; single and multi-segment graphs; shared diamonds; orphan objects; self, same-segment, and cross-segment cycles; capacity slack; every unsupported object kind; malformed word, extent, overlap, gap, and edge; and native-stack-depth chains | Consuming success and rejection tests; packed-root layout and cross-type privacy proofs; exact `O(S + W + E + R)` work and temporary-byte counters; complete root-union visit equality; tuple and cons scanner exclusivity; zero retained temporary metadata; zero payload copies and swizzles; and structural cleanup without Fragment or manifest authority |
 | Fragment lifecycle | Unique zero-copy attach, same backing under different process slots, nested local-directory projection, explicit share, retain, exact integrate, segment adopt, allocation failure, rejected send, stale owner, and repeated retirement attempts | State-machine and auto-trait tests, unchanged backing words across attach, exact integration root rewrites, atomic backing-plus-manifest slot assertions, and manifest accounting law |
 | Literals and code | Nested literal subterms, module reload, old-generation purge, exact generation pin, and stale ticket | Differential behavior, generation assertions, and zero premature release |
 | Binaries and resources | Heap binary descriptor, shared bytes, sub-binary, resource and magic payload, success, panic, partial build, integration, and receiver exit | Manifest acquire/transfer/release counters plus destructor-once assertions |
@@ -1526,6 +1636,10 @@ work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
   and snapshot control.
+- The proof-only structural seal is specified but not implemented. It must prove
+  nonempty typed roots, exact object coverage, complete reachability,
+  acyclicity, iterative bounded work, temporary-memory accounting, and zero
+  payload copying before the production Fragment join can consume it.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The fun, flat-map, and native-record
