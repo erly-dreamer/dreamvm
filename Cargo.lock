@@ -2068,11 +2068,15 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-symbols",
  "loom",
+ "memmap2",
+ "object 0.39.1",
+ "page_size",
  "sha2",
  "smallvec",
  "stacker",
  "tempfile",
  "thiserror",
+ "wasmtime-internal-jit-icache-coherence",
 ]
 
 [[package]]

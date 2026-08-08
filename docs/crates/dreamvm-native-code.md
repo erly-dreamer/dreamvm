@@ -10,8 +10,9 @@ implements its closed product, persistent key, and catalog-classification
 vocabulary; later VM-local binding authorities remain outside this slice.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) selects the
 safe value-only half of the later `TextArtifact` seal while leaving executable
-mapping ownership in the Cranelift adapter. None of its P1 through P4 packets
-is implemented here.
+mapping ownership in the Cranelift adapter. The adapter's private P1 mapping
+draft is implemented; this crate still implements none of the P2 through P4
+value seal, store, or binding packets.
 Public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
@@ -200,10 +201,10 @@ of the mapping, seal, store, generation, or publication packets.
   adapter now reconciles their BIF inventory and binds the ordinary
   independent subset only for an exact committed current generation. This
   crate still owns no registry, publisher, or execution path.
-- The ADR 0044 text-artifact ledger waits for P1's real mapping owner and P2's
-  closed-graph seal. Adding stand-alone fields now would create values that can
-  be forged without the by-value map seal. A linked raw entry cannot construct
-  the future value.
+- The ADR 0044 text-artifact ledger waits for P2's closed-graph seal over P1's
+  private real mapping owner. Adding stand-alone fields now would create values
+  that can be forged without the by-value map seal. A linked raw entry cannot
+  construct the future value.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
 - Material serialization bytes remain producer-owned. The manifest records

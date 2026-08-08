@@ -28,6 +28,10 @@ cranelift-module = { workspace = true }
 cranelift-jit = { workspace = true }
 cranelift-native = { workspace = true }
 cranelift-object = { workspace = true }
+object = { workspace = true }
+memmap2 = { workspace = true }
+page_size = { workspace = true }
+wasmtime-jit-icache-coherence = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 thiserror = { workspace = true }
 sha2 = { workspace = true }

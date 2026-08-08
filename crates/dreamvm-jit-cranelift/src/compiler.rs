@@ -22913,6 +22913,7 @@ mod tests {
             ),
         ];
         let mut recipes = BTreeSet::new();
+        let mut loaded_roles = BTreeSet::new();
 
         for (name, module, roots) in cases {
             let (plan, first) = emit_test_artifact_graph(&module, roots.clone(), &bif_table);
@@ -22958,6 +22959,19 @@ mod tests {
                 inspected.relocations,
                 "{name} manifest must record every actual ELF relocation exactly"
             );
+            let expected_roles = first
+                .manifest
+                .definitions()
+                .iter()
+                .map(|definition| definition.identity().role())
+                .collect::<Vec<_>>();
+            let actual_roles =
+                crate::safe_artifact_loader::load_test_artifact_roles(first.clone(), name);
+            assert_eq!(
+                actual_roles, expected_roles,
+                "{name} loader must retain the ObjectModule role inventory"
+            );
+            loaded_roles.extend(actual_roles);
             for relocation in first.manifest.relocations() {
                 let source = first
                     .manifest
@@ -23013,6 +23027,19 @@ mod tests {
                 "fused-wrapper",
                 "fused-tail",
             ])
+        );
+        assert_eq!(
+            loaded_roles,
+            BTreeSet::from([
+                NativeFunctionRole::Entry,
+                NativeFunctionRole::TailBody,
+                NativeFunctionRole::TailEntry,
+                NativeFunctionRole::FusedCall,
+                NativeFunctionRole::FusedBody,
+                NativeFunctionRole::FusedEntry,
+                NativeFunctionRole::FusedTail,
+            ]),
+            "the private loader must exercise every admitted definition role"
         );
     }
 

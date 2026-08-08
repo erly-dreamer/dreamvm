@@ -3,9 +3,9 @@
 - **Lever**: Separate immutable native text from VM-generation bindings, then
   prove active, suspended, exit-record, statepoint, and exact-generation
   quiescence with move-only leases.
-- **Status**: Retained safe-Rust shadow protocol and ADR 0044 evidence plan. No
-  production text sharing, native publication, independent text reclaim, or
-  purge completion.
+- **Status**: Retained safe-Rust shadow protocol plus the private inactive ADR
+  0044 P1 loader and OS reclaim proof. No production text sharing, native
+  publication, P2 artifact seal, store, binding, or purge completion.
 - **Decision**: ADR 0044 selects a safe loader for one closed `ObjectModule`
   product, separate by-value text and material maps, and one bounded
   non-evicting VM-local store. The shadow host store, one-VM mutex, and
@@ -474,14 +474,37 @@ with another simulated mapping. P1 through P4 remain separate review packets.
 
 ### P1: safe closed-object loading and OS reclaim
 
+P1 is implemented as a private, uncalled module in
+`dreamvm-jit-cranelift`. Its focused suite uses the real mixed-material fixture,
+mutates the raw header, file envelope, section types and tables, strings,
+symbols, alignments, and `SHT_RELA` inventory, injects every post-map
+construction terminal, and runs the protection and final-unmap proof in an
+isolated x86_64 Linux child. Every raw mutation is rebound to the manifest
+digest and proves rejection before page acquisition or map creation. It adds
+no feature, public API, raw address, publication route, or invocation path. The
+fixture ledger reports the exact 6,856-byte temporary object and 3,064-byte
+logical scratch peak separately from the retained maps.
+The suite also routes genuine `ObjectModule` products for every admitted
+`NativeFunctionRole` through the private loader and asserts the exact `Entry`,
+`TailBody`, `TailEntry`, `FusedCall`, `FusedBody`, `FusedEntry`, and
+`FusedTail` inventory.
+
 The P1 fixture compiles one committed real multi-definition `.beam` closed
 graph produced with the `mise.toml`-pinned OTP through the existing generic
 Cranelift 0.133.1 `ObjectModule` seam. It joins the complete object to the exact
-manifest before allocating maps. The inspector requires the exact 64-bit
-little-endian x86_64 ELF target, inventories every allocated section including
-empty ones, and admits only `.text*` text plus `.rodata*` read-only material.
-Writable data, BSS, TLS, unwind, unknown allocated sections, named undefined
-symbols, and unowned bytes reject the complete draft.
+manifest before allocating maps. The inspector uses pinned `object` 0.39.1
+low-level ELF APIs to close the exact header, packed section-data envelope,
+section table at EOF, and section-type allowlist. It requires one primary
+symbol table, its one string table, the one header string table, and exact raw
+`SHT_RELA` links and nonzero admitted text `sh_info` values. The allocated
+subset is nonempty `.text*` plus optional nonempty `.rodata*`. Dynamic or
+alternate tables, `REL`, `RELR`, `CREL`, malformed tables or strings, unnamed
+aliases, IFUNC, nondefault visibility, unsupported binding or type, undefined,
+common, empty owned ranges, and unowned bytes reject the complete draft. The
+only admitted reserved-section symbol is exactly one local,
+default-visibility `STT_FILE` at `SHN_ABS`, with zero value and size and the
+producer filename `dreamvm-{artifact digest}.o` derived from the joined
+manifest. Every other reserved-section symbol rejects.
 
 The loader obtains a target page size through a safe platform API and requires
 it to be nonzero and a power of two. Every admitted `sh_addralign` is nonzero,
@@ -507,7 +530,9 @@ relocates through safe mutable slices while both anonymous maps are read-write.
 
 The loader then seals the material map read-only and the text map
 read-execute, records the x86_64 coherent-cache disposition, and completes the
-safe multi-thread pipeline flush. It moves the maps by value into one
+safe multi-thread pipeline flush only on x86_64 Linux outside Miri. Other hosts
+and Miri compile to `UnsupportedHost` without compiling the platform call. It
+moves the maps by value into one
 unpublished draft and drops the object bytes, parser, symbol tables, layout
 scratch, and all other build-only allocations. No inner map `Arc`, address,
 entry, publication handle, or invocation capability survives construction.
@@ -546,11 +571,22 @@ text-map bounds for every relocation field, each relocation write, both
 protection transitions, cache-disposition selection, pipeline synchronization,
 artifact drafting, and scratch retirement. Every post-map failure must produce
 the same final OS absence. Final map destruction uses RAII. Because `Drop`
-cannot return an error, evidence records final-owner and map-drop completion
-without inventing a fallible unmap result, and the owner contains dependency
-unwinds.
+cannot return an error, evidence records final-owner drops, proven map and
+mapped-byte drop completions, and separate unconfirmed map and mapped-byte
+terminals after a contained dependency unwind. A caught panic never counts as
+proof that `munmap` succeeded.
+
+Those aggregate counters and mapping-provenance identifiers are `cfg(test)`
+evidence only. The production-shaped private loader has no host-global
+evidence mutex or atomic and carries no test provenance in its unpublished
+draft.
 
 ### P2: sealed graph and exact ledger
+
+P2 first replaces the test-only P1 aggregate with exact owner-local and
+VM-local ledger records. This replacement must land before the loader gains
+any runtime reachability. The test-global hooks are deleted or promoted into
+those scoped owners at that gate; they cannot become production authority.
 
 The P2 fixture checks all definition, text, material, target-page, requested
 and verified alignment, protection, logical, page-rounded, padding,
@@ -609,15 +645,17 @@ cannot satisfy P1 or P2.
 
 ### Load-agnostic accounting and later activation evidence
 
-P1 and P2 use safe APIs and need no new unsafe feature. Their evidence reports
-temporary object and layout-scratch peak bytes; text and material content,
+P1 and P2 use safe APIs and need no new unsafe feature. P1's `cfg(test)`
+aggregate evidence, followed by P2's exact scoped ledger, reports temporary
+object and layout-scratch peak bytes; text and material content,
 aligned logical, page-rounded mapped, internal-padding, and tail-padding
 bytes; target page size plus requested and verified section alignments; map,
 definition, material, and relocation counts; final protection, cache, pipeline,
 and unwind dispositions; and build failures, sealed artifacts, final-owner
-drops, and map-drop completions. RSS, page-table cost, allocator metadata, and
-unavailable kernel costs remain explicitly unavailable. These counters are
-load-agnostic and do not require a quiet host.
+drops, proven map and mapped-byte drop completions, unconfirmed reclaim
+terminals, and contained dependency unwinds. RSS, page-table cost, allocator
+metadata, and unavailable kernel costs remain explicitly unavailable. The
+measurements are load-agnostic and do not require a quiet host.
 
 The safe loader still cannot inherit ADR 0024's default-on execution
 measurements. Before P4 production activation, a later ADR reruns a named real
@@ -628,8 +666,9 @@ cross-scheduler duplicate work. It also includes safe-versus-native semantic
 and pinned-OTP differentials, the applicable feature matrix, sanitizer or
 equivalent coverage, lifecycle races, and the OS reclaim proof.
 
-The loader requires no Cargo feature. This packet claims no implementation,
-production admission, invocation, publication, or default change.
+The loader requires no Cargo feature. P1 claims only inactive private
+implementation and evidence, with no production admission, invocation,
+publication, or default change.
 
 ## Production promotion gates
 
@@ -647,6 +686,8 @@ Production work may begin only when all of these gates are met:
    page-rounded mapped bytes, padding, protection, build-scratch, descriptor,
    source-map, relocation, and unwind accounting. The current arena and linked
    process-image text are not relabeled as independently reclaimable.
+   Test-global counters and provenance have been deleted or promoted into the
+   exact owner-local and VM-local ledger before any runtime reachability.
 3. A retaining binding lease replaces the raw Copy handle as the provenance on
    every native entry, local inheritance, external and dynamic dispatch,
    resume, deoptimization, error, yield, and typed-exit path.
