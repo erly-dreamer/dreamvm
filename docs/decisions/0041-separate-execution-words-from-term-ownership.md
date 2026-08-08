@@ -255,8 +255,10 @@ prove the storage graph that those later authorities will consume.
 
 The feature-gated C1 implementation realizes this transition with a
 thread-bound `FragmentStorageSealCandidate` and an inert `Send + Sync`
-`ValidatedFragmentStorageProof`. The proof exposes its exact observation
-report but no retained words, packed roots, raw coordinates, or mutation seam.
+`ValidatedFragmentStorageProof`. Successful seal returns that proof beside its
+exact 592-byte observation report. The report remains caller-owned and is not
+retained in the proof or later Fragment lifecycle. Neither value exposes
+retained words, packed roots, raw coordinates, or a mutation seam.
 
 Every successful structural candidate has at least one exported compound root.
 Each root is one immutable typed `FragmentRootLocation`, an exact private
@@ -284,16 +286,24 @@ rejected until its exact immutable field and descriptor layout joins the seal
 contract.
 
 Validation is safe, iterative, and bounded by `O(S + W + E + R)` for segments,
-published words, local edges, and roots. It validates exact object coverage,
-root shape, every local target, root-union reachability, and acyclicity without
-native recursion. Successful seal copies and swizzles zero payload words. The
-packet reports exact checked work counts, worklist peaks, and temporary bytes
-for object-start, color, and traversal state. Those temporary structures are
-discarded by the present proof because it has no retained consumer. Slice 2's
-production `SealedFragmentSegment` instead retains a compact O(1) exact-start
-and boxed-or-cons shape index. Its dense, sparse, paged, or hybrid encoding is
-a private measured choice; retaining the semantic index does not select its
-physical layout.
+published words, local edges, and roots. Candidate segment IDs form the dense
+one-based range `1..=S`; seal accepts any input order, normalizes it, and rejects
+gaps or duplicates. It validates exact object coverage, root shape, every local
+target, root-union reachability, and acyclicity without native recursion.
+Successful seal copies and swizzles zero payload words. The packet reports exact
+checked work counts, worklist peaks, and temporary bytes for the validation
+lookup, color, and traversal state. Those temporary structures are discarded.
+
+The first bounded slice 2 prerequisite retains a compact O(1) exact-start and
+boxed-or-cons shape index in each private `SealedFragmentSegment`. Its selected
+tuple-and-cons encoding uses two bits per published word for none, tuple, cons,
+or reserved. A lookup admits the start kind before it inspects tuple header and
+arity or cons extent, so payload bits cannot manufacture a start. The 16-byte
+index owner requests exactly `ceil(W / 4)` bytes per segment, and the complete
+sealed segment record is 56 bytes on the supported 64-bit target. This does not
+complete `CompactTupleConsBackingV1`, `RootId`, or `RootGroup`; a later measured
+sparse, paged, or hybrid representation can replace the private dense encoding
+without changing the semantic index.
 
 Structural rejection consumes and drops candidate segment and root storage
 exactly once. The precursor owns no external leases, so this cleanup is not

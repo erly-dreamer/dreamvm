@@ -330,11 +330,13 @@ contract.
 The next C1 precursor proves local graph structure without minting a production
 Fragment owner. It consumes an unpublished structural candidate containing
 segment buffers, exact published extents, an exact object-start ledger, and a
-root-location table. Success yields an immutable structurally sealed candidate;
-failure consumes and drops the input storage. Neither side is `Building`,
-`SealedUnique`, or a public term carrier. The precursor carries no VM identity,
-owner generation, external manifest, `RegionSetOwner`, transfer, attachment,
-integration, or GC authority.
+root-location table. Segment IDs must be the dense one-based range `1..=S`, but
+the candidate may supply that range in any order. Seal normalizes it and rejects
+gaps or duplicates. Success returns an immutable structurally sealed proof and
+its exact 592-byte report as separate values; failure consumes and drops the
+input storage. Neither side is `Building`, `SealedUnique`, or a public term
+carrier. The precursor carries no VM identity, owner generation, external
+manifest, `RegionSetOwner`, transfer, attachment, integration, or GC authority.
 
 Every root-table entry is one exact private 64-bit packed
 `FragmentRootLocation`:
@@ -383,14 +385,27 @@ ledger. Tri-color state and an explicit traversal worklist are temporary.
 Successful seal moves or freezes segment and root buffers and performs zero
 payload-word copies and zero swizzles.
 
-The initial candidate discards its object-start ledger, colors, and worklist
-after successful seal. No retained projection, attachment, or integration
-consumer exists in that proof. Slice 2's production
-`SealedFragmentSegment` retains a compact O(1) exact-start and boxed-or-cons
-shape index because projection is its named consumer. Dense, sparse, paged, and
-hybrid encodings remain private measured candidates. That physical choice may
-change without weakening root typing, complete reachability, acyclicity, exact
-object coverage, or O(1) validation.
+The initial candidate discards its builder ledger, dense validation lookup,
+object metadata, adjacency, root targets, colors, and worklist after successful
+seal. The first bounded slice 2 prerequisite retains a private
+`SealedFragmentSegment` with normalized identity, exact extent, the unchanged
+word allocation, and a compact O(1) exact-start and boxed-or-cons shape index.
+The tuple-and-cons index assigns two bits to every published word: none, tuple,
+cons, or reserved. Validation consults that start kind before decoding tuple
+header and arity or checking cons extent. An interior payload therefore cannot
+forge a start. Its 16-byte index owner requests exactly `ceil(W / 4)` bytes per
+segment, with at most three padding positions, and the complete segment record
+is 56 bytes on the supported 64-bit target. This dense encoding is private and
+may later yield to a measured sparse, paged, or hybrid representation without
+weakening root typing, complete reachability, acyclicity, exact object coverage,
+or O(1) validation.
+
+`StructuralFragmentSealSuccess` owns the proof and report only at the return
+boundary. Splitting it leaves no report, work counter, or temporary allocation
+inside the proof. The minimum unique lifecycle joins only the proof and derives
+exact live bytes from the retained segment records, word capacities, packed
+indexes, and roots. `RootId`, `RootGroup`, the compact external directory, VM
+term-domain publication, and RegionSet attachment remain later slices.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -719,8 +734,10 @@ arity to `(1 << 24) - 1`; one tuple header makes the largest tuple exactly one
 stride. This proves the compact tuple and cons backing only, not a universal
 Fragment, segment, binary, or large-object limit. Every production
 `SealedFragmentSegment` retains its compact O(1) exact-start and shape index.
-The index's dense, sparse, paged, or hybrid encoding remains private and is
-measured for full and tiny segments.
+The first prerequisite uses two packed bits per tuple-and-cons word as the
+correctness baseline. It does not yet enforce this section's 512-segment or
+`2^24`-word external coordinate envelope. Sparse, paged, and hybrid alternatives
+remain private later measurements for full and tiny segments.
 
 Every initialized local object is reachable from the exported-root union. A
 Fragment may preserve arbitrary DAG sharing, including descendants shared
@@ -1735,7 +1752,7 @@ real `.beam` fixtures.
 | Lifecycle roots | Exception raise and catch, stacktrace, hibernate, yielding BIF, pending apply, deferred builder, dictionary write, I/O options, timer, and distribution state | One root-inventory fixture per state and OTP behavior where observable |
 | Mailbox | Same and cross scheduler, on-heap and off-heap mode, sender retains or consumes, selective receive skips and removes, escaped nested subterm, deep backlog, receiver exit, and kill during transfer | 5b ordering differentials, copy counters, a compile or type proof that only the heap arm is constructed, and the measured resident-entry size and indirection bound; 5c retention counters, attachment-table capacity, receiver-exit cleanup, owner-state assertions, and leak checks |
 | Signal carrier | Every term-bearing signal, staging, token, cross-scheduler, reply-cell, fiber multi-call, and fiber eval-completion arm; identity-only fields; priority; deep backlog; cancellation; owner death; migration flush | Exhaustive constructor and pattern checks, one producer queue, 5b unique-owner and heap-copy assertions, 5c attachment-retention assertions, terminal conservation, and zero V1a `OffHeapTerm` or ownership-Boolean fields |
-| Fragment structural seal | Empty root table; exact and repeated typed roots; boxed and cons shape mismatch; single and multi-segment graphs; shared diamonds; orphan objects; self, same-segment, and cross-segment cycles; capacity slack; every unsupported object kind; malformed word, extent, overlap, gap, and edge; and native-stack-depth chains | Consuming success and rejection tests; packed-root layout and cross-type privacy proofs; exact `O(S + W + E + R)` work and temporary-byte counters; complete root-union visit equality; tuple and cons scanner exclusivity; zero retained temporary metadata; zero payload copies and swizzles; and structural cleanup without Fragment or manifest authority |
+| Fragment structural seal | Empty root table; exact and repeated typed roots; boxed and cons shape mismatch; unsorted dense segments; duplicate and missing segment IDs; single and multi-segment graphs; shared diamonds; orphan objects; self, same-segment, and cross-segment cycles; capacity slack; forged payload headers and cons interiors; every unsupported object kind; malformed word, extent, overlap, gap, and edge; and native-stack-depth chains | Consuming success and rejection tests; packed-root layout and cross-type privacy proofs; exact `O(S + W + E + R)` work and temporary-byte counters; exact two-bit retained start-index capacity; O(1) start-kind-first shape validation; report separation; complete root-union visit equality; tuple and cons scanner exclusivity; zero retained temporary metadata; zero payload copies and swizzles; and structural cleanup without Fragment or manifest authority |
 | Fragment lifecycle | 5b build, seal, transfer, heap-copy installation, allocation failure, and rejected send; 5c unique zero-copy attach, same backing under different process slots, nested local-directory projection, retain, stale owner, receiver exit, and repeated retirement attempts; later C2 share, integrate, and adopt paths | 5b state-machine, auto-trait, heap-copy-only, and manifest tests; 5c retained segment exact-start and shape index, one-backing `RootGroup`, guarded atomic attachment-generation-plus-kind-plus-bounds-plus-backing-plus-manifest-plus-roots slot assertions, and manifest accounting law; later exact integration root rewrites |
 | Attachment retirement and reuse | Full roots, reachable process interiors, descriptor children, attached handles, manifests, native statepoints, receiver exit, stale owner, stale scope, and stale slot generations | 5c typed major or explicit full-trace completion followed by consuming quiescence, receiver-exit cleanup, density evidence, retirement, and reuse; no minor-scan, counter-only, or best-effort reuse proof; nonwrapping exhaustion terminals |
 | Literals and code | Nested literal subterms, module reload, old-generation purge, exact generation pin, and stale ticket | Differential behavior, generation assertions, and zero premature release |
@@ -1827,8 +1844,11 @@ work.
   backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
   young and old vectors, old `HeapRegions`, and snapshot control.
 - The proof-only structural seal is implemented and proves nonempty typed
-  roots, exact object coverage, complete reachability, acyclicity, iterative
-  bounded work, temporary-memory accounting, and zero payload copying.
+  roots, dense normalized segment identity, exact object coverage, complete
+  reachability, acyclicity, iterative bounded work, temporary-memory
+  accounting, and zero payload copying. Its first compact-backing prerequisite
+  retains the two-bit O(1) start-kind index while returning the 592-byte report
+  separately from runtime backing.
 - The first production-owner join now consumes that proof for descriptor-free
   tuple and cons storage through `Building`, `SealedUnique`, `InTransit`, and a
   destination-admitted `UniqueAttachmentCandidate`. It supplies VM-wide owner

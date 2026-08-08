@@ -217,10 +217,11 @@ pub use execution_word::{
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind,
     ObjectStorageControl, ObjectStorageWord, SealedUniqueFragment, SegmentId,
     StorageCoordinateError, StructuralFragmentSealError, StructuralFragmentSealRejection,
-    StructuralFragmentSealReport, StructuralFragmentSegment, TupleConsFragmentBuilding,
-    TupleConsFragmentManifest, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
-    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
-    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
+    StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
+    TupleConsFragmentBuilding, TupleConsFragmentManifest, UniqueAttachmentCandidate,
+    UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
+    UniqueFragmentTransferTicket, ValidatedFragmentStorageProof, WordCount, WordOffset,
+    execution_word_proof,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

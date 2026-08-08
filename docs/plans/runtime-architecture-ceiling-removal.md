@@ -145,7 +145,11 @@ RegionSet convergence uses these review boundaries:
 - [ ] Slice 2, `Compact backing and root identity`, implements
   `CompactTupleConsBackingV1`, a retained O(1) exact-start and shape index in
   `SealedFragmentSegment`, and opaque `RootId` values within one move-only
-  `RootGroup`. It cannot mint `AttachedUnique`.
+  `RootGroup`. It cannot mint `AttachedUnique`. The first bounded prerequisite
+  is implemented: structural seal normalizes dense one-based segment IDs,
+  retains a two-bit start-kind index, and returns its 592-byte report outside
+  the proof and lifecycle. The compact external directory, `RootId`, and
+  `RootGroup` remain open, so the slice stays incomplete.
 - [ ] Slice 3, `VM domain and publication ownership`, implements
   `TermDomainState` in `Environment`, one non-cloneable term lease per
   scheduler, and cold `TermPublicationGuard`. Closing stops publication and

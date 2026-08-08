@@ -2,7 +2,8 @@
 //!
 //! This module deliberately stops below production Fragment ownership. The
 //! candidate owns unpublished structural storage and is thread-bound. A
-//! successful proof owns only immutable segment words and packed typed roots.
+//! successful proof owns only immutable sealed segments, their compact start
+//! metadata, and packed typed roots. The completed report returns separately.
 //! It grants no projection, mutation, VM, generation, manifest, lifecycle,
 //! carrier, transfer, attachment, integration, or collector authority.
 
@@ -25,6 +26,9 @@ const ROOT_OFFSET_SHIFT: u32 = ROOT_SEGMENT_SHIFT + 28;
 const SEGMENT_ID_BITS: u32 = 28;
 const EMPTY_INDEX: usize = usize::MAX;
 const TWO_COLOR_BITS: u64 = 2;
+const START_KIND_BITS: u64 = 2;
+const START_KINDS_PER_BYTE: usize = 4;
+const START_KIND_MASK: u8 = 0b11;
 
 /// Shape carried by one packed Fragment root location.
 #[doc(hidden)]
@@ -165,7 +169,7 @@ pub enum StructuralFragmentSealRejection {
     Cycle,
     /// At least one initialized object was outside the root union.
     UnreachableObject,
-    /// A temporary or final immutable directory allocation failed.
+    /// A temporary or final immutable metadata allocation failed.
     TemporaryAllocation,
     /// Checked observer arithmetic overflowed.
     CounterOverflow,
@@ -266,14 +270,14 @@ pub struct StructuralFragmentSealReport {
     pub object_ledger_element_bytes: u64,
     /// Requested bytes in all builder object ledgers.
     pub object_ledger_requested_bytes: u64,
-    /// Exact-start index entries.
-    pub object_index_len: u64,
-    /// Exact-start index capacity.
-    pub object_index_capacity: u64,
-    /// Bytes in one exact-start index entry.
-    pub object_index_element_bytes: u64,
-    /// Requested bytes in the exact-start index allocation.
-    pub object_index_requested_bytes: u64,
+    /// Published word positions represented by retained start metadata.
+    pub start_index_word_len: u64,
+    /// Word positions representable by the retained packed allocation.
+    pub start_index_capacity_words: u64,
+    /// Logical start-kind bits represented by the retained packed allocation.
+    pub start_index_logical_bits: u64,
+    /// Requested bytes retained by the packed exact-start allocation.
+    pub start_index_requested_bytes: u64,
     /// Logical tri-color bits.
     pub color_state_logical_bits: u64,
     /// Physical tri-color byte entries.
@@ -363,10 +367,10 @@ impl StructuralFragmentSealReport {
             object_ledger_capacity: 0,
             object_ledger_element_bytes: size_of::<FragmentObjectStart>() as u64,
             object_ledger_requested_bytes: 0,
-            object_index_len: 0,
-            object_index_capacity: 0,
-            object_index_element_bytes: size_of::<usize>() as u64,
-            object_index_requested_bytes: 0,
+            start_index_word_len: 0,
+            start_index_capacity_words: 0,
+            start_index_logical_bits: 0,
+            start_index_requested_bytes: 0,
             color_state_logical_bits: 0,
             color_state_len: 0,
             color_state_capacity: 0,
@@ -423,29 +427,194 @@ impl StructuralFragmentSealError {
     }
 }
 
-struct SealedStructuralSegment {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[allow(
+    dead_code,
+    reason = "all two-bit states are part of the retained fail-closed index"
+)]
+enum PackedFragmentStartKind {
+    None = 0,
+    Tuple = 1,
+    Cons = 2,
+    Reserved = 3,
+}
+
+impl PackedFragmentStartKind {
+    const fn from_shape(shape: FragmentObjectShape) -> Self {
+        match shape {
+            FragmentObjectShape::Tuple => Self::Tuple,
+            FragmentObjectShape::Cons => Self::Cons,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "C1 retains the index before its production projection consumer"
+    )]
+    const fn decode(bits: u8) -> Self {
+        match bits & START_KIND_MASK {
+            0 => Self::None,
+            1 => Self::Tuple,
+            2 => Self::Cons,
+            _ => Self::Reserved,
+        }
+    }
+}
+
+struct PackedFragmentStartIndex {
+    bytes: Box<[u8]>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TRACK_PACKED_START_INDEX_DROPS: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+    static PACKED_START_INDEX_DROPS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+#[cfg(test)]
+impl Drop for PackedFragmentStartIndex {
+    fn drop(&mut self) {
+        TRACK_PACKED_START_INDEX_DROPS.with(|tracking| {
+            if tracking.get() {
+                PACKED_START_INDEX_DROPS.with(|drops| {
+                    drops.set(drops.get().checked_add(1).expect("test drop count fits"));
+                });
+            }
+        });
+    }
+}
+
+impl PackedFragmentStartIndex {
+    fn new(word_len: usize) -> Result<Self, StructuralFragmentSealRejection> {
+        let byte_len = word_len
+            .checked_add(START_KINDS_PER_BYTE - 1)
+            .ok_or(StructuralFragmentSealRejection::CounterOverflow)?
+            / START_KINDS_PER_BYTE;
+        let mut bytes = Vec::new();
+        reserve_exact(&mut bytes, byte_len)?;
+        bytes.resize(byte_len, 0);
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+        })
+    }
+
+    fn record(
+        &mut self,
+        word_len: usize,
+        offset: usize,
+        shape: FragmentObjectShape,
+    ) -> Result<(), StructuralFragmentSealRejection> {
+        if offset >= word_len {
+            return Err(StructuralFragmentSealRejection::ObjectCoverage);
+        }
+        let byte_index = offset / START_KINDS_PER_BYTE;
+        let shift = (offset % START_KINDS_PER_BYTE) * START_KIND_BITS as usize;
+        let byte = self
+            .bytes
+            .get_mut(byte_index)
+            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+        let mask = START_KIND_MASK << shift;
+        if *byte & mask != 0 {
+            return Err(StructuralFragmentSealRejection::ObjectCoverage);
+        }
+        *byte |= (PackedFragmentStartKind::from_shape(shape) as u8) << shift;
+        Ok(())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "C1 retains the index before its production projection consumer"
+    )]
+    fn kind(&self, word_len: usize, offset: usize) -> PackedFragmentStartKind {
+        if offset >= word_len {
+            return PackedFragmentStartKind::None;
+        }
+        let byte_index = offset / START_KINDS_PER_BYTE;
+        let shift = (offset % START_KINDS_PER_BYTE) * START_KIND_BITS as usize;
+        self.bytes
+            .get(byte_index)
+            .map_or(PackedFragmentStartKind::None, |byte| {
+                PackedFragmentStartKind::decode(*byte >> shift)
+            })
+    }
+
+    const fn requested_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// One immutable tuple-and-cons segment with dense identity and exact starts.
+struct SealedFragmentSegment {
     _id: SegmentId,
-    _words: Vec<FragmentStorageWord>,
+    _extent: WordCount,
+    words: Vec<FragmentStorageWord>,
+    start_index: PackedFragmentStartIndex,
+}
+
+impl SealedFragmentSegment {
+    #[allow(
+        dead_code,
+        reason = "C1 retains exact-start validation before RegionSet projection"
+    )]
+    fn exact_start_shape(&self, offset: WordOffset) -> Option<FragmentObjectShape> {
+        let extent = usize::try_from(self._extent.get()).ok()?;
+        let offset = usize::try_from(offset.get()).ok()?;
+        match self.start_index.kind(extent, offset) {
+            PackedFragmentStartKind::None | PackedFragmentStartKind::Reserved => None,
+            PackedFragmentStartKind::Tuple => {
+                let header = match self.words.get(offset)?.decode().ok()? {
+                    DecodedFragmentStorageWord::Header(header)
+                        if header.kind() == ObjectKind::Tuple =>
+                    {
+                        header
+                    }
+                    _ => return None,
+                };
+                let payload_words = usize::try_from(header.payload_words()).ok()?;
+                let end = offset.checked_add(1)?.checked_add(payload_words)?;
+                (end <= extent && end <= self.words.len()).then_some(FragmentObjectShape::Tuple)
+            }
+            PackedFragmentStartKind::Cons => offset
+                .checked_add(2)
+                .filter(|end| *end <= extent && *end <= self.words.len())
+                .map(|_| FragmentObjectShape::Cons),
+        }
+    }
 }
 
 /// Immutable proof that retained words and roots form one complete local DAG.
 ///
-/// This type exposes observation only. It has no payload or root projection,
-/// mutation, raw reconstruction, owner lookup, lifecycle, or runtime join.
+/// This type exposes no payload, root, or report projection, mutation, raw
+/// reconstruction, owner lookup, lifecycle, or runtime join.
 #[doc(hidden)]
 pub struct ValidatedFragmentStorageProof {
-    _segments: Vec<SealedStructuralSegment>,
+    _segments: Box<[SealedFragmentSegment]>,
     _roots: Box<[FragmentRootLocation]>,
-    report: StructuralFragmentSealReport,
     #[cfg(test)]
     _drop_probe: Option<Arc<()>>,
 }
 
 impl ValidatedFragmentStorageProof {
-    /// Exact completed observation for the successful attempt.
-    #[must_use]
-    pub const fn report(&self) -> &StructuralFragmentSealReport {
-        &self.report
+    pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
+        retained_requested_bytes(&self._segments, &self._roots).ok()
+    }
+
+    #[cfg(test)]
+    fn exact_start_shape(
+        &self,
+        segment: SegmentId,
+        offset: WordOffset,
+    ) -> Option<FragmentObjectShape> {
+        let dense_index = usize::try_from(segment.get().checked_sub(1)?).ok()?;
+        let sealed = self._segments.get(dense_index)?;
+        (sealed._id == segment)
+            .then(|| sealed.exact_start_shape(offset))
+            .flatten()
     }
 }
 
@@ -453,6 +622,35 @@ impl fmt::Debug for ValidatedFragmentStorageProof {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ValidatedFragmentStorageProof")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Successful structural seal with cold observation separate from backing.
+#[doc(hidden)]
+pub struct StructuralFragmentSealSuccess {
+    proof: ValidatedFragmentStorageProof,
+    report: StructuralFragmentSealReport,
+}
+
+impl StructuralFragmentSealSuccess {
+    /// Exact completed observation for the successful attempt.
+    #[must_use]
+    pub const fn report(&self) -> &StructuralFragmentSealReport {
+        &self.report
+    }
+
+    /// Split runtime backing from the cold attempt observation.
+    #[must_use]
+    pub fn into_parts(self) -> (ValidatedFragmentStorageProof, StructuralFragmentSealReport) {
+        (self.proof, self.report)
+    }
+}
+
+impl fmt::Debug for StructuralFragmentSealSuccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StructuralFragmentSealSuccess")
             .field("report", &self.report)
             .finish_non_exhaustive()
     }
@@ -561,7 +759,7 @@ struct WalkFrame {
 #[derive(Default)]
 struct TemporaryUsage {
     ledger: u64,
-    object_index: u64,
+    start_lookup: u64,
     object_metadata: u64,
     segment_directory: u64,
     segment_extents: u64,
@@ -581,6 +779,8 @@ enum SealFault {
     #[cfg(test)]
     WorklistAllocation,
     #[cfg(test)]
+    SealedStartIndexAllocation,
+    #[cfg(test)]
     CounterOverflow,
 }
 
@@ -588,7 +788,7 @@ impl TemporaryUsage {
     fn total(&self) -> Result<u64, StructuralFragmentSealRejection> {
         [
             self.ledger,
-            self.object_index,
+            self.start_lookup,
             self.object_metadata,
             self.segment_directory,
             self.segment_extents,
@@ -611,6 +811,7 @@ impl TemporaryUsage {
         let total = self.total()?;
         report.temporary_requested_bytes_peak = report.temporary_requested_bytes_peak.max(total);
         report.auxiliary_temporary_requested_bytes = [
+            self.start_lookup,
             self.object_metadata,
             self.segment_directory,
             self.segment_extents,
@@ -699,6 +900,38 @@ fn find_segment(directory: &[SegmentDirectoryNode], segment: u32) -> Option<usiz
     (segment_index != EMPTY_INDEX).then_some(segment_index)
 }
 
+fn normalize_dense_segments(
+    segments: &mut [StructuralFragmentSegment],
+) -> Result<(), StructuralFragmentSealRejection> {
+    for index in 0..segments.len() {
+        let expected = u32::try_from(
+            index
+                .checked_add(1)
+                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+        )
+        .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
+        loop {
+            let id = segments[index].id.get();
+            if id == expected {
+                break;
+            }
+            let destination = usize::try_from(
+                id.checked_sub(1)
+                    .ok_or(StructuralFragmentSealRejection::SegmentOrExtent)?,
+            )
+            .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
+            let destination_segment = segments
+                .get(destination)
+                .ok_or(StructuralFragmentSealRejection::SegmentOrExtent)?;
+            if destination_segment.id.get() == id {
+                return Err(StructuralFragmentSealRejection::SegmentOrExtent);
+            }
+            segments.swap(index, destination);
+        }
+    }
+    Ok(())
+}
+
 impl FragmentStorageSealCandidate {
     #[cfg(test)]
     pub(super) fn install_drop_probe(&mut self, probe: Arc<()>) {
@@ -715,7 +948,7 @@ impl FragmentStorageSealCandidate {
         clippy::result_large_err,
         reason = "the proof-only rejection returns its complete exact counter packet"
     )]
-    pub fn seal(self) -> Result<ValidatedFragmentStorageProof, StructuralFragmentSealError> {
+    pub fn seal(self) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
         self.seal_with_fault(SealFault::None)
     }
 
@@ -726,9 +959,9 @@ impl FragmentStorageSealCandidate {
     fn seal_with_fault(
         self,
         fault: SealFault,
-    ) -> Result<ValidatedFragmentStorageProof, StructuralFragmentSealError> {
+    ) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
         let Self {
-            segments,
+            mut segments,
             roots,
             _thread_bound: _,
             #[cfg(test)]
@@ -742,7 +975,7 @@ impl FragmentStorageSealCandidate {
             .count();
         let root_allocations = usize::from(!roots.is_empty());
 
-        let validation = validate_candidate(&segments, &roots, &mut report, fault);
+        let validation = validate_candidate(&mut segments, &roots, &mut report, fault);
         if let Err(reason) = validation {
             return Err(reject(
                 reason,
@@ -752,21 +985,28 @@ impl FragmentStorageSealCandidate {
             ));
         }
 
-        let mut sealed_segments = Vec::new();
-        if reserve_exact(&mut sealed_segments, segments.len()).is_err() {
-            return Err(reject(
-                StructuralFragmentSealRejection::TemporaryAllocation,
-                report,
-                segment_allocations,
-                root_allocations,
-            ));
-        }
-        for segment in segments {
-            sealed_segments.push(SealedStructuralSegment {
-                _id: segment.id,
-                _words: segment.words,
-            });
-        }
+        let sealed_segments = match seal_validated_segments(segments, &mut report, fault) {
+            Ok(segments) => segments,
+            Err(reason) => {
+                return Err(reject(
+                    reason,
+                    report,
+                    segment_allocations,
+                    root_allocations,
+                ));
+            }
+        };
+        match retained_requested_bytes(&sealed_segments, &roots) {
+            Ok(_) => {}
+            Err(reason) => {
+                return Err(reject(
+                    reason,
+                    report,
+                    segment_allocations,
+                    root_allocations,
+                ));
+            }
+        };
 
         report.seal_successes = 1;
         report.candidates_consumed_into_success = 1;
@@ -775,14 +1015,92 @@ impl FragmentStorageSealCandidate {
         debug_assert_eq!(report.payload_words_copied, 0);
         debug_assert_eq!(report.references_swizzled, 0);
 
-        Ok(ValidatedFragmentStorageProof {
-            _segments: sealed_segments,
-            _roots: roots,
+        Ok(StructuralFragmentSealSuccess {
+            proof: ValidatedFragmentStorageProof {
+                _segments: sealed_segments,
+                _roots: roots,
+                #[cfg(test)]
+                _drop_probe: drop_probe,
+            },
             report,
-            #[cfg(test)]
-            _drop_probe: drop_probe,
         })
     }
+}
+
+fn seal_validated_segments(
+    segments: Vec<StructuralFragmentSegment>,
+    report: &mut StructuralFragmentSealReport,
+    fault: SealFault,
+) -> Result<Box<[SealedFragmentSegment]>, StructuralFragmentSealRejection> {
+    let mut sealed = Vec::new();
+    reserve_exact(&mut sealed, segments.len())?;
+    for segment in segments {
+        #[cfg(not(test))]
+        let _ = fault;
+
+        let published_words = usize::try_from(segment.published_words.get())
+            .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+        let mut start_index = PackedFragmentStartIndex::new(published_words)?;
+        for object in &segment.object_starts {
+            let offset = usize::try_from(object.offset.get())
+                .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+            start_index.record(published_words, offset, object.shape)?;
+        }
+        #[cfg(test)]
+        if fault == SealFault::SealedStartIndexAllocation && !sealed.is_empty() {
+            return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+        }
+
+        add(
+            &mut report.start_index_word_len,
+            usize_u64(published_words)?,
+        )?;
+        add(
+            &mut report.start_index_logical_bits,
+            usize_u64(published_words)?
+                .checked_mul(START_KIND_BITS)
+                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+        )?;
+        let requested_bytes = usize_u64(start_index.requested_bytes())?;
+        add(&mut report.start_index_requested_bytes, requested_bytes)?;
+        add(
+            &mut report.start_index_capacity_words,
+            requested_bytes
+                .checked_mul(START_KINDS_PER_BYTE as u64)
+                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+        )?;
+        sealed.push(SealedFragmentSegment {
+            _id: segment.id,
+            _extent: segment.published_words,
+            words: segment.words,
+            start_index,
+        });
+    }
+    Ok(sealed.into_boxed_slice())
+}
+
+fn retained_requested_bytes(
+    segments: &[SealedFragmentSegment],
+    roots: &[FragmentRootLocation],
+) -> Result<u64, StructuralFragmentSealRejection> {
+    let mut bytes = requested_bytes::<SealedFragmentSegment>(segments.len())?;
+    add(
+        &mut bytes,
+        usize_u64(roots.len())?
+            .checked_mul(size_of::<FragmentRootLocation>() as u64)
+            .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+    )?;
+    for segment in segments {
+        add(
+            &mut bytes,
+            requested_bytes::<FragmentStorageWord>(segment.words.capacity())?,
+        )?;
+        add(
+            &mut bytes,
+            usize_u64(segment.start_index.requested_bytes())?,
+        )?;
+    }
+    Ok(bytes)
 }
 
 fn reject(
@@ -802,11 +1120,15 @@ fn reject(
     report.structural_cleanup_successes = 1;
     report.retained_root_requested_bytes = 0;
     report.retained_temporary_requested_bytes = 0;
+    report.start_index_word_len = 0;
+    report.start_index_capacity_words = 0;
+    report.start_index_logical_bits = 0;
+    report.start_index_requested_bytes = 0;
     StructuralFragmentSealError { reason, report }
 }
 
 fn validate_candidate(
-    segments: &[StructuralFragmentSegment],
+    segments: &mut [StructuralFragmentSegment],
     roots: &[FragmentRootLocation],
     report: &mut StructuralFragmentSealReport,
     fault: SealFault,
@@ -825,6 +1147,7 @@ fn validate_candidate(
     if segments.is_empty() {
         return Err(StructuralFragmentSealRejection::SegmentOrExtent);
     }
+    normalize_dense_segments(segments)?;
 
     let object_count = segments.iter().try_fold(0_usize, |count, segment| {
         count
@@ -842,10 +1165,7 @@ fn validate_candidate(
     let mut start_lookup = Vec::new();
     reserve_exact(&mut start_lookup, published_word_count)?;
     start_lookup.resize(published_word_count, EMPTY_INDEX);
-    temporary.object_index = requested_bytes::<usize>(start_lookup.capacity())?;
-    report.object_index_len = usize_u64(start_lookup.len())?;
-    report.object_index_capacity = usize_u64(start_lookup.capacity())?;
-    report.object_index_requested_bytes = requested_bytes::<usize>(start_lookup.capacity())?;
+    temporary.start_lookup = requested_bytes::<usize>(start_lookup.capacity())?;
 
     let mut objects = Vec::new();
     reserve_exact(&mut objects, object_count)?;
@@ -1425,6 +1745,12 @@ mod tests {
         assert_inert_proof::<ValidatedFragmentStorageProof>();
         assert_eq!(size_of::<FragmentRootLocation>(), 8);
         assert_eq!(align_of::<FragmentRootLocation>(), 8);
+        assert_eq!(size_of::<PackedFragmentStartIndex>(), 16);
+        assert_eq!(size_of::<SealedFragmentSegment>(), 56);
+        assert_eq!(size_of::<StructuralFragmentSealReport>(), 592);
+        assert!(
+            size_of::<ValidatedFragmentStorageProof>() < size_of::<StructuralFragmentSealReport>()
+        );
         assert!(!core::mem::needs_drop::<FragmentRootLocation>());
     }
 
@@ -1468,16 +1794,13 @@ mod tests {
         assert_eq!(report.root_count, 1);
         assert_eq!(report.root_requested_bytes, 8);
         assert_eq!(report.retained_root_requested_bytes, 8);
-        assert_eq!(report.object_index_len, 1);
-        assert_eq!(report.object_index_element_bytes, 8);
-        assert_eq!(
-            report.object_index_requested_bytes,
-            report.object_index_capacity * report.object_index_element_bytes
-        );
+        assert_eq!(report.start_index_word_len, 1);
+        assert_eq!(report.start_index_capacity_words, 4);
+        assert_eq!(report.start_index_logical_bits, 2);
+        assert_eq!(report.start_index_requested_bytes, 1);
         assert_eq!(
             report.temporary_requested_bytes_peak,
             report.object_ledger_requested_bytes
-                + report.object_index_requested_bytes
                 + report.color_state_requested_bytes
                 + report.worklist_requested_bytes
                 + report.adjacency_requested_bytes
@@ -1488,6 +1811,18 @@ mod tests {
         assert_eq!(report.references_swizzled, 0);
         assert_eq!(report.candidates_consumed_into_success, 1);
         assert_eq!(report.traversal_objects_entered, report.objects_indexed);
+
+        let expected_backing_bytes = report.segment_capacity_requested_bytes
+            + report.retained_root_requested_bytes
+            + report.start_index_requested_bytes
+            + size_of::<SealedFragmentSegment>() as u64;
+        let expected_report = report.clone();
+        let (storage_proof, returned_report) = sealed.into_parts();
+        assert_eq!(returned_report, expected_report);
+        assert_eq!(
+            storage_proof.retained_requested_bytes().unwrap(),
+            expected_backing_bytes
+        );
     }
 
     #[test]
@@ -1635,6 +1970,96 @@ mod tests {
             candidate(&proof, vec![first, duplicate], vec![dangling_root]),
             StructuralFragmentSealRejection::SegmentOrExtent,
         );
+
+        let gap = segment(
+            &proof,
+            2,
+            vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+            vec![object(&proof, 0, FragmentObjectShape::Tuple)],
+            0,
+        );
+        assert_rejection(
+            candidate(&proof, vec![gap], vec![dangling_root]),
+            StructuralFragmentSealRejection::SegmentOrExtent,
+        );
+    }
+
+    #[test]
+    fn unsorted_dense_segments_normalize_into_constant_time_identity_lookup() {
+        let proof = super::super::execution_word_proof();
+        let tuple = || vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()];
+        let starts = || vec![object(&proof, 0, FragmentObjectShape::Tuple)];
+        let success = candidate(
+            &proof,
+            vec![
+                segment(&proof, 3, tuple(), starts(), 0),
+                segment(&proof, 1, tuple(), starts(), 0),
+                segment(&proof, 2, tuple(), starts(), 0),
+            ],
+            vec![
+                root(&proof, 3, 0, FragmentRootShape::Boxed),
+                root(&proof, 1, 0, FragmentRootShape::Boxed),
+                root(&proof, 2, 0, FragmentRootShape::Boxed),
+            ],
+        )
+        .seal()
+        .unwrap();
+        let report = success.report();
+        assert_eq!(report.start_index_word_len, 3);
+        assert_eq!(report.start_index_logical_bits, 6);
+        assert_eq!(report.start_index_capacity_words, 12);
+        assert_eq!(report.start_index_requested_bytes, 3);
+
+        let (storage_proof, _report) = success.into_parts();
+        assert_eq!(storage_proof._segments[0]._id, sid(1));
+        assert_eq!(storage_proof._segments[1]._id, sid(2));
+        assert_eq!(storage_proof._segments[2]._id, sid(3));
+        for segment_id in [sid(1), sid(2), sid(3)] {
+            assert_eq!(
+                storage_proof.exact_start_shape(segment_id, offset(0)),
+                Some(FragmentObjectShape::Tuple)
+            );
+        }
+    }
+
+    #[test]
+    fn packed_start_kind_rejects_forged_headers_and_cons_interiors_first() {
+        let proof = super::super::execution_word_proof();
+        let mut start_index = PackedFragmentStartIndex::new(4).unwrap();
+        start_index.record(4, 0, FragmentObjectShape::Cons).unwrap();
+        start_index
+            .record(4, 2, FragmentObjectShape::Tuple)
+            .unwrap();
+        let mut storage_proof = ValidatedFragmentStorageProof {
+            _segments: vec![SealedFragmentSegment {
+                _id: sid(1),
+                _extent: count(4),
+                words: vec![
+                    proof.fragment_nil(),
+                    proof.fragment_header(ObjectKind::Tuple, 0).unwrap(),
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_nil(),
+                ],
+                start_index,
+            }]
+            .into_boxed_slice(),
+            _roots: Vec::new().into_boxed_slice(),
+            _drop_probe: None,
+        };
+
+        assert_eq!(
+            storage_proof.exact_start_shape(sid(1), offset(0)),
+            Some(FragmentObjectShape::Cons)
+        );
+        assert_eq!(storage_proof.exact_start_shape(sid(1), offset(1)), None);
+        assert_eq!(
+            storage_proof.exact_start_shape(sid(1), offset(2)),
+            Some(FragmentObjectShape::Tuple)
+        );
+        assert_eq!(storage_proof.exact_start_shape(sid(1), offset(3)), None);
+
+        storage_proof._segments[0].words[2] = proof.fragment_header(ObjectKind::Tuple, 8).unwrap();
+        assert_eq!(storage_proof.exact_start_shape(sid(1), offset(2)), None);
     }
 
     #[test]
@@ -1981,11 +2406,61 @@ mod tests {
     }
 
     #[test]
-    fn success_retains_storage_until_the_immutable_proof_drops() {
+    fn later_start_index_failure_releases_all_backing_and_reports_none_retained() {
+        let proof = super::super::execution_word_proof();
+        let tuple = || vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()];
+        let starts = || vec![object(&proof, 0, FragmentObjectShape::Tuple)];
+        let candidate = candidate(
+            &proof,
+            vec![
+                segment(&proof, 1, tuple(), starts(), 0),
+                segment(&proof, 2, tuple(), starts(), 0),
+            ],
+            vec![
+                root(&proof, 1, 0, FragmentRootShape::Boxed),
+                root(&proof, 2, 0, FragmentRootShape::Boxed),
+            ],
+        );
+        let (candidate, weak) = with_drop_probe(candidate);
+        PACKED_START_INDEX_DROPS.with(|drops| drops.set(0));
+        TRACK_PACKED_START_INDEX_DROPS.with(|tracking| tracking.set(true));
+        let error = candidate
+            .seal_with_fault(SealFault::SealedStartIndexAllocation)
+            .unwrap_err();
+        TRACK_PACKED_START_INDEX_DROPS.with(|tracking| tracking.set(false));
+        let report = error.report();
+
+        assert_eq!(
+            error.reason(),
+            StructuralFragmentSealRejection::TemporaryAllocation
+        );
+        assert_eq!(report.start_index_word_len, 0);
+        assert_eq!(report.start_index_capacity_words, 0);
+        assert_eq!(report.start_index_logical_bits, 0);
+        assert_eq!(report.start_index_requested_bytes, 0);
+        assert_eq!(report.segment_allocations_released_after_rejection, 2);
+        assert_eq!(report.root_allocations_released_after_rejection, 1);
+        assert_eq!(report.structural_cleanup_attempts, 1);
+        assert_eq!(report.structural_cleanup_successes, 1);
+        assert_eq!(report.duplicate_structural_cleanup, 0);
+        PACKED_START_INDEX_DROPS.with(|drops| assert_eq!(drops.get(), 2));
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn report_drops_separately_while_the_immutable_proof_retains_storage() {
         let proof = super::super::execution_word_proof();
         let (candidate, weak) = with_drop_probe(empty_tuple_candidate(&proof, 2));
-        let sealed = candidate.seal().unwrap();
+        let sealed = {
+            let (sealed, report) = candidate.seal().unwrap().into_parts();
+            assert_eq!(std::mem::size_of_val(&report), 592);
+            sealed
+        };
         assert!(weak.upgrade().is_some());
+        assert_eq!(
+            sealed.exact_start_shape(sid(1), offset(0)),
+            Some(FragmentObjectShape::Tuple)
+        );
         drop(sealed);
         assert!(weak.upgrade().is_none());
     }

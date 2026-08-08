@@ -33,7 +33,8 @@ pub use fragment_storage::{
 pub use structural_fragment::{
     FragmentObjectShape, FragmentObjectStart, FragmentRootLocation, FragmentRootShape,
     FragmentStorageSealCandidate, StructuralFragmentSealError, StructuralFragmentSealRejection,
-    StructuralFragmentSealReport, StructuralFragmentSegment, ValidatedFragmentStorageProof,
+    StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
+    ValidatedFragmentStorageProof,
 };
 
 const TAG_BITS: u32 = 3;

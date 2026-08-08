@@ -1,14 +1,15 @@
 # Fragment structural seal evidence
 
-Status: implemented proof-only C1 packet, consumed by the minimum unique-owner
-lifecycle precursor
+Status: implemented proof-only C1 packet with the first compact-backing
+prerequisite, consumed by the minimum unique-owner lifecycle precursor
 
 ## Outcome
 
-The next term-kernel precursor proves that unpublished Fragment words form one
-finite self-contained tuple-and-cons DAG. It consumes the candidate, freezes
-typed root locations and segment buffers on success, and consumes storage on
-rejection. It does not create a production Fragment owner.
+The term-kernel precursor proves that unpublished Fragment words form one
+finite self-contained tuple-and-cons DAG. It consumes the candidate, normalizes
+dense segment identity, freezes typed root locations and segment buffers, and
+retains compact exact-start metadata on success. Rejection consumes storage. It
+does not create a production Fragment owner.
 
 [ADR 0041](../../decisions/0041-separate-execution-words-from-term-ownership.md)
 owns the structural laws. The
@@ -23,16 +24,18 @@ not a replacement for the later manifest, lifecycle, or RegionSet joins.
 | The candidate owns or proves | The candidate does not own or prove |
 | --- | --- |
 | Private segment buffers and exact published extents | VM identity or semantic-domain authority |
-| Exact object starts, spans, and admitted shapes while validation runs | Nonzero Fragment owner generation |
+| Exact object starts, spans, and admitted shapes during validation and as a retained packed index | Nonzero Fragment owner generation |
 | A nonempty immutable table of packed typed root locations | `RootId`, `OwnedTerm`, `DetachedTerm`, or public projection |
 | Canonical local words and exact local edge targets | An `ExternalManifest`, external lease, or descriptor owner |
 | Complete root-union reachability and local acyclicity | `RegionSet`, process heap, literal, or GC authority |
 | Consuming success or structural storage cleanup | `Building`, `SealedUnique`, `Retired`, sharing, transfer, attachment, adoption, or integration |
 
-The successful result may demonstrate that its immutable inert storage can be
-moved or shared safely as ordinary Rust data. That fact does not make it a
-BEAM value or a transferable Fragment carrier. The production join must still
-bind VM identity, owner generation, exact descriptors and manifest, and the
+The successful result is `StructuralFragmentSealSuccess { proof, report }` in
+private form. Its 592-byte report remains caller-owned observation. Splitting
+the result leaves only immutable runtime-required backing in the proof. That
+proof may be moved or shared safely as ordinary Rust data, but it is not a BEAM
+value or transferable Fragment carrier. The production join must still bind VM
+identity, owner generation, exact descriptors and manifest, and the
 `fragment-v1` consuming lifecycle.
 
 The first such join is now implemented for the exact tuple and cons family in
@@ -62,6 +65,12 @@ segment, an offset past the published extent, an interior word, and a shape
 mismatch fail seal. The immutable root table retains exactly `8 * R` requested
 bytes before allocator overhead. Repeated root locations are allowed because
 two exported results may intentionally name the same object.
+
+Candidate IDs must form the one-based dense set `1..=S`. Seal accepts any input
+order and normalizes it in place with at most one placement per segment. A
+duplicate or missing ID fails as a segment or extent rejection. The resulting
+sealed segment slice therefore maps `SegmentId - 1` directly to one normalized
+segment in O(1) work without a retained hash table or radix directory.
 
 Portable small integers, atoms, and nil use `Inline(PortableImmediate)` at an
 owned boundary. They bypass Fragment construction rather than entering a raw
@@ -95,6 +104,13 @@ or initialized word may remain in that capacity. Inside the published extent:
   and
 - every initialized object is reachable from the union of exported roots.
 
+Every sealed segment retains one two-bit start kind for each published word.
+The closed codes are none, tuple, cons, and reserved. Query first admits tuple
+or cons through that table. Only then does it decode the tuple header and arity
+or validate the two-word cons extent. A tuple-looking bit pattern at an
+unmarked payload position and the second word of a cons therefore remain
+interiors rather than forged starts.
+
 An abandoned builder object is not retained slack. The builder must remove it
 from initialized storage, compact it into the reachable graph before this
 proof, or accept a typed seal rejection. Merely lowering the published extent
@@ -105,14 +121,17 @@ retain an initialized orphan object.
 
 For `S` segments, `W` published words, `E` local edges, and `R` roots, the
 complete seal remains `O(S + W + E + R)`. The candidate supplies or builds an
-exact object-start index with bounded constant-time target lookup. Its physical
-bitmap, block directory, radix index, or other representation remains private,
-but its construction work and requested bytes are counted.
+exact object-start lookup with bounded constant-time target resolution. The
+validation pass uses a temporary dense `usize` slot per published word. The
+sealed result replaces that lookup with the retained two-bit start-kind table.
+Its construction work and requested bytes are counted separately from
+temporary validation storage.
 
 The first implementation follows these logical passes:
 
-1. Validate segment identities, capacities, published extents, sorted object
-   records, non-overlap, and complete published-word coverage.
+1. Normalize segments into their dense identity positions in O(S), then
+   validate capacities, published extents, sorted object records, non-overlap,
+   and complete published-word coverage.
 2. Run the exact cons or tuple scanner over each object. Decode every field and
    validate each local target's segment, bound, exact start, and shape.
 3. Validate every packed root location through the same object-start index.
@@ -125,6 +144,8 @@ The first implementation follows these logical passes:
 5. Require the number of black objects to equal the number of indexed objects.
    On a reachability failure, count every remaining object and the words in its
    span as unreachable.
+6. Discard validation-only state and pack each admitted object start into the
+   retained two-bit table without copying or rewriting a payload word.
 
 The first implementation need not retain an adjacency table. It may rescan
 term fields during the traversal, provided the observer reports layout-edge and
@@ -141,11 +162,21 @@ cons cells have no header, failure restoration complicates the proof, and the
 side-memory cost must be measured before adding that complexity.
 
 Successful seal moves or freezes the existing segment and root allocations. It
-performs zero payload-word copies and zero reference swizzles. The object-start
-index, color state, and worklist are discarded after success. No current
-projection, attachment, or integration consumer justifies their retained
-memory. A later packet may retain packed metadata only after identifying that
-consumer and measuring its time and process-density benefit.
+performs zero payload-word copies and zero reference swizzles. The builder
+ledger, dense validation lookup, object metadata, adjacency, root targets,
+color state, and worklist are discarded after success. Each private
+`SealedFragmentSegment` retains only normalized identity, exact extent, the
+original word allocation, and the packed start table. The proof retains packed
+roots. It does not retain the observation report.
+
+On the supported 64-bit target, the packed index owner is 16 bytes and the
+complete sealed segment record is 56 bytes. One segment with `W` published
+words requests exactly `ceil(W / 4)` index bytes and represents
+`4 * ceil(W / 4)` positions, so capacity padding is at most three positions.
+The full-stride ratio is 3.125 percent of payload bytes. The dense choice is the
+first tuple-and-cons correctness baseline, not completion of the later compact
+external directory or evidence that tiny fragments should retain this encoding
+forever.
 
 ## Cycle and sharing law
 
@@ -213,7 +244,8 @@ records exactly one success or one rejection reason.
 - segment live words, capacity words, and `capacity - published` slack per
   candidate and in aggregate;
 - root count and retained root requested bytes, which equal `R` and `8 * R`;
-- object-index length, capacity, element size, and requested bytes;
+- retained start-index published words, logical bits, representable word
+  capacity, and requested bytes;
 - color-state logical bits, physical length, capacity, and requested bytes;
 - worklist length, peak length, capacity, element size, and requested bytes;
 - adjacency length, capacity, and requested bytes, which are zero when the
@@ -222,9 +254,12 @@ records exactly one success or one rejection reason.
   bytes after seal, which must be zero; and
 - `payload_words_copied` and `references_swizzled`, which must both be zero.
 
-Requested-byte accounting is `capacity * size_of::<element>()` plus any
-explicit boxed slice length. It does not fabricate allocator headers or RSS.
-Later density evidence records allocator and resident effects separately.
+Requested-byte accounting is `capacity * size_of::<element>()` plus explicit
+boxed-slice lengths. The 592-byte report itself is returned observation and is
+not part of retained backing. Lifecycle live-byte accounting includes
+`56 * S` sealed segment records, retained word capacity, packed start-index
+bytes, and `8 * R` packed roots. It does not fabricate allocator headers or
+RSS. Later density evidence records allocator and resident effects separately.
 
 ### Consuming cleanup counters
 
@@ -266,6 +301,8 @@ unreachable_words = 0
 | Multiple roots with a shared diamond | Every object reached once, black sharing edges counted, no cycle |
 | Repeated root location | Root count includes both exports while physical object count remains one |
 | Cross-segment DAG | Local directory and shape checks succeed without rewriting a word |
+| Unsorted dense segments | Seal normalizes identity and O(1) lookup preserves each exact segment |
+| Duplicate or missing segment identity | One segment-or-extent rejection and consuming cleanup |
 | Unused segment capacity | Published words remain exact and capacity slack is reported |
 | Zero roots in empty and nonempty candidates | Typed zero-root rejection and one consuming cleanup |
 | Root outside extent, at an interior, or with wrong shape | One root-target rejection before publication |
@@ -274,6 +311,8 @@ unreachable_words = 0
 | Cross-segment cycle | One gray edge rejection with no native recursion or partial success |
 | Every non-tuple `ObjectKind` | One unsupported-kind rejection until that kind gains an exact scanner |
 | Malformed coverage and word states | Object beyond the published extent, overlap, interior gap, unclaimed word, direct process reference, non-value, forwarding, free, uninitialized, reserved, and noncanonical values fail closed |
+| Forged payload header and cons interior | Start-kind lookup rejects the unmarked word before header or extent validation |
+| Report separation | The 592-byte report leaves scope while the proof and lifecycle still retain backing, and no owner projects it later |
 | Deep chain beyond native-stack tolerance | Worklist peak is reported and the seal completes without stack overflow |
 | Wide tuple and many roots | Work, root bytes, and temporary capacity scale with the named dimensions |
 | Arbitrary generated candidates | Every input either produces the same result as a small independent graph oracle or one typed rejection without panic |
@@ -288,30 +327,41 @@ landed.
 
 The feature-gated `dreamvm-term` proof now supplies a thread-bound consuming
 `FragmentStorageSealCandidate` and an inert `Send + Sync`
-`ValidatedFragmentStorageProof`. The only exported result projection is its
-completed observation report. Segment words, packed roots, and their private
-coordinates have no result projection, mutator, raw reconstruction, or
+`ValidatedFragmentStorageProof`. `StructuralFragmentSealSuccess` returns that
+proof beside the completed observation report and can split them without
+reconstruction. The report is exactly 592 bytes and does not enter the proof or
+unique lifecycle. Segment words, packed roots, start metadata, and their private
+coordinates have no public result projection, mutator, raw reconstruction, or
 cross-type conversion.
 
-The implementation uses a fixed-depth 28-bit segment radix directory and one
-dense exact-start slot per published word. Every local target therefore takes
-bounded directory steps plus one indexed offset lookup. It retains a temporary
-resolved adjacency array while walking the graph, then discards that array
-together with the builder ledger, exact-start index, directory, tri-color
-state, root targets, and explicit worklist. This keeps target resolution and
-traversal within `O(S + W + E + R)` without a hash-table complexity
-qualification. Requested bytes use the actual lengths, capacities, and
-`size_of` values of those allocations. Successful proof retains the original
-segment word allocations, including measured unused capacity, and an exact
-boxed eight-byte root table. It copies and swizzles zero payload words.
+The implementation normalizes dense one-based segment IDs and uses a temporary
+fixed-depth 28-bit radix directory plus one `usize` start slot per published
+word during validation. Every local target therefore takes bounded directory
+steps plus one indexed offset lookup. It retains a temporary resolved adjacency
+array while walking the graph, then discards that array together with the
+builder ledger, validation lookup, directory, tri-color state, root targets,
+and explicit worklist. This keeps target resolution and traversal within
+`O(S + W + E + R)` without a hash-table complexity qualification.
+
+Successful proof retains the original segment word allocations, including
+measured unused capacity, a two-bit-per-word start-kind table, normalized
+segment records, and an exact boxed eight-byte root table. Requested bytes use
+the actual lengths, capacities, packed byte lengths, and `size_of` values. O(1)
+query tests admit the packed kind before tuple header and arity or cons extent.
+They reject a tuple header placed at an unmarked cons interior and reject a
+tuple whose forged arity crosses the exact extent. Seal copies and swizzles zero
+payload words.
 
 Focused unit, property, and compile-fail evidence covers the matrix above. The
 deep-chain case exercises an explicit heap worklist. A separate small graph
 oracle adjudicates generated cyclic, unreachable, and complete DAG inputs.
-Every structural rejection class and each injected allocation stage consumes
-its storage once. Compile-time evidence keeps the candidate `!Send + !Sync`,
-keeps the successful inert proof `Send + Sync`, and prevents root or retained
-storage projection and reconstruction.
+Every structural rejection class and each injected allocation stage, including
+retained start-index construction after an earlier segment was sealed,
+consumes its storage once. Rejection reports all four retained start-index
+fields as zero because no packed metadata survives the attempt. Compile-time
+evidence keeps the candidate `!Send + !Sync`, keeps the successful inert proof
+`Send + Sync`, and prevents root or retained storage projection and
+reconstruction.
 
 ## Failure and unwind proof
 
@@ -322,10 +372,12 @@ while building the object index, allocating colors, growing the worklist, and
 after detecting each malformed graph class.
 
 Panic containment, if the owning caller provides it, observes the same storage
-drop law. The structural candidate contains no external carrier whose
-destructor could be mistaken for lease retirement. The tuple and cons
-unique-owner join now repeats failure injection with its exact statically empty
-manifest and proves separate exactly-once retirement. Descriptor-bearing
+drop law. The report can leave scope before the proof joins the lifecycle; the
+backing remains live until that proof or its unique owner retires. The
+structural candidate contains no external carrier whose destructor could be
+mistaken for lease retirement. The tuple and cons unique-owner join repeats
+failure injection after the report is gone, with its exact statically empty
+manifest, and proves separate exactly-once retirement. Descriptor-bearing
 families must repeat that evidence after concrete carrier acquisition.
 
 ## Acceptance and handoff
@@ -346,7 +398,8 @@ mise exec -- cargo test -p dreamvm-term \
 Passing those commands authorized the tuple and cons manifest and owner join,
 not a production constructor. That join now:
 
-1. consumes the structural proof without weakening its root or graph laws;
+1. receives the report separately and consumes only the compact structural
+   proof without weakening its root or graph laws;
 2. adds exact VM identity and nonzero owner generation;
 3. proves that the admitted scanner has zero descriptor edges and pairs it
    with an exact statically empty manifest;

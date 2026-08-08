@@ -30,8 +30,11 @@ keeps the V1a attachment item open until the installation exists.
 
 The successful structural proof remains non-projecting. The Fragment owner
 moves it wholesale into private backing storage. No join operation recovers a
-segment vector, packed root, raw coordinate, or mutable word. The only
-available observation is the existing structural-seal report.
+segment vector, packed root, raw coordinate, start index, or mutable word.
+Structural seal returns its exact 592-byte report beside the proof. The caller
+may record or discard that report before this join; no `Building`,
+`SealedUnique`, `InTransit`, or `UniqueAttachmentCandidate` retains or projects
+it.
 
 Each VM identity domain owns one nonwrapping Fragment-generation cursor.
 Several Fragment protocol domains may bind different manifest protocol
@@ -100,8 +103,11 @@ Load-tolerant cold-path observation records builds, seals, transfers,
 admission attempts,
 successful candidates, every post-registration transition rejection class,
 final retirements, live registrations, and live requested backing bytes.
-Requested backing bytes are the structural segment capacity plus retained
-packed-root bytes. They do not fabricate allocator metadata.
+Requested backing bytes are the 56-byte sealed segment records, structural word
+capacity, packed two-bit start indexes, and retained packed-root bytes. The join
+derives that total from the compact proof before it creates the lifecycle
+registration. It does not retain the structural work report or fabricate
+allocator metadata.
 
 Each counter is exact, while cross-field conservation checks require a
 quiescent snapshot. Lifecycle telemetry uses relaxed atomic updates. Only
@@ -124,11 +130,12 @@ payload words copied = 0
 references swizzled = 0
 ```
 
-Drop probes prove that structural backing storage disappears on build
-rejection, transfer rejection, admission rejection, explicit retirement, and
-ordinary final drop. A thread-local test-only fault immediately after the
-unpublished owner joins its manifest, structural storage, and live registration
-proves that unwinding retires all three exactly once without a production
+Drop probes prove that structural backing storage remains live after the report
+leaves scope and disappears on build rejection, transfer rejection, admission
+rejection, explicit retirement, and ordinary final drop. A thread-local
+test-only fault immediately after the unpublished owner joins its manifest,
+structural storage, and live registration proves that unwinding retires all
+three exactly once after the separate report is gone, without a production
 branch or field. Negative cases cover manifest-domain mismatch, VM
 mismatch, Fragment-generation mismatch, manifest-generation mismatch,
 destination-generation mismatch, destination-epoch mismatch, closed domains,

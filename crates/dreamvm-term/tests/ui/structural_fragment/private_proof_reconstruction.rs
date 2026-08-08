@@ -1,10 +1,9 @@
-use dreamvm_term::{StructuralFragmentSealReport, ValidatedFragmentStorageProof};
+use dreamvm_term::ValidatedFragmentStorageProof;
 
-fn reconstruct(report: StructuralFragmentSealReport) {
+fn reconstruct() {
     let _proof = ValidatedFragmentStorageProof {
-        _segments: Vec::new(),
+        _segments: Vec::new().into_boxed_slice(),
         _roots: Vec::new().into_boxed_slice(),
-        report,
     };
 }
 

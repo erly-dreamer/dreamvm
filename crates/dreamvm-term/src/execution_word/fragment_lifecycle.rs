@@ -22,7 +22,9 @@ use crate::external_manifest::{
 };
 use crate::vm_identity::FragmentGenerationMintError;
 
-use super::{StructuralFragmentSealReport, ValidatedFragmentStorageProof};
+#[cfg(test)]
+use super::StructuralFragmentSealReport;
+use super::ValidatedFragmentStorageProof;
 
 fn increment(counter: &AtomicU64, name: &str) {
     counter
@@ -428,7 +430,9 @@ impl FragmentVmDomain {
     ///
     /// The tuple and cons scanner has no descriptor positions. Safe code
     /// cannot populate `TupleConsFragmentManifest`, and this join also checks
-    /// the exact bound manifest domain before registering storage.
+    /// the exact bound manifest domain before registering storage. The
+    /// structural attempt report remains with the caller and never enters this
+    /// lifecycle.
     ///
     /// # Errors
     ///
@@ -448,16 +452,9 @@ impl FragmentVmDomain {
             manifest.retire();
             return Err(FragmentBuildRejection::NonEmptyManifest);
         }
-        let backing_requested_bytes = match proof
-            .report()
-            .segment_capacity_requested_bytes
-            .checked_add(proof.report().retained_root_requested_bytes)
-        {
-            Some(bytes) => bytes,
-            None => {
-                manifest.retire();
-                return Err(FragmentBuildRejection::AccountingOverflow);
-            }
+        let Some(backing_requested_bytes) = proof.retained_requested_bytes() else {
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
         };
 
         let admission_open = self
@@ -503,7 +500,7 @@ impl FragmentVmDomain {
         let building = TupleConsFragmentBuilding {
             backing: SealedFragmentBacking {
                 generation,
-                proof,
+                _proof: proof,
                 manifest: Some(manifest),
                 registration,
             },
@@ -658,7 +655,7 @@ impl Drop for FragmentRegistration {
 
 struct SealedFragmentBacking {
     generation: FragmentOwnerGeneration,
-    proof: ValidatedFragmentStorageProof,
+    _proof: ValidatedFragmentStorageProof,
     manifest: Option<TupleConsFragmentManifest>,
     registration: FragmentRegistration,
 }
@@ -754,12 +751,6 @@ impl SealedUniqueFragment {
     #[must_use]
     pub fn identity(&self) -> UniqueFragmentIdentity {
         self.backing.identity()
-    }
-
-    /// Structural observation retained without exposing words or roots.
-    #[must_use]
-    pub const fn structural_report(&self) -> &StructuralFragmentSealReport {
-        self.backing.proof.report()
     }
 
     /// Consume unique authority into one VM-local transfer.
@@ -985,12 +976,6 @@ impl UniqueAttachmentCandidate {
         self.ticket.destination.epoch
     }
 
-    /// Structural observation retained without projection authority.
-    #[must_use]
-    pub const fn structural_report(&self) -> &StructuralFragmentSealReport {
-        self.backing.proof.report()
-    }
-
     /// Explicitly retire this pre-install candidate.
     pub fn retire(self) {
         drop(self);
@@ -1027,7 +1012,11 @@ mod tests {
         NonZeroU64::new(value).expect("test value is nonzero")
     }
 
-    fn structural_proof() -> (ValidatedFragmentStorageProof, Weak<()>) {
+    fn structural_proof() -> (
+        ValidatedFragmentStorageProof,
+        StructuralFragmentSealReport,
+        Weak<()>,
+    ) {
         let proof = execution_word_proof();
         let segment_id = SegmentId::new(1).unwrap();
         let offset = WordOffset::new(0).unwrap();
@@ -1046,7 +1035,8 @@ mod tests {
         let drop_probe = Arc::new(());
         let weak = Arc::downgrade(&drop_probe);
         candidate.install_drop_probe(drop_probe);
-        (candidate.seal().unwrap(), weak)
+        let (proof, report) = candidate.seal().unwrap().into_parts();
+        (proof, report, weak)
     }
 
     fn protocol(
@@ -1069,7 +1059,7 @@ mod tests {
     }
 
     fn sealed(domain: &FragmentVmDomain) -> (SealedUniqueFragment, Weak<()>) {
-        let (proof, weak) = structural_proof();
+        let (proof, _report, weak) = structural_proof();
         let manifest = domain.empty_tuple_cons_manifest().unwrap();
         let building = domain.begin_tuple_cons(proof, manifest).unwrap();
         (building.seal().unwrap(), weak)
@@ -1102,9 +1092,14 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
             protocol(vm.clone());
-        let (proof, weak) = structural_proof();
-        let backing_requested_bytes = proof.report().segment_capacity_requested_bytes
-            + proof.report().retained_root_requested_bytes;
+        let (proof, backing_requested_bytes, weak) = {
+            let (proof, report, weak) = structural_proof();
+            assert_eq!(std::mem::size_of_val(&report), 592);
+            assert_eq!(report.payload_words_copied, 0);
+            assert_eq!(report.references_swizzled, 0);
+            let backing_requested_bytes = proof.retained_requested_bytes().unwrap();
+            (proof, backing_requested_bytes, weak)
+        };
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         assert!(manifest.is_empty());
         let manifest_generation = manifest.generation();
@@ -1121,15 +1116,12 @@ mod tests {
 
         let sealed = building.seal().unwrap();
         assert_eq!(sealed.identity().manifest_generation(), manifest_generation);
-        assert_eq!(sealed.structural_report().payload_words_copied, 0);
-        assert_eq!(sealed.structural_report().references_swizzled, 0);
         let destination = FragmentAttachmentDestinationClaim::new(vm, nonzero(23), nonzero(29));
         let transit = sealed.into_transit(destination.clone()).unwrap();
         let ticket = transit.ticket();
         let admitted = transit.admit(ticket, destination).unwrap();
         assert_eq!(admitted.destination_generation(), nonzero(23));
         assert_eq!(admitted.destination_epoch(), nonzero(29));
-        assert_eq!(admitted.structural_report().payload_words_copied, 0);
 
         let snapshot = fragment_domain.lifecycle_snapshot();
         assert_eq!(snapshot.seals, 1);
@@ -1163,7 +1155,11 @@ mod tests {
         );
         assert_eq!(manifest_domain.conservation(), Default::default());
 
-        let (proof, weak) = structural_proof();
+        let (proof, weak) = {
+            let (proof, report, weak) = structural_proof();
+            assert_eq!(std::mem::size_of_val(&report), 592);
+            (proof, weak)
+        };
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         assert!(weak.upgrade().is_some());
 
@@ -1223,7 +1219,7 @@ mod tests {
             .begin_manifest::<Infallible>()
             .unwrap()
             .seal();
-        let (proof, weak) = structural_proof();
+        let (proof, _report, weak) = structural_proof();
         assert_eq!(
             fragment_domain
                 .begin_tuple_cons(proof, foreign_empty)
@@ -1268,7 +1264,7 @@ mod tests {
             .map(|_| {
                 let domain = fragment_domain.clone();
                 std::thread::spawn(move || {
-                    let (proof, weak) = structural_proof();
+                    let (proof, _report, weak) = structural_proof();
                     let manifest = domain.empty_tuple_cons_manifest().unwrap();
                     let sealed = domain
                         .begin_tuple_cons(proof, manifest)
@@ -1308,7 +1304,7 @@ mod tests {
             protocol(vm.clone());
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         fragment_owner.close();
-        let (proof, weak) = structural_proof();
+        let (proof, _report, weak) = structural_proof();
         assert_eq!(
             fragment_domain
                 .begin_tuple_cons(proof, manifest)
@@ -1325,7 +1321,7 @@ mod tests {
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         drop(runtime_owner);
-        let (proof, weak) = structural_proof();
+        let (proof, _report, weak) = structural_proof();
         assert_eq!(
             fragment_domain
                 .begin_tuple_cons(proof, manifest)
@@ -1365,7 +1361,7 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
-        let (proof, weak) = structural_proof();
+        let (proof, _report, weak) = structural_proof();
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         let building = fragment_domain.begin_tuple_cons(proof, manifest).unwrap();
         drop(runtime_owner);
@@ -1422,7 +1418,7 @@ mod tests {
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
             protocol(vm.clone());
 
-        let (proof, building_probe) = structural_proof();
+        let (proof, _report, building_probe) = structural_proof();
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         let building = fragment_domain.begin_tuple_cons(proof, manifest).unwrap();
         drop(building);

@@ -183,27 +183,50 @@ fields. Every other `ObjectKind` remains inadmissible until its exact immutable
 layout is implemented.
 
 The validation walk is iterative `O(S + W + E + R)`, reports exact worklist and
-temporary-memory use, and copies or swizzles zero payload words. Object-start,
-color, and worklist metadata is temporary and is discarded after a successful
-proof because that precursor has no retained consumer. Slice 2's production
-`SealedFragmentSegment` retains a compact O(1) exact-start and boxed-or-cons
-shape index. Its dense, sparse, paged, or hybrid encoding remains a private
-measured choice. The current result proves immutable local graph structure
-only. It is not a real
+temporary-memory use, and copies or swizzles zero payload words. Candidate
+segment IDs must form the dense one-based range `1..=S`; input order is
+irrelevant because seal normalizes that range before validation. Gaps and
+duplicates fail closed. The validation lookup, object metadata, colors,
+adjacency, root targets, and worklist are temporary and are discarded after a
+successful proof.
+
+The first bounded slice 2 prerequisite now retains one private
+`SealedFragmentSegment` per normalized segment. It preserves the exact extent
+and original word allocation and adds a two-bit-per-word start-kind table with
+the closed values none, tuple, cons, and reserved. Exact-start lookup checks
+that table before inspecting tuple header and arity or cons extent, so an
+interior payload bit pattern cannot forge an object start. Lookup and shape
+validation are O(1). On the supported 64-bit target, the packed index owner is
+16 bytes, one sealed segment record is 56 bytes, and index storage is exactly
+`ceil(W / 4)` requested bytes per segment, including at most three padding
+positions. This chooses the dense encoding for the tuple and cons prerequisite;
+it does not implement the later 512-segment, `2^24`-stride directory or prevent
+a future measured sparse, paged, or hybrid replacement.
+
+Successful seal returns `StructuralFragmentSealSuccess`, which separates the
+immutable proof from its exact 592-byte `StructuralFragmentSealReport`. The
+report remains caller-owned observation and is never retained in the proof or
+Fragment lifecycle. The proof retains only immutable segment records, packed
+roots, words, and start metadata. The current result proves immutable local
+graph structure only. It is not a real
 `SealedUnique` owner and carries no VM identity, owner generation, manifest,
 `RegionSetOwner`, transfer, attachment, integration, or production carrier
 authority. The focused contract and evidence matrix live in the
 [structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
 
-The minimum unique-owner precursor now consumes that proof for the tuple and
-cons family without projecting or reconstructing its storage. It joins one
+The minimum unique-owner precursor now consumes only that compact proof for the
+tuple and cons family without projecting or reconstructing its storage or
+retaining the structural report. It joins one
 exact VM identity, one VM-wide nonwrapping Fragment owner generation, and one
 real `ExternalManifest<Infallible>`. That statically empty manifest is exact
 because the admitted scanners have no owner-descriptor positions. A manifest
 from another protocol domain is retired and rejected before registration.
 `Building`, `SealedUnique`, and `InTransit` are move-only states. Their final
 drop releases the manifest and retires one exact RAII lifecycle registration.
-No Fragment generation registry or lookup table is introduced.
+No Fragment generation registry or lookup table is introduced. Live backing
+accounting covers sealed segment records, retained word capacity, packed start
+indexes, and packed roots; it is derived from the proof at the cold join and
+stored only in the lifecycle registration needed for exact decrement.
 
 Destination admission consumes `InTransit` after checking source VM, Fragment
 generation, manifest generation, and the intended and observed destination VM,
