@@ -24,3 +24,13 @@ acceptance/phoenix_app/.elixir_ls/
 # as project documentation for agents working in the repo.
 !CLAUDE.md
 *.beam
+
+# `dreamvm build` writes its assembled executable next to the manifest
+# (`examples/<name>/dreamvm`, `acceptance/dreamvm`) and its scratch workspace
+# under `<dir>/build/assembled/`. Both are outputs; only the sibling
+# `dream.build.lock` is committed. Without these rules a `git add -A` after a
+# lock refresh sweeps in ~120 MB per example.
+/acceptance/dreamvm
+/examples/*/dreamvm
+/examples/*/build/assembled/
+/acceptance/*/build/assembled/
