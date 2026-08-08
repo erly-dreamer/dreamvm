@@ -1,0 +1,248 @@
+# Native execution contract
+
+## Status and outcome
+
+Status: Selected contract for C0. The owning work is the
+[runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
+Production adoption belongs to C4 and C5. This page describes no new current
+implementation.
+
+[ADR 0042](../../decisions/0042-native-execution-products-and-generation-bindings.md)
+closes the compatibility and lifetime rules that native producers, artifact
+assembly, code loading, schedulers, and generated execution must share. The
+outcome is one safe ordering:
+
+```text
+VM-neutral source and text
+  -> exact closed execution product
+  -> complete committed VM generation
+  -> one-shot binding open
+  -> unpublished exact-generation binding
+  -> atomic native publication
+  -> leased execution and purge
+```
+
+The arrows are authority transitions, not claims that the named types exist in
+production. C0 retains the current per-hook bridge while making its deletion
+conditions explicit.
+
+## Authorities that must not collapse
+
+| Identity or authority | Domain | What it proves | What it cannot prove |
+| --- | --- | --- | --- |
+| `RawBeamSha256` | VM-neutral | Equality of complete source bytes | A VM load, current or old status, or code lifetime |
+| `NativeExecutionProduct` | VM-neutral and closed | Exact generated/runtime semantic product | A concrete provider layout or VM binding |
+| `PersistentArtifactKey` | VM-neutral | Exact source, product, compiler, target, and immutable code inputs | A callable generation or successful registration |
+| `TextArtifact` | VM-neutral | Immutable text and text-relative metadata lifetime | Literals, imports, dispatch, epochs, or purge state |
+| `CommittedGenerationSeal` | One VM and load transaction | The complete scheduler publication transaction succeeded | Native text compatibility or permission to publish twice |
+| `BindingOpen` | One binding table, VM generation, and route | One late attempt may construct and publish a binding | Reuse after publication, generation replacement, or purge |
+| `CodeBinding` | One VM generation | Exact literals, imports, helpers, dispatch, epochs, and text lease | Source equality with another generation or host-global state |
+| `CodeBindingLease` | One live use | Binding and required text remain alive through that use | Admission of another definition or generation |
+
+Content equality is intentionally weaker than lifetime identity. Two VMs may
+share source, key, and text while owning different generations and bindings.
+One VM may load identical bytes twice, move the first generation to old, and
+give current and old separate bindings that lease the same text.
+
+## Closed execution-product selection
+
+The persistent and runtime selector is a closed typed identity, not a bag of
+version tests. Its complete executable set is:
+
+| Product | Executable | Meaning |
+| --- | --- | --- |
+| `LegacyOwningAbi12` | Yes | Current owning-term path with the native ABI 1.2 contract |
+
+Native ABI major 2 and the `ExecutionWordV1` family are reservations only.
+They do not define another row. In particular, C0 does not select an ABI minor,
+runtime/code/frame provider tuple, canonical statepoint identity, serialized
+tag, or executable combination for them.
+
+The product selector has no wildcard, range, inferred default, unknown-as-old,
+or `Other` case. A decoder may report an unknown tag, but cannot construct an
+executable value from it.
+
+`LegacyOwningAbi12` directly identifies the legacy contract. It does not carry
+a fake statepoint fingerprint. The rejection-only
+`BackendDataflowAuditPacketV1` compares compiler observations; it does not
+certify execution and is not a persistent product dimension. A future
+statepoint product remains unrepresentable until the statepoint owner selects
+a real canonical fingerprint and runtime verifier. Zero bytes, an empty hash,
+an absent optional, or a version-only placeholder is not that identity.
+
+### Product equality and layout-prefix support
+
+Validation has two deliberately separate gates:
+
+1. Producer, key, manifest, text, and runtime select exactly the same
+   `NativeExecutionProduct`.
+2. Within that product, each manifest `ArtifactAbiRequirements` prefix is
+   checked against its concrete runtime, code, or frame `AbiHeader` provider.
+
+The second gate accepts the same major with a provider minor at least as new as
+the requested minor, provided size and alignment cover the requested prefix.
+It permits one product's compatible layout growth. It cannot admit another
+product, including a reserved ABI major or execution-word family.
+
+## Persistent key and runtime admission axes
+
+`artifact-key-v2` is the first persistent key that can identify an executable
+product under this contract. `artifact-manifest-v1` remains the manifest
+encoding. The manifest embeds the complete key and owns exactly one
+`ArtifactAbiRequirements` record. Key-v2 does not duplicate that record or its
+runtime/code/frame prefixes.
+
+Persistent axes are VM-neutral facts that may change emitted code or its
+immutable execution contract:
+
+- complete raw source identity;
+- exact `NativeExecutionProduct`;
+- compiler, lowering, target, CPU, and code-generation configuration;
+- immutable runtime profile and archive inputs actually consumed by lowering;
+- helper and BIF fingerprints actually consumed by generated code; and
+- a real canonical statepoint fingerprint when a selected product uses one.
+
+VM identity, committed generation, current or old status, dispatch addresses,
+epochs, literal allocation, and binding allocation are runtime binding facts.
+They never enter a persistent key.
+
+ADR 0041 is the authority for term representation and storage ownership.
+Its `RegionSet`, Fragment, external ownership, and literal-lifetime contracts
+are transitive binding and admission gates rather than automatic persistent
+axes. The same rule applies to a schema that affects only validation of a
+runtime owner. If lowering later embeds any such layout or semantic choice,
+the native product and key schema must be reevaluated before publication.
+
+This distinction prevents two opposite errors. Omitting a code-affecting input
+would alias incompatible text. Adding every transitive runtime schema to the
+key would invalidate VM-neutral text even when generated bytes and immutable
+calling semantics are unchanged.
+
+## Artifact classification
+
+Catalog handling uses typed severity. Fallback is valid for an unavailable or
+inapplicable optimization. It is not valid for a build that claims to contain
+the exact current product but contradicts itself.
+
+| Condition | Classification | Result |
+| --- | --- | --- |
+| No candidate for selected source | Absent | Continue to dynamic native policy or interpreter |
+| Key-v1 or another encoding without the exact product | Inactive | Do not apply `AbiHeader` checks; use typed fallback |
+| Different product, target, compiler, or runtime fingerprint | Stale or unsupported | Keep compatible VM-neutral evidence if useful; use typed fallback |
+| Late result for a replaced or purging generation | Stale binding attempt | Keep compatible text if useful; abandon the open and use current dispatch |
+| Exact key-v2/manifest-v1 claim with malformed canonical bytes, digest, graph, material, or inventory | Malformed current product | Fail catalog admission or startup |
+| Duplicate exact current catalog, artifact, or definition identity | Ambiguous current authority | Fail catalog admission or startup, even if bytes match |
+
+No fallback case publishes a partial binding. A key-v1 artifact cannot become
+executable because its context headers happen to accept ABI 1.2. An exact
+current malformed product cannot silently turn a statically selected native
+build into a different execution tier.
+
+## Safe code-load and publication sequence
+
+The scheduler transaction and code-lifetime transaction meet at one narrow
+seal/open boundary.
+
+| Phase | Required authority and operation | Failure behavior |
+| --- | --- | --- |
+| Validate catalog | Decode canonical key-v2 and manifest-v1, classify inactive or stale entries, reject malformed current identities and duplicates | Typed fallback for unavailable products; fatal for contradictory current products |
+| Stage code | Resolve source, lower, stage with the non-cloneable candidate token, and run `on_load` as ordinary scheduled work | Abort drops only the candidate; no generation seal or binding exists |
+| Prepare VM-neutral text | Find validated static text or compile dynamic text from the lowered source without a VM binding; this work may overlap `on_load` | A compile miss or rejection leaves bytecode execution available; no pending candidate becomes callable |
+| Commit generation | Prevalidate, commit code-server state and NIF bookkeeping, publish dispatch under `code_server -> modules`, increment module generation, then bump code-cache epoch | Any incomplete transaction has no durable committed seal |
+| Seal generation | Mint one VM-local `CommittedGenerationSeal` only after the complete commit transaction | Source and candidate identities cannot substitute for the seal |
+| Open binding | On a late publication request, mint a non-cloneable `BindingOpen` for one binding table, sealed callable current or old generation, and route | No open exists for pending, replaced, purging, or retired code |
+| Build unpublished binding | Join exact product text with generation literals, imports, helpers, dispatch state, epochs, and leases outside long-held scheduler locks | Construction failure abandons the open without partial publication |
+| Consume open | Revalidate binding table, VM, generation, callable lifecycle, route, product, runtime fingerprints, and provider prefixes, then atomically publish the complete entry/context pair | A stale result may retain text but cannot publish; the token is consumed or abandoned once |
+| Execute and purge | Every active, helper, exit, statepoint, parent, and suspended use holds the required binding lease; purge closes admission before waiting for leases | Text retires only after all binding and text leases are gone |
+
+The code-server candidate counter may protect staging before commit. It is not
+the durable committed generation seal. Likewise, locating a catalog candidate
+by raw source digest is discovery only. Neither operation binds native code to
+a VM generation.
+
+`BindingOpen` is intentionally minted late. Text compilation may finish before
+or after module commit, but no compile job reserves publication authority. The
+final consumer must observe the exact generation and lifecycle again. This
+makes a slow compiler result harmless across reload or purge without holding
+code-server or modules locks during compilation.
+
+Current and old generations use separate opens and separate bindings. A local
+old-code call retains its old binding. External and dynamic calls resolve the
+current generation through ordinary VM dispatch. Sharing one `TextArtifact`
+does not merge these paths.
+
+## Current bridge and deletion ledger
+
+C0 gives the current aggregate one name so later code cannot preserve pieces
+of it without accounting for them:
+
+```text
+LegacyPerHookBindingV1
+  = per-hook JitCache
+  + CompiledFunction and private ABI 1.2 contexts
+  + retained-static per-hook binding
+  + PublishedNativeTarget and dispatch publication
+  + raw-address and retirement backstops
+```
+
+This is a documentation name, not a production type or new compatibility
+layer. It remains the only executable product path during C0.
+
+| Bridge or ceiling | C0 disposition | C4 deletion and evidence gate |
+| --- | --- | --- |
+| `LegacyPerHookBindingV1` | Retain unchanged and classify as `LegacyOwningAbi12` | Delete after a VM-local scheduler-shared text owner and real late `BindingOpen` publish exact-generation bindings on every route; the binding table also rejects concurrent or repeated opens for an already-published route independently of each token's one-shot state |
+| Artifact-key-v1 executable selection | Treat as unable to prove the selected persistent product | Remove from executable selection after key-v2 production, canonical decode, manifest-v1 join, stale fallback, malformed-current, and duplicate-current tests pass |
+| Raw source identity used as generation shorthand | Forbid in contracts and new identities | Remove from cache and publication authority after two identical loads in one VM and identical loads in two VMs prove separate bindings while sharing eligible text |
+| Per-hook retained static binding | Keep inside the named bridge | Delete after startup catalog, current/old, reload, linked AOT, late registration, and scheduler-sharing routes use one open transaction |
+| Raw-address registry and retirement graveyard | Keep only as current safety backstops | Delete after active helper, exit, statepoint, parent, suspended, purge, tracing, deopt, and shutdown leases conserve exactly |
+
+The code-lifetime evidence row is not closed by constructing a `BindingOpen`
+type. Evidence must exercise ordinary loader publication, external-fun decode,
+host apply, spawn intent, explicit code operations, low-level VM and host
+loading, retained static discovery, dynamic JIT, late compilation, reload,
+soft and hard purge, tracing, deoptimization, and shutdown. It must include:
+
+- distinct current and old bindings over identical bytes;
+- identical text candidates loaded into two independent VMs;
+- stale compilation finishing after replacement and after purge starts;
+- active helper and statepoint leases;
+- suspended continuation and same-process parent leases;
+- generation and open-identity exhaustion without wrap; and
+- exact lease, binding, text, committed-page, reserved-space, and retained
+  retired-text conservation.
+
+C4 deletes the bridge only after all publication routes either consume this
+transaction or are structurally unable to publish native code. C5 then joins
+the binding lease to production statepoint and execution-word admission.
+
+## Boundary with statepoints and term ownership
+
+The native statepoint owner supplies descriptor identity and verification. It
+does not bind a descriptor to a VM generation. A running statepoint is always
+the pair of an artifact-local descriptor identity and an exact
+`CodeBindingLease`; artifact identity alone cannot recover a generation.
+
+ADR 0041 remains the sole schema authority for term words and their storage
+owners. This contract references those schemas at admission and lease joins.
+It neither restates nor amends the term, interpreter, BIF, NIF, ETF, process,
+or error boundaries.
+
+The rejection-only compiler audit remains useful before runtime admission. It
+can compare live and static compiler observations, but it cannot become a
+certificate, statepoint fingerprint, artifact selector, binding input, or
+dispatch authority.
+
+## Documentation and activation boundary
+
+This C0 slice selects architecture and deletion evidence only. It does not:
+
+- add or change code;
+- implement artifact-key-v2 or `BindingOpen`;
+- activate ABI major 2 or an `ExecutionWordV1` native product;
+- claim that a VM-local shared text owner or generation binding exists;
+- change a public guide, CLI, SDK, or application workflow; or
+- alter term or runtime boundary schemas owned by ADR 0041.
+
+Production status changes only with the C4 and C5 implementation, evidence,
+bridge deletion, and documentation updates required by the ceiling-removal
+plan.

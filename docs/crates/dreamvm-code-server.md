@@ -63,6 +63,14 @@ result for candidate A from finalizing candidate B after A was aborted.
 in one call and preserves the existing `Loaded`, `Upgraded`, and `NotPurged`
 result contract.
 
+The candidate generation is staging authority, not the durable committed
+generation selected by ADR 0042. Raw BEAM identity is source provenance and
+cannot become either identity. The future durable seal is minted by the
+scheduler transaction only after code-server commit and NIF bookkeeping,
+dispatch registration, the VM module-generation increment, and the code-cache
+epoch bump all complete. This crate cannot mint a native `BindingOpen` from a
+pending token or module name.
+
 The executable module, `LoadedModuleInfo`, and loaded filename move between
 generations together. A linked module-keyed Rustler registration is generation
 state too: it starts empty on a pending candidate, moves to current on commit,
@@ -77,6 +85,14 @@ filesystem path and atoms such as `preloaded` or `cover_compiled`.
 `rollback_to_old` reverses a committed upgrade while the prior generation is
 still available. `can_load` is the side-effect-free callable-slot and pending
 candidate check used by higher-level reload coordination.
+
+Under the selected native execution contract, current and old generations
+receive separate VM-local `CodeBinding` objects even when their raw source
+bytes and compatible `TextArtifact` are identical. The scheduler-side
+code-lifetime owner requests a non-cloneable, one-shot binding open late from a
+fully sealed callable generation and revalidates lifecycle when it consumes
+the open. These binding capabilities are C4 work and are not registry state
+implemented by this crate today.
 
 A registry entry exists only while the module has a current, old, or pending
 generation. Aborting a first load, rejecting an immediately committed first
@@ -511,6 +527,11 @@ transactional store, not an executor or worker pool.
   transactions.
 - Scheduler dispatch tables, live-frame scans, hook execution, and boot side
   effects belong to `dreamvm-sched` and `dreamvm-interp`.
+- Closed native products, artifact selection, generation seals, binding opens,
+  text lifetime, and binding leases follow the
+  [native execution contract](../design/native/native-execution-contract.md).
+  This crate owns current/old/pending module state but does not infer native
+  generation identity from a source digest or publish native bindings.
 - OTP application lifecycle and release orchestration run as interpreted BEAM
   code. This crate supplies the load, generation, path, and artifact primitives
   those modules call.

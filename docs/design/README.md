@@ -72,6 +72,7 @@ how it is described.
 - [Native callback into BEAM](native/native-callback-into-beam.md)
 - [Native module export](native/native-module-export.md)
 - [Native process capability boundary](native/native-process-capability-boundary.md)
+- [Native execution contract](native/native-execution-contract.md)
 - [Native statepoint kernel](native/native-statepoint-kernel.md)
 - [BIF authoring ergonomics](native/bif-authoring-ergonomics.md)
 - [Rustler resource finalization](native/rustler-resource-finalization.md)

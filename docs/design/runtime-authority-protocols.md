@@ -23,6 +23,9 @@ This design freezes three things before prototypes begin:
 
 The [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
 owns sequencing, measurements, migration, and deletion.
+The [native execution contract](native/native-execution-contract.md) closes
+the product, generation-seal, and binding-open portion of this target without
+claiming production adoption.
 
 ## Authority model
 
@@ -401,14 +404,18 @@ packet, Loom boundary, and deletion conditions are in the
 Native execution separates immutable reconstruction facts, hot running state,
 and cold side-exit payloads:
 
-- `StatepointDescriptor` records source instruction, the artifact-local binding
-  identity needed to recover the exact VM module generation, logical values,
+- `StatepointDescriptor` records source instruction, its artifact-local
+  definition and statepoint identity, logical values,
   provenance, representation, materialization recipes, synchronization mask,
   effect phase, reduction rule, possible actions, and exception reconstruction;
 - `ExecutionState` borrows the resident body under its `RunLease` and caches
   register values plus heap, stack, reduction, interrupt, and code-context
   cursors needed on the hot path; it owns none of the underlying storage; and
 - `NativeExitRecord` carries only the cold payload selected by a typed exit.
+
+The descriptor never recovers a VM module generation. Runtime interpretation
+joins its artifact-local identity to an exact `CodeBindingLease`; the binding
+is the sole generation authority.
 
 Statepoint construction consumes one exhaustive semantic-facts authority. A
 verifier must account for explicit and implicit register uses and writes,
@@ -457,7 +464,10 @@ through generated frames is forbidden.
 
 ## Text artifacts and code bindings
 
-Immutable native text and VM semantic binding have independent lifetimes.
+Immutable native text and VM semantic binding have independent lifetimes. ADR
+0042 and the focused
+[native execution contract](native/native-execution-contract.md) own the exact
+product and publication sequence.
 
 `TextArtifact` follows:
 
@@ -466,11 +476,21 @@ Building -> Validated -> Published -> Retiring -> Reclaimed
        \-> Rejected
 ```
 
-Its identity includes source identity, compiler schema, target, CPU features,
-native ABI, and every code-affecting option. It contains no VM-local literal,
-import, export, resource, or process state. An initial host-shared prototype
-store is bounded and non-evicting. Reaching its byte or entry cap causes compile
-bypass or an explicit admission failure, not unbounded retention.
+Its identity includes source identity, exact closed execution product,
+compiler schema, target, CPU features, and every VM-neutral code-affecting
+option. It contains no VM-local generation, literal, import, export, resource,
+dispatch, epoch, or process state. The first production store is bounded,
+non-evicting, VM-local, and shared by that VM's schedulers. Host-wide sharing
+is later work. Reaching the store's byte or entry cap causes compile bypass or
+an explicit admission failure, not unbounded retention.
+
+`LegacyOwningAbi12` is the only executable product. ABI major 2 and
+`ExecutionWordV1` are reservations without an exact executable tuple. Product
+equality is checked before one product's `AbiHeader` provider-prefix support.
+Persistent execution requires artifact-key-v2 with manifest-v1; the key does
+not duplicate the manifest's `ArtifactAbiRequirements` record. ADR 0041 owns
+the transitive term-storage admission schemas. They enter a persistent product
+only if later lowering makes them code-affecting.
 
 `CodeBinding` follows:
 
@@ -485,6 +505,22 @@ old code remain in the exact old generation. External and dynamic calls resolve
 through the VM-local current-export state. Cross-artifact direct calls require
 a common lifetime lease or a stable trampoline.
 
+Raw source identity finds VM-neutral candidates but never identifies a module
+generation. Each successful scheduler load transaction creates a distinct
+VM-local committed generation, even for identical bytes. The durable seal is
+available only after code-server commit and NIF bookkeeping, dispatch
+registration, the module-generation increment, and the code-cache epoch bump
+all succeed. Current and old generations own separate bindings even when they
+lease the same text.
+
+A later native publication mints a non-cloneable `BindingOpen` on request from
+one sealed callable current or old generation. It is consumed once to publish
+one complete binding or abandoned. Compilation and immutable text validation
+may run outside scheduler locks; consumption revalidates VM, exact generation,
+binding table, lifecycle, route, product, fingerprints, and concrete provider
+prefixes. A stale result may retain compatible text but cannot publish over
+replacement or purge.
+
 A native entry receives a VM-local binding context together with the
 artifact-local definition or statepoint identity. The artifact identity alone
 cannot recover a VM generation. The binding and active-frame leases remain
@@ -497,6 +533,11 @@ suspended continuations, statepoints, and exact-generation term references to
 quiesce. Text can retire only after every binding and active frame lease is
 gone. A late compilation result may enter a compatible artifact store, but it
 cannot publish over a newer VM generation.
+
+Absent, stale, inactive, unsupported, and pre-key-v2 artifacts use typed
+non-native fallback without partial binding. Malformed or duplicate artifacts
+claiming the exact current key-v2/manifest-v1 product fail catalog admission or
+startup rather than silently falling back.
 
 The durable publication ABI, private generated ABI, and effect-classed helper
 ABIs are distinct. A stable AOT entry shape does not force every local generated

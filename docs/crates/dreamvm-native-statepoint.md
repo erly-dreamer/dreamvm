@@ -13,6 +13,10 @@ or reconstruction facts.
 
 This crate is safe Rust and sans I/O. It compiles no machine code, publishes no
 artifact, binds no VM generation, and executes no process.
+The selected
+[native execution contract](../design/native/native-execution-contract.md)
+defines how a later canonical statepoint identity would join a closed native
+product and exact VM-generation binding.
 
 ## Scope
 
@@ -62,9 +66,11 @@ artifact, binds no VM generation, and executes no process.
 
 ### Deferred
 
-- Durable certificates wait for a canonical semantic fingerprint and an
+- Durable certificates wait for a real canonical semantic fingerprint and an
   independently verified runtime binding. The current certificate borrows the
-  complete execution overlay and cannot enter an object manifest.
+  complete execution overlay and cannot enter an object manifest. The
+  rejection-only audit packet is not that fingerprint, and a zero, empty,
+  absent, version-only, or sentinel value cannot stand in for one.
 - Production evidence constructors remain absent until their owning compiler
   analyses exist. Missing storage, materialization, synchronization, action,
   effect, exception, reduction, or interrupt evidence rejects rather than
@@ -102,6 +108,10 @@ verified data without depending on Cranelift. VM-local `CodeBinding` authority
 is an independent later join, never inferred from a source digest or
 descriptor ordinal.
 
+ADR 0042 reserves ABI major 2 and the `ExecutionWordV1` family without
+constructing an executable product for them. This crate does not choose their
+ABI minor, provider layouts, persistent tag, or statepoint fingerprint.
+
 ## Selected compiler observation boundary
 
 The current backend-dataflow audit and its result types remain crate-private,
@@ -127,17 +137,16 @@ statepoint-schema version change.
 
 The packet does not enter an object manifest, persistent cache, runtime
 binding, scheduler root scope, dispatch table, or generated entry. Runtime
-admission remains closed until production authorities agree on
-`execution-word-v1`, `object-header-v1`, `region-set-v1`,
-`root-inventory-adapter-v1`, `fragment-v1`, and `external-manifest-v1`, and a
-production `RunLease`, scheduler-local `ExecutionWord` bank, exact
-`ExecutionWord` activation spill, and code-binding lease all exist. The first
-dynamic native root segment replaces the owner-minted zero for
-`RootCategory::NativeStatepoint` through `root-inventory-adapter-v1` under that
-lease. External words remain pinned by their exact `RegionSet` attachment and
-Fragment manifest rather than a parallel native owner. The complete contract
-and bridge-deletion ledger live in the
-[native statepoint kernel](../design/native/native-statepoint-kernel.md).
+admission remains closed until the term and storage owners selected by ADR
+0041 exist in production and a production `RunLease`, scheduler-local
+execution-word bank, exact activation spill, and code-binding lease join them.
+The first dynamic native root segment must enter ADR 0041's root authority
+under that same lease; external words remain pinned by their exact selected
+storage owners rather than a parallel native owner. The complete statepoint
+contract and bridge-deletion ledger live in the
+[native statepoint kernel](../design/native/native-statepoint-kernel.md), while
+the product and binding order lives in the
+[native execution contract](../design/native/native-execution-contract.md).
 
 ## Invariants
 

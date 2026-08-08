@@ -3,6 +3,10 @@
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
 authoritative for the JIT and artifact-planning contracts implemented here.
+The selected
+[native execution contract](../design/native/native-execution-contract.md)
+defines the later closed-product and VM-generation binding replacement. It
+does not change the current executable path.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -187,25 +191,30 @@ testing control, not as a stable application configuration API.
 
 ### Cache and invalidation
 
-Compiled functions, hotness, interpreter-only decisions, and deopt counters
-are keyed by exact module generation plus function and arity. A raw module's
-generation is the SHA-256 of its complete `.beam` input. Independently lowered
-objects from identical bytes may reuse a body: generated code does not retain
-the compiling `DreamModule` address or a materialization allocation address,
-the per-call `JitFrame` supplies the executing module, and the exact immutable
-code binding owns every typed literal/table allocation reached through stable
-first-encounter ordinals. A hand-built synthetic module instead receives a fresh
-process-local discriminator; cloning preserves it, while a new construction
-does not. Synthetic discriminators are never serialized or used as artifact
-identity.
+The current bridge keys compiled functions, hotness, interpreter-only
+decisions, and deopt counters by exact VM-neutral source identity plus function
+and arity. Raw source identity is the SHA-256 of the complete `.beam` input. It
+is not a VM module generation. A hand-built synthetic module instead receives
+a fresh process-local discriminator; cloning preserves it, while a new
+construction does not. Synthetic discriminators are never serialized or used
+as artifact identity.
 
-Old and current generations may therefore warm concurrently after a reload
-without satisfying each other's cache lookup. The per-MFA dispatch slot remains
-the current-code external resolution point: only an entry matching the live
-module table may seed or install it, and retiring an old entry compare-clears
-the slot only when it still contains that entry's exact pointer. Local calls
-from an old frame continue to use that frame's exact generation; external calls
-resolve current code through the module table and slot.
+Independently lowered objects from identical bytes may reuse a body: generated
+code does not retain the compiling `DreamModule` address or a materialization
+allocation address, the per-call `JitFrame` supplies the executing module, and
+the current immutable binding owns every typed literal/table allocation
+reached through stable first-encounter ordinals. That reuse belongs to the
+`LegacyPerHookBindingV1` bridge. It does not collapse VM-generation identity.
+
+Different raw inputs cannot satisfy each other's lookup. Identical bytes may
+share current bridge text, but ADR 0042 requires distinct future bindings for
+each successful VM load and for current and old generations. The per-MFA
+dispatch slot remains the current-code external resolution point: only an
+entry matching the live module table may seed or install it, and retiring an
+old entry compare-clears the slot only when it still contains that entry's
+exact pointer. Local calls from an old frame continue through old-code
+authority; external calls resolve current code through the module table and
+slot.
 
 Each hook tracks hotness before compiling and demotes a function or recursive
 group to interpreter-only after repeated runtime deoptimizations.
@@ -481,9 +490,9 @@ selected `FunctionIr`. The matching object integration point is
 `ArtifactModulePlanner::plan_entry`, after the same function analysis and
 before it commits a definition recipe. Both paths eventually call the same
 schema verifier, but remain closed until runtime admission binds and rejects
-mismatches across `execution-word-v1`, `object-header-v1`, `region-set-v1`,
-`root-inventory-adapter-v1`, `fragment-v1`, `external-manifest-v1`, the
-statepoint schema, the private native ABI, and the exact code-binding schema.
+mismatches across ADR 0041's term and storage authorities, the statepoint
+schema, the exact closed native execution product, and the VM-generation
+binding selected by ADR 0042.
 Neither path may rederive liveness from emitter diagnostics. Compiler-created
 term liveness, `bs_match` context type, whole-frame Y initialization, tail-unit and
 initialized-X-prefix proof, folded-UTF subsite proof, the broader conditional
@@ -511,6 +520,12 @@ their retained descriptors before runtime startup. Each scheduler-local hook
 validates the descriptor inventory, reconciles the exact dense BIF ABI, and
 indexes candidates by raw BEAM digest.
 
+That digest index is VM-neutral candidate discovery only. It neither identifies
+a code-server generation nor authorizes a runtime binding. Under ADR 0042,
+executable persistent selection first requires artifact-key-v2 and exact
+`LegacyOwningAbi12` equality; a later one-shot binding open joins compatible
+text to one fully committed VM generation.
+
 The shared lowering is not yet relocatable across processes. Runtime, code, and
 frame contexts now have private `repr(C)`, ABI-headed layouts. Native entry uses
 the durable opaque `(NativeFrame*, CodeCtx*)` pair directly; binding
@@ -536,6 +551,9 @@ shared/fused resume bodies retain the exact store they execute against.
 The additive material/local-context and helper-table extensions advance the
 shared native ABI from 1.0 through 1.2. A full 1.2 context satisfies an older
 compatible prefix consumer; new code rejects an older or truncated context.
+ADR 0042 names this exact product `LegacyOwningAbi12`. Prefix support applies
+only inside that product and cannot activate ABI major 2 or the reserved
+`ExecutionWordV1` family.
 Generated helper calls load one of 69 explicitly ordered bindings from
 `JitRuntimeCtx` and call it indirectly. Binding construction validates catalog
 version, length, ordinal, signature, and non-null address once; no helper
@@ -665,11 +683,13 @@ producer support before they can enter this exact identity index.
 live mechanism. It must be installed before scheduler hooks are constructed.
 Under `test-observability`, each hook registers its scheduler-local compiler,
 and each public live compiler entry brackets one synchronous job. The observer
-retains the exact raw or synthetic module generation, requested function and
-arity, and entry label when present. Per-source rows retain the distinct
-scheduler compilers which requested that source, so cross-scheduler duplicate
-compilation is measured directly rather than inferred from process-wide cache
-insertions.
+retains the exact raw source identity or synthetic source discriminator,
+requested function and arity, and entry label when present. For a raw module,
+that discriminator must match the source identity recorded by the exact
+committed generation selected at execution. It never names or authorizes that
+generation. Per-source rows retain the distinct scheduler compilers which
+requested that source, so cross-scheduler duplicate compilation is measured
+directly rather than inferred from process-wide cache insertions.
 
 The compiler definition seam reads the completed Cranelift machine-code buffer
 before context clear. It reports definition count and exact buffer bytes to the
@@ -937,16 +957,18 @@ release ELF. Runtime binding admits ordinary entries and complete recursive SCC
 or fused-wrapper context groups, reconstructs typed materials, owns immutable
 generation-local `CodeCtx` allocations, and retains each target in the existing
 scheduler-local JIT cache. Admission additionally requires the exact raw BEAM
-identity to be the module table's committed current generation. Ext-call-safe
-ordinary entries install through the existing per-MFA dispatch slot. Epoch
-reset retires complete ordinary, recursive, and fused publications on reload,
-delete, and purge. Admission that observes an epoch transition while binding a
-graph discards it and retries under the new epoch before retained text can be
-selected. Typed-hot fused binding also recomputes the exact native continuation
-sites from that raw module and the live BIF inventory through canonical SCC and
-typed-hot admission. Each retained wrapper remains the public entry and resume
-handle: it writes its fixed initial member only when the frame has no preseeded
-entry label, then calls the private fused body through its bound local context.
+source identity to match the identity recorded by the exact committed current
+generation selected from the module table. The source identity neither selects
+nor authorizes that generation. Ext-call-safe ordinary entries install through
+the existing per-MFA dispatch slot. Epoch reset retires complete ordinary,
+recursive, and fused publications on reload, delete, and purge. Admission that
+observes an epoch transition while binding a graph discards it and retries
+under the new epoch before retained text can be selected. Typed-hot fused
+binding also recomputes the exact native continuation sites from that raw
+module and the live BIF inventory through canonical SCC and typed-hot
+admission. Each retained wrapper remains the public entry and resume handle:
+it writes its fixed initial member only when the frame has no preseeded entry
+label, then calls the private fused body through its bound local context.
 Groups outside typed-hot admission receive no resume publication. A BIF
 mismatch, rejected entry, unsupported role, staged candidate, old generation,
 or absent artifact does not run retained text. Exact-artifact
@@ -1036,10 +1058,11 @@ This follows the pinned OTP scheduler boundary:
 `erts/emulator/beam/jit/x86/process_main.cpp` snapshots `FCALLS` on entry and
 subtracts the live counter at schedule-out. Focused retained-runtime coverage
 publishes the real compiled `trace_events:add/2` body for its exact raw-BEAM
-artifact and compares its budget delta with the same raw-BEAM generation
+artifact and compares its budget delta with the same raw source bytes
 represented by a BIF-incompatible artifact and executed through typed bytecode
-fallback. Admission rejection itself leaves the budget untouched, so fallback
-does not double-charge. A retained specialization miss likewise restores the
+fallback. Source equality is not a VM-generation identity. Admission rejection
+itself leaves the budget untouched, so fallback does not double-charge. A
+retained specialization miss likewise restores the
 original arguments and leaves the live process budget unchanged before typed
 bytecode replay, making that replay the sole owner of the executed-path charge.
 Focused recursive retained coverage maps the real finalized wrappers for
@@ -1069,15 +1092,15 @@ Epoch reset rejects a stale parked state before native entry or charging.
 
 A generated-release proof covers the exact self-tail contract across all three
 execution modes. Retained `callext_bif_loop:run/2` completes through AOT and
-crosses a 4,000-reduction scheduler slot. A raw-source-mismatched generation
-then runs seven zero-iteration calls through cold typed bytecode on one
-persistent scheduler; each matches a retained AOT zero-iteration reference.
-Its eighth call activates the dynamic JIT, crosses the scheduler slot, and
-matches the retained scheduler-scale result and exact reduction total. Static,
-dynamic, and cache-insertion counters prove the selected mode. Interpreted
-self-tail backedges contribute hotness observations, so the cold calls stop
-before the backedge rather than compiling during the first scheduler-scale
-invocation.
+crosses a 4,000-reduction scheduler slot. A distinct committed generation whose
+raw source does not match the retained artifact then runs seven zero-iteration
+calls through cold typed bytecode on one persistent scheduler; each matches a
+retained AOT zero-iteration reference. Its eighth call activates the dynamic
+JIT, crosses the scheduler slot, and matches the retained scheduler-scale
+result and exact reduction total. Static, dynamic, and cache-insertion counters
+prove the selected mode. Interpreted self-tail backedges contribute hotness
+observations, so the cold calls stop before the backedge rather than compiling
+during the first scheduler-scale invocation.
 
 A separate generated-release proof covers root ownership at the scheduler GC
 boundary. Retained `alloc_pressure_probe:build/2` carries its growing list in

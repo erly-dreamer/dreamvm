@@ -3,6 +3,14 @@
 Status: Accepted (module-miss path implemented; remaining authorities listed below)
 Date: 2026-07-15
 
+Amended 2026-08-08 by ADR 0042: native lifetime authority begins only after
+the complete transaction below. A durable committed-generation seal is
+created after commit, dispatch registration, module-generation increment, and
+code-cache epoch bump all succeed. A later native publisher must consume a
+one-shot binding open minted from that seal; a candidate identity or raw source
+digest cannot substitute for it. This amendment selects the future handoff and
+does not claim that the seal or binding-open types are implemented.
+
 Relates to: ADR 0010 (runtime code paths), ADR 0014 (shared state across
 scheduler siblings), and ADR 0008 (OTP differential testing).
 
@@ -68,6 +76,16 @@ NIF-interception bookkeeping runs during commit before the dispatch lock is
 acquired; it therefore cannot re-enter while both locks are held. Readers see
 either the old generation or the new one: code-server readers remain blocked
 until scheduler dispatch is published.
+
+Only after the module-generation increment and code-cache epoch bump complete
+may the scheduler transaction expose a durable committed-generation seal. The
+seal is VM-local and fresh for every successful transaction, including two
+loads of identical bytes. A native publication request later consumes a
+non-cloneable, one-shot binding open minted for that exact sealed current or
+old generation. Its final consumption revalidates generation and lifecycle,
+so compilation can remain outside the locks without allowing a late result to
+publish over replacement or purge. ADR 0042 owns the complete text, product,
+binding, fallback, and evidence contract.
 
 An immediate compatibility loader may finish while a coordinated worker is
 preparing the same module. The scheduler rechecks current code before staging;

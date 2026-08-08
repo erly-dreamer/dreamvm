@@ -48,6 +48,9 @@ Accepted decisions that define this contract include:
   polling and destruction stay on the fiber's home thread.
 - [ADR 0034](../decisions/0034-scheduler-owned-code-load-transactions.md):
   scheduler-triggered module misses use token-bound, VM-wide load flights.
+- [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md):
+  the complete load transaction seals one VM generation before any later
+  one-shot native binding open.
 
 ## Ownership boundaries
 
@@ -134,6 +137,15 @@ Preparation drops the full decoded module after lowering and carries only the
 lowered executable plus `LoadedModuleInfo` into publication.
 See ADR 0034 for the loader entry points that still use the transitional
 immediate path and its explicit pending-authority conflict.
+
+The selected native lifetime handoff begins only after commit, NIF bookkeeping,
+dispatch registration, module-generation increment, and code-cache epoch bump
+all complete. That full transaction may then expose a fresh VM-local committed
+generation seal. A later native publisher requests a non-cloneable, one-shot
+binding open for one sealed callable current or old generation; final
+consumption revalidates generation and lifecycle. Raw source or artifact
+digests never substitute for that authority. These seal and open capabilities
+are C4 contract, not current implementation.
 
 Explicit filesystem-backed `code:*` calls use a second VM-wide coordination
 lane with the same ownership rule. The interpreter submits a normalized
@@ -568,23 +580,22 @@ and deletion prerequisites are in the
 [owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md).
 
 The first production consumer remains post-term work. It begins only after
-production authorities agree on `execution-word-v1`, `object-header-v1`,
-`region-set-v1`, `root-inventory-adapter-v1`, `fragment-v1`, and
-`external-manifest-v1`. That slice promotes one scheduler-thread-bound
-`RunLease`, lends one scheduler-local `ExecutionWord` X bank and one exact
-`ExecutionWord` activation spill, and routes one collecting helper through a
-borrowed execution capability. Its dynamic native segment replaces the
-owner-minted zero for `RootCategory::NativeStatepoint` through
-`root-inventory-adapter-v1` under that same lease. A forced moving collection
-must rewrite and reload every published root. External words and later typed
-exits retain exact `RegionSet` attachments and Fragment-manifest pins rather
-than forming a parallel native owner or root authority. The
+ADR 0041's term and storage authorities exist in production. That slice
+promotes one scheduler-thread-bound `RunLease`, lends one scheduler-local
+execution-word X bank and one exact activation spill, and routes one collecting
+helper through a borrowed execution capability. Its dynamic native segment
+enters ADR 0041's root authority under that same lease. A forced moving
+collection must rewrite and reload every published root. External words and
+later typed exits retain their exact selected storage owners rather than
+forming a parallel native owner or root authority. The
 representation-global and per-definition native gates stay closed, and the
 fixture harness does not enter generated text. Typed exits, suspension,
 re-entry, and migration of descriptor-bound native state remain later slices.
 The
 [native statepoint kernel](../design/native/native-statepoint-kernel.md) owns
-the cross-crate ordering and bridge-deletion ledger.
+the cross-crate ordering and statepoint bridge ledger. The
+[native execution contract](../design/native/native-execution-contract.md)
+owns exact product selection and generation binding.
 
 Run it with:
 

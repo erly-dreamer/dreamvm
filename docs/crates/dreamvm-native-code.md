@@ -3,6 +3,10 @@
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
 authoritative for the crate's contract.
+The selected
+[native execution contract](../design/native/native-execution-contract.md)
+defines the later executable-product and generation-binding join. It changes
+no current crate implementation or public AOT status.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -86,6 +90,35 @@ native code.
   and digest before returning a validated registration value. No process-wide
   registry is installed by this crate.
 
+## Selected C0 execution-product ownership
+
+ADR 0042 assigns this crate the future backend-neutral vocabulary for a closed
+`NativeExecutionProduct` and artifact-key-v2. The names in this section are
+selected continuation work, not implemented API or current definition-of-done
+completion.
+
+- `LegacyOwningAbi12` is the only executable product. Native ABI major 2 and
+  `ExecutionWordV1` are reservations without an exact minor, provider-layout,
+  statepoint, serialized, or executable tuple.
+- Executable selection requires exact product equality before concrete
+  `AbiHeader` prefix validation. Same-major, newer-minor layout support cannot
+  cross a product boundary.
+- Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
+  complete key and remains the sole owner of one `ArtifactAbiRequirements`
+  record; the key does not duplicate runtime/code/frame prefix requirements.
+- The rejection-only statepoint audit is not a canonical statepoint
+  fingerprint. No zero, empty, optional, or sentinel placeholder enters the
+  product or key.
+- ADR 0041's term-storage owners are transitive runtime admission gates, not
+  persistent axes unless later lowering makes one code-affecting.
+- Key-v1, absent, stale, inactive, and unsupported artifacts use typed
+  non-native fallback. Malformed or duplicate artifacts claiming the exact
+  current key-v2/manifest-v1 product fail catalog validation.
+
+This crate owns none of `CommittedGenerationSeal`, `BindingOpen`,
+`CodeBinding`, or their VM-local identities. It supplies value-only product,
+key, manifest, and descriptor inputs to their runtime owners.
+
 ## Out of scope
 
 ### Out of domain
@@ -111,7 +144,9 @@ native code.
   consumer proves the minimum common layout would freeze adapter details. The
   current 1.2 ABI is a size-negotiated extension: an older prefix requirement
   accepts a larger compatible context, while new code rejects an older or
-  truncated context.
+  truncated context. ADR 0042 names that exact executable product
+  `LegacyOwningAbi12`. Prefix support applies only after exact product equality
+  and does not authorize ABI major 2 or `ExecutionWordV1`.
 - Generated builds construct and retain this crate's inert descriptors under
   dead stripping and validate them at executable startup. The Cranelift
   adapter now reconciles their BIF inventory and binds the ordinary
@@ -138,9 +173,9 @@ native code.
 - The helper ABI has one canonical fingerprint over its version, dense
   ordinals, and signature identifiers. Function addresses and Rust symbol
   names never participate.
-- A persistent key accepts raw BEAM identity, rejects Synthetic identity, and
-  canonically covers every code-, target-, runtime-, and cost-relevant
-  dimension accepted by ADR 0038.
+- The current artifact-key-v1 accepts raw BEAM identity, rejects Synthetic
+  identity, and canonically covers every code-, target-, runtime-, and
+  cost-relevant dimension accepted by ADR 0038.
 - Canonical encoding and digest tests are insensitive to map/set insertion
   order and allocation addresses, and sensitive to target/ISA changes.
 - A manifest retains the complete persistent key and binds it to the exact

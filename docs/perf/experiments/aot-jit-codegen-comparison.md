@@ -132,8 +132,8 @@ do not force JIT hotness or AOT reproducibility into the other tier.
 
 ## Exact reproducible comparison contract
 
-One record covers one optimization question, one raw module generation, one
-typed native definition, and one candidate change. A broad dump of every
+One record covers one optimization question, one exact raw source identity,
+one typed native definition, and one candidate change. A broad dump of every
 module is not an experiment.
 
 ### Subject identity
@@ -290,8 +290,8 @@ native activation proof, and dynamic evidence.
 The diagnostic record distinguishes three evidence classes:
 
 1. **Verified bytecode facts.** Loader or lowering analysis proves the fact
-   from the exact raw BEAM generation. These facts may remove redundant checks
-   when the proof remains valid at every entry and merge.
+   from the exact raw BEAM source. These facts may remove redundant checks when
+   the proof remains valid at every entry and merge.
 2. **Exact-generation facts.** Assembly or whole-module analysis proves a fact
    only for one committed generation and its guarded call edges. The artifact
    and dispatch generation guards bound its use; reload never inherits it

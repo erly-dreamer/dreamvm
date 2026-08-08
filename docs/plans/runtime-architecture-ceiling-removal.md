@@ -43,7 +43,7 @@ shadow proof is never mistaken for a live consumer.
 | Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, attachments, and its exact external manifest. Its lifecycle covers mutable building, unique and explicitly shared sealed owners, attachment, integration, and retirement. Attachment retention is the core default. Public owned Rust terms are explicit boundary values, not the VM mailbox representation. | `OffHeapTerm` remains the generic detached owner across runtime subsystems. Fragment evidence is shadow-only. | Replace every generic detached `OffHeapTerm` boundary, prove the complete lifecycle and exactly-once manifest release, and defer chunking, segment layout and adoption, inline placement, and integration policy to measured continuation work. |
 | Process authority | A stable generation-stamped `ArrivalCell` admits work. One scheduler-local boxed resident owns process and task state. A non-cloneable `RunLease` grants exclusive activation. Owner-granted transfer moves that resident. | Move-only migration transport, `DemandCell`, and owner-grant authority are production-safe substrates. Scheduler selection, storage, wake, and transfer do not consume them yet. | Join the full PID-directory lifecycle, every ingress and control frontier, wake and park protocol, all transfer directions, and native quiescence to one resident owner. |
 | Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. | A shared static schema and verifier precursor exist. No production generated path consumes a runtime admission certificate. | Complete one real `gen_server` vertical, including nested and tail calls, same-process re-entry, parent continuation ownership, moving GC, migration, takeover, and Rust interop. |
-| Native code lifetime | Independently owned immutable `TextArtifact` storage is separate from VM-local generation semantics in `CodeBinding`. The first production text owner is VM-local and shared by that VM's schedulers. | A shadow lifetime tournament exists and current publication retains some binding authority. Per-scheduler compiler text, raw handles, address lookup, and retirement backstops remain. | Give every publication entry point exact binding transactions and leases, eliminate compile-per-scheduler text duplication, and prove reload, purge, tracing, shutdown, late compile, and two-VM isolation. |
+| Native code lifetime | Independently owned immutable `TextArtifact` storage is separate from VM-local generation semantics in `CodeBinding`. Exact closed-product equality precedes provider-prefix checks. A one-shot `BindingOpen` joins text to one fully committed generation. The first production text owner is VM-local and shared by that VM's schedulers. | ADR 0042 closes the product and binding contract, and a shadow lifetime tournament exists. `LegacyPerHookBindingV1`, per-scheduler compiler text, raw handles, address lookup, and retirement backstops remain. | Implement key-v2/manifest-v1 admission and late binding opens for every publication entry point, eliminate compile-per-scheduler text duplication, and prove current/old identical-byte generations, reload, purge, tracing, shutdown, stale compile, and two-VM isolation. |
 | Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, density packets, and unsafe evidence close correctness and representation gates. | Several precursor packets exist, but no integrated production packet spans the selected term, resident, statepoint, and binding authorities. | Pass the exact checkpoint gate in this plan, then run one full preflight and the quiet-host baseline. |
 
 The execution-word decision tightens the transitional contract described by
@@ -87,19 +87,24 @@ production authority before the authorities it consumes are real.
 
 ### C0: close contracts and inventories
 
-- [ ] Amend the term migration design and ADRs so the authoritative private
+- [x] Amend the term migration design and ADRs so the authoritative private
   execution word is `Copy` immediately, while legacy families live only in
   owner-level descriptors. Preserve the public `OwnedTerm` and borrowed-handle
-  API boundary.
-- [ ] Freeze versioned term-word, object-header, root-inventory, Fragment
-  authority and lifecycle, statepoint, private native ABI, and code-binding
-  schemas with fail-closed compatibility checks.
+  API boundary. ADR 0041 owns this closure.
+- [x] Freeze the selected schema ownership and compatibility boundaries. ADR
+  0041 owns term-word, object-header, root-inventory, and Fragment authority;
+  ADR 0042 owns the exact native execution product, key-v2/manifest-v1 split,
+  complete-generation seal, and late binding-open contract. The current
+  statepoint schema remains rejection-only, and no placeholder fingerprint or
+  ABI-major-2 product is selected.
 - [ ] Inventory every execution-word holder, detachment boundary, process
   ingress and control frontier, native publication entry point, and unsafe
   boundary. Give each temporary bridge one owner and the deletion row below.
-- [ ] Amend or supersede ADRs 0013, 0014, 0022, 0024, 0028, 0034, and 0038 as
-  their accepted production contracts change. Apply ADR 0009 afresh to the
-  replacement arena, resident transfer, and generated ABI.
+- [x] Amend ADRs 0013, 0024, 0028, 0034, and 0038 through ADRs 0041 and 0042
+  for the selected term and native contract corrections.
+- [ ] Amend or supersede ADRs 0014 and 0022 when process authority changes.
+  Apply ADR 0009 afresh to the replacement arena, resident transfer, and
+  generated ABI before their production adoption.
 
 ### C1: make the word, heap, roots, and first families authoritative
 
@@ -194,14 +199,25 @@ production authority before the authorities it consumes are real.
 
 ### C4: integrate production text and binding lifetime
 
+- [ ] Implement artifact-key-v2 selection with manifest-v1. Require exact
+  `NativeExecutionProduct` equality before the manifest's one
+  `ArtifactAbiRequirements` prefix check. Treat key-v1, absent, stale,
+  inactive, and unsupported products as typed non-native fallback; fail
+  malformed or duplicate exact current products before partial registration.
 - [ ] Give the backend independently owned and reclaimable text with exact
   committed-page, reserved-space, allocator, descriptor, and source-map
   accounting. A backend arena cannot be relabeled as independent ownership.
 - [ ] Add one bounded, non-evicting, VM-local text owner shared by all
   schedulers in that VM. One source no longer compiles or owns text once per
   scheduler. Host-wide sharing remains continuation work.
+- [ ] Mint a durable committed-generation seal only after the complete
+  scheduler transaction. Mint a non-cloneable, one-shot `BindingOpen` late for
+  one sealed callable current or old generation. Consumption revalidates the
+  binding table, VM, generation, lifecycle, route, exact product, and runtime
+  fingerprints before atomically publishing a complete binding.
 - [ ] Make `CodeBinding` the exact VM module-generation authority for literals,
   imports, helpers, dispatch, epochs, statepoint schema, and its text lease.
+  Give current and old separate bindings even for identical source bytes.
   Active, helper, suspended, parent-continuation, exit, statepoint, and exact
   literal-generation users retain typed binding leases.
 - [ ] Route ordinary loader publication, external-fun decode, host apply, spawn
@@ -211,11 +227,19 @@ production authority before the authorities it consumes are real.
   publication.
 - [ ] Prove current and old local calls, external and dynamic current calls,
   reload, soft and hard purge, tracing, deoptimization, shutdown, stale
-  publication, generation exhaustion, linked AOT, dynamic JIT, and two equal
-  module generations in separate VMs.
+  publication, generation and binding-open exhaustion, linked AOT, dynamic
+  JIT, two identical-byte generations in one VM, and identical text candidates
+  in separate VMs.
+- [ ] Delete `LegacyPerHookBindingV1` only after a real opened binding covers
+  every publication route and exact leases cover active and suspended uses.
 
 ### C5: complete one production native semantic vertical
 
+- [ ] Require a later ADR before generated publication. That ADR must select
+  one complete `ExecutionWord` native product with its exact ABI major/minor
+  and runtime, code, and frame provider tuple; canonical durable statepoint
+  fingerprint and verifier; persistent product discriminant; and fresh
+  ADR 0009 evidence for the replacement unsafe boundary.
 - [ ] Replace test-only compiler evidence with canonical data-only CFG,
   effect, liveness, source, and compiler execution IR authorities. AOT and JIT
   consume the same versioned statepoint schema and verifier.
@@ -266,7 +290,7 @@ owned by a deletion row. A growing generic compatibility layer stops the wave.
 | Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; exhaustive V1a process and completion carriers; remaining C2 durable owners; large nested HAMTs and deep backlogs; descriptor, persistent-store, backing, cache, snapshot, `Arc`, queue, attachment, and recipe accounting; accepted resident-mailbox size and indirection bound; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists; canonical production authority, complete boundary adoption, memory ledger, and mailbox-entry bound are missing. |
 | PID and resident | Loom lifecycle and reuse, fault injection, one-owner conservation, safe transfer proof, local-path counters, process-density slopes | Split process and task owners, duplicate home and route keying, by-value resident transfer | Layout, move-only transport, demand, and owner-grant substrates exist; production join is missing. |
 | Ingress, wake, transfer | All-frontier ordering, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | Bounded shadow proofs exist; complete frontier mapping and scheduler consumers are missing. |
-| Text and binding | Real independently reclaimable pages, lease conservation, reload and purge matrix, stale publication, two-VM collision, stopped-token density | Per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | Shadow lifetime protocol exists; backend ownership and production adoption are missing. |
+| Text and binding | Real independently reclaimable pages, key-v2/manifest-v1 classification, exact-product-before-prefix validation, malformed and duplicate current rejection, lease conservation, separate identical-byte current/old bindings, reload and purge matrix, stale publication, compatible two-VM text identity or candidates with distinct binding isolation, stopped-token density | `LegacyPerHookBindingV1`, per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | ADR 0042 closes the contract and the shadow lifetime protocol exists; backend ownership, late opened bindings, and production adoption are missing. |
 | Statepoint and roots | Descriptor mutation rejection, exact dynamic root and spill counters, forced movement, arbitrary inputs, all typed exits, panic and failure injection | Permanent 1,024-word process X widening, broad allocation-extent scanning on admitted code, untyped frame status paths | Static schema precursor exists; runtime certificate and consumer are missing. |
 | Calls and re-entry | Nested and tail call fixtures, parent and child moving GC, yield, migration, exception, tracing, reload and purge while retained | Machine-stack-bound semantic continuation, bespoke recursion and re-entry status, whole-region replay | Detailed protocol is selected; same-process parent continuation is not implemented. |
 | Correctness and density | Independent interpreter state differential, real pinned-OTP differential, 10K and 100K process rows, safe-host increasing counts, one-VM and two-VM memory | Additive shadow owners and fixed per-process native storage | Several component packets exist; the integrated packet is missing. |

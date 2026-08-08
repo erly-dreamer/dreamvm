@@ -2,6 +2,12 @@
 
 Status: accepted (2026-07-02)
 
+Amended 2026-08-08 by ADR 0042: the evidence-backed default applies only to
+the closed `LegacyOwningAbi12` execution product. It does not authorize native
+ABI major 2, the reserved `ExecutionWordV1` family, or any replacement unsafe
+boundary. A replacement requires fresh ADR 0009 evidence before activation or
+a default-on decision.
+
 Amends ADR 0009's default-off posture for ONE feature: the `dreamvm-cli`
 `unsafe-jit` feature (the type-specializing Cranelift leaf/loop/recursion JIT)
 joins the binary's default feature set. Builds on ADR 0009 section 5 (the
@@ -73,6 +79,9 @@ can meet.
 - Future JIT increments (mutual recursion, further Tier-2 ops) land behind the
   same admission gates on what is now the default path: the correctness bar
   per increment is unchanged (the 4-part gate pattern).
+- `AbiHeader` prefix compatibility inside the legacy product cannot extend
+  this evidence to another execution product. Exact product equality is a
+  separate prerequisite under ADR 0042.
 - If a regression class surfaces that the acceptance battery + equivalence
   suite did not catch, the flip is a one-line revert; pre-1.0 there is no
   compat obligation on build flags.

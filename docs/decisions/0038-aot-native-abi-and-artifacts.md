@@ -8,6 +8,13 @@ includes one versioned, owned, bounded, rejection-only backend-dataflow audit
 packet at the opt-in stopped-boundary observation seam. This amendment changes
 no native entry ABI, persistent artifact, or runtime admission.
 
+Amended 2026-08-08 by ADR 0042: executable compatibility now requires exact
+closed `NativeExecutionProduct` equality before concrete `AbiHeader` prefix
+validation. `LegacyOwningAbi12` is the only executable product. Persistent
+execution requires artifact-key-v2 with manifest-v1; key-v1 cannot express the
+selected product and is inactive for executable selection. This amendment
+changes no current code or product activation.
+
 Relates to: ADR 0005 (scope before dependents), ADR 0008 (BEAM
 compatibility), ADR 0009 and 0024 (the native-execution unsafe boundary), ADR
 0032 (`dreamvm build` assembly and trust), and ADR 0034 (scheduler-owned code
@@ -83,6 +90,13 @@ target is an immutable pair of native entry and generation-specific `CodeCtx`;
 publication must make the pair visible atomically rather than updating entry
 and context independently.
 
+The header rule negotiates a concrete layout prefix only after the producer,
+artifact, and runtime have selected the exact same execution product. A
+same-major, newer-minor, larger provider cannot make a different product
+compatible. Native ABI major 2 and `ExecutionWordV1` are reserved by ADR 0042,
+but this decision selects no exact provider tuple or executable encoding for
+them.
+
 The foundation crate describes this contract and the opaque pointer types. It
 does not define the concrete runtime layouts yet: those fields must be derived
 while replacing every embedded process address in the existing lowering, not
@@ -119,10 +133,11 @@ The JIT has a separate process-unique batch namespace. That namespace permits
 recompilation and hot reload in one long-lived `JITModule`, but is adapter
 policy and never enters an object, manifest, or cache identity.
 
-### Exact persistent key
+### Exact persistent key v1
 
-`PersistentArtifactKey` is constructed only from a raw BEAM identity and owns
-all inputs that may alter emitted code or its runtime contract:
+The current `PersistentArtifactKey` encoding, artifact-key-v1, is constructed
+only from a raw BEAM identity and owns all inputs that may alter emitted code
+or its runtime contract:
 
 - native ABI, artifact-key/manifest, lowering, helper, dispatch, admission,
   deopt, continuation, and cost-lowering schema versions;
@@ -136,16 +151,29 @@ all inputs that may alter emitted code or its runtime contract:
 - ordered runtime features and capabilities; and
 - helper-table and BIF-inventory ABI fingerprints.
 
-The key has one canonical length-prefixed binary encoding and a SHA-256 digest
-over those bytes. Sets and maps are stored in ordered collections before
-encoding. Serializable key types contain values only: no native entry,
-pointer, `usize`, epoch address, dispatch-slot address, or allocation identity
-is representable.
+Artifact-key-v1 has one canonical length-prefixed binary encoding and a SHA-256
+digest over those bytes. Sets and maps are stored in ordered collections before
+encoding. Serializable key types contain values only: no native entry, pointer,
+`usize`, epoch address, dispatch-slot address, or allocation identity is
+representable.
 
 Instruction reduction costs are currently constants in some JIT lowering, so
-the cost-lowering schema is a key dimension. Costs obtained dynamically from
-the runtime BIF/NIF table remain runtime provenance rather than artifact-key
-input unless a later compiler starts embedding their values.
+the cost-lowering schema is an artifact-key-v1 dimension. Costs obtained
+dynamically from the runtime BIF/NIF table remain runtime provenance rather
+than artifact-key input unless a later compiler starts embedding their values.
+
+ADR 0042 replaces executable persistent selection with artifact-key-v2 while
+retaining manifest-v1. Key-v2 replaces the old independent product and
+native-ABI selection with one sealed `NativeExecutionProduct` identity; it does
+not add that identity beside the old selectors. The manifest-v1
+`ArtifactAbiRequirements` remains a concrete runtime/code/frame layout-prefix
+requirement only. It neither selects a product nor appears in key-v2. Only
+VM-neutral inputs that can change emitted code or its immutable runtime contract
+are persistent axes. ADR 0041's `RegionSet`, Fragment, external ownership, and
+literal-lifetime schemas remain transitive runtime admission gates unless later
+lowering embeds one of them, at which point the key and product must be
+reevaluated. Key-v1 artifacts remain inspectable evidence but cannot establish
+executable compatibility by passing their ABI headers.
 
 ### Target support starts narrow
 
@@ -189,6 +217,13 @@ scheduler continues to own committed dispatch publication. A staged
 `on_load` candidate must not become AOT-eligible before its transaction
 commits. Old and current raw-BEAM identities may both remain bound while frames
 of both generations are live.
+
+Raw-BEAM identity is source provenance, not a VM generation. The durable
+generation seal exists only after the scheduler completes code-server commit,
+dispatch registration, the module-generation increment, and the code-cache
+epoch bump. Current and old generations receive separate VM-local bindings
+even when they share source bytes and immutable text. Native publication uses
+the later one-shot binding-open protocol selected by ADR 0042.
 
 Parked native continuations remain pointer-free: they retain logical state and
 the exact `Arc<DreamModule>`, not a native entry or `CodeCtx`. After
@@ -257,8 +292,10 @@ and deployment material. Until then, those files are deliberately unchanged.
 2. Make Cranelift emission generic over `cranelift_module::Module` while
    leaving JIT finalization and pointer extraction in a JIT adapter.
 3. Replace embedded literals, table addresses, epochs, dispatch slots, and
-   helper addresses with context-relative identities; make runtime JIT keys
-   generation-specific. This step is implemented.
+   helper addresses with context-relative identities. Keep VM-neutral body
+   reuse separate from the generation-specific binding selected by ADR 0042.
+   The address removal is implemented in the legacy bridge; the replacement
+   binding is C4 work.
 4. Add deterministic `cranelift-object` emission and object/manifest
    inspection tests.
 5. Link and retain artifacts through generated `dreamvm build` crates.
@@ -283,6 +320,13 @@ constructed synthetic modules cannot alias. Old and current generations can
 coexist in one post-reload epoch. Only the exact live module-table generation
 may populate the MFA dispatch slot, and retirement compare-clears only the
 pointer it owns, so old activity cannot erase or replace current dispatch.
+
+That implemented cache identity is part of the `LegacyPerHookBindingV1`
+bridge named by ADR 0042. A raw source identity remains VM-neutral and does not
+become a committed generation identity. C4 replaces the bridge with separate
+late-opened bindings for current and old generations, including when their raw
+bytes are identical; it may still share a compatible `TextArtifact` between
+those bindings.
 
 The address-removal audit for step 3 is now exact:
 
@@ -381,6 +425,9 @@ one and focused link evidence.
   `JITModule` or process addresses part of a durable ABI.
 - Exact source and compiler/runtime fingerprints make stale artifact reuse a
   typed cache miss rather than silent wrong code.
+- Exact current key-v2/manifest-v1 corruption or duplicate identity is a fatal
+  catalog error, while absent, stale, inactive, and unsupported products use
+  typed non-native fallback without partial binding.
 - The ABI deliberately gains version fields and indirect helper calls. That
   costs some implementation work and possibly a small call overhead, but it
   makes statically compiled code bindable across VM instances and module
