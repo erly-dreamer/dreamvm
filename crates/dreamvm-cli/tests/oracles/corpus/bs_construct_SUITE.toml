@@ -100,52 +100,52 @@ name = "bs_construct_SUITE"
 case = "bad_append"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+An invalid bit-syntax append must raise; DREAM returned <<0,0:1>>.
 """
 
 [[suite.divergence]]
 case = "bs_append_offheap"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Raises the internal message "missing binary in erts_bs_private_append" as a BEAM error, so an off-heap append path is reached in a state it does not expect.
 """
 
 [[suite.divergence]]
 case = "error_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Part of the 33 BIF error_info mismatches already in the register; this suite covers the bit-syntax BIFs' share.
 """
 
 [[suite.divergence]]
 case = "reductions"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
 """
 
 [[suite.divergence]]
 case = "system_limit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+A construction past the size limit must raise system_limit; the badmatch shows DREAM produced a value instead.
 """
 
 [[suite.divergence]]
 case = "testf"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+did_not_fail_in_compiled_code: a bit-syntax construction that must raise in compiled code succeeds on DREAM. The case exists to check the compiled path enforces the same errors the interpreter does.
 """

@@ -50,7 +50,7 @@ name = "guard_SUITE"
 case = "type_tests"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "Intentional deviation"
 note = """
-
+DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry -- OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 """

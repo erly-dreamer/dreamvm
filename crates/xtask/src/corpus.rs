@@ -270,28 +270,43 @@ fn run_suite(
             c
         }
     };
-    // A private epmd on a free port, torn down with the run. The suites
-    // register node names, so sharing the host's epmd would let two corpus
-    // runs -- or a corpus run and an unrelated node -- collide on a name. The
+    // A private epmd on a free port, torn down with the run, for the suites
+    // that need one. Sharing the host's epmd would let two corpus runs -- or a
+    // corpus run and an unrelated node -- collide on a registered name. The
     // recipe is the one `dream_ct_peer_diff` already proves works.
-    let epmd_port = dreamvm_test_toolchain::free_port();
-    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::from_installation(&otp, epmd_port)
-        .map_err(|e| e.to_string())?;
+    let needs_distribution =
+        suite_needs_distribution(&read_source(&suite_dir.join(format!("{suite}.erl")))?);
+    let epmd = if needs_distribution {
+        let port = dreamvm_test_toolchain::free_port();
+        let guard = dreamvm_test_toolchain::SpawnedEpmd::from_installation(&otp, port)
+            .map_err(|e| e.to_string())?;
+        Some((guard, port))
+    } else {
+        None
+    };
     // Distinct per engine so the two runs of the same suite never share a node
     // name, and per suite so concurrent suites do not either.
-    let node_name = format!(
-        "corpus_{}_{}",
-        sanitise_node_part(suite),
-        engine_label(engine)
-    );
+    let node_name = if needs_distribution {
+        format!(
+            "corpus_{}_{}",
+            sanitise_node_part(suite),
+            engine_label(engine)
+        )
+    } else {
+        // Tells the driver to stay non-distributed.
+        "-".to_owned()
+    };
     command
         .arg(&work)
         .arg(suite)
         .arg(work.join("logs"))
         .arg(&node_name)
         .arg(CORPUS_COOKIE)
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("ERL_FLAGS", format!("-setcookie {CORPUS_COOKIE}"))
+        .envs(
+            epmd.as_ref()
+                .map(|(_, port)| ("ERL_EPMD_PORT", port.to_string())),
+        )
+        .envs(needs_distribution.then(|| ("ERL_FLAGS", format!("-setcookie {CORPUS_COOKIE}"))))
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
         // Equalise the launcher identity across engines. `erlexec` reads
@@ -331,6 +346,32 @@ fn sanitise_node_part(suite: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+/// Whether a suite needs a distributed origin.
+///
+/// Starting distribution unconditionally is not free: a suite that never asks
+/// for a peer still ends up with `net_kernel`, `rpc` and `socket_registry`
+/// alive, and DREAM then fails to halt -- `driver wedged after the run queue
+/// drained` -- taking the whole run down after every case has already passed.
+/// `op_SUITE`, `small_SUITE`, `list_bif_SUITE` and `num_bif_SUITE` all
+/// complete cleanly without it and all wedge with it, verified by running the
+/// same work directory both ways.
+///
+/// So distribution is opt-in per suite, driven by what the suite actually
+/// reaches for. That is also the smaller setup for the suites that need none.
+///
+/// The wedge itself is a DREAM defect and is recorded as one; this only stops
+/// the harness provoking it where the suite never asked for distribution.
+fn suite_needs_distribution(source: &str) -> bool {
+    const MARKERS: [&str; 5] = [
+        "?CT_PEER",
+        "peer:start",
+        "test_server:start_node",
+        "?START_NODE",
+        "ct_slave:",
+    ];
+    MARKERS.iter().any(|marker| source.contains(marker))
 }
 
 /// Read per-case verdicts out of CT's own `suite.log`.
@@ -787,6 +828,9 @@ main([Dir, Suite, LogDir, NodeName, Cookie]) ->
     io:format("ct_result|~p~n", [R]),
     halt(0).
 
+start_distribution("-", _Cookie) ->
+    %% This suite never reaches for a peer, so it runs non-distributed.
+    ok;
 start_distribution(NodeName, _Cookie) ->
     %% The cookie arrives as `-setcookie` in ERL_FLAGS, so it is already in
     %% place when the VM starts -- exactly how a real launcher supplies it.

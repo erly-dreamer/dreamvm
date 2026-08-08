@@ -219,7 +219,7 @@ transitive identifier scan rather than a `_lib` naming convention,
 child against a budget the baseline records. That last one was not theoretical
 — two suites have already exceeded their timetrap under host load.
 
-Nine parity gaps were found and fixed from the harvest: the
+Ten parity gaps were found and fixed from the harvest: the
 `'$handle_undefined_function'/2` hook, `progname`'s shape, `re`'s `dupnames`
 (which had been hiding every doctest in every suite), `string:to_float`'s comma
 separator and its exponent rollback, and `erts_debug:unaligned_bitstring/2` —
@@ -227,9 +227,10 @@ whose absence alone accounted for the three `binref` mismatches in
 `binary_module_SUITE`, several `num_bif_SUITE` cases, and every `make_unaligned`
 call across the corpus. Then, once the erts paths were reachable: `spawn/1,3`
 and friends silently truncating an improper argument list instead of raising
-`badarg`, and two defects in `rand:normal/0`'s ziggurat wedge -- shifted
+`badarg`, and two defects in `rand:normal/0`'s ziggurat wedge — shifted
 lookup tables (which panicked at one index and drew from a subtly wrong
-distribution at every other) and a double-applied sign on retries.
+distribution at every other) and a double-applied sign on retries; and `erlang:fun_to_list/1` not quoting
+atoms in the external-fun form.
 
 ## Known blockers found while harvesting
 
@@ -247,12 +248,36 @@ distribution at every other) and a double-applied sign on retries.
   truth, which is precisely what the classification discipline exists to
   prevent. Isolate the trigger, then re-record.
 
-- **Two suites wedge at their LAST case with `driver wedged after the run queue
-  drained`**, `binary_module_SUITE` and `num_bif_SUITE`. Every case before it
-  passes, `socket_registry` is parked in `Waiting`, and it predates the
-  distribution work, so it is a VM shutdown problem rather than a case failure
-  or a harness one. Neither suite can be baselined until it is fixed. Owned by
-  the runtime architecture program's surface, not this plan's.
+- **DREAM cannot halt cleanly once `net_kernel` has started under Common Test.**
+  `driver wedged after the run queue drained`, with `socket_registry` and `rpc`
+  parked, after every case has already passed. Isolated by running the same
+  work directory both ways: `op_SUITE` completes and exits 0 without
+  distribution and wedges with it. The harness now starts distribution only for
+  suites that reach for a peer, which unblocked `op_SUITE`, `small_SUITE`,
+  `list_bif_SUITE` and `num_bif_SUITE` — but the underlying defect is DREAM's
+  and is not fixed. A minimal `net_kernel:start` + `halt` does NOT reproduce it,
+  so something Common Test leaves running is part of it.
+
+- **`binary_module_SUITE` and `ref_SUITE` still cannot be baselined**, on a
+  different symptom: the run aborts on a slot budget rather than a wedge, and
+  no obvious candidate reproduces (every `binary_part` / `bin_to_list`
+  huge-index form, the `compile_pattern` bitstring rejections, and
+  `erlang:bump_reductions(10^7)` all answer exactly as OTP does).
+
+- **Runtime compilation exceeds CT timetraps.** `op_SUITE:complex_relop` and
+  `small_SUITE:test_bsr` both time out inside `compile:do_compile` — they build
+  and load a module per case through `merl`, and DREAM executing the OTP
+  compiler is slow enough to blow the trap. Well-attributed and consistent, and
+  an adoption signal in its own right: anything doing runtime compilation, which
+  includes several mocking libraries, hits the same path. Owned by the
+  performance and runtime-architecture programs.
+
+- **DREAM has no boot-time port.** OTP's `erlang:ports()` returns its
+  `forker` — the `erl_child_setup` helper it spawns to fork external processes
+  — and DREAM spawns them directly from Rust, so it returns `[]`.
+  `guard_SUITE:type_tests`, `fun_SUITE:ordering` and `fun_SUITE:fun_to_port`
+  all fail on `hd(erlang:ports())`. Classified as an intentional deviation:
+  synthesising a phantom port to satisfy `hd/1` would be a false-parity mock.
 
 - **`binary:replace/3,4` does not accept a fun replacement**, where OTP calls
   it. Recorded as a parity-register row. The in-code justification used to read
@@ -263,8 +288,8 @@ distribution at every other) and a double-applied sign on retries.
 
 - **Two suites are timing-marginal rather than wrong.** `queue_SUITE:oops` and
   `dict_SUITE:store` both exceeded their timetrap under host load and passed on
-  a quiet host. That is the review's predicted hazard -- a baseline recording a
-  flaky verdict as fact -- reached within an hour of the tier scaling up. It
+  a quiet host. That is the review's predicted hazard — a baseline recording a
+  flaky verdict as fact — reached within an hour of the tier scaling up. It
   argues for the per-suite budget landing before the widening, which it did.
 
 ## Guardrails
