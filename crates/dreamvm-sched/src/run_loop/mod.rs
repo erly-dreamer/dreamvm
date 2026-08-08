@@ -237,6 +237,14 @@ struct RunningGcSnapshot {
     /// limit. Read here so the `will_gc` prediction can mirror the later
     /// boundary decision without re-borrowing the process.
     binary_vheap_full: bool,
+    /// Old-generation occupancy, read alongside `heap_before_gc` so the
+    /// fresh-heap reservation test below can be settled before the collection
+    /// rather than inside the `proc` borrow.
+    old_before_gc: usize,
+    /// Whether a minor pass would escalate to a full sweep. Read here so the
+    /// sweep KIND is known before the `gc_*_start` trace event is emitted,
+    /// mirroring OTP's decide-then-trace order (`erl_gc.c:800`).
+    minor_escalates: bool,
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
     tracer: Option<DreamPid>,
@@ -268,6 +276,8 @@ impl Default for RunningGcSnapshot {
             heap_before_gc: 0,
             young_limit: usize::MAX,
             binary_vheap_full: false,
+            old_before_gc: 0,
+            minor_escalates: false,
             gc_request: None,
             trace_flags: 0,
             tracer: None,
@@ -3124,6 +3134,8 @@ impl Scheduler {
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
                         binary_vheap_full: p.heap.binary_vheap_full(),
+                        old_before_gc: p.heap.old_len(),
+                        minor_escalates: p.heap.minor_escalates_to_major(),
                         gc_request: p.flags.gc_request,
                         // Masked by `sensitive` so the `gc_minor/major` trace
                         // events are suppressed for a sensitive process, matching
@@ -3166,11 +3178,11 @@ impl Scheduler {
                     (tracer, gc_snapshot.heap_before_gc)
                 };
 
-                // OTP: `trace_gc(p, am_gc_minor_start, ...)` fires BEFORE the GC
-                // sweep (erl_trace.c:1439).  DREAM emits `gc_minor_start` here,
-                // before the proc borrow block that runs `gc_minor`, so tracer
-                // processes observe the correct causal ordering: start arrives
-                // before the GC pause, end arrives after.
+                // OTP: `trace_gc(p, am_gc_*_start, ...)` fires BEFORE the GC
+                // sweep (erl_trace.c:1439).  DREAM emits the start event here,
+                // before the proc borrow block that runs the collection, so
+                // tracer processes observe the correct causal ordering: start
+                // arrives before the GC pause, end arrives after.
                 //
                 // `will_gc` exactly mirrors the later boundary decision so the
                 // start/end trace pair stays balanced. The arena reads physical
@@ -3195,6 +3207,33 @@ impl Scheduler {
                     || gc_snapshot.gc_request.is_some()
                     || predicted_heap_full
                     || gc_snapshot.binary_vheap_full;
+                // A fresh OTP process has no old generation or mature young
+                // data. A heap reservation that does not fit takes the full-
+                // sweep resize path, leaving `minor_gcs` at zero and avoiding
+                // an empty old generation. Settled from the snapshot rather
+                // than re-read inside the `proc` borrow so the trace tag and
+                // the collection cannot be decided from two different states
+                // (the start event itself can allocate into a self-tracing
+                // process's heap).
+                let reservation_on_empty_heap = heap_capacity_request.is_some()
+                    && gc_snapshot.heap_before_gc == 0
+                    && gc_snapshot.old_before_gc == 0;
+                // OTP tests which kind of collection to run BEFORE it emits the
+                // start event -- `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
+                // F_NEED_FULLSWEEP)` selects the branch, and `am_gc_minor_start`
+                // / `am_gc_major_start` are emitted inside it (`erl_gc.c:800`,
+                // `:827`). DREAM mirrors that: every input to the branch is
+                // heap state the sweep has not touched yet, so the kind is
+                // known here. `minor_escalates` is `ProcessHeap`'s own
+                // escalation predicate, the same call `gc_minor_roots` makes as
+                // its first act, which is what keeps the tag and the sweep from
+                // disagreeing.
+                let explicit_major = matches!(
+                    gc_snapshot.gc_request,
+                    Some(dreamvm_process::GcRequest::Major)
+                );
+                let major_sweep =
+                    explicit_major || reservation_on_empty_heap || gc_snapshot.minor_escalates;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     // OTP's `wordsize` on a `gc_*_start` event is `need` -- the
@@ -3208,7 +3247,11 @@ impl Scheduler {
                         &mut self.kernel.table,
                         &erl_pid,
                         tracer_pid,
-                        "gc_minor_start",
+                        if major_sweep {
+                            "gc_major_start"
+                        } else {
+                            "gc_minor_start"
+                        },
                         heap_capacity_request.unwrap_or(0),
                         &gc_snapshot.gc_info,
                     );
@@ -3393,13 +3436,6 @@ impl Scheduler {
                         ) {
                             break 'gc_scope false;
                         }
-                        // A fresh OTP process has no old generation or mature
-                        // young data. A heap reservation that does not fit takes
-                        // the full-sweep resize path, leaving `minor_gcs` at zero
-                        // and avoiding an empty old generation.
-                        let reservation_on_empty_heap = heap_capacity_request.is_some()
-                            && proc.heap.young_len() == 0
-                            && proc.heap.old_len() == 0;
                         let current_stack_words = task.interp.stack_words;
                         // The arena reaches this point only on a collecting
                         // slot. Declare every exact typed segment now, after the
@@ -3514,14 +3550,16 @@ impl Scheduler {
                                 }
                                 Restore
                             };
-                            let stats =
-                                if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major))
-                                    || reservation_on_empty_heap
-                                {
-                                    proc_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
-                                } else {
-                                    proc_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
-                                };
+                            // The kind was settled before the start trace event
+                            // (see `major_sweep`). Route the two legs that
+                            // sweep unconditionally here; the remaining leg is
+                            // `minor_escalates`, which `gc_minor_roots` applies
+                            // itself so its escalation stays counted as one.
+                            let stats = if explicit_major || reservation_on_empty_heap {
+                                proc_heap.gc_major_roots(inventory.rootset_mut(), Some(&hook))
+                            } else {
+                                proc_heap.gc_minor_roots(inventory.rootset_mut(), Some(&hook))
+                            };
                             let current_stack_need = current_stack_words
                                 .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
                             let non_heap_need =
@@ -3830,13 +3868,16 @@ impl Scheduler {
                     }
                 }
 
-                // Chain B: emit gc_minor_end now that the proc borrow is released
-                // and we can call `table.send()`.
+                // Chain B: emit the gc end event now that the proc borrow is
+                // released and we can call `table.send()`.
                 //
-                // OTP: `trace_gc(p, am_gc_minor_end, ...)` fires AFTER the GC
-                // sweep (erl_trace.c:1439).  `gc_minor_start` was already emitted
-                // BEFORE the proc borrow block above, so tracer processes see the
-                // correct causal ordering: start before the pause, end after.
+                // OTP: `trace_gc(p, gc_trace_end_tag, ...)` fires AFTER the GC
+                // sweep (erl_trace.c:1439).  The matching start event was already
+                // emitted BEFORE the proc borrow block above, so tracer processes
+                // see the correct causal ordering: start before the pause, end
+                // after. `gc_trace_end_tag` is set on the branch that actually
+                // ran (`erl_gc.c:822`, `:835`); `major_sweep` is that same branch
+                // decision, so the pair is always minor/minor or major/major.
                 if did_gc_cell.get()
                     && let Some(tracer_pid) = &gc_tracer
                 {
@@ -3867,7 +3908,11 @@ impl Scheduler {
                         &mut self.kernel.table,
                         &erl_pid,
                         tracer_pid,
-                        "gc_minor_end",
+                        if major_sweep {
+                            "gc_major_end"
+                        } else {
+                            "gc_minor_end"
+                        },
                         reclaimed,
                         &after,
                     );

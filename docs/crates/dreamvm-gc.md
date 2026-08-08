@@ -279,10 +279,15 @@ nor the `Rootset` contract. See the
 ## Collection and sizing
 
 A minor collection promotes live young data to old space. It escalates to a
-major collection when old space is full or `max_minor_gcs` has been reached. A
-major collection places all survivors in fresh young space, frees old space,
-and resets the minor counter. Hibernate uses the major path, runs resource
-cleanup, and then shrinks young space to `max(INITIAL_HEAP_SIZE, live + 1)`.
+major collection when old space is full or `max_minor_gcs` has been reached.
+`minor_escalates_to_major` is that condition as a standalone predicate: the
+minor entry points apply it as their first act, and a caller that must name the
+collection kind before the sweep starts — the scheduler choosing between
+`gc_minor_start` and `gc_major_start` for the trace stream — reads the same
+predicate, so the two cannot disagree. A major collection places all survivors
+in fresh young space, frees old space, and resets the minor counter. Hibernate
+uses the major path, runs resource cleanup, and then shrinks young space to
+`max(INITIAL_HEAP_SIZE, live + 1)`.
 For the arena collector, `live` is physical BEAM-word occupancy rather than
 the number of cons cells.
 

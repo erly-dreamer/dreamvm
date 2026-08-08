@@ -724,19 +724,23 @@ fn exit_trace_event_emitted() {
 }
 
 // ---------------------------------------------------------------------------
-// gc trace: TRACE_GC (gc_minor_start / gc_minor_end pair)
+// gc trace: TRACE_GC (gc_major_start / gc_major_end pair)
 // ---------------------------------------------------------------------------
 
-/// The GC trace emits `{trace, Pid, gc_minor_start, Info}` and
-/// `{trace, Pid, gc_minor_end, Info}` around each minor GC cycle.
+/// The GC trace emits `{trace, Pid, gc_major_start, Info}` and
+/// `{trace, Pid, gc_major_end, Info}` around each collection this fixture runs.
 ///
 /// Strategy: run `trace_events:do_gc/0` which calls `erlang:garbage_collect/0`,
 /// set TRACE_GC, check the tracer receives BOTH events.
 ///
+/// The tags are `major`, not `minor`: `erlang:garbage_collect/0` is
+/// `erts_internal:garbage_collect(major)`, which sets `F_NEED_FULLSWEEP` and so
+/// takes OTP's `do_major_collection` branch (`bif.c:4071`, `erl_gc.c:827`).
+///
 /// Since the tracer only waits for ONE message (the `spawn_tracer_process`
 /// helper), we have to modify the test to use a tracer that collects two
 /// messages. We verify that at least one of the two gc events lands -- the
-/// tracer takes the first one (gc_minor_start).
+/// tracer takes the first one (gc_major_start).
 #[test]
 fn gc_trace_event_emitted() {
     let (mut sched, module) = build_sched_with_trace_events();
@@ -768,7 +772,7 @@ fn gc_trace_event_emitted() {
     let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive gc trace event");
 
-    // Shape: {trace, Pid, gc_minor_start | gc_minor_end, Info}
+    // Shape: {trace, Pid, gc_major_start | gc_major_end, Info}
     if let ReprView::Tuple(elems) = msg.view() {
         assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
         assert!(
@@ -780,8 +784,8 @@ fn gc_trace_event_emitted() {
             _ => panic!("third element must be an atom tag"),
         };
         assert!(
-            tag == "gc_minor_start" || tag == "gc_minor_end",
-            "tag must be gc_minor_start or gc_minor_end, got {tag}"
+            tag == "gc_major_start" || tag == "gc_major_end",
+            "tag must be gc_major_start or gc_major_end, got {tag}"
         );
         // Info is a 12-key proplist matching OTP 29.0.5 (wordsize, heap_size,
         // old_heap_block_size, etc. -- see emit_gc_event for the full key list).
@@ -794,16 +798,17 @@ fn gc_trace_event_emitted() {
     }
 }
 
-/// F5 fix: `gc_minor_start` must arrive in the tracer mailbox BEFORE
-/// `gc_minor_end` -- i.e. start is emitted before `gc_minor` runs, end after.
+/// F5 fix: the gc start event must arrive in the tracer mailbox BEFORE the end
+/// event -- i.e. start is emitted before the sweep runs, end after.
 ///
-/// OTP authority: `erl_trace.c:1439` -- `trace_gc(p, am_gc_minor_start, ...)`
-/// precedes the GC call; `am_gc_minor_end` follows it.
+/// OTP authority: `erl_trace.c:1439` -- `trace_gc(p, am_gc_major_start, ...)`
+/// precedes the GC call; `am_gc_major_end` follows it.
 ///
 /// Strategy: spawn a raw (never-scheduled) tracer process whose mailbox
 /// accumulates messages without consuming them, enable TRACE_GC on the target,
-/// run `do_gc/0`, then inspect the tracer mailbox directly. The first message
-/// must be `gc_minor_start` and the second `gc_minor_end`.
+/// run `do_gc/0`, then inspect the tracer mailbox directly. `do_gc/0` calls
+/// `erlang:garbage_collect/0`, a full sweep, so the first message must be
+/// `gc_major_start` and the second `gc_major_end`.
 #[test]
 fn gc_trace_start_emitted_before_end() {
     let (mut sched, module) = build_sched_with_trace_events();
@@ -832,7 +837,7 @@ fn gc_trace_start_emitted_before_end() {
     }
 
     // Drive until the target exits. The tracer is never scheduled -- its
-    // mailbox accumulates all gc_minor_start + gc_minor_end messages.
+    // mailbox accumulates all gc start + end messages.
     for _ in 0..5_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, _) if pid == target_pid => break,
@@ -868,18 +873,18 @@ fn gc_trace_start_emitted_before_end() {
         panic!("expected trace tuple, got {msg:?}");
     }
 
-    // First message must be gc_minor_start, second gc_minor_end.
+    // First message must be gc_major_start, second gc_major_end.
     // (Additional pairs may follow if the target triggers GC more than once.)
     assert_eq!(
         tag(&messages[0]),
-        "gc_minor_start",
-        "first GC trace event must be gc_minor_start; got '{}'",
+        "gc_major_start",
+        "first GC trace event must be gc_major_start; got '{}'",
         tag(&messages[0])
     );
     assert_eq!(
         tag(&messages[1]),
-        "gc_minor_end",
-        "second GC trace event must be gc_minor_end; got '{}'",
+        "gc_major_end",
+        "second GC trace event must be gc_major_end; got '{}'",
         tag(&messages[1])
     );
 }

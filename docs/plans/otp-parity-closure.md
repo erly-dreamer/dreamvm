@@ -110,6 +110,14 @@ shared binary payloads without bound.
   binary virtual heap — shared binary payloads are reference-counted.
 - [x] File the non-binary keys that the trace event zeroes while `process_info`
   computes them as its own register row; the two paths currently disagree.
+- [x] Tag a full sweep `gc_major_start` / `gc_major_end`. OTP selects the branch
+  before it traces (`GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
+  F_NEED_FULLSWEEP)`, `erl_gc.c:800`), so the sweep kind is knowable up front
+  rather than discovered mid-collection: `ProcessHeap::minor_escalates_to_major`
+  is the predicate `gc_minor_roots` already applied as its first act, now read
+  by the scheduler to pick the tag. Locked by a differential that traces a
+  process through allocation-driven passes, an explicit `garbage_collect/0`, and
+  `fullsweep_after == 0`.
 - [x] Lock with a differential: a process streaming binaries through a socket or
   file shows bounded resident memory and OTP-matching growth.
 

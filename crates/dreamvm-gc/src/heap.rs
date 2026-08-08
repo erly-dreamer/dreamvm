@@ -744,6 +744,24 @@ impl ProcessHeap {
         }
     }
 
+    /// Whether the next [`gc_minor_roots`](Self::gc_minor_roots) would run a
+    /// full sweep instead of a minor pass.
+    ///
+    /// Decidable from heap state alone, before any collection begins: the minor
+    /// entry points consult exactly this predicate as their first act. That is
+    /// what lets a caller commit to the collection KIND up front -- OTP tests
+    /// `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP)` before it
+    /// emits `am_gc_minor_start` / `am_gc_major_start` (`erl_gc.c:800`), so a
+    /// trace consumer never sees a start event whose tag the sweep then
+    /// contradicts.
+    ///
+    /// The binary term mirrors OTP's `bin_old_vheap_sz > bin_old_vheap` minor
+    /// precondition: a minor pass cannot reclaim promoted payload, so once the
+    /// promoted virtual heap is full only a fullsweep releases it.
+    pub fn minor_escalates_to_major(&self) -> bool {
+        self.minor_gc_count >= self.max_minor_gcs || self.old_full() || self.binary_old_vheap_full()
+    }
+
     /// Current young-generation occupancy.
     ///
     /// The arena collector returns physical BEAM heap words. The safe snapshot
@@ -887,14 +905,11 @@ impl ProcessHeap {
         // Escalate to major on counter saturation, old-gen pressure, or a full
         // promoted binary virtual heap -- the EXACT trigger the snapshot model
         // used, so `process_info` stays lockstep (the sizes/triggers are
-        // unchanged; only the mechanism moves to a Cheney scan). The binary
-        // term mirrors OTP's `bin_old_vheap_sz > bin_old_vheap` minor
-        // precondition: a minor cannot reclaim promoted payload, so once the
-        // promoted virtual heap is full only a fullsweep releases it.
-        if self.minor_gc_count >= self.max_minor_gcs
-            || self.old_full()
-            || self.binary_old_vheap_full()
-        {
+        // unchanged; only the mechanism moves to a Cheney scan). Shared with
+        // `minor_escalates_to_major` so a caller that must name the collection
+        // kind before it starts (the scheduler's `gc_*_start` trace tag) cannot
+        // disagree with what actually runs.
+        if self.minor_escalates_to_major() {
             #[cfg(feature = "test-observability")]
             crate::observability::record_minor_escalation();
             let mut stats = self.gc_major_arena(roots, hook);
@@ -1010,14 +1025,9 @@ impl ProcessHeap {
     fn gc_minor_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let start = Instant::now();
 
-        if self.minor_gc_count >= self.max_minor_gcs
-            || self.old_full()
-            || self.binary_old_vheap_full()
-        {
-            // Escalate to major GC. The binary term mirrors OTP's
-            // `bin_old_vheap_sz > bin_old_vheap` minor precondition: a minor
-            // cannot reclaim promoted payload, so once the promoted virtual
-            // heap is full only a fullsweep releases it.
+        if self.minor_escalates_to_major() {
+            // Escalate to major GC, on the shared predicate the scheduler also
+            // reads to pick the `gc_*_start` trace tag before the sweep begins.
             #[cfg(feature = "test-observability")]
             crate::observability::record_minor_escalation();
             let mut stats = self.gc_major_refs(roots, hook);
