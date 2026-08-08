@@ -4340,16 +4340,18 @@ pub fn demonitor_impl(
 
 /// `erlang:monitor_node/2` -- start or stop monitoring a node for disconnect.
 ///
-/// When `Flag` is `true`, the calling process subscribes to `{nodedown, Node}`
-/// if `Node` disconnects or is never connected. When `Flag` is `false`, one
-/// subscription is cancelled. Stacking is allowed (N true calls need N false
-/// calls to fully unsubscribe).
+/// When `Flag` is `true`, the calling process arms a watch that delivers
+/// `{nodedown, Node}` when the connection to `Node` drops. When `Flag` is
+/// `false`, one watch is dropped. Watches stack: N `true` calls need N `false`
+/// calls to fully unsubscribe, and a node going down with N outstanding
+/// watches delivers N messages
+/// (`erl_proc_sig_queue.c::convert_to_nodedown_messages`).
 ///
-/// DREAM single-node: any atom that is not the local node name is treated as
-/// a non-connected remote node. For `Flag = true`, `{nodedown, Node}` is
-/// delivered immediately to the caller's mailbox (mirroring OTP's
-/// `dmonitor_node/3` trap-and-deliver path for not-yet-connected nodes).
-/// For `Flag = false` or the local node itself: no message is queued.
+/// A node that is not connected yet is dialled first, exactly as OTP's
+/// auto-connect does, and the watch is armed against that attempt; the
+/// `{nodedown, Node}` arrives only if the attempt fails. Monitoring the local
+/// node is a no-op that queues nothing. On a non-distributed VM a remote node
+/// raises `error:notalive`.
 ///
 /// Always returns `true` (OTP spec; `monitor_node_3` in `dist.c` line 6638:
 /// `ERTS_BIF_PREP_RET(ret, am_true)`).
@@ -4381,11 +4383,12 @@ fn bif_monitor_node_2(
 ///
 /// In OTP, `allow_passive_connect` changes the connection strategy: without
 /// it, a not-connected node triggers an async connect attempt that delivers
-/// `{nodedown, Node}` if it fails; with it, the VM waits for a passive
-/// (inbound) connection (used by `global` to monitor without initiating).
-/// In DREAM's single-node model both paths result in immediate `{nodedown,
-/// Node}` delivery for non-local atoms, so the option is parsed (to reject
-/// unknowns) but has no further effect on behaviour.
+/// `{nodedown, Node}` if it fails; with it, the VM falls back to the old
+/// synchronous auto-connect (used by `global` to monitor without racing the
+/// setup). DREAM always takes the asynchronous path, so the option is parsed
+/// (to reject unknowns) but selects no different strategy. Both paths arm the
+/// same watch and reach the same outcome; only the moment the dial is decided
+/// differs.
 ///
 /// Raises `badarg` if:
 /// - `Node` is not an atom.
@@ -4430,9 +4433,9 @@ fn bif_monitor_node_3(
 
 /// Shared implementation for `erlang:monitor_node/{2,3}`.
 ///
-/// `_allow_passive_connect` is parsed but has no effect in single-node DREAM:
-/// both the default async-connect path and the passive-connect path result in
-/// immediate `{nodedown, Node}` delivery for non-local atoms.
+/// `_allow_passive_connect` is parsed but selects no different strategy: DREAM
+/// always dials asynchronously and arms the watch against the attempt, which is
+/// what the option's synchronous fallback exists to guarantee.
 fn monitor_node_impl(
     caller: &Pid,
     node: Term,
@@ -4475,13 +4478,43 @@ fn monitor_node_impl(
         return Err(Exception::notalive());
     }
 
-    // Distributed: a non-local node that is not currently connected delivers
-    // `{nodedown, Node}` immediately, mirroring OTP's `dmonitor_node(Node, Flag,
-    // [])` path (`erlang.erl:12546`): `erlang:self() ! {nodedown, Node}, true`.
-    if monitor_on {
-        let nodedown_msg = Term::tuple(vec![cached_atom!("nodedown"), node.clone()]);
-        let caller_erl = local_pid_key(caller, table)?;
-        table.send(&caller_erl, nodedown_msg);
+    let caller_erl = local_pid_key(caller, table)?;
+
+    // `monitor_node(Node, false)` is a plain no-op that drops one outstanding
+    // watch (`dist.c:6520`: "Before OTP-21 ... Now it's a simple no-op which
+    // feels more reasonable"). It never connects and never delivers a message.
+    if !monitor_on {
+        if let Some(proc) = table.get_mut(&caller_erl)
+            && let Some(idx) = proc.rare_opt().and_then(|rare| {
+                rare.node_monitors
+                    .iter()
+                    .position(|watched| *watched == node_atom)
+            })
+        {
+            proc.rare_mut().node_monitors.remove(idx);
+        }
+        return Ok(cached_atom!("true"));
+    }
+
+    // `monitor_node(Node, true)`. OTP arms an `ERTS_MON_TYPE_NODE` monitor on
+    // the peer's dist entry whenever `erts_dsig_prepare` reports CONNECTED or
+    // PENDING, and delivers nothing now: the `{nodedown, Node}` comes when the
+    // connection drops. Only the arm where the auto-connect could not even be
+    // started traps to `dmonitor_node(Node, _, [])`, whose whole body is
+    // `self() ! {nodedown, Node}` (`erlang.erl:12546`).
+    //
+    // DREAM's connection pool is the CONNECTED test, and a queued auto-connect
+    // is its PENDING: arming the watch before the dial resolves is what lets a
+    // cold but reachable node connect instead of answering an instant, false
+    // `nodedown` -- the defect that made every `erlang:monitor_node` caller
+    // (`peer`, `ct_master`, `global`) believe a healthy peer had just died.
+    // `drain_beam_connect_requests` fires the watch if the dial fails, which is
+    // where the genuinely unreachable node gets its `nodedown`.
+    if !crate::lifecycle::is_node_connected_bif(node_atom.as_str()) {
+        crate::lifecycle::enqueue_auto_connect(node_atom.as_str());
+    }
+    if let Some(proc) = table.get_mut(&caller_erl) {
+        proc.rare_mut().node_monitors.push(node_atom);
     }
 
     Ok(cached_atom!("true"))

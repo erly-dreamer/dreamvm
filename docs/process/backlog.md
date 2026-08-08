@@ -824,9 +824,10 @@ trigger.
   `two_node_mnesia_frag_distributes_matching_otp` are covered; see
   [`mnesia.md`](../design/otp-surface/mnesia.md).
 - **Common Test distributed/event breadth.** Core and deep/discovery suites,
-  hooks, nested parallel groups, `save_config`, skip behavior, and cover are
-  differential-tested. Add `ct_peer`/`ct_master`, broader event-handler,
-  shell/vts, and soak coverage.
+  hooks, nested parallel groups, `save_config`, skip behavior, cover, the
+  `event_handler` stream, `?CT_PEER()`, and `ct_master:run/1` are
+  differential-tested. Add broader event-handler, shell/vts, and soak
+  coverage.
 - **VM flags.** Wire `+Bd`/`+Bi`/`+Bc`, `+K`, and `+M*` when a real launcher
   needs them. Break mode requires a live-PTY-tested SIGINT design.
 - **`prim_tty:wcswidth/1`.** Coordinate the binary wchar input used by OTP with
@@ -1139,26 +1140,33 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   fails, just later -- while sizing them near typical cost converts every
   busy afternoon into a red preflight.
 
-### Common Test distributed conventions (two remaining ADDRESS rows)
+### Distribution residuals left by the Common Test conventions
 
 Closing the Common Test VERIFY row proved the `event_handler` `#event{}` stream
 at parity (`dream_ct_event_handler_diff`) and turned the distributed half into
-three `otp-parity-gaps.md` ADDRESS rows. None of them is a Common Test defect:
-OTP's `ct_*` bytecode behaves correctly on DREAM in every case. All three are
-distribution-layer. The `erlang:set_cookie` row is closed -- the cookie is now
-resolved from the VM cookie store at dial time and
-`dream_set_cookie_dist_diff` pins both the value surface and the wire. The two
-below remain, and they look like one family: DREAM tearing down an established
-connection.
+three `otp-parity-gaps.md` ADDRESS rows. All three are now closed, and none of
+them was a Common Test defect: OTP's `ct_*` bytecode behaved correctly on DREAM
+throughout.
 
-- **A cookie changed after boot does not reach the inbound handshake.** The
-  residual left by closing the `erlang:set_cookie` row. Outgoing handshakes now
-  resolve the cookie from the VM cookie store at dial time
-  (`VmCookieResolver` -> `DistCookieResolver`), but the acceptor still
-  authenticates against the cookie erly's `bind` captured, so the two
-  directions can disagree.
+- `erlang:set_cookie` -- the cookie is resolved from the VM cookie store at dial
+  time and the local-node clauses of `auth` are honoured
+  (`dream_set_cookie_dist_diff`).
+- `peer:start_link/1` children dying under a DREAM origin, and `ct_master:run/1`
+  recording `nodedown` for a live test node -- one bug, not two. Both callers
+  arm `erlang:monitor_node(Node, true)`, which DREAM answered with an immediate
+  fabricated `{nodedown, Node}` on a live connection. `?CT_PEER()` and
+  `ct_master` are pinned by `dream_ct_peer_diff` and `dream_ct_master_diff`; the
+  mechanism underneath by `dream_monitor_node_dist_diff`.
 
-  ```
+Two narrower rows were opened by that work and remain.
+
+- **A cookie changed after boot does not reach the inbound handshake.**
+  Outgoing handshakes now resolve the cookie from the VM cookie store at dial
+  time (`VmCookieResolver` -> `DistCookieResolver`), but the acceptor still
+  authenticates against the cookie erly's `bind` captured, so the two directions
+  can disagree.
+
+  ```erlang
   %% node under test, both engines
   {ok, _} = net_kernel:start([Sname, shortnames]),
   true = erlang:set_cookie(node(), newck77),   %% then idle
@@ -1173,73 +1181,24 @@ connection.
   `String` fixed at `bind`. Do not work around it by rebinding the listener --
   that changes the port and drops every established peer.
 
-- **`peer:start_link/1` children die when the origin is a DREAM node.** This is
-  the one that blocks `?CT_PEER()` (which expands to `test_server:start_peer/3`
-  -> `peer:start_link/1`), so a maintained `ct_peer` differential cannot be
-  written until it is fixed.
-
-  Reproducer, four lines, no Common Test involved:
+- **`erl_epmd:names/0,1` reports no registered nodes.** A live distributed DREAM
+  node cannot even see itself.
 
   ```erlang
-  %% run under `dreamvm escript` and under OTP `escript`
   {ok, _} = net_kernel:start([Sname, shortnames]),
-  {ok, _Peer, Node} = peer:start_link(#{name => peer:random_name("p")}),
-  [begin timer:sleep(400), io:format("~p~n", [lists:member(Node, nodes())]) end
-   || _ <- [1, 2, 3]].
+  [Short | _] = string:lexemes(atom_to_list(node()), "@"),
+  {ok, Names} = erl_epmd:names(),
+  lists:keymember(Short, 1, Names).   %% OTP: true, DREAM: false (Names == [])
   ```
 
-  OTP prints `true true true`; DREAM prints `false false false`. `erl_epmd:names()`
-  on the origin confirms the child has also unregistered, so the child process
-  exited rather than merely disconnecting.
-
-  What the investigation already ruled in and out, so it does not have to be
-  repeated:
-
-  - **Origin-side, not child-side.** With `exec => <OTP erl>` (DREAM origin,
-    C BEAM child) the child dies; with an OTP `escript` origin and
-    `exec => <dreamvm>` the child lives. A `dreamvm erl -noinput -eval` origin
-    reproduces it too, so it is not an escript artefact.
-  - **Not `peer.erl`.** Compiling `lib/stdlib/src/peer.erl` with a file write in
-    front of both halt sites (`origin_link`'s `{'DOWN', ...}` arm and `start/0`'s
-    catch-all) and injecting it with `args => ["-pa", Dir]` shows the patched
-    module loads and neither halt site fires -- under a DREAM origin, with both a
-    DREAM and a C BEAM child. The child nonetheless exits status 0, and a DREAM
-    child logs `halt requested (init exit code=0, os=0)`.
-  - **Not stdin EOF from `peer`'s `port_close`.** DREAM survives a closed and an
-    EOF stdin under `-detached -peer_detached`, and holding the child's stdin
-    open with `tail -f /dev/null` does not save it.
-  - **Not a process-group kill on port close.** Launching the child through
-    `setsid` still loses it.
-  - **Not a spurious remote monitor.** A C BEAM node monitoring a live pid on a
-    DREAM node gets no `DOWN`, including on a cold connection where the monitor
-    itself triggers the auto-connect, and including a pid round-tripped through
-    `term_to_binary` / base64 the way `peer`'s `-origin` argument is.
-
-  Note also that `peer:call/4` is *not* usable here in either engine: it requires
-  an alternative connection and raises `noconnection` on a default-dist peer
-  (`peer.erl`'s own documentation). Use `erpc` when writing the differential.
-
-- **`ct_master:run/1` loses the master-to-test-node connection.** Everything
-  `ct_master` owns works: test-spec parsing, the `{node, Alias, Name}` alias,
-  `{init, [Alias], [{eval, {M,F,A}}]}` evaluation on the node, the remote
-  `spawn_link(Node, ct_master, init_node_ctrl, _)`, the node's Common Test run,
-  and the master and node log trees.
-
-  The harness that shows it (both engines identical, since `peer` cannot be used
-  as the node starter): start a second node of the same engine out of band, wait
-  for `net_adm:ping/1`, write a spec naming it, and call `ct_master:run(Spec)`.
-  On OTP the master logs `TEST RESULTS  <node> {2,1,{0,0}}`. On DREAM the master
-  logs `No connection to testnode <node>!` and `TEST RESULTS  <node> nodedown`,
-  while the node -- which finishes its run with the same `2 ok, 1 failed` tally
-  and writes a complete log tree -- prints
-  `Warning! Connection to master node <master> is lost. Can't report result!`.
-
-  Because the master returns early, its view of the node's log directory is also
-  incomplete (`index.html` absent where OTP has it). That is a consequence, not a
-  separate gap. Add the maintained `ct_master` differential once the connection
-  holds; the observable shape it should compare is the `ct_master:run/1` return
-  spec/result pairs, the master and node log-structure booleans, and a
-  suite-written probe file proving the remote cases actually ran.
+  Registration itself is fine -- peers resolve the node through the same EPMD
+  and connect -- so this is the `NAMES_REQ` read path, not `ALIVE2`. Worth
+  fixing partly because it is a silent wrong answer: the `?CT_PEER()`
+  investigation used `erl_epmd:names/0` as evidence that a child node had
+  unregistered from EPMD, and it had not. Check whether the query reaches the
+  same EPMD the node registered with (an in-process one adopted via
+  `EpmdMode::Auto` is the obvious suspect) before assuming the response decoder
+  is at fault.
 
 ### Distribution seq-trace and spawn parity
 

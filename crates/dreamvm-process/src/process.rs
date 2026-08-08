@@ -3555,6 +3555,30 @@ pub struct ProcessRareState {
     pub deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
     /// Next process-local deferred-message id.
     pub next_deferred_message_id: u64,
+    /// The nodes this process watches with `erlang:monitor_node/{2,3}`, as an
+    /// ordered multiset of node names.
+    ///
+    /// A separate surface from `ProcessFlags::monitor_nodes`: that one is
+    /// `net_kernel:monitor_nodes/{1,2}`, a subscription to *every* topology
+    /// change with an Info shape; this one watches one named node and delivers
+    /// only the bare `{nodedown, Node}`.
+    ///
+    /// OTP keeps a per-process `ERTS_MON_TYPE_NODE` monitor per node with a
+    /// reference count: `monitor_node(Node, true)` increments it,
+    /// `monitor_node(Node, false)` decrements it, and when the connection drops
+    /// the process receives one `{nodedown, Node}` *per outstanding count*
+    /// (`erl_proc_sig_queue.c::convert_to_nodedown_messages` loops
+    /// `mdep->u.refc` times). A multiset of node names reproduces that exactly:
+    /// push on `true`, remove one matching entry on `false`, and drain every
+    /// matching entry when the node goes down.
+    ///
+    /// Cold: watching a node by name is rare enough that the hot record must
+    /// not carry the vector (`process_hot_record_stays_compact`).
+    ///
+    /// OTP: `dist.c::monitor_node` (the `ERTS_MON_TYPE_NODE` tree) and
+    /// `erl_proc_sig_queue.c::convert_to_nodedown_messages` (the emit).
+    pub node_monitors: Vec<erly_symbols::Atom>,
+
     /// The bidirectional link set: pids this process is linked to. Empty for
     /// the common (unlinked) process; materialised on the first `link/1` /
     /// `spawn_link` and walked on exit to propagate exit signals.
@@ -3736,6 +3760,7 @@ impl ProcessRareState {
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
+            node_monitors,
             links,
             priority_links,
             monitors_out,
@@ -3770,6 +3795,8 @@ impl ProcessRareState {
         let _: &Option<PendingMessageTracker> = native_pending_messages;
         let _: &HashMap<u64, Box<dyn DeferredMessageBuilder>> = deferred_message_builders;
         let _: &u64 = next_deferred_message_id;
+        // Interned node names only; no term roots.
+        let _: &Vec<erly_symbols::Atom> = node_monitors;
         let _: &PidRegistrySet = links;
         let _: &PidRegistrySet = priority_links;
         let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
@@ -3839,6 +3866,7 @@ impl ProcessRareState {
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
             next_deferred_message_id: 0,
+            node_monitors: Vec::new(),
             links: PidRegistrySet::new(identity_domain.clone()),
             priority_links: PidRegistrySet::new(identity_domain.clone()),
             monitors_out: RefRegistryMap::new(identity_domain.clone()),

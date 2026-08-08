@@ -2669,6 +2669,13 @@ fn deliver_nodedown(
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
     if notify_node_observers {
         deliver_nodedown_subscribers(node.as_str(), cause, is_hidden, table, atom_table);
+        // ... and the per-node `erlang:monitor_node/{2,3}` watches, which carry
+        // no Info and are consumed by firing. Gated with the subscribers: a
+        // connection replacement that keeps the node observably present must
+        // not report it as down on either surface.
+        if let Ok(node_atom) = erly_symbols::Atom::from_utf8(node.as_str().as_bytes()) {
+            table.fire_node_monitors(&node_atom);
+        }
     }
 }
 

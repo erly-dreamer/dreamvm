@@ -128,7 +128,10 @@ node coordinator can send the correct reverse signal when a local process
 exits, and can synthesize `noconnection` outcomes when a peer disappears. Every
 connection-loss cause produces the same `noconnection` link and monitor
 outcome, matching OTP; the specific cause reaches only `monitor_nodes`
-subscribers, through the `nodedown_reason` info-field. The
+subscribers, through the `nodedown_reason` info-field. Node-down also fires
+every `erlang:monitor_node/{2,3}` watch on that node: one bare
+`{nodedown, Node}` per outstanding watch, after which the watch is consumed, so
+a reconnect needs a fresh one. The
 coordinator owns the trigger because this crate cannot observe process exits on
 its own. Connection teardown also exposes every inbound monitor's local target
 and reference so the coordinator can remove stale `monitors_in` relationships;

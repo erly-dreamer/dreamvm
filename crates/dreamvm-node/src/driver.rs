@@ -441,6 +441,17 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
         };
         // Stop buffering `[noconnect]` sends to this node now the dial resolved.
         dreamvm_bif_erlang::lifecycle::clear_connect_pending_on(&connect_state, &req.node);
+        if !connected {
+            // A failed dial is the one arm where `erlang:monitor_node(Node,
+            // true)` owes an immediate `{nodedown, Node}`: OTP traps to
+            // `dmonitor_node(Node, _, [])` when the auto-connect could not be
+            // started, and that function's whole body is
+            // `self() ! {nodedown, Node}` (`erlang.erl:12546`). A successful
+            // dial leaves the watch armed for the real disconnect.
+            if let Ok(node_atom) = erly_symbols::Atom::from_utf8(req.node.as_str().as_bytes()) {
+                scheduler.process_table_mut().fire_node_monitors(&node_atom);
+            }
+        }
         if let Some(reply) = req.reply {
             // Invoke the producer's reply callback with the `connect_node/1`
             // boolean. The BIF trap's callback forwards onto its `tokio::oneshot`

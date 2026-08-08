@@ -930,6 +930,12 @@ pub(super) fn apply_nodedown_to_table(
     // node observably absent.
     if notify_node_observers {
         apply_nodedown_subscriber_messages(node, cause, is_hidden, table, atom_table);
+        // Per-node `erlang:monitor_node/{2,3}` watches fire here too: no Info
+        // term, one bare `{nodedown, Node}` per outstanding watch, and the
+        // watch is consumed. Same gate as the subscribers above.
+        if let Ok(node_atom) = erly_symbols::Atom::from_utf8(node.as_str().as_bytes()) {
+            table.fire_node_monitors(&node_atom);
+        }
     }
 }
 

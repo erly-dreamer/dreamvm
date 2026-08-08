@@ -8520,6 +8520,57 @@ impl ProcessTable {
         self.deliver_external_with_token(target, msg, None)
     }
 
+    /// Fire every `erlang:monitor_node/{2,3}` watch on `node` and retire it.
+    ///
+    /// Each outstanding watch produces one `{nodedown, Node}` message, in
+    /// subscription order, and is then removed: OTP's node monitor is attached
+    /// to the connection, so a later reconnect does not revive it and the
+    /// caller must arm a new one. A process holding N watches on the same node
+    /// receives N messages, matching
+    /// `erl_proc_sig_queue.c::convert_to_nodedown_messages`, which loops the
+    /// monitor's reference count.
+    ///
+    /// Distinct from the `monitor_nodes` subscriber fan-out, which survives
+    /// nodedown and carries an Info term. Returns the number of messages
+    /// delivered.
+    ///
+    /// OTP: `dist.c::monitor_node` (arming) and
+    /// `erl_proc_sig_queue.c::convert_to_nodedown_messages` (the emit).
+    pub fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
+        let armed: Vec<(Pid, usize)> = self
+            .iter_pids()
+            .filter_map(|pid| {
+                let count = self
+                    .get(&pid)?
+                    .rare_opt()?
+                    .node_monitors
+                    .iter()
+                    .filter(|watched| *watched == node)
+                    .count();
+                (count > 0).then_some((pid, count))
+            })
+            .collect();
+
+        let mut delivered = 0;
+        for (pid, count) in armed {
+            if let Some(proc) = self.get_mut(&pid) {
+                proc.rare_mut()
+                    .node_monitors
+                    .retain(|watched| watched != node);
+            }
+            let msg = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::known("nodedown")),
+                Term::atom(node.clone()),
+            ]);
+            for _ in 0..count {
+                if self.deliver_external(&pid, msg.clone()) {
+                    delivered += 1;
+                }
+            }
+        }
+        delivered
+    }
+
     /// Deliver an inbound distribution message through a local process or
     /// off-VM channel alias.
     ///
