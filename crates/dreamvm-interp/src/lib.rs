@@ -18762,7 +18762,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             matches!(func_name, "read_file_info" | "read_link_info") && matches!(arity, 1 | 2);
         let is_list_dir = matches!(func_name, "list_dir" | "list_dir_all") && arity == 1;
         let is_open = func_name == "open" && arity == 2;
-        if !is_read_file && !is_read_file_info && !is_list_dir && !is_open {
+        // `file:copy/2,3` takes *filenames* here (the io_device clauses pass a
+        // record, which `term_to_path_string` rejects below). Without this the
+        // bare-filename path runs `dreamvm_bif_file::copy_paths`, which opens
+        // the source with a raw `File::open` and so cannot see an embedded
+        // archive: `file:copy/2` answered `enoent` for a source that
+        // `file:open`, `file:read_file`, and `filelib:is_regular` all resolve.
+        // That is what stopped `ct:run_test/1` on a self-contained executable,
+        // since `ct_logs` copies its four `priv` assets into the log directory
+        // before it will start.
+        let is_copy = func_name == "copy" && matches!(arity, 2 | 3);
+        if !is_read_file && !is_read_file_info && !is_list_dir && !is_open && !is_copy {
             return None;
         }
 
@@ -18799,7 +18809,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 None
             };
-            let materialized_path = if is_open {
+            let materialized_path = if is_open || is_copy {
                 cp.materialize_embedded_file(virtual_path).ok().flatten()
             } else {
                 None
@@ -18866,10 +18876,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(self.finish_intercept_value(value, is_tail));
         }
 
-        // open/2: only materialise for read-mode opens (a write/append to an
-        // embedded path is nonsensical -- fall through to the normal enoent).
-        // Materialise to a temp file and rewrite the path arg; fall through so
-        // the normal `file:open`/`prim_file:open` path (device or raw fd) runs.
+        // open/2 and copy/2,3: materialise the embedded source to a temp file,
+        // rewrite the path argument, and fall through so the ordinary
+        // implementation runs against a real file. For `open` this is limited
+        // to read-mode (a write/append to an embedded path is nonsensical and
+        // keeps the normal enoent); for `copy` only the *source* is rewritten,
+        // so the destination stays whatever the caller asked for.
         let temp_path = materialized_path?;
         self.process.x_regs[0] = charlist_from_str(&temp_path.to_string_lossy());
         None

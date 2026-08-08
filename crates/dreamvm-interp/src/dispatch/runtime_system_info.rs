@@ -821,6 +821,58 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c:3242-3248`.
         "nif_version" => Some(charlist_from_str(NIF_VERSION)),
 
+        // `snifs` -- every entry of this VM's BIF table as `{M, F, A}`.
+        //
+        // The name reads like "static NIFs", but OTP's `build_snifs_term`
+        // (`erl_bif_info.c:2763`) walks the whole `bif_table` and emits one
+        // tuple per entry, filtered only by `is_snif_term` (`:2742`), which
+        // drops module atoms containing a `.` -- a guard against the old
+        // package syntax, and one no DREAM module name can trip.
+        //
+        // This is an introspection of *this* VM's table, so DREAM answers with
+        // DREAM's registry rather than replaying OTP's list. That is the same
+        // stance `emu_flavor` takes, and it is what the key is for: OTP's own
+        // answer varies by build. It also makes the upstream suites useful
+        // here -- `error_info_lib:get_bifs/2` filters this list by module to
+        // decide which BIFs to check `error_info` on, so reporting DREAM's
+        // table points those checks at DREAM's actual BIFs.
+        "snifs" => {
+            let mut entries: Vec<Term> = dreamvm_bif_erlang::BIF_REGISTRY
+                .iter()
+                // `is_snif_term` drops any module atom containing a `.`. In
+                // OTP that guard targets the long-dead package syntax, so it
+                // never fires; in DREAM it is load-bearing, because 23
+                // registrations host Elixir-facing NIF shadows under
+                // `Elixir.Bcrypt.Base`-style names. Applying OTP's rule to
+                // DREAM's table keeps the answer the shape every consumer
+                // expects -- a caller that has never seen a dotted module from
+                // this key on OTP will not see one here either.
+                .filter(|entry| !entry.module.contains('.'))
+                .map(|entry| {
+                    Term::tuple(vec![
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+                                .expect("registered BIF module names are valid atoms"),
+                        ),
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+                                .expect("registered BIF function names are valid atoms"),
+                        ),
+                        Term::from(i64::from(entry.arity)),
+                    ])
+                })
+                .collect();
+            // OTP builds the list by prepending while walking `bif_table`, so
+            // its result is the table in reverse. Reversing the registry walk
+            // reproduces that relationship rather than an arbitrary order.
+            entries.reverse();
+            Some(
+                entries
+                    .into_iter()
+                    .fold(Term::nil(), |tail, head| Term::cons(head, tail)),
+            )
+        }
+
         // `heap_type` -- the process heap model. OTP has only ever shipped
         // `private` since the shared/hybrid heap was removed; the key still
         // exists and always returns the atom `private`. OTP source:
@@ -2938,6 +2990,54 @@ mod tests {
             charlist_to_string(&t).as_deref(),
             Some(super::NIF_VERSION),
             "system_info(nif_version) must be the charlist \"2.18\""
+        );
+    }
+
+    #[test]
+    fn snifs_lists_this_vms_bif_table_as_mfa_tuples() {
+        // OTP's `build_snifs_term` (erl_bif_info.c:2763) walks the whole
+        // `bif_table` and emits `{M, F, A}` per entry. The key introspects the
+        // *running* VM, so DREAM answers with DREAM's registry rather than
+        // replaying OTP's list -- the same stance `emu_flavor` takes.
+        let t = si("snifs").expect("system_info(snifs) must be Some");
+
+        let mut entries = Vec::new();
+        let mut cursor = t;
+        while let ReprView::Cons(head, tail) = cursor.view() {
+            let ReprView::Tuple(elements) = head.view() else {
+                panic!("every snifs entry must be a tuple");
+            };
+            assert_eq!(elements.len(), 3, "snifs entries are {{M, F, A}} triples");
+            let (ReprView::Atom(module), ReprView::Atom(function)) =
+                (elements[0].view(), elements[1].view())
+            else {
+                panic!("snifs module and function must be atoms");
+            };
+            assert!(
+                !module.atom().as_str().contains('.'),
+                "is_snif_term drops dotted module atoms; DREAM has 23 such \
+                 registrations (Elixir-hosted NIF shadows), so this filter is \
+                 load-bearing here even though it never fires on OTP"
+            );
+            entries.push((
+                module.atom().as_str().to_owned(),
+                function.atom().as_str().to_owned(),
+            ));
+            cursor = tail.clone();
+        }
+
+        assert!(
+            !entries.is_empty(),
+            "snifs must enumerate the linked BIF table"
+        );
+        // `error_info_lib:get_bifs/2` filters this list by module to decide
+        // which BIFs to check error_info on, so an entry it would look for has
+        // to be reachable.
+        assert!(
+            entries
+                .iter()
+                .any(|(module, function)| module == "erlang" && function == "length"),
+            "erlang:length must appear in the BIF table snifs reports"
         );
     }
 

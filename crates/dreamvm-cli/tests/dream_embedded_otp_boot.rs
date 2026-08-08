@@ -302,3 +302,49 @@ fn embedded_priv_dir_file_reads_back() {
          priv/ file from the embedded set; output:\n{combined}"
     );
 }
+
+/// `file:copy/2` with a *bare filename* source inside the embedded set copies
+/// it out, matching every other read path.
+///
+/// This is the exact shape `ct_logs` uses: before Common Test will start it
+/// copies four `priv` assets (`ct_default.css` and three jQuery scripts) into
+/// the log directory. The sibling test above passes with `file:read_file` and
+/// `erl_prim_loader:get_file`, which is precisely why this gap survived --
+/// `code:lib_dir`, `filelib:is_regular`, `file:open`, `file:read_file`, and
+/// even `file:copy/2` between two already-open handles all resolved the
+/// embedded path, while the bare-filename copy opened its source with a raw
+/// `File::open` that cannot see the archive and answered `enoent`. The
+/// observable cost was that `ct:run_test/1` could not run at all on a
+/// self-contained executable.
+#[test]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+fn embedded_priv_file_copies_out_by_filename() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.is_file(), "missing test binary: {}", bin.display());
+    let dest = std::env::temp_dir().join(format!("dream-embedded-copy-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dest);
+
+    let eval = format!(
+        "Src=filename:join([code:lib_dir(common_test),\"priv\",\"ct_default.css\"]),\
+         Dst=filename:join(\"{}\",\"ct_default.css\"),\
+         R=file:copy(Src,Dst),\
+         io:format(\"COPY ~p ~p~n\",[R,filelib:is_regular(Dst)]),halt(0).",
+        dest.display()
+    );
+    let out = no_disk_otp_env(&mut Command::new(&bin))
+        .args(["erl", "-noshell", "-eval", &eval])
+        .output()
+        .expect("spawn dreamvm erl");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dest);
+
+    assert!(
+        combined.contains("COPY {ok,") && combined.contains("true"),
+        "file:copy/2 must resolve an embedded-archive source by filename and \
+         write a real destination; output:\n{combined}"
+    );
+}

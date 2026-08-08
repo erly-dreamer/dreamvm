@@ -115,9 +115,14 @@ mechanism.
 - [ ] Classify every baselined non-pass by register taxonomy. An ADDRESS entry
       unchanged across a pin bump is a review trigger — otherwise the baseline
       becomes where parity bugs retire.
-- [ ] Embed the non-wx OTP `priv` trees. Their absence means `ct:run_test/1`
-      cannot run on a stock executable at all.
-- [ ] Add the `snifs` system-info key. It gates every OTP suite's `error_info`
+- [x] Make `file:copy/2,3` resolve an embedded-archive source. The `priv`
+      trees were already packed — the real defect was narrower and worse: the
+      bare-filename copy path opens its source with a raw `File::open`, so it
+      answered `enoent` for a path that `file:open`, `file:read_file`, and
+      `filelib:is_regular` all resolve. `ct_logs` copies four `priv` assets
+      before it will start, which is why `ct:run_test/1` could not run on a
+      self-contained executable at all.
+- [x] Add the `snifs` system-info key. It gates every OTP suite's `error_info`
       testing, not just the one that surfaced it.
 - [ ] Land the `lists_SUITE` findings as register rows: the merge-path term
       sharing gap, the absent literal-pool sharing, and the doctest execution
