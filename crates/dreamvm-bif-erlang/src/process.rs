@@ -5799,53 +5799,12 @@ fn bif_process_info(
         // OTP source: `erts/emulator/beam/erl_gc.c::erts_process_gc_info`
         // (the `tags[]` / `values[]` arrays), reached via `erl_bif_info.c`
         // `ERTS_PI_IX_GARBAGE_COLLECTION_INFO`.
-        let old_heap_block_size = proc.heap.old_limit() as i64;
-        let heap_block_size = proc.heap.young_limit() as i64;
-        let old_heap_size = proc.heap.old_len() as i64;
-        let heap_size = proc.heap.young_len() as i64;
-        // `recent_size` <- young live count: DREAM has no HIGH_WATER mark, so the
-        // young generation IS the recently-allocated set (per GcInfoSnapshot).
-        let recent_size = heap_size;
-        let bin_vheap_size = proc.heap.bin_vheap() as i64;
-        let bin_vheap_block_size = proc.heap.bin_vheap_size() as i64;
-        let bin_old_vheap_size = proc.heap.bin_old_vheap() as i64;
-        let bin_old_vheap_block_size = proc.heap.bin_old_vheap_size() as i64;
-
-        let items = vec![
-            Term::tuple(vec![
-                cached_atom!("old_heap_block_size"),
-                Term::int(old_heap_block_size),
-            ]),
-            Term::tuple(vec![
-                cached_atom!("heap_block_size"),
-                Term::int(heap_block_size),
-            ]),
-            Term::tuple(vec![cached_atom!("mbuf_size"), Term::int(0)]),
-            Term::tuple(vec![cached_atom!("recent_size"), Term::int(recent_size)]),
-            Term::tuple(vec![cached_atom!("stack_size"), Term::int(0)]),
-            Term::tuple(vec![
-                cached_atom!("old_heap_size"),
-                Term::int(old_heap_size),
-            ]),
-            Term::tuple(vec![cached_atom!("heap_size"), Term::int(heap_size)]),
-            Term::tuple(vec![
-                cached_atom!("bin_vheap_size"),
-                Term::int(bin_vheap_size),
-            ]),
-            Term::tuple(vec![
-                cached_atom!("bin_vheap_block_size"),
-                Term::int(bin_vheap_block_size),
-            ]),
-            Term::tuple(vec![
-                cached_atom!("bin_old_vheap_size"),
-                Term::int(bin_old_vheap_size),
-            ]),
-            Term::tuple(vec![
-                cached_atom!("bin_old_vheap_block_size"),
-                Term::int(bin_old_vheap_block_size),
-            ]),
-        ];
-        let gci_list = terms_to_list(items);
+        //
+        // Built through `trace::gc_info_proplist` from `Process::gc_info_snapshot`,
+        // the SAME builder the `garbage_collection` trace events use. OTP's trace
+        // path calls `erts_process_gc_info` directly, so the two agree there by
+        // construction; sharing the builder is how DREAM keeps that property.
+        let gci_list = crate::trace::gc_info_proplist(&proc.gc_info_snapshot(), 0);
         Ok(Term::tuple(vec![key, gci_list]))
     } else if is_atom_named(&key, "magic_ref") {
         // OTP: `{magic_ref, [Ref]}` -- list of NIF magic reference binaries held

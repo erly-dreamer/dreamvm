@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
-use dreamvm_process::{PreparedNifSend, ProcessTable};
+use dreamvm_process::{GcInfoSnapshot, PreparedNifSend, ProcessTable};
 use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
@@ -4619,30 +4619,74 @@ pub fn emit_exit_event(
 // emit_gc_event -- called by the scheduler around gc_minor/gc_major
 // ---------------------------------------------------------------------------
 
+/// Build the 11-key `erts_process_gc_info` proplist from a [`GcInfoSnapshot`].
+///
+/// This is the SINGLE source for the GC-counter proplist that both
+/// `process_info(Pid, garbage_collection_info)` and the `garbage_collection`
+/// trace events report. OTP has exactly one source too: `trace_gc` calls
+/// `erts_process_gc_info` -- the same function `ERTS_PI_IX_GARBAGE_COLLECTION_INFO`
+/// calls -- and only prepends `{wordsize, Size}` to its result
+/// (`erl_trace.c:1439`). Building the trace list separately is how the two
+/// paths drift, so they share this builder instead.
+///
+/// Key order is OTP's `tags[]` array in `erl_gc.c::erts_process_gc_info`,
+/// emitted head-first: `old_heap_block_size, heap_block_size, mbuf_size,
+/// recent_size, stack_size, old_heap_size, heap_size, bin_vheap_size,
+/// bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size`.
+///
+/// `stack_size` is threaded by the caller because it is a layer-7 value
+/// (OTP `STACK_START(p) - p->stop`): the self-`process_info` intercept in the
+/// interpreter has the Y-stack watermark in hand, while the cross-process
+/// serve point and the scheduler's GC-trace emit point do not and pass `0`.
+/// `mbuf_size` is `0` by construction: DREAM has no off-heap message-fragment
+/// (`MBUF`) chain to size. Both bounds are documented on [`GcInfoSnapshot`].
+pub fn gc_info_proplist(gc: &GcInfoSnapshot, stack_size: usize) -> Term {
+    let kv = |k: &str, v: usize| Term::tuple(vec![atom_named(k), Term::int(v as i64)]);
+    [
+        kv("old_heap_block_size", gc.old_heap_block_size),
+        kv("heap_block_size", gc.heap_block_size),
+        kv("mbuf_size", 0),
+        kv("recent_size", gc.recent_size),
+        kv("stack_size", stack_size),
+        kv("old_heap_size", gc.old_heap_size),
+        kv("heap_size", gc.heap_size),
+        kv("bin_vheap_size", gc.bin_vheap_size),
+        kv("bin_vheap_block_size", gc.bin_vheap_block_size),
+        kv("bin_old_vheap_size", gc.bin_old_vheap_size),
+        kv("bin_old_vheap_block_size", gc.bin_old_vheap_block_size),
+    ]
+    .into_iter()
+    .rev()
+    .fold(Term::nil(), |tail, h| Term::cons(h, tail))
+}
+
 /// Emit `{trace, Pid, gc_minor_start | gc_major_start | gc_minor_end | gc_major_end, Info}`.
 ///
 /// `what` is one of `"gc_minor_start"`, `"gc_minor_end"`, `"gc_major_start"`,
 /// `"gc_major_end"` -- mirroring OTP's `am_gc_minor_start` etc.
 ///
-/// `heap_words` is the word count of the young generation (live-word proxy;
-/// maps to OTP's `wordsize` metric: passed to `trace_gc` as `size`,
-/// which is prepended as `{wordsize, size}` -- `erl_trace.c:1462`).
+/// `Info` is `[{wordsize, Wordsize} | gc_info_proplist(gc_info)]`: exactly
+/// OTP's construction, so the trace list and
+/// `process_info(Pid, garbage_collection_info)` cannot disagree.
 ///
-/// `Info` is a 12-key proplist matching OTP 29.0.5's exact key order and
-/// names (`erts_process_gc_info` output, with `{wordsize, heap_words}`
-/// prepended). Keys whose values DREAM does not yet account for are emitted
-/// as 0 so that tooling pattern-matching on the key names never receives a
-/// truncated list.
+/// `wordsize` is NOT a heap size. OTP passes `trace_gc`'s `size` argument
+/// straight through as `{wordsize, size}` (`erl_trace.c:1462`), and the four
+/// `erl_gc.c` call sites pass two different quantities:
+///
+///   - `gc_minor_start` / `gc_major_start` (`erl_gc.c:802`, `:827`): `need`,
+///     the word count the allocation that triggered this collection asked
+///     for. `0` for a collection with no pending allocation request (an
+///     explicit `erlang:garbage_collect/0,1`).
+///   - `gc_minor_end` / `gc_major_end` (`erl_gc.c:810`, `:870`):
+///     `reclaimed_now`, the words this collection reclaimed
+///     (`size_before - size_after`, `erl_gc.c:1476` / `:1922`).
+///
+/// The caller computes both; this function only forwards.
 ///
 /// OTP source:
 ///   `erl_trace.c:1439` (`trace_gc`): calls `erts_process_gc_info` then
 ///   prepends `{wordsize, size}`.
-///   `erl_process.c::erts_process_gc_info`: the 12-key list (in reverse
-///   order of the proplist, so `CONS` produces the correct front-to-back
-///   order when reversed): `heap_size`, `old_heap_size`, `stack_size`,
-///   `recent_size`, `mbuf_size`, `heap_block_size`, `old_heap_block_size`,
-///   `bin_vheap_size`, `bin_vheap_block_size`, `bin_old_vheap_size`,
-///   `bin_old_vheap_block_size`.
+///   `erl_gc.c::erts_process_gc_info`: the 11-key list.
 ///
 /// Verified against OTP 29.0.5:
 ///   key order = `[wordsize, old_heap_block_size, heap_block_size, mbuf_size,
@@ -4654,36 +4698,17 @@ pub fn emit_gc_event(
     tracee: &DreamPid,
     tracer: &DreamPid,
     what: &str,
-    heap_words: usize,
+    wordsize: usize,
+    gc_info: &GcInfoSnapshot,
 ) {
-    // Build the 12-key proplist in the OTP-verified key order.
-    // DREAM does not yet expose full GC accounting at the emit site;
-    // keys other than `wordsize` and `heap_size` are 0 until threaded.
-    let kv = |k: &str, v: i64| Term::tuple(vec![atom_named(k), Term::int(v)]);
-    let n = heap_words as i64;
-    // Build the list tail-first (rightmost cons is the innermost).
-    // OTP key order (verified against 29.0.5):
-    //   wordsize, old_heap_block_size, heap_block_size, mbuf_size,
-    //   recent_size, stack_size, old_heap_size, heap_size,
-    //   bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
-    //   bin_old_vheap_block_size
-    let info = [
-        kv("wordsize", n),
-        kv("old_heap_block_size", 0),
-        kv("heap_block_size", 0),
-        kv("mbuf_size", 0),
-        kv("recent_size", 0),
-        kv("stack_size", 0),
-        kv("old_heap_size", 0),
-        kv("heap_size", n),
-        kv("bin_vheap_size", 0),
-        kv("bin_vheap_block_size", 0),
-        kv("bin_old_vheap_size", 0),
-        kv("bin_old_vheap_block_size", 0),
-    ]
-    .into_iter()
-    .rev()
-    .fold(Term::nil(), |tail, h| Term::cons(h, tail));
+    // `[{wordsize, Wordsize} | erts_process_gc_info(p)]` -- OTP's exact shape.
+    // `stack_size` is 0 here for the same reason the cross-process
+    // `process_info` arm reports 0: the scheduler's emit point holds
+    // `&mut ProcessTable`, not the running task's Y-stack watermark.
+    let info = Term::cons(
+        Term::tuple(vec![atom_named("wordsize"), Term::int(wordsize as i64)]),
+        gc_info_proplist(gc_info, 0),
+    );
 
     let ts = tracee_ts_type(table, tracee);
     let msg = finish_trace_message(
@@ -5419,7 +5444,14 @@ mod tests {
     fn emit_gc_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
-        emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 128);
+        emit_gc_event(
+            &mut table,
+            &tracee,
+            &tracer,
+            "gc_minor_start",
+            128,
+            &GcInfoSnapshot::default(),
+        );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "gc tuple must have 4 elements");
@@ -5440,7 +5472,14 @@ mod tests {
         let mut table = vm.process_table();
         let tracee = table.spawn(SpawnOpts::default());
 
-        emit_gc_event(&mut table, &tracee, &tracee, "gc_minor_start", 128);
+        emit_gc_event(
+            &mut table,
+            &tracee,
+            &tracee,
+            "gc_minor_start",
+            128,
+            &GcInfoSnapshot::default(),
+        );
 
         assert!(
             pop_tracer_msg(&mut table, &tracee).is_none(),
@@ -5458,11 +5497,35 @@ mod tests {
     ///     {bin_old_vheap_size,_}, {bin_old_vheap_block_size,_}]`
     ///
     /// Verified against OTP 29.0.5 (gc_info_check.erl).
+    ///
+    /// The values are checked too: every key except `wordsize` must come from
+    /// the [`GcInfoSnapshot`] the scheduler threads in, so the trace event and
+    /// `process_info(Pid, garbage_collection_info)` report one set of facts.
+    /// The snapshot below uses a distinct value per field so a mis-wired key
+    /// shows up as a wrong number rather than a coincidental match.
     #[test]
     fn emit_gc_event_info_proplist_has_otp_keys() {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
-        emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 42);
+        let snapshot = GcInfoSnapshot {
+            old_heap_block_size: 11,
+            heap_block_size: 22,
+            recent_size: 33,
+            old_heap_size: 44,
+            heap_size: 55,
+            bin_vheap_size: 66,
+            bin_vheap_block_size: 77,
+            bin_old_vheap_size: 88,
+            bin_old_vheap_block_size: 99,
+        };
+        emit_gc_event(
+            &mut table,
+            &tracee,
+            &tracer,
+            "gc_minor_start",
+            42,
+            &snapshot,
+        );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         let info = match msg.view() {
             ReprView::Tuple(elems) => {
@@ -5484,7 +5547,11 @@ mod tests {
                                 ReprView::Atom(a) => a.atom().as_str().to_string(),
                                 _ => panic!("key must be atom"),
                             };
-                            pairs.push(k);
+                            let v = match kv[1].view() {
+                                ReprView::Int(i) => i,
+                                _ => panic!("gc info value must be a small integer"),
+                            };
+                            pairs.push((k, v));
                         }
                         _ => panic!("proplist element must be {{K,V}}"),
                     }
@@ -5493,29 +5560,34 @@ mod tests {
                 _ => panic!("proplist must be a proper list"),
             }
         }
-        let expected_keys = [
-            "wordsize",
-            "old_heap_block_size",
-            "heap_block_size",
-            "mbuf_size",
-            "recent_size",
-            "stack_size",
-            "old_heap_size",
-            "heap_size",
-            "bin_vheap_size",
-            "bin_vheap_block_size",
-            "bin_old_vheap_size",
-            "bin_old_vheap_block_size",
+        // `wordsize` is the caller's `need` / `reclaimed_now`; `mbuf_size` and
+        // `stack_size` are the two documented 0-bounds at this emit point (no
+        // MBUF chain, and the Y-stack watermark is not reachable here). Every
+        // other key must be the snapshot's value.
+        let expected = [
+            ("wordsize", 42),
+            ("old_heap_block_size", 11),
+            ("heap_block_size", 22),
+            ("mbuf_size", 0),
+            ("recent_size", 33),
+            ("stack_size", 0),
+            ("old_heap_size", 44),
+            ("heap_size", 55),
+            ("bin_vheap_size", 66),
+            ("bin_vheap_block_size", 77),
+            ("bin_old_vheap_size", 88),
+            ("bin_old_vheap_block_size", 99),
         ];
         assert_eq!(
             pairs.len(),
-            expected_keys.len(),
+            expected.len(),
             "GC proplist must have {} keys (OTP 29.0.5 shape), got {:?}",
-            expected_keys.len(),
+            expected.len(),
             pairs
         );
-        for (got, exp) in pairs.iter().zip(expected_keys.iter()) {
-            assert_eq!(got, exp, "key mismatch: expected {exp}, got {got}");
+        for ((got_k, got_v), (exp_k, exp_v)) in pairs.iter().zip(expected.iter()) {
+            assert_eq!(got_k, exp_k, "key mismatch: expected {exp_k}, got {got_k}");
+            assert_eq!(got_v, exp_v, "value mismatch for {exp_k}");
         }
     }
 

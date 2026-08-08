@@ -915,7 +915,10 @@ impl PurgeReturnShape {
 /// `MSO(p).overhead`, `bin_vheap_block_size` <- `p->bin_vheap_sz`,
 /// `bin_old_vheap_size` <- `p->bin_old_vheap`, `bin_old_vheap_block_size` <-
 /// `p->bin_old_vheap_sz`.
-#[derive(Debug, Clone, Copy)]
+/// The all-zero [`Default`] is the "no such process" reading used by callers
+/// that look the process up after it may already have exited; it is never a
+/// stand-in for counters that were not gathered.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct GcInfoSnapshot {
     /// Old-generation capacity (OTP `OLD_Hend - OLD_HEAP`): `heap.old_limit()`.
     pub old_heap_block_size: usize,

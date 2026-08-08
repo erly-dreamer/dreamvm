@@ -240,6 +240,13 @@ struct RunningGcSnapshot {
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
     tracer: Option<DreamPid>,
+    /// Pre-collection GC counters, captured here so the `gc_*_start` trace
+    /// event can carry the same proplist
+    /// `process_info(Pid, garbage_collection_info)` would report at that
+    /// instant, and so the `gc_*_end` event can subtract to get OTP's
+    /// `reclaimed_now`. Captured with the rest of the trace state before the
+    /// `proc` borrow, since `emit_gc_event` needs `&mut ProcessTable`.
+    gc_info: dreamvm_process::GcInfoSnapshot,
 }
 
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
@@ -264,6 +271,7 @@ impl Default for RunningGcSnapshot {
             gc_request: None,
             trace_flags: 0,
             tracer: None,
+            gc_info: dreamvm_process::GcInfoSnapshot::default(),
         }
     }
 }
@@ -3122,6 +3130,7 @@ impl Scheduler {
                         // OTP's collapsed `all_trace_flags`.
                         trace_flags: p.flags.effective_trace_flags(),
                         tracer: p.flags.tracer.clone(),
+                        gc_info: p.gc_info_snapshot(),
                     })
                     .unwrap_or_default();
 
@@ -3188,12 +3197,20 @@ impl Scheduler {
                     || gc_snapshot.binary_vheap_full;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
+                    // OTP's `wordsize` on a `gc_*_start` event is `need` -- the
+                    // words the allocation that triggered this collection asked
+                    // for (`erl_gc.c:802`, `:827`), NOT a heap size. DREAM's
+                    // `need` is the young-heap capacity request the allocator
+                    // recorded; an explicit `erlang:garbage_collect/0,1` or a
+                    // pure allocation-pressure trigger has none, so 0 -- the same
+                    // value OTP reports for `erts_garbage_collect(p, 0, ...)`.
                     emit_gc_event(
                         &mut self.kernel.table,
                         &erl_pid,
                         tracer_pid,
                         "gc_minor_start",
-                        heap_before_gc,
+                        heap_capacity_request.unwrap_or(0),
+                        &gc_snapshot.gc_info,
                     );
                 }
                 // The trace delivery above is a runtime mutation. In
@@ -3824,18 +3841,35 @@ impl Scheduler {
                     && let Some(tracer_pid) = &gc_tracer
                 {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
-                    let heap_after = self
+                    let after = self
                         .kernel
                         .table
                         .get(&erl_pid)
-                        .map(|p| p.heap.young_len())
-                        .unwrap_or(0);
+                        .map(|p| p.gc_info_snapshot())
+                        .unwrap_or_default();
+                    // OTP's `wordsize` on a `gc_*_end` event is `reclaimed_now`
+                    // (`erl_gc.c:810`, `:870`) -- `size_before - size_after`.
+                    // The two collection kinds account for it differently:
+                    // a minor pass takes `size_before` as the young usage and
+                    // charges promotions into `size_after` (`erl_gc.c:1374`,
+                    // `:1476`), while a full sweep adds the old heap to
+                    // `size_before` and ends with no old heap at all
+                    // (`erl_gc.c:1844`, `:1922`). Total live words before minus
+                    // total live words after is exactly both: for a minor pass
+                    // the old-heap terms cancel down to OTP's promotion charge,
+                    // and for a full sweep the after-term is zero. Saturating
+                    // because a pass cannot reclaim a negative amount.
+                    let live_before = heap_before_gc
+                        .saturating_add(gc_snapshot.gc_info.old_heap_size);
+                    let live_after = after.heap_size.saturating_add(after.old_heap_size);
+                    let reclaimed = live_before.saturating_sub(live_after);
                     emit_gc_event(
                         &mut self.kernel.table,
                         &erl_pid,
                         tracer_pid,
                         "gc_minor_end",
-                        heap_after,
+                        reclaimed,
+                        &after,
                     );
                 }
 

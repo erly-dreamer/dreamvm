@@ -101,7 +101,12 @@ Some values are intentionally representation-aware:
 - `garbage_collection_info` follows OTP's key order and integer shapes. Values
   that depend on allocator details use DREAM's heap accounting; unsupported
   binary-vheap and message-buffer counters use the approximations documented by
-  `GcInfoSnapshot`.
+  `GcInfoSnapshot`. The `garbage_collection` trace events build their `Info`
+  from the same builder with `{wordsize, _}` prepended, exactly as OTP's
+  `trace_gc` calls `erts_process_gc_info`, so the two paths cannot report
+  different facts about one heap. `wordsize` itself is not a heap counter: OTP
+  passes the triggering allocation's word `need` on a start event and the words
+  reclaimed on an end event, and DREAM does the same.
 - `stack_size` is DREAM's logical live Y-stack watermark, the counterpart of
   OTP's used stack-word count.
 
