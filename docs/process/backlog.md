@@ -391,22 +391,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **`nodes(known)` omits `'nonode@nohost'` on a live node.** OTP includes it;
-  DREAM does not. Same family as the monitor/send locality classification that
-  was fixed by testing `Node == node()` rather than special-casing the atom, but
-  a separate question: this one is about how the known-node registry is
-  populated, not how a node name is classified at a call site. Close with a
-  `nodes/1` differential across the `visible`/`hidden`/`connected`/`known` set.
-- **A failed descriptor conversion leaves the slot `Closed`.**
-  `socket_nif.rs`'s message-oriented `SockState::Raw` arm takes the socket out of
-  the slot with `mem::replace(.., SockState::Closed)` before
-  `ModernDatagram::from_socket`, and every failure path returns with `Closed`
-  left behind, so a descriptor OTP leaves usable is destroyed. First establish
-  whether the conversion can fail non-destructively; if the raw socket is moved
-  in and dropped on error, the descriptor really is gone and the honest fix is a
-  different error rather than a state restore. The same shape was fixed once
-  already on the stream `listen` path, so check for further instances before
-  closing.
 - **A failed `-eval` in the example harness reports no reason.**
   `check_source_free_erl_eval` prints only `Error! Failed to eval:` followed by
   the expression it ran, matching OTP's `erl`. When the
@@ -500,27 +484,6 @@ first, and then rebuild DREAM against the result.
   integers. Revisit when the backend can represent a raw reference version;
   do not fork or locally reimplement Argon2 solely for this uncommon direct
   NIF-stub call.
-- **`gen_sctp` address-bearing options and `connectx_init`.** The classic
-  module is hosted (open/listen/connect/send/recv/eof/abort/peeloff/close,
-  notification decoding, the active `{sctp, ...}` message, and the scalar and
-  fixed-layout `sctp_*` options all match OTP), with two boundaries left. The
-  five address-bearing options -- `sctp_primary_addr`,
-  `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
-  `sctp_get_peer_addr_info` -- answer `{error, einval}` because their kernel
-  structures embed a `sockaddr_storage` under a `packed, aligned(4)` attribute
-  whose field offsets DREAM does not reproduce; closing them means encoding
-  those layouts (including the trailing pad `aligned(4)` adds) and covering each
-  with a live-association round trip, since an unassociated socket cannot
-  exercise them. `connectx_init/3,4,5` answers `{error, enotsup}` because a
-  multi-homed INIT needs `sctp_connectx(3)`; see the libsctp entry below.
-- **Unix-domain datagram sockets in the MODERN socket API.** Classic
-  `gen_udp {local,Path}` has landed (`DatagramSocket{Inet,Unix}` in
-  `resource.rs` behind the existing `Endpoint` peer type), so `socket:open`
-  is the remaining half: the domain/type cross-check in `socket_nif.rs` still
-  rejects `local`/`dgram`, and the modern message and ancillary paths are
-  addressed by their own lane. Sequencing belongs to the
-  [OTP parity closure plan](../plans/otp-parity-closure.md), which runs this with
-  the raw/seqpacket, SCTP, and modern-option lanes over one shared seam.
 - **Classic `high_watermark`/`low_watermark` busy-port flow control.** Both
   watermarks are stored, reported, and inherited exactly as OTP reports them,
   but nothing consumes them: DREAM has no send-queue depth to compare against,
@@ -1152,31 +1115,14 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   fails, just later -- while sizing them near typical cost converts every
   busy afternoon into a red preflight.
 
-### Distribution residuals left by the Common Test conventions
+### Distribution residuals
 
-Closing the Common Test VERIFY row proved the `event_handler` `#event{}` stream
-at parity (`dream_ct_event_handler_diff`) and turned the distributed half into
-three `otp-parity-gaps.md` ADDRESS rows. All three are now closed, and none of
-them was a Common Test defect: OTP's `ct_*` bytecode behaved correctly on DREAM
-throughout.
-
-- `erlang:set_cookie` -- the cookie is resolved from the VM cookie store at dial
-  time and the local-node clauses of `auth` are honoured
-  (`dream_set_cookie_dist_diff`).
-- `peer:start_link/1` children dying under a DREAM origin, and `ct_master:run/1`
-  recording `nodedown` for a live test node -- one bug, not two. Both callers
-  arm `erlang:monitor_node(Node, true)`, which DREAM answered with an immediate
-  fabricated `{nodedown, Node}` on a live connection. `?CT_PEER()` and
-  `ct_master` are pinned by `dream_ct_peer_diff` and `dream_ct_master_diff`; the
-  mechanism underneath by `dream_monitor_node_dist_diff`.
-
-Two narrower rows were opened by that work and remain.
+The register carries the row; the reproducer and the erly-side shape are here.
 
 - **A cookie changed after boot does not reach the inbound handshake.**
-  Outgoing handshakes now resolve the cookie from the VM cookie store at dial
-  time (`VmCookieResolver` -> `DistCookieResolver`), but the acceptor still
-  authenticates against the cookie erly's `bind` captured, so the two directions
-  can disagree.
+  Outgoing handshakes resolve the cookie from the VM cookie store at dial time
+  (`VmCookieResolver` -> `DistCookieResolver`); the acceptor still authenticates
+  against the cookie erly's `bind` captured, so the two directions can disagree.
 
   ```erlang
   %% node under test, both engines
@@ -1192,25 +1138,6 @@ Two narrower rows were opened by that work and remain.
   the cookie currently lives in `erly-erldist-tokio`'s listener as a plain
   `String` fixed at `bind`. Do not work around it by rebinding the listener --
   that changes the port and drops every established peer.
-
-- **`erl_epmd:names/0,1` reports no registered nodes.** A live distributed DREAM
-  node cannot even see itself.
-
-  ```erlang
-  {ok, _} = net_kernel:start([Sname, shortnames]),
-  [Short | _] = string:lexemes(atom_to_list(node()), "@"),
-  {ok, Names} = erl_epmd:names(),
-  lists:keymember(Short, 1, Names).   %% OTP: true, DREAM: false (Names == [])
-  ```
-
-  Registration itself is fine -- peers resolve the node through the same EPMD
-  and connect -- so this is the `NAMES_REQ` read path, not `ALIVE2`. Worth
-  fixing partly because it is a silent wrong answer: the `?CT_PEER()`
-  investigation used `erl_epmd:names/0` as evidence that a child node had
-  unregistered from EPMD, and it had not. Check whether the query reaches the
-  same EPMD the node registered with (an in-process one adopted via
-  `EpmdMode::Auto` is the obvious suspect) before assuming the response decoder
-  is at fault.
 
 ### Distribution seq-trace and spawn parity
 

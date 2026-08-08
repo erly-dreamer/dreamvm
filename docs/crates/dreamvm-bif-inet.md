@@ -331,6 +331,15 @@ term.
 
 ### Modern `socket`
 
+- A failed descriptor conversion leaves the slot `Closed`. The
+  message-oriented `SockState::Raw` arm takes the socket out of the slot with
+  `mem::replace(.., SockState::Closed)` before `ModernDatagram::from_socket`,
+  and every failure path returns with `Closed` left behind, so a descriptor OTP
+  leaves usable is destroyed. The same shape was fixed once on the stream
+  `listen` path. Before restoring state, establish whether the conversion can
+  fail non-destructively: if the raw socket is moved in and dropped on error the
+  descriptor really is gone, and the honest fix is a different error rather than
+  a restore that names nothing.
 The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
 sockets, plus Unix-domain streams and datagrams: open, bind, connect, listen,
 accept, send, receive, sendto, recvfrom, sendmsg, recvmsg, shutdown, close,
