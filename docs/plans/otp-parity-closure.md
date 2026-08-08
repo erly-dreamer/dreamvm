@@ -169,7 +169,7 @@ module.
   runs unignored and green. `{ifaddr, {local, Path}}` and its `{ip, _}` alias now
   bind an `AF_UNIX` socket instead of being dropped, and the IP-level options
   answer the same `{error, einval}` OTP does on that descriptor.
-- [ ] Two classic-path defects the Unix-domain datagram lane surfaced and left
+- [x] Two classic-path defects the Unix-domain datagram lane surfaced and left
   in place, both family-independent: a `gen_udp` active-to-passive `setopts`
   transition loses the next datagram to the still-running reader task, and a
   Unix-domain listener's `getopts` omits its socket-level options.
@@ -182,7 +182,7 @@ module.
   names has a working open behind it. `dream_socket_sctp_caps_diff` snapshots
   the pinned installation's build capability instead of assuming one, and
   compares two real associations (one-to-one and one-to-many) against live OTP.
-- [ ] The modern domain and type cross-check that still rejects Unix datagrams
+- [x] The modern domain and type cross-check that still rejects Unix datagrams
   in the modern API.
 - [x] `gen_sctp`. Hosted natively, on `IPPROTO_SCTP` descriptors sharing the
   datagram registry with `gen_udp`. `open/0,1,2`, `listen/2`, blocking
@@ -196,7 +196,7 @@ module.
   `dream_gen_sctp_diff` runs a real association end to end against the live
   oracle. Two boundaries stay open and loud: the five address-bearing options
   and `connectx_init/3,4,5`; both are recorded in the backlog.
-- [ ] The remaining modern message and option surface: scatter/gather and message
+- [x] The remaining modern message and option surface: scatter/gather and message
   send and receive, ioctl, opening an existing descriptor, IPv4 receive-ancillary
   controls, IPv6 toggles, network-namespace entry rather than silent acceptance,
   and classic busy-port watermark backpressure.
@@ -228,7 +228,7 @@ item is the same class in two other places.
 
 ### Verification breadth
 
-- [ ] Close the register's VERIFY row with maintained distributed Common Test
+- [x] Close the register's VERIFY row with maintained distributed Common Test
   peer and event-handler differentials, converting any mismatch to ADDRESS.
 - [ ] Extend the bump-time sweep from exported-name presence to option and key
   level for the modules whose matrix rows currently hedge, turning each hedge
@@ -365,12 +365,12 @@ item is the same class in two other places.
   back once for the request before restoring. Installing the token without that
   arithmetic leaves a silent hole rather than an obvious break, so this needs a
   live-peer differential.
-- [ ] Drive genuinely improper and non-list spawn options across the wire and
+- [x] Drive genuinely improper and non-list spawn options across the wire and
   assert the peer survives in `nodes()`.
 
 ### Optional capability packaging
 
-- [ ] Decide, in an ADR consistent with the curated C backend decisions, whether a
+- [x] Decide, in an ADR consistent with the curated C backend decisions, whether a
   single forwarding full-parity mode ships, covering dependency and static
   packaging, prerequisite checks, and embedder behaviour. The exotic crypto and
   PCRE2 tails are genuine out-of-box gaps today even though explicit feature
@@ -379,7 +379,7 @@ item is the same class in two other places.
 
 ### wx
 
-- [ ] Keep wx a declared feature-flag opt-in requiring its own ADR exception to
+- [x] Keep wx a declared feature-flag opt-in requiring its own ADR exception to
   the native NIF boundary plus a native `wxe` port design. A maintained Rust
   wxWidgets binding exists and would help the toolkit half, but the dominant cost
   is emulating the `wxe` command and event protocol that OTP's generated modules
@@ -404,3 +404,33 @@ A gap closes when a differential against pinned OTP proves it, not when a unit
 assertion passes. The program completes when the register's ADDRESS and VERIFY
 rows are empty outside the held set, the held set carries current blockers, and
 one full preflight passes on the merged result.
+
+### Where the first pass ended
+
+The VERIFY section is empty and one full preflight passes on the merged result.
+Seven ADDRESS rows remain, each with a stated blocker rather than a deferral:
+two debugger substrates held on the register-storage and call-convention
+decisions, the modern socket option levels behind `setopt_native`/`getopt_native`,
+`gen_sctp`'s address-bearing options and `connectx_init`, a post-boot cookie
+that does not reach the inbound handshake, the healed-partition hand-back, the
+remaining un-yielded native bodies, and sequential-trace tokens on distributed
+spawn.
+
+Two method notes worth carrying into the next pass, because they cost more than
+any single row did.
+
+**Roughly half the register's diagnoses were wrong**, and wrong in a way that
+mattered. `global:trans` already worked; the gap was in its consumer.
+`monitor_node` fabricated a nodedown rather than tearing down a connection.
+`erl_call` was absent rather than partial. Map ordering was an atom
+intern-index comparison, not a keys-versus-values one. "Timeouts" was never a
+gap at all. Treat a row's stated cause as a hypothesis and measure before
+building on it.
+
+**The register is a record of what someone noticed, and the noticing was the
+bottleneck.** Every lane found defects adjacent to the one it was sent to fix,
+because it drove the surrounding surface against live OTP first. The
+accepted-and-silently-ignored class is invisible to an exported-name check and
+accounted for most of what this pass found; the inet lane's 125-probe option
+sweep is the demonstrated technique, and generalising it is the highest-leverage
+remaining item.

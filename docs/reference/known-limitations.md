@@ -59,10 +59,15 @@ native counter data.
 
 ### Deep debugger inspection
 
-Debugger attachment, breakpoints, suspension, and resume are available. Deep
-inspection of a suspended process's saved registers and stack-frame slots is
-not. DREAM does not currently retain the x-register snapshot and executable
-line table needed by those debugger operations.
+Debugger attachment, breakpoints, suspension, resume, breakpoint enumeration
+(`breakpoints/1,3`), and `breakpoint/3`'s line-level verdicts are available:
+DREAM retains the executable-line markers a debug-info build emits.
+
+What is not available is deep inspection of a suspended process's saved
+registers and stack-frame slots — `stack_frames/2`, `peek_stack_frame_slot/4`,
+`xregs_count/1`, and `peek_xreg/3`. Those need a register snapshot taken at the
+suspend point and a frame view over DREAM's separate call and Y stacks, and they
+raise `undef` rather than answering with an approximation.
 
 ### Default regular-expression backend
 

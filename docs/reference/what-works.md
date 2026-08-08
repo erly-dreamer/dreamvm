@@ -17,7 +17,16 @@ Before the full inventory, here's what DREAM can do today in plain terms:
   Presence updates across nodes—the same stack production Elixir apps use.
 - **Boot a standard Mix release unmodified.** A `mix release` built for OTP
   29.0.5 boots on DREAM using its own generated start scripts, with no
-  changes to the release.
+  changes to the release. That covers `start`, `start_iex`, `eval`, `rpc`,
+  `remote`, and the detached `daemon` forms over `run_erl`/`to_erl`. A release
+  that bundles its own C ERTS is handled by `dreamvm link --release-root`,
+  which overlays the bundled `erts-<vsn>/bin` in place and reverts.
+- **Supervise and reach a node with the standard tools.** `-heart` runs a real
+  watchdog on Unix: a stopped heartbeat runs `HEART_COMMAND`, and a deliberate
+  `init:stop/0` shuts down without a reboot. `erl_call` joins the cluster as a
+  hidden node over a real distribution handshake and reproduces the documented
+  flag set, its `ei_print_term` result rendering, and the exit statuses scripts
+  branch on.
 - **Run Rust services inside Erlang/Elixir supervision trees.** A typed Rust
   service can be supervised by an Elixir supervisor, crash, and restart with
   a fresh pid—just like an Erlang process would.
