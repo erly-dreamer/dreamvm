@@ -1122,6 +1122,98 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   fails, just later -- while sizing them near typical cost converts every
   busy afternoon into a red preflight.
 
+### Common Test distributed conventions (three registered ADDRESS rows)
+
+Closing the Common Test VERIFY row proved the `event_handler` `#event{}` stream
+at parity (`dream_ct_event_handler_diff`) and turned the distributed half into
+the three `otp-parity-gaps.md` ADDRESS rows below. None of them is a Common Test
+defect: OTP's `ct_*` bytecode behaves correctly on DREAM in every case. All
+three are distribution-layer, and the first and third look like one family --
+DREAM tearing down an established connection.
+
+- **`peer:start_link/1` children die when the origin is a DREAM node.** This is
+  the one that blocks `?CT_PEER()` (which expands to `test_server:start_peer/3`
+  -> `peer:start_link/1`), so a maintained `ct_peer` differential cannot be
+  written until it is fixed.
+
+  Reproducer, four lines, no Common Test involved:
+
+  ```erlang
+  %% run under `dreamvm escript` and under OTP `escript`
+  {ok, _} = net_kernel:start([Sname, shortnames]),
+  {ok, _Peer, Node} = peer:start_link(#{name => peer:random_name("p")}),
+  [begin timer:sleep(400), io:format("~p~n", [lists:member(Node, nodes())]) end
+   || _ <- [1, 2, 3]].
+  ```
+
+  OTP prints `true true true`; DREAM prints `false false false`. `erl_epmd:names()`
+  on the origin confirms the child has also unregistered, so the child process
+  exited rather than merely disconnecting.
+
+  What the investigation already ruled in and out, so it does not have to be
+  repeated:
+
+  - **Origin-side, not child-side.** With `exec => <OTP erl>` (DREAM origin,
+    C BEAM child) the child dies; with an OTP `escript` origin and
+    `exec => <dreamvm>` the child lives. A `dreamvm erl -noinput -eval` origin
+    reproduces it too, so it is not an escript artefact.
+  - **Not `peer.erl`.** Compiling `lib/stdlib/src/peer.erl` with a file write in
+    front of both halt sites (`origin_link`'s `{'DOWN', ...}` arm and `start/0`'s
+    catch-all) and injecting it with `args => ["-pa", Dir]` shows the patched
+    module loads and neither halt site fires -- under a DREAM origin, with both a
+    DREAM and a C BEAM child. The child nonetheless exits status 0, and a DREAM
+    child logs `halt requested (init exit code=0, os=0)`.
+  - **Not stdin EOF from `peer`'s `port_close`.** DREAM survives a closed and an
+    EOF stdin under `-detached -peer_detached`, and holding the child's stdin
+    open with `tail -f /dev/null` does not save it.
+  - **Not a process-group kill on port close.** Launching the child through
+    `setsid` still loses it.
+  - **Not a spurious remote monitor.** A C BEAM node monitoring a live pid on a
+    DREAM node gets no `DOWN`, including on a cold connection where the monitor
+    itself triggers the auto-connect, and including a pid round-tripped through
+    `term_to_binary` / base64 the way `peer`'s `-origin` argument is.
+
+  Note also that `peer:call/4` is *not* usable here in either engine: it requires
+  an alternative connection and raises `noconnection` on a default-dist peer
+  (`peer.erl`'s own documentation). Use `erpc` when writing the differential.
+
+- **`erlang:set_cookie(node(), Cookie)` does not take effect on DREAM.** Found
+  while giving the `ct_master` harness a private cookie.
+
+  ```erlang
+  {ok, _} = net_kernel:start([Sname, shortnames]),
+  true = erlang:set_cookie(node(), 'ckcookie123'),
+  erlang:get_cookie() =:= 'ckcookie123'.   %% OTP: true, DREAM: false
+  ```
+
+  DREAM keeps using `~/.erlang.cookie`, so `net_adm:ping/1` to a node started
+  with `-setcookie ckcookie123` answers `pang` and the peer logs
+  `authentication failed at challenge_reply stage (bad cookie)`. Any harness
+  that sets its cookie programmatically instead of on the command line is
+  affected.
+
+- **`ct_master:run/1` loses the master-to-test-node connection.** Everything
+  `ct_master` owns works: test-spec parsing, the `{node, Alias, Name}` alias,
+  `{init, [Alias], [{eval, {M,F,A}}]}` evaluation on the node, the remote
+  `spawn_link(Node, ct_master, init_node_ctrl, _)`, the node's Common Test run,
+  and the master and node log trees.
+
+  The harness that shows it (both engines identical, since `peer` cannot be used
+  as the node starter): start a second node of the same engine out of band, wait
+  for `net_adm:ping/1`, write a spec naming it, and call `ct_master:run(Spec)`.
+  On OTP the master logs `TEST RESULTS  <node> {2,1,{0,0}}`. On DREAM the master
+  logs `No connection to testnode <node>!` and `TEST RESULTS  <node> nodedown`,
+  while the node -- which finishes its run with the same `2 ok, 1 failed` tally
+  and writes a complete log tree -- prints
+  `Warning! Connection to master node <master> is lost. Can't report result!`.
+
+  Because the master returns early, its view of the node's log directory is also
+  incomplete (`index.html` absent where OTP has it). That is a consequence, not a
+  separate gap. Add the maintained `ct_master` differential once the connection
+  holds; the observable shape it should compare is the `ct_master:run/1` return
+  spec/result pairs, the master and node log-structure booleans, and a
+  suite-written probe file proving the remote cases actually ran.
+
 ### Distribution seq-trace and spawn parity
 
 The remaining items share the current `DistEvent::SpawnRequest` /
