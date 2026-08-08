@@ -238,8 +238,17 @@ item is the same class in two other places.
 
 ### Distributed application takeover
 
-- [ ] Cross-node transaction serialization for `global:trans`, locked by a
-  three-node partition, heal, and rolling-takeover differential.
+- [x] Distributed-application takeover serialization. The register's premise was
+  wrong: `global:trans` and `set_lock` already worked, because the real OTP
+  `global.erl` gen_server owns `global_name_server` on the daemon path, so the
+  whole `multi_call` lock protocol is genuine OTP code. The gap was the
+  consumer. `dreamvm_dist_ac` elected placement positionally from each node's
+  own `nodes()` view, with no lock and no cross-node exchange, so nothing
+  stopped two nodes from each hosting the app. Closed by putting `sync_dacs`
+  inside a cluster-wide transaction and letting OTP's own
+  `dist_ac:takeover_application/2` drive it. Locked by a three-daemon
+  placement, kill-9 failover, rejoin, and concurrent-takeover differential
+  against a committed C BEAM oracle.
 
 ### Debugger
 
