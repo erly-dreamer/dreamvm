@@ -102,7 +102,11 @@ production authority before the authorities it consumes are real.
   boundary. Give each temporary bridge one owner and the deletion row below.
   The [runtime unsafe boundary inventory](../design/runtime-unsafe-boundary-inventory.md)
   records the replacement-unsafe portion and its fresh evidence gates; it does
-  not close this broader row.
+  not close this broader row. The
+  [native publication and binding frontier inventory](../design/native/native-publication-frontier-inventory.md)
+  applies [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
+  and the [native execution contract](../design/native/native-execution-contract.md)
+  to the generated-code half of that row.
 - [x] Amend ADRs 0013, 0024, 0028, 0034, and 0038 through ADRs 0041 and 0042
   for the selected term and native contract corrections.
 - [ ] Amend or supersede ADRs 0014 and 0022 when process authority changes.

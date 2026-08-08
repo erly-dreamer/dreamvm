@@ -5,8 +5,12 @@ boundary and the conditions for reopening public support. This scope remains
 authoritative for the JIT and artifact-planning contracts implemented here.
 The selected
 [native execution contract](../design/native/native-execution-contract.md)
-defines the later closed-product and VM-generation binding replacement. It
-does not change the current executable path.
+defines the later closed-product and VM-generation binding replacement. The
+[native publication and binding frontier inventory](../design/native/native-publication-frontier-inventory.md)
+applies that contract and
+[ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
+to every current route that C4 must bind or make incapable of publication.
+This work does not change the current executable path.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
