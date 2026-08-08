@@ -65,11 +65,20 @@ impl Scheduler {
         // the VM delivery inbox.
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Ok(closed_ports) = self.io.port_table.close_ports_for_owner(&term_pid, &handle) {
+            if let Ok(closed_ports) =
+                self.io
+                    .port_table
+                    .close_ports_for_owner(&term_pid, &handle, reason)
+            {
                 for (port, _) in closed_ports {
                     self.kernel.table.unregister_port(&port);
                 }
             }
+            // The port DOWNs this queues for processes watching the dying
+            // owner's ports are delivered at the next run-loop entry (see
+            // `flush_port_monitor_downs`), not here: the exiting process's own
+            // signals go out first, matching OTP's arrival order.
+            //
             // Release every socket owned by the dying process.
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_reason(
                 &self.env.tcp_registry,
@@ -93,6 +102,48 @@ impl Scheduler {
         }
         // A raw prim_socket can be opened without a tokio runtime.
         self.env.prim_socket_registry.close_owned_by(&term_pid);
+    }
+
+    /// Deliver every `port` monitor DOWN queued by a port that has terminated.
+    ///
+    /// The single delivery site for all three port-death modes (`port_close/1`,
+    /// child EOF, owner exit): it builds
+    /// `{'DOWN', Ref, port, Object, Reason}` from the reason the death path
+    /// recorded and wakes each observer, mirroring the `busy_suspends` hand-off.
+    ///
+    /// Called at run-loop entry and again in the slot epilogue. The epilogue
+    /// covers the deaths a running process causes mid-slot (`port_close/1`,
+    /// child EOF) so it does not park on a `receive` before its own DOWN is
+    /// delivered. The entry flush covers owner exit, which is queued by the exit
+    /// branches *after* the epilogue and would otherwise wait for some other
+    /// process to take a slot -- never, when the only other process is the one
+    /// blocked waiting for exactly this DOWN.
+    ///
+    /// OTP: `terminate_port` fires the port's monitor tree as the port dies.
+    pub(super) fn flush_port_monitor_downs(&mut self) {
+        let downs = self.io.port_table.take_monitor_downs();
+        if downs.is_empty() {
+            return;
+        }
+        let local_node = self.kernel.table.local_node().clone();
+        for down in downs {
+            let observer = down.observer.clone();
+            let msg =
+                super::helpers::build_port_monitor_down_msg(down, &local_node, &self.env.atom_table);
+            self.kernel.table.send(&observer, msg);
+            if self
+                .kernel
+                .table
+                .get(&observer)
+                .map(|p| p.wake_eligible())
+                .unwrap_or(false)
+            {
+                if let Some(proc) = self.kernel.table.get_mut(&observer) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.pool.wake(observer);
+            }
+        }
     }
 
     /// Drop every ETS table owned by `pid`, or transfer to the configured heir.

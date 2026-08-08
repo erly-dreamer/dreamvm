@@ -44,8 +44,8 @@ use crate::root_inventory::RootCategory;
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
-    build_port_monitor_down_msg, check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill,
-    maybe_emit_exit_trace, mfa_term_at_ip, sched_trace_hook,
+    check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, maybe_emit_exit_trace,
+    mfa_term_at_ip, sched_trace_hook,
 };
 use module_load::{AutoloadFailure, AutoloadRequest};
 
@@ -1325,6 +1325,22 @@ impl Scheduler {
 
         loop {
             let continuation_slot = continuation_pid.is_some();
+
+            // `port` monitor DOWNs queued by a port that died with its exiting
+            // owner. Those are queued by the exit branches at the very END of a
+            // slot, after the epilogue flush below has already run and typically
+            // just before this function returns, so this entry flush is what
+            // gets them out. Delivering here rather than inside the exit cleanup
+            // also preserves OTP's arrival order for a process watching both the
+            // owner and its port: the owner's own process DOWN (sent by
+            // `exit_process`, still inside the exiting slot) lands first, then
+            // the port's -- OTP terminates the port as a separate scheduled
+            // activity after the owning process's signals have gone out.
+            //
+            // A queued DOWN must not wait for some *other* process to take a
+            // slot: when the only other process is the one blocked in `receive`
+            // waiting for exactly this DOWN, that never happens and it hangs.
+            self.flush_port_monitor_downs();
 
             // Advance this worker's clock once per logical slot, including
             // same-process continuation slots, so
@@ -2609,36 +2625,14 @@ impl Scheduler {
                 }
             }
 
-            // `port` monitor DOWNs from ports that terminated this slot (via
-            // `port_close/1`, child EOF, or owner exit -- every removal path
-            // drains the port's `monitored_by` into the table's pending set).
-            // This is the single delivery site for all three death modes:
-            // deliver `{'DOWN', Ref, port, Object, normal}` to each observer and
-            // wake it, mirroring the `busy_suspends` hand-off above.
-            {
-                let downs = self.io.port_table.take_monitor_downs();
-                if !downs.is_empty() {
-                    let local_node = self.kernel.table.local_node().clone();
-                    for down in downs {
-                        let observer = down.observer.clone();
-                        let msg =
-                            build_port_monitor_down_msg(down, &local_node, &self.env.atom_table);
-                        self.kernel.table.send(&observer, msg);
-                        if self
-                            .kernel
-                            .table
-                            .get(&observer)
-                            .map(|p| p.wake_eligible())
-                            .unwrap_or(false)
-                        {
-                            if let Some(proc) = self.kernel.table.get_mut(&observer) {
-                                proc.status = ProcessStatus::Runnable;
-                            }
-                            self.pool.wake(observer);
-                        }
-                    }
-                }
-            }
+            // `port` monitor DOWNs from ports that terminated during this slot
+            // via `port_close/1` or child EOF -- the two death modes that leave
+            // the slot's process still running. Flushing them here rather than
+            // waiting for the next run-loop entry keeps a process that closes
+            // its own monitored port and then blocks on `receive` from parking
+            // without its DOWN. Owner exit is queued after this point and is
+            // picked up by the entry flush.
+            self.flush_port_monitor_downs();
 
             // Enforce the optional mailbox cap at the same boundary as the
             // `long_message_queue` monitor check above. Zero disables the cap.

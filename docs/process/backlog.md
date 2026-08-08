@@ -513,27 +513,6 @@ first, and then rebuild DREAM against the result.
   Today `-heart` is withheld from init_args, so `heart.erl` takes its "not
   configured" path with one startup warning (accept-and-warn, no hard error).
   Substrate item.
-- **Port-monitor DOWN edge fidelity.** Explicit `port_close/1` is exact. Three
-  edges remain, all confirmed differentially against the pinned OTP; sequencing
-  is owned by the
-  [OTP parity closure plan](../plans/otp-parity-closure.md).
-  (1) When the owner exits NORMALLY, DREAM delivers no DOWN at all where OTP
-  delivers `normal`, so a monitoring process blocks forever. The port is torn
-  down on both engines, so only the notification is lost -- something removes
-  it by a route that skips the monitor drain. This is the severe one and was
-  missed until an owner-exit case was actually run.
-  (2) When the owner exits ABNORMALLY the reason is replaced by `normal`.
-  `PortMonitorDown` carries no reason field at all, and the delivery site
-  substitutes the literal. The exit path already threads a reason to the socket
-  and UDP closers without passing it to the port closer, which is the shape to
-  copy. (OTP-correct and to be preserved: a child's nonzero exit rides a
-  separate `{Port,{exit_status,N}}` message and is not the monitor reason.)
-  (3) `demonitor(Ref,[flush])` sweeps the mailbox but not the PortTable pending
-  queue, so a demonitor racing a port death is followed by a spurious DOWN;
-  flush-before-death is exact.
-  The port monitor differential exercises none of the three windows today: every
-  death in it is an explicit close, and its demonitor runs while the port is
-  still alive.
 - **Proper SCTP support (`gen_sctp` + modern-socket SCTP).** The pinned OTP host
   is SCTP-enabled: capability queries are true and
   `socket:open(inet,seqpacket,sctp)` succeeds. DREAM advertises false and rejects

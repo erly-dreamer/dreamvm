@@ -8,7 +8,8 @@
 //!
 //! ## Owner-exit handling
 //!
-//! When a process exits, `close_ports_for_owner(owner)` must be called.
+//! When a process exits, `close_ports_for_owner(owner, handle, reason)` must be
+//! called.
 //! The method iterates the table, collects all ports owned by the given
 //! process, closes their port-side streams, and returns the affected port and
 //! owner identities so the scheduler can finish the protocol cleanup.
@@ -236,11 +237,18 @@ pub struct PortTable {
     ///
     /// Every port-removal path ([`Self::close_port`], [`Self::remove_port`],
     /// [`Self::close_ports_for_owner`]) drains the dying port's
-    /// [`Self::monitored_by`] set into this queue. The scheduler drains it once
-    /// per slot via [`Self::take_monitor_downs`] and delivers
-    /// `{'DOWN', Ref, port, Object, normal}` to each observer: the single
+    /// [`Self::monitored_by`] set into this queue, tagging each entry with the
+    /// death reason that path carries. The scheduler drains it via
+    /// [`Self::take_monitor_downs`] and delivers
+    /// `{'DOWN', Ref, port, Object, Reason}` to each observer: the single
     /// delivery site for all three death modes, mirroring the
     /// [`Self::busy_suspends`] hand-off.
+    ///
+    /// [`Self::discard_pending_monitor_down`] scavenges this queue for
+    /// `demonitor(Ref, [flush])`: a DOWN that has been dequeued from
+    /// [`Self::monitored_by`] but not yet delivered is neither in the observer's
+    /// mailbox nor in the monitor set, so a flush that swept only those two
+    /// would let a spurious DOWN land afterwards.
     pending_monitor_downs: Vec<PortMonitorDown>,
 }
 
@@ -258,7 +266,7 @@ pub enum PortDownObject {
 
 /// A pending `port` monitor DOWN queued when a monitored port terminates,
 /// drained by the scheduler and delivered to `observer` as
-/// `{'DOWN', mref, port, object, normal}`.
+/// `{'DOWN', mref, port, object, reason}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMonitorDown {
     /// The monitoring process to notify.
@@ -267,6 +275,11 @@ pub struct PortMonitorDown {
     pub mref: DreamRef,
     /// The DOWN object (port handle, or `{Name, Node}` for a by-name monitor).
     pub object: PortDownObject,
+    /// The DOWN reason: `normal` for `port_close/1` and natural child EOF, and
+    /// the owner's own exit reason when the port dies with its owner. Detached
+    /// off-heap because the owner's reason term is built on a process heap that
+    /// is dropped before the scheduler delivers this DOWN.
+    pub reason: OffHeapTerm,
 }
 
 /// One process's monitor of a port: the target half of an
@@ -1028,13 +1041,14 @@ impl PortTable {
         // `ll_close` calls `port_close/1` then expects the owner to receive
         // `{Port, closed}` (caller-delivered, as for spawn ports).
         self.port_data.remove(&port_id);
+        let reason = normal_down_reason();
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id);
+            self.drain_monitors_to_downs(port_id, &id, &reason);
             return Ok(Some((id, owner)));
         }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id);
+            self.drain_monitors_to_downs(port_id, &id, &reason);
             return Ok(Some((id, owner)));
         }
         let Some(mut port) = self.ports.remove(&port_id) else {
@@ -1042,7 +1056,7 @@ impl PortTable {
         };
         subtract_pending_messages(&self.pending_messages, port.pending_message_count());
         port.close(handle);
-        self.drain_monitors_to_downs(port_id, &port.id);
+        self.drain_monitors_to_downs(port_id, &port.id, &reason);
         Ok(Some((port.id, port.owner_pid)))
     }
 
@@ -1057,6 +1071,12 @@ impl PortTable {
     /// No modification to `dreamvm-process` is required: the hook is entirely
     /// within `dreamvm-port`.
     ///
+    /// `reason` is the exiting owner's own exit reason. It becomes the
+    /// `{'DOWN', Ref, port, Object, Reason}` reason for every process monitoring
+    /// one of these ports, matching OTP: a port dies with its owner, so its
+    /// monitors observe the owner's reason (`boom` for `exit(boom)`, `killed`
+    /// for `exit(Pid, kill)`, `normal` for a clean return).
+    ///
     /// OTP: port cleanup in `erts_exit_process`.
     ///
     /// # Errors
@@ -1067,6 +1087,7 @@ impl PortTable {
         &mut self,
         owner: &DreamPid,
         handle: &tokio::runtime::Handle,
+        reason: &Term,
     ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
         self.require_local_pid(owner)?;
         let owned: Vec<u64> = self
@@ -1082,7 +1103,7 @@ impl PortTable {
             if let Some(mut port) = self.ports.remove(&key) {
                 subtract_pending_messages(&self.pending_messages, port.pending_message_count());
                 port.close(handle);
-                self.drain_monitors_to_downs(key, &port.id);
+                self.drain_monitors_to_downs(key, &port.id, reason);
                 closed.push((port.id, port.owner_pid));
             }
         }
@@ -1099,7 +1120,7 @@ impl PortTable {
             self.port_data.remove(&key);
             if let Some((ram, id, o)) = self.ram_files.remove(&key) {
                 subtract_pending_messages(&self.pending_messages, ram.pending_len());
-                self.drain_monitors_to_downs(key, &id);
+                self.drain_monitors_to_downs(key, &id, reason);
                 closed.push((id, o));
             }
         }
@@ -1112,7 +1133,7 @@ impl PortTable {
         for key in tracer_owned {
             self.port_data.remove(&key);
             if let Some((_tracer, id, tracer_owner, _name)) = self.ip_tracers.remove(&key) {
-                self.drain_monitors_to_downs(key, &id);
+                self.drain_monitors_to_downs(key, &id, reason);
                 closed.push((id, tracer_owner));
             }
         }
@@ -1232,18 +1253,19 @@ impl PortTable {
     pub fn remove_port(&mut self, port: &DreamPort) -> Result<bool, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.port_data.remove(&port_id);
+        let reason = normal_down_reason();
         if let Some(port) = self.ports.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-            self.drain_monitors_to_downs(port_id, &port.id);
+            self.drain_monitors_to_downs(port_id, &port.id, &reason);
             return Ok(true);
         }
         if let Some((ram, id, _)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id);
+            self.drain_monitors_to_downs(port_id, &id, &reason);
             return Ok(true);
         }
         if let Some((_tracer, id, _owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id);
+            self.drain_monitors_to_downs(port_id, &id, &reason);
             return Ok(true);
         }
         Ok(false)
@@ -1350,12 +1372,16 @@ impl PortTable {
     ///
     /// Called by each port-removal path as the port dies. `port` is the port's
     /// VM-owned handle, used as the DOWN object for by-handle monitors; by-name
-    /// monitors carry their own `{Name, Node}`. The scheduler later drains
+    /// monitors carry their own `{Name, Node}`. `reason` is the death reason
+    /// that removal path carries; it is detached off-heap here because the
+    /// owner-exit path's reason lives on a process heap that is dropped before
+    /// the scheduler delivers the DOWN. The scheduler later drains
     /// [`Self::pending_monitor_downs`] and delivers the DOWNs.
-    fn drain_monitors_to_downs(&mut self, port_id: u64, port: &DreamPort) {
+    fn drain_monitors_to_downs(&mut self, port_id: u64, port: &DreamPort, reason: &Term) {
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
             return;
         };
+        let reason = OffHeapTerm::detach(reason);
         for m in monitors {
             let object = match m.name {
                 Some(name) => PortDownObject::Name(name),
@@ -1365,17 +1391,41 @@ impl PortTable {
                 observer: m.observer,
                 mref: m.mref,
                 object,
+                reason: reason.clone(),
             });
         }
     }
 
-    /// Drain the `port` monitor DOWNs queued by ports that terminated this slot.
+    /// Drain the `port` monitor DOWNs queued by ports that have terminated.
     ///
-    /// The scheduler calls this once per slot and delivers
-    /// `{'DOWN', Ref, port, Object, normal}` to each observer: the single
+    /// The scheduler calls this and delivers
+    /// `{'DOWN', Ref, port, Object, Reason}` to each observer: the single
     /// delivery site for every port-death mode (close, child EOF, owner exit).
     pub fn take_monitor_downs(&mut self) -> Vec<PortMonitorDown> {
         std::mem::take(&mut self.pending_monitor_downs)
+    }
+
+    /// Drop a queued-but-undelivered DOWN for `mref` (`demonitor(Ref, [flush])`).
+    ///
+    /// Returns `true` if an entry was removed. A monitored port that dies moves
+    /// its DOWN out of the port's observer set and into the pending-delivery
+    /// queue in one step, so between the death and the scheduler's delivery the
+    /// DOWN is in neither the observer set ([`Self::remove_port_monitor`]) nor
+    /// the observer's mailbox. `[flush]` sweeps all three places, so it discards
+    /// the DOWN whichever window it lands in.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalRef` if `mref` is not local to this
+    /// table's identity domain.
+    pub fn discard_pending_monitor_down(
+        &mut self,
+        mref: &DreamRef,
+    ) -> Result<bool, PortIdentityError> {
+        self.require_local_ref(mref)?;
+        let before = self.pending_monitor_downs.len();
+        self.pending_monitor_downs.retain(|down| &down.mref != mref);
+        Ok(self.pending_monitor_downs.len() != before)
     }
 
     /// `erlang:port_set_data(Port, Data)`: store `data` in the port's opaque
@@ -1470,6 +1520,18 @@ impl PortTable {
     pub fn has_pending_messages(&self) -> bool {
         self.pending_messages.load(Ordering::Relaxed) != 0
     }
+}
+
+/// The `normal` DOWN reason carried by the two port deaths that are clean by
+/// construction: an explicit `port_close/1` and a natural child EOF.
+///
+/// OTP terminates both through `erts_deliver_port_exit(..., am_normal, ...)`,
+/// so every monitor fires `{'DOWN', Ref, port, Object, normal}`. A child's
+/// nonzero exit status does NOT become the monitor reason: it rides a separate
+/// `{Port, {exit_status, N}}` message to the owner. The owner-exit path is the
+/// one that carries a real reason, and it supplies its own.
+fn normal_down_reason() -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(b"normal").expect("normal is a valid atom"))
 }
 
 fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
@@ -1638,6 +1700,11 @@ mod tests {
         assert_eq!(downs.len(), 1);
         assert_eq!(downs[0].observer, observer);
         assert_eq!(downs[0].object, PortDownObject::Handle(p));
+        assert_eq!(
+            downs[0].reason.as_term(),
+            &normal_down_reason(),
+            "an explicit close is a clean port death"
+        );
         assert!(table.take_monitor_downs().is_empty(), "queue must clear");
 
         // remove_port (child EOF) -- by-name object.
@@ -1659,6 +1726,11 @@ mod tests {
         let downs = table.take_monitor_downs();
         assert_eq!(downs.len(), 1);
         assert_eq!(downs[0].object, PortDownObject::Name(name));
+        assert_eq!(
+            downs[0].reason.as_term(),
+            &normal_down_reason(),
+            "a natural child EOF is a clean port death"
+        );
 
         // close_ports_for_owner (owner exit).
         let owner = make_pid(&table, 1);
@@ -1675,10 +1747,64 @@ mod tests {
                 },
             )
             .expect("local identities");
-        let _ = table.close_ports_for_owner(&owner, &handle);
+        let boom = Term::atom(make_atom("boom").atom().clone());
+        let _ = table.close_ports_for_owner(&owner, &handle, &boom);
         let downs = table.take_monitor_downs();
         assert_eq!(downs.len(), 1);
         assert_eq!(downs[0].observer, observer);
+        assert_eq!(
+            downs[0].reason.as_term(),
+            &boom,
+            "a port dying with its owner reports the owner's exit reason"
+        );
+    }
+
+    /// `demonitor(Ref, [flush])` must reach a DOWN that has already left the
+    /// monitor set but has not yet been delivered: the window between the port's
+    /// death and the scheduler's drain, where the DOWN is in neither the monitor
+    /// set nor the observer's mailbox.
+    #[test]
+    fn flush_discards_a_queued_but_undelivered_down() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let observer = make_pid(&table, 2);
+        let mref = make_ref(&table, 1);
+        let p = table
+            .open_port(&cat_config(), owner.clone(), &handle)
+            .expect("open");
+        table
+            .add_port_monitor(
+                &p,
+                PortMonitor {
+                    mref: mref.clone(),
+                    observer,
+                    name: None,
+                },
+            )
+            .expect("local identities");
+        let _ = table.close_port(&p, &handle);
+
+        // The monitor set is already empty, so the live-monitor teardown is a
+        // no-op -- only the pending-queue sweep can catch this DOWN.
+        assert!(
+            table
+                .remove_port_monitor(&p, &mref)
+                .expect("local identities")
+                .is_none()
+        );
+        assert!(
+            table
+                .discard_pending_monitor_down(&mref)
+                .expect("local ref")
+        );
+        assert!(table.take_monitor_downs().is_empty());
+        assert!(
+            !table
+                .discard_pending_monitor_down(&mref)
+                .expect("local ref"),
+            "a second flush finds nothing left to discard"
+        );
     }
 
     /// A demonitored observer is not drained on the subsequent port death.
@@ -1898,7 +2024,7 @@ mod tests {
         assert_eq!(table.len(), 3);
 
         let closed = table
-            .close_ports_for_owner(&owner_a, &handle)
+            .close_ports_for_owner(&owner_a, &handle, &normal_down_reason())
             .expect("local owner");
         assert_eq!(closed.len(), 2, "owner_a has 2 ports");
         assert_eq!(table.len(), 1, "owner_b port remains");
@@ -1955,7 +2081,7 @@ mod tests {
 
         // Closing for owner_b should now find the port; owner_a should find none.
         let closed_a = table
-            .close_ports_for_owner(&owner_a, &handle)
+            .close_ports_for_owner(&owner_a, &handle, &normal_down_reason())
             .expect("local owner");
         assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
     }

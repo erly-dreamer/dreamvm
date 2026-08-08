@@ -20134,10 +20134,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// through to the generic `demonitor` -- for any ref that is not a port
     /// monitor of the caller's, so process-monitor teardown is untouched.
     ///
-    /// `[flush]` removes the observer so no *future* DOWN fires; a DOWN already
-    /// sitting in the caller's mailbox is swept. (A DOWN already queued in the
-    /// port table's pending set from a concurrent port death is a documented
-    /// follow-on -- the common flush-before-death ordering is exact.)
+    /// `[flush]` removes the observer so no *future* DOWN fires, and sweeps a
+    /// DOWN that already fired out of both places it can be sitting: the port
+    /// table's pending-delivery queue (the port died but the scheduler has not
+    /// delivered yet) and the caller's mailbox (delivered already). A port death
+    /// moves the DOWN out of the monitor set and into the pending queue in one
+    /// step, so a flush landing in that window would otherwise find nothing to
+    /// discard and let a spurious DOWN arrive afterwards.
     ///
     /// OTP: `erlang:demonitor/1,2` -- `erts/emulator/beam/bif.c::demonitor`;
     /// `[flush]` scavenges the mailbox (`erl_proc_sig_queue.c`).
@@ -20185,6 +20188,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             rare.port_monitors_out.remove(&mref);
         }
         if flush {
+            // Sweep a DOWN that the port's death already queued but the
+            // scheduler has not delivered yet. In that window the DOWN is in
+            // neither the monitor set (the death drained it) nor the mailbox
+            // (nothing delivered it), so the mailbox sweep below cannot see it.
+            if let Some(pt) = self
+                .proc_ctx
+                .as_mut()
+                .expect("verified proc_ctx above")
+                .port_table
+                .as_mut()
+            {
+                let _ = pt.discard_pending_monitor_down(&mref);
+            }
             // Sweep any DOWN for this ref already delivered to the caller's
             // mailbox (the port died and the scheduler delivered before this
             // demonitor ran).

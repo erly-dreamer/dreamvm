@@ -81,6 +81,18 @@ and port data. Explicit close propagates the normal link exit and releases the
 port-side data descriptor before the command descriptor. It does not kill the
 child; an asynchronous waiter reaps the process after it exits.
 
+A dying port hands every `erlang:monitor(port, _)` watching it to a
+pending-delivery queue, tagged with the reason that death carries: `normal` for
+an explicit `port_close/1` and for a natural child EOF, and the owner's own exit
+reason when the port dies with its owner. A child's nonzero exit status is not a
+monitor reason; it rides its own `{Port, {exit_status, N}}` message to the owner.
+The scheduler drains the queue at run-loop entry and again in the slot epilogue,
+so a DOWN never waits on an unrelated process happening to be scheduled, and a
+watcher of both an owner and its port sees the owner's process DOWN first.
+`demonitor/2` with `flush` sweeps that queue as well as the mailbox: a port death
+moves the DOWN out of the monitor set and into the queue in one step, so a flush
+landing in that window would otherwise find nothing to discard.
+
 ## Child process ports
 
 `{spawn, Command}` runs the command through `/bin/sh -c`, preserving shell

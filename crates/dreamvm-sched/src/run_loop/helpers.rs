@@ -481,15 +481,19 @@ pub fn build_busy_port_monitor_msg(
     ])
 }
 
-/// Build `{'DOWN', Ref, port, Object, normal}` for a `port` monitor whose
+/// Build `{'DOWN', Ref, port, Object, Reason}` for a `port` monitor whose
 /// monitored port terminated.
 ///
 /// `Object` is the port handle for a by-handle monitor, or `{Name, node()}`
-/// for a by-name one (mirroring a by-name process monitor). The reason is
-/// always `normal`: DREAM terminates ports cleanly on close, child EOF, and
-/// owner exit (a child's nonzero exit status rides a separate
-/// `{Port, {exit_status, N}}` message, not the monitor reason -- verified
-/// against OTP 29.0.5).
+/// for a by-name one (mirroring a by-name process monitor).
+///
+/// `Reason` is recorded by the port-death path that queued the DOWN, not
+/// synthesized here. It is `normal` for the two deaths that are clean by
+/// construction -- an explicit `port_close/1` and a natural child EOF -- and the
+/// owner's own exit reason when the port dies with its owner (`boom` for
+/// `exit(boom)`, `killed` for `exit(Pid, kill)`). A child's nonzero exit status
+/// is NOT the monitor reason: it rides a separate `{Port, {exit_status, N}}`
+/// message to the owner (verified against OTP 29.0.5).
 pub(super) fn build_port_monitor_down_msg(
     down: dreamvm_port::PortMonitorDown,
     local_node: &erly_symbols::Atom,
@@ -507,7 +511,7 @@ pub(super) fn build_port_monitor_down_msg(
         Term::reference(down.mref),
         Term::atom_indexed(atom_table.intern("port").expect("atom table cap")),
         object,
-        Term::atom_indexed(atom_table.intern("normal").expect("atom table cap")),
+        down.reason.into_term(),
     ])
 }
 

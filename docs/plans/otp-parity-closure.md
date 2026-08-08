@@ -129,17 +129,23 @@ process-density gate; the honesty defect closes here.
 
 ### Port monitor death edges
 
-- [ ] Thread the owner process's exit reason through port teardown. The monitor
+- [x] Thread the owner process's exit reason through port teardown. The monitor
   DOWN record carries no reason field, and the delivery site substitutes
   `normal`, so a monitoring process cannot distinguish a clean close from an
   owner crash. The inet crate's owner-close path already takes a reason and is the
   precedent to copy. A child's nonzero exit continues to ride its own
   `exit_status` message.
-- [ ] Make `demonitor/2` with `flush` scavenge a DOWN already moved into the port
+- [x] Deliver the owner-exit DOWN at all. The pending queue was drained only in
+  the slot epilogue, which runs *before* the exit branches that fill it, so an
+  owner-exit DOWN waited for an unrelated process to be scheduled. When the only
+  other process was the one blocked waiting for that DOWN, it never arrived. The
+  drain now also runs at run-loop entry, which additionally restores OTP's
+  arrival order for a watcher of both an owner and its port.
+- [x] Make `demonitor/2` with `flush` scavenge a DOWN already moved into the port
   table's pending-delivery queue. The flush BIF drains only the mailbox, so a
   demonitor racing a port death finds nothing in either structure and a spurious
   DOWN arrives afterwards.
-- [ ] Extend the port monitor differential, which today closes ports explicitly
+- [x] Extend the port monitor differential, which today closes ports explicitly
   and demonitors while the port is still alive, so it enters neither window.
 
 ### Socket cluster
