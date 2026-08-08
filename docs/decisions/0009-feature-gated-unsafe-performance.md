@@ -301,6 +301,15 @@ incl. the new `allocating_thread_dies_first_then_freed_elsewhere` regression
 test (the teardown hazard); golden-vector oracle identical on both paths; sieve
 2.21x. Full diagnosis + resolution in `docs/design/term/c4-cons-arena.md` section 9.
 
+## Replacement recertification inventory
+
+The
+[runtime replacement unsafe boundary inventory](../design/runtime-unsafe-boundary-inventory.md)
+maps current seams to their selected ceiling-removal owners, deletion
+conditions, and fresh evidence requirements. It is an inventory, not approval:
+none of the measurements or certifications recorded in this ADR transfer to a
+replacement arena, resident transfer, generated ABI, or statepoint boundary.
+
 ## Resolved deviations
 
 - **`dreamvm-interp` unconditional `unsafe_code = "allow"` (closed by

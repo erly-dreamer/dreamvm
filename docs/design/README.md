@@ -122,6 +122,9 @@ How DREAM proves itself.
 
 ### Other
 
+- [Runtime replacement unsafe boundary inventory](runtime-unsafe-boundary-inventory.md)
+  - the C0 deletion and recertification ledger for term, resident, generated
+  code, executable-memory, and statepoint unsafe seams.
 - [Rust LiveView](rust-liveview.md) — the Rust surface for Phoenix LiveView.
 
 ## [`future/`](future/)

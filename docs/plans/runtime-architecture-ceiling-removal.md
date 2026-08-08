@@ -100,6 +100,9 @@ production authority before the authorities it consumes are real.
 - [ ] Inventory every execution-word holder, detachment boundary, process
   ingress and control frontier, native publication entry point, and unsafe
   boundary. Give each temporary bridge one owner and the deletion row below.
+  The [runtime unsafe boundary inventory](../design/runtime-unsafe-boundary-inventory.md)
+  records the replacement-unsafe portion and its fresh evidence gates; it does
+  not close this broader row.
 - [x] Amend ADRs 0013, 0024, 0028, 0034, and 0038 through ADRs 0041 and 0042
   for the selected term and native contract corrections.
 - [ ] Amend or supersede ADRs 0014 and 0022 when process authority changes.
