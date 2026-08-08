@@ -193,8 +193,29 @@ pub const READ_TIMER_COST: u32 = 1;
 // ---------------------------------------------------------------------------
 
 /// Returns `true` if `t` is `nil` or the head of a cons cell.
+/// Whether `t` is a PROPER list (or nil) -- the whole spine walked, not just
+/// the first cell.
+///
+/// This gates every spawn's argument list, and inspecting only the head cell
+/// was wrong in a way that produced a live process rather than an error.
+/// `spawn(erlang, nodes, [a|b])` passed the check, `collect_list` then
+/// truncated the improper tail to `[a]`, and DREAM spawned `erlang:nodes(a)` --
+/// arity 1, from a list the caller never wrote -- which died later with its own
+/// `badarg`. OTP raises `badarg` from the spawn call itself
+/// (`erts_internal:spawn_request/*`'s argument check), so the caller sees the
+/// error at the call site and no process is ever created.
+///
+/// O(len) rather than O(1). Spawn already copies the argument list, so the
+/// walk is not new work on that path.
 fn is_list_or_nil(t: &Term) -> bool {
-    matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
+    let mut current = t.clone();
+    loop {
+        match current.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(_, tail) => current = tail.clone(),
+            _ => return false,
+        }
+    }
 }
 
 /// Walk a proper list `Term` and collect its elements into a `Vec<Term>`.
