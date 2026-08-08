@@ -19,7 +19,7 @@ use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 /// selects the complete set.
 pub const DREAM_COMPAT_COMMANDS: &[&str] = &[
     "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "heart",
-    "elixir", "elixirc", "iex", "mix",
+    "erl_call", "elixir", "elixirc", "iex", "mix",
 ];
 
 /// Commands which a VM should resolve to the embedding application executable.

@@ -145,7 +145,9 @@ daemon commands can own their PTY, FIFO pair, and rotating log without a system
 ERTS, and operators can attach through the standard version-1 pipe protocol.
 On Unix it also installs `heart`, the watchdog OTP's `heart.erl` starts when a
 node is given `-heart`: if the node stops beating, the watchdog kills what is
-left of it and runs `HEART_COMMAND`. `erl_call` is not installed. The `epmd`
+left of it and runs `HEART_COMMAND`. It installs `erl_call`, which connects to
+a running node over distribution and runs code on it, so shell scripts that
+drive a node that way keep working. The `epmd`
 entry is an external-daemon compatibility shim; DREAM nodes can use their
 embedded EPMD without it.
 

@@ -484,17 +484,6 @@ first, and then rebuild DREAM against the result.
   integers. Revisit when the backend can represent a raw reference version;
   do not fork or locally reimplement Argon2 solely for this uncommon direct
   NIF-stub call.
-- **Generated-release residual tooling.** Exact-version Mix releases built with
-  `include_erts: false` now run through their unmodified `bin/<app>` scripts when
-  DREAM's compatibility directory leads `PATH`; `start`, `start_iex`, `eval`,
-  `rpc`, `remote`, `daemon`, and `daemon_iex` are covered, and the detached forms
-  use installed `run_erl`/`to_erl` entries, which now cover run_erl's whole
-  command grammar (foreground and detached, directory and explicit pipe names).
-  Releases that bundle C ERTS are covered by `dreamvm link --release-root`,
-  which overlays the bundled `erts-<vsn>/bin` and can be reverted. The `heart`
-  watchdog is real on Unix. Remaining work is full standalone `erl_call`
-  compatibility. Keep it as its own sub-lane rather than reopening
-  generated-script execution generally.
 - **`gen_sctp` address-bearing options and `connectx_init`.** The classic
   module is hosted (open/listen/connect/send/recv/eof/abort/peeloff/close,
   notification decoding, the active `{sctp, ...}` message, and the scalar and

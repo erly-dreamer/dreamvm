@@ -1423,6 +1423,8 @@ dependencies = [
  "erly-config",
  "erly-cookie",
  "erly-crashdump",
+ "erly-ei-print",
+ "erly-ei-term",
  "erly-erl-term",
  "erly-erldist-tokio",
  "erly-etf",
@@ -2535,6 +2537,23 @@ dependencies = [
 name = "erly-dist-pool-types"
 version = "0.1.0"
 dependencies = [
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-ei-print"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-ei-term"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
  "erly-symbols",
  "thiserror",
 ]

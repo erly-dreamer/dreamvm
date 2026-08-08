@@ -50,7 +50,7 @@ fn test_binary() -> PathBuf {
 /// single-source-of-truth guard; this list is the integration-test check.
 const EXPECTED_BASENAMES: &[&str] = &[
     "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "heart",
-    "elixir", "elixirc", "iex", "mix",
+    "erl_call", "elixir", "elixirc", "iex", "mix",
 ];
 
 /// Apply the "no disk OTP" environment to `cmd`: clear everything, keep HOME

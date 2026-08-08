@@ -249,7 +249,30 @@ item is the same class in two other places.
   master reports `EIO` once the last slave closes and run_erl reports that as
   `Erlang closed the connection.`; and `run_erl` accepts operands after the
   command string, handing them to `/bin/sh -c` as positional parameters.
-- [ ] The full standalone `erl_call` interface.
+- [x] The full standalone `erl_call` interface. DREAM installs an `erl_call`
+  entry that joins the cluster as a hidden node over a real dist handshake and
+  runs one `rpc:call`, covering the whole documented flag set: `-sname` /
+  `-name` / `-n` / `-address`, `-c`, `-h`, `-r`, `-a`, `-e`, `-m`, `-q`, `-s`,
+  `-x`, `-v`, `-d`, `-timeout`, `-fetch_stdout`, and `-no_result_term`. Result
+  terms render through the `ei_print_term` port and `-a` arguments parse with
+  the `ei_format` dialect scanner, so stdout is byte-identical rather than
+  merely equivalent. A differential runs 66 command forms on the pinned
+  `erl_interface` binary and on DREAM's, comparing stdout, stderr, and exit
+  status, with both engines driven against the same live node.
+
+  The register called this entry "partial"; it was in fact absent: not in
+  `DREAM_COMPAT_COMMANDS`, not installed by `dreamvm link`, and named in
+  `xtask`'s installer only to delete a legacy symlink.
+
+  Three corrections to the original framing. `ei_rpc` puts the **atom** `user`
+  in the group-leader slot, not a pid; sending a pid instead makes any call
+  that prints hang forever waiting on an io_request the client never answers,
+  so this is a hang rather than a wrong value. `ei_format` reads `~` as a
+  format directive and `erl_call` supplies no varargs, so *any* tilde in an
+  `-a` argument is a parse failure, a rule that lives above the shared term
+  scanner, which models the grammar and not the directive escape. And a
+  conflicting command line (`-address` with `-sname`, `-e` with `-m`) exits
+  **0**, because OTP routes it through `usage()`, which does.
 - [x] A real `heart` watchdog: command execution, heartbeat timeout, and the
   reboot-sentinel exit path. DREAM ships the watchdog program as a
   compatibility entry, `heart.erl` starts it over the standard `{packet, 2}`

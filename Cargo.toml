@@ -153,6 +153,13 @@ rust-version = "1.85"
 erly-symbols = { path = "../erly/crates/erly-symbols" }
 erly-etf = { path = "../erly/crates/erly-etf" }
 erly-term-hash = { path = "../erly/crates/erly-term-hash" }
+# The two halves of `erl_call`'s term surface. `erly-ei-term` parses the
+# `ei_format` text dialect OTP's `erl_call` reads on `-a 'Mod Fun Args'`;
+# `erly-ei-print` renders a reply term the way `ei_print_term` prints it.
+# Both are ports of the C `ei` behaviour, quirks included, so DREAM's
+# `erl_call` entry reads and writes exactly what the pinned tool does.
+erly-ei-term = { path = "../erly/crates/erly-ei-term" }
+erly-ei-print = { path = "../erly/crates/erly-ei-print" }
 # Distribution cookie reader: reads ~/.erlang.cookie (OTP auth.erl semantics)
 # and creates one on first use via ensure_default. Consumed by dreamvm-cli
 # daemon to fall back when no cookie is configured explicitly.

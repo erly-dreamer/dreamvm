@@ -91,6 +91,12 @@ erly-cookie = { workspace = true }
 # BootScript for run_start_apps (Phase 6.0). Same format crate dreamvm-code-server uses.
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+# The `erl_call` compatibility entry's term surface: `-a 'Mod Fun Args'` is
+# parsed with the same `ei_format` dialect scanner the C tool uses, and every
+# result term is rendered by the `ei_print_term` port rather than a Rust
+# `Debug` shape, so scripts reading `erl_call` output see identical bytes.
+erly-ei-term = { workspace = true }
+erly-ei-print = { workspace = true }
 clap = { workspace = true }
 # `dreamvm build` (E1): parse dream.build.toml, emit the generated bin crate's
 # Cargo.toml, and hash the manifest + lockfile for dreamvm:build_info/0.
@@ -149,7 +155,16 @@ tikv-jemallocator = { version = "0.6", optional = true }
 # `erl -configfd` transfers ownership of an inherited POSIX descriptor to the
 # VM. nix's safe `close` wrapper lets the CLI honor that ownership contract
 # without opening an unsafe-code exception in this composition crate.
-nix = { version = "0.31", default-features = false }
+#
+# `erl_call` needs two more safe wrappers: `unistd::gethostname` (the local
+# host part of its own hidden node name, as `ei_connect_xinit` uses) and
+# `unistd::alarm` (`-timeout Secs`, which OTP arms with `alarm(2)` and lets
+# SIGALRM's default disposition kill the process -- the exit status scripts
+# observe).
+nix = { version = "0.31", default-features = false, features = [
+    "hostname",
+    "signal",
+] }
 # Standalone `to_erl` must turn SIGINT into OTP's break byte and forward every
 # post-handshake SIGWINCH without leaving the caller's terminal in its attached
 # mode. The iterator owns and unregisters those handlers without an unsafe

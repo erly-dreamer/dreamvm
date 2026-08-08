@@ -323,7 +323,7 @@ fn prepare_legacy_compat_entries(
     }
 
     // Remove only symlinks made by the former best-effort system-tool graft;
-    // preserve regular files. run_erl and to_erl are now DREAM entries and
+    // preserve regular files. All three are DREAM entries now, and
     // install_compat_links recreates them against the current executable.
     for name in ["run_erl", "to_erl", "erl_call"] {
         let path = bin_dir.join(name);

@@ -1268,6 +1268,8 @@ mod cluster_cmd;
 mod compat_help;
 // The `heart` watchdog OTP's `heart.erl` starts as a port program.
 mod heart_cmd;
+// `erl_call`: run code on a running node over distribution and print the reply.
+mod erl_call_cmd;
 #[cfg(unix)]
 mod pipe_to;
 #[cfg(feature = "test-observability")]
@@ -1677,6 +1679,9 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
             ExitCode::FAILURE
         }
         "heart" => heart_cmd::run(&user_args),
+        // `erl_call` interpolates argv[0] into every usage line, so the entry
+        // needs the name it was invoked by, not just its arguments.
+        "erl_call" => erl_call_cmd::run(&argv0, &user_args),
         "elixir" => {
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
             daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
