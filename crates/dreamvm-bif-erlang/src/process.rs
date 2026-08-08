@@ -10894,12 +10894,22 @@ impl ProcessBifTable {
     fn dispatch_isolated(call: impl FnOnce() -> NativeOutcome) -> NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
             Ok(outcome) => outcome,
-            Err(_payload) => {
+            Err(payload) => {
+                // Report the payload. The daemon's panic hook deliberately
+                // stays silent for a panic a `CaughtDispatch` guard is about to
+                // isolate (resilience.md P6), so this log is the ONLY place the
+                // message survives -- discarding it left "a DREAM bug happened
+                // somewhere" as the entire diagnostic, in both build profiles.
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic payload>");
                 tracing::error!(
+                    panic = message,
                     "process BIF body panicked during dispatch; isolated to error:rust_panic \
                      so the scheduler thread and VM survive (the offending process raises \
-                     instead). A panicking BIF body is a DREAM bug -- a release build masks it \
-                     as a typed error, a debug build surfaces the original panic in tests."
+                     instead). A panicking BIF body is a DREAM bug."
                 );
                 NativeOutcome::Except(crate::dispatch::rust_panic_exception())
             }

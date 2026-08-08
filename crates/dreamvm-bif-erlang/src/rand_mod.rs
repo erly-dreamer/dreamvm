@@ -2674,6 +2674,10 @@ fn normal_slow_tail(sign: u64, s: &mut RandState) -> f64 {
 ///
 /// Matches OTP's `normal_s(Idx, _Sign, X, State0)` at line ~3484.
 /// `x` is the candidate already computed from `R * Wi`.
+/// `idx` is OTP's 0-based `Idx` (the low 8 bits of `R`), in 1..=255 -- the
+/// `Idx == 0` tail is handled by the caller, and 256 is not a valid value.
+/// `x` arrives ALREADY SIGNED and is returned as-is on acceptance; a rejection
+/// restarts the whole draw, whose result carries its own sign.
 fn normal_slow_wedge(idx: usize, x: f64, s: &mut RandState) -> f64 {
     let fi2 = NORMAL_FI[idx]; // normal_fi(Idx+1) in 1-indexed OTP = [idx] here (0-indexed)
     let u0 = s.next_float();
@@ -2704,10 +2708,22 @@ fn normal_s_impl(s: &mut RandState) -> f64 {
         normal_slow_tail(sign, s)
     } else {
         // Slow path: wedge region.
-        // OTP's `normal_s(Idx, _Sign, X, State)` receives the already-signed X,
-        // but the wedge test is symmetric.  We pass the unsigned x and re-apply sign.
-        let result = normal_slow_wedge(idx1, x, s);
-        if sign == 0 { result } else { -result }
+        //
+        // OTP passes the ALREADY-SIGNED X and, when the wedge test fails,
+        // returns `normal_s(State)` -- a fresh draw that carries its own sign.
+        // Re-applying `sign` to the wedge's result therefore double-signs
+        // exactly those retries, which is why one draw in ~500 came back with
+        // the right magnitude and the wrong sign.
+        // `idx`, NOT `idx1`. OTP's `normal_s(Idx, _Sign, X, State0)` takes the
+        // 0-based mask value and looks up `normal_fi(Idx+1)` and
+        // `normal_fi(Idx)`; `normal_slow_wedge` reproduces that as
+        // `NORMAL_FI[idx]` and `NORMAL_FI[idx - 1]`, so handing it the
+        // 1-based `idx1` shifted BOTH lookups one entry high. The wedge path
+        // is ~5% of draws, so `rand:normal/0` was quietly drawing from a
+        // slightly wrong distribution, and at `idx == 255` the shifted read ran
+        // off the end of the 256-entry table and panicked.
+        let signed = if sign == 0 { x } else { -x };
+        normal_slow_wedge(idx, signed, s)
     }
 }
 

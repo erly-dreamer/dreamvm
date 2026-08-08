@@ -46,6 +46,13 @@ paths = [
     "lib/stdlib/test",
     "lib/kernel/test",
     "lib/common_test/test_server",
+    # The emulator's own test suite: the people who define the behaviour DREAM
+    # reimplements, testing the thing DREAM reimplements. 104 suites, of which
+    # ~69 are pure Erlang and runnable immediately; the rest are contained by
+    # per-case verdicts, since a case needing a C driver fails identically on
+    # both engines and so records no divergence at all.
+    "erts/emulator/test",
+    "erts/test",
 ]
 
 [canonical.corpus.elixir]
