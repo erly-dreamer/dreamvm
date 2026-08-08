@@ -259,7 +259,22 @@ term.
 The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
 sockets, plus Unix-domain streams: open, bind, connect, listen, accept, send,
 receive, sendto, recvfrom, shutdown, close, endpoint queries, live-socket
-metadata, and common host-backed options. Unix-domain pathname addresses accept
+metadata, and common host-backed options.
+
+All four POSIX socket types can be named, and the host owns the
+domain/type/protocol matrix: DREAM passes the request to `socket(2)` and
+reports its POSIX result rather than deciding in advance which combinations
+exist. SCTP works in both shapes. A one-to-one (`stream`) SCTP socket binds,
+listens, connects, and accepts like a TCP socket, and its accepted descriptor
+reports `sctp` because an accepted socket inherits its listener's identity. A
+one-to-many (`seqpacket`) SCTP socket stays message-oriented: `listen` opens it
+to inbound associations without producing anything to accept, `accept` answers
+`enotsup` as it does on a datagram socket, and peers are addressed per message
+through `sendto` / `recvfrom` / `sendmsg` / `recvmsg`. A `raw` socket is
+likewise passed through, so an unprivileged open returns the host's `eperm`.
+`socket:supports(sctp)` follows a one-time kernel probe rather than a
+compile-time decision, so every protocol the capability queries name has a
+working open behind it. Unix-domain pathname addresses accept
 raw binary paths or proper chardata lists and endpoint queries return binary
 paths. Lists are capped at 255 top-level elements before native-name encoding,
 encoded iteratively so deep nesting cannot exhaust the Rust stack, and maps
@@ -278,7 +293,8 @@ protocol to that VM's real `socket_registry` process, so
 `socket:info/1` reports the socket's identity, owner, lifecycle state, and
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
-actual smaller host surface: IPv6, Unix-domain streams, IP/TCP/UDP, sendfile, socket
+actual smaller host surface: IPv6, Unix-domain streams, IP/TCP/UDP and SCTP
+where the kernel provides it, sendfile, socket
 metadata, the Linux message-flag table, boolean options
 `reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
 `tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing, linger,
@@ -338,8 +354,10 @@ On Linux, the public message-flag list is encoded before every hosted stream
 and datagram send or receive syscall. Named flags follow the live host mask,
 nonnegative integer masks use OTP's escape hatch, unknown names return the
 structured `invalid` result, and malformed lists raise the wrapper error. The
-capability queries advertise those applied masks and report the SCTP-only
-`notification` flag false while SCTP remains unsupported.
+capability queries advertise those applied masks. The SCTP-only `notification`
+flag reports false: DREAM opens SCTP descriptors through plain `socket(2)`
+rather than linking the SCTP headers, so it never subscribes to association
+notifications and never has one to report.
 
 ## Compatibility gaps
 
@@ -360,6 +378,17 @@ claims that the behavior is permanently out of scope.
   a resource here would therefore report success with an unusable handle. This
   gap requires a real port-driver compatibility model or a deliberate complete
   replacement for `prim_inet`, not a resource-returning `open` shim.
+- `gen_sctp` is unavailable, and this is why: it reaches the network only
+  through `prim_inet:open/3`, so every entry point ends at the stub above.
+  `gen_tcp` and `gen_udp` avoid that by being natively intercepted at their own
+  public API, and OTP 29.0.5 offers `gen_sctp` no `inet_backend => socket`
+  option that would route it onto the modern host instead. Closing it therefore
+  means native interception plus substrate the modern SCTP host does not need:
+  an association table, `SCTP_EVENTS` subscription with `MSG_NOTIFICATION`
+  decoding (OTP's own `connect/4` blocks until a `comm_up` association-change
+  notification arrives), `#sctp_sndrcvinfo{}` ancillary on send and receive, the
+  active-mode `{sctp, Socket, IP, Port, {AncData, Data}}` message, the `sctp_*`
+  option family, and `peeloff`.
 - `inet:info/1` omits OTP fields that describe the C port rather than the
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
@@ -507,7 +536,7 @@ claims that the behavior is permanently out of scope.
   class, hop limit, packet info); IP-level send ancillary is a separate lane, so
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
   error rather than reaching the wire. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
-  `sendv`, ioctl, SCTP peeloff, Unix-domain datagram sockets, raw and seqpacket
+  `sendv`, ioctl, the libsctp helper entry points, modern Unix-domain datagram
   sockets, and opening an existing host descriptor are not implemented.
   `socket:sendfile/5` is implemented and advertised for both deadline and
   `nowait` callers. Backpressure returns OTP's `{select, BytesSent}` result,

@@ -47,8 +47,10 @@
 //! send-before-return contract; it performs no blocking host work.
 //!
 //! This is a partial host. Closed-handle metadata, most socket options,
-//! message-vector and ancillary I/O, local/raw/SCTP sockets, and several
-//! cancellation paths still differ from standard OTP.
+//! message-vector and ancillary I/O, local-domain datagram sockets, and several
+//! cancellation paths still differ from standard OTP. `stream`, `dgram`,
+//! `seqpacket`, and `raw` descriptors all open here, with the host deciding
+//! which domain/type/protocol combinations it will actually create.
 //!
 //! ## Socket handle
 //!
@@ -120,6 +122,12 @@ fn err_invalid(what: Term) -> Term {
 
 fn io_reason(e: &io::Error) -> &'static str {
     use io::ErrorKind::*;
+    // Rust folds `EPERM` and `EACCES` into the same `PermissionDenied` kind;
+    // OTP names them apart, and the difference is observable on the very first
+    // call an unprivileged program makes to `socket:open(inet, raw, icmp)`.
+    if e.raw_os_error() == Some(libc::EPERM) {
+        return "eperm";
+    }
     match e.kind() {
         ConnectionRefused => "econnrefused",
         ConnectionReset => "econnreset",
@@ -165,9 +173,11 @@ const MSG_FLAG_TABLE: &[(&str, i32)] = &[
     ("oob", libc::MSG_OOB),
     ("peek", libc::MSG_PEEK),
     ("trunc", libc::MSG_TRUNC),
-    // Linux exposes MSG_NOTIFICATION only through the optional SCTP headers.
-    // DREAM does not host SCTP, but OTP's encoder still recognizes the name
-    // with value zero when the build lacks that feature.
+    // Linux exposes MSG_NOTIFICATION only through the optional SCTP headers,
+    // which DREAM does not link against; it opens SCTP descriptors through
+    // plain `socket(2)` and never asks for association notifications. OTP's
+    // encoder likewise recognizes the name with value zero when its build
+    // lacks that feature.
     ("notification", 0),
 ];
 
@@ -428,6 +438,32 @@ enum SockDomain {
 enum SockType {
     Stream,
     Dgram,
+    SeqPacket,
+    Raw,
+}
+
+impl SockType {
+    /// The public `socket:type()` atom name.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Dgram => "dgram",
+            Self::SeqPacket => "seqpacket",
+            Self::Raw => "raw",
+        }
+    }
+
+    /// Whether the descriptor carries whole messages rather than a byte stream.
+    ///
+    /// These types share one host shape: `sendto`/`recvfrom`/`sendmsg`/`recvmsg`
+    /// on a reactor-registered descriptor, no `accept(2)`, and an implicit bind
+    /// on first use. SCTP one-to-many (`seqpacket`) sockets belong here even
+    /// though they take associations -- `listen(2)` enables passive association
+    /// setup, but peers stay addressed per message instead of being accepted
+    /// onto separate descriptors.
+    fn is_message_oriented(self) -> bool {
+        matches!(self, Self::Dgram | Self::SeqPacket | Self::Raw)
+    }
 }
 
 /// A connected stream, split so a parked `recv` never blocks a concurrent
@@ -663,6 +699,10 @@ struct Slot {
     owner: Option<Pid>,
     state: Mutex<SockState>,
     bound: AtomicBool,
+    /// Set by a successful `listen` on a message-oriented descriptor, whose
+    /// state stays `Udp` because there is nothing to accept. Stream listeners
+    /// carry the same fact in `SockState::Listener` instead.
+    listening: AtomicBool,
     counters: Mutex<SocketCounters>,
     /// Listener-accept readiness registrations keyed by their select handle.
     pending_accept: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
@@ -700,6 +740,7 @@ impl Slot {
             owner,
             state: Mutex::new(state),
             bound: AtomicBool::new(false),
+            listening: AtomicBool::new(false),
             counters: Mutex::new(SocketCounters::default()),
             pending_accept: Mutex::new(HashMap::new()),
             accept_queue: Mutex::new(OperationQueue::default()),
@@ -800,12 +841,14 @@ struct GlobalSocketCounters {
     num_sockets: u64,
     num_tdgrams: u64,
     num_tstreams: u64,
+    num_tseqpkgs: u64,
     num_dinet: u64,
     num_dinet6: u64,
     num_dlocal: u64,
     num_pip: u64,
     num_ptcp: u64,
     num_pudp: u64,
+    num_psctp: u64,
 }
 
 impl PrimSocketRegistry {
@@ -872,6 +915,11 @@ impl PrimSocketRegistry {
             match slot.typ {
                 SockType::Stream => counters.num_tstreams += 1,
                 SockType::Dgram => counters.num_tdgrams += 1,
+                SockType::SeqPacket => counters.num_tseqpkgs += 1,
+                // esock counts only the three types OTP names here; a raw
+                // descriptor still lands in `num_sockets` and its domain and
+                // protocol tallies.
+                SockType::Raw => {}
             }
             match slot.domain {
                 SockDomain::Inet => counters.num_dinet += 1,
@@ -886,6 +934,7 @@ impl PrimSocketRegistry {
                 libc::IPPROTO_IP => counters.num_pip += 1,
                 libc::IPPROTO_TCP => counters.num_ptcp += 1,
                 libc::IPPROTO_UDP => counters.num_pudp += 1,
+                IPPROTO_SCTP => counters.num_psctp += 1,
                 _ => {}
             }
         }
@@ -2388,6 +2437,33 @@ fn with_host_socket<T>(
 // prim_socket:open/4
 // ---------------------------------------------------------------------------
 
+/// IANA protocol number for SCTP.
+///
+/// Named here rather than taken from `libc` because the constant is absent from
+/// several of the targets this crate builds for, while the wire number is fixed
+/// by IANA and identical everywhere.
+const IPPROTO_SCTP: i32 = 132;
+
+/// Whether this host can actually create an SCTP socket.
+///
+/// OTP answers `socket:supports(sctp)` from a *build-time* `HAVE_SCTP`; DREAM
+/// has no build step to record, so it asks the kernel once and caches the
+/// answer. That is strictly more accurate: an OTP built with libsctp still
+/// fails every SCTP open on a kernel without the module loaded, whereas this
+/// probe reports the capability DREAM can really deliver. The probe runs once
+/// per VM and closes its descriptor immediately.
+fn host_supports_sctp() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::SEQPACKET,
+            Some(socket2::Protocol::from(IPPROTO_SCTP)),
+        )
+        .is_ok()
+    })
+}
+
 /// Protocol names exposed by OTP's `prim_socket` support table.
 ///
 /// OTP builds this table from `getprotoent(3)` and supplies the common IP
@@ -2478,9 +2554,15 @@ fn ps_open_4(
         Some("local") => SockDomain::Local,
         _ => return returned(err_invalid(Term::tuple(vec![atom("domain"), domain]))),
     };
+    // Naming a type is not the same as promising it works: `socket(2)` owns the
+    // domain/type/protocol matrix and reports its own POSIX error. An
+    // unprivileged `raw` open gets the host's `EPERM` here, exactly as it does
+    // under OTP, rather than a fabricated DREAM-side rejection.
     let typ = match atom_name(&typ) {
         Some("stream") => SockType::Stream,
         Some("dgram") => SockType::Dgram,
+        Some("seqpacket") => SockType::SeqPacket,
+        Some("raw") => SockType::Raw,
         _ => return returned(err_invalid(Term::tuple(vec![atom("type"), typ]))),
     };
     if domain == SockDomain::Local && typ != SockType::Stream {
@@ -2494,6 +2576,8 @@ fn ps_open_4(
     let s2_type = match typ {
         SockType::Stream => socket2::Type::STREAM,
         SockType::Dgram => socket2::Type::DGRAM,
+        SockType::SeqPacket => socket2::Type::SEQPACKET,
+        SockType::Raw => socket2::Type::RAW,
     };
     let s2_protocol = (protocol != 0).then(|| socket2::Protocol::from(protocol));
 
@@ -2512,6 +2596,17 @@ fn ps_open_4(
             (SockDomain::Local, _) => libc::IPPROTO_IP,
             (_, SockType::Stream) => libc::IPPROTO_TCP,
             (_, SockType::Dgram) => libc::IPPROTO_UDP,
+            // A protocol-0 inet seqpacket socket is an SCTP socket: that is
+            // the protocol the kernel picks for the type, and it is what OTP
+            // reports back -- esock does not derive the name at all, it reads
+            // `getsockopt(SOL_SOCKET, SO_PROTOCOL)` off the new descriptor
+            // (`esock_open_which_protocol` in `prim_socket_nif.c`). The option
+            // is missing on several targets this crate builds for, so the
+            // conventional protocol per type is named here instead.
+            (_, SockType::SeqPacket) => IPPROTO_SCTP,
+            // Raw sockets have no conventional protocol, and protocol 0 does
+            // not open one on an inet domain.
+            (_, SockType::Raw) => libc::IPPROTO_IP,
         }
     } else {
         protocol
@@ -2594,9 +2689,10 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
             if let Err(e) = bind_endpoint(sock, &sa) {
                 return Ok(io_err(&e));
             }
-            // A dgram socket is usable immediately after bind; promote it to a
-            // reactor-registered Tokio socket for sendto/recvfrom readiness.
-            if slot.typ == SockType::Dgram {
+            // A message-oriented socket is usable immediately after bind;
+            // promote it to a reactor-registered Tokio socket for
+            // sendto/recvfrom readiness.
+            if slot.typ.is_message_oriented() {
                 if let Err(e) = sock.set_nonblocking(true) {
                     return Ok(io_err(&e));
                 }
@@ -2652,6 +2748,54 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
         ReprView::Int(n) if n >= 0 => n as i32,
         _ => 5,
     };
+
+    // A message-oriented descriptor has nothing to accept, so `listen` must not
+    // turn it into a stream listener. On SCTP one-to-many sockets the call is
+    // meaningful -- it opens the descriptor to inbound associations -- and
+    // implicitly binds it. On UDP and raw sockets the host answers `ENOTSUP`,
+    // which is also what OTP reports.
+    if slot.typ.is_message_oriented() {
+        let mut st = slot.state.lock().expect("slot lock");
+        let result = match &mut *st {
+            SockState::Closed => return Ok(err_atom("closed")),
+            SockState::Udp(socket) => socket2::SockRef::from(socket.as_ref()).listen(backlog),
+            SockState::Raw(socket) => {
+                // Only promote to the reactor once the host has accepted the
+                // call; a rejected `listen` must leave the descriptor exactly
+                // as the caller left it.
+                match socket
+                    .listen(backlog)
+                    .and_then(|()| socket.set_nonblocking(true))
+                {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        let owned = std::mem::replace(&mut *st, SockState::Closed);
+                        let SockState::Raw(owned) = owned else {
+                            unreachable!("checked Raw above")
+                        };
+                        match UdpSocket::from_std(owned.into()) {
+                            Ok(udp) => {
+                                *st = SockState::Udp(Arc::new(udp));
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+            }
+            _ => return Ok(err_atom("einval")),
+        };
+        return match result {
+            // `listen(2)` assigns a local address of its own when the caller
+            // did not bind, but OTP still reports only the states the caller
+            // actually reached, so `bound` stays where `bind` left it.
+            Ok(()) => {
+                slot.listening.store(true, Ordering::Release);
+                Ok(ok())
+            }
+            Err(error) => Ok(io_err(&error)),
+        };
+    }
 
     let mut st = slot.state.lock().expect("slot lock");
     match std::mem::replace(&mut *st, SockState::Closed) {
@@ -2721,10 +2865,15 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
         match &*st {
             SockState::Listener(l) => l.clone(),
             SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
+            // A message-oriented descriptor never produces one: SCTP
+            // one-to-many associations arrive as messages on the same socket,
+            // and datagram and raw sockets have no association at all.
+            _ if slot.typ.is_message_oriented() => {
+                return Ok(NativeOutcome::Return(err_atom("enotsup")));
+            }
             _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
         }
     };
-    let domain = slot.domain;
     let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
     let registry_inbox = Arc::clone(&slot.registry.registry_inbox);
     let owner = async_bif::owning_pid_attribution();
@@ -2762,7 +2911,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                 &registry,
                 &registry_inbox,
                 stream,
-                domain,
+                SockIdentity::of(&slot),
                 owner.clone(),
                 use_registry,
             );
@@ -2795,13 +2944,35 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     }
 }
 
+/// What a descriptor answers when asked what it is.
+#[derive(Clone, Copy)]
+struct SockIdentity {
+    domain: SockDomain,
+    typ: SockType,
+    protocol: i32,
+}
+
+impl SockIdentity {
+    fn of(slot: &Slot) -> Self {
+        Self {
+            domain: slot.domain,
+            typ: slot.typ,
+            protocol: slot.protocol,
+        }
+    }
+}
+
 /// Register a freshly-accepted stream in the socket table, returning its socket
 /// reference term.
+///
+/// The identity is the listen socket's, not one derived from the accepted
+/// stream: an accepted SCTP association reports `sctp`, not the `tcp` that a
+/// stream listener would otherwise imply.
 fn register_accepted(
     registry: &PrimSocketRegistry,
     registry_inbox: &Arc<NativeMessageInbox>,
     stream: impl Into<ModernStream>,
-    domain: SockDomain,
+    identity: SockIdentity,
     owner: Option<Pid>,
     use_registry: bool,
 ) -> Term {
@@ -2809,12 +2980,9 @@ fn register_accepted(
     let owner = owner.filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
     let new_slot = Arc::new(Slot::new(
         SocketRegistryEntry::new(&ref_term, Arc::clone(registry_inbox), use_registry),
-        domain,
-        SockType::Stream,
-        match domain {
-            SockDomain::Local => libc::IPPROTO_IP,
-            SockDomain::Inet | SockDomain::Inet6 => libc::IPPROTO_TCP,
-        },
+        identity.domain,
+        identity.typ,
+        identity.protocol,
         owner,
         make_stream_state(stream),
     ));
@@ -3441,7 +3609,7 @@ fn ps_sendto(
         let mut state = slot.state.lock().expect("slot lock");
         match &mut *state {
             SockState::Udp(socket) => Arc::clone(socket),
-            SockState::Raw(socket) if slot.typ == SockType::Dgram => {
+            SockState::Raw(socket) if slot.typ.is_message_oriented() => {
                 // POSIX sendto(2) implicitly binds a fresh datagram socket.
                 // Promote it to the reactor first so the initial syscall is
                 // nonblocking and a WouldBlock result can use the ordinary
@@ -3722,7 +3890,7 @@ fn ps_sendmsg(
         let mut state = slot.state.lock().expect("slot lock");
         match &mut *state {
             SockState::Udp(socket) => Arc::clone(socket),
-            SockState::Raw(socket) if slot.typ == SockType::Dgram => {
+            SockState::Raw(socket) if slot.typ.is_message_oriented() => {
                 // Promote a fresh datagram socket to the reactor, like
                 // `ps_sendto`, so the first syscall is nonblocking.
                 if let Err(error) = socket.set_nonblocking(true) {
@@ -4635,7 +4803,18 @@ fn socket_option(level: &str, name: &str) -> Term {
     Term::tuple2(atom(level), atom(name))
 }
 
-const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
+/// Protocols the modern socket host can actually open a descriptor for.
+///
+/// `sctp` joins the list only on a host whose kernel provides it, because the
+/// capability query is a promise: every name reported here has a working
+/// `socket:open/3` behind it.
+fn supported_protocols() -> &'static [&'static str] {
+    if host_supports_sctp() {
+        &["ip", "sctp", "tcp", "udp"]
+    } else {
+        &["ip", "tcp", "udp"]
+    }
+}
 #[cfg(not(any(
     target_os = "fuchsia",
     target_os = "redox",
@@ -4726,12 +4905,14 @@ fn supported_options() -> Term {
 ///
 /// Report the five platform features named by OTP. These values describe
 /// DREAM's host, not every facility available in the operating system: IPv6
-/// stream/datagram sockets, local-domain streams, and socket sendfile work,
-/// while SCTP and network namespace opens are not hosted yet.
+/// stream/datagram sockets, local-domain streams, and socket sendfile work.
+/// `sctp` tracks whether this kernel can create an SCTP socket, so the answer
+/// follows the machine rather than a compile-time decision; network namespace
+/// opens are not hosted.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
 pub fn bif_ps_supports_0() -> Result<Term, Exception> {
     Ok(term_list([
-        capability(atom("sctp"), false),
+        capability(atom("sctp"), host_supports_sctp()),
         capability(atom("ipv6"), true),
         capability(atom("local"), true),
         capability(atom("netns"), false),
@@ -4746,7 +4927,7 @@ pub fn bif_ps_supports_0() -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
 pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
     Ok(match atom_name(&key) {
-        Some("protocols") => named_capabilities(SUPPORTED_PROTOCOLS),
+        Some("protocols") => named_capabilities(supported_protocols()),
         Some("options") => supported_options(),
         Some("msg_flags") => msg_flag_capabilities(),
         Some("ioctl_requests" | "ioctl_flags") | None => Term::nil(),
@@ -4773,7 +4954,8 @@ fn is_supported_feature(name: &str) -> bool {
         // list means DREAM currently supports no members of that category.
         "ioctl_requests" | "ioctl_flags" | "options" | "msg_flags" | "protocols" => true,
         "ipv6" | "local" | "sendfile" => true,
-        "sctp" | "netns" => false,
+        "sctp" => host_supports_sctp(),
+        "netns" => false,
         _ => false,
     }
 }
@@ -4810,7 +4992,7 @@ fn is_supported_option(option: &Term) -> bool {
 pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, Exception> {
     let supported = match atom_name(&key) {
         Some("protocols") => {
-            atom_name(&capability_term).is_some_and(|name| SUPPORTED_PROTOCOLS.contains(&name))
+            atom_name(&capability_term).is_some_and(|name| supported_protocols().contains(&name))
         }
         Some("options") => is_supported_option(&capability_term),
         Some("msg_flags") => atom_name(&capability_term).is_some_and(|name| {
@@ -4852,14 +5034,14 @@ fn global_counters_info_term(counters: &GlobalSocketCounters) -> Term {
         (atom("num_sockets"), value(counters.num_sockets)),
         (atom("num_tdgrams"), value(counters.num_tdgrams)),
         (atom("num_tstreams"), value(counters.num_tstreams)),
-        (atom("num_tseqpkgs"), Term::from(0i64)),
+        (atom("num_tseqpkgs"), value(counters.num_tseqpkgs)),
         (atom("num_dlocal"), value(counters.num_dlocal)),
         (atom("num_dinet"), value(counters.num_dinet)),
         (atom("num_dinet6"), value(counters.num_dinet6)),
         (atom("num_pip"), value(counters.num_pip)),
         (atom("num_ptcp"), value(counters.num_ptcp)),
         (atom("num_pudp"), value(counters.num_pudp)),
-        (atom("num_psctp"), Term::from(0i64)),
+        (atom("num_psctp"), value(counters.num_psctp)),
     ])
 }
 
@@ -4903,6 +5085,13 @@ pub fn bif_ps_info_0() -> Result<Term, Exception> {
             atom("io_backend"),
             Term::map_from_pairs(vec![
                 (atom("name"), atom("tokio")),
+                // This slot names the libsctp helper entry points a backend
+                // links against (`sctp_bindx`, `sctp_connectx`, `sctp_peeloff`,
+                // the address-list accessors). DREAM opens and drives SCTP
+                // descriptors through plain `socket(2)` and the ordinary
+                // send/receive family, so it offers none of them -- a narrower
+                // statement than `supports(sctp)`, which reports whether SCTP
+                // sockets can be created at all.
                 (atom("sctp"), atom("undefined")),
             ]),
         ),
@@ -4922,6 +5111,7 @@ fn protocol_info_term(protocol: i32) -> Term {
         libc::IPPROTO_IPV6 => atom("ipv6"),
         libc::IPPROTO_TCP => atom("tcp"),
         libc::IPPROTO_UDP => atom("udp"),
+        IPPROTO_SCTP => atom("sctp"),
         other => Term::from(other as i64),
     }
 }
@@ -4969,13 +5159,7 @@ fn closed_info_map(info: &ClosedInfo) -> Term {
                 SockDomain::Local => "local",
             }),
         ),
-        (
-            atom("type"),
-            atom(match info.typ {
-                SockType::Stream => "stream",
-                SockType::Dgram => "dgram",
-            }),
-        ),
+        (atom("type"), atom(info.typ.name())),
         (atom("protocol"), protocol_info_term(info.protocol)),
         (atom("owner"), atom("undefined")),
         (atom("rstates"), rstates),
@@ -5028,10 +5212,11 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
             SockState::Listener(_) => (atom_list(&["bound", "listening"]), Term::nil()),
             SockState::Stream(_) => (Term::nil(), atom_list(&["connected"])),
             SockState::Udp(_) => (
-                if bound {
-                    atom_list(&["bound"])
-                } else {
-                    Term::nil()
+                match (bound, slot.listening.load(Ordering::Acquire)) {
+                    (true, true) => atom_list(&["bound", "listening"]),
+                    (true, false) => atom_list(&["bound"]),
+                    (false, true) => atom_list(&["listening"]),
+                    (false, false) => Term::nil(),
                 },
                 Term::nil(),
             ),
@@ -5081,13 +5266,7 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
                 SockDomain::Local => "local",
             }),
         ),
-        (
-            atom("type"),
-            atom(match slot.typ {
-                SockType::Stream => "stream",
-                SockType::Dgram => "dgram",
-            }),
-        ),
+        (atom("type"), atom(slot.typ.name())),
         (atom("protocol"), protocol_info_term(slot.protocol)),
         (atom("owner"), owner),
         (atom("rstates"), rstates),
@@ -5653,21 +5832,13 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 "false"
             },
         ))),
-        (Some("socket"), Some("type")) => {
-            let t = match slot.typ {
-                SockType::Stream => "stream",
-                SockType::Dgram => "dgram",
-            };
-            Ok(ok_tuple(atom(t)))
-        }
-        (Some("socket"), Some("protocol")) => {
-            let p = match (slot.domain, slot.typ) {
-                (SockDomain::Local, _) => "default",
-                (_, SockType::Stream) => "tcp",
-                (_, SockType::Dgram) => "udp",
-            };
-            Ok(ok_tuple(atom(p)))
-        }
+        (Some("socket"), Some("type")) => Ok(ok_tuple(atom(slot.typ.name()))),
+        (Some("socket"), Some("protocol")) => Ok(ok_tuple(match slot.domain {
+            // AF_LOCAL descriptors carry no IP protocol; OTP names that
+            // `default` rather than reporting protocol 0 as `ip`.
+            SockDomain::Local => atom("default"),
+            SockDomain::Inet | SockDomain::Inet6 => protocol_info_term(slot.protocol),
+        })),
         (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
         | (Some("ipv6"), Some("v6only"))
         | (Some("tcp"), Some("nodelay")) => {
@@ -6339,7 +6510,11 @@ mod tests {
             registry,
             inbox,
             stream,
-            SockDomain::Inet,
+            SockIdentity {
+                domain: SockDomain::Inet,
+                typ: SockType::Stream,
+                protocol: libc::IPPROTO_TCP,
+            },
             Some(owner.clone()),
             false,
         );
@@ -8798,7 +8973,7 @@ mod tests {
         assert_eq!(
             bif_ps_supports_0_inner().expect("capability list"),
             term_list([
-                capability(atom("sctp"), false),
+                capability(atom("sctp"), host_supports_sctp()),
                 capability(atom("ipv6"), true),
                 capability(atom("local"), true),
                 capability(atom("netns"), false),
@@ -8962,7 +9137,11 @@ mod tests {
                         &registry,
                         &native_message_inbox::current_or_fallback(),
                         stream,
-                        SockDomain::Inet,
+                        SockIdentity {
+                            domain: SockDomain::Inet,
+                            typ: SockType::Stream,
+                            protocol: libc::IPPROTO_TCP,
+                        },
                         None,
                         true,
                     ))

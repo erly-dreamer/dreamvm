@@ -165,13 +165,24 @@ module.
   in place, both family-independent: a `gen_udp` active-to-passive `setopts`
   transition loses the next datagram to the still-running reader task, and a
   Unix-domain listener's `getopts` omits its socket-level options.
-- [ ] Modern raw and seqpacket socket types, which the closed socket-type enum
-  cannot presently name, together with the domain and type cross-check that
-  rejects Unix datagrams in the modern API.
-- [ ] SCTP and `gen_sctp`. The pinned host is SCTP-enabled while DREAM advertises
-  otherwise, and the address-info decoder already reports SCTP entries that no
-  open path accepts. Capability differentials must snapshot the pinned
-  installation rather than assume a disabled build.
+- [x] Modern raw and seqpacket socket types, and modern SCTP. The socket-type
+  enum names all four POSIX types and the host owns the domain/type/protocol
+  matrix, so an unprivileged `raw` open now returns the kernel's `eperm` rather
+  than a DREAM-side rejection, and the address-info decoder no longer reports
+  SCTP entries that cannot be opened. Capability answers are host-relative:
+  `supports(sctp)` follows a one-time kernel probe, so every protocol DREAM
+  names has a working open behind it. `dream_socket_sctp_caps_diff` snapshots
+  the pinned installation's build capability instead of assuming one, and
+  compares two real associations (one-to-one and one-to-many) against live OTP.
+- [ ] The modern domain and type cross-check that still rejects Unix datagrams
+  in the modern API.
+- [ ] `gen_sctp`. Blocked on substrate rather than on SCTP: the module reaches
+  the network only through `prim_inet:open/3`, which DREAM stubs because it
+  hosts no `inet_drv` port-driver protocol, and OTP 29.0.5 gives `gen_sctp` no
+  `inet_backend => socket` path to route it onto the modern host. It needs
+  native high-level interception plus an association table, `SCTP_EVENTS`
+  notification decoding, `#sctp_sndrcvinfo{}` ancillary, the active-mode
+  `{sctp, ...}` message, and `peeloff`. Own it as its own lane.
 - [ ] The remaining modern message and option surface: scatter/gather and message
   send and receive, ioctl, opening an existing descriptor, IPv4 receive-ancillary
   controls, IPv6 toggles, network-namespace entry rather than silent acceptance,

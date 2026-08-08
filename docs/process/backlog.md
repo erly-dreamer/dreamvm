@@ -201,20 +201,6 @@ alone.
   Resolve each family through the ordinary compiler admission and verification
   contract. Do not make the corpus tool reinterpret a missing object as a
   physical artifact actual or weaken fail-closed object emission.
-- **Socket differential baselines vs the rebuilt pinned OTP.** The mise
-  Erlang installs on the dev host were rebuilt 2026-07-16; the fresh 29.0.1
-  `socket` NIF was built WITH SCTP extension support, so live
-  `socket:info/0` / `socket:supports/*` now report sctp capability where
-  the committed OTP-side sanity literals in
-  `crates/dreamvm-cli/tests/dream_socket_module_diff.rs`
-  (`dream_socket_global_info_tracks_live_descriptors_like_otp`,
-  `dream_socket_support_queries_are_shaped_like_otp_and_truthful`) expect
-  `undefined`/absent. Both tests fail deterministically on EVERY branch on
-  that host -- the failure fires on the OTP-side sanity assert, before any
-  DREAM comparison. Pinning the OTP VERSION does not pin the NIF's
-  build-time capability detection; decide whether the baselines should
-  tolerate both capability shapes or the differential should snapshot the
-  oracle's capabilities at runtime.
 - **Process-row end state.** Follow
   [`process-row-endstate.md`](../design/scheduler/process-row-endstate.md). Both a boxed
   table and safe by-value checkout/check-in were rejected by matched message
@@ -513,12 +499,20 @@ first, and then rebuild DREAM against the result.
   Today `-heart` is withheld from init_args, so `heart.erl` takes its "not
   configured" path with one startup warning (accept-and-warn, no hard error).
   Substrate item.
-- **Proper SCTP support (`gen_sctp` + modern-socket SCTP).** The pinned OTP host
-  is SCTP-enabled: capability queries are true and
-  `socket:open(inet,seqpacket,sctp)` succeeds. DREAM advertises false and rejects
-  the socket type/protocol. Implement real SCTP rather than normalizing to an
-  error observed on an older reference build; differentials must snapshot the
-  pinned installation's build-time capability.
+- **`gen_sctp`.** Modern-socket SCTP has landed, but the classic module cannot
+  reach it. `gen_sctp:open/1` bottoms out in `prim_inet:open/3`, which DREAM
+  stubs to `{error, eafnosupport}` because it hosts no `inet_drv` port-driver
+  protocol at all (`erl_ddll:loaded_drivers/0` is undefined and
+  `open_port({spawn_driver, "sctp_inet"}, _)` is `badarg`). OTP 29.0.5 gives
+  `gen_sctp` no `inet_backend => socket` path either, so the module cannot be
+  routed onto the modern host the way `gen_tcp` and `gen_udp` are. It needs the
+  same native high-level interception those two got, plus the substrate none of
+  them need: an association table, `SCTP_EVENTS` subscription and
+  `MSG_NOTIFICATION` decoding (`#sctp_assoc_change{}` and friends -- OTP's own
+  `connect/4` blocks on a `comm_up` notification), `#sctp_sndrcvinfo{}`
+  ancillary on every send and receive, the `{sctp, S, IP, Port, {AncData, Data}}`
+  active-mode message, and `peeloff`. Design it as its own lane rather than as a
+  tail of the modern-socket work.
 - **Unix-domain datagram sockets in the MODERN socket API.** Classic
   `gen_udp {local,Path}` has landed (`DatagramSocket{Inet,Unix}` in
   `resource.rs` behind the existing `Endpoint` peer type), so `socket:open`
@@ -558,10 +552,15 @@ first, and then rebuild DREAM against the result.
   descriptor cannot answer, so the fix is to read the fd rather than short-circuit.
   The same probe also shows `{active, _}` differing on a Unix listener; check
   whether that is the same root cause before closing.
-- **Modern raw and seqpacket socket types.** The modern host now supports Unix
-  streams but still rejects raw and seqpacket types. Match the pinned host's
-  capability and open/error behavior; keep Unix seqpacket separate from the
-  larger SCTP protocol lane below.
+- **A failed modern `socket:listen` destroys a stream descriptor.** The
+  `SockState::Raw` arm of `bif_ps_listen_2` takes the socket out of the slot
+  before calling `listen(2)`, and every failure path (the call itself,
+  `set_nonblocking`, and the Tokio `from_std` registration) leaves
+  `SockState::Closed` behind, so the caller's handle is silently dead while OTP
+  leaves the descriptor open and retryable. The message-oriented branch added
+  with the SCTP work already promotes only after the host accepts; give the
+  stream arm the same shape and cover it with a differential that retries a
+  listen after a rejected one.
 - **Socket-option residue.** Accepted sockets already inherit their listener's
   hosted descriptor options; `{deliver,port}` is implemented for TCP and UDP;
   and `buffer` is observably faithful. Remaining correctness gaps are classic
@@ -889,8 +888,11 @@ trigger.
 - **Multi-tenant primitives.** Design atom partitions, ETS quotas, reduction
   budgets, sandboxing, and audit logs only for a concrete multi-tenant target.
   Current in-process DREAM is single-tenant.
-- **SCTP.** The pinned reference build has SCTP now; implement modern SCTP and
-  `gen_sctp` and keep capability tests build-aware.
+- **libsctp helper entry points.** DREAM drives SCTP through plain `socket(2)`,
+  so `sctp_bindx`, `sctp_connectx`, `sctp_peeloff`, and the address-list
+  accessors are unavailable and `socket:info/0`'s `io_backend` reports its
+  `sctp` slot as `undefined`. Add them with the `gen_sctp` lane, which is the
+  first consumer that needs `peeloff`.
 - **Adversarial bytecode.** Harden for hostile input when production accepts
   untrusted BEAM files. Accidental malformed-input resilience remains required
   now; hostile-tenant isolation needs a separate process boundary.

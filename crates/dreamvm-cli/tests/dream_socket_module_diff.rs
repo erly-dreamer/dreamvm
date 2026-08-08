@@ -2663,11 +2663,13 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
         dream, otp,
         "DREAM socket:info/0 diverged from OTP 29.0.5:\n  dream={dream:?}\n  otp={otp:?}"
     );
-    // The backend sctp slot is a build capability of the host's OTP
-    // compile (libsctp present or not), not part of the 29.0.5 version
-    // contract. OTP may report either; DREAM has no SCTP backend until
-    // the triggered gen_sctp work activates (see the backlog's SCTP
-    // entry), so its slot is pinned to `absent`.
+    // This slot names the libsctp helper entry points a backend links against
+    // (`sctp_bindx`, `sctp_connectx`, `sctp_peeloff`, the address-list
+    // accessors), so OTP's answer is a build capability rather than part of the
+    // 29.0.5 version contract. It is a narrower question than
+    // `socket:supports(sctp)`: DREAM opens and drives SCTP descriptors through
+    // plain `socket(2)` and the ordinary send/receive family, linking none of
+    // those helpers, so its slot stays `absent` on every host.
     assert!(
         matches!(
             otp_sctp.as_deref(),
@@ -2678,7 +2680,7 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     assert_eq!(
         dream_sctp.as_deref(),
         Some("socket_sctp_backend=absent"),
-        "DREAM must not advertise an sctp backend capability"
+        "DREAM must not advertise libsctp helper entry points it does not link"
     );
     assert_eq!(
         dream_load_result.as_deref(),
@@ -2725,8 +2727,10 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         "DREAM must advertise its compiled blocking socket sendfile backend"
     );
     // is_supported(sctp) tracks the host OTP's build capability (libsctp at
-    // compile time), not the 29.0.5 version contract; DREAM stays `false`
-    // until the backlog's triggered gen_sctp work activates.
+    // compile time), not the 29.0.5 version contract. DREAM answers from the
+    // kernel instead, so its value is a host fact here rather than a constant;
+    // `dream_socket_sctp_caps_diff` owns comparing the two runtimes and proving
+    // DREAM can open what it claims.
     assert!(
         matches!(
             otp_sctp.as_deref(),
@@ -2734,11 +2738,11 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         ),
         "sanity: OTP sctp support answer has an unexpected shape: {otp_sctp:?}"
     );
-    assert_eq!(
-        dream_sctp.as_deref(),
-        Some("supports_sctp=false"),
-        "DREAM must not advertise sctp support"
-    );
+    let dream_has_sctp = match dream_sctp.as_deref() {
+        Some("supports_sctp=true") => true,
+        Some("supports_sctp=false") => false,
+        other => panic!("DREAM sctp support answer has an unexpected shape: {other:?}"),
+    };
     let reuseport = cfg!(all(
         unix,
         not(any(
@@ -2779,8 +2783,15 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     } else {
         "[{cmsg_cloexec,false},{confirm,false},{ctrunc,false},{dontroute,false},{eor,false},{errqueue,false},{more,false},{nosignal,false},{oob,false},{peek,false},{trunc,false},{notification,false}]"
     };
+    // Every protocol named here has a working `socket:open/3` behind it, so
+    // `sctp` appears exactly when this kernel can create an SCTP socket.
+    let protocols = if dream_has_sctp {
+        "[ip,sctp,tcp,udp]"
+    } else {
+        "[ip,tcp,udp]"
+    };
     let expected_contract = format!(
-        "dream_contract={{{{true,true,false,true}},[ip,tcp,udp],{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},[],[],false,true,{},false}}",
+        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},[add_membership,drop_membership,flowinfo,hoplimit,multicast_hops,multicast_if,multicast_loop,recvhoplimit,recvpktinfo,recvtclass,tclass,unicast_hops,v6only],{msg_flags},[],[],{dream_has_sctp},true,{},false}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(

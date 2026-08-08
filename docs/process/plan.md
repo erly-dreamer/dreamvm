@@ -226,7 +226,7 @@ are internal substrate DREAM has not built.
 The program reorders the remaining gaps so that silent wrong behaviour precedes
 loudly-missing capability, and bounds itself away from the structural work above.
 The binary collection trigger leads. The socket cluster - Unix-domain datagrams,
-raw and seqpacket types, SCTP, and the remaining modern message and option
+raw and seqpacket types, SCTP, `gen_sctp`, and the remaining modern message and option
 surface - runs as one program over a domain-generic seam that already exists
 rather than four lanes. Scheduler fairness reuses the yielding continuation
 machinery that external calls already have. Only the debugger's suspend-point
