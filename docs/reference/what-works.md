@@ -142,7 +142,8 @@ through `mise.toml`.
 - **OTP 29.0.5 differential parity.**
   Proof: the `dream_*_diff` suite in `crates/dreamvm-cli/tests/` compares DREAM
   against the pinned C BEAM, including `dream_inets_httpc_diff`,
-  `dream_dets_advanced_diff`, `dream_common_test_suite_diff`, `dream_eunit_*`,
+  `dream_dets_advanced_diff`, `dream_common_test_suite_diff`,
+  `dream_ct_event_handler_diff`, `dream_eunit_*`,
   and the SSH and SFTP differentials (`dream_ssh_*`, `dream_sftp_differential`).
   The per-module coverage snapshot and status lives in
   `beam-compat-matrix.md`.
