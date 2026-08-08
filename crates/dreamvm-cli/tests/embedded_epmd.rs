@@ -21,22 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dreamvm_test_toolchain::free_port;
 use erly_epmd_tokio::EpmdClient;
 
 /// Path to the built `dreamvm-cli` binary (assert_cmd resolves the target dir).
 fn cli_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("dreamvm")
-}
-
-/// An OS-assigned free loopback TCP port. There is a small race between
-/// dropping the probe listener and the daemon binding it, but on a loopback
-/// test box it is negligible (and a lost race just skips, never false-fails).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 /// Write a minimal plaintext-dist `dream.toml` pinning the node name, cookie,

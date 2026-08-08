@@ -50,6 +50,7 @@
 //! Skips (never fails the gate) when the pinned OTP is absent or the private
 //! epmd / peer cannot start.
 
+use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -62,39 +63,6 @@ fn mise_otp_root() -> Option<PathBuf> {
 
 fn dream_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
-
-/// A likely-free TCP port for the private epmd (bind-and-drop probe).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
-struct EpmdGuard {
-    epmd: Child,
-}
-
-impl EpmdGuard {
-    fn start(otp_root: &Path, port: u16) -> std::io::Result<Self> {
-        let epmd = Command::new(otp_root.join("bin/epmd"))
-            .env("ERL_EPMD_PORT", port.to_string())
-            .args(["-port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        std::thread::sleep(Duration::from_millis(300));
-        Ok(Self { epmd })
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = self.epmd.kill();
-        let _ = self.epmd.wait();
-    }
 }
 
 /// A plain OTP peer node (`erl -sname <node>`) on the private epmd: the constant
@@ -218,7 +186,7 @@ fn reverse_link_exit_carries_the_dying_token_matching_otp() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");

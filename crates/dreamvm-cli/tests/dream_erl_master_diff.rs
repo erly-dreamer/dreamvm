@@ -8,6 +8,7 @@
 //! observable effects: boot completion, a remote file-server monitor, and a
 //! child `io:format` line arriving on the master's stdout.
 
+use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -32,36 +33,6 @@ fn local_hostname() -> String {
         .filter(|hostname| !hostname.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_else(|| "localhost".to_owned())
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("ephemeral address")
-        .port()
-}
-
-struct EpmdGuard(Child);
-
-impl EpmdGuard {
-    fn start(otp_root: &Path, port: u16) -> std::io::Result<Self> {
-        let child = Command::new(otp_root.join("bin/epmd"))
-            .env("ERL_EPMD_PORT", port.to_string())
-            .args(["-port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        std::thread::sleep(Duration::from_millis(300));
-        Ok(Self(child))
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 struct MasterGuard {
@@ -194,7 +165,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
         return;
     };
     let epmd_port = free_port();
-    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
     let host = local_hostname();
     let cookie = format!("dream_master_{}", std::process::id());
 

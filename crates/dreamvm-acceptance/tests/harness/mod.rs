@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_acceptance::port::TcpPortReservation;
 use dreamvm_acceptance::prerequisite::{require, unavailable};
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test_toolchain::SpawnedEpmd;
+use dreamvm_test_toolchain::{OtpInstallation, free_port};
 
 /// Run a child with captured output and a wall-clock budget.
 ///
@@ -153,56 +154,34 @@ pub fn dream_cli_bin() -> Option<PathBuf> {
 ///
 /// The harness uses an OS-assigned port and points every daemon at it through
 /// `--epmd-address`, so parallel clusters do not contend for port 4369.
+///
+/// A thin wrapper over the shared [`SpawnedEpmd`], which owns the spawn, the
+/// readiness poll, and the teardown; only the port reservation and the
+/// "OTP absent means skip" policy are this harness's own.
 pub struct EpmdGuard {
-    child: Child,
-    epmd: PathBuf,
+    inner: SpawnedEpmd,
     port: u16,
 }
 
 impl EpmdGuard {
     /// Start a private `epmd` on an ephemeral port, waiting until it accepts
-    /// connections. Returns `None` if it could not be spawned or did not come
-    /// up in time.
+    /// connections. Returns `None` if OTP is absent or it did not come up.
     pub fn start() -> Option<Self> {
         let otp = require_otp("private EPMD")?;
-        let epmd = otp_executable(&otp, "epmd");
         let reservation = TcpPortReservation::reserve().expect("reserve a private EPMD port");
         let port = reservation.port();
-        // Keep EPMD in the foreground. `-daemon` double-forks and starts a new
-        // session, leaving this `Child` attached only to the launcher. That
-        // detached process survives if a test runner cancels the test binary
-        // before `Drop` runs. A foreground child remains directly owned here
-        // and in the test's process group.
-        // Keep the port bound until every launch argument is ready, then hand it
-        // directly to EPMD. The readiness poll below confirms EPMD took over.
+        // Hold the port until every launch argument is ready, then hand it
+        // straight to EPMD; the shared guard's readiness poll confirms the
+        // handover.
         reservation.release();
-        let mut child = Command::new(&epmd)
-            .arg("-relaxed_command_check")
-            .arg("-port")
-            .arg(port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+        let inner = SpawnedEpmd::from_installation_relaxed(&otp, port).ok()?;
+        Some(Self { inner, port })
+    }
 
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-                break;
-            }
-            if child.try_wait().ok().flatten().is_some() {
-                return None;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Some(Self { child, epmd, port })
+    /// Whether the guard still owns a running daemon rather than a
+    /// `-daemon` launcher that already exited.
+    pub fn owns_running_process(&mut self) -> bool {
+        self.inner.owns_running_process()
     }
 
     /// The `host:port` address string to pass to `dreamvm daemon
@@ -214,29 +193,6 @@ impl EpmdGuard {
     /// The private loopback port used by this EPMD process.
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// Whether this guard still owns the running EPMD process.
-    ///
-    /// This is test-only because callers normally care about the listening
-    /// address, while the lifecycle regression must distinguish a foreground
-    /// child from the completed launcher returned by `epmd -daemon`.
-    #[cfg(test)]
-    pub fn owns_running_process(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        // Best-effort: ask epmd to stop, then reap our child.
-        let _ = Command::new(&self.epmd)
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -399,15 +355,6 @@ pub fn tcp_connectable(port: u16, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// An OS-assigned free TCP port (the dist listen port for a daemon).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 // ---------------------------------------------------------------------------

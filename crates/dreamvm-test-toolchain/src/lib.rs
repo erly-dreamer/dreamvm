@@ -380,6 +380,14 @@ impl OtpInstallation {
 /// Failure while selecting or inspecting an OTP installation.
 #[derive(Debug, thiserror::Error)]
 pub enum OtpToolchainError {
+    /// `epmd` could not be started.
+    #[error("could not start a private epmd on port {port}: {source}")]
+    EpmdSpawn {
+        /// The port the daemon was asked to listen on.
+        port: u16,
+        /// The underlying spawn error.
+        source: std::io::Error,
+    },
     /// Neither configured discovery source identified a usable root.
     #[error(
         "no usable OTP installation found ({environment_detail}; querying `erl` on PATH failed: \
@@ -630,6 +638,188 @@ fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
         return Err(CodePathError::Empty(root.to_path_buf()));
     }
     Ok(ebins)
+}
+
+// ---------------------------------------------------------------------------
+// Private epmd
+// ---------------------------------------------------------------------------
+
+/// An ephemeral TCP port the OS has just confirmed is free.
+///
+/// Bind-then-drop, so the port is unbound by the time the caller uses it. There
+/// is an inherent race with anything else racing for the same port; the window
+/// is small, and the alternative -- a fixed port -- collides far more often,
+/// because two test binaries running concurrently would share it.
+///
+/// # Panics
+///
+/// Panics when a loopback listener cannot be bound. Test setup that cannot
+/// reserve a port has nothing useful to continue with.
+#[must_use]
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral loopback port")
+        .local_addr()
+        .expect("read the ephemeral port")
+        .port()
+}
+
+/// A private OTP `epmd` daemon, spawned as a child process and killed when the
+/// guard drops.
+///
+/// Distinct from [`dreamvm_test_epmd::EpmdGuard`], which is an *in-process*
+/// Rust EPMD built on erly's host. This one runs the real `epmd` binary out of
+/// an OTP installation, which is what a C BEAM node under differential test
+/// talks to.
+///
+/// Distribution tests need a name registry that no other test -- and no
+/// developer's ambient node -- can collide with. Sharing the host's `epmd`
+/// makes a test fail because an unrelated node already claimed its name, and
+/// leaving a daemon behind makes the *next* run fail against stale
+/// registrations.
+///
+/// Start it on a [`free_port`] and give every child process the matching
+/// `ERL_EPMD_PORT`; a node that does not see that variable will find the
+/// ambient daemon instead, which is the failure this type exists to prevent.
+///
+/// ```no_run
+/// # fn main() -> Result<(), dreamvm_test_toolchain::OtpToolchainError> {
+/// use dreamvm_test_toolchain::{free_port, OtpInstallation, SpawnedEpmd};
+///
+/// let otp = OtpInstallation::discover()?;
+/// let port = free_port();
+/// let _epmd = SpawnedEpmd::from_installation(&otp, port)?;
+/// // ... spawn nodes with ERL_EPMD_PORT = port ...
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct SpawnedEpmd {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl SpawnedEpmd {
+    /// Start `epmd` from an OTP installation root on `port`.
+    ///
+    /// Returns once the daemon accepts connections, so a caller never races it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtpToolchainError::EpmdSpawn`] when the daemon cannot start.
+    pub fn start(otp_root: &std::path::Path, port: u16) -> Result<Self, OtpToolchainError> {
+        Self::spawn(otp_root.join("bin").join("epmd"), port, false)
+    }
+
+    /// Start `epmd` from a resolved [`OtpInstallation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtpToolchainError::MissingExecutable`] when the installation
+    /// has no `epmd`, or [`OtpToolchainError::EpmdSpawn`] when it cannot start.
+    pub fn from_installation(otp: &OtpInstallation, port: u16) -> Result<Self, OtpToolchainError> {
+        Self::spawn(otp.executable("epmd")?, port, false)
+    }
+
+    /// Also pass `-relaxed_command_check`, which lets a test unregister names
+    /// and stop the daemon over the protocol.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn start_relaxed(otp_root: &std::path::Path, port: u16) -> Result<Self, OtpToolchainError> {
+        Self::spawn(otp_root.join("bin").join("epmd"), port, true)
+    }
+
+    /// [`Self::start_relaxed`] from a resolved [`OtpInstallation`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_installation`].
+    pub fn from_installation_relaxed(
+        otp: &OtpInstallation,
+        port: u16,
+    ) -> Result<Self, OtpToolchainError> {
+        Self::spawn(otp.executable("epmd")?, port, true)
+    }
+
+    fn spawn(
+        epmd: std::path::PathBuf,
+        port: u16,
+        relaxed: bool,
+    ) -> Result<Self, OtpToolchainError> {
+        let mut command = std::process::Command::new(epmd);
+        if relaxed {
+            command.arg("-relaxed_command_check");
+        }
+        // Foreground, never `-daemon`: `-daemon` double-forks into a new
+        // session, so this `Child` would own only the launcher and the real
+        // daemon would survive a cancelled test run and answer for stale names
+        // on the next one.
+        let mut child = command
+            .env("ERL_EPMD_PORT", port.to_string())
+            .args(["-port", &port.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|source| OtpToolchainError::EpmdSpawn { port, source })?;
+
+        // Poll until it accepts connections rather than sleeping a guessed
+        // interval. A node that races the daemon fails its handshake with a
+        // message about the cookie or the connection and never about `epmd`,
+        // which makes the real cause expensive to find.
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50))
+                .is_ok()
+            {
+                return Ok(Self { child, port });
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(OtpToolchainError::EpmdSpawn {
+                    port,
+                    source: std::io::Error::other(format!("epmd exited with {status}")),
+                });
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(OtpToolchainError::EpmdSpawn {
+                    port,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "epmd did not accept connections within 3s",
+                    ),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Whether the guard still owns a RUNNING daemon.
+    ///
+    /// The distinction that matters is `-daemon`: that form double-forks, so
+    /// the owned child is a launcher that exits immediately while the real
+    /// daemon survives teardown. A guard whose child has already exited is
+    /// therefore evidence of exactly the leak this type exists to prevent.
+    pub fn owns_running_process(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// The port this daemon is listening on, for `ERL_EPMD_PORT`.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for SpawnedEpmd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(test)]

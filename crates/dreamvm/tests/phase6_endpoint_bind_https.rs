@@ -47,6 +47,7 @@ use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcess
 use dreamvm_sched::{
     BootExecutor, RunResult, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::free_port;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
@@ -94,11 +95,6 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
         version: "1.0".into(),
         instructions,
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    listener.local_addr().expect("local_addr").port()
 }
 
 fn tcp_connectable(port: u16, timeout: Duration) -> bool {

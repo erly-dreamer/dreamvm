@@ -14,15 +14,8 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use dreamvm_test_toolchain::free_port;
 use support::{dream_bin, elixir_root, otp_root, python3, tempdir, tool_bin, toolchains_path};
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("read ephemeral port")
-        .port()
-}
 
 struct ChildGuard(Option<Child>);
 

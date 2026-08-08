@@ -40,6 +40,7 @@ use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcess
 use dreamvm_sched::{
     BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::free_port;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
@@ -79,14 +80,6 @@ fn collect_ebins(root: &Path) -> Vec<PathBuf> {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 fn tcp_connectable(port: u16, timeout: Duration) -> bool {

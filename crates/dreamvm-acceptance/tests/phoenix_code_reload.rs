@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod harness;
 
 use dreamvm_acceptance::prerequisite::unavailable;
+use dreamvm_test_toolchain::free_port;
 
 struct TempProject(PathBuf);
 
@@ -83,14 +84,6 @@ fn workspace_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("acceptance crate lives below the workspace root")
         .to_path_buf()
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind an ephemeral reload port")
-        .local_addr()
-        .expect("read reload port")
-        .port()
 }
 
 fn write_probe(source: &Path, generation: &str) {

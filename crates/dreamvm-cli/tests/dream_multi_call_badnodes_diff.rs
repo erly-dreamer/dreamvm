@@ -71,6 +71,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use support::{TempFile, executable_tempfile};
 
 /// The `mise`-pinned OTP install root. `None` when not installed.
@@ -86,42 +87,15 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// A likely-free TCP port (bind-and-drop probe), used for the private epmd.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
 /// A private `epmd` from the pinned OTP, killed on drop so no daemon leaks.
-struct EpmdGuard {
-    epmd: Child,
-    port: u16,
-}
-
-impl EpmdGuard {
-    fn start(otp_root: &Path) -> Self {
-        let port = free_port();
-        // Foreground child (NOT `-daemon`) so `kill()` reaps the real process.
-        let epmd = Command::new(otp_root.join("bin/epmd"))
-            .env("ERL_EPMD_PORT", port.to_string())
-            .args(["-port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn private epmd");
-        std::thread::sleep(Duration::from_millis(300));
-        Self { epmd, port }
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = self.epmd.kill();
-        let _ = self.epmd.wait();
-    }
+/// A private epmd plus the port it listens on.
+///
+/// `SpawnedEpmd` takes the port so the caller can give every child the same
+/// value; this test picks one and keeps it, so the pairing lives here.
+fn start_private_epmd(otp_root: &Path) -> (SpawnedEpmd, u16) {
+    let port = free_port();
+    let epmd = SpawnedEpmd::start(otp_root, port).expect("spawn private epmd");
+    (epmd, port)
 }
 
 /// The probe.
@@ -287,10 +261,10 @@ fn multi_call_terminates_and_monitor_classifies_nodes_like_otp() {
     };
     let script = write_probe_escript();
 
-    let epmd = EpmdGuard::start(&otp_root);
+    let (epmd, epmd_port) = start_private_epmd(&otp_root);
     let otp = run(Command::new(otp_root.join("bin/escript"))
         .arg(&script)
-        .env("ERL_EPMD_PORT", epmd.port.to_string()));
+        .env("ERL_EPMD_PORT", epmd_port.to_string()));
     drop(epmd);
 
     // Oracle sanity: if OTP itself does not exhibit these, the probe is not
@@ -323,11 +297,11 @@ fn multi_call_terminates_and_monitor_classifies_nodes_like_otp() {
         "OTP sanity: no probe may wedge on the oracle; got:\n{otp}"
     );
 
-    let epmd = EpmdGuard::start(&otp_root);
+    let (epmd, epmd_port) = start_private_epmd(&otp_root);
     let dream = run(Command::new(dream_bin())
         .arg("escript")
         .arg(&script)
-        .env("ERL_EPMD_PORT", epmd.port.to_string())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off"));
     drop(epmd);

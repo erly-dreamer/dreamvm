@@ -47,6 +47,7 @@
 
 #![cfg(unix)]
 
+use dreamvm_test_toolchain::free_port;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -76,14 +77,6 @@ fn mise_otp_root() -> Option<PathBuf> {
 
 fn dream_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 /// A scratch directory under the worktree's on-disk target, removed on drop.

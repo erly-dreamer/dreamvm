@@ -28,18 +28,11 @@ use std::time::{Duration, Instant};
 
 mod support;
 
+use dreamvm_test_toolchain::free_port;
 use support::{dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
 
 fn have_ptmx() -> bool {
     Path::new("/dev/ptmx").exists()
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 fn short_hostname() -> Option<String> {

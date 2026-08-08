@@ -45,6 +45,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistClient;
 use dreamvm_term::Term;
+use dreamvm_test_toolchain::free_port;
 use erly_erldist::DFlag;
 use erly_erldist_tokio::{DistEvent, DistMessage};
 use erly_etf::Term as EtfTerm;
@@ -187,15 +188,6 @@ const ECHO_EVAL: &str = "register(echo, spawn(fun Loop() -> \
        {From, Msg} -> From ! {echo, Msg, node()}, Loop() ; \
        _ -> Loop() end end)), \
      io:format(\"DREAM_PEER_READY~n\", []).";
-
-/// Pick a likely-free TCP port for the private epmd (bind-and-drop probe).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
 
 /// DREAM dials a real C-BEAM node, completes the handshake, and round-trips a
 /// message through a registered `echo` process.

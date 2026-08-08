@@ -23,6 +23,7 @@
 //!
 //! Skips when the mise-pinned OTP 29.0.5 is not installed.
 
+use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -38,41 +39,7 @@ fn dream_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
 }
 
-/// A likely-free TCP port (bind-and-drop probe), used for the private epmd.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
 /// A private `epmd` from the pinned mise OTP, killed on drop so no daemon leaks.
-struct EpmdGuard {
-    epmd: Child,
-}
-
-impl EpmdGuard {
-    fn start(otp_root: &Path, port: u16) -> std::io::Result<Self> {
-        // Foreground child (NOT `-daemon`) so the `Child` handle is the real
-        // process and `kill()` actually reaps it.
-        let epmd = Command::new(otp_root.join("bin/epmd"))
-            .env("ERL_EPMD_PORT", port.to_string())
-            .args(["-port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        std::thread::sleep(Duration::from_millis(300));
-        Ok(Self { epmd })
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = self.epmd.kill();
-        let _ = self.epmd.wait();
-    }
-}
 
 /// A real OTP peer node (`erl -sname <node>`) on the private epmd, kept alive
 /// for the test and reaped on drop. Used to exercise the on-demand bring-up's
@@ -143,7 +110,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -230,7 +197,7 @@ fn net_kernel_second_start_reports_already_started() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -291,7 +258,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -381,7 +348,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -464,7 +431,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -574,7 +541,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
         "dreamvm-net-kernel-stop-restart-{}-{epmd_port}.dump",
         std::process::id()
     ));
-    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
     let output = Command::new(dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
@@ -645,7 +612,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
         "dreamvm-net-kernel-stop-errors-{}-{epmd_port}.dump",
         std::process::id()
     ));
-    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
     let dormant = stdout_of(
         Command::new(dream_bin())
@@ -696,7 +663,7 @@ fn net_kernel_start_then_halt_finishes_cleanly() {
         "dreamvm-net-kernel-halt-{}-{epmd_port}.dump",
         std::process::id()
     ));
-    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
     let output = Command::new(dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
@@ -730,7 +697,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
         "dreamvm-net-kernel-stop-peer-{}-{epmd_port}.dump",
         std::process::id()
     ));
-    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
     let host_out = stdout_of(
         Command::new(otp_root.join("bin/erl"))
             .env("ERL_EPMD_PORT", epmd_port.to_string())
@@ -809,7 +776,7 @@ fn scheduler_two_caller_starts_and_uses_distribution() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -931,7 +898,7 @@ fn scheduler_two_net_adm_ping_routes_alias_reply() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -1033,7 +1000,7 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -1132,7 +1099,7 @@ fn net_kernel_registration_never_precedes_identity_publication() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");
@@ -1189,7 +1156,7 @@ fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+    let _epmd = match SpawnedEpmd::start(&otp_root, epmd_port) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("skip: could not start a private epmd ({e})");

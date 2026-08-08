@@ -36,6 +36,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_node::DreamNode;
 use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_test_toolchain::free_port;
 
 /// The bogus `epmd` address the nodes carry: nothing listens on port 1, so any
 /// accidental `epmd` contact would fail loud. The custom-`epmd_module` path
@@ -44,21 +45,6 @@ const BOGUS_EPMD: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
 const COOKIE: &str = "custom_epmd_cookie";
-
-/// An OS-assigned free TCP port on loopback. Used to pick a unique fixed-port
-/// for the `my_epmd` callbacks so parallel test invocations (sibling slots,
-/// other workspace tests that bind ephemeral ports) do not collide on a
-/// hardcoded port number. A small race window remains (another process could
-/// grab the port between the listener drop and the test's bind), but on a
-/// loopback test box it is negligible and far better than a constant port that
-/// GUARANTEES a collision under parallel load.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {

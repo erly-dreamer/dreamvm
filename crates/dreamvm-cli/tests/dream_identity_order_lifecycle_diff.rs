@@ -16,12 +16,13 @@
 
 mod support;
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::OtpInstallation;
+use dreamvm_test_toolchain::SpawnedEpmd;
+use dreamvm_test_toolchain::{OtpInstallation, free_port};
 use support::{dream_bin, tempdir, tempfile, tool_bin, toolchain_path};
 
 const PROBE: &str = include_str!("fixtures/identity_order_lifecycle.escript");
@@ -46,65 +47,6 @@ fn expected_otp_report() -> &'static str {
         .lines()
         .find_map(|line| line.strip_prefix("REPORT="))
         .expect("committed OTP identity-order capture must contain REPORT=")
-}
-
-struct EpmdGuard {
-    child: Child,
-}
-
-impl EpmdGuard {
-    fn start(otp_root: &Path, port: u16) -> Self {
-        let mut child = Command::new(tool_bin(otp_root, "epmd"))
-            .env("ERL_EPMD_PORT", port.to_string())
-            .env("ERL_EPMD_ADDRESS", "127.0.0.1")
-            .env_remove("ERL_FLAGS")
-            .env_remove("ERL_AFLAGS")
-            .env_remove("ERL_ZFLAGS")
-            .args(["-address", "127.0.0.1", "-port", &port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start private pinned-OTP epmd");
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                break;
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("private epmd exited before listening: {status}");
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("could not poll private epmd startup: {error}");
-                }
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let status = child.wait();
-                panic!(
-                    "private epmd did not listen on 127.0.0.1:{port}; \
-                     killed child with status {status:?}"
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        Self { child }
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 struct Run {
@@ -141,14 +83,6 @@ impl Run {
             self.stderr
         );
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind private epmd port probe")
-        .local_addr()
-        .expect("read private epmd port")
-        .port()
 }
 
 fn required_otp_root() -> PathBuf {
@@ -317,7 +251,7 @@ fn compile_probe(otp_root: &Path, source: &Path, target: &Path) {
 fn pinned_otp_29_mutable_identity_ordering_characterization() {
     let otp_root = required_otp_root();
     let port = free_port();
-    let _epmd = EpmdGuard::start(&otp_root, port);
+    let _epmd = SpawnedEpmd::start(&otp_root, port);
     let source = tempfile("identity-order-lifecycle-source", ".escript", PROBE);
     let script_dir = tempdir("identity-order-compiled-otp");
     let script = script_dir.join("identity-order-lifecycle.beam.escript");
@@ -346,7 +280,7 @@ fn dream_identity_ordering_aggregate_replay_requires_global_and_mnesia_support()
     // allocation counter or registrations can influence the other.
     let otp_port = free_port();
     let otp = {
-        let _epmd = EpmdGuard::start(&otp_root, otp_port);
+        let _epmd = SpawnedEpmd::start(&otp_root, otp_port);
         let mnesia_dir = tempdir("identity-order-mnesia-otp-replay");
         run_otp(&otp_root, otp_port, &script, &mnesia_dir)
     };
@@ -365,7 +299,7 @@ fn dream_identity_ordering_aggregate_replay_requires_global_and_mnesia_support()
     // same replay instead of accepting an intermediate failure.
     let dream_port = free_port();
     let dream = {
-        let _epmd = EpmdGuard::start(&otp_root, dream_port);
+        let _epmd = SpawnedEpmd::start(&otp_root, dream_port);
         let mnesia_dir = tempdir("identity-order-mnesia-dream-replay");
         run_dream(&otp_root, dream_port, &script, &mnesia_dir)
     };
