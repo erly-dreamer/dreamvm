@@ -2760,22 +2760,22 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     ));
     let option_pairs = match (reuseport, tos) {
         (true, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (true, false) => {
-            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, true) => {
-            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,tos},{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
         (false, false) => {
-            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+            "[{ip,ttl},{ipv6,add_membership},{ipv6,drop_membership},{ipv6,flowinfo},{ipv6,hoplimit},{ipv6,multicast_hops},{ipv6,multicast_if},{ipv6,multicast_loop},{ipv6,recvhoplimit},{ipv6,recvpktinfo},{ipv6,recvtclass},{ipv6,tclass},{ipv6,unicast_hops},{ipv6,v6only},{socket,acceptconn},{socket,broadcast},{socket,domain},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
         }
     };
     let socket_options = if reuseport {
-        "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,reuseport,sndbuf,type]"
+        "[acceptconn,broadcast,domain,keepalive,linger,protocol,rcvbuf,reuseaddr,reuseport,sndbuf,type]"
     } else {
-        "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
+        "[acceptconn,broadcast,domain,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
     };
     let ip_options = if tos { "[tos,ttl]" } else { "[ttl]" };
     let msg_flags = if cfg!(target_os = "linux") {

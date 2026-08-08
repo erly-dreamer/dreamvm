@@ -46,8 +46,95 @@ const DRIVER: &str = r#"#!/usr/bin/env escript
 main(_) ->
     ioctl_requests(),
     ioctl_capabilities(),
+    fd_adoption(),
     timeouts(),
     halt(0).
+
+%% ---- opening an existing descriptor -------------------------------------
+%% `socket:open(FD, Opts)` adopts a descriptor the caller already owns. The
+%% domain, type and protocol come from the descriptor itself; the options map
+%% is only the fallback for a host that cannot report one. Raw descriptor
+%% numbers are never compared -- the two runtimes allocate their own -- only
+%% the relations between them.
+fd_adoption() ->
+    {ok, S} = socket:open(inet, stream, tcp),
+    ok = socket:bind(S, #{family => inet, addr => loopback, port => 0}),
+    {ok, F} = socket:getopt(S, otp, fd),
+    p("otp_fd_is_int", fun() -> is_integer(F) end),
+    p("socket_domain", fun() -> socket:getopt(S, socket, domain) end),
+    p("socket_type", fun() -> socket:getopt(S, socket, type) end),
+    p("socket_acceptconn_fresh", fun() -> socket:getopt(S, socket, acceptconn) end),
+    p("socket_domain_is_readonly",
+      fun() -> socket:setopt(S, socket, domain, inet) end),
+    p("socket_acceptconn_is_readonly",
+      fun() -> socket:setopt(S, socket, acceptconn, true) end),
+    {ok, A} = socket:open(F, #{}),
+    p("dup_gets_own_fd", fun() -> {ok, F2} = socket:getopt(A, otp, fd), F2 =/= F end),
+    p("dup_shares_binding", fun() -> socket:sockname(A) =:= socket:sockname(S) end),
+    {ok, B} = socket:open(F, #{dup => false}),
+    p("nodup_reports_callers_fd", fun() -> {ok, F} =:= socket:getopt(B, otp, fd) end),
+    p("nodup_meta", fun() -> {socket:getopt(B, socket, domain),
+                             socket:getopt(B, socket, type),
+                             socket:getopt(B, socket, protocol)} end),
+    ok = socket:close(B),
+    p("nodup_close_leaves_original",
+      fun() -> socket:sockname(S) =/= {error, closed} end),
+    ok = socket:close(A),
+    p("dup_close_leaves_original",
+      fun() -> socket:sockname(S) =/= {error, closed} end),
+    %% Domain and type are resolved before the descriptor is touched, so a bad
+    %% fd whose options name neither reports the missing option, not `ebadf`.
+    p("adopt_negative_with_hints",
+      fun() -> opened(socket:open(-1, #{domain => inet, type => stream})) end),
+    p("adopt_unused_with_hints",
+      fun() -> opened(socket:open(99999, #{domain => inet, type => stream})) end),
+    p("adopt_unused_no_hints", fun() -> opened(socket:open(99999, #{})) end),
+    p("adopt_unused_type_only",
+      fun() -> opened(socket:open(99999, #{type => stream})) end),
+    p("adopt_unused_domain_only",
+      fun() -> opened(socket:open(99999, #{domain => inet})) end),
+    p("adopt_non_socket_fd", fun() -> opened(socket:open(0, #{})) end),
+    p("adopt_non_socket_fd_hints",
+      fun() -> opened(socket:open(0, #{domain => inet, type => stream})) end),
+    p("adopt_bad_protocol",
+      fun() -> opened(socket:open(99999, #{domain => inet, type => stream,
+                                           protocol => nosuchproto})) end),
+    %% An adopted descriptor must be usable, not merely registered: a listener
+    %% accepts, a connected stream sends and receives, a datagram socket
+    %% round-trips.
+    ok = socket:listen(S),
+    p("acceptconn_after_listen", fun() -> socket:getopt(S, socket, acceptconn) end),
+    {ok, #{port := Port}} = socket:sockname(S),
+    {ok, LFD} = socket:getopt(S, otp, fd),
+    {ok, AL} = socket:open(LFD, #{}),
+    p("adopted_listener_acceptconn", fun() -> socket:getopt(AL, socket, acceptconn) end),
+    {ok, C} = socket:open(inet, stream, tcp),
+    ok = socket:connect(C, #{family => inet, addr => loopback, port => Port}),
+    {ok, Acc} = socket:accept(AL, 2000),
+    {ok, CFD} = socket:getopt(C, otp, fd),
+    {ok, AC} = socket:open(CFD, #{}),
+    p("adopted_stream_peername", fun() -> socket:peername(AC) =:= socket:peername(C) end),
+    ok = socket:send(AC, <<"hey">>),
+    p("adopted_stream_sends", fun() -> socket:recv(Acc, 3, 2000) end),
+    ok = socket:send(Acc, <<"yo">>),
+    p("adopted_stream_receives", fun() -> socket:recv(AC, 2, 2000) end),
+    socket:close(AC), socket:close(Acc), socket:close(C),
+    socket:close(AL), socket:close(S),
+    {ok, U} = socket:open(inet, dgram, udp),
+    ok = socket:bind(U, #{family => inet, addr => loopback, port => 0}),
+    {ok, UFD} = socket:getopt(U, otp, fd),
+    {ok, AU} = socket:open(UFD, #{}),
+    {ok, #{port := UPort}} = socket:sockname(AU),
+    ok = socket:sendto(AU, <<"dg">>, #{family => inet, addr => loopback,
+                                       port => UPort}),
+    p("adopted_dgram_roundtrip",
+      fun() -> {ok, {_, <<"dg">>}} = socket:recvfrom(AU, 2, 2000), true end),
+    p("adopted_dgram_type", fun() -> socket:getopt(AU, socket, type) end),
+    socket:close(AU), socket:close(U).
+
+%% Collapse a successful open: the handle prints differently by design.
+opened({ok, S}) -> catch socket:close(S), opened;
+opened(Other) -> Other.
 
 %% ---- ioctl --------------------------------------------------------------
 ioctl_requests() ->
@@ -184,8 +271,8 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
-/// and 6 timeout probes.
-const PROBE_LINES: usize = 23 + 10 + 12 + 6;
+/// 27 fd-adoption probes, and 6 timeout probes.
+const PROBE_LINES: usize = 23 + 10 + 12 + 27 + 6;
 
 /// The modern `socket` operation surface produces byte-identical results on
 /// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).

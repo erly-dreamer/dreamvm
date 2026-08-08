@@ -429,6 +429,21 @@ handle without leaking registrations.
 DREAM's Unix host produces select notifications; completion notifications are
 the Windows IOCP contract and are not produced.
 
+`socket:open/1,2` adopts a descriptor the caller already owns. The domain,
+type, and protocol come from the descriptor itself, with the options map as the
+fallback for a host that cannot report one; a domain or type neither source
+supplies is `{error, {invalid, {options, domain | type, Opts}}}`, reported
+before the descriptor is touched so a bad fd whose options name neither is
+still an options error rather than `ebadf`. The descriptor is duplicated, so
+closing the adopted socket never closes the caller's, and the adopted socket is
+classified by what the kernel says it is: a listening descriptor accepts, a
+connected stream sends and receives, a datagram descriptor round-trips.
+`#{dup => false}` keeps OTP's contract that `{otp, fd}` then reports the
+caller's own descriptor number. `{socket, domain}` and `{socket, acceptconn}`
+complete the metadata triple alongside `{socket, type}` and
+`{socket, protocol}`; both are read-only, and a write to `acceptconn` reaches
+`setsockopt(2)` and reports its `enoprotoopt` exactly as OTP does.
+
 `socket:ioctl/2,3,4` is hosted natively. `gifconf` lists the host's interfaces,
 `nread` reports readable bytes, `atmark` reports the out-of-band mark, and the
 `gif*` requests read one interface's index, name, flags, addresses, MTU,
@@ -665,14 +680,16 @@ claims that the behavior is permanently out of scope.
 ## Unsafe code
 
 The workspace denies unsafe code by default. This crate grants a
-module-scoped exception in five places:
+module-scoped exception in six places:
 
 - `raw_sockopt.rs` for arbitrary-payload `setsockopt(2)` and `getsockopt(2)`;
 - `getifaddrs.rs` for walking the host `getifaddrs(3)` list;
 - `net_nif.rs` for the POSIX resolver, service, and interface APIs required by
   `prim_net`;
 - `socket_ioctl.rs` for `ioctl(2)` device control and the `struct ifreq` /
-  `struct ifconf` layouts `socket:ioctl/2,3,4` reads and writes; and
+  `struct ifconf` layouts `socket:ioctl/2,3,4` reads and writes;
+- `socket_fd.rs` for the single `dup(2)` that turns the integer descriptor
+  `socket:open/1,2` is given into one the runtime owns; and
 - `sctp_sys.rs` for the `sendmsg(2)` / `recvmsg(2)` control-message traffic and
   the `IPPROTO_SCTP` option structures `gen_sctp` runs on, which neither
   `socket2` nor `nix` models.

@@ -928,6 +928,12 @@ impl SocketRegistryEntry {
 
 struct Slot {
     registry: SocketRegistryEntry,
+    /// The descriptor number `{otp, fd}` reports.
+    ///
+    /// `None` for a descriptor DREAM created, whose live fd is the answer.
+    /// `Some(fd)` for a `socket:open(FD, #{dup => false})` adoption, where OTP
+    /// keeps using the caller's own number.
+    reported_fd: Option<i32>,
     domain: SockDomain,
     typ: SockType,
     /// Effective host protocol (`IPPROTO_TCP`, `IPPROTO_UDP`, ...). A default
@@ -972,6 +978,7 @@ impl Slot {
     ) -> Self {
         Slot {
             registry,
+            reported_fd: None,
             domain,
             typ,
             protocol,
@@ -3017,6 +3024,200 @@ fn ps_open_4(
         notify_socket_registry(&registry_inbox, "add", &ref_term);
     }
     Ok((ok_tuple(ref_term), use_registry))
+}
+
+/// Read one `int`-valued `SOL_SOCKET` option off an adopted descriptor.
+fn adopted_socket_int(fd: &OwnedFd, optname: i32) -> Option<i32> {
+    read_int_sockopt(fd, libc::SOL_SOCKET, optname).ok()
+}
+
+/// Classify an adopted descriptor's live state so the ordinary operations work
+/// on it.
+///
+/// OTP records only "connected or not" because its descriptor is one C struct.
+/// DREAM's states are distinct types, so the same three facts the kernel
+/// reports -- listening, connected, message-oriented -- have to pick the state
+/// before the first `recv` or `accept` arrives.
+fn adopted_socket_state(
+    socket: socket2::Socket,
+    domain: SockDomain,
+    typ: SockType,
+    listening: bool,
+) -> io::Result<SockState> {
+    if typ.is_message_oriented() {
+        // A message-oriented descriptor stays `Raw` until its first use, which
+        // is where DREAM already promotes it to the reactor.
+        return Ok(SockState::Raw(socket));
+    }
+    if listening {
+        socket.set_nonblocking(true)?;
+        let listener = match domain {
+            SockDomain::Inet | SockDomain::Inet6 => {
+                ModernListener::Tcp(TcpListener::from_std(socket.into())?)
+            }
+            SockDomain::Local => ModernListener::Unix(UnixListener::from_std(socket.into())?),
+        };
+        return Ok(SockState::Listener(Arc::new(listener)));
+    }
+    if socket.peer_addr().is_err() {
+        return Ok(SockState::Raw(socket));
+    }
+    socket.set_nonblocking(true)?;
+    Ok(match domain {
+        SockDomain::Inet | SockDomain::Inet6 => {
+            make_stream_state(TcpStream::from_std(socket.into())?)
+        }
+        SockDomain::Local => make_stream_state(UnixStream::from_std(socket.into())?),
+    })
+}
+
+/// `prim_socket:open(FD, Opts) -> {ok, SockRef} | {error, Reason}`
+///
+/// Adopt a descriptor the caller already owns. The domain, type, and protocol
+/// come from the descriptor itself (`SO_DOMAIN` / `SO_TYPE` / `SO_PROTOCOL`),
+/// falling back to the `Opts` map for a host that cannot report one, exactly as
+/// `essio_open_with_fd` does; a domain or type neither source supplies is
+/// `{error, {invalid, {options, domain | type, Opts}}}`.
+///
+/// The descriptor is duplicated, so DREAM controls the lifetime of the handle
+/// it closes while sharing the caller's open file description. `#{dup => false}`
+/// keeps OTP's contract that the socket reports the caller's own fd number and
+/// that closing it leaves the original open.
+///
+/// OTP: `prim_socket.erl` `open/2` -> `nif_open/2` -> `essio_open_with_fd`.
+fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
+    let returned = |term| Ok((term, false));
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
+    if !matches!(opts.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let ReprView::Int(raw_fd) = fd.view() else {
+        return Err(Exception::function_clause_no_interner());
+    };
+    let Ok(raw_fd) = i32::try_from(raw_fd) else {
+        return returned(err_atom("ebadf"));
+    };
+    // `enc_protocol` runs before the NIF, so an unknown protocol name is
+    // rejected without touching the descriptor.
+    let opt_protocol = match map_get(&opts, "protocol") {
+        Some(protocol) => match protocol_number(&protocol) {
+            Ok(protocol) => Some(protocol),
+            Err(error) => return returned(error),
+        },
+        None => None,
+    };
+    let invalid_option =
+        |what: &str| err_invalid(Term::tuple(vec![atom("options"), atom(what), opts.clone()]));
+
+    // OTP resolves domain and type before it touches the descriptor, so a bad
+    // fd whose options name neither reports the missing option rather than
+    // `ebadf`. Keep the `dup` failure and report it only once both resolve.
+    let duplicate = crate::socket_fd::dup_descriptor(raw_fd);
+    let live = duplicate.as_ref().ok();
+
+    // The descriptor is the more reliable source, so it is asked first and the
+    // options map is the fallback -- including for a family DREAM's modern host
+    // does not model, which is no more usable than a family the host could not
+    // report at all.
+    let domain = match live.and_then(|fd| adopted_socket_int(fd, libc::SO_DOMAIN)) {
+        Some(family) if family == libc::AF_INET => Some(SockDomain::Inet),
+        Some(family) if family == libc::AF_INET6 => Some(SockDomain::Inet6),
+        Some(family) if family == libc::AF_UNIX => Some(SockDomain::Local),
+        _ => None,
+    };
+    let domain =
+        match domain.or_else(
+            || match map_get(&opts, "domain").as_ref().and_then(atom_name) {
+                Some("inet") => Some(SockDomain::Inet),
+                Some("inet6") => Some(SockDomain::Inet6),
+                Some("local") => Some(SockDomain::Local),
+                _ => None,
+            },
+        ) {
+            Some(domain) => domain,
+            None => return returned(invalid_option("domain")),
+        };
+    let typ = match live.and_then(|fd| adopted_socket_int(fd, libc::SO_TYPE)) {
+        Some(kind) if kind == libc::SOCK_STREAM => Some(SockType::Stream),
+        Some(kind) if kind == libc::SOCK_DGRAM => Some(SockType::Dgram),
+        Some(kind) if kind == libc::SOCK_SEQPACKET => Some(SockType::SeqPacket),
+        Some(kind) if kind == libc::SOCK_RAW => Some(SockType::Raw),
+        _ => None,
+    };
+    let typ = match typ.or_else(
+        || match map_get(&opts, "type").as_ref().and_then(atom_name) {
+            Some("stream") => Some(SockType::Stream),
+            Some("dgram") => Some(SockType::Dgram),
+            Some("seqpacket") => Some(SockType::SeqPacket),
+            Some("raw") => Some(SockType::Raw),
+            _ => None,
+        },
+    ) {
+        Some(typ) => typ,
+        None => return returned(invalid_option("type")),
+    };
+    let duplicate = match duplicate {
+        Ok(duplicate) => duplicate,
+        Err(error) => return returned(io_err(&error)),
+    };
+    // OTP falls back to protocol 0 rather than failing when neither the
+    // descriptor nor the options name one.
+    let protocol = adopted_socket_int(&duplicate, libc::SO_PROTOCOL)
+        .or(opt_protocol)
+        .unwrap_or(0);
+    let listening =
+        adopted_socket_int(&duplicate, libc::SO_ACCEPTCONN).is_some_and(|value| value != 0);
+
+    let socket = socket2::Socket::from(duplicate);
+    let bound = socket
+        .local_addr()
+        .ok()
+        .and_then(|address| endpoint_from_sockaddr(&address))
+        .is_some();
+    let state = match adopted_socket_state(socket, domain, typ, listening) {
+        Ok(state) => state,
+        Err(error) => return returned(io_err(&error)),
+    };
+
+    let (ref_term, key) = mint_ref_in(&registry);
+    let owner = async_bif::owning_pid_attribution()
+        .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
+    let registry_inbox = native_message_inbox::current_or_fallback();
+    let use_registry = match map_get(&opts, "use_registry").as_ref().and_then(atom_name) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => registry.default_use_registry.load(Ordering::Acquire),
+    };
+    let mut slot = Slot::new(
+        SocketRegistryEntry::new(&ref_term, Arc::clone(&registry_inbox), use_registry),
+        domain,
+        typ,
+        protocol,
+        owner,
+        state,
+    );
+    if map_get(&opts, "dup").as_ref().and_then(atom_name) == Some("false") {
+        slot.reported_fd = Some(raw_fd);
+    }
+    slot.bound.store(bound, Ordering::Release);
+    slot.listening.store(listening, Ordering::Release);
+    registry.insert(key, Arc::new(slot));
+    if use_registry {
+        notify_socket_registry(&registry_inbox, "add", &ref_term);
+    }
+    Ok((ok_tuple(ref_term), use_registry))
+}
+
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 2, cost = 30)]
+pub fn bif_ps_open_2(fd: Term, opts: Term) -> Result<NativeOutcome, Exception> {
+    let (result, registered) = ps_open_2(fd, opts)?;
+    if registered && async_bif::owning_pid_attribution().is_some() {
+        let result = OffHeapTerm::detach(&result);
+        trap_io(async move { result.into_term() })
+    } else {
+        Ok(NativeOutcome::Return(result))
+    }
 }
 
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 4, cost = 30)]
@@ -5483,7 +5684,9 @@ const SUPPORTED_IP_OPTIONS: &[&str] = &["ttl"];
     not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
 ))]
 const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
+    "acceptconn",
     "broadcast",
+    "domain",
     "keepalive",
     "linger",
     "protocol",
@@ -5498,7 +5701,9 @@ const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
     not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
 )))]
 const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
+    "acceptconn",
     "broadcast",
+    "domain",
     "keepalive",
     "linger",
     "protocol",
@@ -6624,6 +6829,30 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        (Some("socket"), Some("acceptconn")) => {
+            // Read-only at the kernel. OTP does not special-case it either: the
+            // write reaches `setsockopt(2)` and reports its `enoprotoopt`.
+            let Some(bool_value) = atom_name(&value).and_then(|name| match name {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                write_int_sockopt(
+                    &**socket,
+                    libc::SOL_SOCKET,
+                    libc::SO_ACCEPTCONN,
+                    bool_value as i32,
+                )
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(error) => io_err(&error),
+            })
+        }
         (Some("socket"), Some("linger")) => {
             let Some(linger) = socket_option_linger(&value) else {
                 return returned(invalid_value());
@@ -6676,6 +6905,41 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 SockDomain::Local => "local",
             };
             Ok(ok_tuple(atom(d)))
+        }
+        (Some("otp"), Some("fd")) => {
+            // A `#{dup => false}` adoption keeps reporting the caller's own
+            // descriptor number, as OTP's `origFD` does; every other socket
+            // reports the descriptor it is actually using.
+            if let Some(fd) = slot.reported_fd {
+                return Ok(ok_tuple(Term::from(i64::from(fd))));
+            }
+            let state = slot.state.lock().expect("slot");
+            if matches!(&*state, SockState::Closed) {
+                return Ok(err_atom("closed"));
+            }
+            Ok(
+                match with_host_socket(&state, |socket| {
+                    Ok(std::os::unix::io::AsRawFd::as_raw_fd(&socket.as_fd()))
+                }) {
+                    Ok(fd) => ok_tuple(Term::from(i64::from(fd))),
+                    Err(error) => io_err(&error),
+                },
+            )
+        }
+        (Some("socket"), Some("domain")) => Ok(ok_tuple(atom(match slot.domain {
+            SockDomain::Inet => "inet",
+            SockDomain::Inet6 => "inet6",
+            SockDomain::Local => "local",
+        }))),
+        (Some("socket"), Some("acceptconn")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| {
+                read_int_sockopt(&**socket, libc::SOL_SOCKET, libc::SO_ACCEPTCONN)
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
+                Err(error) => io_err(&error),
+            })
         }
         (Some("otp"), Some("use_registry")) => Ok(ok_tuple(atom(
             if slot.registry.use_registry.load(Ordering::Acquire) {

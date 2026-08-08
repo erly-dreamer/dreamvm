@@ -43,11 +43,12 @@ use crate::socket_nif::{
     bif_ps_connect_1_shim, bif_ps_connect_3_shim, bif_ps_finalize_close_1_shim,
     bif_ps_getopt_2_shim, bif_ps_info_0_shim, bif_ps_info_1_shim, bif_ps_ioctl_2_shim,
     bif_ps_ioctl_3_shim, bif_ps_ioctl_4_shim, bif_ps_is_supported_1_shim,
-    bif_ps_is_supported_2_shim, bif_ps_listen_2_shim, bif_ps_open_4_shim, bif_ps_peername_1_shim,
-    bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_recvmmsg_6_shim, bif_ps_recvmsg_5_shim,
-    bif_ps_send_4_shim, bif_ps_sendfile_5_shim, bif_ps_sendmsg_4_shim, bif_ps_sendmsg_5_shim,
-    bif_ps_sendto_4_shim, bif_ps_sendto_5_shim, bif_ps_setopt_3_shim, bif_ps_shutdown_2_shim,
-    bif_ps_sockname_1_shim, bif_ps_supports_0_shim, bif_ps_supports_1_shim, bif_ps_supports_2_shim,
+    bif_ps_is_supported_2_shim, bif_ps_listen_2_shim, bif_ps_open_2_shim, bif_ps_open_4_shim,
+    bif_ps_peername_1_shim, bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_recvmmsg_6_shim,
+    bif_ps_recvmsg_5_shim, bif_ps_send_4_shim, bif_ps_sendfile_5_shim, bif_ps_sendmsg_4_shim,
+    bif_ps_sendmsg_5_shim, bif_ps_sendto_4_shim, bif_ps_sendto_5_shim, bif_ps_setopt_3_shim,
+    bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim, bif_ps_supports_0_shim, bif_ps_supports_1_shim,
+    bif_ps_supports_2_shim,
 };
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
@@ -683,6 +684,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // intercepting the public API is both what fires and what lets us skip
     // `prim_socket.erl`'s `persistent_term` encode tables. Wait-bearing ops
     // (accept/connect/send/recv/sendto/recvfrom) trap. See `socket_nif.rs`.
+    BifEntry {
+        module: "prim_socket",
+        function: "open",
+        arity: 2,
+        cost: 30,
+        func: bif_ps_open_2_shim,
+    },
     BifEntry {
         module: "prim_socket",
         function: "open",

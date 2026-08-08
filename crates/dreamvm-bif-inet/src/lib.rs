@@ -75,11 +75,12 @@
 //! updates it, and process-exit cleanup closes matching resources.
 //!
 //! The workspace denies unsafe code by default. This crate opens a
-//! module-scoped exception in four places for POSIX interfaces with no safe
+//! module-scoped exception in six places for POSIX interfaces with no safe
 //! Rust wrapper: arbitrary-payload `setsockopt`/`getsockopt`, host interface
-//! enumeration, the POSIX resolver and service APIs, and SCTP's
-//! control-message and option structures. Each module documents its pointer
-//! and lifetime contract.
+//! enumeration, the POSIX resolver and service APIs, `ioctl(2)` device
+//! control, adopting a caller-supplied descriptor, and SCTP's control-message
+//! and option structures. Each module documents its pointer and lifetime
+//! contract.
 
 mod address;
 mod atoms;
@@ -100,7 +101,7 @@ mod monitor;
 // `#[allow(unsafe_code)]` for the required FFI (ADR 0021).
 mod net_nif;
 // `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. One of
-// three module-scoped unsafe seams; see the scope doc and Cargo.toml.
+// six module-scoped unsafe seams; see the scope doc and Cargo.toml.
 pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;
@@ -110,15 +111,18 @@ pub(crate) mod sctp;
 // The `sctp_*` option family for `inet:setopts/2` and `inet:getopts/2`.
 pub(crate) mod sctp_opts;
 // SCTP `sendmsg`/`recvmsg` control data and `IPPROTO_SCTP` option structures.
-// One of four module-scoped unsafe seams; see the scope doc and Cargo.toml.
+// One of six module-scoped unsafe seams; see the scope doc and Cargo.toml.
 pub(crate) mod sctp_sys;
+// Adopting a caller-supplied descriptor for `socket:open/1,2`. One of six
+// module-scoped unsafe seams; see the scope doc and Cargo.toml.
+pub(crate) mod socket_fd;
+// `socket:ioctl/2,3,4` device control. One of six module-scoped unsafe seams;
+// see the scope doc and Cargo.toml.
+pub(crate) mod socket_ioctl;
 // Native `prim_socket` host: the modern `socket`/`net` API backend (ADR 0025).
 // Intercepts the `prim_socket` public API (called cross-module from
 // `socket.erl`) so `socket:open/bind/connect/listen/accept/send/recv/...` works
 // natively, without the C `erl_nif` ABI.
-// `socket:ioctl/2,3,4` device control. One of five module-scoped unsafe seams;
-// see the scope doc and Cargo.toml.
-pub(crate) mod socket_ioctl;
 mod socket_nif;
 mod tcp;
 mod trap;
