@@ -12,8 +12,14 @@
 # entry that survives a toolchain bump is a review trigger -- otherwise
 # this file becomes where parity bugs retire.
 
+#
+# `budget_secs` is a hang detector derived from what this suite
+# actually took, not a performance assertion. A run that exceeds it
+# fails as a suite rather than hanging the task.
+
 otp_version = "29.0.5"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
+budget_secs = 120
 
 [[suite]]
 name = "atom_test.exs"

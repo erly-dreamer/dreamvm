@@ -38,10 +38,13 @@
 //!   (`translate_dollar_anchors`). `dollar_endonly` restricts `$` to the
 //!   absolute end (the rewrite is suppressed); `multiline` line-anchoring is
 //!   untouched.
-//! - **`dupnames` is PCRE2-only and accepted-and-discarded** (a `tracing::warn!`
-//!   fires): `fancy-regex` stores named groups in a map, so a duplicate name
-//!   silently shadows; a pattern that genuinely depends on a duplicate group
-//!   name diverges from OTP.
+//! - **`dupnames` is honoured on the default path.** `fancy-regex` stores
+//!   named groups in a map and drops the name from every duplicate but the
+//!   last, so its own name table cannot answer the lookup -- but both groups
+//!   are compiled and match exactly as PCRE2 does. DREAM parses the pattern
+//!   for its own index->name table ([`pattern_group_names`]) and resolves a
+//!   by-name capture to the first group of that name which PARTICIPATED in the
+//!   match, which is `pcre2_substring_get_byname`'s rule.
 //! - **PCRE character-class quirk `[` inside a class is translated.**
 //!   PCRE treats `[` as always literal inside a class; `fancy-regex`
 //!   (via the `regex` crate) reads `[[` as a nested set and rejects it.
@@ -155,7 +158,7 @@
 //! | `{newline, crlf}`     | `RegexBuilder::crlf(true)` (approx; see module note) |
 //! | `{newline, cr}`       | `notsup`: no CR-only mode in the engine              |
 //! | `{newline, any}`      | `notsup`: no Unicode line-sep mode                    |
-//! | `dupnames`            | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `dupnames`            | honoured: own name table, first participating group |
 //! | `dollar_endonly`      | suppress the default `$` before-final-newline rewrite|
 //! | `bsr_anycrlf`         | rewrite `\R` -> `(?>\r\n|[\r\n])` (CR/LF/CRLF only)  |
 //! | `bsr_unicode`         | default -- `\R` = full Unicode newline set (no-op)   |
@@ -638,8 +641,8 @@ pub fn bif_re_compile_1(env: &mut dyn EnvOps, pattern: Term) -> Result<Term, Exc
 ///   the first newline (the matched text may continue past it).
 ///
 /// `bsr_anycrlf`/`bsr_unicode` (control `\R`), `dollar_endonly` (restrict `$`),
-/// and `ucp` (widen `\w`/`\d`/`\s`) are honoured. `dupnames` is the only
-/// accepted-and-discarded option (a `tracing::warn!` fires).
+/// `ucp` (widen `\w`/`\d`/`\s`), and `dupnames` (duplicate named groups) are
+/// all honoured.
 ///
 /// Unrecognised options raise `error:badarg` (OTP's C BIF rejects them).
 #[dreamvm_bif_macro::bif(
@@ -768,11 +771,13 @@ struct CompileFlags {
     /// `\R` (`BSR`) convention. Default is `Unicode` (the OTP default); set to
     /// `AnyCrLf` by the `bsr_anycrlf` option.
     bsr: BsrMode,
-    /// `dupnames` -- allow duplicate named groups. PCRE2-only: `fancy-regex`
-    /// stores named groups in a map and silently shadows a duplicate, so the
-    /// default path accepts-and-discards it (a `tracing::warn!` fires). With the
-    /// `c-pcre2` feature this flag routes the pattern to libpcre2 instead
-    /// ([`compile_engine`]), where duplicate names are honoured exactly as OTP.
+    /// `dupnames` -- allow duplicate named groups. Honoured on the default
+    /// path: `fancy-regex` compiles both groups correctly but drops the name
+    /// from all but the last, so capture resolution consults DREAM's own
+    /// pattern-derived name table and returns the first group of that name
+    /// which participated in the match, matching
+    /// `pcre2_substring_get_byname`. Under `c-pcre2` the pattern routes to
+    /// libpcre2 ([`compile_engine`]) and the engine answers directly.
     dupnames: bool,
     /// `dollar_endonly` -- restrict bare `$` to the absolute end of the subject
     /// (no match before a trailing newline). Ignored under `multiline`, exactly
@@ -796,9 +801,8 @@ struct CompileFlags {
 ///
 /// `bsr_anycrlf` / `bsr_unicode` (control `\R`), `dollar_endonly` (restrict
 /// `$`), and `ucp` (widen `\w`/`\d`/`\s`) are honoured via pattern rewrites /
-/// builder flags. `dupnames` is the only accepted-and-discarded option (a
-/// `tracing::warn!` fires); it cannot be faithfully expressed because
-/// `fancy-regex` stores named groups in a map.
+/// builder flags. `dupnames` is honoured through DREAM's own pattern-derived
+/// capture-name table (see [`pattern_group_names`]).
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_re.c`, lines 446-532 (OTP 29).
 fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
@@ -831,21 +835,14 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                         // Honoured in `build_regex_with_flags` (suppresses the
                         // default before-trailing-newline `$` rewrite).
                         "dollar_endonly" => f.dollar_endonly = true,
-                        // `dupnames` (duplicate named groups) is PCRE2-only.
-                        // Without `c-pcre2` `fancy-regex` cannot express it (it
-                        // stores named groups in a map, so a duplicate silently
-                        // shadows) -- accepted-and-discarded with a warn. With
-                        // `c-pcre2` the flag routes the pattern to libpcre2
-                        // (`compile_engine`), where duplicate names are honoured.
-                        "dupnames" => {
-                            f.dupnames = true;
-                            #[cfg(not(feature = "c-pcre2"))]
-                            tracing::warn!(
-                                "re:compile option `dupnames` is PCRE2-only and \
-                                 has no effect in DREAM (regex crate is RE2-style); \
-                                 build with the `c-pcre2` feature to honour it"
-                            );
-                        }
+                        // `dupnames` (duplicate named groups). Honoured on
+                        // both paths: `c-pcre2` routes to libpcre2, and the
+                        // default path resolves by-name captures through
+                        // DREAM's own pattern-derived name table
+                        // (`pattern_group_names`), because `fancy-regex`
+                        // compiles every duplicate group but keeps only the
+                        // last one's name.
+                        "dupnames" => f.dupnames = true,
                         // `ucp` widens `\w`/`\d`/`\s` to Unicode-property
                         // classes (the `regex`-crate default), so DREAM
                         // honours it by NOT ASCII-fying those classes.
@@ -2242,8 +2239,11 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
         bad_capture_spec: opts_in.bad_capture_spec,
         notempty: opts_in.notempty,
     };
+    // Parsed from the pattern rather than taken from the engine: see
+    // `pattern_group_names`. Computed once per run, not per match.
+    let group_names = pattern_group_names(regex.as_str());
     if opts.global {
-        let matches = global_matches(regex, subj, opts);
+        let matches = global_matches(regex, &group_names, subj, opts);
         if matches.is_empty() {
             atom_named("nomatch")
         } else {
@@ -2259,7 +2259,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
                 if matches!(opts.capture_spec, CaptureSpec::None) {
                     atom_named("match")
                 } else {
-                    let captures_term = build_captures_term(&caps, subj, opts);
+                    let captures_term = build_captures_term(&group_names, &caps, subj, opts);
                     Term::tuple(vec![atom_named("match"), captures_term])
                 }
             }
@@ -2298,7 +2298,12 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
 /// An engine error (e.g. a backtrack-limit hit) stops iteration with whatever
 /// matched so far, consistent with OTP's bounded-match contract and the
 /// single-match path's degrade-to-`nomatch` behaviour.
-fn global_matches(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Vec<Term> {
+fn global_matches(
+    regex: &Regex,
+    group_names: &[Option<String>],
+    subj: &Subject,
+    opts: &RunOptions,
+) -> Vec<Term> {
     let text = &subj.text;
     let mut matches: Vec<Term> = Vec::new();
     let mut pos = 0usize;
@@ -2310,7 +2315,7 @@ fn global_matches(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Vec<Term>
         let (start, end) = (m.start(), m.end());
         let empty = start == end;
         if !(empty && opts.notempty) {
-            matches.push(build_captures_term(&caps, subj, opts));
+            matches.push(build_captures_term(group_names, &caps, subj, opts));
         }
         if empty {
             // Advance one character past the zero-width match so the next
@@ -2560,7 +2565,125 @@ fn participating_group_count(caps: &Captures<'_>) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-fn build_captures_term(caps: &Captures<'_>, subj: &Subject, opts: &RunOptions) -> Term {
+/// Capture-group names by group index, parsed from the pattern source.
+///
+/// Index 0 is the whole match and is always `None`; index `n` is the `n`th
+/// capturing group in declaration order.
+///
+/// This exists because `fancy-regex` cannot answer a duplicate-name lookup:
+/// given two groups both named `prefix` it reports `[None, Some("line_number"),
+/// None, Some("prefix"), Some("content")]` -- the name is silently dropped from
+/// every duplicate but the last. Both groups are compiled and both match
+/// exactly as PCRE2 does (`{capture, all}` is already byte-identical to OTP);
+/// only the name table is lossy, so parsing the pattern restores it without
+/// needing PCRE2.
+///
+/// Group-opening forms follow PCRE: a bare `(` captures, `(?<name>`,
+/// `(?'name'` and `(?P<name>` capture under a name, and every other `(?...`
+/// form -- including the `(?<=` / `(?<!` lookbehinds, which share a prefix with
+/// the named form -- does not capture. Escapes and character classes are
+/// skipped the same way [`rewrite_no_auto_capture`] skips them, including the
+/// nested `[` of a POSIX class.
+fn pattern_group_names(pattern: &str) -> Vec<Option<String>> {
+    let mut names: Vec<Option<String>> = vec![None];
+    let mut chars = pattern.chars().peekable();
+    let mut class_depth: usize = 0;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '[' if class_depth == 0 => {
+                class_depth = 1;
+                if chars.peek() == Some(&'^') {
+                    let _ = chars.next();
+                }
+                if chars.peek() == Some(&']') {
+                    let _ = chars.next();
+                }
+            }
+            '[' if class_depth > 0 => class_depth += 1,
+            ']' if class_depth > 0 => class_depth -= 1,
+            '(' if class_depth == 0 => {
+                if chars.peek() != Some(&'?') {
+                    names.push(None);
+                    continue;
+                }
+                let _ = chars.next(); // consume '?'
+                let opener = match chars.peek() {
+                    // `(?P<name>` -- consume the `P` and fall through to `<`.
+                    Some('P') => {
+                        let _ = chars.next();
+                        chars.peek().copied()
+                    }
+                    other => other.copied(),
+                };
+                let terminator = match opener {
+                    // `(?<=` and `(?<!` are lookbehind, not a named group.
+                    Some('<') => {
+                        let _ = chars.next();
+                        match chars.peek() {
+                            Some('=' | '!') => continue,
+                            _ => '>',
+                        }
+                    }
+                    Some('\'') => {
+                        let _ = chars.next();
+                        '\''
+                    }
+                    // `(?:`, `(?=`, `(?!`, `(?#`, inline flags: non-capturing.
+                    _ => continue,
+                };
+                let mut name = String::new();
+                for next in chars.by_ref() {
+                    if next == terminator {
+                        break;
+                    }
+                    name.push(next);
+                }
+                names.push(Some(name));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Resolve a by-name capture the way PCRE2 does under `dupnames`.
+///
+/// PCRE2's `pcre2_substring_get_byname` returns the first group of that name
+/// which PARTICIPATED in the match; a single-group name is the ordinary case
+/// and stays on `fancy-regex`'s own lookup. When no duplicate participated the
+/// result is `None`, which renders as the empty capture -- also what OTP emits.
+fn resolve_named_capture<'t>(
+    caps: &Captures<'t>,
+    group_names: &[Option<String>],
+    name: &str,
+) -> Option<fancy_regex::Match<'t>> {
+    let mut indices = group_names
+        .iter()
+        .enumerate()
+        .filter(|(_, declared)| declared.as_deref() == Some(name))
+        .map(|(index, _)| index);
+    let Some(first) = indices.next() else {
+        return caps.name(name);
+    };
+    let Some(second) = indices.next() else {
+        return caps.get(first);
+    };
+    [first, second]
+        .into_iter()
+        .chain(indices)
+        .find_map(|index| caps.get(index))
+}
+
+fn build_captures_term(
+    group_names: &[Option<String>],
+    caps: &Captures<'_>,
+    subj: &Subject,
+    opts: &RunOptions,
+) -> Term {
     let mut results: Vec<Term> = Vec::new();
     let participating = participating_group_count(caps);
     match &opts.capture_spec {
@@ -2589,7 +2712,9 @@ fn build_captures_term(caps: &Captures<'_>, subj: &Subject, opts: &RunOptions) -
         CaptureSpec::Named(keys) => {
             for k in keys {
                 let m = match k {
-                    CaptureKey::Name(name) => caps.name(name),
+                    // First PARTICIPATING group of that name, per PCRE2's
+                    // duplicate-name rule; `caps.name` pins a single group.
+                    CaptureKey::Name(name) => resolve_named_capture(caps, group_names, name),
                     CaptureKey::Index(idx) => {
                         if *idx < caps.len() {
                             caps.get(*idx)
@@ -5624,24 +5749,93 @@ mod tests {
         );
     }
 
-    // -- dupnames: documented scoped gap --------------------------------------
+    // -- dupnames: duplicate named groups -------------------------------------
 
+    /// A by-name capture resolves to the first group of that name which
+    /// PARTICIPATED in the match, which is `pcre2_substring_get_byname`'s rule
+    /// and therefore OTP's.
+    ///
+    /// `fancy-regex` compiles both groups correctly but keeps only the LAST
+    /// duplicate's name -- for `(?<x>a)|(?<x>b)` it reports
+    /// `[None, None, Some("x")]` -- so its own lookup answers the empty capture
+    /// whenever the participating twin is the earlier one. DREAM resolves
+    /// through its own pattern-derived table instead.
+    ///
+    /// OTP 29.0.5:
+    /// `re:run("ab", "(?<x>a)|(?<x>b)", [dupnames, {capture,[x],list}])`
+    /// -> `{match, ["a"]}`.
     #[test]
-    fn dupnames_compiles_but_cannot_be_faithful() {
-        // fancy-regex stores named groups in a map, so a duplicate name
-        // silently shadows -- DREAM cannot reproduce OTP's per-alternative
-        // capture. The pattern still COMPILES (no badopt). This test pins the
-        // documented divergence so a future engine swap (or a real consumer)
-        // re-surfaces it rather than letting it rot silently.
-        // OTP: re:run("ab","(?<x>a)|(?<x>b)",[dupnames,{capture,[x],list}])
-        //   -> {match,["a"]}. DREAM diverges (returns "" for the shadowed name).
-        let r =
-            bif_re_compile_2_inner(bin(r"(?<x>a)|(?<y>b)"), list(vec![atom("dupnames")])).unwrap();
-        assert!(
-            matches!(r.view(), ReprView::Tuple(e) if e.len() == 2
-                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
-            "dupnames must still compile, got {:?}",
-            r
+    fn dupnames_resolves_to_the_first_participating_group() {
+        assert_eq!(
+            dupnames_capture("ab"),
+            "a",
+            "the first alternative participated, so `x` must be \"a\"; resolving \
+             to the last-declared duplicate would yield the empty capture"
+        );
+    }
+
+    /// The subject that makes only the SECOND duplicate participate. Without
+    /// the participation rule this is the case that accidentally passes, so it
+    /// is what distinguishes a real fix from picking the other fixed group.
+    #[test]
+    fn dupnames_resolves_the_later_group_when_it_is_the_one_that_matched() {
+        assert_eq!(dupnames_capture("b"), "b");
+    }
+
+    /// `re:run(Subject, "(?<x>a)|(?<x>b)", [dupnames, {capture,[x],list}])`,
+    /// flattened to the single captured string.
+    fn dupnames_capture(subject: &str) -> String {
+        let opts = list(vec![
+            atom("dupnames"),
+            Term::tuple(vec![atom("capture"), list(vec![atom("x")]), atom("list")]),
+        ]);
+        let r = bif_re_run_3_inner(bin(subject), bin(r"(?<x>a)|(?<x>b)"), opts).unwrap();
+        let cap_list = match r.view() {
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match") =>
+            {
+                elems[1].clone()
+            }
+            _ => panic!("expected {{match, [...]}}, got {r:?}"),
+        };
+        let ReprOwned::Cons(cap, _) = cap_list.into_repr_owned() else {
+            panic!("expected a non-empty capture list, got {r:?}");
+        };
+        let mut got = String::new();
+        let mut cur = cap;
+        while let ReprOwned::Cons(head, tail) = cur.into_repr_owned() {
+            match head.view() {
+                ReprView::Int(n) => got.push(char::from_u32(n as u32).expect("charlist codepoint")),
+                other => panic!("capture charlist element is not an integer: {other:?}"),
+            }
+            cur = tail;
+        }
+        got
+    }
+
+    /// Lookbehind shares the `(?<` prefix with a named group but does not
+    /// capture, so a name table that counted it would shift every later group
+    /// index by one.
+    #[test]
+    fn pattern_group_names_does_not_count_lookbehind_as_a_group() {
+        assert_eq!(
+            pattern_group_names(r"(?<=x)(?<a>y)"),
+            vec![None, Some("a".to_owned())]
+        );
+        assert_eq!(
+            pattern_group_names(r"(?<!x)(?'b'y)(z)"),
+            vec![None, Some("b".to_owned()), None]
+        );
+        // A `(` inside a character class is literal, not a group.
+        assert_eq!(
+            pattern_group_names(r"[(](?P<c>y)"),
+            vec![None, Some("c".to_owned())]
+        );
+        // An escaped paren is literal too.
+        assert_eq!(
+            pattern_group_names(r"\((?<d>y)"),
+            vec![None, Some("d".to_owned())]
         );
     }
 

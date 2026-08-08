@@ -34,19 +34,8 @@ name = "math_SUITE"
 
 [suite.dream]
 "constants" = "ok"
-"doctests" = "skipped"
+"doctests" = "ok"
 "end_per_suite" = "ok"
 "error_info" = "ok"
 "floor_ceil" = "ok"
 "init_per_suite" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "doctests"
-otp = "ok"
-dream = "skipped"
-classification = "UNCLASSIFIED"
-note = """
-
-"""

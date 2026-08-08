@@ -10,7 +10,6 @@
 //! - `\X` (extended grapheme clusters, UAX #29).
 //! - whole-pattern recursion `(?R)` / `(?0)`, subroutine calls `(?1)`/`(?&name)`,
 //!   and `(?(DEFINE)...)` subpattern definitions.
-//! - `dupnames` (duplicate named groups) - `fancy-regex` silently shadows.
 //!
 //! The default (`fancy-regex`) path stays the fast, oracle-verified engine for
 //! everything it accepts (which is already byte-identical to OTP); only the tail
@@ -85,7 +84,10 @@ impl Pcre2Program {
 ///
 /// - `{newline, cr|any}` -- no engine equivalent (fancy `notsup`).
 /// - strict `{newline, crlf}` -- fancy only approximates (bare CR/LF leak in).
-/// - `dupnames` -- fancy stores names in a map and silently shadows duplicates.
+/// - `dupnames` -- routed here so PCRE2 answers by-name lookups natively. The
+///   default path also honours it, through DREAM's own pattern-derived name
+///   table (`super::pattern_group_names`), so this is a fidelity preference
+///   rather than the only way to get it.
 ///
 /// `{newline, lf}` and `{newline, anycrlf}` are EXACT on fancy, so they are NOT
 /// forced here -- they keep the fast pure-Rust path.

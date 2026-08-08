@@ -37,7 +37,7 @@ name = "queue_SUITE"
 
 [suite.dream]
 "do" = "ok"
-"doctests" = "skipped"
+"doctests" = "ok"
 "end_per_suite" = "ok"
 "error" = "ok"
 "init_per_suite" = "ok"
@@ -45,14 +45,3 @@ name = "queue_SUITE"
 "oops" = "ok"
 "op_test" = "ok"
 "to_list" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "doctests"
-otp = "ok"
-dream = "skipped"
-classification = "UNCLASSIFIED"
-note = """
-
-"""

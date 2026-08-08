@@ -12,8 +12,14 @@
 # entry that survives a toolchain bump is a review trigger -- otherwise
 # this file becomes where parity bugs retire.
 
+#
+# `budget_secs` is a hang detector derived from what this suite
+# actually took, not a performance assertion. A run that exceeds it
+# fails as a suite rather than hanging the task.
+
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
+budget_secs = 249
 
 [[suite]]
 name = "lists_SUITE"
@@ -105,7 +111,7 @@ name = "lists_SUITE"
 [suite.dream]
 "append_1" = "ok"
 "append_2" = "ok"
-"doctests" = "skipped"
+"doctests" = "ok"
 "droplast" = "ok"
 "dropwhile" = "ok"
 "end_per_group" = "ok"
@@ -187,15 +193,6 @@ name = "lists_SUITE"
 "zipwith_trim" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "doctests"
-otp = "ok"
-dream = "skipped"
-classification = "ADDRESS"
-note = """
-DREAM skips all 80 documentation blocks where OTP skips 5. Not a documentation defect: code:get_doc(lists) is byte-identical on both engines (91 entries, 75 map bodies, 25,888 chars, 75 prompts, same text/markdown format), so the cause is in ct_doctest execution rather than retrieval. Not yet isolated.
-"""
 
 [[suite.divergence]]
 case = "error_info"
