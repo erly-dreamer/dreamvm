@@ -21,8 +21,9 @@ pub use holders::{
     Compact16ActiveLease, Compact16ExactGenerationLease, Compact16ExitLease,
     Compact16StatepointLease, Compact16SuspendedLease, CompactActiveLease,
     CompactExactGenerationLease, CompactExitLease, CompactHolderLedger, CompactStatepointLease,
-    CompactSuspendedLease, Wide24ActiveLease, Wide24ExactGenerationLease, Wide24ExitLease,
-    Wide24StatepointLease, Wide24SuspendedLease,
+    CompactSuspendedLease, Heap8ActiveLease, Heap8ExactGenerationLease, Heap8ExitLease,
+    Heap8StatepointLease, Heap8SuspendedLease, Wide24ActiveLease, Wide24ExactGenerationLease,
+    Wide24ExitLease, Wide24StatepointLease, Wide24SuspendedLease,
 };
 use holders::{CompactHolderCounts, HolderPhase};
 
@@ -65,6 +66,14 @@ pub trait CompactTokenPolicy: sealed::Sealed + fmt::Debug + Send + Sync + 'stati
     fn key_generation(key: Self::Key) -> Self::Generation;
 }
 
+/// Eight-byte stopped-owner challenger with its exact owner in a heap cell.
+///
+/// This policy is an unselected tournament representation. The outer stopped
+/// token is pointer-sized, but that shape excludes its unique heap allocation
+/// and retained table `Arc`.
+#[derive(Debug)]
+pub struct Heap8TokenPolicy;
+
 /// Packed route key with a 32-bit slot and generation.
 #[derive(Debug)]
 pub struct Compact16TokenPolicy;
@@ -73,6 +82,7 @@ pub struct Compact16TokenPolicy;
 #[derive(Debug)]
 pub struct Wide24TokenPolicy;
 
+impl sealed::Sealed for Heap8TokenPolicy {}
 impl sealed::Sealed for Compact16TokenPolicy {}
 impl sealed::Sealed for Wide24TokenPolicy {}
 
@@ -122,6 +132,7 @@ macro_rules! impl_packed_policy {
     };
 }
 
+impl_packed_policy!(Heap8TokenPolicy, "heap8_stopped_owner");
 impl_packed_policy!(Compact16TokenPolicy, "compact16_route_key");
 
 /// Full-width key used only by the twenty-four-byte correctness control.
@@ -521,10 +532,13 @@ impl<P: CompactTokenPolicy> CompactBindingRef<P> {
     }
 }
 
+pub type Heap8CodeBindingTable = CompactCodeBindingTable<Heap8TokenPolicy>;
 pub type Compact16CodeBindingTable = CompactCodeBindingTable<Compact16TokenPolicy>;
 pub type Wide24CodeBindingTable = CompactCodeBindingTable<Wide24TokenPolicy>;
+pub type Heap8PublicationToken = CompactPublicationToken<Heap8TokenPolicy>;
 pub type Compact16PublicationToken = CompactPublicationToken<Compact16TokenPolicy>;
 pub type Wide24PublicationToken = CompactPublicationToken<Wide24TokenPolicy>;
+pub type Heap8BindingRef = CompactBindingRef<Heap8TokenPolicy>;
 pub type Compact16BindingRef = CompactBindingRef<Compact16TokenPolicy>;
 pub type Wide24BindingRef = CompactBindingRef<Wide24TokenPolicy>;
 

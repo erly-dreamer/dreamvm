@@ -12,8 +12,12 @@ use std::rc::Rc;
 use super::super::{Arc, BindingQuiescence, BindingState, lock};
 use super::{
     Compact16TokenPolicy, CompactBindingRef, CompactCodeBindingTable, CompactTableInner,
-    CompactTableShared, CompactTokenError, CompactTokenPolicy, Wide24TokenPolicy,
+    CompactTableShared, CompactTokenError, CompactTokenPolicy, Heap8TokenPolicy, Wide24TokenPolicy,
 };
+
+mod heap8;
+
+pub use heap8::{Heap8ActiveLease, Heap8ExitLease, Heap8SuspendedLease};
 
 /// State-event ledger for live compact binding authority.
 ///
@@ -627,8 +631,10 @@ pub struct CompactExactGenerationLease<P: CompactTokenPolicy> {
 
 pub type Compact16StatepointLease = CompactStatepointLease<Compact16TokenPolicy>;
 pub type Wide24StatepointLease = CompactStatepointLease<Wide24TokenPolicy>;
+pub type Heap8StatepointLease = CompactStatepointLease<Heap8TokenPolicy>;
 pub type Compact16ExactGenerationLease = CompactExactGenerationLease<Compact16TokenPolicy>;
 pub type Wide24ExactGenerationLease = CompactExactGenerationLease<Wide24TokenPolicy>;
+pub type Heap8ExactGenerationLease = CompactExactGenerationLease<Heap8TokenPolicy>;
 
 impl<P: CompactTokenPolicy> CompactStatepointLease<P> {
     pub fn release(self) {

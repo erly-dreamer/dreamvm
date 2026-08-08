@@ -8,7 +8,8 @@ use std::num::NonZeroU64;
 use dreamvm_ir::{BeamSourceIdentity, RawBeamSha256};
 use dreamvm_jit_cranelift::{
     BindingState, BindingTableId, BuildRequest, CanonicalDefinitionClosure,
-    Compact16CodeBindingTable, CompactTableLimits, CompactTokenError, ModuleGeneration, ModuleId,
+    Compact16CodeBindingTable, CompactBindingRef, CompactCodeBindingTable, CompactTableLimits,
+    CompactTokenError, CompactTokenPolicy, Heap8CodeBindingTable, ModuleGeneration, ModuleId,
     NativeTextMemory, ShareableTextIdentity, SoftPurgeOutcome, TextArtifactRef, TextArtifactStore,
     TextBacking, TextStoreId, TextStoreLimits, VmDomainId, VmLifecycle,
 };
@@ -119,12 +120,12 @@ fn generation(value: u64) -> ModuleGeneration {
     ModuleGeneration::new(nonzero(value))
 }
 
-fn publish(
-    table: &Compact16CodeBindingTable,
+fn publish<P: CompactTokenPolicy>(
+    table: &CompactCodeBindingTable<P>,
     text: TextArtifactRef,
     module: ModuleId,
     generation_value: u64,
-) -> dreamvm_jit_cranelift::Compact16BindingRef {
+) -> CompactBindingRef<P> {
     let token = table
         .prepare_publication(module, generation(generation_value))
         .expect("model publication prepares");
@@ -328,5 +329,103 @@ fn opaque_authority_release_racing_close_completes_once() {
         assert_eq!(store.snapshot().live_binding_leases, 0);
         assert!(snapshot.state_ledger_conserves());
         assert!(snapshot.holder_ledger_conserves());
+    });
+}
+
+#[test]
+fn heap8_resume_racing_hard_purge_preserves_exactly_one_holder() {
+    loom::model(|| {
+        let store = store(206);
+        let text = published_text(&store, 6);
+        let table =
+            Arc::new(Heap8CodeBindingTable::new(table_id(206), limits()).expect("Heap8 table"));
+        let old = publish(&table, text.clone(), module(1), 1);
+        let stopped = table
+            .enter(&old)
+            .expect("current admission")
+            .suspend()
+            .expect("Heap8 suspends");
+        let current = publish(&table, text, module(1), 2);
+        let resume_table = Arc::clone(&table);
+        let purge_table = Arc::clone(&table);
+        let purge_binding = old.clone();
+
+        let resume = thread::spawn(move || {
+            let active = stopped
+                .resume(&resume_table)
+                .expect("existing Heap8 authority resumes");
+            drop(active);
+        });
+        let purge = thread::spawn(move || {
+            purge_table
+                .hard_purge(&purge_binding)
+                .expect("hard purge commits");
+        });
+        resume.join().expect("resume joins");
+        purge.join().expect("purge joins");
+
+        assert_eq!(table.binding_state(&old), None);
+        table.unload_current(&current).expect("current clears");
+        let snapshot = table.snapshot();
+        assert_eq!(snapshot.live_holders, 0);
+        assert_eq!(snapshot.holder_ledger.holder_acquires, 1);
+        assert_eq!(snapshot.holder_ledger.holder_transfers, 2);
+        assert_eq!(snapshot.holder_ledger.holder_releases, 1);
+        assert_eq!(snapshot.holder_ledger.stopped_owners_created, 1);
+        assert_eq!(snapshot.holder_ledger.stopped_owners_released, 1);
+        assert_eq!(snapshot.logically_resident_bindings, 0);
+        assert!(snapshot.state_ledger_conserves());
+        assert!(snapshot.holder_ledger_conserves());
+    });
+}
+
+#[test]
+fn heap8_foreign_resume_racing_source_close_releases_source_once() {
+    loom::model(|| {
+        let store = store(207);
+        let public_id = table_id(207);
+        let source =
+            Arc::new(Heap8CodeBindingTable::new(public_id, limits()).expect("source table"));
+        let target =
+            Arc::new(Heap8CodeBindingTable::new(public_id, limits()).expect("target table"));
+        let binding = publish(&source, published_text(&store, 7), module(1), 1);
+        let stopped = source
+            .enter(&binding)
+            .expect("source admission")
+            .suspend()
+            .expect("source suspends");
+        let closing_source = Arc::clone(&source);
+        let foreign_target = Arc::clone(&target);
+
+        let close = thread::spawn(move || closing_source.begin_close());
+        let foreign = thread::spawn(move || match stopped.resume(&foreign_target) {
+            Err(error) => error,
+            Ok(active) => {
+                drop(active);
+                panic!("foreign Heap8 authority authenticated")
+            }
+        });
+        close.join().expect("close joins");
+        assert_eq!(
+            foreign.join().expect("foreign resume joins"),
+            CompactTokenError::ForeignToken
+        );
+
+        let source_snapshot = source.snapshot();
+        let target_snapshot = target.snapshot();
+        assert_eq!(source_snapshot.lifecycle, VmLifecycle::Closed);
+        assert_eq!(source_snapshot.live_holders, 0);
+        assert_eq!(source_snapshot.holder_ledger.holder_acquires, 1);
+        assert_eq!(source_snapshot.holder_ledger.holder_transfers, 1);
+        assert_eq!(source_snapshot.holder_ledger.holder_releases, 1);
+        assert_eq!(source_snapshot.holder_ledger.foreign_token_rejections, 1);
+        assert_eq!(target_snapshot.lifecycle, VmLifecycle::Open);
+        assert_eq!(target_snapshot.live_holders, 0);
+        assert_eq!(target_snapshot.holder_ledger.holder_acquire_attempts, 0);
+        assert_eq!(store.snapshot().live_binding_leases, 0);
+        assert!(source_snapshot.state_ledger_conserves());
+        assert!(source_snapshot.holder_ledger_conserves());
+        assert!(target_snapshot.state_ledger_conserves());
+        assert!(target_snapshot.holder_ledger_conserves());
     });
 }

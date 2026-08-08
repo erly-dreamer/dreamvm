@@ -37,9 +37,11 @@ pub use compact_publication::{
     CompactBindingRef, CompactCodeBindingTable, CompactExactGenerationLease, CompactExitLease,
     CompactHolderLedger, CompactPublicationToken, CompactRouteEpochState, CompactStateLedger,
     CompactStatepointLease, CompactSuspendedLease, CompactTableLimits, CompactTableSnapshot,
-    CompactTokenError, CompactTokenPolicy, Wide24ActiveLease, Wide24BindingRef,
-    Wide24CodeBindingTable, Wide24ExactGenerationLease, Wide24ExitLease, Wide24PublicationToken,
-    Wide24StatepointLease, Wide24SuspendedLease, Wide24TokenPolicy,
+    CompactTokenError, CompactTokenPolicy, Heap8ActiveLease, Heap8BindingRef,
+    Heap8CodeBindingTable, Heap8ExactGenerationLease, Heap8ExitLease, Heap8PublicationToken,
+    Heap8StatepointLease, Heap8SuspendedLease, Heap8TokenPolicy, Wide24ActiveLease,
+    Wide24BindingRef, Wide24CodeBindingTable, Wide24ExactGenerationLease, Wide24ExitLease,
+    Wide24PublicationToken, Wide24StatepointLease, Wide24SuspendedLease, Wide24TokenPolicy,
 };
 
 pub const CURRENT_JIT_COMPILER_ARENA_VIRTUAL_RESERVE_BYTES: u64 = 1 << 30;
