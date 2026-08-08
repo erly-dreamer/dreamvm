@@ -178,17 +178,37 @@ exists.
 
 ### Multi-VM harness
 
-- [ ] Prototype VM-per-test for one differential family, **starting from the
-      landed `dreamvm_test::TestCluster` wrapper over `LocalCluster`** rather
-      than fresh substrate. Its per-test-VM-ownership claim is the thing to
-      verify first.
-- [ ] Enumerate what is genuinely per-VM against what is process-global. The atom
-      intern table is the sharp edge: the map-ordering defect fixed this cycle
-      was intern-index dependent, so a shared table makes results order-dependent
-      across tests in one process.
-- [ ] Weigh the saved spawn against losing the per-binary crash isolation the
-      current runner provides for free, then decide. This package does not
-      promise the harness.
+- [x] Enumerate what is genuinely per-VM against what is process-global. The
+      atom table is owned per VM — `Scheduler::new` takes an `AtomTable` — but
+      that is not the whole answer. `dreamvm-atom-table` records the decisive
+      part itself: *"The process-global packed index is canonical
+      representation, not this VM's table position."* So the packed index space
+      is shared across every VM in the process while only `admission_order` is
+      VM-local.
+- [x] **Decision: do not build the harness now.** Three reasons, in order of
+      weight.
+
+      The packed index being process-global is exactly the coupling that
+      matters. The map-ordering defect fixed this cycle was intern-index
+      dependent, so a test that observes atom order could see a result that
+      depends on what a *different* VM in the same binary interned first —
+      a failure mode that reproduces only under a particular test ordering,
+      which is the worst kind to own in a conformance harness.
+
+      Second, this substrate is being actively re-plumbed by the runtime
+      architecture program. Prototyping against term representation, process
+      residency, and scheduler ownership while those contracts are mid-flight
+      buys an answer about a layout that is about to change.
+
+      Third, the win is the smaller one. The corpus tier already removed the
+      oracle boot and the fixture compile by recording verdicts; VM-per-test
+      would additionally save the ~215ms DREAM spawn, at the cost of the
+      per-binary crash isolation nextest currently provides for free.
+
+      Reopen when the runtime contracts settle, and start from the landed
+      `dreamvm_test::TestCluster` wrapper over `LocalCluster` rather than fresh
+      substrate — verifying its per-test-VM-ownership claim against the packed
+      index question above.
 
 ## Completion gates
 
