@@ -267,7 +267,31 @@ about ten and a half minutes, once per checkout, after which each suite is
 about a second.
 
 Reaching the crossed cells is then one parameter, not a new harness: point one
-engine's run at the other engine's build root. Worth doing, and unclaimed.
+engine's run at the other engine's build root. Worth doing, and unclaimed —
+but a single hand-run probe of one cell already paid for the idea.
+
+`Phoenix.Integration.EndpointTest`, compiled by DREAM and run on **C BEAM**,
+fails where both diagonal cells do not:
+
+```text
+** (ArgumentError) 1st argument: not an exported regular expression
+     :re.import({:re_exported_pattern, "", "[^:]:\\d", [:export], ""})
+     (phoenix) lib/phoenix/endpoint/supervisor.ex:409: build_url/2
+```
+
+`re:compile/2` with `export` is a documented *cross-VM* serialisation: the
+tuple exists so a pattern compiled on one node can be rebuilt on another.
+C BEAM fills it with a 14-byte header and a 1268-byte encoded blob; DREAM,
+not being PCRE2-backed, leaves both empty and carries the source instead, and
+its own `re:import/1` recompiles from that source. Self-consistent, so both
+diagonal cells pass and nothing in the corpus could see it. C BEAM's
+`re:import/1` rejects the term outright, so **a `.beam` DREAM compiled with a
+regex literal in it does not load on C BEAM** — `~r"..."` is ordinary Elixir,
+so this is not an exotic path. Owned by `crates/dreamvm-bif-erlang/src/re.rs`,
+recorded in the backlog, not fixed here.
+
+One probe, one cell, one real drop-in defect: that is the argument for
+building the crossed cells out properly.
 
 **A cross-cell test asserts behaviour, never artifact identity.** Two compiles
 of the same source may legitimately differ byte for byte — map iteration order

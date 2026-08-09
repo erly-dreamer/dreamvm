@@ -440,6 +440,35 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **A `.beam` DREAM compiled with a regex literal in it does not load on
+  C BEAM.** `re:compile/2` with `export` is a documented *cross-VM*
+  serialisation — the `{re_exported_pattern, Header, Source, Opts, Encoded}`
+  tuple exists so a pattern compiled on one node can be rebuilt on another.
+  C BEAM fills it with a 14-byte header and a 1268-byte encoded blob. DREAM,
+  not being PCRE2-backed, leaves both binaries empty and carries the source
+  instead; its own `re:import/1` recompiles from that source, so the shape
+  round-trips within DREAM and nothing on a single engine notices. C BEAM's
+  `re:import/1` rejects it:
+
+  ```text
+  ** (ArgumentError) 1st argument: not an exported regular expression
+       :re.import({:re_exported_pattern, "", "[^:]:\d", [:export], ""})
+  ```
+
+  Reached by `~r"..."` in ordinary Elixir — found through Phoenix's
+  `Endpoint.Supervisor.build_url/2`, whose `~r"[^:]:\d"` is compiled into the
+  module. Owner: `crates/dreamvm-bif-erlang/src/re.rs`, whose comment already
+  records the empty binaries as a deliberate consequence of not being
+  PCRE2-backed; what is new is the cross-engine consequence. Worth checking
+  whether OTP's `re:import/1` will accept a well-formed header and recompile
+  from `Source` — the export tuple carries the source precisely so a foreign
+  node can rebuild against its local PCRE — in which case emitting a valid
+  header is the whole fix.
+
+  Found by running one cell of the compile-engine/run-engine matrix by hand
+  (compile DREAM, run C BEAM). No corpus tier covers that direction today; see
+  the ecosystem section of
+  [`conformance-corpus-breadth.md`](../plans/conformance-corpus-breadth.md).
 - **A failed `-eval` in the example harness reports no reason.**
   `check_source_free_erl_eval` prints only `Error! Failed to eval:` followed by
   the expression it ran, matching OTP's `erl`. When the
